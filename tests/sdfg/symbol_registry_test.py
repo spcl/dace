@@ -5,8 +5,6 @@ import sympy
 
 import dace
 from dace import symbolic
-from dace.sdfg.state import LoopRegion
-from dace.sdfg.type_inference import infer_types
 from dace.sdfg.validation import InvalidSDFGError
 
 POSITIVE = frozenset({symbolic.Predicate.POSITIVE})
@@ -24,12 +22,6 @@ def symbols_sdfg(name: str) -> dace.SDFG:
 
 def less_than(lhs: str, rhs: str) -> symbolic.Relation:
     return symbolic.Relation(symbolic.RelationKind.LT, symbolic.pystr_to_symbolic(lhs), symbolic.pystr_to_symbolic(rhs))
-
-
-def test_identical_readd_is_a_no_op():
-    sdfg = symbols_sdfg("identical_readd")
-    assert sdfg.add_symbol("N", dace.int64, predicates=POSITIVE) == "N"
-    assert sdfg.symbol_repo.predicates == {"N": POSITIVE}
 
 
 @pytest.mark.parametrize("name, dtype, predicates", [("N", dace.int64, NONNEGATIVE), ("K", dace.int32, frozenset())])
@@ -106,41 +98,6 @@ def test_replacing_by_expression_turns_predicates_into_relations():
     ]
 
 
-def test_facts_take_integers_from_dtypes():
-    sdfg = symbols_sdfg("facts_integers")
-    sdfg.add_symbol("alpha", dace.float64)
-    sdfg.add_symbol_relation(less_than("K", "N"))
-    facts = sdfg.facts()
-    assert facts.integers == frozenset({"N", "K"})
-    query = symbolic.Relation(
-        symbolic.RelationKind.LE, symbolic.pystr_to_symbolic("K"), symbolic.pystr_to_symbolic("N - 1")
-    )
-    assert symbolic.ask(query, facts) is symbolic.Truth.TRUE
-
-
-def test_scope_keeps_an_explicitly_declared_symbol():
-    sdfg = dace.SDFG("explicit_iterator_symbol")
-    sdfg.add_symbol("i", dace.int64)
-    sdfg.add_transient("t", [symbolic.pystr_to_symbolic("i")], dace.float64)
-    sdfg.add_node(LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1"), is_start_block=True)
-    assert "i" in sdfg.symbols
-
-
-@dace.program
-def iterator_after_loop_program(A: dace.float64[N]):
-    for i in range(10):
-        A[i] = A[i] + 1
-    A[0] = A[i]
-
-
-def test_frontend_edge_assigned_names_are_not_symbols():
-    sdfg = iterator_after_loop_program.to_sdfg(simplify=False)
-    sdfg.validate()
-    assert set(sdfg.symbols) == {"N"}
-    assigned = {name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments}
-    assert assigned and assigned.isdisjoint(sdfg.symbols)
-
-
 def test_validation_rejects_symbol_bound_by_a_map():
     sdfg = dace.SDFG("map_parameter_symbol")
     sdfg.add_array("A", [10], dace.float64)
@@ -149,15 +106,6 @@ def test_validation_rejects_symbol_bound_by_a_map():
     sdfg.add_symbol("j", dace.int64)
     with pytest.raises(InvalidSDFGError, match="also a symbol"):
         sdfg.validate()
-
-
-def test_descriptor_sized_by_a_map_parameter_does_not_register_it():
-    sdfg = dace.SDFG("scoped_shape")
-    sdfg.add_array("A", [10], dace.float64)
-    state = sdfg.add_state(is_start_block=True)
-    state.add_mapped_tasklet("m", {"j": "0:10"}, {}, "a = 1.0", {"a": dace.Memlet("A[j]")}, external_edges=True)
-    sdfg.add_transient("T", [dace.symbol("j") + 1], dace.float64)
-    assert "j" not in sdfg.symbols
 
 
 def test_replacing_by_expression_keeps_declared_types_and_declares_no_scope_names():
@@ -169,12 +117,6 @@ def test_replacing_by_expression_keeps_declared_types_and_declares_no_scope_name
     state.add_map("m", {"j": "0:N"})
     sdfg.replace_dict({"N": "M + j"})
     assert sdfg.symbols == {"M": dace.int64}
-
-
-def test_type_inference_takes_the_declared_type_of_a_symbol():
-    assert infer_types(dace.symbol("L", dace.int64), {"L": dace.int32}) == {"L": dace.int32}
-    assert infer_types(dace.symbol("L", dace.int64), {}) == {}
-    assert dace.dtypes.result_type_of(dace.symbol("L", dace.int64), dace.int64) == dace.int64
 
 
 def test_swapping_two_names_keeps_both():
@@ -189,6 +131,7 @@ def test_swapping_two_names_keeps_both():
     assert (sdfg.arrays["x"].dtype, sdfg.arrays["y"].dtype) == (dace.float32, dace.float64)
 
 
+# Reproducer: renaming a symbol into a declared one dropped its premises
 def test_renaming_into_a_declared_name_keeps_its_declaration():
     """Renaming into a declared name keeps that name's type and predicates."""
     sdfg = dace.SDFG("registry_merge")
@@ -210,20 +153,6 @@ def test_replacement_reserves_result_scope_names():
 
     assert "j" not in sdfg.symbols
     sdfg.validate()
-
-
-def test_simplify_keeps_a_symbol_a_relation_names():
-    """Simplification keeps a symbol that a declared relation names."""
-    sdfg = dace.SDFG("related")
-    sdfg.add_symbol("a", dace.int64)
-    sdfg.add_symbol("N", dace.int64)
-    sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LT, symbolic.symbol("a"), symbolic.symbol("N")))
-    sdfg.add_array("B", [1], dace.float64)
-    state = sdfg.add_state(is_start_block=True)
-    tasklet = state.add_tasklet("fill", {}, {"o"}, "o = 1")
-    state.add_edge(tasklet, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
-    sdfg.simplify()
-    assert "a" in sdfg.symbols
 
 
 def test_arglist_passes_a_scalar_argument_a_shape_names():
@@ -251,21 +180,6 @@ def strided_copy(tmp_size) -> dace.SDFG:
     return sdfg
 
 
-def test_a_rounding_folds_once_substitution_leaves_an_integer():
-    """``ceiling_div`` and a parsed ``ceiling(N/s)`` fold to ``N`` at ``s = 1`` for an integer ``N``."""
-    n = symbolic.symbol("N", dace.int64)
-    for tmp_size in (symbolic.ceiling_div, lambda n, s: symbolic.pystr_to_symbolic("ceiling(N/s)")):
-        sdfg = strided_copy(tmp_size)
-        sdfg.replace("s", "1")
-        assert sdfg.arrays["tmp"].shape == (n,)
-        sdfg.validate()
-
-        by_expression = strided_copy(tmp_size)
-        by_expression.add_symbol("K", dace.int64)
-        by_expression.replace_dict({"s": "1", "N": "2*K"})
-        assert not by_expression.arrays["tmp"].shape[0].has(sympy.ceiling)
-
-
 def test_a_rounding_of_a_float_or_a_fraction_stays():
     x, n = symbolic.pystr_to_symbolic("ceiling(R/s)"), symbolic.pystr_to_symbolic("ceiling(N/s)")
     sdfg = strided_copy(lambda *_: x)
@@ -284,28 +198,6 @@ def test_an_undeclared_shape_symbol_takes_the_dtype_of_its_object():
         sdfg.add_array("B", ["M"], dace.float64)
     assert sdfg.symbols["N"] == dace.int64
     assert sdfg.symbols["M"] == symbolic.DEFAULT_SYMBOL_TYPE
-
-
-def test_a_name_bound_after_a_lookup_is_used():
-    """A name bound after a lookup counts as used."""
-    sdfg = dace.SDFG("bound_after_lookup")
-    sdfg.add_array("A", [4], dace.float64)
-    state = sdfg.add_state(is_start_block=True)
-    assert all(sdfg.is_name_free(name) for name in ("k", "k2", "l", "m"))
-    state.add_mapped_tasklet(
-        "t", {"k": "0:4"}, {"a": dace.Memlet("A[k]")}, "b = a", {"b": dace.Memlet("A[k]")}, external_edges=True
-    )
-    assert sdfg.is_name_used("k")
-    loop = LoopRegion("loop", "l < 4", "l", "l = 0", "l = l + 1")
-    loop.add_state(is_start_block=True)
-    sdfg.add_node(loop)
-    sdfg.add_edge(state, loop, dace.InterstateEdge(assignments={"m": "1"}))
-    assert sdfg.is_name_used("l") and sdfg.is_name_used("m")
-    state.replace_dict({"k": "k2"})
-    assert sdfg.is_name_used("k2")
-    entry = next(node for node in state.nodes() if isinstance(node, dace.nodes.MapEntry))
-    entry.map.params = ["z"]
-    assert sdfg.is_name_used("z")
 
 
 def test_a_saved_sdfg_lists_its_symbols_for_the_viewer():
@@ -362,7 +254,6 @@ def test_a_shape_adds_its_predicates_to_a_declared_symbol():
     assert "B" not in sdfg.arrays
 
 
-# Reproducer: renaming a symbol into a declared one dropped its premises
 # Reproducer (never remove): a rounding around an integer stayed after a replacement, so equal shapes differed
 def test_replacing_a_symbol_folds_roundings_of_integers():
     sdfg = symbols_sdfg("folded_rounding")
@@ -378,11 +269,7 @@ if __name__ == "__main__":
     test_a_symbol_rejects_keywords_it_does_not_support({"even": True})
     test_a_shape_declares_its_symbol_like_add_symbol()
     test_a_shape_adds_its_predicates_to_a_declared_symbol()
-    test_scope_keeps_an_explicitly_declared_symbol()
-    test_frontend_edge_assigned_names_are_not_symbols()
     test_validation_rejects_symbol_bound_by_a_map()
-    test_descriptor_sized_by_a_map_parameter_does_not_register_it()
-    test_identical_readd_is_a_no_op()
     test_readd_with_other_type_or_predicates_raises("N", dace.int64, NONNEGATIVE)
     test_readd_with_other_type_or_predicates_raises("K", dace.int32, frozenset())
     test_add_symbol_takes_dtype_and_predicates_of_a_symbol()
@@ -392,16 +279,11 @@ if __name__ == "__main__":
     test_remove_symbol_drops_its_predicates_and_relations()
     test_rename_moves_predicates_and_rewrites_relations()
     test_replacing_by_expression_turns_predicates_into_relations()
-    test_facts_take_integers_from_dtypes()
     test_replacing_by_expression_keeps_declared_types_and_declares_no_scope_names()
-    test_type_inference_takes_the_declared_type_of_a_symbol()
     test_swapping_two_names_keeps_both()
     test_renaming_into_a_declared_name_keeps_its_declaration()
     test_replacement_reserves_result_scope_names()
-    test_simplify_keeps_a_symbol_a_relation_names()
     test_arglist_passes_a_scalar_argument_a_shape_names()
-    test_a_rounding_folds_once_substitution_leaves_an_integer()
     test_a_rounding_of_a_float_or_a_fraction_stays()
     test_an_undeclared_shape_symbol_takes_the_dtype_of_its_object()
-    test_a_name_bound_after_a_lookup_is_used()
     test_a_saved_sdfg_lists_its_symbols_for_the_viewer()

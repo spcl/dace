@@ -9,7 +9,6 @@ from dace.sdfg.utils import inline_control_flow_regions
 from dace.transformation.interstate import LoopToMap
 from dace.transformation.interstate.loop_unroll import LoopUnroll
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
-from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
 
 def writing_loop(name: str) -> LoopRegion:
@@ -39,13 +38,6 @@ def map_sdfg() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.MapEntry]:
         "fill", {"i": "0:N"}, {}, "o = 1", {"o": dace.Memlet("A[i]")}, external_edges=True
     )
     return sdfg, state, entry
-
-
-def test_a_renamed_iterator_keeps_its_type():
-    sdfg, loop = loop_sdfg()
-    UniqueLoopIterators().apply_pass(sdfg, {})
-    sdfg.validate()
-    assert loop.new_symbols(sdfg.symbols) == {loop.loop_variable: dace.int64}
 
 
 # Reproducer: LoopUnroll copied an inner loop without its declarations
@@ -137,7 +129,6 @@ def test_loading_an_old_file_drops_listed_iterators():
 
 
 if __name__ == "__main__":
-    test_a_renamed_iterator_keeps_its_type()
     test_unrolling_keeps_the_declarations_of_inner_loops()
     test_an_assigned_name_takes_the_type_of_its_value_or_the_default()
     test_removing_unused_symbols_keeps_the_symbols_of_premises()

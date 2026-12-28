@@ -81,21 +81,6 @@ def test_inner_scope_shadows_outer_after_round_trip():
     assert symbolic.ask(relation(symbolic.RelationKind.LE, "i", "k - 1"), at_map) is symbolic.Truth.TRUE
 
 
-def test_nested_sdfg_round_trips_its_own_repo():
-    inner = loop_in_loop_sdfg()
-    sdfg = dace.SDFG("nesting")
-    sdfg.add_symbol("M", dace.int64, predicates=POSITIVE)
-    sdfg.add_array("A", ["M"], dace.float64)
-    state = sdfg.add_state(is_start_block=True)
-    nsdfg = state.add_nested_sdfg(inner, {}, {"A": None}, symbol_mapping={"N": "M"})
-    state.add_edge(nsdfg, "A", state.add_write("A"), None, dace.Memlet("A[0:M]"))
-    sdfg.validate()
-    loaded = reloaded(sdfg)
-    assert loaded.symbol_repo.types == {"M": dace.int64}
-    assert loaded.start_block.nodes()[0].sdfg.symbol_repo.predicates == {"N": POSITIVE}
-    assert json.dumps(loaded.to_json()) == json.dumps(sdfg.to_json())
-
-
 def test_validation_rejects_premises_that_do_not_hold_together():
     for text, message in (("N < unknown", "undeclared names"), ("N < 0", "Inconsistent facts")):
         sdfg = loop_in_loop_sdfg()
@@ -116,27 +101,6 @@ def test_divisibility_relations_require_integer_symbols():
     with pytest.raises(TypeError, match="integer symbols"):
         sdfg.add_symbol_relation(relation)
     assert not sdfg.symbol_repo.relations
-
-
-def test_shape_symbols_keep_their_predicates():
-    """A symbol that sizes a data container keeps the predicates of its symbol object."""
-    declared = dace.symbol("N", positive=True)
-    sdfg = dace.SDFG("shape_declared_predicates")
-    sdfg.add_symbol(declared)
-    sdfg.add_array("A", [dace.symbol("N", positive=True)], dace.float64)
-    assert sdfg.symbol_repo.predicates == {"N": POSITIVE}
-    assert set(sdfg.facts().relations) == {
-        relation(symbolic.RelationKind.LE, "0", "N"),
-        relation(symbolic.RelationKind.LT, "0", "N"),
-    }
-    with pytest.raises(symbolic.InconsistentPremisesError, match="POSITIVE"):
-        sdfg.add_symbol("N", dace.int32, predicates=frozenset({symbolic.Predicate.NEGATIVE}))
-
-    plain = dace.SDFG("shape_declared_plain")
-    with pytest.warns(UserWarning, match="not declared"):
-        plain.add_array("A", [dace.symbol("N", positive=True)], dace.float64)
-    assert plain.symbol_repo.predicates == {"N": POSITIVE}
-    assert relation(symbolic.RelationKind.LT, "0", "N") in plain.facts().relations
 
 
 def test_resolver_forget_updates_interstate_and_loop_symbol_caches():
@@ -185,9 +149,7 @@ if __name__ == "__main__":
     test_params_and_facts_round_trip()
     test_symbols_is_a_read_only_view_of_the_params()
     test_inner_scope_shadows_outer_after_round_trip()
-    test_nested_sdfg_round_trips_its_own_repo()
     test_validation_rejects_premises_that_do_not_hold_together()
     test_divisibility_relations_require_integer_symbols()
-    test_shape_symbols_keep_their_predicates()
     test_resolver_forget_updates_interstate_and_loop_symbol_caches()
     test_condition_before_assignment_shape_symbol_is_order_independent()

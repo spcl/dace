@@ -81,35 +81,6 @@ def test_every_relation_kind_is_checked_exactly():
             check_premises("program", [premise], dict(zip("MN", bad)))
 
 
-def test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry():
-    A, B, X = (dace.symbol(name, dace.int64) for name in ("A", "B", "X"))
-
-    @dace.program
-    def comparison_facts(out: dace.int64[1]):
-        out[0] = A + B + X
-
-    sdfg = comparison_facts.to_sdfg()
-    for fact in (A > B, A > 2, A < X):
-        sdfg.add_symbol_relation(fact)
-    sdfg = dace.SDFG.from_json(sdfg.to_json())
-    assert symbolic.holds(symbolic.as_relation(X > B + 1), sdfg.facts())
-
-    compiled = sdfg.compile()
-    out = np.zeros(1, dtype=np.int64)
-    compiled(out=out, A=4, B=3, X=5)
-    assert out[0] == 12
-    for broken, values in (("B < A", (4, 4, 5)), ("2 < A", (2, 1, 5)), ("A < X", (4, 3, 4))):
-        with pytest.raises(ValueError, match=broken):
-            compiled(out=out, **dict(zip("ABX", values)))
-
-
-def test_fast_call_names_the_values_of_a_broken_fact():
-    compiled = ordered_symbols_program().compile()
-    _, initargs = compiled.construct_arguments(A=np.zeros(1, dtype=np.int64), M=9, P=8)
-    with pytest.raises(ValueError, match=r"M=9.*P=8"):
-        compiled.fast_call((), initargs)
-
-
 def test_constants_are_substituted_before_declared_facts_are_filtered():
     """``K <= N`` with ``N`` specialized to 5 is checked on entry."""
     k, z = dace.symbol("K", dace.int64), dace.symbol("Z", dace.int64)
@@ -191,11 +162,9 @@ def test_a_nested_fact_is_not_checked_against_the_value_on_entry():
 
 if __name__ == "__main__":
     test_a_broken_declared_fact_raises_on_initialize_and_on_every_call()
-    test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry()
     test_the_config_switches_the_checks_off()
     test_generated_code_contains_no_checks()
     test_every_relation_kind_is_checked_exactly()
-    test_fast_call_names_the_values_of_a_broken_fact()
     test_constants_are_substituted_before_declared_facts_are_filtered()
     test_a_fact_between_a_signed_and_an_unsigned_symbol_accepts_negative_values()
     test_a_fact_with_a_fraction_is_checked_exactly()

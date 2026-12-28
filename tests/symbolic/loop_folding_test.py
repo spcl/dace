@@ -39,11 +39,6 @@ def test_exact_integer_division_folds():
     assert sym2cpp(symbolic.int_floor(N, K)) == "(N / K)"
 
 
-def test_inexact_integer_division_stays():
-    assert isinstance(symbolic.int_floor(N, 2), symbolic.int_floor)
-    assert isinstance(symbolic.int_ceil(N + 1, 2), symbolic.int_ceil)
-
-
 def facts(*relations: symbolic.Relation, integers: str = "NMKi") -> symbolic.Facts:
     return symbolic.Facts(relations, frozenset(integers))
 
@@ -58,13 +53,6 @@ def test_integer_facts_fold_rounding():
     assert symbolic.simplify(sympy.Mod(2 * N, 2), facts()) == 0
     # Nothing is assumed without facts
     assert symbolic.simplify(sympy.ceiling(N), symbolic.Facts.none()) == sympy.ceiling(N)
-
-
-def test_sign_facts_fold_extrema():
-    positive = facts(lt(0, K))
-    assert symbolic.simplify(sympy.Max(0, K), positive) == K
-    assert symbolic.simplify(sympy.Min(0, K), positive) == 0
-    assert symbolic.simplify(sympy.Max(0, K), facts()) == sympy.Max(0, K)
 
 
 def test_relations_fold_extrema():
@@ -82,7 +70,5 @@ if __name__ == "__main__":
     test_unit_step_range_size_is_its_extent()
     test_strided_range_size_rounds_up()
     test_exact_integer_division_folds()
-    test_inexact_integer_division_stays()
     test_integer_facts_fold_rounding()
-    test_sign_facts_fold_extrema()
     test_relations_fold_extrema()

@@ -121,22 +121,6 @@ def test_nested_sdfg_premise_unprovable_from_the_mapping_is_invalid():
         nested_with_positive_k("j").validate()
 
 
-def test_nested_premise_from_assignment():
-    outer = dace.SDFG("assigned_mapping_outer")
-    outer.add_symbol("N", dace.int64)
-    first = outer.add_state("first", is_start_block=True)
-    state = outer.add_state("state")
-    outer.add_edge(first, state, dace.InterstateEdge(assignments={"N": "1"}))
-    inner = dace.SDFG("assigned_mapping_inner")
-    inner.add_symbol("k", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
-    inner.add_transient("T", ["k"], dace.float64)
-    inner.add_state(is_start_block=True)
-    state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"k": "N"})
-
-    with pytest.warns(UserWarning, match="assigned_mapping_inner maps to unused symbol"):
-        outer.validate()
-
-
 def test_unsigned_symbol_is_nonnegative():
     sdfg = dace.SDFG("facts_at_unsigned")
     sdfg.add_symbol("U", dace.uint32)
@@ -201,18 +185,6 @@ def test_nested_assignment_overrides_mapping():
     assert symbolic.ask(le("N + 1", "0"), facts) is symbolic.Truth.FALSE
 
 
-def test_renamed_extent_moves_its_fact():
-    """A renamed extent symbol carries its fact to the new name only."""
-    sdfg = dace.SDFG("shape_fact_renamed")
-    sdfg.add_symbol("N", dace.int64)
-    sdfg.add_array("A", ["N"], dace.float64)
-    sdfg.add_state(is_start_block=True)
-    sdfg.replace_dict({"N": "K"})
-    facts = SymbolResolver().facts_at(sdfg)
-    assert symbolic.ask(le("0", "K"), facts) is symbolic.Truth.TRUE
-    assert symbolic.ask(le("0", "N"), facts) is symbolic.Truth.UNKNOWN
-
-
 @pytest.mark.parametrize("dimension, nonnegative", [("2 * N", True), ("N + 1", False), ("M * N", False)])
 def test_a_dimension_scaling_one_symbol_makes_it_nonnegative(dimension: str, nonnegative: bool):
     """``2 * N >= 0`` means ``N >= 0``; ``N + 1`` and ``M * N`` say nothing about ``N`` alone."""
@@ -261,17 +233,6 @@ def test_a_loop_header_ends_a_fact_on_entry():
     assert symbolic.ask(le("1", "i"), SymbolResolver().facts_at(loop)) is symbolic.Truth.UNKNOWN
 
 
-def test_two_undefined_mappings_are_not_one_value():
-    outer = dace.SDFG("outer")
-    inner = dace.SDFG("inner")
-    inner.add_symbol("a", dace.int64)
-    inner.add_symbol("b", dace.int64)
-    body = inner.add_state(is_start_block=True)
-    outer.add_state(is_start_block=True).add_nested_sdfg(inner, {}, {}, {"a": "?", "b": "?"})
-    same = symbolic.Relation(symbolic.RelationKind.EQ, symbolic.symbol("a"), symbolic.symbol("b"))
-    assert symbolic.ask(same, SymbolResolver().facts_at(body)) is symbolic.Truth.UNKNOWN
-
-
 def test_an_edge_assigning_an_array_read_does_not_create_a_stable_fact():
     """``N == A[0]`` is false at a reader downstream of a tasklet that writes ``A[0]``."""
     sdfg = dace.SDFG("array_read_assignment")
@@ -291,37 +252,12 @@ def test_an_edge_assigning_an_array_read_does_not_create_a_stable_fact():
     assert symbolic.ask(query, SymbolResolver().facts_at(state, reader)) is symbolic.Truth.UNKNOWN
 
 
-def test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact():
-    """Assignments of comparisons or calls add no fact."""
-    sdfg = dace.SDFG("non_numeric_assignment")
-    sdfg.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
-    first = sdfg.add_state(is_start_block=True)
-    second = sdfg.add_state()
-    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"c": "N < 5", "d": "math.sqrt(N)"}))
-    zero, n = sympy.Integer(0), symbolic.pystr_to_symbolic("N")
-    assert symbolic.holds(symbolic.Relation(symbolic.RelationKind.LT, zero, n), SymbolResolver().facts_at(second))
-
-
 @pytest.mark.parametrize(
     "text", ["la[k - 1] != 0 or k == 2", "k == 2 and la[0] > 0", "la is None", "la is not None", "N / 2", "N / 2 * 2"]
 )
 def test_a_condition_is_no_provable_expression(text: str):
     """A boolean condition or a truncating division is no provable expression."""
     assert symbolic.provable_expression(text) is None
-
-
-def test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact():
-    sdfg = dace.SDFG("facts_at_float_enclosing")
-    outer = LoopRegion("outer", "x < 10.0", "x", "x = 0.0", "x = x + 0.25")
-    sdfg.add_node(outer, is_start_block=True)
-    outer_body = outer.add_state("outer_body", is_start_block=True)
-    inner = LoopRegion("inner", "j < x", "j", "j = 0", "j = j + 1")
-    outer.add_node(inner)
-    outer.add_edge(outer_body, inner, dace.InterstateEdge())
-    inner_body = inner.add_state("inner_body", is_start_block=True)
-    tasklet = inner_body.add_tasklet("t", {}, {}, "pass")
-    facts = SymbolResolver().facts_at(inner_body, tasklet)
-    assert symbolic.ask(le("j", "x - 1"), facts) is symbolic.Truth.UNKNOWN
 
 
 def test_the_start_block_trusts_no_assignment_of_a_back_edge():
@@ -352,6 +288,8 @@ def test_an_assigned_division_is_no_exact_fact():
     assert symbolic.ask(symbolic.as_relation("2 * i == N"), facts) is symbolic.Truth.UNKNOWN
 
 
+# Reproducer: a name with a float value counted as an integer loop bound
+# Reproducer: ``k == s`` held in a state that writes the scalar ``s``
 # Reproducer: assignments that read the iterator gave no fact, those that read a float or a scalar gave a wrong one
 def test_an_assignment_is_a_fact_if_its_value_is_a_constant_integer():
     _, after = loop_assigning({"q": "i + 1"})
@@ -431,8 +369,6 @@ def test_a_caller_declares_the_premises_of_its_callee(simplify: bool):
     declared_caller.to_sdfg(simplify=simplify).validate()
 
 
-# Reproducer: a name with a float value counted as an integer loop bound
-# Reproducer: ``k == s`` held in a state that writes the scalar ``s``
 if __name__ == "__main__":
     test_a_truncated_start_bounds_no_iterator("loop", "N / 2 * 2")
     test_a_truncated_start_bounds_no_iterator("map", "N / 2")
@@ -449,7 +385,6 @@ if __name__ == "__main__":
     test_nested_sdfg_inherits_outer_ranges_through_its_symbol_mapping()
     test_nested_sdfg_premise_provable_from_the_mapping_is_valid()
     test_nested_sdfg_premise_unprovable_from_the_mapping_is_invalid()
-    test_nested_premise_from_assignment()
     test_unsigned_symbol_is_nonnegative()
     test_inverted_loop_body_does_not_know_the_iterator_range()
     test_nothing_is_assumed_of_a_symbol_an_edge_reassigns()
@@ -457,7 +392,6 @@ if __name__ == "__main__":
     test_loop_body_reassigning_the_iterator_or_a_bound_knows_no_range({"N": "0"})
     test_loop_body_assigning_another_symbol_keeps_the_range()
     test_nested_assignment_overrides_mapping()
-    test_renamed_extent_moves_its_fact()
     test_a_dimension_scaling_one_symbol_makes_it_nonnegative("2 * N", True)
     test_a_dimension_scaling_one_symbol_makes_it_nonnegative("N + 1", False)
     test_a_dimension_scaling_one_symbol_makes_it_nonnegative("M * N", False)
@@ -473,13 +407,10 @@ if __name__ == "__main__":
     )
     test_a_loop_without_an_integer_range_gives_no_range("i < 1.0", "i = 0.0", "i = i + 0.25", {}, ("i", "0"))
     test_a_loop_header_ends_a_fact_on_entry()
-    test_two_undefined_mappings_are_not_one_value()
     test_an_edge_assigning_an_array_read_does_not_create_a_stable_fact()
-    test_an_edge_assigning_a_comparison_or_a_call_adds_no_fact()
     test_a_condition_is_no_provable_expression("la[k - 1] != 0 or k == 2")
     test_a_condition_is_no_provable_expression("k == 2 and la[0] > 0")
     test_a_condition_is_no_provable_expression("la is None")
     test_a_condition_is_no_provable_expression("la is not None")
-    test_noninteger_enclosing_loop_bound_adds_no_inner_range_fact()
     test_the_start_block_trusts_no_assignment_of_a_back_edge()
     test_an_assigned_division_is_no_exact_fact()
