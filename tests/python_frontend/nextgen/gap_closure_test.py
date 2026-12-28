@@ -15,7 +15,6 @@ import pytest
 
 import dace
 from dace.frontend.python import nextgen
-from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.tree_to_sdfg import from_schedule_tree
 
@@ -117,11 +116,9 @@ def test_runtime_shape_written_at_a_data_dependent_position():
     assert out[0] == 7.0
 
 
-def test_returning_a_data_dependent_shape_is_refused():
-    """A size the program computes cannot cross the program boundary: the
-    caller allocates the return value before the call. Refused as a hard error
-    -- degrading to a callback cannot help, since the callback would still have
-    to write a ``__return`` the caller could not allocate."""
+def test_returning_a_data_dependent_shape():
+    """The caller cannot allocate a size that the program computes, so a
+    callback returns the array as a Python object."""
 
     @dace.program
     def returns_computed_size(counts: dace.int64[4]):
@@ -129,8 +126,8 @@ def test_returning_a_data_dependent_shape_is_refused():
         b[0] = 1.0
         return b
 
-    with pytest.raises(DaceSyntaxError, match="data-dependent-shaped return values are not supported"):
-        nextgen.parse_program(returns_computed_size, np.array([3, 0, 0, 0]))
+    result = returns_computed_size(np.array([3, 0, 0, 0]))
+    assert np.array_equal(result, [1, 0, 0, 0])
 
 
 def test_runtime_arange_bound_defines_the_symbol_it_is_sized_by():

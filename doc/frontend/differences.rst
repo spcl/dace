@@ -119,9 +119,12 @@ If the default frontend cannot compile a statement, the Python interpreter runs 
 What still differs from Python
 ------------------------------
 
-- The size of a returned array must be known before the program runs, so that ``return b[b > 0]`` is an error. Assign the
-  selected elements to a part of an array instead, and return their number.
-- A result that is a number is returned as an array with one element.
+- A result that is a number is returned as an array with one element. If a program does not return the same type and
+  shape on every path, for example because one path returns None or the size is only known while the program runs
+  (``return b[b > 0]``), it returns a Python object, which needs a callback. A number is then a Python number. In a
+  tuple, this applies to each element separately.
+- Arrays in a returned Python object are copies if they use memory of the program. Arrays in the attributes of an object
+  are not copied, so that they must not be used after the program returned.
 - Indices in tasklets that are written in C++ are not changed: ``v[-1]`` is the element before the memory that ``v``
   points to. In Python tasklets, negative indices have the same meaning as elsewhere.
 - Functions that a program calls can assign new numbers to attributes and global variables, but if they replace an array or

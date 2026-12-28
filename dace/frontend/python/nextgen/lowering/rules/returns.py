@@ -212,8 +212,12 @@ def _store_declared(name: str, value: ast.expr, statement: ast.Return, state: Lo
         descriptor = data.Array(descriptor.dtype, [1])
         descriptor.transient = False
         state.context.containers[name] = descriptor
-    state.context.bind(name, name)
-    _assign_in_callback(name, value, statement, state, reason)
+    result = state.context.fresh_name("__returned_value")
+    container = state.context.add_container(result, data.Array(descriptor.dtype, descriptor.shape))
+    state.context.bind(result, container)
+    _assign_in_callback(result, value, statement, state, reason)
+    source = DataAccess.whole(container, state.context.containers[container])
+    elementwise.emit_copy(DataAccess.whole(name, descriptor), source, statement, state)
 
 
 def _evaluate(value: ast.expr, statement: ast.Return, state: LoweringState) -> ast.expr:

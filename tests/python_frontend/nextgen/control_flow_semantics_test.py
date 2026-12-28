@@ -462,8 +462,9 @@ def test_return_arrays_of_different_types():
             return np.arange(8)
         return a
 
-    with pytest.raises(DaceSyntaxError, match="Convert the values"):
-        choose.to_sdfg()
+    a = np.ones(8)
+    assert np.array_equal(choose(a, 4), np.arange(8))
+    assert np.array_equal(choose(a, 3), a)
 
 
 def _return_on_one_path(a: Vector):

@@ -252,7 +252,8 @@ Supported for names
 7.6 The return statement
 ^^^^^^^^^^^^^^^^^^^^^^^^
 
-Supported
+Supported. Arrays and numbers with the same type and shape on every path are returned without a callback. Any other
+value, including None on some paths, is returned as a Python object, which needs a callback.
 
 7.7 The yield statement
 ^^^^^^^^^^^^^^^^^^^^^^^
