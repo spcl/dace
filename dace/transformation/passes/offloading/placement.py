@@ -125,7 +125,7 @@ class Placement:
     def visit_loop(
         self, region: ControlFlowRegion, loop: LoopRegion, above: list[ControlFlowBlock], where: Where
     ) -> None:
-        entry: Where = {}
+        entry: Where = dict.fromkeys(helpers.header_reads(self.sdfg, loop), False)
         self.first_uses(loop, entry)
         self.move(where, entry, region, loop, before=True, hoist_over=above)
         twins.rename_header_reads(self.sdfg, loop, helpers.header_reads(self.sdfg, loop))

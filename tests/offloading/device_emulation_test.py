@@ -23,6 +23,7 @@ from shared_graphs import (
     host_write_then_kernel_arm,
     kernel_in_a_host_map_summing_into_a_scalar,
     kernel_range_read_from_an_array,
+    loop_until_a_sum_is_small,
     nested_body_reading_a_device_scalar,
     nested_kernel_reading_a_host_value,
     two_host_regions_crossed_by_two_dots,
@@ -204,6 +205,8 @@ PROGRAMS = {
     "nested_edge_reading_a_device_scalar": lambda: nested_body_reading_a_device_scalar(in_condition=False),
     "nested_condition_reading_a_device_scalar": lambda: nested_body_reading_a_device_scalar(in_condition=True),
     "kernel_range_a_kernel_writes_first": lambda: kernel_range_read_from_an_array(written_by_a_kernel=True),
+    # Reproducer (never remove): the condition of a loop kept reading the value from before the loop (#2553)
+    "loop_until_a_sum_is_small": loop_until_a_sum_is_small,
 }
 
 

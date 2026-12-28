@@ -5,7 +5,7 @@ import dace
 from dace import InterstateEdge, Memlet, SDFGState, nodes
 from dace.libraries.blas.nodes.dot import Dot
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 
 N = dace.symbol("N")
 
@@ -369,5 +369,29 @@ def nested_body_reading_a_device_scalar(in_condition: bool) -> dace.SDFG:
     call = state.add_nested_sdfg(body, {"e"}, {"B"}, symbol_mapping={"N": "N"})
     state.add_edge(bound, None, call, "e", Memlet("e[0]"))
     state.add_edge(call, "B", state.add_write("B"), None, Memlet("B[0:N]"))
+    sdfg.validate()
+    return sdfg
+
+
+def loop_until_a_sum_is_small() -> dace.SDFG:
+    """``total = 2; while total > 1: A = A / 2; total = sum(A)``, at most 20 times, both in kernels."""
+    sdfg = dace.SDFG("loop_until_a_sum_is_small")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_scalar("total", dace.float64, transient=True)
+    start = sdfg.add_state("start", is_start_block=True)
+    two = start.add_tasklet("two", [], ["o"], "o = 2")
+    start.add_edge(two, "o", start.add_write("total"), None, Memlet("total[0]"))
+    sdfg.add_symbol("k", dace.int64)
+    loop = LoopRegion("until_small", "total > 1 and k < 20")
+    sdfg.add_node(loop)
+    sdfg.add_edge(start, loop, InterstateEdge(assignments={"k": "0"}))
+    halve = loop.add_state("halve", is_start_block=True)
+    halve.add_mapped_tasklet(
+        "halve", {"i": "0:N"}, {"a": Memlet("A[i]")}, "o = a / 2", {"o": Memlet("A[i]")}, external_edges=True
+    )
+    add_up = loop.add_state_after(halve, "add_up", assignments={"k": "k + 1"})
+    reduce = add_up.add_reduce("lambda x, y: x + y", None, 0)
+    add_up.add_edge(add_up.add_read("A"), None, reduce, None, Memlet("A[0:N]"))
+    add_up.add_edge(reduce, None, add_up.add_write("total"), None, Memlet("total[0]"))
     sdfg.validate()
     return sdfg
