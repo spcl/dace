@@ -461,6 +461,7 @@ def build_guard_states(
     rows: symbolic.SymbolicType = 1,
     derive_domain: bool = True,
     lowest: symbolic.SymbolicType = 0,
+    reach: symbolic.SymbolicType = 0,
 ) -> tuple[SDFGState, SDFGState | None, str, str]:
     """Build (but do not splice) the guard states: check, [trap].
 
@@ -490,6 +491,7 @@ def build_guard_states(
     :param derive_domain: ``False`` when the scatter names the array in a nested SDFG: the targets ``sdfg`` itself scatters
         into through ``idx_name`` do not bound what that scatter reads, so the check sizes its buffer at run time.
     :param lowest: The smallest value counted (:func:`scatter_index_window`), where ``derive_domain`` does not derive it.
+    :param reach: The check's ``reach`` (:func:`scatter_index_reach`), where ``derive_domain`` does not derive it.
     :param rows: Consecutive rows of ``idx_name`` checked each alone (``ScatterConflictCheck.rows``).
     :returns: ``(check_state, trap_state, count_name, trap_sym)``.
     """
@@ -510,6 +512,8 @@ def build_guard_states(
     # walks the enclosing CFG (via ``guard_values`` / dominators), which queries ``region.start_block``.
     if domain is None and derive_domain:
         lowest, domain = scatter_index_window(sdfg, idx_name)
+        if domain is None:
+            reach = scatter_index_reach(sdfg, idx_name)
 
     # Preserve ``region.start_block`` while the new guard states are detached: adding an unconnected
     # state creates a second zero-in-degree block, making ``region.start_block`` ambiguous unless pinned.
@@ -520,7 +524,9 @@ def build_guard_states(
         check_state = region.add_state(f"_scatter_guard_check_{idx_name}", is_start_block=True)
     idx_read = check_state.add_read(idx_name)
     count_write = check_state.add_write(count_name)
-    check_node = ScatterConflictCheck(f"conflict_check_{idx_name}", rows=rows, exact=emit_trap, lowest=lowest)
+    check_node = ScatterConflictCheck(
+        f"conflict_check_{idx_name}", rows=rows, exact=emit_trap, lowest=lowest, reach=reach
+    )
     check_state.add_node(check_node)
     check_state.add_edge(
         idx_read,
@@ -550,13 +556,26 @@ def build_guard_states(
     return check_state, trap_state, count_name, trap_sym
 
 
-def insert_row_injective_guard(sdfg: SDFG, source: str) -> str:
+def insert_row_injective_guard(
+    sdfg: SDFG, source: str, lowest: symbolic.SymbolicType = 0, reach: symbolic.SymbolicType = 0
+) -> str:
     """Check once, at ``sdfg``'s entry, that each row of the two-dimensional integer input ``source``, which nothing
     writes, holds pairwise distinct entries (``DISTINCT`` by row): one ``ScatterConflictCheck`` per row, O(rows * cols)
     in all. A scatter through a whole copy of any one row is then conflict-free. Returns the symbol counting the rows
-    that hold a value twice, bound on the guard's exit; a second call for ``source`` returns the same symbol."""
+    that hold a value twice, bound on the guard's exit; a second call for ``source`` returns the same symbol.
+
+    :param lowest: The smallest entry that can be a slot (:func:`scatter_index_window` of the copies scattered
+        through). Entries below it are not counted.
+    :param reach: The largest extent a copy subscripts (:func:`scatter_index_reach`), 0 if unknown.
+    """
     total = f"__row_guard_dups_{source}"
     if total in sdfg.symbols:
+        for region in sdfg.all_control_flow_regions():
+            if region.label == f"_row_guard_{source}":
+                for node, _ in region.all_nodes_recursive():
+                    if isinstance(node, ScatterConflictCheck):
+                        node.lowest = sympy.Min(node.lowest, lowest)
+                        node.reach = 0 if 0 in (node.reach, reach) else sympy.Max(node.reach, reach)
         return total
     rows, cols = sdfg.arrays[source].shape
     row = f"__row_guard_r_{source}"
@@ -570,7 +589,15 @@ def insert_row_injective_guard(sdfg: SDFG, source: str) -> str:
     sdfg.add_symbol(total, dtypes.int64)
     window = ScatterIndexSlice(dim=1, offset="0", extent=str(cols), stride="1", fixed={0: row})
     check, no_trap, count, flag = build_guard_states(
-        sdfg, source, emit_trap=False, index_slice=window, region=loop, domain=domain, derive_domain=False
+        sdfg,
+        source,
+        emit_trap=False,
+        index_slice=window,
+        region=loop,
+        domain=domain,
+        derive_domain=False,
+        lowest=lowest,
+        reach=reach,
     )
     found = loop.add_state(f"_row_guard_found_{source}")
     summed = loop.add_state(f"_row_guard_sum_{source}")
@@ -625,6 +652,21 @@ def scatter_index_window(sdfg: SDFG, idx_name: str) -> tuple[symbolic.SymbolicTy
 def scatter_index_domain(sdfg: SDFG, idx_name: str) -> symbolic.SymbolicType | None:
     """The ``capacity`` of :func:`scatter_index_window`: the length of the check's tag array, or ``None``."""
     return scatter_index_window(sdfg, idx_name)[1]
+
+
+def scatter_index_reach(sdfg: SDFG, idx_name: str) -> symbolic.SymbolicType:
+    """The largest extent a value of ``idx_name`` subscripts in the scatters of ``sdfg``, or 0 where one is unknown
+    here (``ScatterConflictCheck.reach``)."""
+    # Local import: ``guarded_scatter`` imports this module at load time
+    from dace.transformation.passes.parallelization.contracts.guarded_scatter import scatter_slot_uses
+
+    extents = []
+    for nested in sdfg.all_sdfgs_recursive():
+        uses = scatter_slot_uses(nested, idx_name)
+        if uses and nested is not sdfg:
+            return 0
+        extents += [extent for _, _, extent in uses]
+    return 0 if not extents or None in extents else sympy.Max(*extents)
 
 
 def value_window(

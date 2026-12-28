@@ -127,7 +127,7 @@ def _owner(
 
 
 def tagcount_call(
-    n: str, src: str, omp: bool, owner: tuple[str, str] | None, rows: str = "1", lowest: str = "0"
+    n: str, src: str, omp: bool, owner: tuple[str, str] | None, rows: str = "1", lowest: str = "0", reach: str = "0"
 ) -> str:
     """C++ calling :cpp:func:`dace::detect_collision` (``dace/runtime/include/dace/detect.h``).
 
@@ -138,7 +138,8 @@ def tagcount_call(
     ``owner`` is ``(connector, capacity)`` for the caller-provided tag array, which must span the
     scattered array's domain. Without one the runtime sizes its own buffer from ``max(idx)``, which
     costs an extra reduction pass per call (the buffer is kept per thread, grown only with
-    ``max(idx)``). ``omp`` toggles the parallel form. ``lowest`` is the node's, passed where it is not 0.
+    ``max(idx)``). ``omp`` toggles the parallel form. ``lowest`` and ``reach`` are the node's, passed where they are
+    not 0 (``reach`` only to the self-sizing check).
     """
     par = "true" if omp else "false"
     if rows != "1":
@@ -146,6 +147,8 @@ def tagcount_call(
         return f"{OUTPUT_CONNECTOR_NAME} = dace::detect_collision({src}, ({n}), ({rows}), {tag}, ({cap}), {par});\n"
     from_value = "" if lowest == "0" else f", ({lowest})"
     if owner is None:
+        if (lowest, reach) != ("0", "0"):
+            from_value = f", ({lowest}), ({reach})"
         call = f"dace::detect_collision({src}, ({n}), {par}{from_value})"
     else:
         tag, cap = owner
@@ -179,21 +182,23 @@ def index_loop(
     return loop
 
 
-def sized_tags(nsdfg: dace.SDFG, i: str, n: str, lowest: str = "0") -> list:
+def sized_tags(nsdfg: dace.SDFG, i: str, n: str, lowest: str = "0", bounded: bool = False) -> list:
     """Blocks that size a tag array from ``max(idx)`` as the runtime does, ending on the edge that binds it. With a
-    ``lowest`` other than 0 they also find the smallest value counted, into ``bottom``."""
+    ``lowest`` other than 0, or ``bounded``, they also find the smallest value counted, into ``bottom``."""
     nsdfg.add_scalar("top", dtypes.int64, transient=True)
     nsdfg.add_symbol(CAPACITY, dtypes.int64)
     nsdfg.add_array(OWN_TAGS, [CAPACITY], dtypes.int64, transient=True)
-    start = tasklet_state(nsdfg, "top_start", "m = 0", {}, {"m": Memlet("top[0]")})
+    # Bounded, the span is that of the values counted alone: the largest starts at ``lowest``, the smallest at it
+    start = tasklet_state(nsdfg, "top_start", f"m = {lowest if bounded else 0}", {}, {"m": Memlet("top[0]")})
     sweep = index_loop(
         "top_sweep", i, n, "v = x\nm = v if v > t else t", {"t": Memlet("top[0]")}, {"m": Memlet("top[0]")}, nsdfg
     )
-    if lowest == "0":
+    if lowest == "0" and not bounded:
         return [start, sweep]
     nsdfg.add_scalar("bottom", dtypes.int64, transient=True)
     nsdfg.add_symbol(LOWEST_SEEN, dtypes.int64)
-    low_start = tasklet_state(nsdfg, "bottom_start", "m = 0", {}, {"m": Memlet("bottom[0]")})
+    reads = {"t": Memlet("top[0]")} if bounded else {}
+    low_start = tasklet_state(nsdfg, "bottom_start", "m = t" if bounded else "m = 0", reads, {"m": Memlet("bottom[0]")})
     low = index_loop(
         "bottom_sweep",
         i,
@@ -249,13 +254,26 @@ class ExpandPure(ExpandTransformation):
             chain(nsdfg, [clear, pairs_loop(nsdfg, i, j, n), done])
             return nsdfg
         lowest = symbolic.symstr(node.lowest)
-        blocks = [] if SCRATCH_CONNECTOR_NAME in edges else sized_tags(nsdfg, i, n, lowest)
+        reach = symbolic.symstr(node.reach)
+        bounded = reach != "0" and SCRATCH_CONNECTOR_NAME not in edges and node.rows == 1
+        blocks = [] if SCRATCH_CONNECTOR_NAME in edges else sized_tags(nsdfg, i, n, lowest, bounded)
         # The value tag 0 stands for, and the assignments that size a tag array of the check's own
         first = lowest
         sizes = {CAPACITY: "top + 1"}
-        if blocks and lowest != "0":
+        if blocks and (lowest != "0" or bounded):
             first = LOWEST_SEEN
             sizes = {CAPACITY: "top - bottom + 1", LOWEST_SEEN: "bottom"}
+        if bounded:
+            # Too wide a span: flag it at once and tag within the bound alone
+            most = f"2 * (({n}) + ({reach}))"
+            sizes[CAPACITY] = f"Max(1, Min(top - bottom + 1, {most}))"
+            clear = tasklet_state(
+                nsdfg,
+                "clear_bounded",
+                f"f = 1 if t - b + 1 > {most} else 0",
+                {"t": Memlet("top[0]"), "b": Memlet("bottom[0]")},
+                {"f": Memlet("flag[0]")},
+            )
         value = "v = x" if first == "0" else f"v = x - ({first})"
         tags = SCRATCH_CONNECTOR_NAME if SCRATCH_CONNECTOR_NAME in edges else OWN_TAGS
         capacity = symbolic.symstr(nsdfg.arrays[tags].total_size)
@@ -336,7 +354,13 @@ class ExpandCPU(ExpandTransformation):
             and not libnode_is_sequential(node, state, sdfg)
         )
         body = tagcount_call(
-            n, INPUT_CONNECTOR_NAME, omp=omp, owner=owner, rows=sym2cpp(node.rows), lowest=sym2cpp(node.lowest)
+            n,
+            INPUT_CONNECTOR_NAME,
+            omp=omp,
+            owner=owner,
+            rows=sym2cpp(node.rows),
+            lowest=sym2cpp(node.lowest),
+            reach=sym2cpp(node.reach),
         )
         return nodes.Tasklet(
             node.name,
@@ -479,6 +503,12 @@ class ScatterConflictCheck(nodes.LibraryNode):
         "array's length when one is wired. Not with ``rows``.",
     )
 
+    reach = properties.SymbolicProperty(
+        default=0,
+        desc="The extent the scatter's slots lie in, 0 if unknown. Without a wired tag array the host check reports a "
+        "conflict, allocating nothing, where the counted values span more than ``2 * (n + reach)``.",
+    )
+
     exact = properties.Property(
         dtype=bool,
         default=False,
@@ -493,11 +523,13 @@ class ScatterConflictCheck(nodes.LibraryNode):
         rows: symbolic.SymbolicType = 1,
         exact: bool = False,
         lowest: symbolic.SymbolicType = 0,
+        reach: symbolic.SymbolicType = 0,
         **kwargs,
     ):
         super().__init__(name, *args, inputs={INPUT_CONNECTOR_NAME}, outputs={OUTPUT_CONNECTOR_NAME}, **kwargs)
         self.rows = rows
         self.lowest = lowest
+        self.reach = reach
         self.exact = exact
 
     def validate(self, sdfg: dace.SDFG, state: dace.SDFGState):

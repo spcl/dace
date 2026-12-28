@@ -878,27 +878,31 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "    }\n"
     "    return c;\n"
     "}\n"
-    "// The same check sizing its own tag buffer over the values from `lowest` on and from 0, kept per\n"
+    "// The same check sizing its own tag buffer over the span of the values from `lowest` on, kept per\n"
     "// thread and grown only when that span grows, so a check inside a loop allocates nothing after its first call. A failed\n"
     "// growth reports a collision, which is the answer that is never unsafe: the guard then takes\n"
-    "// its sequential path instead of parallelizing a scatter nothing proved conflict-free.\n"
+    "// its sequential path instead of parallelizing a scatter nothing proved conflict-free. So does a\n"
+    "// span over 2 * (n + reach), `reach` being the scattered array's extent (0: unknown): no slots are that far apart.\n"
     "template <typename T>\n"
-    "static inline int64_t detect_collision(const T *idx, int64_t n, bool parallel, int64_t lowest = 0) {\n"
+    "static inline int64_t detect_collision(const T *idx, int64_t n, bool parallel, int64_t lowest = 0,\n"
+    "                                       int64_t reach = 0) {\n"
     "#ifdef _OPENMP\n"
     "    if (parallel && omp_get_max_threads() == 1) return 1;  // one thread: in order is correct, skip the check\n"
     "#else\n"
     "    if (parallel) return 1;\n"
     "#endif\n"
-    "    int64_t mn = 0;\n"
-    "    int64_t mx = 0;\n"
+    "    int64_t mn = INT64_MAX;\n"
+    "    int64_t mx = INT64_MIN;\n"
     "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(min : mn) reduction(max : mx)\n"
     "    for (int64_t i = 0; i < n; ++i) {\n"
     "        const int64_t v = idx[i];\n"
     "        mn = v >= lowest && v < mn ? v : mn;\n"
-    "        mx = v > mx ? v : mx;\n"
+    "        mx = v >= lowest && v > mx ? v : mx;\n"
     "    }\n"
+    "    if (mx < mn) return 0;  // no value is a slot\n"
     "    const int64_t span = mx - mn + 1;\n"
     "    if (span <= 0 || span > INT64_MAX / 8) return 1;\n"
+    "    if (reach > 0 && span / 2 > n + reach) return 1;\n"
     "    static thread_local int64_t *owner = nullptr;\n"
     "    static thread_local int64_t owner_size = 0;\n"
     "    if (owner_size < span) {\n"
@@ -3646,17 +3650,19 @@ def c_detect_collision_sized_definition(name: str, index: str, tagged: str, coun
     """
     if counted_from:
         sweep = (
-            "    long long mn = 0;",
-            "    long long mx = 0;",
+            "    long long mn = INT64_MAX;",
+            "    long long mx = INT64_MIN;",
             "    #pragma omp parallel for simd if (parallel : parallel && n >= 16384) reduction(min : mn) "
             "reduction(max : mx)",
             "    for (long long i = 0; i < n; ++i) {",
             "        const long long v = (long long)idx[i];",
             "        mn = v >= lowest && v < mn ? v : mn;",
-            "        mx = v > mx ? v : mx;",
+            "        mx = v >= lowest && v > mx ? v : mx;",
             "    }",
+            "    if (mx < mn) return 0;",
             "    const long long span = mx - mn + 1;",
             "    if (span <= 0 || span > INT64_MAX / 8) return 1;",
+            "    if (reach > 0 && span / 2 > n + reach) return 1;",
         )
     else:
         sweep = (
@@ -3672,7 +3678,7 @@ def c_detect_collision_sized_definition(name: str, index: str, tagged: str, coun
         (
             *OPENMP_HEADER,
             "static inline long long %s(const %s *idx, long long n, bool parallel%s) {"
-            % (name, C_SCALAR_SPELLINGS[index], ", long long lowest" if counted_from else ""),
+            % (name, C_SCALAR_SPELLINGS[index], ", long long lowest, long long reach" if counted_from else ""),
             *COLLISION_SERIAL_EXIT,
             *sweep,
             "    static _Thread_local int64_t *owner = NULL;",
@@ -6067,7 +6073,7 @@ def c_detect_collision(code: str, site: NativeSite | None) -> str:
             )
         elif arguments[2:3] in (("true",), ("false",)):
             name = "cpf_detect_collision_sized_%s%s" % (
-                "from_" if len(arguments) == 4 else "",
+                "from_" if len(arguments) > 3 else "",
                 c_native_array_dtype(arguments[0], site, "detect_collision"),
             )
         else:
