@@ -478,13 +478,30 @@ def demoted_guards(sdfg: SDFG, block: ConditionalBlock, tested: set[str]) -> dic
     }
 
 
+def element_reads(state: SDFGState) -> OrderedSet[tuple[str, str]]:
+    """``(container, subset)`` of what the access nodes of ``state`` read."""
+    return OrderedSet(
+        (edge.src.data, str(read_subset(edge, state)))
+        for edge in state.edges()
+        if isinstance(edge.src, nodes.AccessNode) and not edge.data.is_empty()
+    )
+
+
 def stores_safe_unguarded(sdfg: SDFG, block: ConditionalBlock, arms: list[ChainArm]) -> bool:
-    """Whether every chain arm may run unguarded: no integer division, symbol-only conditions, guarded reads in bounds."""
+    """Whether every chain arm may run unguarded: no integer division, symbol-only conditions, and every read either
+    in bounds or made anyway (to evaluate a condition, or by all arms of a chain with an else)."""
     tested = {str(symbol) for cond, state in arms if cond is not None for symbol in cond.get_free_symbols()}
     # Fresh loop-written guard scalars are safe; only remaining containers refuse.
     demoted = demoted_guards(sdfg, block, tested)
     if (tested & set(sdfg.arrays)) - set(demoted):
         return False
+    made: set[tuple[str, str]] = set()
+    if demoted:
+        for state in iteration_region(sdfg, block).all_control_flow_blocks():
+            if isinstance(state, SDFGState) and any(block_writes(state, name) for name in demoted):
+                made |= element_reads(state)
+    if arms[-1][0] is None:
+        made |= set.intersection(*(set(element_reads(state)) for cond, state in arms))
     facts: symbolic.Facts | None = None
     for cond, state in arms:
         if any(isinstance(node, nodes.Tasklet) and integer_division(state, node) for node in state.nodes()):
@@ -493,7 +510,7 @@ def stores_safe_unguarded(sdfg: SDFG, block: ConditionalBlock, arms: list[ChainA
             if not isinstance(edge.src, nodes.AccessNode) or edge.data.is_empty():
                 continue
             subset = read_subset(edge, state)
-            if not {str(symbol) for symbol in subset.free_symbols} & tested:
+            if (edge.src.data, str(subset)) in made:
                 continue
             if facts is None:
                 facts = SymbolResolver().facts_at(block)
