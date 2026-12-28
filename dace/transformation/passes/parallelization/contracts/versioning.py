@@ -1866,6 +1866,7 @@ class Schedule(NamedTuple):
     indptr: str  # R: the CSR row pointers of the dependence pattern
     indices: str  # J: its column indices
     target: str  # W: written at the row, read at the row's columns
+    own_read: bool  # the row reads its own element, so a row listed twice is not the same write twice
 
 
 def subscript(expr: Any) -> tuple[str, Any] | None:
@@ -1893,6 +1894,7 @@ class LevelLoop:
         self.bindings, assigned = array_facts.loop_bindings(loop)
         # A name assigned twice has no one value: leave it out, so expressions naming it do not resolve
         self.bindings = {k: v for k, v in self.bindings.items() if assigned[k] == 1}
+        self.own_read = False
 
     def segment(self) -> tuple[str, str] | None:
         """``(P, Q)`` when the loop runs over ``[P[e], P[e + 1])`` with unit step and binds a row ``Q[var]``."""
@@ -2037,6 +2039,7 @@ class LevelLoop:
         kind = None if index is None else self.classify(index, iterators, order)
         if kind is None:
             return None
+        self.own_read |= kind == "own"
         return OrderedSet() if kind == "own" else OrderedSet([kind])
 
     def prove(self, target: str) -> Schedule | None:
@@ -2052,7 +2055,7 @@ class LevelLoop:
         sdfg = self.loop.sdfg
         if target in named or any(n not in sdfg.arrays or len(sdfg.arrays[n].shape) != 1 for n in named):
             return None
-        return Schedule(levels, order, indptr, indices, target)
+        return Schedule(levels, order, indptr, indices, target, self.own_read)
 
 
 def level_declared(loop: LoopRegion, schedule: Schedule, resolver: SymbolResolver) -> bool:
@@ -2207,8 +2210,13 @@ def add_level_check(
         bind = assign.add_state("bind", is_start_block=True)
         mark = assign.add_state("mark")
         assign.add_edge(bind, mark, InterstateEdge(assignments={row: f"{order}[{t}]"}))
-        compute(mark, "lvl_mark", "__out = __lv", {"__lv": f"{owner}[{t}]"}, {"__out": f"{level}[{inside(row)}]"})
-        # A row in two levels disagrees on one position; a duplicate in one level is idempotent.
+        code, writes = "__out = __lv", {"__out": f"{level}[{inside(row)}]"}
+        # A row in two levels disagrees on one position. Twice in one level it is the same write twice, unless the row
+        # reads its own element: then each row also keeps its position
+        at = array(rows) if schedule.own_read else None
+        if at is not None:
+            code, writes["__at"] = f"{code}\n__at = {t}", f"{at}[{inside(row)}]"
+        compute(mark, "lvl_mark", code, {"__lv": f"{owner}[{t}]"}, writes)
         t, r, k, col = fresh("__lvl_t"), fresh("__lvl_r"), fresh("__lvl_k"), fresh("__lvl_col")
         depend = counted(validate, "lvl_check_depend", t, first, last)
         bind = depend.add_state("bind", is_start_block=True)
@@ -2218,8 +2226,11 @@ def add_level_check(
             once,
             "lvl_once",
             bad,
-            f"{r} < 0 or {r} >= {rows} or __got != __own",
-            {"__got": f"{level}[{inside(r)}]", "__own": f"{owner}[{t}]"},
+            f"{r} < 0 or {r} >= {rows} or __got != {'__own' if at is None else t}",
+            {
+                "__got": f"{level if at is None else at}[{inside(r)}]",
+                **({"__own": f"{owner}[{t}]"} if at is None else {}),
+            },
         )
         entry, nonzeros = bound_loop(depend, "lvl_check_nonzeros", k, indptr, inside(r))
         depend.add_edge(once, entry, InterstateEdge())
