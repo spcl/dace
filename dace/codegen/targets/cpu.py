@@ -1252,10 +1252,6 @@ class CPUCodeGen(TargetCodeGenerator):
                 not isinstance(dst_node, nodes.AccessNode) and not isinstance(dst_node, nodes.CodeNode)
             ):
                 continue
-            # A GPU stream handle moves no data
-            if is_gpu_stream_access(dst_node, state):
-                continue
-
             # Skip array->code (will be handled as a tasklet input)
             if isinstance(node, nodes.AccessNode) and isinstance(v, nodes.CodeNode):
                 continue
@@ -2584,11 +2580,6 @@ class CPUCodeGen(TargetCodeGenerator):
         isvar = data.Scalar(dtype)
         callsite_stream.write(f"{isvar.as_arg(with_types=True, name=name)};\n", sdfg)
         self._frame.dispatcher.defined_vars.add(name, DefinedType.Scalar, dtype.ctype)
-
-
-def is_gpu_stream_access(node: nodes.Node, state: SDFGState) -> bool:
-    """An access node of a ``gpuStream_t`` array: it assigns streams to kernels and moves no data."""
-    return isinstance(node, nodes.AccessNode) and node.desc(state).dtype == dtypes.gpuStream_t
 
 
 def tasklet_instrumentation(node: nodes.Tasklet, state: SDFGState) -> dtypes.InstrumentationType:

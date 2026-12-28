@@ -33,7 +33,6 @@ from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
     dynamic_map_input_args,
     dynamic_shared_memory_request,
     gpu_runtime_code,
-    gpu_scope_maps_recursive,
     location_condition,
     location_index_exprs,
     plan_shared_memory,
@@ -56,6 +55,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
+from dace.transformation import gpu_helpers
 from dace.transformation.passes import gpu_shared_memory
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
 from dace.transformation.passes.shared_memory_synchronization import DefaultSharedMemorySync
@@ -1137,9 +1137,9 @@ class KernelSpec:
         # Without a thread-block map, a kernel's own map spans the threads rather than the blocks
         self.per_thread: bool = not any(
             m.schedule == dtypes.ScheduleType.GPU_ThreadBlock
-            for m, _ in gpu_scope_maps_recursive(kernel_parent_state.scope_subgraph(kernel_map_entry))
+            for m, _ in gpu_helpers.gpu_scope_maps(kernel_parent_state.scope_subgraph(kernel_map_entry))
         )
-        self.chiplets: int = chiplet_count(kernel_map_entry, cudaCodeGen.backend, False, [])
+        self.chiplets: int = chiplet_count(kernel_map_entry, cudaCodeGen.backend)
         self.grid_dims, self.chiplet_chunk = distribute_over_chiplets(
             kernel_map_entry, list(self.grid_dims), self.chiplets
         )

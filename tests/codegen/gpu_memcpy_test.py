@@ -326,6 +326,9 @@ def test_gpu_shared_to_global_1D_accumulate():
     sdfg(A, B, N=size_N)
     assert cp.allclose(ref, B)
 
+    code = sdfg.generate_code()[1].clean_code  # Get GPU code (second file)
+    assert re.search("dace::SharedToGlobal1D<.+>::template Accum", code) is not None
+
 
 @pytest.mark.gpu
 def test_gpu_1d_copy():
