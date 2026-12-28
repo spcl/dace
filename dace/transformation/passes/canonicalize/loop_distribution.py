@@ -30,7 +30,7 @@ from dace.sdfg.state import (
     LoopRegion,
     SDFGState,
 )
-from dace.sdfg.utils import ValueEdge, data_in_edges, data_out_edges, value_edges
+from dace.sdfg.utils import ValueEdge, data_out_edges, value_edges
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import InlineMultistateSDFG
@@ -52,73 +52,11 @@ from dace.transformation.passes.canonicalize.induction_variable_substitution imp
     LoopCarriedRotationSubstitution,
 )
 from dace.transformation.passes.canonicalize.sift_statements_into_perfect_nest import sift_imperfect_nests
-from dace.transformation.passes.loop_fission import LoopFission, linear_blocks, per_iter_axes
+from dace.transformation.passes.loop_fission import LoopFission, linear_blocks
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
 from dace.transformation.passes.simplify import SimplifyPass
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
-
-#: The axes of a container not every access of which is per-iteration.
-UNALIGNED: frozenset[int] = frozenset()
-
-
-def interstate_reads(block: ControlFlowBlock) -> list[str]:
-    """Containers ``block`` reads through an interstate edge or a branch condition."""
-    if isinstance(block, SDFGState):
-        return []
-    arrays = block.sdfg.arrays
-    found: OrderedSet[str] = OrderedSet()
-    for edge in block.all_interstate_edges(recursive=True):
-        # Sorted: free_symbols is a set; hash order would make grouping non-deterministic.
-        found.update(sorted(name for name in edge.data.free_symbols if name in arrays))
-    for region in block.all_control_flow_regions(recursive=True):
-        if not isinstance(region, ConditionalBlock):
-            continue
-        for condition, branch in region.branches:
-            if condition is None:
-                continue
-            found.update(sorted(name for name in condition.get_free_symbols() if name in arrays))
-    return list(found)
-
-
-def rw_subsets(
-    block: ControlFlowBlock, loop_var: str | None
-) -> tuple[dict[str, frozenset[int]], dict[str, frozenset[int]]]:
-    """For every container ``block`` writes / reads, the axes ALL of its accesses index at ``loop_var`` itself
-    (:func:`~dace.transformation.passes.loop_fission.per_iter_axes`)."""
-    writes: dict[str, frozenset[int]] = {}
-    reads: dict[str, frozenset[int]] = {}
-
-    def narrow(found: dict[str, frozenset[int]], name: str, subset: Any) -> None:
-        axes = per_iter_axes(subset, loop_var)
-        found[name] = found[name] & axes if name in found else axes
-
-    states = [block] if isinstance(block, SDFGState) else list(block.states())
-    for st in states:
-        for n in st.nodes():
-            if not isinstance(n, nodes.AccessNode):
-                continue
-            # Ordering edges (empty memlets) move no data: neither a write nor a read
-            stores = data_in_edges(st, n)
-            loads = data_out_edges(st, n)
-            for e in stores:
-                narrow(writes, n.data, e.data.get_dst_subset(e, st))
-            for e in loads:
-                narrow(reads, n.data, e.data.get_src_subset(e, st))
-            if not stores and not loads:
-                reads.setdefault(n.data, UNALIGNED)
-    # Interstate reads are unaligned: forward splitting is legal only when both sides are per-iteration.
-    for name in interstate_reads(block):
-        reads[name] = UNALIGNED
-    # Symbols are never per-iteration: assigned symbols are written, used ones read, keeping dependent blocks fused.
-    if not isinstance(block, SDFGState):
-        for edge in block.all_interstate_edges(recursive=True):
-            writes.update(dict.fromkeys(edge.data.assignments, UNALIGNED))
-    for name in map(str, block.free_symbols):
-        if name not in block.sdfg.arrays:
-            reads[name] = UNALIGNED
-    return writes, reads
-
 
 #: Safety bound on fixpoint rounds; stops early once a round changes nothing.
 MAX_ROUNDS = 8
