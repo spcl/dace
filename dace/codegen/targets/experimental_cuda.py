@@ -836,7 +836,8 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
         self._frame.generate_state(sdfg, cfg, state, function_stream, callsite_stream)
 
-        # Emit cudaFree for pooled transients whose lifetime ends in this state.
+        # Release the pooled transients whose lifetime ends in this state. Their kernels may still be running, which a
+        # plain free does not wait for in pool memory, so the release is queued on the stream of the array's user.
         if not self._in_device_code:
             handled_keys: OrderedSet[tuple[SDFG, str]] = OrderedSet()
             backend = self.backend
@@ -850,8 +851,15 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
                 if isinstance(data_descriptor, dt.Array) and data_descriptor.start_offset != 0:
                     ptrname = f"({ptrname} - {sym2cpp(data_descriptor.start_offset)})"
 
-                callsite_stream.write(f"DACE_GPU_CHECK({backend}Free({ptrname}));\n", pool_sdfg)
-                callsite_stream.write(generate_sync_debug_call())
+                # The release state has no access node when the array lives until the end of its SDFG (a loop uses
+                # it); an array without any is never allocated
+                users = [n for n in state.data_nodes() if n.data == name] or [
+                    n for s in pool_sdfg.states() for n in s.data_nodes() if n.data == name
+                ]
+                if users:
+                    gpu_stream = assigned_stream_expr(users[-1])
+                    callsite_stream.write(f"DACE_GPU_CHECK({backend}FreeAsync({ptrname}, {gpu_stream}));\n", pool_sdfg)
+                    callsite_stream.write(generate_sync_debug_call())
 
                 handled_keys.add((pool_sdfg, name))
 

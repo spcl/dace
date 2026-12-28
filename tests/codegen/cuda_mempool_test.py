@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 import re
 
@@ -283,6 +283,17 @@ def test_pooled_array_is_freed_once(lifetime, implementation):
         assert frees[0] < launch, "the global pooled array is released only after a state that no longer uses it"
     else:
         assert frees[0] > code.index("__dace_exit_"), "a persistent pooled array is released before exit"
+
+
+def test_early_release_is_queued_on_the_stream():
+    """A pooled array is released while the kernels that use it may still run, which only a release on their stream
+    waits for."""
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        sdfg = pooled_through_two_states(dace.AllocationLifetime.Global)
+        code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    backend = common.get_gpu_backend()
+    assert not re.search(rf"{backend}Free\(tmp\)", code), code
+    assert count_frees_on_stream_zero(code, "tmp") == 1, code
 
 
 @pytest.mark.gpu
