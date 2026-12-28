@@ -208,6 +208,32 @@ def test_kernel_parameter_of_a_nested_program_long_array(implementation, lifetim
     assert re.search(rf"\* (__restrict__ )?{name}\b", parameters), parameters
 
 
+# Reproducer (never remove): a zeroed GPU array was zeroed on the default stream, unordered with its kernels (#2259 review, F11)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_zeroing_is_queued_on_the_stream_of_the_kernels(implementation):
+    sdfg = dace.SDFG(f"zeroed_{implementation}")
+    sdfg.add_array("A", [16], dace.float64, storage=StorageType.GPU_Global)
+    sdfg.add_transient("tmp", [16], dace.float64, storage=StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "add",
+        {"i": "0:16"},
+        {"a": dace.Memlet("A[i]")},
+        "t = a",
+        {"t": dace.Memlet("tmp[i]", wcr="lambda x, y: x + y")},
+        schedule=ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    tmp = next(n for n in state.data_nodes() if n.data == "tmp")
+    tmp.setzero = True
+    state.add_nedge(tmp, state.add_write("A"), dace.Memlet("A[0:16]"))
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        host, _, _ = _generate(sdfg)
+    # The old generator runs the kernels of a single component on the default stream, the new one on stream 0
+    stream = "nullptr" if implementation == "old" else r"__state->gpu_context->streams\[0\]"
+    assert re.search(rf"cudaMemsetAsync\((__state->__0_)?tmp, 0, [^;]*, {stream}\)\);", host), host
+
+
 if __name__ == "__main__":
     for lifetime_name in LIFETIMES:
         test_kernel_memory_stays_in_kernel(lifetime_name, StorageType.Register)
@@ -222,3 +248,5 @@ if __name__ == "__main__":
         ("old", "new"), (AllocationLifetime.Global, AllocationLifetime.Persistent)
     ):
         test_kernel_parameter_of_a_nested_program_long_array(generator, lasting)
+    for generator in ("old", "new"):
+        test_zeroing_is_queued_on_the_stream_of_the_kernels(generator)
