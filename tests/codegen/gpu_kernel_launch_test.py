@@ -139,7 +139,25 @@ def test_a_kernel_with_a_grid_barrier_launches_cooperatively(scope, launch):
     assert re.search(rf"(cuda|hip){launch}\(", device), device
 
 
+# Reproducer (never remove): a tasklet of block 0 also ran in the first block of every other row (second #2259 review, 17)
+def test_a_tasklet_of_one_block_counts_the_blocks_of_the_whole_grid():
+    sdfg = dace.SDFG("one_block")
+    sdfg.add_array("A", [1], dace.int32, storage=GLOBAL)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("blocks", {"y": "0:4", "x": "0:4"}, schedule=dtypes.ScheduleType.GPU_Device)
+    block, block_exit = state.add_map("threads", {"t": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    tasklet = state.add_tasklet("write", {}, {"o"}, "o = 1", location={"gpu_block": 0, "gpu_thread": 0})
+    state.add_nedge(entry, block, dace.Memlet())
+    state.add_nedge(block, tasklet, dace.Memlet())
+    state.add_memlet_path(
+        tasklet, block_exit, exit_node, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[0]")
+    )
+    _, device = generated(sdfg, "new")
+    assert "if ((blockIdx.x + gridDim.x * blockIdx.y) == 0)" in device, device
+
+
 if __name__ == "__main__":
+    test_a_tasklet_of_one_block_counts_the_blocks_of_the_whole_grid()
     test_a_range_connector_is_defined_where_the_range_is_evaluated()
     for name in ("limit", "bounds"):
         test_a_range_element_in_device_memory_is_copied_to_the_host(name)

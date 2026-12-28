@@ -691,9 +691,10 @@ class NewGPUCodeGen(TargetCodeGenerator):
     ):
 
         tasklet: nodes.Tasklet = node
+        kernel_spec = self._current_kernel_spec
         with ScopeManager(cfg, dfg, state_id, callsite_stream) as scope_manager:
             # ``location`` guards run the tasklet on a specific slice of threads/warps/blocks.
-            for name, index_expr in location_index_exprs(self._current_kernel_spec.block_dims):
+            for name, index_expr in location_index_exprs(kernel_spec.grid_dims, kernel_spec.block_dims):
                 if name in tasklet.location:
                     scope_manager.open(condition=location_condition(name, index_expr, tasklet.location[name]))
 
