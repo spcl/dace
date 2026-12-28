@@ -25,6 +25,7 @@
 #include "alloc.h"
 #include "stream.h"
 #include "exception.h"
+#include "python_arrays.h"
 #include "os.h"
 #include "perf/reporting.h"
 #include "comm.h"

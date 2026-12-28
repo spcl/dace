@@ -1076,6 +1076,45 @@ def ptrtocupy(ptr, inner_ctype, shape):
     return cp.ndarray(shape=shape, dtype=inner_ctype, memptr=cp.cuda.MemoryPointer(umem, 0))
 
 
+class MemoryOwners(dict):
+    """
+    Maps pointers in the arguments of a program to the original Python objects and their descriptors, and finds out which
+    Python object owns the memory at an address. This is an argument, or an array of the program whose memory belongs to
+    Python (see :mod:`dace.codegen.python_arrays`).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._allocated: dict[int, numpy.ndarray] = {}  #: The arrays that currently exist in the program
+
+    def allocate(self, size: int, alignment: int = 64) -> int:
+        """Allocates memory for the program, and returns its address."""
+        memory = numpy.empty(max(size, 1) + alignment, dtype=numpy.uint8)
+        address = memory.ctypes.data
+        offset = -address % alignment
+        self._allocated[address + offset] = memory[offset : offset + max(size, 1)]
+        return address + offset
+
+    def release(self, address: int) -> None:
+        """Informs that the program does not use memory anymore. It is freed when no other object refers to it."""
+        del self._allocated[address]
+
+    def owner_of(self, address: int) -> object | None:
+        """Returns the object that owns the memory at an address, or None if the program owns it."""
+        if address in self._allocated:
+            return self._allocated[address]
+        arguments = [value for value, _ in list(self.values()) if isinstance(value, numpy.ndarray)]
+        for array in (*list(self._allocated.values()), *arguments):  # Copies, as other threads can allocate memory
+            extents = [(size - 1) * stride for size, stride in zip(array.shape, array.strides)]
+            offset = address - array.ctypes.data
+            if (
+                array.size
+                and sum(min(0, e) for e in extents) <= offset < sum(max(0, e) for e in extents) + array.itemsize
+            ):
+                return array
+        return None
+
+
 class _PyObjectOutParameter:
     """
     A length-1 assignable view over a ``PyObject*`` callback out-parameter
@@ -1225,6 +1264,8 @@ class callback(typeclass):
         :param other_arguments: The values of the arguments and symbols of the calling program.
         :param refs: An optional list that keeps returned objects alive.
         :param argument_to_pyobject: An optional mapping from pointers to the original objects of the program arguments.
+                                     If it is a :class:`MemoryOwners` object, the arrays that the function receives keep
+                                     their memory alive.
         :param errors: An optional list that receives an exception raised by the function. Exceptions cannot pass
                        through generated code, so that the caller has to raise it after the program returns. As long
                        as the list is not empty, the function is not called and default values are returned instead.
@@ -1248,7 +1289,9 @@ class callback(typeclass):
                         return argument_to_pyobject[a][0]
             except TypeError:  # Unhashable type
                 pass
-            return data.make_reference_from_descriptor(arg, a, *args)
+            symbols = args[0] if args else None
+            owner = argument_to_pyobject.owner_of(a) if isinstance(argument_to_pyobject, MemoryOwners) else None
+            return data.make_reference_from_descriptor(arg, a, symbols, owner)
 
         def _identity(a, *args):
             return a

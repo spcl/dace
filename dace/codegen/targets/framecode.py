@@ -4,6 +4,7 @@ import copy
 import pathlib
 import re
 import warnings
+from collections.abc import Collection
 from typing import Any
 
 import networkx as nx
@@ -75,7 +76,13 @@ class DaCeCodeGenerator:
     state machines, and uses a dispatcher to generate code for
     individual states based on the target."""
 
-    def __init__(self, sdfg: SDFG):
+    def __init__(self, sdfg: SDFG, python_arrays: Collection[tuple[SDFG, str]] = ()):
+        """
+        :param sdfg: The top-level SDFG to generate code for.
+        :param python_arrays: The SDFGs and names of the arrays whose memory belongs to Python (see
+                              :mod:`dace.codegen.python_arrays`).
+        """
+        self.python_arrays = python_arrays
         self._dispatcher = disp.TargetDispatcher(self)
         self._dispatcher.register_state_dispatcher(self)
         self._initcode = CodeIOStream()
@@ -320,6 +327,8 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
 
         if self._has_exceptions:
             self.statestruct.append("dace::ProgramException exception;")
+        if self.python_arrays:
+            self.statestruct.append("dace::PythonArrays python_arrays;")
 
         self.generate_fileheader(sdfg, global_stream, "frame")
 
@@ -380,6 +389,15 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
 DACE_EXPORTED const dace::ProgramException *__dace_get_exception({mangle_dace_state_struct_name(fname)} *__state)
 {{
     return &__state->exception;
+}}""",
+                sdfg,
+            )
+        if self.python_arrays:
+            callsite_stream.write(
+                f"""
+DACE_EXPORTED dace::PythonArrays *__dace_get_python_arrays({mangle_dace_state_struct_name(fname)} *__state)
+{{
+    return &__state->python_arrays;
 }}""",
                 sdfg,
             )
