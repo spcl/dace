@@ -11,6 +11,7 @@ from dace import memlet as mmlt
 from dace.codegen import compiler_family, cppunparse
 from dace.codegen import exceptions as cgx
 from dace.codegen.common import codeblock_to_cpp, sym2cpp, update_persistent_desc
+from dace.codegen.control_flow import EXCEPTION_OCCURRED
 from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator, make_absolute
@@ -33,6 +34,14 @@ from dace.sdfg.validation import validate_memlet_data
 
 if TYPE_CHECKING:
     from dace.codegen.targets.framecode import DaCeCodeGenerator
+
+
+#: Schedules of maps that are generated as C++ loops, whose iterations end with ``continue``
+_LOOP_SCHEDULES = (
+    dtypes.ScheduleType.Default,
+    dtypes.ScheduleType.Sequential,
+    dtypes.ScheduleType.CPU_Multicore,
+)
 
 
 def register_array_on_stack(sdfg: SDFG, nodedesc: data.Data, arrsize, lifetime, declared: bool) -> bool:
@@ -225,10 +234,36 @@ class CPUCodeGen(TargetCodeGenerator):
             raise
 
         gen(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
+        self._leave_iteration_on_exception(sdfg, cfg, state_id, node, function_stream, callsite_stream)
 
         # Mark node as "generated"
         self._generated_nodes.add(node)
         self._locals.clear_scope(self._ldepth + 1)
+
+    def _leave_iteration_on_exception(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        state_id: int,
+        node: nodes.Node,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ) -> None:
+        """
+        Skips the rest of a map iteration if a node in it raised an exception. Outside of maps, the program ends after
+        the state (see :func:`~dace.codegen.control_flow.control_flow_region_to_code`).
+        """
+        state = cfg.state(state_id)
+        if isinstance(node, nodes.MapExit):
+            if not self._frame.scope_may_raise(state, state.entry_node(node)):
+                return
+            entry = state.entry_node(state.entry_node(node))
+        elif self._frame.may_raise(sdfg, node):
+            entry = state.entry_node(node)
+        else:
+            return
+        if isinstance(entry, nodes.MapEntry) and entry.map.schedule in _LOOP_SCHEDULES:
+            self._frame.generate_iteration_exit(sdfg, cfg, entry, function_stream, callsite_stream)
 
     def _viewed_data_is_const(self, sdfg: SDFG, viewed_dnode: nodes.AccessNode) -> bool:
         """Whether the viewed data is already declared ``const``. It is allocated before the view,
@@ -1785,7 +1820,11 @@ class CPUCodeGen(TargetCodeGenerator):
             sdfg, cfg, dfg, state_id, node, function_stream, inner_stream, after_memlets_stream
         )
 
-        # Process outgoing memlets
+        # Process outgoing memlets. If a callback raises an exception, it has no results
+        outputs = {edge.data.data for edge in state_dfg.out_edges(node)} - {None, "__pystate"}
+        may_raise = bool(outputs) and self._frame.may_raise(sdfg, node)
+        if may_raise:
+            inner_stream.write(f"if (!{EXCEPTION_OCCURRED}) {{", cfg, state_id, node)
         codegen.process_out_memlets(
             sdfg,
             cfg,
@@ -1797,6 +1836,8 @@ class CPUCodeGen(TargetCodeGenerator):
             True,
             function_stream,
         )
+        if may_raise:
+            inner_stream.write("}", cfg, state_id, node)
 
         # Instrumentation: Post-tasklet
         if instr is not None:
@@ -2339,6 +2380,9 @@ class CPUCodeGen(TargetCodeGenerator):
                     state_id,
                     node,
                 )
+
+            if node.map.schedule in _LOOP_SCHEDULES and self._frame.scope_may_raise(state_dfg, node):
+                result.write(f"if ({EXCEPTION_OCCURRED}) continue;\n", cfg, state_id, node)
 
         callsite_stream.write(inner_stream.getvalue())
 

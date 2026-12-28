@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import itertools
 import pydoc
+import re
 import warnings
 from collections.abc import KeysView
 from copy import deepcopy as dcpy
@@ -657,6 +658,27 @@ class Tasklet(CodeNode):
                         if cname in sdfg.symbols or cname in sdfg.arrays:
                             return True
         return False
+
+    def calls_callback(self, sdfg) -> bool:
+        """
+        Returns True if this tasklet calls a Python function, or raises an exception (see :class:`dace.dtypes.callback`).
+        The program may end after such a tasklet.
+        """
+        callbacks = {name for name, stype in sdfg.symbols.items() if isinstance(stype, dtypes.callback)}
+        if not callbacks:
+            return False
+        if self.code.language == dtypes.Language.Python:
+            statements = self.code.code if isinstance(self.code.code, list) else [self.code.code]
+            called = {
+                n.func.id
+                for each in statements
+                if isinstance(each, ast.AST)
+                for n in ast.walk(each)
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+            }
+        else:
+            called = set(re.findall(r"\w+", self.code.as_string))
+        return not callbacks.isdisjoint(called)
 
     def infer_connector_types(self, sdfg, state):
         # If a MLIR tasklet, simply read out the types (it's explicit)

@@ -232,7 +232,13 @@ def _rebuild_callbacks(sdfg: "SDFG", arguments: dict[str, Any]) -> dict[str, Cal
 class ProgramException(ctypes.Structure):
     """The exception that a program raised, with the layout of ``dace::ProgramException`` (``exception.h``)."""
 
-    _fields_ = [("name", ctypes.c_char_p), ("description", ctypes.c_char_p), ("arguments", ctypes.c_void_p)]
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("description", ctypes.c_char_p),
+        ("arguments", ctypes.c_void_p),
+        ("claimed", ctypes.c_bool),
+        ("failed", ctypes.c_bool),
+    ]
     ARGUMENT_BYTES = 16
 
 
@@ -245,6 +251,12 @@ class _CallbackErrors(list):
     def __init__(self) -> None:
         super().__init__()
         self.program_exception: ProgramException | None = None
+
+    def append(self, error: BaseException) -> None:
+        """Records an exception, and tells the program to end once the callback returns."""
+        super().append(error)
+        if self.program_exception is not None:
+            self.program_exception.failed = True
 
     def __bool__(self) -> bool:
         return len(self) > 0 or (self.program_exception is not None and self.program_exception.name is not None)
@@ -307,7 +319,7 @@ class CompiledSDFG:
         # the ``has_gpu_code`` heuristic below.
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
 
-        # Only programs that can raise exceptions export this function
+        # Only programs that raise exceptions or call Python functions export this function
         self._get_exception = self.get_exported_function(
             "__dace_get_exception", restype=ctypes.POINTER(ProgramException)
         )
@@ -674,8 +686,9 @@ with open(r"{temp_path}", "wb") as f:
 
         :note: This is an advanced interface.
         :note: In previous versions this function also called ``convert_return_values()``.
-        :note: If a Python callback raises an exception, no more callbacks are called and the exception is raised when
-               the program returns. The contents of its outputs are undefined in that case.
+        :note: If a Python callback raises an exception, the program ends when the callback returns, and the exception is
+               raised here. The outputs contain everything that the program wrote before. Iterations of a parallel map
+               that run at the same time as the callback are completed.
         """
         self._callback_errors.clear()
         try:

@@ -262,8 +262,10 @@ Unsupported
 7.8 The raise statement
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-Supported. The program ends at this point, and the caller receives the exception. Maps cannot be left early, so that
-other iterations of a map still run.
+Supported. The program ends at this point, and the caller receives the exception. In a map, the iteration ends at this
+point and no other iterations start, but iterations that run at the same time in other threads are completed. The same
+applies to exceptions in Python functions that the program calls. Arrays contain everything that the program wrote before
+the exception.
 
 Raising an exception does not need a callback. The program stores the numbers, array elements, and sizes of arrays that
 the exception contains, and Python creates the exception after the program returned. The exception can have any class, and

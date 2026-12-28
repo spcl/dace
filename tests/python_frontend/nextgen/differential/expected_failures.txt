@@ -86,7 +86,6 @@ asarray_is_not_a_copy                                wrong        WP1
 attribute_set_by_callee                              wrong        WP6
 augassign_index_evaluated_once                       wrong        WP8
 boolean_mask_keeps_rank                              rejected     WP10,WP9
-callback_exception_stops_loop                        crash        WP5
 callback_keeps_program_array                         wrong        WP5
 chained_assignment_value                             wrong        WP8
 folded_global_list_between_calls                     wrong        WP6
@@ -117,7 +116,6 @@ write_seen_by_later_callback                         wrong        WP5
 
 # probes_findings
 architecture_f7_option_changed_between_calls         wrong        WP6
-callback_exception_stops_later_writes_reviewer       wrong        WP5
 callback_result_keeps_its_type_reviewer              wrong        WP7
 canonical_pipeline_f10_generator_header_call         wrong        WP8,WP6
 canonical_pipeline_f13_shadowed_range                wrong        WP8
@@ -143,7 +141,6 @@ lowering_rules_f6_break_in_fallback_if               rejected     WP3
 lowering_rules_f7_range_start_from_callback          rejected     WP3
 non_frontend_f4_combiner_in_tasklet                  wrong        WP12
 non_frontend_f5_schedule_tree_roundtrip              wrong        WP12
-non_frontend_f6_exception_in_map                     wrong        WP5
 overlap_through_name_alias_reviewer                  wrong        WP1
 promoted_scalar_after_branches_reviewer              wrong        WP3
 semantics_f12_cmath_sqrt                             wrong        WP7

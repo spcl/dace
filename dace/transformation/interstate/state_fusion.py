@@ -325,6 +325,12 @@ class StateFusion(transformation.MultiStateTransformation):
                     if isinstance(node, (nodes.LibraryNode, nodes.NestedSDFG)) and node.has_side_effects(sdfg):
                         return False
 
+            # A callback that raises an exception ends the program after its state, before anything that follows it
+            if second_state.number_of_nodes() > 0 and any(
+                isinstance(node, nodes.Tasklet) and node.calls_callback(sdfg) for node in first_state.nodes()
+            ):
+                return False
+
             # The checks below compare names, but references access the memory of other containers
             if StateFusion.references_conflict(sdfg, first_state, second_state):
                 return False

@@ -1110,7 +1110,8 @@ class RaiseNode(PythonCodeNode):
     Raises an exception without a callback. The program only stores the values of the inputs, which are scalars and
     symbols, and the Python code that creates the exception runs after the program returned.
 
-    The node does not leave the program, for which a :class:`ReturnNode` follows it, unless it is in a map.
+    The generated code leaves the program, or the iteration of a map, after this node. The :class:`ReturnNode` that follows
+    it outside of maps shows this to analyses.
     """
 
     description: str = ""  #: The original statement and its location, for programs that Python does not call

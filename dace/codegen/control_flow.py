@@ -31,6 +31,9 @@ from dace.sdfg.state import (
 if TYPE_CHECKING:
     from dace.codegen.targets.framecode import DaCeCodeGenerator
 
+#: C++ expression that tells whether the program must end because of an exception (see ``exception.h``)
+EXCEPTION_OCCURRED = "__state->exception.occurred()"
+
 
 def _clean_loop_body(body: str) -> str:
     """Cleans loop body from extraneous continue statements."""
@@ -294,6 +297,10 @@ def control_flow_region_to_code(
             else:
                 # Dispatch empty state in any case in order to register that the state was dispatched.
                 expr += dispatch_state(node)
+            if codegen.state_may_raise(node):
+                expr += f"if ({EXCEPTION_OCCURRED}) {{\n"
+                expr += deallocation_on_jump(node, codegen)
+                expr += f"goto __state_exit_{node.sdfg.cfg_id};\n}}\n"
         elif isinstance(node, BreakBlock):
             expr += deallocation_on_jump(node, codegen)
             expr += "break;\n"
