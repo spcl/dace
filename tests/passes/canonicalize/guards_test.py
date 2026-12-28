@@ -419,6 +419,44 @@ def test_normalize_if_converts_chain() -> None:
     assert len(all_guards(sdfg)) < before
 
 
+def nested_chain_sdfg() -> SDFG:
+    """``z[c] = x[c] if c < k else (y[c] if c < k + 2 else w[c])``, the second branch nested in the first one's else."""
+    sdfg = SDFG("nested_chain")
+    for name in "xywz":
+        sdfg.add_array(name, [NC], dace.float64)
+    sdfg.add_symbol("k", dace.int64)
+    loop = LoopRegion("loop", "c < NC", "c", "c = 0", "c = c + 1")
+    sdfg.add_node(loop, is_start_block=True)
+
+    def arm(block: ConditionalBlock, condition: str | None, source: str | None) -> ControlFlowRegion:
+        region = ControlFlowRegion(f"{block.label}_{source}", sdfg=sdfg)
+        block.add_branch(CodeBlock(condition) if condition else None, region)
+        if source:
+            state = region.add_state(is_start_block=True)
+            state.add_nedge(state.add_read(source), state.add_write("z"), dace.Memlet(f"{source}[c] -> [c]"))
+        return region
+
+    outer, inner = ConditionalBlock("outer"), ConditionalBlock("inner")
+    loop.add_node(outer, is_start_block=True)
+    arm(outer, "c < k", "x")
+    arm(outer, None, None).add_node(inner, is_start_block=True)
+    arm(inner, "c < k + 2", "y")
+    arm(inner, None, "w")
+    return sdfg
+
+
+# Reproducer (never remove): the branch nested in a converted else was asked for its facts after its removal, a KeyError
+# (QE vexx_bp_k_gpu, CI of 060f7eb148)
+def test_if_convert_leaves_the_branch_of_a_converted_else_alone() -> None:
+    sdfg = nested_chain_sdfg()
+    assert NormalizeGuards().if_convert(sdfg) == 1
+    assert not all_guards(sdfg)
+    x, y, w = (np.arange(4.0) + 10 * i for i in range(3))
+    z = np.zeros(4)
+    sdfg(x=x, y=y, w=w, z=z, k=1, NC=4)
+    assert np.array_equal(z, [x[0], y[1], y[2], w[3]])
+
+
 def test_normalize_merges_branch_maps() -> None:
     """Rows 5 then 1: an if/else of same-range maps becomes one map and the trivial guard folds."""
     sdfg = limiter.to_sdfg(simplify=True)
@@ -767,3 +805,4 @@ if __name__ == "__main__":
     test_normalize_guards_ends_on_a_guard_over_a_map_chain_and_values_kept()
     for kind in ("copy", "accumulation", "wcr", "stream", "view"):
         test_a_state_that_changes_when_run_again_is_no_scalar_load(kind)
+    test_if_convert_leaves_the_branch_of_a_converted_else_alone()

@@ -581,6 +581,16 @@ def select_code(conds: list[CodeBlock | None], has_else: bool, storing: list[int
     return f"__o = {tail}"
 
 
+def in_sdfg(block: ControlFlowBlock) -> bool:
+    """Whether ``block`` and all regions around it are still part of their SDFG, none of them removed."""
+    while not isinstance(block, SDFG):
+        parent = block.parent_graph
+        if parent is None or block not in parent.nodes():
+            return False
+        block = parent
+    return True
+
+
 def convert_same_element_chain(sdfg: SDFG, block: ConditionalBlock) -> int:
     """If-convert a chain storing one element into selects; ``0`` when a refusal keeps the branch."""
     arms = chain_arms(block)
@@ -2649,7 +2659,7 @@ class NormalizeGuards(ppl.Pass):
         for nested in sdfg.all_sdfgs_recursive():
             # Outermost first retires conditionals nested in converted else arms.
             for block in [item for item in nested.all_control_flow_blocks() if isinstance(item, ConditionalBlock)]:
-                if block.parent_graph is not None and block in block.parent_graph.nodes():
+                if in_sdfg(block):
                     converted += convert_same_element_chain(nested, block)
         return converted
 
