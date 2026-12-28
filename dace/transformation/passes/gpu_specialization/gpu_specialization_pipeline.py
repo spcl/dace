@@ -12,6 +12,7 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
+from dace.transformation.passes.gpu_specialization.stride_unsized_thread_block_maps import StrideUnsizedThreadBlockMaps
 from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
@@ -42,6 +43,7 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 InferDefaultSchedulesAndStorages(),
                 ConvertLengthOneArraysToScalars(),
                 scalar_promotion,
+                StrideUnsizedThreadBlockMaps(),
                 LowerStridedGPUMaps(),
                 MoveArrayOutOfKernel(),
                 ReadRangeElementsOnHost(),

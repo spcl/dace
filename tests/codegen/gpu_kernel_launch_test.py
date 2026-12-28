@@ -69,9 +69,60 @@ def test_a_kernel_with_a_range_element_runs(storage):
     assert np.array_equal(cp.asnumpy(A), np.arange(64) < 40)
 
 
+def row_sums(name: str) -> dace.SDFG:
+    """``out[i]`` is the sum of ``values[row[i]:row[i + 1]]``: a kernel over ``i`` and a thread-block map over the row."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("row", [9], dace.int32, storage=GLOBAL)
+    sdfg.add_array("values", [400], dace.int64, storage=GLOBAL)
+    sdfg.add_array("out", [8], dace.int64, storage=GLOBAL)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"i": "0:8"}, schedule=dtypes.ScheduleType.GPU_Device)
+    inner, inner_exit = state.add_map("entries", {"j": "begin:end"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    row = state.add_read("row")
+    for connector, index in (("begin", "i"), ("end", "i + 1")):
+        inner.add_in_connector(connector)
+        state.add_memlet_path(row, entry, inner, dst_conn=connector, memlet=dace.Memlet(f"row[{index}]"))
+    tasklet = state.add_tasklet("add", {"v"}, {"o"}, "o = v")
+    state.add_memlet_path(
+        state.add_read("values"), entry, inner, tasklet, dst_conn="v", memlet=dace.Memlet("values[j]")
+    )
+    state.add_memlet_path(
+        tasklet,
+        inner_exit,
+        exit_node,
+        state.add_write("out"),
+        src_conn="o",
+        memlet=dace.Memlet("out[i]", wcr="lambda a, b: a + b"),
+    )
+    return sdfg
+
+
+# Reproducer (never remove): the launch of a kernel named the range connectors of a thread-block map as block size (#2259 review, F7)
+def test_the_thread_block_of_a_data_dependent_map_has_a_size_at_launch():
+    _, device = generated(row_sums("unsized_block"), "new")
+    launcher = device[device.rindex("void __dace_runkernel_rows") :]
+    assert "dim3(32, 1, 1)" in launcher and "begin" not in launcher, launcher
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+def test_a_data_dependent_thread_block_map_runs(implementation):
+    import cupy as cp  # Only GPU tests use CuPy
+
+    row = np.cumsum([0, 3, 0, 150, 32, 33, 1, 64, 100]).astype(np.int32)
+    values = np.arange(400, dtype=np.int64)
+    out = cp.zeros(8, dtype=cp.int64)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        row_sums(f"unsized_block_{implementation}")(row=cp.asarray(row), values=cp.asarray(values), out=out)
+    assert np.array_equal(cp.asnumpy(out), [values[b:e].sum() for b, e in zip(row[:-1], row[1:])])
+
+
 if __name__ == "__main__":
     test_a_range_connector_is_defined_where_the_range_is_evaluated()
     for name in ("limit", "bounds"):
         test_a_range_element_in_device_memory_is_copied_to_the_host(name)
     for memory in (GLOBAL, dtypes.StorageType.CPU_Heap):
         test_a_kernel_with_a_range_element_runs(memory)
+    test_the_thread_block_of_a_data_dependent_map_has_a_size_at_launch()
+    for generator in IMPLEMENTATIONS:
+        test_a_data_dependent_thread_block_map_runs(generator)
