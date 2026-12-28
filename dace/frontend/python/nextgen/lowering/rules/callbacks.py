@@ -17,8 +17,11 @@ Arrays are passed by reference and the called functions may modify them, unless 
 
 import ast
 import builtins
+import inspect
 import types
 from typing import Any
+
+import numpy
 
 from dace import data, dtypes, symbolic
 from dace.config import Config
@@ -34,14 +37,44 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
-#: Functions that do not modify their arguments. Functions of ``numpy`` and ``math`` do not either, except for
-#: ``MODIFYING_FUNCTIONS`` and calls with an ``out`` argument.
+#: Functions that do not modify their arguments, unless they call another function (``key=f``). Functions of ``math`` do
+#: not either, as they only use numbers. All other functions may modify their arguments.
 READONLY_FUNCTIONS = frozenset(
     {abs, all, any, bool, complex, dict, divmod, float, hash, id, int, isinstance, len, list, max, min, pow, print}
     | {range, repr, round, set, sorted, str, sum, tuple, type, zip, enumerate, reversed}
 )
-MODIFYING_FUNCTIONS = frozenset(
-    {"copyto", "fill_diagonal", "place", "put", "put_along_axis", "putmask", "shuffle", "asarray", "ravel"}
+#: Functions of ``numpy`` that do not modify their arguments (without an ``out`` argument) and do not return views of
+#: them. The same applies to NumPy universal functions.
+READONLY_NUMPY_FUNCTIONS = frozenset(
+    # Creation
+    "arange array copy empty empty_like eye full full_like geomspace identity indices linspace logspace ones ones_like "
+    "tri tril triu vander zeros zeros_like diag_indices tril_indices triu_indices "
+    # Reductions and statistics
+    "all allclose any argmax argmin argwhere array_equal array_equiv average bincount corrcoef correlate "
+    "count_nonzero cov cumprod cumsum digitize histogram histogram2d histogram_bin_edges histogramdd amax amin max min "
+    "mean median nanargmax nanargmin nancumprod nancumsum nanmax nanmean nanmedian nanmin nanpercentile nanprod "
+    "nanquantile nanstd nansum nanvar percentile prod ptp quantile std sum trace trapezoid trapz var "
+    # Element-wise functions
+    "angle around clip convolve diff ediff1d fix gradient i0 interp isclose iscomplex isneginf isposinf isreal "
+    "real_if_close round sinc unwrap where "
+    # Combining and reordering, which copy their arguments
+    "append argpartition argsort block choose column_stack compress concatenate delete dstack extract flatnonzero "
+    "hstack insert lexsort nonzero pad partition repeat resize roll searchsorted select setdiff1d setxor1d intersect1d "
+    "in1d isin sort sort_complex stack take take_along_axis tile union1d unique vstack row_stack "
+    # Linear algebra
+    "cross dot einsum inner kron outer tensordot vdot linalg.cholesky linalg.cond linalg.det linalg.eig linalg.eigh "
+    "linalg.eigvals linalg.eigvalsh linalg.inv linalg.lstsq linalg.matrix_norm linalg.matrix_power linalg.matrix_rank "
+    "linalg.multi_dot linalg.norm linalg.pinv linalg.qr linalg.slogdet linalg.solve linalg.svd linalg.svdvals "
+    "linalg.tensorinv linalg.tensorsolve linalg.vector_norm "
+    "fft.fft fft.fft2 fft.fftfreq fft.fftn fft.fftshift fft.hfft fft.ifft fft.ifft2 fft.ifftn fft.ifftshift fft.ihfft "
+    "fft.irfft fft.irfft2 fft.irfftn fft.rfft fft.rfft2 fft.rfftfreq fft.rfftn "
+    "poly polyadd polyder polydiv polyfit polyint polymul polysub polyval roots "
+    # Properties and output
+    "array2string array_repr array_str can_cast isscalar may_share_memory min_scalar_type ndim promote_types "
+    "result_type save savetxt savez savez_compressed shape shares_memory size "
+    # Random numbers
+    "random.choice random.normal random.permutation random.poisson random.rand random.randint random.randn "
+    "random.random random.random_sample random.seed random.standard_normal random.uniform".split()
 )
 
 #: Reasons for a callback that assigns arrays of different shapes to one name
@@ -275,7 +308,8 @@ def _is_readonly_call(call: ast.Call, state: LoweringState) -> bool:
     """Checks whether a call is known not to modify its arguments."""
     from dace.frontend.python.interface import is_readonly  # Avoid import loop
 
-    if any(keyword.arg == "out" for keyword in call.keywords):
+    keywords = {keyword.arg for keyword in call.keywords}
+    if "out" in keywords or None in keywords:  # ``**arguments`` can contain any argument
         return False
     if isinstance(call.func, ast.Name):
         callee = _global_value(call.func.id, state)
@@ -288,11 +322,29 @@ def _is_readonly_call(call: ast.Call, state: LoweringState) -> bool:
         return True
     try:
         if callee in READONLY_FUNCTIONS:
-            return True
+            return "key" not in keywords and "default" not in keywords
     except TypeError:  # Unhashable
         return False
-    module, _, function = (name or "").rpartition(".")
-    return module.split(".")[0] in ("numpy", "math") and function not in MODIFYING_FUNCTIONS
+    module, _, function = (name or "").partition(".")
+    if module == "math":
+        return True
+    if module != "numpy" or any(isinstance(argument, ast.Starred) for argument in call.args):
+        return False
+    if isinstance(callee, numpy.ufunc):
+        return len(call.args) <= callee.nin
+    if function not in READONLY_NUMPY_FUNCTIONS or "copy" in keywords:
+        return False
+    return len(call.args) <= _position_of_out(callee)
+
+
+def _position_of_out(function: Any) -> float:
+    """Returns the number of positional arguments of a NumPy function that come before its ``out`` argument, if any."""
+    try:
+        parameters = list(inspect.signature(function).parameters.values())
+    except (TypeError, ValueError):  # A few functions in C, which describe their arguments in the documentation
+        return 2
+    names = [each.name for each in parameters if each.kind is not inspect.Parameter.KEYWORD_ONLY]
+    return names.index("out") if "out" in names else float("inf")
 
 
 def _global_value(name: str, state: LoweringState) -> Any:

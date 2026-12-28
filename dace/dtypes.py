@@ -7,6 +7,7 @@ import ctypes
 import inspect
 import json
 import re
+import warnings
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -1130,6 +1131,65 @@ class _PyObjectOutParameter:
         self._slot[0] = value
 
 
+def _result_error(value: object, dtype: object) -> TypeError:
+    return TypeError(
+        f"A Python callback returned {value!r} ({type(value).__name__}), but the program declares the type of the result "
+        f"as {dtype}. Change the type annotation of the variable, or the return type hint of the function."
+    )
+
+
+def _checked_result(value: object, dtype: typeclass) -> bool | int | float:
+    """
+    Converts the result of a callback to a declared type. Numbers of other types are only converted if this keeps their
+    value, except that floating-point numbers can lose precision.
+
+    :param value: The result.
+    :param dtype: The declared type, one of ``_CHECKED_RESULT_TYPES``.
+    :return: A value that ``ctypes`` can convert without loss.
+    :raises TypeError: If the value does not fit.
+    """
+    if isinstance(value, numpy.ndarray) and value.size == 1:
+        value = value.item()
+    if issubclass(dtype.type, numpy.floating):
+        if hasattr(type(value), "__float__") or hasattr(type(value), "__index__"):
+            if not isinstance(value, (numpy.complexfloating, numpy.ndarray)):
+                return float(value)
+    elif isinstance(value, (builtins.bool, numpy.bool_)) or hasattr(type(value), "__index__"):
+        number = int(value)
+        if dtype == bool_:
+            if number in (0, 1):
+                return builtins.bool(number)
+        elif numpy.iinfo(dtype.type).min <= number <= numpy.iinfo(dtype.type).max:
+            return number
+    raise _result_error(value, dtype)
+
+
+def _checked_elements(value: object, target: numpy.ndarray) -> object:
+    """
+    Checks that the elements of an array that a callback returned keep their value in an array of the declared type, except
+    that floating-point numbers can lose precision.
+
+    :param value: The array, or anything that NumPy can convert to one.
+    :param target: The array that will contain the result.
+    :return: The value to assign to the elements of the target.
+    :raises TypeError: If an element does not fit.
+    """
+    if target.dtype.kind not in "biufc":
+        return value
+    array = numpy.asarray(value)
+    if numpy.can_cast(array.dtype, target.dtype, casting="safe"):
+        return array
+    if target.dtype.kind in "fc" and numpy.can_cast(array.dtype, target.dtype, casting="same_kind"):
+        return array
+    if array.dtype.kind in "biufc":
+        with numpy.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # A complex number can lose its imaginary part
+            converted = array.astype(target.dtype)
+        if numpy.array_equal(converted, array):
+            return converted
+    raise _result_error(value, target.dtype)
+
+
 class callback(typeclass):
     """
     Looks like ``dace.callback([None, <some_native_type>], *types)``
@@ -1333,6 +1393,7 @@ class callback(typeclass):
         first_size = first_output - len(self.size_symbols)
         converts_value = returns_value and ret_converters and ret_converters[0] is not _identity
         returns_object = returns_value and ret_converters and isinstance(self.cfunc_return_type(), pyobject)
+        returned_type = self.cfunc_return_type() if returns_value else None
 
         def trampoline(*arguments):
             symbols = {**other_arguments, **dict(zip(self.size_symbols, arguments[first_size:first_output]))}
@@ -1341,8 +1402,8 @@ class callback(typeclass):
                 result = pyfunc(*inputs)
                 if refs is not None and (converts_value or returns_object):
                     refs.append(result)  # Keep reference so that garbage collection does not free object
-                if isinstance(result, numpy.bool_):
-                    result = bool(result)  # Not convertible to integers
+                if returned_type in _CHECKED_RESULT_TYPES:
+                    return _checked_result(result, returned_type)
                 return ret_converters[0](result, symbols) if converts_value else result
 
             outputs = [convert(a, symbols) for convert, a in zip(ret_converters, arguments[first_output:])]
@@ -1354,7 +1415,7 @@ class callback(typeclass):
                         f"A Python callback returned a value of shape {numpy.shape(value)}, but the program stores it "
                         f"in an array of shape {output.shape}. Assign the result to a new variable instead."
                     )
-                output[:] = value
+                output[:] = _checked_elements(value, output) if isinstance(output, numpy.ndarray) else value
                 if refs is not None:
                     refs.append(value)
 
@@ -1575,6 +1636,9 @@ INT_TYPES = {int8, int16, int32, int64, uintp, uint8, uint16, uint32, uint64}
 # Since this overrides the builtin bool, this should be after the
 # DTYPE_TO_TYPECLASS dictionary
 bool = bool_
+
+#: Declared types of callback results that are checked before the program receives the value
+_CHECKED_RESULT_TYPES = (bool_, int8, int16, int32, int64, uint8, uint16, uint32, uint64, float32, float64)
 
 TYPECLASS_TO_STRING = {
     bool: "dace::bool_",
