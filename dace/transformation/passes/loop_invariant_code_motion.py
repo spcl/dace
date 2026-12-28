@@ -199,8 +199,7 @@ def _speculation_states(loop: LoopRegion) -> list[SDFGState]:
 
 def facts_before(loop: LoopRegion) -> symbolic.Facts:
     """What holds ahead of ``loop``, where hoisted work runs: the loops around it are running, ``loop`` may not."""
-    parent = loop.parent_graph
-    return parent.facts() if isinstance(parent, SDFG) else SymbolResolver().facts_at(parent)
+    return SymbolResolver().facts_at(loop.parent_graph)
 
 
 def makes_a_trip(loop: LoopRegion) -> bool:

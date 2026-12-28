@@ -1939,6 +1939,39 @@ def test_a_read_that_short_circuiting_may_skip_proves_nothing():
     assert not LoopInvariantCodeMotion().apply_pass(sdfg, {})
 
 
+def test_a_loop_in_a_nested_sdfg_reads_ahead_at_an_index_the_outer_map_bounds():
+    inner = dace.SDFG("steps")
+    for name in ("N", "lane", "steps"):
+        inner.add_symbol(name, dace.int64)
+    inner.add_array("c", ["N"], dace.float64)
+    inner.add_array("total", ["N"], dace.float64)
+    inner.add_scalar("t", dace.float64, transient=True)
+    loop = LoopRegion("loop", "s < steps", "s", "s = 0", "s = s + 1")
+    inner.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    load = body.add_tasklet("load", {"x"}, {"y"}, "y = x")
+    value = body.add_access("t")
+    body.add_edge(body.add_read("c"), None, load, "x", mm.Memlet("c[lane]"))
+    body.add_edge(load, "y", value, None, mm.Memlet("t[0]"))
+    body.add_edge(value, None, body.add_write("total"), None, mm.Memlet("total[lane]"))
+
+    sdfg = dace.SDFG("licm_lanes")
+    for name in ("N", "steps"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("c", ["N"], dace.float64)
+    sdfg.add_array("total", ["N"], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("lanes", {"i": "0:N"})
+    nest = state.add_nested_sdfg(inner, {"c"}, {"total"}, {"N": "N", "lane": "i", "steps": "steps"})
+    state.add_memlet_path(state.add_read("c"), entry, nest, dst_conn="c", memlet=mm.Memlet("c[0:N]"))
+    state.add_memlet_path(nest, exit_node, state.add_write("total"), src_conn="total", memlet=mm.Memlet("total[0:N]"))
+    sdfg.validate()
+
+    assert LoopInvariantCodeMotion().apply_pass(sdfg, {})
+    assert body.in_degree(value) == 0
+    sdfg.validate()
+
+
 # Reproducer (never remove): LICM hoisted a store out of a map over an empty range
 @pytest.mark.parametrize("transient", [False, True])
 def test_a_visible_store_stays_in_a_map_that_may_be_empty(transient):
