@@ -2,15 +2,17 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The values a loop iteration can store: ``same`` over comparisons, and logical statements in the idiom matchers."""
 
+import numpy as np
 import pytest
 import sympy
 
 import dace
+from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.canonicalize.idiom_recognition.linear_algebra import (
     LiftLinearAlgebra,
     match_triangular_solve,
 )
-from dace.transformation.passes.canonicalize.loop_iteration_value import same
+from dace.transformation.passes.canonicalize.loop_iteration_value import Refused, same, summarize
 
 x, y = sympy.Function("x"), sympy.Function("y")
 i = sympy.Symbol("i")
@@ -86,6 +88,26 @@ def test_triangular_solve_matcher_refuses_boolean_not_store():
     sdfg.validate()
 
     assert match_triangular_solve(sdfg, loop) is None
+
+
+# Reproducer (never remove): a strided copy was summarized as if it were unit stride.
+def test_a_strided_copy_is_not_summarized():
+    n = dace.symbol("n")
+
+    @dace.program
+    def strided(A: dace.float64[n, 16], x: dace.float64[8], y: dace.float64[n]):
+        t = np.zeros(8)
+        for i in range(n):
+            t[:] = A[i, 0:16:2]
+            s = 0.0
+            for j in range(8):
+                s += t[j] * x[j]
+            y[i] = s
+
+    sdfg = strided.to_sdfg()
+    loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
+    with pytest.raises(Refused, match="strided"):
+        summarize(sdfg, loop)
 
 
 if __name__ == "__main__":
