@@ -19,7 +19,7 @@ import numpy as np
 from dace import data as dt
 from dace import dtypes, hooks, symbolic
 from dace.codegen import exceptions as cgx
-from dace.codegen.premises import ProgramPremises
+from dace.codegen.premises import check_premises, program_premises
 from dace.config import Config
 from dace.sdfg import nodes
 
@@ -277,9 +277,8 @@ class CompiledSDFG:
         self._typedict = self._sdfg.arglist()
         self._sig = self._sdfg.signature_arglist(with_types=False, arglist=self._typedict)
         self._free_symbols = self._sdfg.free_symbols
-        self._premises: ProgramPremises | None = None
-        if Config.get_bool("frontend", "check_premises"):
-            self._premises = ProgramPremises(sdfg, [name for name in self._sig if name in self._free_symbols])
+        self._init_names = [name for name in self._sig if name in self._free_symbols]
+        self._premises = program_premises(sdfg) if Config.get_bool("frontend", "check_premises") else []
         self._constants = self._sdfg.constants
         self.argnames = argnames
 
@@ -463,8 +462,7 @@ class CompiledSDFG:
 
         # Construct arguments in the exported C function order
         callargtuple, initargtuple = self.construct_arguments(*args, **kwargs)
-        if self._premises is not None:
-            self._premises.check(initargtuple)
+        check_premises(self._sdfg.name, self._premises, dict(zip(self._init_names, initargtuple)))
         self._initialize(initargtuple)
 
         # The main reason for setting `_lastargs` here is, to allow calls to `get_workspace_size()`.
@@ -610,8 +608,7 @@ with open(r"{temp_path}", "wb") as f:
         :note: This is an advanced interface.
         :note: In previous versions this function also called ``convert_return_values()``.
         """
-        if self._premises is not None:
-            self._premises.check(initargs)
+        check_premises(self._sdfg.name, self._premises, dict(zip(self._init_names, initargs)))
         try:
             # Call initializer function if necessary, then SDFG
             if self._initialized is False:

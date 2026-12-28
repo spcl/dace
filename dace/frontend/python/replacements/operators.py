@@ -141,7 +141,7 @@ def _is_op_boolean(op: str):
 
 def result_type(
     arguments: Sequence[str | Number | symbolic.symbol | sp.Basic],
-    operator: str | None = None,
+    operator: str = None,
     *,
     symbols: Mapping[str, dtypes.typeclass],
 ) -> tuple[list[dtypes.typeclass] | dtypes.typeclass | str, ...]:
@@ -167,7 +167,7 @@ def result_type(
 
 def _result_type(
     arguments: Sequence[str | Number | symbolic.symbol | sp.Basic],
-    operator: str | None,
+    operator: str,
     symbols: Mapping[str, dtypes.typeclass],
 ) -> tuple[list[dtypes.typeclass] | dtypes.typeclass | str, ...]:
 
@@ -188,10 +188,9 @@ def _result_type(
             dtypes_for_result.append(arg)
             dtypes_for_result_np2.append(arg)
         elif symbolic.issymbolic(arg):
-            arg_type = sym_type(arg, symbols)
-            datatypes.append(arg_type)
-            dtypes_for_result.append(representative_num(arg_type))
-            dtypes_for_result_np2.append(arg_type.type)
+            datatypes.append(sym_type(arg, symbols))
+            dtypes_for_result.append(representative_num(sym_type(arg, symbols)))
+            dtypes_for_result_np2.append(sym_type(arg, symbols).type)
         elif isinstance(arg, dtypes.typeclass):
             datatypes.append(arg)
             dtypes_for_result.append(representative_num(arg))

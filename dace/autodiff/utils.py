@@ -22,6 +22,7 @@ from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes as nd
 from dace.sdfg import state as dstate
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_scopes import take_types_of_parent
 
 #: Global that the generated ``symbolic_execution`` source reads its pre-built symbols from, so
 #: minting happens here -- where the dtypes are known -- instead of inside an exec'd string.
@@ -109,8 +110,11 @@ def backward_symbol_mapping(nested_sdfg: SDFG, parent_state: SDFGState) -> dict[
     only *after* its own missing-symbol check, which therefore can never fire, and the default maps
     every symbol to a bare name, dropping the dtype the parent declared for it. A symbol the parent
     does not declare is scope-local (a map parameter, say) and has no dtype to carry over.
+
+    Gives the symbols that ``nested_sdfg`` declares the types of the parent.
     """
     parent_symbols = parent_state.sdfg.symbols
+    take_types_of_parent(nested_sdfg, parent_symbols)
     return {name: connector_symbol(name, parent_symbols.get(name)) for name in sorted(nested_sdfg.free_symbols)}
 
 

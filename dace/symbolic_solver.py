@@ -99,30 +99,25 @@ def floor_remainder(terms: list[z3.ArithRef]) -> z3.ArithRef:
 Operation = Callable[[list[z3.ArithRef]], z3.ArithRef]
 
 
-@functools.lru_cache(maxsize=1, typed=True)
-def real_operations() -> dict[type, Operation]:
-    """The translation of each function that accepts integers and reals."""
-    return {
-        sympy.Add: total,
-        sympy.Mul: product,
-        sympy.Min: minimum,
-        sympy.Max: maximum,
-        sympy.Abs: absolute,
-        sympy.floor: real_floor,
-        sympy.ceiling: real_ceiling,
-    }
+#: The translation of each function that accepts integers and reals
+REAL_OPERATIONS: dict[type, Operation] = {
+    sympy.Add: total,
+    sympy.Mul: product,
+    sympy.Min: minimum,
+    sympy.Max: maximum,
+    sympy.Abs: absolute,
+    sympy.floor: real_floor,
+    sympy.ceiling: real_ceiling,
+}
 
-
-@functools.lru_cache(maxsize=1, typed=True)
-def integer_operations() -> dict[type, Operation]:
-    """The translation of each function that is defined for integers only."""
-    return {
-        symbolic.int_floor: truncating_quotient,
-        symbolic.py_floor: floor_quotient,
-        symbolic.int_ceil: ceiling_quotient,
-        symbolic.CMod: truncating_remainder,
-        sympy.Mod: floor_remainder,
-    }
+#: The translation of each function that is defined for integers only
+INTEGER_OPERATIONS: dict[type, Operation] = {
+    symbolic.int_floor: truncating_quotient,
+    symbolic.py_floor: floor_quotient,
+    symbolic.int_ceil: ceiling_quotient,
+    symbolic.CMod: truncating_remainder,
+    sympy.Mod: floor_remainder,
+}
 
 
 class Translator:
@@ -167,10 +162,10 @@ class Translator:
 
     def function(self, expr: sympy.Basic) -> z3.ArithRef:
         """Translates a function whose arguments have a translation."""
-        operation = real_operations().get(expr.func)
+        operation = REAL_OPERATIONS.get(expr.func)
         if operation is not None:
             return operation([self.expression(arg) for arg in expr.args])
-        operation = integer_operations().get(expr.func)
+        operation = INTEGER_OPERATIONS.get(expr.func)
         if operation is not None:
             terms = [self.expression(arg) for arg in expr.args]
             if all(term.is_int() for term in terms):

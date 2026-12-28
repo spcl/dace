@@ -67,15 +67,6 @@ def test_symbol_and_descriptor_names_collide():
         sdfg.add_array("K", [10], dace.float64)
 
 
-def test_set_symbol_predicates():
-    sdfg = symbols_sdfg("set_predicates")
-    with pytest.raises(KeyError, match="not declared"):
-        sdfg.set_symbol_predicates("M", POSITIVE)
-    sdfg.set_symbol_predicates("K", NONNEGATIVE)
-    sdfg.set_symbol_predicates("N", frozenset())
-    assert sdfg.symbol_repo.predicates == {"K": NONNEGATIVE}
-
-
 def test_add_symbol_relation():
     sdfg = symbols_sdfg("add_relation")
     with pytest.raises(KeyError, match='"M" is not declared'):
@@ -372,7 +363,17 @@ def test_a_shape_adds_its_predicates_to_a_declared_symbol():
 
 
 # Reproducer: renaming a symbol into a declared one dropped its premises
+# Reproducer (never remove): a rounding around an integer stayed after a replacement, so equal shapes differed
+def test_replacing_a_symbol_folds_roundings_of_integers():
+    sdfg = symbols_sdfg("folded_rounding")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("half", [symbolic.pystr_to_symbolic("ceiling(N / 2)")], dace.float64)
+    sdfg.replace_dict({"N": "2*M"})
+    assert sdfg.arrays["half"].shape == (symbolic.symbol("M"),)
+
+
 if __name__ == "__main__":
+    test_replacing_a_symbol_folds_roundings_of_integers()
     test_a_computed_size_brings_no_declaration()
     test_a_symbol_rejects_keywords_it_does_not_support({"even": True})
     test_a_shape_declares_its_symbol_like_add_symbol()
@@ -387,7 +388,6 @@ if __name__ == "__main__":
     test_add_symbol_takes_dtype_and_predicates_of_a_symbol()
     test_add_symbol_refuses_a_symbol_whose_declaration_the_arguments_contradict()
     test_symbol_and_descriptor_names_collide()
-    test_set_symbol_predicates()
     test_add_symbol_relation()
     test_remove_symbol_drops_its_predicates_and_relations()
     test_rename_moves_predicates_and_rewrites_relations()

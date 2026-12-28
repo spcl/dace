@@ -1131,13 +1131,16 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     if symbols is None:
         symbols = SymbolResolver()
     parent_types = symbols.defined_at(sdfg.parent, parent_node)
+    replacements = {outer: parent_node.symbol_mapping[inner] for inner, outer in folded.items()}
     symbolic.safe_replace(folded, lambda m: sdfg.replace_dict(m))
 
-    folded_values = {outer: parent_node.symbol_mapping.pop(inner) for inner, outer in folded.items()}
-    for outer, value in folded_values.items():
-        parent_node.symbol_mapping[outer] = value
+    for inner in folded:
+        del parent_node.symbol_mapping[inner]
+    for outer, replacement in replacements.items():
+        parent_node.symbol_mapping[outer] = replacement
         if outer in parent_types and outer in sdfg.symbols:
             sdfg.set_symbol_type(outer, parent_types[outer])
+    parent_node.declare_mapped_symbols(parent_types)
 
     # The nested SDFGs below are connected to containers whose descriptors were just restated
     integrate_nested_sdfgs_within(sdfg)
@@ -1337,6 +1340,11 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
         else:
             parent_desc = copy.deepcopy(parent_desc)
         parent_desc.transient = False
+
+        # The parent data descriptor is written in the symbols of the parent
+        for sym_name in sorted(map(str, parent_desc.free_symbols)):
+            if symbol_types.get(sym_name) is not None and not sdfg.is_name_used(sym_name):
+                sdfg.add_symbol(sym_name, symbol_types[sym_name])
 
         # Add the parent data descriptor to the nested SDFG. ``find_new_name`` would only avoid
         # this SDFG's own containers, symbols and constants, so a fallback name could still land

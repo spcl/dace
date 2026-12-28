@@ -161,14 +161,16 @@ def _range_bound_type(bound, symbols) -> dtypes.typeclass:
     # default type if it fits, otherwise 64-bit signed (``sym2cpp`` prints it with ``LL``). This
     # keeps the inclusive end ``N - 1`` a range stores for ``0:N`` as wide as ``N``, and a large
     # literal from turning the iterate unsigned.
+    # SymPy stores ``N / 32`` with the literal ``1/32``, which is as wide as its two integers.
     if isinstance(expr, sympy.Basic):
-        literal_types = {a: _literal_type(int(a)) for a in expr.atoms(sympy.Integer)}
+        literal_types = {a: _literal_type(max(a.p, a.q, key=abs)) for a in expr.atoms(sympy.Rational)}
         if None not in literal_types.values():
             if isinstance(expr, sympy.Integer):
                 return literal_types[expr]
             if literal_types:
                 return infer_expr_type(
-                    expr.xreplace({a: symbolic.TypedConstant(a, t) for a, t in literal_types.items()}), symbols
+                    expr.xreplace({a: symbolic.TypedConstant(sympy.Integer(a.p), t) for a, t in literal_types.items()}),
+                    symbols,
                 )
     return infer_expr_type(bound, symbols)
 

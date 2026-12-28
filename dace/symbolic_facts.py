@@ -125,14 +125,10 @@ def as_relation(fact: Relation | sympy.Basic | str) -> Relation:
     return relation
 
 
-@functools.lru_cache(maxsize=1 << 16, typed=True)
-def relation_order_text(kind: RelationKind, lhs: sympy.Expr, rhs: sympy.Expr) -> tuple[str, str, str]:
-    return kind.name, str(lhs), str(rhs)
-
-
+@functools.lru_cache(maxsize=1 << 16)
 def relation_order(relation: Relation) -> tuple[str, str, str]:
     """The canonical sort key of a relation."""
-    return relation_order_text(relation.kind, relation.lhs, relation.rhs)
+    return relation.kind.name, str(relation.lhs), str(relation.rhs)
 
 
 @functools.lru_cache(maxsize=4096, typed=True)

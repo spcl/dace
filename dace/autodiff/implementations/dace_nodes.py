@@ -120,6 +120,8 @@ class DaceNodeBackwardImplementations:
             # Rebound below for every connector that names a symbol; identity is right for the rest,
             # the backward SDFG being built from this SDFG's own descriptors.
             symbol_mapping=ad_utils.backward_symbol_mapping(reverse_nsdfg, backward_state),
+            # The backward map around the node is not connected yet, so its parameters have no type there
+            defined_symbols={**backward_state.defined_symbols(), **node.sdfg.symbols},
         )
 
         # If any input connectors point to symbols
@@ -400,15 +402,18 @@ class DaceNodeBackwardImplementations:
                 if isinstance(output_expr, numbers.Real):
                     output_expr = sp.Float(output_expr)
 
-                # An indexed input is differentiated against its occurrence in the expression
-                inp_expr = ad_utils.connector_symbol(inp)
-                if inp in indexed_objects_map:
+                # Differentiate against the occurrence in the expression. A connector absent from it gets
+                # a fresh symbol, where zero is the right answer.
+                indices = indexed_objects_map.get(inp)
+                if indices is None:
+                    occurrences = [s for s in output_expr.free_symbols if str(s) == inp]
+                else:
                     occurrences = [
                         a
                         for a in output_expr.atoms(sp.Indexed)
-                        if str(a.base) == inp and tuple(str(i) for i in a.indices) == tuple(indexed_objects_map[inp])
+                        if str(a.base) == inp and tuple(str(i) for i in a.indices) == tuple(indices)
                     ]
-                    inp_expr = min(occurrences, key=str, default=inp_expr)
+                inp_expr = min(occurrences, key=str) if occurrences else ad_utils.connector_symbol(inp)
 
                 # symbolically differentiate the output w.r.t inp
                 diff_expr = output_expr.diff(inp_expr)

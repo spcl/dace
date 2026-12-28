@@ -1028,7 +1028,8 @@ class NestedSDFG(CodeNode):
 
     def validate_mapped_types(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
         """Raises ``ValueError`` if the nested SDFG declares a symbol with a type that does not hold its value."""
-        outer_types = {**symbols.defined_at(state, self), **_constant_types(state.sdfg)}
+        containers = {name: desc.dtype for name, desc in state.sdfg.arrays.items()}
+        outer_types = {**containers, **symbols.defined_at(state, self), **_constant_types(state.sdfg)}
         for name, value in self.symbol_mapping.items():
             declared, number = self.sdfg.symbols.get(name), pystr_to_symbolic(value)
             if number.is_number and (not number.is_Integer or holds_integer(declared, int(number))):

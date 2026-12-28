@@ -6,7 +6,6 @@ import copy
 import itertools
 import warnings
 from collections.abc import Iterable
-from collections.abc import Set as AbstractSet
 
 from networkx import MultiDiGraph
 from ordered_set import OrderedSet
@@ -288,11 +287,7 @@ def nest_sdfg_control_flow(sdfg: SDFG):
 
 
 def nest_state_subgraph(
-    sdfg: SDFG,
-    state: SDFGState,
-    subgraph: SubgraphView,
-    name: str | None = None,
-    bound_inside: AbstractSet[str] = frozenset(),
+    sdfg: SDFG, state: SDFGState, subgraph: SubgraphView, name: str | None = None
 ) -> nodes.NestedSDFG:
     """Turns a state subgraph into a nested SDFG. Operates in-place.
 
@@ -300,7 +295,6 @@ def nest_state_subgraph(
     :param state: The state containing the subgraph.
     :param subgraph: Subgraph to nest.
     :param name: An optional name for the nested SDFG.
-    :param bound_inside: Symbols the nested SDFG binds itself. They are not mapped or declared.
     :return: The nested SDFG node.
     :raise KeyError: Some or all nodes in the subgraph are not located in
                      this state, or the state does not belong to the given
@@ -396,7 +390,7 @@ def nest_state_subgraph(
     if isinstance(top_scopenode, nodes.EntryNode):
         symbols_at_top.update(top_scopenode.new_symbols(sdfg, state, symbols_at_top))
     for v in symbols_at_top.keys() | sdfg.symbols.keys():
-        if v in nsdfg.symbols or v in bound_inside:
+        if v in nsdfg.symbols:
             continue
         if v in sdfg.symbols:
             nsdfg.add_symbol(v, sdfg.symbols[v].dtype)
@@ -484,10 +478,7 @@ def nest_state_subgraph(
 
     # Add nested SDFG node to the input state
     nested_sdfg = state.add_nested_sdfg(
-        nsdfg,
-        set(input_names.values()) | input_arrays,
-        set(output_names.values()) | output_arrays.keys(),
-        bound_inside=bound_inside,
+        nsdfg, set(input_names.values()) | input_arrays, set(output_names.values()) | output_arrays.keys()
     )
 
     # Reconnect memlets to nested SDFG
@@ -1176,7 +1167,7 @@ def is_symbol_unused(sdfg: SDFG, sym: str) -> bool:
 def are_subsets_contiguous(
     subset_a: subsets.Subset,
     subset_b: subsets.Subset,
-    dim: int | None = None,
+    dim: int = None,
     facts: symbolic.Facts = symbolic.Facts.none(),
 ) -> bool:
 
@@ -1213,7 +1204,7 @@ def are_subsets_contiguous(
 
 
 def find_contiguous_subsets(
-    subset_list: list[subsets.Subset], dim: int | None = None, facts: symbolic.Facts = symbolic.Facts.none()
+    subset_list: list[subsets.Subset], dim: int = None, facts: symbolic.Facts = symbolic.Facts.none()
 ) -> set[subsets.Subset]:
     """
     Finds the set of largest contiguous subsets in a list of subsets.

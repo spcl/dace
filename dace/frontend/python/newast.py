@@ -747,8 +747,13 @@ def defined_type(defined: Any) -> dtypes.typeclass:
 
 
 def types_in_scope(state: SDFGState, scope_symbols: dict[str, symbolic.symbol]) -> dict[str, dtypes.typeclass]:
-    """The types of the symbols defined in ``state`` and of those that a scope in it binds."""
-    return {**state.defined_symbols(), **{name: symbol.declaration.dtype for name, symbol in scope_symbols.items()}}
+    """The types of the names a scope in ``state`` reads: data containers, symbols and the names that the scope binds."""
+    containers = {name: desc.dtype for name, desc in state.sdfg.arrays.items()}
+    return {
+        **containers,
+        **state.defined_symbols(),
+        **{name: symbol.declaration.dtype for name, symbol in scope_symbols.items()},
+    }
 
 
 def declare_read_symbol(sdfg: SDFG, name: str, dtype: dtypes.typeclass) -> None:
@@ -2623,7 +2628,9 @@ class ProgramVisitor(ExtNodeVisitor):
             start = self._replace_with_global_symbols(symbolic.pystr_to_symbolic(ranges[0][0]))
             stop = self._replace_with_global_symbols(symbolic.pystr_to_symbolic(ranges[0][1]))
             step = self._replace_with_global_symbols(symbolic.pystr_to_symbolic(ranges[0][2]))
-            eoff = 1 if (step < 0) == True else -1
+            eoff = -1
+            if (step < 0) == True:
+                eoff = 1
 
             data_dtypes = {
                 k: defined_type(v)

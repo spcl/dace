@@ -811,30 +811,6 @@ def _prepare_sdfg_for_conversion(sdfg: SDFG, *, toplevel: bool) -> None:
         dealias.dealias_sdfg_recursive(sdfg)
 
 
-def _merge_code(merged: dict[str | None, CodeBlock], added: dict[str | None, CodeBlock]) -> None:
-    """Adds code blocks to those of the same code generation target, without duplicates."""
-    for target, block in added.items():
-        if target not in merged:
-            merged[target] = CodeBlock(block.as_string, block.language)
-        elif block.as_string.strip() and block.as_string not in merged[target].as_string:
-            merged[target] = CodeBlock(merged[target].as_string + "\n" + block.as_string, block.language)
-
-
-def _merge_descriptors(sdfg: SDFG, stree: tn.ScheduleTreeRoot, scoped: set[str]) -> None:
-    """
-    Adds the transients, symbols, constants and callbacks of an SDFG to the root of a tree.
-
-    :param sdfg: The SDFG, whose names are unique in the tree.
-    :param stree: The tree root.
-    :param scoped: The names that loops and maps bind, which are no symbols of the tree.
-    """
-    stree.containers.update({k: v for k, v in sdfg.arrays.items() if v.transient})
-    stree.symbols.update({k: v for k, v in sdfg.symbols.items() if k not in stree.symbols and k not in scoped})
-    stree.constants.update({k: v for k, v in sdfg.constants_prop.items() if k not in stree.constants})
-    for name, callback in sdfg.callback_mapping.items():
-        stree.callback_mapping.setdefault(name, callback)
-
-
 def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot) -> None:
     """
     Creates a single descriptor repository from an SDFG and all nested SDFGs. This includes
@@ -850,13 +826,32 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
     stree.callback_mapping = dict(sdfg.callback_mapping)
     stree.arg_names = list(sdfg.arg_names)
 
+    # Since the SDFG is assumed to be de-aliased and contain unique names, we union the contents of
+    # the nested SDFGs' descriptor repositories
     sdfgs = list(sdfg.all_sdfgs_recursive())
+    # Names that loops and maps bind are no symbols of the tree
     scoped = set().union(*(scope_bound_names(nsdfg) for nsdfg in sdfgs))
     for nsdfg in sdfgs:
-        _merge_descriptors(nsdfg, stree, scoped)
-        _merge_code(stree.global_code, nsdfg.global_code)
-        _merge_code(stree.init_code, nsdfg.init_code)
-        _merge_code(stree.exit_code, nsdfg.exit_code)
+        transients = {k: v for k, v in nsdfg.arrays.items() if v.transient}
+        symbols = {k: v for k, v in nsdfg.symbols.items() if k not in stree.symbols and k not in scoped}
+        constants = {k: v for k, v in nsdfg.constants_prop.items() if k not in stree.constants}
+        stree.containers.update(transients)
+        stree.symbols.update(symbols)
+        stree.constants.update(constants)
+        for name, callback in nsdfg.callback_mapping.items():
+            stree.callback_mapping.setdefault(name, callback)
+
+        # Code blocks of all SDFGs are merged per code generation target, without duplicates
+        for merged, code in (
+            (stree.global_code, nsdfg.global_code),
+            (stree.init_code, nsdfg.init_code),
+            (stree.exit_code, nsdfg.exit_code),
+        ):
+            for target, block in code.items():
+                if target not in merged:
+                    merged[target] = CodeBlock(block.as_string, block.language)
+                elif block.as_string.strip() and block.as_string not in merged[target].as_string:
+                    merged[target] = CodeBlock(merged[target].as_string + "\n" + block.as_string, block.language)
     stree.facts = symbolic.Facts(relations, integer_names(stree.symbols))
 
 

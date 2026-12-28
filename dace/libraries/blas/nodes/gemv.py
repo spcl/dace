@@ -334,7 +334,13 @@ class ExpandGemvPBLAS(ExpandTransformation):
 
         transA = node.transA
 
-        Px, Py = blas_helpers.declare_process_grid(sdfg)
+        Px = dace.symbol("Px", dtype=dace.int32, integer=True, positive=True)
+        Py = dace.symbol("Py", dtype=dace.int32, integer=True, positive=True)
+        try:
+            sdfg.add_symbol(Px)
+            sdfg.add_symbol(Py)
+        except FileExistsError:
+            pass
 
         @dace.program
         def _gemNv_pblas(_A: dtype[m, n], _x: dtype[n], _y: dtype[m]):

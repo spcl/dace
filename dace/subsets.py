@@ -43,15 +43,18 @@ class Subset:
         raise NotImplementedError
 
     def covers(self, other: "Subset", facts: symbolic.Facts = symbolic.Facts.none()) -> bool:
-        """Returns True if the bounding box of this subset provably covers that of another under ``facts``."""
-        # Subsets of different dimensionality never cover each other
+        """Returns True if this subset covers (using a bounding box) another
+        subset."""
+
+        # Subsets of different dimensionality can never cover each other.
         if self.dims() != other.dims():
             return False
         return bounding_box_covers(self, other, facts, approximation=True)
 
     def covers_precise(self, other: "Subset", facts: symbolic.Facts = symbolic.Facts.none()) -> bool:
-        """Returns True if this subset provably contains every element of another under ``facts``."""
-        # Subsets of different dimensionality never cover each other
+        """Returns True if self contains all the elements in other."""
+
+        # Subsets of different dimensionality can never cover each other.
         if self.dims() != other.dims():
             return False
         if not bounding_box_covers(self, other, facts, approximation=False):

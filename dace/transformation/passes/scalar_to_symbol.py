@@ -257,17 +257,16 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
                         # an "attribute" call, e.g., "dace.int64". These calls
                         # are not supported currently by the SymPy-based
                         # symbolic module.
-                        if any(isinstance(expr, ast.Call) for expr in ast.walk(cb.code[0].value)):
-                            # Symbols defined in the state, including loop variables
-                            tasklet_types = {
-                                **resolver.defined_at(state, edge.src),
-                                **{e.dst_conn: sdfg.arrays[e.data.data].dtype for e in state.in_edges(edge.src)},
-                            }
-                            detector = AttributedCallDetector(tasklet_types)
-                            detector.visit(cb.code[0].value)
-                            if detector.detected:
-                                candidates.remove(candidate)
-                                continue
+                        # Symbols defined in the state, including loop variables
+                        tasklet_types = {
+                            **resolver.defined_at(state, edge.src),
+                            **{e.dst_conn: sdfg.arrays[e.data.data].dtype for e in state.in_edges(edge.src)},
+                        }
+                        detector = AttributedCallDetector(tasklet_types)
+                        detector.visit(cb.code[0].value)
+                        if detector.detected:
+                            candidates.remove(candidate)
+                            continue
                     elif cb.language is dtypes.Language.CPP:
                         # Try to match a single C assignment
                         cstr = cb.as_string.strip()

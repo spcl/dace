@@ -7,7 +7,7 @@ declarations of the same names. A repository does not know the graph: ``dace.sdf
 
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, NamedTuple
+from typing import Any
 
 import numpy as np
 import sympy
@@ -138,11 +138,6 @@ class SymbolRepo:
         self.require_declared(name)
         self.declare(name, dtype, self.predicates.get(name, NO_PREDICATES))
 
-    def set_predicates(self, name: str, predicates: frozenset[Predicate]) -> None:
-        """Replaces the sign predicates of a declared name."""
-        self.require_declared(name)
-        self.declare(name, self.types[name], predicates)
-
     def require_declared(self, name: str) -> None:
         """Raises ``KeyError`` if ``name`` is not declared."""
         if name not in self.types:
@@ -262,48 +257,32 @@ def symbol_repo_property() -> Property:
     )
 
 
-class VisibleFacts(NamedTuple):
-    """The relations, integer names and names of other types visible in a scope. Immutable, so inner scopes share it."""
+def facts_inside(
+    around: Facts,
+    types: Mapping[str, dtypes.typeclass | None],
+    ranges: Collection[tuple[str, sympy.Expr, sympy.Expr, sympy.Expr]],
+    repo: SymbolRepo | None,
+) -> Facts:
+    """The facts inside a scope.
 
-    relations: tuple[Relation, ...]
-    integers: frozenset[str]
-    nonintegers: frozenset[str]
-
-    def with_types(self, types: Mapping[str, dtypes.typeclass | None]) -> "VisibleFacts":
-        """These facts with new types for names."""
-        integers = integer_names(types)
-        others = {name for name, dtype in types.items() if dtype is not None and name not in integers}
-        return self._replace(
-            integers=self.integers.difference(types).union(integers),
-            nonintegers=self.nonintegers.difference(types).union(others),
-        )
-
-    def with_relations(self, relations: Iterable[Relation]) -> "VisibleFacts":
-        """These facts with more relations."""
-        return self._replace(relations=(*self.relations, *relations))
-
-    def enter(
-        self,
-        types: Mapping[str, dtypes.typeclass | None],
-        ranges: Collection[tuple[str, sympy.Expr, sympy.Expr, sympy.Expr]],
-        repo: SymbolRepo | None,
-    ) -> "VisibleFacts":
-        """What is known inside an inner scope.
-
-        :param types: The types of the names the scope binds. They hide what the names meant outside.
-        :param ranges: The iterators of the scope, each with its first and last value and its step.
-        :param repo: The declarations of the scope.
-        """
-        outer = (relation for relation in self.relations if relation_names(relation).isdisjoint(types))
-        inside = self._replace(relations=tuple(outer)).with_types(types)
-        for name, low, high, step in ranges:
-            # A noninteger name cannot bound an integer range
-            reads = {str(free) for bound in (low, high, step) for free in bound.free_symbols}
-            if name in inside.integers and inside.nonintegers.isdisjoint(reads):
-                if step.is_negative:
-                    low, high = high, low
-                iterator = symbolic.symbol(name)
-                inside = inside.with_relations(
-                    [Relation(RelationKind.LE, low, iterator), Relation(RelationKind.LE, iterator, high)]
-                )
-        return inside if repo is None else inside.with_relations(repo.facts().relations)
+    :param around: The facts around the scope.
+    :param types: The types of the names the scope binds. They hide what the names meant outside.
+    :param ranges: The iterators of the scope, each with its first and last value and its step.
+    :param repo: The declarations of the scope.
+    """
+    integers = around.integers.difference(types) | integer_names(types)
+    relations = [relation for relation in around.relations if relation_names(relation).isdisjoint(types)]
+    for name, low, high, step in ranges:
+        iterator = symbolic.symbol(name)
+        if step.is_negative:
+            low, high = high, low
+        bounds = [Relation(RelationKind.LE, low, iterator), Relation(RelationKind.LE, iterator, high)]
+        # A name that is not an integer cannot bound an integer range
+        if (
+            all(relation_names(bound) <= integers for bound in bounds)
+            and {str(s) for s in step.free_symbols} <= integers
+        ):
+            relations += bounds
+    if repo is not None:
+        relations += repo.facts().relations
+    return Facts(relations, integers, check=False)

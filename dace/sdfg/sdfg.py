@@ -47,13 +47,7 @@ from dace.properties import (
 from dace.sdfg import nodes as nd
 from dace.sdfg.graph import SubgraphView, generate_element_id
 from dace.sdfg.replace import replace_properties_dict
-from dace.sdfg.state import (
-    ConditionalBlock,
-    ControlFlowBlock,
-    ControlFlowRegion,
-    LoopRegion,
-    SDFGState,
-)
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.symbol_repo import SymbolRepo, holds_integer, integer_names, is_integer_type, symbol_repo_property
 from dace.sdfg.symbol_scopes import (
     binding_elements,
@@ -1090,8 +1084,21 @@ class SDFG(ControlFlowRegion):
         else:
             symrepl = {k: v for k, v in symrepl.items() if str(k) != str(v)}
 
+        # Replace in arrays and symbols (if a variable name)
         if replace_keys:
-            self.replace_declared_names(repldict, symrepl)
+            # Filter out nested data names, as we cannot and do not want to replace names in nested data descriptors
+            repldict_filtered = {k: v for k, v in repldict.items() if "." not in k}
+            renames = {name: value for name, value in repldict_filtered.items() if validate_name(value)}
+            self._symbol_repo.replace(
+                repldict_filtered,
+                {name: sympy.sympify(symrepl[symbolic.pystr_to_symbolic(name)]) for name in repldict_filtered},
+                check=True,
+            )
+            for entries in (self._arrays, self.constants_prop, self.callback_mapping):
+                _replace_dict_keys(entries, renames)
+                for name in repldict_filtered.keys() - renames.keys():
+                    _remove_dict_keys(entries, name)
+            _replace_dict_values(self.callback_mapping, renames)
 
         token = symbolic.substituted_integers.set(integer_names(self.symbols))
         try:
@@ -1102,25 +1109,6 @@ class SDFG(ControlFlowRegion):
             super().replace_dict(repldict, symrepl, replace_in_graph, replace_keys)
         finally:
             symbolic.substituted_integers.reset(token)
-
-    def replace_declared_names(
-        self, repldict: Mapping[str, str], symrepl: Mapping[symbolic.SymbolicType, symbolic.SymbolicType]
-    ) -> None:
-        """Replaces the names of data containers, symbols, constants and callbacks. A name replaced by an expression is
-        removed."""
-        # Members of nested data have no entry of their own
-        names = {name: value for name, value in repldict.items() if "." not in name}
-        renames = {name: value for name, value in names.items() if validate_name(value)}
-        self._symbol_repo.replace(
-            names,
-            {name: sympy.sympify(symrepl[symbolic.pystr_to_symbolic(name)]) for name in names},
-            check=True,
-        )
-        for entries in (self._arrays, self.constants_prop, self.callback_mapping):
-            _replace_dict_keys(entries, renames)
-            for name in names.keys() - renames.keys():
-                _remove_dict_keys(entries, name)
-        _replace_dict_values(self.callback_mapping, renames)
 
     def add_symbol(
         self,
@@ -1167,14 +1155,6 @@ class SDFG(ControlFlowRegion):
         """
         self._symbol_repo.set_type(name, dtype)
 
-    def set_symbol_predicates(self, name: str, predicates: frozenset[symbolic.Predicate]) -> None:
-        """Replaces the sign predicates of a declared symbol.
-
-        :raise KeyError: If the symbol is not declared.
-        :raise InconsistentPremisesError: If the predicates contradict the SDFG's facts.
-        """
-        self._symbol_repo.set_predicates(name, predicates)
-
     def add_symbol_relation(self, relation: symbolic.Relation | sympy.Basic | str) -> None:
         """Assumes a relation between declared symbols. Adding a known relation again does nothing.
 
@@ -1196,21 +1176,10 @@ class SDFG(ControlFlowRegion):
         """The facts declared for this SDFG's symbols. Every symbol that scales a dimension is nonnegative. Excludes
         symbols that an interstate edge assigns."""
         own = self._symbol_repo.facts()
-        extents = [
-            symbolic.predicate_relation(symbolic.Predicate.NONNEGATIVE, symbolic.symbol(name))
-            for name in sorted(self.extent_symbols())
-        ]
-        assigned = interstate_bound_names(self)
-        return symbolic.Facts(
-            [relation for relation in (*own.relations, *extents) if not symbolic.relation_names(relation) & assigned],
-            own.integers,
-        )
-
-    def extent_symbols(self) -> set[str]:
-        """The declared symbols of which a dimension of a data container is a positive multiple."""
         dimensions = {dim for desc in self._arrays.values() for dim in desc.shape if isinstance(dim, sympy.Expr)}
         factors = (dim.as_coeff_Mul() for dim in dimensions)
-        return {
+        # The declared symbols of which a dimension is a positive multiple
+        scaling = {
             base.name
             for coefficient, base in factors
             if coefficient.is_positive
@@ -1218,6 +1187,15 @@ class SDFG(ControlFlowRegion):
             and not isinstance(base, symbolic.UndefinedSymbol)
             and base.name in self.symbols
         }
+        extents = [
+            symbolic.predicate_relation(symbolic.Predicate.NONNEGATIVE, symbolic.symbol(name))
+            for name in sorted(scaling)
+        ]
+        assigned = interstate_bound_names(self)
+        return symbolic.Facts(
+            [relation for relation in (*own.relations, *extents) if not symbolic.relation_names(relation) & assigned],
+            own.integers,
+        )
 
     @property
     def symbol_repo(self) -> SymbolRepo:
@@ -1227,7 +1205,7 @@ class SDFG(ControlFlowRegion):
     @property
     def symbols(self) -> Mapping[str, dtypes.typeclass]:
         """Read-only view of the symbol types. Change symbols with ``add_symbol``, ``remove_symbol``,
-        ``set_symbol_type``, ``set_symbol_predicates`` and ``add_symbol_relation``."""
+        ``set_symbol_type`` and ``add_symbol_relation``."""
         return types.MappingProxyType(self._symbol_repo.types)
 
     def remove_symbol(self, name):
@@ -2509,6 +2487,7 @@ class SDFG(ControlFlowRegion):
                               exists, finds a new name to add.
         :param bound_names: Names that scopes will bind, so shapes naming them declare no symbol.
         :return: Name of the new data descriptor
+        :raise InconsistentPremisesError: If a symbol object in the shape disagrees with the declaration of its name.
         """
         if not isinstance(name, str):
             raise TypeError(f"Data descriptor name must be a string. Got {type(name).__name__}")
@@ -2524,8 +2503,9 @@ class SDFG(ControlFlowRegion):
             #   same behavior and is maintained for compatibility. This behavior is
             #   triggered by tests/python_frontend/structures/structure_python_test.py::test_rgf`.
             name = self._find_new_name(name)
-            if "." in name:
-                name = self._find_new_name(name.replace(".", "_"))
+            name = name.replace(".", "_")
+            if self.is_name_used(name):
+                name = self._find_new_name(name)
         else:
             # We do not check for data constant, because there is a link between the constants and
             #  the data descriptors.
@@ -2534,23 +2514,11 @@ class SDFG(ControlFlowRegion):
             if name in self.symbols:
                 raise FileExistsError(f'Can not create data descriptor "{name}", the name is used by a symbol.')
 
-        self.declare_shape_symbols(name, datadesc, bound_names)
-        self._arrays[name] = datadesc
-        return name
-
-    def declare_shape_symbols(self, name: str, desc: dt.Data, bound_names: AbstractSet[str] = frozenset()) -> None:
-        """Declares the symbols that size a data container, with the type and predicates of their symbol objects.
-
-        Only a dimension or stride that is a symbol, such as ``N``, declares it. Other expressions, such as ``N + 1``,
-        declare nothing. A declared symbol keeps its type and gains the predicates.
-
-        :param name: The name of the data container.
-        :param desc: The descriptor of the data container.
-        :param bound_names: Names that scopes will bind.
-        :raise InconsistentPremisesError: If a symbol object disagrees with the declaration of its name.
-        """
+        # Declare the symbols that size the container. Only a dimension or stride that is a symbol, such as ``N``,
+        # declares it. Other expressions, such as ``N + 1``, declare nothing. A declared symbol keeps its type and
+        # gains the predicates of the symbol object.
         others = self._arrays.keys() | self.constants_prop.keys() | bound_names | set(self.arg_names)
-        sizes = {size.name: size.declaration for size in _dimensions_and_strides(desc) if type(size) is symbolic.symbol}
+        sizes = {s.name: s.declaration for s in _dimensions_and_strides(datadesc) if type(s) is symbolic.symbol}
         for size, new in sizes.items():
             if size in others or (size not in self.symbols and size in scope_bound_names(self)):
                 continue
@@ -2568,6 +2536,9 @@ class SDFG(ControlFlowRegion):
                 )
             if size not in self.symbols or not new.predicates <= signs:
                 self._symbol_repo.declare(size, dtype, new.predicates | signs)
+
+        self._arrays[name] = datadesc
+        return name
 
     def add_datadesc_view(self, name: str, datadesc: dt.Data, find_new_name=False) -> str:
         """Adds a view of a given data descriptor to the SDFG array store.

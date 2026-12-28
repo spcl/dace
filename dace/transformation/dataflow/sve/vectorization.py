@@ -159,8 +159,10 @@ class SVEVectorization(transformation.SingleStateTransformation):
         current_map.schedule = dace.dtypes.ScheduleType.SVE_Map
 
         for name in sorted(str(free) for free in dace.symbolic.pystr_to_symbolic(self.vec_len).free_symbols):
-            if name not in sdfg.symbols:
-                sdfg.add_symbol(name, dace.symbolic.DEFAULT_SYMBOL_TYPE)
+            if name == util.SVE_LEN.name and name not in sdfg.symbols:
+                sdfg.add_symbol(name, dace.int32)  # The generated code defines it as an integer
+            elif name not in sdfg.symbols:
+                raise ValueError(f'The vector length uses the undeclared symbol "{name}". Declare it with add_symbol.')
 
         # Infer all connector types and apply them
         inferred = infer_types.infer_connector_types(sdfg, state, subgraph)

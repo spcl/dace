@@ -122,10 +122,10 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         """Current SDFGState in the SDFG that we are building."""
 
         self._known_data_outside_nestedSDFG: set[str] | None = None
+        """In case we are inside a nested SDFG, this list previously accessed data (arrays and scalars) outside the nestedSDFG."""
 
         #: The types of the names visible around each nested SDFG. Its parent declares them only after the visit.
         self._outer_types: dict[SDFG, dict[str, dtypes.typeclass]] = {}
-        """In case we are inside a nested SDFG, this list previously accessed data (arrays and scalars) outside the nestedSDFG."""
 
         self._interstate_symbols: list[tn.AssignNode] = []
         """Interstate symbol assignments. Will be assigned with the next state transition."""

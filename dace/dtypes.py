@@ -627,12 +627,8 @@ def result_type_of(lhs, *rhs):
     # Extract the type if symbolic or data
     from dace.data import Data
 
-    def type_of(operand: Any) -> Any:
-        if type(operand).__name__ == "symbol":
-            return operand.declaration.dtype  # Declared type of a symbol object
-        return operand.dtype if isinstance(operand, Data) else operand
-
-    lhs, rhs = type_of(lhs), type_of(rhs)
+    lhs = lhs.declaration.dtype if type(lhs).__name__ == "symbol" else lhs.dtype if isinstance(lhs, Data) else lhs
+    rhs = rhs.declaration.dtype if type(rhs).__name__ == "symbol" else rhs.dtype if isinstance(rhs, Data) else rhs
 
     if lhs == rhs:
         return lhs  # Types are the same, return either

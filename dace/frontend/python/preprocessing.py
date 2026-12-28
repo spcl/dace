@@ -215,19 +215,6 @@ class RewriteSympyEquality(ast.NodeTransformer):
         return self.generic_visit(node)
 
 
-def decide(condition: sympy.Basic, scope: dict[str, Any]) -> symbolic.Truth:
-    """Whether a comparison holds under the declarations of the symbols in ``scope``."""
-    relation = symbolic.comparison_relation(condition)
-    if relation is None:
-        return symbolic.Truth.UNKNOWN
-    program_symbols = [value for value in scope.values() if isinstance(value, symbolic.symbol)]
-    declared = SymbolRepo(
-        {s.name: s.declaration.dtype for s in program_symbols},
-        {s.name: s.declaration.predicates for s in program_symbols},
-    )
-    return symbolic.ask(relation, declared.facts())
-
-
 class ConditionalCodeResolver(ast.NodeTransformer):
     """
     Replaces if conditions by their bodies if can be evaluated at compile time.
@@ -250,9 +237,17 @@ class ConditionalCodeResolver(ast.NodeTransformer):
 
             # Check symbolic conditions separately
             if isinstance(result, sympy.Basic):
-                truth = decide(result, self.globals_and_locals)
-                if truth is not symbolic.Truth.UNKNOWN:
-                    return node.body if truth is symbolic.Truth.TRUE else node.orelse
+                # The declarations of the program's symbols may decide a comparison
+                relation = symbolic.comparison_relation(result)
+                if relation is not None:
+                    values = [v for v in self.globals_and_locals.values() if isinstance(v, symbolic.symbol)]
+                    declared = SymbolRepo(
+                        {v.name: v.declaration.dtype for v in values},
+                        {v.name: v.declaration.predicates for v in values},
+                    )
+                    truth = symbolic.ask(relation, declared.facts())
+                    if truth is not symbolic.Truth.UNKNOWN:
+                        return node.body if truth is symbolic.Truth.TRUE else node.orelse
                 if result == True:
                     # Only return "if" body
                     return node.body

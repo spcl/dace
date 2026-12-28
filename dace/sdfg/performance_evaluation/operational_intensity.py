@@ -88,7 +88,7 @@ def symeval(val, symbols):
     """
     first_replacement = {pystr_to_symbolic(k): pystr_to_symbolic("__REPLSYM_" + k) for k in symbols.keys()}
     second_replacement = {pystr_to_symbolic("__REPLSYM_" + k): v for k, v in symbols.items()}
-    return val.subs(first_replacement).subs(second_replacement)
+    return simplify(val.subs(first_replacement).subs(second_replacement))
 
 
 def evaluate_symbols(base, new):

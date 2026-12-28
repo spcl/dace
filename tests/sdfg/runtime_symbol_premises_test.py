@@ -5,7 +5,7 @@ import pytest
 
 import dace
 from dace import symbolic
-from dace.codegen.premises import PremiseCheck, program_premises
+from dace.codegen.premises import check_premises, program_premises
 from dace.config import set_temporary
 from dace.symbolic_facts import Relation, RelationKind
 
@@ -50,7 +50,8 @@ def test_the_config_switches_the_checks_off():
 
 def test_generated_code_contains_no_checks():
     with_premises, without = ordered_symbols_program(), sum_of_ordered_symbols.to_sdfg()
-    without.set_symbol_predicates("P", frozenset())
+    without.remove_symbol("P")
+    without.add_symbol("P", dace.int64)
     assert [obj.clean_code for obj in with_premises.generate_code()] == [
         obj.clean_code for obj in without.generate_code()
     ]
@@ -75,9 +76,9 @@ def test_every_relation_kind_is_checked_exactly():
         (Relation(RelationKind.LT, M, N * N), (np.int32(1), np.int32(65536)), (1, 1)),
     ]
     for premise, good, bad in cases:
-        check = PremiseCheck(premise)
-        assert check.names == ["M", "N"]
-        assert check.holds(good) and not check.holds(bad), premise
+        check_premises("program", [premise], dict(zip("MN", good)))
+        with pytest.raises(ValueError, match="does not hold"):
+            check_premises("program", [premise], dict(zip("MN", bad)))
 
 
 def test_comparisons_of_symbols_and_constants_are_facts_checked_on_entry():

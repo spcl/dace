@@ -198,11 +198,6 @@ def test_bare_serialization_is_stable_across_a_load():
 
 
 if __name__ == "__main__":
-    test_scope_authority_overrides_and_restores()
-    test_registered_sdfg_symbol_roundtrips_its_dtype()
-    test_map_iterator_dtype_follows_scope()
-    test_nested_symbol_mapping_referencing_outer_map_param_roundtrips()
-    test_literal_bound_does_not_widen_the_iteration_symbol()
-    test_literal_too_wide_for_the_default_still_widens()
-    test_loading_does_not_retype_subset_symbols()
-    test_bare_serialization_is_stable_across_a_load()
+    import pytest
+
+    pytest.main([__file__, "-v"])

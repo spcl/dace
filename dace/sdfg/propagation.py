@@ -32,7 +32,7 @@ class MemletPattern:
     A pattern match on a memlet subset that can be used for propagation.
     """
 
-    def can_be_applied(self, expressions, variable_context, node_range, orig_edges, facts: symbolic.Facts):
+    def can_be_applied(self, expressions, variable_context, node_range, orig_edges):
         raise NotImplementedError
 
     def propagate(self, array, expressions, node_range, facts: symbolic.Facts):
@@ -44,9 +44,7 @@ class SeparableMemletPattern:
     """Memlet pattern that can be applied to each of the dimensions
     separately."""
 
-    def can_be_applied(
-        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
-    ):
+    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
         raise NotImplementedError
 
     def propagate(self, array, dim_exprs, node_range, facts: symbolic.Facts):
@@ -57,7 +55,7 @@ class SeparableMemletPattern:
 class SeparableMemlet(MemletPattern):
     """Meta-memlet pattern that applies all separable memlet patterns."""
 
-    def can_be_applied(self, expressions, variable_context, node_range, orig_edges, facts: symbolic.Facts):
+    def can_be_applied(self, expressions, variable_context, node_range, orig_edges):
         # Assuming correct dimensionality in each of the expressions
         data_dims = len(expressions[0])
         self.patterns_per_dim = [None] * data_dims
@@ -75,7 +73,7 @@ class SeparableMemlet(MemletPattern):
 
             for pattern_class in SeparableMemletPattern.extensions().keys():
                 smpattern = pattern_class()
-                if smpattern.can_be_applied(dexprs, variable_context, exact_range, orig_edges, dim, data_dims, facts):
+                if smpattern.can_be_applied(dexprs, variable_context, exact_range, orig_edges, dim, data_dims):
                     self.patterns_per_dim[dim] = smpattern
                     break
 
@@ -107,9 +105,7 @@ class AffineSMemlet(SeparableMemletPattern):
     of the form `a * {index} + b`.
     """
 
-    def can_be_applied(
-        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
-    ):
+    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
 
         params = variable_context[-1]
         defined_vars = variable_context[-2]
@@ -211,7 +207,8 @@ class AffineSMemlet(SeparableMemletPattern):
                     # Map ranges where the last index is not known
                     # exactly are not supported by this pattern.
                     return False
-            if not (node_rb.free_symbols | node_re.free_symbols).issubset(defined_vars):
+            # Match by name
+            if not {str(s) for s in node_rb.free_symbols | node_re.free_symbols}.issubset(map(str, defined_vars)):
                 # Cannot propagate variables only defined in this scope (e.g.,
                 # dynamic map ranges)
                 return False
@@ -328,9 +325,7 @@ class ModuloSMemlet(SeparableMemletPattern):
     Acts as a meta-pattern: Finds the underlying pattern for `f(x)`.
     """
 
-    def can_be_applied(
-        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
-    ):
+    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
         # Pattern does not support unions of expressions
         if len(dim_exprs) > 1:
             return False
@@ -355,7 +350,7 @@ class ModuloSMemlet(SeparableMemletPattern):
         for pattern_class in SeparableMemletPattern.s_smpatterns:
             smpattern = pattern_class()
             if smpattern.can_be_applied(
-                [self.subexpr], variable_context, node_range, orig_edges, dim_index, total_dims, facts
+                [self.subexpr], variable_context, node_range, orig_edges, dim_index, total_dims
             ):
                 self.subpattern = smpattern
 
@@ -385,9 +380,7 @@ class ConstantSMemlet(SeparableMemletPattern):
     current scope) expressions.
     """
 
-    def can_be_applied(
-        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
-    ):
+    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
         # Pattern does not support unions of expressions. TODO: Support
         if len(dim_exprs) > 1:
             return False
@@ -431,9 +424,7 @@ class GenericSMemlet(SeparableMemletPattern):
     """Separable memlet pattern that detects any expression, and propagates
     interval bounds. Used as a last resort."""
 
-    def can_be_applied(
-        self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims, facts: symbolic.Facts
-    ):
+    def can_be_applied(self, dim_exprs, variable_context, node_range, orig_edges, dim_index, total_dims):
         dims = []
         for dim in dim_exprs:
             if isinstance(dim, tuple):
@@ -449,7 +440,9 @@ class GenericSMemlet(SeparableMemletPattern):
             if symbolic.issymbolic(dim):
                 used_symbols.update(dim.free_symbols)
 
-        if not used_symbols.isdisjoint(self.params) and not set(map(str, node_range.free_symbols)).issubset(
+        # Match by name
+        used_names = set(map(str, used_symbols))
+        if not used_names.isdisjoint(map(str, self.params)) and not set(map(str, node_range.free_symbols)).issubset(
             map(str, defined_vars)
         ):
             # Cannot propagate symbols that are undefined in the outer range
@@ -562,7 +555,7 @@ def _subexpr(dexpr, repldict):
 class ConstantRangeMemlet(MemletPattern):
     """Memlet pattern that matches arbitrary expressions with constant range."""
 
-    def can_be_applied(self, expressions, variable_context, node_range, orig_edges, facts: symbolic.Facts):
+    def can_be_applied(self, expressions, variable_context, node_range, orig_edges):
         constant_range = True
         for dim in node_range:
             for rngelem in dim:  # For (begin, end, skip)
@@ -1937,8 +1930,10 @@ def propagate_subset(
     else:
         defined_variables = set(defined_variables)
 
-    if undefined_variables:
-        defined_variables -= {symbolic.pystr_to_symbolic(p) for p in undefined_variables}
+    # Match (un)defined variables by name
+    undefined_names = set(map(str, undefined_variables)) if undefined_variables is not None else set()
+    if undefined_names:
+        defined_variables = {v for v in defined_variables if str(v) not in undefined_names}
 
     # Propagate subset
     param_symbols = [symbolic.pystr_to_symbolic(p) for p in params]
@@ -1966,7 +1961,7 @@ def propagate_subset(
 
         for pclass in MemletPattern.extensions():
             pattern = pclass()
-            if pattern.can_be_applied([subset], variable_context, rng, [md], facts):
+            if pattern.can_be_applied([subset], variable_context, rng, [md]):
                 tmp_subset = pattern.propagate(arr, [subset], rng, facts)
                 break
         else:
@@ -1985,7 +1980,7 @@ def propagate_subset(
                     fsyms = _freesyms(sdim)
                     fsyms_str = set(map(str, fsyms))
                     contains_params |= len(fsyms_str & paramset) != 0
-                    contains_undefs |= len(fsyms_str & set(map(str, undefined_variables or ()))) != 0
+                    contains_undefs |= len(fsyms_str & undefined_names) != 0
                 if contains_params or contains_undefs:
                     tmp_subset_rng.append(ea)
                 else:
