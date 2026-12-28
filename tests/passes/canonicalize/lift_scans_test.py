@@ -409,6 +409,28 @@ def test_a_scan_in_a_loop_named_like_a_parameter_of_the_lift_stays_in_its_row():
     assert np.allclose(out, expected, rtol=1e-14)
 
 
+# Reproducer (never remove): fusing two body states dropped the assignments on the edge between them
+# (canonicalize review carried-masked-2)
+def test_preprocess_keeps_states_whose_edge_assigns_apart():
+    sdfg = dace.SDFG("preprocess_edge")
+    for name in "xy":
+        sdfg.add_array(name, [16], dace.int64)
+    loop = LoopRegion("loop", "i < 8", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    empty = loop.add_state("empty", is_start_block=True)
+    first, second = loop.add_state("first"), loop.add_state("second")
+    for state, name, index, code in ((first, "x", "i", "o = i"), (second, "y", "k", "o = 7")):
+        tasklet = state.add_tasklet("write_" + name, {}, {"o"}, code)
+        state.add_edge(tasklet, "o", state.add_write(name), None, dace.Memlet(f"{name}[{index}]"))
+    loop.add_edge(empty, first, dace.InterstateEdge())
+    loop.add_edge(first, second, dace.InterstateEdge(assignments={"k": "i + 8"}))
+    LiftPreprocess().apply_pass(sdfg, {})
+    sdfg.validate()
+    x, y = np.zeros(16, np.int64), np.zeros(16, np.int64)
+    sdfg(x=x, y=y)
+    assert np.array_equal(x[:8], np.arange(8)) and np.array_equal(y[8:], np.full(8, 7))
+
+
 if __name__ == "__main__":
     test_loops_around_several_scans_are_probed_once()
     test_classify_scan_affine_array()
@@ -428,3 +450,4 @@ if __name__ == "__main__":
     test_lift_scans_lifts_the_affine_row()
     test_a_loop_carrying_two_states_is_not_sliced()
     test_lift_scans_gpu_skips_scan_inside_2d_parallel_loops()
+    test_preprocess_keeps_states_whose_edge_assigns_apart()
