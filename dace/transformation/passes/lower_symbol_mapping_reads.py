@@ -37,6 +37,22 @@ def sizes_of(sdfg: SDFG, name: str) -> set[str]:
     return {str(sym) for sym in sdfg.arrays[name].free_symbols}
 
 
+def retype(sdfg: SDFG, name: str, dtype: dtypes.typeclass) -> None:
+    """Give the symbol ``name`` of ``sdfg``, and every symbol mapped straight from it further in, ``dtype``."""
+    nest = sdfg.parent_nsdfg_node
+    mapped = None if nest is None else nest.symbol_mapping.get(name)
+    # Removing a symbol also removes its mapping
+    sdfg.remove_symbol(name)
+    sdfg.add_symbol(name, dtype)
+    if mapped is not None:
+        nest.symbol_mapping[name] = mapped
+    for state in sdfg.states():
+        for node in state.nodes():
+            if isinstance(node, nodes.NestedSDFG):
+                for inner in [inner for inner, value in node.symbol_mapping.items() if str(value) == name]:
+                    retype(node.sdfg, inner, dtype)
+
+
 def last_store(state: SDFGState, node: nodes.NestedSDFG, name: str) -> nodes.AccessNode | None:
     """The access node of ``name`` that holds what ``state`` stored there last ahead of ``node``."""
     ahead = [
@@ -77,8 +93,12 @@ class LowerSymbolMappingReads(ppl.Pass):
         ]
         return sum(self.lower(state, node) for node, state in nests) or None
 
+    def reads(self, value: Any, sdfg: SDFG) -> bool:
+        """Whether a ``value`` mapped in ``sdfg`` reads data this pass gives an edge."""
+        return reads_an_element(value)
+
     def lower(self, state: SDFGState, node: nodes.NestedSDFG) -> int:
-        mapped = [name for name, value in node.symbol_mapping.items() if reads_an_element(value)]
+        mapped = [name for name, value in node.symbol_mapping.items() if self.reads(value, state.sdfg)]
         if not mapped:
             return 0
         inner = node.sdfg
@@ -94,6 +114,10 @@ class LowerSymbolMappingReads(ppl.Pass):
         assignments: dict[str, str] = {}
         for name in mapped:
             value = symbolic.pystr_to_symbolic(node.symbol_mapping.pop(name))
+            # The frontend types a mapped scalar as an integer: assigning it would truncate
+            desc = state.sdfg.arrays.get(str(value))
+            if isinstance(desc, data.Scalar):
+                retype(inner, name, desc.dtype)
             assignments[name] = symbolic.symstr(self.inside(state, node, value))
         # A loop may lead back to the first block: its edges stay there, the values are read once
         first = inner.start_block
@@ -108,6 +132,8 @@ class LowerSymbolMappingReads(ppl.Pass):
             conn = self.array_inside(state, node, str(array))
             return symbolic.Subscript(symbolic.symbol(conn), *(self.inside(state, node, index) for index in indices))
         if isinstance(value, sympy.Symbol):
+            if str(value) in state.sdfg.arrays:
+                return symbolic.symbol(self.array_inside(state, node, str(value)))
             return self.symbol_inside(state, node, value)
         if not value.args:
             return value
@@ -166,3 +192,20 @@ class LowerSymbolMappingReads(ppl.Pass):
             entries.insert(0, scope)
             scope = state.entry_node(scope)
         state.add_memlet_path(source, *entries, node, dst_conn=conn, memlet=memlet)
+
+
+@properties.make_properties
+@transformation.explicit_cf_compatible
+class LowerSymbolMappingScalarReads(LowerSymbolMappingReads):
+    """Give every Scalar that a symbol mapping names an edge, for simplification.
+
+    The frontend maps a scalar that a condition inside a map body tests, with no connector or memlet, so state fusion
+    ordered nothing after that read and scalar fission renamed the writes away from it.
+    """
+
+    CATEGORY: str = "Simplification"
+
+    def reads(self, value: Any, sdfg: SDFG) -> bool:
+        return any(
+            isinstance(sdfg.arrays.get(str(s)), data.Scalar) for s in symbolic.pystr_to_symbolic(value).free_symbols
+        )
