@@ -197,6 +197,7 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
             # Guard each dim so out-of-bounds threads in a trailing block are skipped.
             minels = map_range.min_element()
             maxels = map_range.max_element()
+            guarded = False
             for dim, (var_name, start, end) in enumerate(zip(scope_map.params[::-1], minels, maxels)):
                 # Emit only the bounds that are not provably always-true.
                 condition = ""
@@ -217,6 +218,15 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
 
                 if len(condition) > 0:
                     scope_manager.open(condition=condition)
+                    guarded = True
+
+            # A map with fewer dimensions than the thread block runs on the first threads of the others
+            for dim in range(len(map_range), 3):
+                if kernel_block_dims[dim] != 1:
+                    scope_manager.open(condition=f"threadIdx.{_named_idx(dim)} == 0")
+                    guarded = True
+            if not guarded:
+                self._current_kernel_spec.whole_warp_maps.add(node)
 
             self.dispatch_and_deallocate(sdfg, cfg, dfg_scope, state_id, node, function_stream, callsite_stream)
 

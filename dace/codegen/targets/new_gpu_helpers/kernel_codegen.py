@@ -575,3 +575,18 @@ def kernel_grid_conditions(kernel_map: nodes.Map, block_dims: list, chiplets: in
 def chiplet_padding_condition(kernel_map: nodes.Map) -> str:
     """Masks the blocks the chiplet padding adds beyond the first dimension of a kernel with a thread-block map."""
     return "%s < %s" % (kernel_map.params[-1], _topy(subsets.Range(kernel_map.range[::-1]).max_element()[0] + 1))
+
+
+#: What the C++ code of a tasklet calls to make threads wait for each other
+BARRIER_CALLS = ("__syncthreads", "this_grid().sync")
+
+
+def threads_communicate(state: SDFGState, kernel: nodes.MapEntry) -> bool:
+    """Whether threads of ``kernel`` wait for each other, or pass elements through a stream."""
+    for node, parent in state.scope_subgraph(kernel).all_nodes_recursive():
+        if isinstance(node, nodes.Tasklet) and node.language == dtypes.Language.CPP:
+            if any(call in node.code.as_string for call in BARRIER_CALLS):
+                return True
+        elif isinstance(node, nodes.AccessNode) and isinstance(node.desc(parent.sdfg), dt.Stream):
+            return True
+    return False

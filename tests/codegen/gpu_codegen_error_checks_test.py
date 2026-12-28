@@ -113,7 +113,7 @@ def cublas_gemm(alpha: float = 1.0) -> dace.SDFG:
 def test_a_failed_target_initializer_stops_before_the_state_it_left_unset():
     """``__dace_init_cuda`` returns early without a gpu_context when no device is present."""
     init = init_function(generated_code(persistent_gpu_transient()), "persistent_gpu_transient")
-    initializer = re.search(r"__result \|= __dace_init_cuda\(", init)
+    initializer = re.search(r"__result \|= __dace_init_(cuda|new_gpu)\(", init)
     assert initializer, "the CUDA target initializer is not called, so this test is anchored on nothing"
     allocation = re.search(r"DACE_GPU_CHECK\(", init)
     assert allocation, "the persistent GPU allocation was not hoisted into the init function"

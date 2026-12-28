@@ -247,8 +247,12 @@ def test_dynamic_map_default_types():
 
 def test_chiplet_distribution():
     code = _cuda_code(_one_dimensional(N), backend="hip", chiplet_number=6)
-    assert "((static_cast<int64_t>(blockIdx.x) % 6) * " in code
-    assert " + static_cast<int64_t>(blockIdx.x) / 6)" in code
+    # The chiplet of a block and its slot within the chiplet. The new generator counts blocks over rows of the grid
+    column = "static_cast<int64_t>(blockIdx.x)"
+    rows = f"(static_cast<int64_t>(blockIdx.y) * static_cast<int64_t>(gridDim.x) + {column})"
+    index = rows if rows in code else column
+    assert f"(({index} % 6) * " in code
+    assert f" + {index} / 6)" in code
 
 
 def test_configured_64bit_index_type_widens_registers():
