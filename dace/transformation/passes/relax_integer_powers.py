@@ -18,6 +18,7 @@ from typing import Any
 import sympy
 
 from dace import SDFG, data, subsets, symbolic
+from dace.frontend.python import astutils
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
@@ -87,12 +88,13 @@ class PowerRelaxer:
         desc.total_size = self.relax(desc.total_size, facts_of)
 
     def relax_text(self, text: str, facts_of: FactsOf) -> str | None:
-        """The Python expression with each provable ``**`` rewritten to ``ipow``, or None if none was.
+        """The Python expression with each provable ``**`` rewritten to ``ipow`` and ``//`` to ``int_floor``, or None if
+        none was.
 
         Rewrites the ``**`` nodes of the AST in place: a round trip through SymPy would reorder the floating-point
         arithmetic around them and print array accesses as ``Subscript(...)`` calls.
         """
-        if not text or "**" not in text:
+        if not text or not any(operation in text for operation in ("**", "//", "py_floor")):
             return None
         try:
             tree = ast.parse(text)
@@ -103,6 +105,10 @@ class PowerRelaxer:
         class PowToIpow(ast.NodeTransformer):
             def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
                 self.generic_visit(node)
+                if isinstance(node.op, ast.FloorDiv):
+                    call = ast.Call(ast.Name("py_floor", ast.Load()), [node.left, node.right], [])
+                    lowered = self.visit_Call(ast.copy_location(call, node))
+                    return node if astutils.rname(lowered) == "py_floor" else lowered
                 if not isinstance(node.op, ast.Pow):
                     return node
                 try:
@@ -115,6 +121,16 @@ class PowerRelaxer:
                 relaxer.relaxed += 1
                 power = node.right if result.free_symbols else ast.Constant(int(result))
                 return ast.copy_location(ast.Call(ast.Name("ipow", ast.Load()), [node.left, power], []), node)
+
+            def visit_Call(self, node: ast.Call) -> ast.AST:
+                self.generic_visit(node)
+                if astutils.rname(node) != "py_floor":
+                    return node
+                quotient = symbolic.with_c_divisions(symbolic.pystr_to_symbolic(ast.unparse(node)), facts_of())
+                if isinstance(quotient, symbolic.int_floor):
+                    relaxer.relaxed += 1
+                    node.func = ast.copy_location(ast.Name("int_floor", ast.Load()), node.func)
+                return node
 
         before = self.relaxed
         tree = PowToIpow().visit(tree)
