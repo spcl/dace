@@ -141,6 +141,47 @@ def test_slots_of_one_array_and_a_second_array_lift_apart():
     assert check(two_carriers_with_slots, reference, {"N": 7}, x=random(0, 7), a=random(1, 7, 2), b=random(2, 7)) == 2
 
 
+@dace.program
+def rounded_output(x: dace.float64[N], out: dace.int64[N], total: dace.float64[1]):
+    s = 0.0
+    for i in range(N):
+        s = s + x[i]
+        out[i] = s
+    total[0] = s
+
+
+@dace.program
+def integer_total(x: dace.float64[N], out: dace.int64[N]):
+    s = np.int64(0)
+    for i in range(N):
+        s += x[i]
+        out[i] = s
+
+
+# Reproducer (never remove): a float accumulator stored into an int output built an invalid Scan
+# (canonicalize review scans-4)
+def test_the_scan_folds_in_the_accumulator_dtype():
+    def reference(x, out, total):
+        sums = np.cumsum(x)
+        out[:] = sums
+        total[0] = sums[-1]
+
+    x = np.full(8, 0.6)
+    assert check(rounded_output, reference, {"N": 8}, x=x, out=np.zeros(8, np.int64), total=np.zeros(1)) == 1
+
+
+# Reproducer (never remove): an integer accumulator of float deltas was scanned over truncated deltas
+# (canonicalize review scans-4)
+def test_an_integer_accumulator_of_float_deltas_truncates_every_step():
+    def reference(x, out):
+        total = 0
+        for i in range(len(x)):
+            total = int(total + x[i])
+            out[i] = total
+
+    check(integer_total, reference, {"N": 9}, x=random(0, 9) * 8 - 4, out=np.zeros(9, np.int64))
+
+
 if __name__ == "__main__":
     test_split_recurrences_keep_a_factor_filled_before_the_loop()
     test_an_operand_index_assigned_in_the_loop_stays_per_iteration()
@@ -148,3 +189,5 @@ if __name__ == "__main__":
     test_an_accumulated_element_picked_in_the_loop_runs()
     test_a_recurrence_stored_at_an_index_assigned_in_the_loop_stays()
     test_slots_of_one_array_and_a_second_array_lift_apart()
+    test_the_scan_folds_in_the_accumulator_dtype()
+    test_an_integer_accumulator_of_float_deltas_truncates_every_step()

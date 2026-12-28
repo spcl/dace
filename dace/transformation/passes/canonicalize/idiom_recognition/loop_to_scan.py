@@ -762,6 +762,10 @@ def _match_one_scalar_carry(
     delta_name, delta_axis, delta_offset, delta_others = delta_info
     if delta_others is None:
         return None
+    # An integer accumulator truncates after every step: summing truncated deltas is another value
+    integral = (*dtypes.INTEGER_TYPES, dtypes.bool_)
+    if sdfg.arrays[acc_name].dtype in integral and sdfg.arrays[delta_name].dtype not in integral:
+        return None
 
     # Output write comes from the write AN (or, exclusively, the read AN) with no update input.
     if exclusive:
@@ -999,12 +1003,13 @@ def _rewrite_scalar_carry(parent: ControlFlowRegion, loop: LoopRegion, info: _Sc
         symbolic.simplify(info.iter_start + info.delta_offset),
         trip,
     )
-    if delta_desc.dtype != out_desc.dtype:
-        in_span = None  # Copy also converts; buffer uses output dtype.
+    # The scan folds in the accumulator's dtype, as the loop does: the copies around it convert
+    if delta_desc.dtype != acc_desc.dtype:
+        in_span = None
     out_span = contiguous_scan_span(
         out_desc, info.out_scan_axis, info.out_other_indices, symbolic.simplify(info.iter_start + info.out_offset), trip
     )
-    if info.exclusive:
+    if info.exclusive or out_desc.dtype != acc_desc.dtype:
         # Exclusive chains seed from the op identity; output writes add the seed separately.
         out_span = None
     if in_span is not None and out_span is not None and info.delta_name == info.out_name:
@@ -1014,13 +1019,13 @@ def _rewrite_scalar_carry(parent: ControlFlowRegion, loop: LoopRegion, info: _Sc
     delta_buf = None
     if in_span is None:
         delta_buf, _ = sdfg.add_array(
-            f"{_DELTA_BUF_PREFIX}{info.out_name}", [trip], out_desc.dtype, transient=True, find_new_name=True
+            f"{_DELTA_BUF_PREFIX}{info.out_name}", [trip], acc_desc.dtype, transient=True, find_new_name=True
         )
         in_span = subsets.Range([(0, trip - 1, 1)])
     scan_buf = None
     if out_span is None:
         scan_buf, _ = sdfg.add_array(
-            f"{_SCAN_BUF_PREFIX}{info.out_name}", [trip], out_desc.dtype, transient=True, find_new_name=True
+            f"{_SCAN_BUF_PREFIX}{info.out_name}", [trip], acc_desc.dtype, transient=True, find_new_name=True
         )
         out_span = subsets.Range([(0, trip - 1, 1)])
 
@@ -1069,17 +1074,11 @@ def _rewrite_scalar_carry(parent: ControlFlowRegion, loop: LoopRegion, info: _Sc
         _emit_scalar_carry_out_write(s_write, sdfg, info, scan_buf, trip)
     if info.acc_used_post_loop:
         # Final accumulator is the last scan output; exclusive output precedes the last update.
-        if info.exclusive:
-            out_desc = sdfg.arrays[info.out_name]
-            final = symbolic.simplify(info.iter_end + info.out_offset)
-            last_out = _build_subset(out_desc, info.out_scan_axis, final, info.out_other_indices)
-            last_delta = symbolic.simplify(in_span[0][1])
-            _emit_scalar_carry_acc_post(
-                s_acc_post, info, info.out_name, last_out, delta_buf or info.delta_name, last_delta
-            )
-        else:
-            last = symbolic.simplify(out_span[0][1])
-            _emit_scalar_carry_acc_post(s_acc_post, info, scan_buf or info.out_name, subsets.Range([(last, last, 1)]))
+        last = symbolic.simplify(out_span[0][1])
+        last_delta = symbolic.simplify(in_span[0][1]) if info.exclusive else None
+        _emit_scalar_carry_acc_post(
+            s_acc_post, info, scan_buf or info.out_name, last, delta_buf or info.delta_name, last_delta
+        )
 
     # Remove the original loop now that its semantics are captured by the new states.
     parent.remove_node(loop)
@@ -1183,15 +1182,20 @@ def _emit_scalar_carry_acc_post(
     state: SDFGState,
     info: _ScalarCarryScan,
     scan_name: str,
-    last: subsets.Range,
-    delta_name: str | None = None,
+    last: Any,
+    delta_name: str,
     last_delta: Any = None,
 ):
-    """Write back the final accumulator value when it is read downstream."""
+    """Write back the final accumulator value when it is read downstream. ``last_delta`` marks an exclusive scan:
+    its scan ran unseeded and stops one delta short, so the seed and that delta are folded in here."""
     scan_read = state.add_read(scan_name)
     acc_write = state.add_write(info.acc_name)
-    inputs = {"__v"} if last_delta is None else {"__v", "__d"}
-    code = "__o = __v" if last_delta is None else f"__o = {_SCAN_OP_TO_EXPR[info.op].format(a='__v', b='__d')}"
+    inputs = {"__v"}
+    code = "__o = __v"
+    if last_delta is not None:
+        inputs = {"__s", "__v", "__d"}
+        combine = _SCAN_OP_TO_EXPR[info.op]
+        code = f"__o = {combine.format(a=combine.format(a='__s', b='__v'), b='__d')}"
     t = state.add_tasklet(
         name=f"{state.label}_writeback",
         inputs=inputs,
@@ -1207,7 +1211,14 @@ def _emit_scalar_carry_acc_post(
             "__d",
             mm.Memlet(data=delta_name, subset=subsets.Range([(last_delta, last_delta, 1)])),
         )
-    state.add_edge(scan_read, None, t, "__v", mm.Memlet(data=scan_name, subset=copy.deepcopy(last)))
+        state.add_edge(
+            state.add_read(info.acc_name),
+            None,
+            t,
+            "__s",
+            mm.Memlet(data=info.acc_name, subset=subsets.Range([(0, 0, 1)])),
+        )
+    state.add_edge(scan_read, None, t, "__v", mm.Memlet(data=scan_name, subset=subsets.Range([(last, last, 1)])))
     state.add_edge(t, "__o", acc_write, None, mm.Memlet(data=info.acc_name, subset=subsets.Range([(0, 0, 1)])))
 
 
