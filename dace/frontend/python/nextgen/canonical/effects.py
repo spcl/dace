@@ -11,13 +11,13 @@ import ast
 import builtins
 import inspect
 import math
+import sys
 from functools import lru_cache
 from typing import Any
 
 import numpy
 
 from dace import dtypes
-from dace.frontend.python import astutils, iterators
 
 #: Built-in functions that do not change anything, and return the same result if they are called again. Functions such as
 #: ``sum`` are not among them, since they can advance an iterator.
@@ -32,6 +32,8 @@ _IMPURE_FUNCTIONS = frozenset(
     | {"fromfunction", "fromiter", "piecewise"}
 )
 
+_MODULES = ("dace", "math", "numpy")
+
 #: Attributes that are views of an array, so that it does not matter when they are read
 _VIEW_ATTRIBUTES = frozenset({"T", "real", "imag", "flat"})
 
@@ -43,8 +45,14 @@ class ShadowedName:
         return "<variable of the program>"
 
 
-#: No pass finds this object if it looks for a function or a class
-SHADOWED = ShadowedName()
+#: No pass finds these objects if it looks for a function or a class. ``ARRAY`` stands for arguments that are arrays.
+SHADOWED, ARRAY = ShadowedName(), ShadowedName()
+
+#: Attributes of arrays that no other expression can change
+_ARRAY_PROPERTIES = frozenset({"shape", "ndim", "size", "dtype", "itemsize", "nbytes"})
+
+#: Methods of arrays that change the array
+_MODIFYING_METHODS = frozenset({"byteswap", "fill", "itemset", "partition", "put", "resize", "setfield", "setflags", "sort"})
 
 
 def may_have_effects(node: ast.AST | None, global_vars: dict[str, Any]) -> bool:
@@ -64,17 +72,36 @@ def may_have_effects(node: ast.AST | None, global_vars: dict[str, Any]) -> bool:
     return False
 
 
+def _resolve(node: ast.expr, global_vars: dict[str, Any]) -> Any | None:
+    """The object that a name, an attribute or a constant refers to, or None if only the program knows it."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in global_vars:
+            return global_vars[node.id]
+        # Preprocessing replaces module aliases by the name of the module, which may not be in the globals
+        return sys.modules.get(node.id) if node.id in _MODULES else getattr(builtins, node.id, None)
+    if isinstance(node, ast.Attribute):
+        value = _resolve(node.value, global_vars)
+        try:
+            return None if value is None else getattr(value, node.attr, None)
+        except Exception:  # Properties can run any code
+            return None
+    return None
+
+
+def _is_array(node: ast.expr, global_vars: dict[str, Any]) -> bool:
+    return isinstance(node, ast.Name) and global_vars.get(node.id) is ARRAY
+
+
 def _is_pure_call(call: ast.Call, global_vars: dict[str, Any]) -> bool:
     if any(keyword.arg in (None, "out", "key") for keyword in call.keywords):
         return False
     if any(isinstance(argument, ast.Starred) for argument in call.args):
         return False
-    function = iterators.closure_value(call.func, global_vars)
-    if function is iterators.UNRESOLVED:
-        # Preprocessing replaces module aliases by the name of the module, which may not be in the globals
-        module, _, name = astutils.rname(call.func).rpartition(".")
-        if module == "numpy" and "numpy" not in global_vars:
-            function = getattr(numpy, name, None)
+    if isinstance(call.func, ast.Attribute) and _is_array(call.func.value, global_vars):
+        return hasattr(numpy.ndarray, call.func.attr) and call.func.attr not in _MODIFYING_METHODS
+    function = _resolve(call.func, global_vars)
     if (function is min or function is max) and len(call.args) > 1:
         return True
     if any(function is each for each in _PURE_BUILTINS) or isinstance(function, dtypes.typeclass):
@@ -112,8 +139,13 @@ def is_settled(node: ast.expr, global_vars: dict[str, Any]) -> bool:
         return True
     if isinstance(node, ast.UnaryOp):
         return isinstance(node.operand, ast.Constant)
+    if isinstance(node, ast.Subscript):  # The size of an array
+        is_shape = isinstance(node.value, ast.Attribute) and node.value.attr == "shape"
+        return is_shape and isinstance(node.slice, ast.Constant) and _is_array(node.value.value, global_vars)
     if isinstance(node, ast.Attribute):
         if node.attr in _VIEW_ATTRIBUTES and isinstance(node.value, ast.Name):
+            return True
+        if node.attr in _ARRAY_PROPERTIES and _is_array(node.value, global_vars):
             return True
         root = node.value
         while isinstance(root, ast.Attribute):
@@ -122,7 +154,7 @@ def is_settled(node: ast.expr, global_vars: dict[str, Any]) -> bool:
             return True
         if isinstance(root, ast.Name):
             value = global_vars.get(root.id, getattr(builtins, root.id, None))
-            return value is not SHADOWED and (value is not None or root.id in ("dace", "numpy", "math"))
+            return not isinstance(value, ShadowedName) and (value is not None or root.id in _MODULES)
     return False
 
 

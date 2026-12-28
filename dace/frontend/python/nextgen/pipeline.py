@@ -14,8 +14,9 @@ The canonical form is verified once, after all canonicalization passes.
 import ast
 from typing import Protocol, runtime_checkable
 
+from dace import data
 from dace.frontend.python.nextgen.canonical.cpa import ExplicitConsume, verify_canonical
-from dace.frontend.python.nextgen.canonical.effects import SHADOWED
+from dace.frontend.python.nextgen.canonical.effects import ARRAY, SHADOWED
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 
 
@@ -60,8 +61,10 @@ class PipelineContext:
             if isinstance(node, (ast.Import, ast.ImportFrom))
             for alias in node.names
         }
-        names |= name_flow(tree.body).bound - imported
-        self.global_vars.update(dict.fromkeys(names, SHADOWED))
+        bound = name_flow(tree.body).bound - imported
+        self.global_vars.update(dict.fromkeys(names | bound, SHADOWED))
+        arrays = [name for name, descriptor in self.argtypes.items() if isinstance(descriptor, data.Array)]
+        self.global_vars.update({name: ARRAY for name in arrays if name not in bound})
 
     def fresh_name(self, prefix: str = "__tmp") -> str:
         """Creates a name that is unique in the program."""

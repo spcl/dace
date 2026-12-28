@@ -13,7 +13,7 @@ import pytest
 
 import dace
 from dace.frontend.python.nextgen.canonical import cpa
-from dace.frontend.python.nextgen.canonical.effects import SHADOWED, may_have_effects
+from dace.frontend.python.nextgen.canonical.effects import ARRAY, SHADOWED, is_settled, may_have_effects
 from dace.frontend.python.nextgen.canonical.passes import default_passes
 from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
 
@@ -229,17 +229,22 @@ def test_canonical_form(name):
 
 
 def test_effects():
-    global_vars = {"np": np, "log": log, "dace": dace, "sum": SHADOWED, "range": SHADOWED}
+    global_vars = {"np": np, "log": log, "dace": dace, "sum": SHADOWED, "range": SHADOWED, "x": ARRAY}
 
     def check(source):
         return may_have_effects(ast.parse(source, mode="eval").body, global_vars)
 
-    for source in ("a + b[c].d", "abs(a)", "np.sqrt(a)", "np.sum(a, axis=0)", "max(a, b)", "dace.float32(a)", "np.pi"):
+    for source in ("a + b[c].d", "abs(a)", "np.sqrt(a)", "np.sum(a, axis=0)", "max(a, b)", "dace.float32(a)", "np.pi", "x.sum()"):
         assert not check(source), source
-    for source in ("log(a)", "a.pop()", "np.sqrt(a, b)", "np.add(a, 1, out=b)", "np.copyto(a, b)", "np.random.rand()"):
+    for source in ("log(a)", "a.pop()", "np.sqrt(a, b)", "np.add(a, 1, out=b)", "np.copyto(a, b)", "np.random.rand()", "x.sort()"):
         assert check(source), source
     for source in ("(a := 1)", "range(3)", "sum(a)", "next(a)", "max(a)", "abs(*a)", "a[log(1)]", "[log(x) for x in y]"):
         assert check(source), source
+
+    for source in ("a", "-1", "np.pi", "a.T", "x.shape", "x.shape[0]"):
+        assert is_settled(ast.parse(source, mode="eval").body, global_vars), source
+    for source in ("a.n", "sum.n", "a[0]", "-a", "a + 1", "a.shape", "x[0]"):
+        assert not is_settled(ast.parse(source, mode="eval").body, global_vars), source
 
 
 if __name__ == "__main__":

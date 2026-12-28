@@ -198,7 +198,8 @@ Supported only for (supported) method arguments that expect a list/tuple
 6.16 Evaluation order
 ^^^^^^^^^^^^^^^^^^^^^
 
-Supported
+Supported. Expressions with side effects run exactly once, from left to right. The iterations of a map have no order, so
+that ``a[k] += f(i)`` in a map adds to the value that ``a[k]`` has after the call of ``f``.
 
 6.17 Operator precedence
 ^^^^^^^^^^^^^^^^^^^^^^^^
@@ -330,7 +331,7 @@ Supported
 8.3 The for statement
 ^^^^^^^^^^^^^^^^^^^^^
 
-Supported with ``range``, ``parrange``, ``dace.map``, arrays, lists, tuples, generator functions, and combinations of them
+Supported with ``range``, ``parrange`` (unless the program defines another function with this name), ``dace.map``, arrays, lists, tuples, generator functions, and combinations of them
 with ``enumerate``, ``zip`` and ``reversed``. Loops over other Python objects are callbacks.
 
 8.4 The try statement

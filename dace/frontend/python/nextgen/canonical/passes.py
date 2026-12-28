@@ -1726,9 +1726,7 @@ class ANFTransform(_BodyTransformer):
             )
             value = self._flatten(value, hoisted, level="flat")
             if not is_callback and not cpa.is_atom(value):
-                name = self.context.fresh_name("__unpack")
-                hoisted.append(_assign(name, value, statement))
-                value = _name_load(name, statement)
+                value = self._hoist(value, hoisted, "__unpack")
             statement.value = value
             return
         operator = getattr(statement, "augmented_op", None)
@@ -1787,12 +1785,12 @@ class ANFTransform(_BodyTransformer):
             result.append(self._keep_value(flat, hoisted) if any(has_effects[index + 1 :]) else flat)
         return result
 
-    def _hoist(self, expr: ast.expr, hoisted: list[ast.stmt]) -> ast.Name:
+    def _hoist(self, expr: ast.expr, hoisted: list[ast.stmt], prefix: str = "__anf") -> ast.Name:
         """
         Assigns an expression to a new temporary and returns its name, on which the source of the expression is recorded
         for messages (see :mod:`dace.frontend.python.nextgen.provenance`).
         """
-        temp = self.context.fresh_name("__anf")
+        temp = self.context.fresh_name(prefix)
         assignment = _assign(temp, expr, expr)
         hoisted.append(assignment)
         name_node = _name_load(temp, expr)

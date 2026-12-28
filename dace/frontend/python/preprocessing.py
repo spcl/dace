@@ -2303,7 +2303,7 @@ def preprocess_dace_program(
         # The canonicalization of the new frontend imports this module
         from dace.frontend.python.nextgen.canonical.generators import GeneratorInliner
 
-        src_ast = GeneratorInliner(global_vars, modules).visit(src_ast)
+        src_ast = GeneratorInliner(global_vars, modules, argtypes).visit(src_ast)
 
     imported: dict[str, Any] = {}
     if disallowed_stmts is not None and "Import" not in disallowed_stmts:
