@@ -669,7 +669,8 @@ class OffloadToAccelerator(ppl.Pass):
     ) -> None:
         """Copy ``moved`` and ``duplicated`` to the host in one state at entry and retarget every use of ``moved`` to
         its host copy; the ``written`` ones are copied back at every exit."""
-        sinks = sdfg.sink_nodes()
+        returns = [block for block in sdfg.all_control_flow_blocks() if isinstance(block, ReturnBlock)]
+        sinks = [block for block in sdfg.sink_nodes() if block not in returns]
         existing = OrderedSet(sdfg.all_control_flow_blocks())
         self.create_interstate_copy(sdfg, None, sdfg.start_block, moved | duplicated, to_gpu=False)
 
@@ -683,11 +684,13 @@ class OffloadToAccelerator(ppl.Pass):
             for name, host_name in rename.items():
                 edge.data.replace(name, host_name)
 
-        # Every exit needs the write-back, not just one: a sink each side of a branch is two ways out.
+        # Every way out needs the write-back: each last block, and each return, which ends the program where it stands
         back = OrderedSet(name for name in moved if name in written)
         if back:
             for sink in sinks:
                 self.create_interstate_copy(sdfg, sink, None, back, to_gpu=True)
+            for block in returns:
+                self.create_interstate_copy(sdfg, None, block, back, to_gpu=True)
 
     def place_single_sided_data(self, sdfg: SDFG) -> None:
         """Give single-sided containers one host/device home before per-state placement.
