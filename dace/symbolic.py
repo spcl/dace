@@ -385,7 +385,8 @@ class TypedConstant(sympy.AtomicExpr):
         return self
 
     def _hashable_content(self):
-        return (self.value, self.dtype)
+        # SymPy orders expressions by these values, and a typeclass has no order
+        return (self.value, self.dtype.ctype)
 
     def _sympystr(self, printer):
         if hasattr(printer, "_print_TypedConstant"):

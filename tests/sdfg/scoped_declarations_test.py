@@ -140,7 +140,16 @@ def test_every_iterator_has_a_type():
     assert entry.new_symbols(sdfg, state, sdfg.symbols) == {"i": dace.int64, "j": dace.int64}
 
 
+# Reproducer (never remove): SymPy failed to order two typed constants (npbench resnet on GPU, #2673)
+def test_a_bound_with_a_repeated_literal_has_a_type():
+    bound = symbolic.pystr_to_symbolic("int_ceil(C*(H + 2)*(W + 2), 32) - 1")
+    assert infer_iteration_symbol_type(0, bound, symbols=dict.fromkeys("CHW", dace.int64)) == dace.int64
+    constants = [symbolic.TypedConstant(2, dtype) for dtype in (dace.int32, dace.int64)]
+    assert constants[0].compare(constants[1]) == -constants[1].compare(constants[0]) != 0
+
+
 if __name__ == "__main__":
+    test_a_bound_with_a_repeated_literal_has_a_type()
     test_unrolling_keeps_the_declarations_of_inner_loops()
     test_an_assigned_name_takes_the_type_of_its_value_or_the_default()
     test_removing_unused_symbols_keeps_the_symbols_of_premises()

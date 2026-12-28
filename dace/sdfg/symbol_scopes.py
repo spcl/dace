@@ -106,9 +106,11 @@ def take_types_of_parent(sdfg: "SDFG", types: Mapping[str, dtypes.typeclass | No
     for name in sdfg.symbols.keys() - interstate_bound_names(sdfg):
         if types.get(name) is not None:
             sdfg.set_symbol_type(name, types[name])
+    around = {**types, **sdfg.symbols}
     for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, nodes.NestedSDFG):
                 kept = {name for name, value in node.symbol_mapping.items() if str(value) == name}
-                visible = {**types, **sdfg.symbols}
+                state_symbols = state.symbols_defined_at_state(sdfg_symbols=around)
+                visible = state.symbols_defined_at(node, state_symbols=state_symbols)
                 take_types_of_parent(node.sdfg, {name: visible.get(name) for name in kept})

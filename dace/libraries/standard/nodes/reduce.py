@@ -18,7 +18,7 @@ from dace.libraries.standard.environments.cuda import CUDA
 from dace.properties import LambdaProperty, ListProperty, Property
 from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, propagation, scope
 from dace.sdfg import utils as sdutil
-from dace.symbolic import issymbolic, symstr
+from dace.symbolic import issymbolic, symlist, symstr
 from dace.transformation import transformation as pm
 
 
@@ -1348,21 +1348,18 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
             nested_sdfg.add_scalar("s_mem", nsdfg.arrays["_in"].dtype, dtypes.StorageType.GPU_Shared)
             if schedule.multi_axes:
-                nested_sdfg.add_array(
-                    "_in",
-                    [schedule.sequential[0]],
-                    nsdfg.arrays["_in"].dtype,
-                    dtypes.StorageType.GPU_Global,
-                    strides=[schedule.changed_in_strides[schedule.changed_axes[0]]],
-                )
+                stride = schedule.changed_in_strides[schedule.changed_axes[0]]
             else:
-                nested_sdfg.add_array(
-                    "_in",
-                    [schedule.sequential[0]],
-                    nsdfg.arrays["_in"].dtype,
-                    dtypes.StorageType.GPU_Global,
-                    strides=[schedule.in_strides[schedule.axes[0]]],
-                )
+                stride = schedule.in_strides[schedule.axes[0]]
+            for name in sorted(symlist([schedule.sequential[0], stride]).keys() & nsdfg.symbols.keys()):
+                nested_sdfg.add_symbol(name, nsdfg.symbols[name])
+            nested_sdfg.add_array(
+                "_in",
+                [schedule.sequential[0]],
+                nsdfg.arrays["_in"].dtype,
+                dtypes.StorageType.GPU_Global,
+                strides=[stride],
+            )
 
             # thread local accumulator in nested sdfg
             nested_sdfg.add_scalar("acc", nsdfg.arrays["_in"].dtype, dtypes.StorageType.Register, True)
