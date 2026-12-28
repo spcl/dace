@@ -904,9 +904,11 @@ def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode 
     writes = [edge.data.get_dst_subset(edge, state) for edge in incoming]
     if not writes or any(subset is None for subset in writes):
         return None
+    others = [n for n in state.data_nodes() if n.data == name and n is not written]
+    if not others:
+        return None
     after = reachable_nodes(state, written)
     before = reachable_nodes(state, written, forward=False)
-    others = [n for n in state.data_nodes() if n.data == name and n is not written]
     for node in others:
         if node not in after:
             continue
@@ -2798,7 +2800,10 @@ class EliminateDeadStores(ppl.Pass):
         rows: list[Liveness],
         loop_stores: dict[int, tuple[dict[int, bool], dict[int, Range]]],
     ) -> int:
-        """Rewrite the first actionable row of one cached liveness, which filled ``loop_stores``."""
+        """Rewrite the first actionable row of one cached liveness, which filled ``loop_stores``, or every dead write up
+        to the first row that asks for another rewrite: a write no read observes takes only reads with it, so the
+        other dead writes stay dead."""
+        deleted = 0
         owners: dict[int, tuple[SDFG, SDFGState]] | None = None
         for row in rows:
             if owners is None:
@@ -2807,20 +2812,25 @@ class EliminateDeadStores(ppl.Pass):
             if located is None:
                 continue
             sd, state = located
+            if not state.contains_edge(row.write):
+                continue  # an earlier deletion took it along
             peeled, sunk = loop_stores[id(sd)]
             if row.guard is not None:
                 if guarded(state, row.guard):
                     continue
+                if deleted:
+                    return deleted
                 guard(state, row.guard)
                 return 1
             if not row.live:
                 if id(row.write) in peeled:
+                    if deleted:
+                        return deleted
                     if peel_and_drop(sd, state, row.write):
                         return 1
                     owners = None  # it may have peeled before it gave up
                     continue
-                if delete_write(state, row.write):
-                    return 1
+                deleted += delete_write(state, row.write)
                 continue
             if len(row.live) != 1:
                 continue
@@ -2829,6 +2839,8 @@ class EliminateDeadStores(ppl.Pass):
                 continue
             if same_subset(row.live[0], whole_of(desc)):
                 continue
+            if deleted:
+                return deleted
             if id(row.write) in sunk:
                 loops = [region for region in sd.all_control_flow_regions() if isinstance(region, LoopRegion)]
                 moved = sink_apply_sdfg(sd, loops)
@@ -2838,4 +2850,4 @@ class EliminateDeadStores(ppl.Pass):
                 continue
             if shrink_write(sd, state, row.write, row.live[0]):
                 return 1
-        return 0
+        return deleted

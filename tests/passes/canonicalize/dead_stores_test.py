@@ -713,6 +713,33 @@ def test_loop_carried_argument_store_peels_and_transient_stays():
     assert np.allclose(got_a, want_a) and np.allclose(got_b, want_b)
 
 
+def overwritten_copies(count: int) -> dace.SDFG:
+    """``t = a; t = b; out = t`` for ``count`` transients in one state: every first copy is dead."""
+    sdfg = dace.SDFG("overwritten_copies")
+    for name in ("a", "b", "out"):
+        sdfg.add_array(name, [count, 4], dace.float64)
+    state = sdfg.add_state()
+    for row in range(count):
+        name, _ = sdfg.add_transient(f"t{row}", [4], dace.float64)
+        first, second = state.add_access(name), state.add_access(name)
+        state.add_nedge(state.add_read("a"), first, dace.Memlet(f"a[{row}, 0:4] -> [0:4]"))
+        state.add_nedge(first, second, dace.Memlet())
+        state.add_nedge(state.add_read("b"), second, dace.Memlet(f"b[{row}, 0:4] -> [0:4]"))
+        state.add_nedge(second, state.add_write("out"), dace.Memlet(f"{name}[0:4] -> [{row}, 0:4]"))
+    return sdfg
+
+
+def test_the_dead_writes_of_one_analysis_go_together():
+    sdfg = overwritten_copies(5)
+    assert len([found for found in element_liveness(sdfg) if not found.live]) == 5
+    with mock.patch.object(dead_stores, "element_liveness", autospec=True, side_effect=element_liveness) as analyses:
+        assert EliminateDeadStores().apply_pass(sdfg, {}) == 5
+    assert analyses.call_count == 2
+    a, b, out = np.zeros((5, 4)), np.random.rand(5, 4), np.zeros((5, 4))
+    sdfg(a=a, b=b, out=out)
+    assert np.array_equal(out, b)
+
+
 def unread_copy_chain() -> dace.SDFG:
     """``t1 = 3; t2 = t1; t3 = t2`` with nothing reading ``t3``: only DeadDataflowElimination observes it."""
     sdfg = dace.SDFG("unread_copy_chain")
@@ -1021,6 +1048,7 @@ if __name__ == "__main__":
     test_scan_store_moves_after_the_loop_and_values_hold()
     test_a_scan_store_behind_a_conditional_exit_is_not_reported_as_sinkable()
     test_loop_carried_argument_store_peels_and_transient_stays()
+    test_the_dead_writes_of_one_analysis_go_together()
     test_scan_sink_stores_analyses_the_parent_once_for_many_outputs()
     test_the_liveness_reads_the_control_flow_of_each_sdfg_once()
     test_one_analysis_derives_the_facts_of_each_sdfg_once()
