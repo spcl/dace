@@ -3444,7 +3444,8 @@ class OffloadToAccelerator(ppl.Pass):
     ) -> OrderedSet[nodes.Tasklet]:
         """Tasklets of ``state``'s top level that can run before it on the host, in dataflow order.
 
-        Each reads data and writes only scalars no device code writes. Each input is a single element of a container
+        Each reads data and writes only scalars no device code writes; one that reads an array element and whose
+        scalar is copied into one device code writes stays (:meth:`seeds_device_scalar`). Each input is a single element of a container
         neither device code nor ``state`` writes, or a scalar an earlier such tasklet writes. A value that a tasklet
         outside every map computes an array from stays where it is (:meth:`feeds_array_computation`).
         """
@@ -3481,6 +3482,10 @@ class OffloadToAccelerator(ppl.Pass):
                     for edge in writes
                 )
                 and not any(self.feeds_array_computation(sdfg, edge.data.data) for edge in writes)
+                and not (
+                    any(not is_scalar(edge.data.data, sdfg) for edge in reads)
+                    and any(self.seeds_device_scalar(state, edge.dst, device_written) for edge in writes)
+                )
             ):
                 found.add(node)
         return found
@@ -3505,6 +3510,15 @@ class OffloadToAccelerator(ppl.Pass):
                             seen.add(written)
                             pending.append(written)
         return False
+
+    @staticmethod
+    def seeds_device_scalar(state: SDFGState, node: nodes.AccessNode, device_written: AbstractSet[str]) -> bool:
+        """Whether ``node``'s value is copied into a container device code writes, such as the first value of what
+        kernels accumulate into. Computed from an array element, it costs a launch on the device, and a copy of that
+        array to the host otherwise."""
+        return any(
+            isinstance(edge.dst, nodes.AccessNode) and edge.dst.data in device_written for edge in state.out_edges(node)
+        )
 
     def is_device_value(self, sdfg: SDFG, scalar: str) -> bool:
         """Whether device code writes ``scalar``, or is all that reads it: kernels, and tasklets outside every map

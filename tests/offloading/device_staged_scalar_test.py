@@ -8,8 +8,9 @@ import numpy as np
 import pytest
 
 import dace
-from dace import dtypes
+from dace import dtypes, nodes
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 
 def staged_running_max() -> dace.SDFG:
@@ -68,6 +69,77 @@ def test_a_device_staged_scalar_keeps_the_running_maximum():
         assert np.isclose(float(out[0]), max(start, 2.0 * first))
 
 
+def seeded_abs_maximum() -> dace.SDFG:
+    """``m = abs(a[0]); for i: m = max(m, abs(a[i])); b[0] = m``, the seed computed by a tasklet outside every map."""
+    sdfg = dace.SDFG("seeded_abs_maximum")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("a", ["N"], dace.float64)
+    sdfg.add_array("b", [1], dace.float64)
+    sdfg.add_scalar("first", dace.float64, transient=True)
+    sdfg.add_scalar("m", dace.float64, transient=True)
+    state = sdfg.add_state()
+    read = state.add_access("a")
+    first = state.add_access("first")
+    seed = state.add_tasklet("abs", {"x"}, {"y"}, "y = abs(x)")
+    state.add_edge(read, None, seed, "x", dace.Memlet("a[0]"))
+    state.add_edge(seed, "y", first, None, dace.Memlet("first[0]"))
+    seeded = state.add_access("m")
+    state.add_nedge(first, seeded, dace.Memlet("m[0]"))
+    total = state.add_access("m")
+    fold = state.add_mapped_tasklet(
+        "fold",
+        {"i": "0:N"},
+        {"x": dace.Memlet("a[i]")},
+        "y = abs(x)",
+        {"y": dace.Memlet("m[0]", wcr="lambda u, v: max(u, v)")},
+        input_nodes={"a": read},
+        output_nodes={"m": total},
+        external_edges=True,
+    )
+    state.add_nedge(seeded, fold[1], dace.Memlet())
+    state.add_mapped_tasklet(
+        "store",
+        {"j": "0:1"},
+        {"x": dace.Memlet("m[0]")},
+        "y = x",
+        {"y": dace.Memlet("b[j]")},
+        input_nodes={"m": total},
+        external_edges=True,
+    )
+    return sdfg
+
+
+# Reproducer (never remove): the seed ran on the host, so the whole of ``a`` was copied there and the value back
+def test_the_seed_of_a_device_accumulation_is_computed_on_the_device():
+    sdfg = seeded_abs_maximum()
+    for name in "ab":
+        sdfg.arrays[name].storage = dtypes.StorageType.GPU_Global
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    state, seed = next(
+        (state, node)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.Tasklet) and node.label == "abs"
+    )
+    assert state.scope_dict()[seed] is not None
+    # No host copy of ``a`` was made
+    assert [name for name, desc in sdfg.arrays.items() if desc.shape == sdfg.arrays["a"].shape] == ["a"]
+
+
+@pytest.mark.gpu
+def test_a_seeded_accumulation_on_the_device_keeps_the_values():
+    import cupy
+
+    sdfg = seeded_abs_maximum()
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    for values in ([-7.0, 3.0, 5.0], [2.0, -9.0, 4.0], [8.0, -1.0, 5.0]):
+        b = cupy.zeros(1)
+        sdfg(a=cupy.asarray(values), b=b, N=len(values))
+        assert float(b[0]) == np.max(np.abs(values)), (values, b)
+
+
 if __name__ == "__main__":
     test_a_device_staged_scalar_is_not_copied_back_to_the_host()
     test_a_device_staged_scalar_keeps_the_running_maximum()
+    test_the_seed_of_a_device_accumulation_is_computed_on_the_device()
+    test_a_seeded_accumulation_on_the_device_keeps_the_values()
