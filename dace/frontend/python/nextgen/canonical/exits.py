@@ -49,6 +49,8 @@ def extract_exits(
     if isinstance(statement, ast.Return):  # Always returns
         before = [each for each in replaced if isinstance(each, ast.Assign) and each.targets[0].id in replacer.values]
         after = [actions[_RETURN]]
+    elif replacer.used == {_RETURN} and _always_returns([statement]):
+        after = [actions[_RETURN]]
     else:
         after = [ast.If(_compare(replacer.exit_name, ast.Eq(), kind), [actions[kind]], []) for kind in replacer.used]
     for tree in (*before, *after):
@@ -56,6 +58,27 @@ def extract_exits(
             if not hasattr(node, "lineno"):
                 ast.copy_location(node, statement)
     return before, after
+
+
+def _always_returns(body: list[ast.stmt]) -> bool:
+    """
+    Whether statements always return or raise an exception, so that the function does not return None after them. A
+    ``with`` statement may not, as its context manager can suppress an exception.
+    """
+    for node in body:
+        if isinstance(node, (ast.Return, ast.Raise)):
+            return True
+        if isinstance(node, ast.If) and _always_returns(node.body) and _always_returns(node.orelse):
+            return True
+        if type(node).__name__ in ("Try", "TryStar"):
+            completes = _always_returns(node.body) or _always_returns(node.orelse)
+            if completes and all(_always_returns(handler.body) for handler in node.handlers):
+                return True
+            if _always_returns(node.finalbody):
+                return True
+        if isinstance(node, (ast.For, ast.While, ast.Break, ast.Continue)):
+            return False  # Later statements may not run, or run more than once
+    return False
 
 
 def _value_types(return_type: ast.expr | None, returns: list[ast.Return], is_tuple: bool) -> list[ast.expr]:

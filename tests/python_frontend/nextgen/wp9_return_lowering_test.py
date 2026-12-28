@@ -188,6 +188,29 @@ def return_only_in_try_with_hint(a, n: dace.int64) -> dace.float64:
         pass
 
 
+def return_in_every_part_of_try(a, n: dace.int64):
+    try:
+        return int(a[0]) // int(n - 7), n
+    except ZeroDivisionError:
+        return a[1], n
+
+
+def break_or_return_in_try(a, n: dace.int64):
+    for i in range(5):
+        try:
+            if a[i] > n:
+                break
+            return i
+        finally:
+            pass
+    return a
+
+
+def return_in_with(a, n: dace.int64):
+    with np.errstate(all="ignore"):
+        return a / (n - 7), n
+
+
 def return_tuple_in_try(a, n: dace.int64):
     try:
         if n > 3:
@@ -292,6 +315,9 @@ FUNCTIONS = [
     return_in_try,
     return_in_try_with_hint,
     return_only_in_try_with_hint,
+    return_in_every_part_of_try,
+    break_or_return_in_try,
+    return_in_with,
     return_tuple_in_try,
     return_tuple_in_try_with_hint,
     attributes_of_numpy_types,
@@ -376,6 +402,7 @@ def test_only_the_different_element_is_an_object():
 
 
 def test_one_callback_for_each_return():
+    assert len(callbacks_of(return_in_every_part_of_try, np.ones(5))) == 1
     assert len(callbacks_of(none_or_array, np.ones(5))) == 1
     assert len(callbacks_of(boolean_mask, np.ones(5))) == 1
 
