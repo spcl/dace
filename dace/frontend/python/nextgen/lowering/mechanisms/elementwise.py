@@ -16,6 +16,7 @@ from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indexed_subset,
     resolve_access,
+    translate,
     substitute_data_operands,
 )
 from dace.frontend.python.nextgen.lowering.mechanisms import overlap
@@ -336,6 +337,7 @@ def emit_copy(target: DataAccess, source: DataAccess, statement: ast.stmt | None
     Copies the elements of an access to another one of the same shape, which can have the opposite direction or another
     element type. Copy nodes support neither.
     """
+    source, target = translate(source, state), translate(target, state)
     if source.reversed_axes or target.reversed_axes or _converts_elements(source.descriptor, target.descriptor):
         emit_elementwise(target, "__inp", [("__inp", source)], statement, state)
         return
@@ -390,6 +392,8 @@ def emit_elementwise(
     :param operands: Pairs of connector and access.
     :param wcr: Conflict resolution function for accumulations in a dataflow scope.
     """
+    target = translate(target, state)
+    operands = [(connector, translate(access, state)) for connector, access in operands]
     code = expression
     line = getattr(statement, "lineno", 0)
     result_shape = iteration_shape(target, operands, statement, state)

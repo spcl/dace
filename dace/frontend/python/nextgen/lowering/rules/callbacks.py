@@ -26,9 +26,11 @@ from dace.frontend.python import astutils, rebound_values
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
+from dace.frontend.python.nextgen.lowering.access import DataAccess
 from dace.frontend.python.nextgen.lowering.mechanisms import iteration
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.provenance import describe_statement
+from dace.frontend.python.nextgen.semantics.indexing import NEWAXIS, AxisKind
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint, return_hint
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -70,6 +72,12 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     for name in sorted(flow.bound - flow.modified):
         _separate_array(name, name in flow.reads | unassigned, state)
     inputs = _CallbackInputs(statement, flow, state)
+    for name in sorted(flow.bound):
+        binding = state.context.resolve(name)
+        if binding is not None and binding.container in state.context.aliases.reversed:
+            if name in flow.reads | unassigned:
+                inputs.add(name)
+            _add_result(name, statement, state)
     if statement.reason.startswith(_CHANGING_SHAPES):
         for name in sorted(flow.bound):
             _replace_array_by_object(name, name in flow.reads | unassigned, inputs, statement, state)
@@ -335,6 +343,8 @@ class _CallbackInputs:
         binding = context.resolve(name)
         if binding is None:
             self._add_global(name)
+        elif binding.kind == "container" and binding.container in context.aliases.reversed:
+            self._add_reversed_view(name, context.aliases.reversed[binding.container])
         elif binding.kind == "container":
             self.containers[name] = binding.container
         elif binding.kind == "symbol":
@@ -350,6 +360,24 @@ class _CallbackInputs:
             display = ast.Tuple if sequence.kind == "tuple" else ast.List
             elements = [astutils.copy_tree(element) for element in sequence.elements]
             self.values[name] = display(elts=elements, ctx=ast.Load())
+
+    def _add_reversed_view(self, name: str, view: DataAccess) -> None:
+        """Adds a name that refers to an array in the opposite direction, which is a view in Python as well."""
+        base = self.state.context.fresh_name(f"__base_{name}")
+        self.containers[base] = view.container
+        kinds = {slot.axis: slot.kind for slot in view.plan.slots}
+        # The first index selects the elements, and the second one defines the order of the axes
+        elements = [
+            str(begin) if kinds[axis] is AxisKind.DROP else f"({begin}):({end}) + 1:({step})"
+            for axis, (begin, end, step) in enumerate(view.subset.ranges)
+        ]
+        layout = [
+            "None" if entry.kind == NEWAXIS else "::-1" if entry.axis in view.reversed_axes else ":"
+            for entry in view.plan.result_layout()
+        ]
+        value = ast.parse(f"{base}[{', '.join(elements)}][{', '.join(layout)}]", mode="eval").body
+        self._add_names_of(value)
+        self.values[name] = value
 
     def _add_global(self, name: str) -> None:
         """Adds a name that the program does not define before this point."""

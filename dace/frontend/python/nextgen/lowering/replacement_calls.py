@@ -18,7 +18,7 @@ import numpy
 
 from dace import data, dtypes, subsets
 from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access
+from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access, translate
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.inferred import Inferred
@@ -143,6 +143,15 @@ def _prepare(call: ResolvedCall, statement: ast.stmt | None, state: LoweringStat
         result = results.run(call.node, call.descriptors)
         if result is None or result.is_compile_time_value:
             return None
+    reversed_views = call.node.data_arguments & state.context.aliases.reversed.keys()
+    for name in sorted(reversed_views):  # Replacements need a container with the elements in this order
+        if name in result.written or name in result.retyped or result.is_view or result.value == name:
+            return None
+        copied = _copy_operand(DataAccess.whole(name, containers[name]), statement, state)
+        call.substitute(name, copied.container)
+        call.descriptors[copied.container] = containers[copied.container]
+    if reversed_views:
+        return _prepare(call, statement, state)
     if not call.expressions:
         return result
 
@@ -153,6 +162,8 @@ def _prepare(call: ResolvedCall, statement: ast.stmt | None, state: LoweringStat
             access = _compute_operand(expression, call.descriptors[name], statement, state)
         if access is None:
             return None
+        if access.container in state.context.aliases.reversed:
+            access = translate(access, state)
         if access.reversed_axes or str(access.subset) != str(subsets.Range.from_array(containers[access.container])):
             if aliased and access.reversed_axes:
                 return None  # A container for these elements would be a copy
@@ -208,6 +219,23 @@ def _copy_operand(access: DataAccess, statement: ast.stmt | None, state: Lowerin
     result = DataAccess.whole(state.context.add_container("__operand", descriptor), descriptor)
     elementwise.emit_copy(result, access, statement, state)
     return result
+
+
+def create_reversed_view(name: str, access: DataAccess, state: LoweringState) -> str:
+    """
+    Creates the name of a view with the opposite direction (``a[::-1]``), which only exists in the frontend.
+
+    :param name: The name of the view, which is changed if it is in use.
+    :param access: The part of the container.
+    :param state: The lowering state.
+    :return: The container that stands for the view.
+    """
+    access = dataclasses.replace(access, container=viewed_container(access.container, state))
+    descriptor = data.ArrayView(access.descriptor.dtype, access.numpy_shape)
+    container = state.context.add_container(name, descriptor)
+    memlet = Memlet(data=access.container, subset=access.subset)
+    state.context.aliases.record_reversed_view(container, memlet, access)
+    return container
 
 
 def viewed_container(container: str, state: LoweringState) -> str:
@@ -288,6 +316,8 @@ def _create_transposed_view(
     :return: An access to the view, or None if the value is not an entire array or has other dimensions.
     """
     source = create_transposed_view(name, value, state) or resolve_access(value, state)
+    if source is not None and (source.reversed_axes or source.container in state.context.aliases.reversed):
+        return None
     if source is None or type(source.descriptor) not in (data.Array, data.ArrayView, data.ArrayReference):
         return None
     dimensions = len(source.descriptor.shape)

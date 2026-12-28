@@ -325,14 +325,13 @@ def _lower_name_assign(
             raise state.context.unsupported(
                 "Cannot determine the exact NumPy result shape of this subscript", value, "data-dependent-subscript"
             )
-        if access is not None and access.numpy_shape and not access.reversed_axes:
-            # A reversed traversal (``A[::-1]``) is not a view, because its subset is not reversed
+        if access is not None and access.numpy_shape and access.reversed_axes:
+            state.context.bind(target.id, replacement_calls.create_reversed_view(target.id, access, state))
+            return
+        if access is not None and access.numpy_shape:
             view = replacement_calls.create_view(target.id, access, state)
             state.context.bind(target.id, view.container)
             return
-        reversed_source = access.container if access is not None and access.reversed_axes else None
-    else:
-        reversed_source = None
 
     if _aliasing_required(statement):
         # All paths below create a new container, so that the write to the original container would be lost
@@ -365,11 +364,7 @@ def _lower_name_assign(
         value_of_temporary = _compile_time_scalar_value(inferred)
         if value_of_temporary is not None:
             state.context.symbolic_scalar_values[target_access.container] = value_of_temporary
-    if getattr(statement, "augmented_op", None) is None:
-        state.emitter.reversed_copies.pop(target_access.container, None)
     dispatch.lower_computation(target_access, value, statement, state)
-    if reversed_source is not None:
-        state.emitter.add_reversed_copy(target_access.container, reversed_source)
 
 
 def _rename_previous(value: ast.expr, name: str, previous: Binding, state: LoweringState) -> ast.expr:

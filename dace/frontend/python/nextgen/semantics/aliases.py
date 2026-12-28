@@ -19,7 +19,7 @@ Two arguments of a program can be the same array. Generated code cannot know thi
 """
 
 from collections.abc import Iterable
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from dace.memlet import Memlet
 
@@ -43,6 +43,10 @@ class AliasRegistry:
     def __init__(self) -> None:
         #: The part of another container that each view refers to
         self.views: dict[str, Memlet] = {}
+        #: The views that no memlet can describe, as they have the opposite direction (``b = a[::-1]``), and the
+        #: ``DataAccess`` of the elements that they refer to. Generated code cannot contain them: accesses to their
+        #: elements are translated to the other container (see ``lowering.access.translate``).
+        self.reversed: dict[str, Any] = {}
         #: The containers that each reference was set to
         self.references: dict[str, set[str]] = {}
         #: Containers whose memory Python code may keep
@@ -68,6 +72,15 @@ class AliasRegistry:
         """
         self.views[view] = memlet
         self._sources.add(memlet.data)
+
+    def record_reversed_view(self, view: str, memlet: Memlet, access: Any) -> None:
+        """
+        Records what a view refers to that only exists in the frontend.
+
+        :param access: The access to the elements, see :attr:`reversed`.
+        """
+        self.record_view(view, memlet)
+        self.reversed[view] = access
 
     def record_reference(self, reference: str, *sources: str) -> None:
         """Records that a reference may refer to other containers from now on."""

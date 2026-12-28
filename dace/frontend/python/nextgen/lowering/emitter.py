@@ -10,8 +10,8 @@ from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 from dace import dtypes, subsets, symbolic
-from dace.frontend.python.common import CallbackNotAllowedError, DaceSyntaxError
-from dace.frontend.python.nextgen.common import TreeVerificationError
+from dace.frontend.python.common import CallbackNotAllowedError
+from dace.frontend.python.nextgen.common import TreeVerificationError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.semantics.aliases import AliasRegistry
 from dace.frontend.python.preprocessing import ModuloConverter
 from dace.memlet import Memlet
@@ -105,9 +105,6 @@ class TreeEmitter:
         self.created_in: dict[str, tn.DataflowScope] = {}
         #: The original container and the order of its dimensions for each view that is a transposition
         self.transposed_views: dict[str, tuple[str, list[int]]] = {}
-        #: Copies of parts of other containers that are views in NumPy, but that DaCe cannot represent as a view
-        self.reversed_copies: dict[str, str] = {}
-        self._outdated_copies: set[str] = set()
         self._warnings: list[str] = []
         self._rejected_callbacks: list[str] = []
 
@@ -147,36 +144,34 @@ class TreeEmitter:
                 "explicit Python callbacks."
             )
         _to_sdfg_semantics(node)
+        if self.aliases.reversed:
+            self._reject_reversed_views(node)
         if isinstance(node, tn.ViewNode):
             self.aliases.record_view(node.target, node.memlet)
         elif isinstance(node, tn.RefSetNode):
             self.aliases.record_reference(node.target, node.memlet.data)
         self.current_scope.add_child(node)
-        if self.reversed_copies:
-            self._check_reversed_copies(node)
         return node
 
-    def add_reversed_copy(self, container: str, source: str) -> None:
+    def _reject_reversed_views(self, node: tn.ScheduleTreeNode) -> None:
         """
-        Declares that a container has the elements of a reversed slice (``b = a[::-1]``). It is a view in NumPy, so that
-        the program is rejected if it modifies one of the containers and uses the other one later.
+        Raises an error if generated code would contain a view that only exists in the frontend, so that the interpreter
+        runs the statement with the view of NumPy.
         """
-        self.reversed_copies[container] = source
-        self._outdated_copies.discard(container)
-
-    def _check_reversed_copies(self, node: tn.ScheduleTreeNode) -> None:
-        read = {memlet.data for memlet in node.input_memlets(self.root)}
-        written = {memlet.data for memlet in node.output_memlets(self.root)}
-        invalid = (read & self._outdated_copies) | (written & self.reversed_copies.keys())
+        names = {getattr(node, "target", None)}
+        if isinstance(node, tn.PythonCodeNode):
+            names.update(node.names.values())
+        elif isinstance(node, tn.ContainerAccessNode):
+            names.update(node.read_containers)
+        else:
+            names.update(memlet.data for memlet in (*node.own_input_memlets, *node.own_output_memlets))
+            for code in node.own_code_blocks:
+                names |= code.get_free_symbols()
+        invalid = names & self.aliases.reversed.keys()
         if invalid:
-            container = min(invalid)
-            raise DaceSyntaxError(
-                None,
-                None,
-                f'"{container}" is a reversed view of "{self.reversed_copies[container]}", which cannot be modified in '
-                "a DaCe program. Copy the array explicitly (a[::-1].copy()), or write to the original array",
+            raise UnsupportedFeatureError(
+                f'Generated code cannot use the reversed view "{min(invalid)}" here', category="reversed-view"
             )
-        self._outdated_copies |= {name for name, source in self.reversed_copies.items() if source in written}
 
     @contextmanager
     def scope(self, scope_node: tn.ScheduleTreeScope) -> Iterator[tn.ScheduleTreeScope]:

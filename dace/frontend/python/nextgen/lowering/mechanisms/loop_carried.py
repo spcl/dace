@@ -221,6 +221,9 @@ def _container_for(
             "loop-stability",
         )
 
+    if any(binding.container in state.context.aliases.reversed for binding in bindings):
+        raise state.context.unsupported(f'"{name}" is a reversed view in a loop', statement, "loop-stability")
+
     if all(isinstance(value, data.Scalar) for value in values):
         dtype = promoted_scalar_type(values, [binding.literal for binding in bindings])
         if dtype is not None:

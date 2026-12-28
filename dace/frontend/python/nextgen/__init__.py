@@ -197,6 +197,8 @@ def build_schedule_tree(
     if Config.get_bool("frontend", "conservative_callbacks"):
         connect_reachable_arrays(root)
 
+    for name in context.aliases.reversed:  # No node uses these views
+        del context.containers[name]
     insert_allocations(root, state.emitter.created_in)
 
     # The tree does not need to record changes anymore

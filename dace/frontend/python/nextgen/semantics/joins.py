@@ -97,6 +97,8 @@ def merge_branches(
                 access = static_values.materialize(static, state, name_hint=f"__const_{name}")
                 path_containers.append(access.container)
 
+        if any(container in state.context.aliases.reversed for container in path_containers):
+            raise state.context.unsupported(f'Cannot merge "{name}", which is a reversed view', statement, "join-merge")
         descriptors = [state.context.containers[container] for container in path_containers if container is not None]
         literals = [binding.literal for binding, _ in defined]
         merged_descriptor = _merged_descriptor(name, descriptors, literals, statement, state)
