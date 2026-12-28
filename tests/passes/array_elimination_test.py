@@ -627,6 +627,35 @@ def test_a_buffer_flushed_into_an_array_read_again_folds_when_the_old_value_is_r
     assert np.array_equal(A, 2 * np.arange(4.0)) and np.array_equal(E, A + 1)
 
 
+# Reproducer (never remove): a seed read behind the write it must see stayed, as a buffer of its own
+@pytest.mark.parametrize("fold_ordered_copies", [False, True])
+def test_a_copy_read_behind_a_write_folds_when_its_readers_precede_the_later_ones(fold_ordered_copies):
+    """``t = c[0]; c[0] = t + 1; seed = c[0]; c[1] = 2 * seed; out = c[1]``: ``seed`` is ``c[0]``."""
+    sdfg = dace.SDFG(f"seed_behind_a_write_{fold_ordered_copies}")
+    sdfg.add_array("c", [4], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_transient("seed", [1], dace.float64)
+    state = sdfg.add_state()
+
+    def step(label, source, index, code, target):
+        tasklet = state.add_tasklet(label, {"x"}, {"y"}, code)
+        state.add_edge(source, None, tasklet, "x", dace.Memlet(f"{source.data}[{index[0]}]"))
+        state.add_edge(tasklet, "y", target, None, dace.Memlet(f"{target.data}[{index[1]}]"))
+        return target
+
+    first = step("first", state.add_access("c"), (0, 0), "y = x + 1", state.add_access("c"))
+    seed = state.add_access("seed")
+    state.add_nedge(first, seed, dace.Memlet("c[0]"))
+    second = step("second", seed, (0, 1), "y = 2 * x", state.add_access("c"))
+    step("last", second, (1, 0), "y = x", state.add_access("out"))
+
+    Pipeline([ArrayElimination(fold_ordered_copies=fold_ordered_copies)]).apply_pass(sdfg, {})
+    assert "seed" not in sdfg.arrays
+    c, out = np.arange(4.0), np.zeros(1)
+    sdfg(c=c, out=out)
+    assert np.array_equal(c, [1, 2, 2, 3]) and out[0] == 2
+
+
 if __name__ == "__main__":
     test_redundant_simple()
     test_merge_simple()
@@ -644,3 +673,5 @@ if __name__ == "__main__":
     test_a_snapshot_stays_when_its_source_is_rewritten_and_read_again(True)
     test_a_buffer_flushed_into_an_array_read_again_folds_when_the_old_value_is_read_first(False)
     test_a_buffer_flushed_into_an_array_read_again_folds_when_the_old_value_is_read_first(True)
+    test_a_copy_read_behind_a_write_folds_when_its_readers_precede_the_later_ones(False)
+    test_a_copy_read_behind_a_write_folds_when_its_readers_precede_the_later_ones(True)
