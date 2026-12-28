@@ -16,14 +16,11 @@ class_defined_inside                                 rejected     WP9
 class_instances                                      rejected     WP11,WP9
 closures_and_nonlocal                                rejected     WP4
 complex_numbers                                      rejected     WP9
-comprehensions                                       rejected     WP11
-dataclass_use                                        rejected     WP9
 dunder_protocols                                     rejected     WP11
 float_div_by_zero                                    wrong        WP10
 generator_laziness                                   rejected     WP4
 generators                                           rejected     WP4
 global_statement                                     rejected     WP4
-import_inside_function                               rejected     WP9
 index_error_out_of_bounds                            wrong        none
 int_big_arithmetic                                   wrong        none
 int_div_by_zero                                      crash        WP10
@@ -46,7 +43,6 @@ tuple_ops                                            rejected     WP9
 with_statement                                       wrong        WP2
 
 # probes_numpy
-arithmetic_broadcasting                              rejected     WP9
 array_truthiness_error                               exc-mismatch WP10
 boolean_mask_2d_and_where                            rejected     WP9
 boolean_mask_read                                    rejected     WP9,WP3
@@ -113,6 +109,7 @@ write_seen_by_later_callback                         wrong        WP5
 architecture_f7_option_changed_between_calls         wrong        WP6
 callback_exception_stops_later_writes_reviewer       wrong        WP5
 callback_result_keeps_its_type_reviewer              wrong        WP7
+canonical_pipeline_f10_generator_header_call         wrong        WP6
 canonical_pipeline_f8_return_in_try                  rejected     WP9
 conditional_import_alias_reviewer                    wrong        WP6
 fallback_of_branch_containing_return_reviewer        rejected     WP3
@@ -165,9 +162,6 @@ complex_numbers__1                                   rejected     WP9
 complex_numbers__2                                   rejected     WP9
 complex_numbers__3                                   rejected     WP9
 complex_numbers__4                                   rejected     WP9
-comprehensions__5                                    rejected     WP11
-comprehensions__6                                    rejected     WP11
-comprehensions__7                                    rejected     WP11
 dataclass_use__0                                     rejected     WP9
 dataclass_use__1                                     rejected     WP9
 dunder_protocols__0                                  rejected     WP11
