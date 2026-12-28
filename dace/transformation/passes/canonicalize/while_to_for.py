@@ -156,6 +156,11 @@ def convert(loop: LoopRegion) -> bool:
                 (start, bounded.rhs), loop.sdfg, loop.sdfg.symbols
             ):
                 last = None
+            # The exit value is evaluated after the loop: the body must not change what it reads
+            if last is not None and (
+                loop_analysis.body_writes(loop, start) or loop_analysis.body_writes(loop, bounded.rhs)
+            ):
+                last = None
             if last is None or len(exits) != 1:
                 continue
         rewrite(loop, bounded, cond_symbol, name, *found, defining)
