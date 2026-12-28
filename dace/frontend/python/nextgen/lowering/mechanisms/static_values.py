@@ -5,6 +5,7 @@ and of expressions with compile-time values to these values.
 """
 
 import ast
+import dataclasses
 
 import numpy
 
@@ -110,7 +111,7 @@ def with_current_values(name: str, sequence: StaticSequence, state: LoweringStat
     elements = [current(element) for element in sequence.elements]
     if all(new is old for new, old in zip(elements, sequence.elements)):
         return sequence
-    return StaticSequence(elements=elements, kind=sequence.kind)
+    return dataclasses.replace(sequence, elements=elements)
 
 
 class _Renamer(ast.NodeTransformer):
@@ -162,7 +163,7 @@ def selected_element(value: ast.expr, state: LoweringState) -> ast.expr:
     if not isinstance(value, ast.Subscript) or not isinstance(value.value, ast.Name):
         return value
     sequence = state.context.static_value_of(value.value.id)
-    if sequence is None:
+    if sequence is None or sequence.is_node_result:
         return value
     try:
         element = values.fold_subscript(sequence, value, state.inference.constant_int)

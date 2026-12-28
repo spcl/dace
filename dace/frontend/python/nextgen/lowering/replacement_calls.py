@@ -356,7 +356,7 @@ def _lower_multiple_results(
     call.node.target, *call.node.extra_targets = containers
     state.emitter.emit(call.node)
     elements = [ast.copy_location(ast.Name(id=container, ctx=ast.Load()), statement) for container in containers]
-    state.context.bind_static(target.id, StaticSequence(elements=elements, kind="tuple"))
+    state.context.bind_static(target.id, StaticSequence(elements=elements, kind="tuple", is_node_result=True))
     return True
 
 

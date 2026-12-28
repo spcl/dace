@@ -25,10 +25,17 @@ from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 
 @dataclass
 class StaticSequence:
-    """A list or tuple whose elements are canonical atoms."""
+    """
+    A list or tuple whose elements are canonical atoms.
+
+    :param is_node_result: Whether the elements are the outputs of one node of the program. An assignment of an element to
+        a name copies it, because inlining the node would otherwise lose the order of its writes and of later writes to
+        parts of the element (``InlineSDFG`` only keeps the order of nodes that use the same output).
+    """
 
     elements: list[ast.expr] = field(default_factory=list)
     kind: str = "list"  #: ``'list'`` or ``'tuple'``
+    is_node_result: bool = False
 
     def __len__(self) -> int:
         return len(self.elements)

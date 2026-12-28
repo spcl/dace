@@ -1177,3 +1177,6 @@ def _lower_sdfg_call(
         )
     )
     _bind_call_results(target, return_targets, statement, state)
+    results = state.context.static_value_of(target.id) if isinstance(target, ast.Name) else None
+    if results is not None:
+        results.is_node_result = True
