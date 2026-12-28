@@ -248,6 +248,7 @@ def patch_context(
     ctx.sdfg_free_symbols = set(sd.free_symbols) if fresh is None else fresh
     ctx.post_lift_free_symbols = None
     ctx.internalized_data = None
+    ctx.facts = None
     if ctx.edge_assignments is not None:
         after = Counter(k for e in region.edges() for k in e.data.assignments)
         ctx.edge_assignments = ctx.edge_assignments - (site.region_edges + site.loop_edges) + after
@@ -599,6 +600,7 @@ def lift(
         if xform.lift_context is not None:
             xform.lift_context.loop_facts.pop(loop, None)
             xform.lift_context.extent_types = None
+            xform.lift_context.facts = None
         if xform.symbol_resolver is not None:
             xform.symbol_resolver.forget_within(sd)
     # A proof of independence replaces the dependence test, not the scale rule: a SMALL loop stays sequential.
