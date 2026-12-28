@@ -140,6 +140,7 @@ def test_device_function(kind, lifetime, storage):
         assert any("tmp" in message for message in messages) == (lifetime in ("scope", "state", "region"))
 
 
+# Reproducer (never remove): a Global array of a nested SDFG had two names in its kernel, which did not compile (gpu-codegen review F12, cf795bd247)
 @pytest.mark.parametrize("lifetime", (dace.AllocationLifetime.Global, dace.AllocationLifetime.Persistent))
 def test_kernel_parameter_of_nested_program_long_array(lifetime):
     """The kernel's parameter and body name an array of a nested SDFG alike."""

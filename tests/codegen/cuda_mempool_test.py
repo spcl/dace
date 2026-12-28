@@ -285,6 +285,7 @@ def test_pooled_array_is_freed_once(lifetime, implementation):
         assert frees[0] > code.index("__dace_exit_"), "a persistent pooled array is released before exit"
 
 
+# Reproducer (never remove): a pooled array was released by gpuFree while its kernels could still run (gpu-codegen review F2, cf795bd247)
 def test_early_release_is_queued_on_the_stream():
     """A pooled array is released while the kernels that use it may still run, which only a release on their stream
     waits for."""
