@@ -15,7 +15,6 @@ import copy
 from typing import Any
 
 import sympy
-from ordered_set import OrderedSet
 
 from dace import SDFG, InterstateEdge, data, dtypes, properties, subsets, symbolic
 from dace.frontend.operations import detect_reduction_type
@@ -564,6 +563,8 @@ class MapSum:
         target = write.data.data
         if write.data.is_empty() or target == name or write.data.subset.num_elements() != 1:
             return False
+        if desc.dtype != sdfg.arrays[target].dtype:
+            return False  # the sum's terms would convert one by one
         if read is not None:
             if read.data.is_empty() or read.data.data != target or read.data.subset != write.data.subset:
                 return False
@@ -625,8 +626,6 @@ class MapSum:
         if not isinstance(fold.dst, nodes.MapExit) or fold.data.wcr is None or fold.data.data == summed.data:
             return None
         if detect_reduction_type(fold.data.wcr) != dtypes.ReductionType.Sum:
-            return None
-        if sdfg.arrays[fold.data.data].dtype != sdfg.arrays[summed.data].dtype:
             return None
         if {str(s) for s in fold.data.subset.free_symbols} & set(fold.dst.map.params):
             return None

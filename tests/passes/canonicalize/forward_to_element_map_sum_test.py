@@ -183,6 +183,36 @@ def test_a_row_sum_folded_by_the_outer_map_is_one_map_over_both_axes():
         np.testing.assert_allclose(out, [window.sum(), (window * window).sum()], rtol=1e-12)
 
 
+# Reproducer (never remove): a float sum added to an integer element moved onto the element, truncating every term.
+def test_a_sum_of_another_type_is_not_added_term_by_term():
+    sdfg = dace.SDFG("sum_into_integer")
+    sdfg.add_array("a", [3, 8], dace.float64)
+    sdfg.add_array("out", [3], dace.int64)
+    sdfg.add_scalar("acc", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("outer", {"i": "0:3"})
+    sum_entry, sum_exit = state.add_map("sum", {"k": "0:8"})
+    seed, summed = state.add_access("acc"), state.add_access("acc")
+    zero = state.add_tasklet("zero", {}, {"__out"}, "__out = 0")
+    state.add_nedge(entry, zero, dace.Memlet())
+    state.add_edge(zero, "__out", seed, None, dace.Memlet("acc[0]"))
+    state.add_nedge(seed, sum_entry, dace.Memlet())
+    term = state.add_tasklet("term", {"__in"}, {"__out"}, "__out = __in")
+    state.add_memlet_path(state.add_read("a"), entry, sum_entry, term, dst_conn="__in", memlet=dace.Memlet("a[i, k]"))
+    state.add_memlet_path(
+        term, sum_exit, summed, src_conn="__out", memlet=dace.Memlet("acc[0]", wcr="lambda x, y: x + y")
+    )
+    add = state.add_tasklet("add", {"x", "s"}, {"__out"}, "__out = x + s")
+    state.add_memlet_path(state.add_read("out"), entry, add, dst_conn="x", memlet=dace.Memlet("out[i]"))
+    state.add_edge(summed, None, add, "s", dace.Memlet("acc[0]"))
+    state.add_memlet_path(add, exit_node, state.add_write("out"), src_conn="__out", memlet=dace.Memlet("out[i]"))
+    sdfg.validate()
+    ForwardToElement().apply_pass(sdfg, {})
+    out = np.full(3, 5, dtype=np.int64)
+    sdfg(a=np.full((3, 8), 0.75), out=out)
+    assert np.all(out == 11)
+
+
 if __name__ == "__main__":
     test_a_row_sum_folded_by_the_outer_map_is_one_map_over_both_axes()
     test_a_privatized_element_read_through_two_map_entries_leaves_no_dangling_connector()
@@ -190,3 +220,4 @@ if __name__ == "__main__":
     test_a_nonzero_seed_keeps_its_value()
     test_an_update_that_scales_the_element_is_not_a_sum_into_it()
     test_dropping_the_seed_read_drops_its_source_node_kept_in_scope_by_an_empty_memlet()
+    test_a_sum_of_another_type_is_not_added_term_by_term()
