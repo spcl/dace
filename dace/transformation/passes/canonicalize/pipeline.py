@@ -327,7 +327,8 @@ class StructuralCleanup(ppl.Pass):
                 continue
             unit_changed = changed_the_graph(unit, unit.apply_pass(sdfg, {}))
             settled.record(unit, unit_changed)
-            changed += unit_changed
+            # A symbol is its name: giving its occurrences the declared dtype leaves nothing to rewrite again
+            changed += unit_changed and not isinstance(unit, EqualizeSymbolDtypes)
         return changed or None
 
 

@@ -36,10 +36,12 @@ from dace.transformation.passes.canonicalize.guards import hoist_invariant_guard
 from dace.transformation.passes.canonicalize.pipeline import (
     PhaseFixpoint,
     PropagateAndPrune,
+    StructuralCleanup,
     build_stages,
     canonicalize,
     prepared,
 )
+from dace.transformation.passes.equalize_symbol_dtypes import EqualizeSymbolDtypes
 from dace.transformation.passes.pattern_matching import PatternMatchAndApply
 
 N = dace.symbol("N")
@@ -373,6 +375,22 @@ def test_a_fixpoint_says_that_its_round_limit_cut_it_off():
         assert PhaseFixpoint("long", lambda: [goes_on], max_rounds=3).apply_pass(dace.SDFG("s"), {}) == 3
 
 
+def test_symbols_at_another_dtype_ask_for_no_further_round():
+    sdfg = dace.SDFG("retyped")
+    sdfg.add_symbol("n", dace.int32)
+    sdfg.add_array("a", ["n"], dace.float64)
+    state = sdfg.add_state()
+    _, entry, _ = state.add_mapped_tasklet(
+        "one", {"i": "0:n"}, {}, "o = 1.0", {"o": dace.Memlet("a[i]")}, external_edges=True
+    )
+    while StructuralCleanup().apply_pass(sdfg, {}):
+        pass
+    entry.map.range = dace.subsets.Range([(0, dace.symbol("n", dace.int64) - 1, 1)])
+    assert EqualizeSymbolDtypes().apply_pass(copy.deepcopy(sdfg), {})
+    assert StructuralCleanup().apply_pass(sdfg, {}) is None
+    assert {symbol.dtype for symbol in entry.map.range[0][1].free_symbols} == {dace.int32}
+
+
 def guarded_level_columns() -> dace.SDFG:
     """dace-fortran's shape of ICON velocity tendencies' extra-diffusion level loop: ``for jk: if flag != 0:
     {c = lm[jk] != 0 or lm[jk + 1] != 0; if c: for je: out[jk, je] += 2 * a[jk, je]}``."""
@@ -443,4 +461,5 @@ if __name__ == "__main__":
     test_maps_that_only_move_data_become_library_nodes("gpu")
     test_canonicalize_stage_units_leave_validation_to_the_pipeline()
     test_a_fixpoint_says_that_its_round_limit_cut_it_off()
+    test_symbols_at_another_dtype_ask_for_no_further_round()
     test_a_column_map_behind_nested_guards_joins_its_level_map()
