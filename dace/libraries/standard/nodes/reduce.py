@@ -160,7 +160,8 @@ class ExpandReducePure(pm.ExpandTransformation):
 
         from dace.transformation import dataflow
 
-        nsdfg.apply_transformations_repeated(dataflow.MapCollapse)
+        # Its sizes get their types when the nested SDFG enters the state
+        nsdfg.apply_transformations_repeated(dataflow.MapCollapse, validate=False)
 
         return nsdfg
 
@@ -288,7 +289,8 @@ class ExpandReducePureSequentialDim(pm.ExpandTransformation):
 
         from dace.transformation import dataflow
 
-        nsdfg.apply_transformations_repeated(dataflow.MapCollapse)
+        # Its sizes get their types when the nested SDFG enters the state
+        nsdfg.apply_transformations_repeated(dataflow.MapCollapse, validate=False)
 
         return nsdfg
 
@@ -1480,7 +1482,8 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
         from dace.transformation import dataflow
 
-        nsdfg.apply_transformations_repeated(dataflow.MapCollapse)
+        # Its sizes get their types when the nested SDFG enters the state
+        nsdfg.apply_transformations_repeated(dataflow.MapCollapse, validate=False)
 
         return nsdfg
 

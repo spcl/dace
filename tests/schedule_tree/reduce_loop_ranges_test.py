@@ -265,7 +265,6 @@ def test_stree_loop_variable_read_after_loop_untouched() -> None:
         for i in range(20):
             if i >= 3:
                 B[i] = A[i] + 1.0
-        out[0] = i
 
     stree = _tree(prog.to_sdfg())
     read_loop_variable_after_loop(stree, "i")

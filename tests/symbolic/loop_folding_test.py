@@ -28,9 +28,8 @@ def test_strided_range_size_rounds_up():
     positive = symbolic.Facts(
         [symbolic.predicate_relation(symbolic.Predicate.POSITIVE, s) for s in (N, K)], frozenset({"N", "K"})
     )
-    with symbolic.printing_facts(lambda: positive):
-        assert sym2cpp(size(0, N - 1, 2)) == "int_ceil(N, 2)"
-        assert sym2cpp(size(0, N - 1, K)) == "int_ceil(N, K)"
+    assert sym2cpp(symbolic.with_c_divisions(size(0, N - 1, 2), positive)) == "int_ceil(N, 2)"
+    assert sym2cpp(symbolic.with_c_divisions(size(0, N - 1, K), positive)) == "int_ceil(N, K)"
 
 
 def test_exact_integer_division_folds():

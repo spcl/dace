@@ -432,14 +432,16 @@ def declare_process_grid(sdfg: "dace.SDFG") -> tuple[symbolic.symbol, symbolic.s
 def connector_sdfg(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG") -> "dace.SDFG":
     """A nested SDFG with one array per connector of ``node``, in the shape and strides of its :func:`operand`."""
     nsdfg = dace.SDFG(f"{node.label}_sdfg")
+    defined = state.symbols_defined_at(node)
     for connector in dict.fromkeys([*node.in_connectors, *node.out_connectors]):
         if connector in SCALE_CONNECTORS:
             continue
         desc, shape, strides = operand(node, state, sdfg, connector)
+        for name in sorted(symbolic.symlist([*shape, *strides]).keys() & defined.keys() - nsdfg.symbols.keys()):
+            nsdfg.add_symbol(name, defined[name])
         nsdfg.add_array(connector, shape, desc.dtype, desc.storage, strides=strides)
     add_scale_scalars(nsdfg, node, state, sdfg)
     # A C++ tasklet hides the symbols it names from inference: declare what the node reads, typed as where it sits
-    defined = state.symbols_defined_at(node)
     for name in sorted(node.free_symbols - nsdfg.symbols.keys()):
         if name in defined:
             nsdfg.add_symbol(name, defined[name])

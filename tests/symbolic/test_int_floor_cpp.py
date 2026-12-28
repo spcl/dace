@@ -40,20 +40,8 @@ def test_floor_division_on_symbols_is_py_floor_and_round_trips():
 def test_floor_division_of_nonnegative_symbols_prints_division():
     expr = symbolic.pystr_to_symbolic(symstr(K // 2))
     assert symstr(expr, cpp_mode=True) == "(py_floor(K, 2))"
-    with symbolic.printing_facts(lambda: K_NONNEGATIVE):
-        assert symstr(expr, cpp_mode=True) == "(((K) / (2)))"
-
-
-def test_looking_up_the_printing_facts_may_print_a_division():
-    """Reproducer: a fact lookup may print a division itself."""
-
-    def lookup() -> symbolic.Facts:
-        assert symstr(K // 4, cpp_mode=True) == "(py_floor(K, 4))"
-        return K_NONNEGATIVE
-
-    with symbolic.printing_facts(lookup):
-        assert symstr(K // 2, cpp_mode=True) == "(((K) / (2)))"
-        assert symstr(K // 4, cpp_mode=True) == "(((K) / (4)))"
+    assert symstr(symbolic.with_c_divisions(expr, K_NONNEGATIVE), cpp_mode=True) == "(((K) / (2)))"
+    assert symstr(symbolic.with_c_divisions(K % 2, K_NONNEGATIVE), cpp_mode=True) == "(((K) % (2)))"
 
 
 def test_int_floor_truncates_and_py_floor_floors():
@@ -140,8 +128,7 @@ def test_ceiling_division_on_symbols_rounds_up_for_every_sign(numerator, divisor
 
 
 def test_ceiling_division_of_a_nonnegative_symbol_keeps_int_ceil():
-    with symbolic.printing_facts(lambda: K_NONNEGATIVE):
-        assert symstr(sympy.ceiling((K + 3) / 4)) == "(int_ceil(K + 3, 4))"
+    assert symstr(symbolic.with_c_divisions(sympy.ceiling((K + 3) / 4), K_NONNEGATIVE)) == "(int_ceil(K + 3, 4))"
 
 
 def test_unit_divisor_does_not_drop_the_rounding_of_a_fraction():
@@ -186,7 +173,6 @@ if __name__ == "__main__":
     test_floor_division_in_an_sdfg_string_is_py_floor()
     test_floor_division_on_symbols_is_py_floor_and_round_trips()
     test_floor_division_of_nonnegative_symbols_prints_division()
-    test_looking_up_the_printing_facts_may_print_a_division()
     test_int_floor_truncates_and_py_floor_floors()
     test_explicit_int_floor_keeps_its_name_in_python_and_divides_in_cpp()
     test_floor_division_negative_operand_in_memlet_index()

@@ -317,12 +317,12 @@ def cached_proof(function: Callable[[sympy.Expr, Facts], Result]) -> Callable[[s
 
 
 def with_integers(expr: sympy.Expr, integers: frozenset[str]) -> sympy.Expr:
-    """``expr`` over plain SymPy symbols. The names in ``integers`` carry SymPy's integer assumption."""
+    """``expr`` over plain SymPy symbols: integers for the names in ``integers``, reals for all others."""
     return cast(
         sympy.Expr,
         expr.xreplace(
             {
-                free: sympy.Symbol(free.name, integer=free.name in integers or None)
+                free: sympy.Symbol(free.name, **({"integer": True} if free.name in integers else {"real": True}))
                 for free in expr.free_symbols
                 if isinstance(free, sympy.Symbol) and not isinstance(free, sympy.Dummy)
             }

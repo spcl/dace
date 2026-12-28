@@ -2630,17 +2630,6 @@ class SDFG(ControlFlowRegion):
         read_first = self.used_symbols(all_symbols=False) if assigned else set()
         return (names & scope_bound_names(self)) | (assigned - read_first)
 
-    def require_declared_symbols(self, free_symbols: AbstractSet[str]) -> None:
-        """Raises ``InvalidSDFGError`` if a symbol among ``free_symbols`` of this SDFG is not declared."""
-        undeclared = sorted(name for name in free_symbols - self.symbols.keys() if not name.startswith("__dace"))
-        if not undeclared:
-            return
-        users = [name for name, desc in self._arrays.items() if undeclared[0] in map(str, desc.free_symbols)]
-        subject = f'Data descriptor "{users[0]}"' if users else f'SDFG "{self.name}"'
-        raise InvalidSDFGError(
-            f'{subject} uses the undeclared symbol "{undeclared[0]}". Declare it with add_symbol.', self, None
-        )
-
     def add_datadesc_view(self, name: str, datadesc: dt.Data, find_new_name=False) -> str:
         """Adds a view of a given data descriptor to the SDFG array store.
 

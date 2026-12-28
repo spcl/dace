@@ -415,6 +415,9 @@ def test_an_inner_loop_shadowing_the_outer_iterator_keeps_its_own_iterator():
     """An inner loop rebinding the outer loop's name stays a different variable after the rename."""
     sdfg = shadowing_loops.to_sdfg(simplify=False)
     loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
+    # The frontend gives the inner loop its own name, other frontends may not
+    outer, inner = loops
+    inner.replace_dict({inner.loop_variable: outer.loop_variable})
     assert [loop.loop_variable for loop in loops] == ["i", "i"]
 
     UniqueLoopIterators().apply_pass(sdfg, None)

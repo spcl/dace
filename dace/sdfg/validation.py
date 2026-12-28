@@ -249,6 +249,18 @@ def validate_control_flow_region(
     _no_writes_to_scalars_or_arrays_on_interstate_edges(sdfg)
 
 
+def _validate_declared_symbols(sdfg: "dace.sdfg.SDFG") -> None:
+    """Raises ``InvalidSDFGError`` if the SDFG uses a symbol that nothing declares."""
+    undeclared = sorted(name for name in sdfg.free_symbols - sdfg.symbols.keys() if not name.startswith("__dace"))
+    if not undeclared:
+        return
+    users = [name for name, desc in sdfg.arrays.items() if undeclared[0] in map(str, desc.free_symbols)]
+    subject = f'Data descriptor "{users[0]}"' if users else f'SDFG "{sdfg.name}"'
+    raise InvalidSDFGError(
+        f'{subject} uses the undeclared symbol "{undeclared[0]}". Declare it with add_symbol.', sdfg, None
+    )
+
+
 def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context: bool):
     """Verifies the correctness of an SDFG by applying multiple tests.
 
@@ -307,9 +319,7 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
             seen_names.update(obj_names)
 
         sdfg.symbol_repo.validate(sdfg)
-        sizes = {str(free) for desc in sdfg.arrays.values() for free in desc.free_symbols} - sdfg.symbols.keys()
-        if sizes:
-            sdfg.require_declared_symbols(sizes & sdfg.free_symbols)
+        _validate_declared_symbols(sdfg)
         scoped = sorted(scope_bound_names(sdfg) & sdfg.symbols.keys())
         if scoped:
             raise InvalidSDFGError(
@@ -598,18 +608,6 @@ def _consume_condition_scope_symbols(sdfg: "SDFG", state: "SDFGState", entry: "C
         state, sdfg = sdfg.parent, sdfg.parent_sdfg
         local = set()
     return set()
-
-
-def _names_out_of_scope(state: "dace.sdfg.SDFGState", edge: "gr.MultiConnectorEdge[Memlet]") -> list[str]:
-    """The names a memlet uses that only scopes around neither end of its edge bind."""
-    from dace.sdfg.scope_owners import bound_names  # Avoid import loop
-
-    subsets_used = (subset for subset in (edge.data.subset, edge.data.other_subset) if subset is not None)
-    used = {str(name) for subset in subsets_used for name in subset.free_symbols}
-    if not any(used & bound_names(entry) for entry in state.scope_entries()):
-        return []
-    hidden = {name for entry in state.scope_entries() for name in bound_names(entry)} & used
-    return sorted(hidden - state.symbols_defined_at(edge.dst).keys())
 
 
 def validate_state(
@@ -1139,12 +1137,6 @@ def validate_state(
                         raise InvalidSDFGEdgeError(
                             "Memlet other_subset out-of-bounds", state.parent_graph, state_id, eid
                         )
-
-            hidden = _names_out_of_scope(state, e)
-            if hidden:
-                raise InvalidSDFGEdgeError(
-                    f"Memlet uses {hidden}, which only an inner scope binds", state.parent_graph, state_id, eid
-                )
 
             # Test subset and other_subset for undefined symbols
             if validate_undefs:

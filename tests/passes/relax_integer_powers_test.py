@@ -66,6 +66,8 @@ def test_relaxes_pow_inside_loop():
     K = dace.symbol("K", positive=True, integer=True)
 
     sdfg = dace.SDFG("loop")
+    sdfg.add_symbol(R)
+    sdfg.add_symbol(K)
     sdfg.add_array("x", [R**K], dace.float64)
     loop = LoopRegion(
         label="loop", condition_expr="i < K", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1"

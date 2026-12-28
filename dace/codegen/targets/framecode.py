@@ -88,7 +88,6 @@ class DaCeCodeGenerator:
         self._symbol_resolver = SymbolResolver()
         self._struct_types: dict[SDFG, dict[str, dtypes.struct]] = {}
         fsyms = self.free_symbols(sdfg)
-        sdfg.require_declared_symbols(fsyms)
         self.arglist = sdfg.arglist(scalars_only=False, free_symbols=fsyms)
 
         # resolve all symbols and constants
@@ -634,8 +633,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             states_generated.add(state)  # For sanity check
             return stream.getvalue()
 
-        with symbolic.printing_facts(sdfg.facts):
-            code = cflow.control_flow_region_to_code(sdfg, dispatch_state, self, dict(sdfg.symbols))
+        code = cflow.control_flow_region_to_code(sdfg, dispatch_state, self, dict(sdfg.symbols))
         callsite_stream.write(code, sdfg)
 
         opbar.done()

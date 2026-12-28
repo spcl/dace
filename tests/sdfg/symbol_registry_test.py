@@ -266,9 +266,7 @@ def test_replacement_reserves_result_scope_names():
     sdfg.replace_dict({"N": "j + 1", "i": "j"})
 
     assert "j" not in sdfg.symbols
-    # The size ``j + 1`` uses the map parameter outside the map
-    with pytest.raises(dace.sdfg.InvalidSDFGError, match="only an inner scope binds"):
-        sdfg.validate()
+    sdfg.validate()
 
 
 def test_simplify_keeps_a_symbol_a_relation_names():

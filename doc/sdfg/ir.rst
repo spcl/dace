@@ -363,7 +363,8 @@ on whether ``A > B``. DaCe uses the following terms for what it knows about symb
    * - Term
      - Meaning
    * - Premise
-     - What the user declares about the inputs of a program.
+     - What the user declares about a symbol. A premise on a symbol of the SDFG holds when the program starts. A premise
+       declared for a loop or map holds inside it.
    * - Fact
      - What is known at a point in the program. Facts come from premises and from the program itself, such as the range
        of an enclosing loop or map.

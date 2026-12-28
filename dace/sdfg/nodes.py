@@ -1026,7 +1026,8 @@ class NestedSDFG(CodeNode):
         for name, value in self.symbol_mapping.items():
             if name in repo.params.types and name not in repo.shape_declared:
                 continue
-            dtype = infer_expr_type(value, outer_types)
+            is_typed = {str(free) for free in pystr_to_symbolic(value).free_symbols} <= outer_types.keys()
+            dtype = infer_expr_type(value, outer_types) if is_typed else None
             if name not in repo.params.types and dtype is not None:
                 self.sdfg.add_symbol(name, dtype)
             elif dtype is not None and issymbolic(value):  # A number does not know its width

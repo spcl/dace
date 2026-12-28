@@ -1986,7 +1986,7 @@ class SDFGState(OrderedMultiDiConnectorGraph[nd.Node, mm.Memlet], ControlFlowBlo
             s.declare_mapped_symbols(defined_symbols)
             # The parent may still be under construction
             for sym in s.symbol_mapping.keys() - sdfg.symbols.keys():
-                sdfg.add_symbol(sym, dtypes.typeclass(int))
+                sdfg.add_symbol(sym, symbolic.DEFAULT_SYMBOL_TYPE)
 
         return s
 

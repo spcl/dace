@@ -55,6 +55,7 @@ def pure_graph(veclen, dtype, implementation, test_case):
     vtype = dace.vector(dtype, veclen)
 
     sdfg.add_symbol(a.name, dtype)
+    sdfg.add_symbol(n)
 
     sdfg.add_array("x", shape=[n / veclen], dtype=vtype)
     sdfg.add_array("y", shape=[n / veclen], dtype=vtype)

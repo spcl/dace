@@ -53,9 +53,10 @@ class PowerRelaxer:
 
     def relax(self, expr: Any, facts_of: FactsOf) -> Any:
         core = expr.expr if isinstance(expr, symbolic.SymExpr) else expr
-        if not isinstance(core, sympy.Basic) or not core.has(sympy.Pow):
+        if not isinstance(core, sympy.Basic) or not core.has(sympy.Pow, *symbolic.ROUNDING_FUNCTIONS):
             return expr
         facts = facts_of()
+        core = symbolic.with_c_divisions(core, facts)
 
         def to_ipow(base: sympy.Expr, exp: sympy.Expr) -> sympy.Expr:
             result = relaxed_exponent(exp, facts)
@@ -138,7 +139,7 @@ class PowerRelaxer:
     def relax_symbol_mapping(self, nsdfg: nodes.NestedSDFG, facts_of: FactsOf) -> None:
         for name, value in list(nsdfg.symbol_mapping.items()):
             core = value.expr if isinstance(value, symbolic.SymExpr) else value
-            if not isinstance(core, sympy.Basic) or not core.has(sympy.Pow):
+            if not isinstance(core, sympy.Basic):
                 continue
             relaxed = self.relax(core, facts_of)
             if relaxed is not core:
@@ -212,7 +213,8 @@ class PowerRelaxer:
 
 @transformation.explicit_cf_compatible
 class RelaxIntegerPowers(ppl.Pass):
-    """Lower non-negative-integer ``Pow`` to ``ipow`` across the SDFG's size, subscript and bound expressions."""
+    """Prepares size, subscript and bound expressions for code generation. Lowers a power with a nonnegative integer
+    exponent to ``ipow``, and Python's division and modulo to C's where both round alike."""
 
     CATEGORY: str = "Simplification"
 

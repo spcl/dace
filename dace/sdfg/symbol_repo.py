@@ -47,10 +47,10 @@ def require_same_declaration(
     raise InconsistentPremisesError(name, [f"declared {old}", f"re-added as {new}"])
 
 
-def require_facts_supported(at: ScopeOwner | None) -> None:
+def require_premises_supported(at: ScopeOwner | None) -> None:
     """Raises ``NotImplementedError`` if ``at`` is an interstate edge, whose scope only declares types."""
     if not isinstance(at, (LoopRegion, nodes.EntryNode, type(None))):
-        raise NotImplementedError("Facts about names that an interstate edge assigns are not supported")
+        raise NotImplementedError("Premises about names that an interstate edge assigns are not supported")
 
 
 @dataclass(slots=True)
@@ -156,7 +156,7 @@ class SymbolRepo:
     ) -> None:
         """Checks a declaration against the facts connected to it and stores it."""
         if predicates:
-            require_facts_supported(at)
+            require_premises_supported(at)
         candidate = self.declared(at).connected_to([name])
         candidate.declare(name, dtype, predicates)
         scope_facts(candidate)
@@ -179,7 +179,7 @@ class SymbolRepo:
         :raise TypeError: If a divisibility relation uses a name that is not an integer.
         :raise InconsistentPremisesError: If the relation contradicts the facts of the scope.
         """
-        require_facts_supported(at)
+        require_premises_supported(at)
         undeclared = sorted(relation_names(relation) - self.params.types.keys()) if at is None else []
         if undeclared:
             raise KeyError(f'Symbol "{undeclared[0]}" is not declared')
@@ -314,4 +314,4 @@ def require_known_names(scope: SymbolScope, known: Collection[str]) -> None:
     used = {name for relation in scope.declared_relations() for name in relation_names(relation)}
     unknown = sorted(used - set(known))
     if unknown:
-        raise ValueError(f"Symbol facts name undeclared symbols {unknown}")
+        raise ValueError(f"Premises use the undeclared symbols {unknown}")

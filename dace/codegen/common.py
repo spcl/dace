@@ -41,8 +41,7 @@ def find_outgoing_edges(node, dfg):
 
 
 @lru_cache(maxsize=16384, typed=True)
-def _sym2cpp(s, arrayexprs, facts):
-    """Prints ``s`` as C++. ``facts`` is only part of the cache key."""
+def _sym2cpp(s, arrayexprs):
     return cppunparse.pyexpr2cpp(symbolic.symstr(s, arrayexprs, cpp_mode=True))
 
 
@@ -56,7 +55,7 @@ def sym2cpp(s, arrayexprs: set[str] | None = None) -> str | list[str]:
     :return: C++-compilable expression or list thereof.
     """
     if not isinstance(s, list):
-        return _sym2cpp(s, None if arrayexprs is None else frozenset(arrayexprs), symbolic.facts_to_print(s))
+        return _sym2cpp(s, None if arrayexprs is None else frozenset(arrayexprs))
     return [sym2cpp(d, arrayexprs) for d in s]
 
 

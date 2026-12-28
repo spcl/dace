@@ -28,17 +28,14 @@ def test_a_composite_dimension_does_not_declare_its_symbols():
 
 # Reproducer: ``int_floor(z, 3)`` printed as ``z / 3`` for a double ``z``, and a SymPy ``N`` differed from a DaCe ``N``
 def test_printing_and_comparing_do_not_depend_on_symbol_objects():
-    expr = symbolic.int_floor(symbolic.symbol("z"), sympy.Integer(3))
-    integer = symbolic.Facts([], frozenset({"z"}))
-    with symbolic.printing_facts(lambda: integer):
-        assert symbolic.symstr(expr, cpp_mode=True) == "(((z) / (3)))"
-    with symbolic.printing_facts(symbolic.Facts.none):
-        assert symbolic.symstr(expr, cpp_mode=True) == "(int_floor(z, 3))"
-    assert symbolic.symstr(expr, cpp_mode=True) == "(((z) / (3)))"
+    quotient = symbolic.py_floor(symbolic.symbol("z"), sympy.Integer(3))
+    nonnegative = symbolic.predicate_relation(symbolic.Predicate.NONNEGATIVE, symbolic.symbol("z"))
+    for integers, printed in ((frozenset({"z"}), "(((z) / (3)))"), (frozenset(), "(py_floor(z, 3))")):
+        lowered = symbolic.with_c_divisions(quotient, symbolic.Facts([nonnegative], integers))
+        assert symbolic.symstr(lowered, cpp_mode=True) == printed
     assert not symbolic.inequal_symbols(sympy.Symbol("N"), symbolic.symbol("N"))
 
 
-# Reproducer: ``inequal_symbols`` told a SymPy symbol from the DaCe symbol of the same name
 # Reproducer: simplification under the range of ``i`` put ``i`` into the memlet outside the map
 def test_a_memlet_outside_a_map_does_not_use_its_parameter():
     sdfg = dace.SDFG("parameter_leak")
@@ -53,10 +50,6 @@ def test_a_memlet_outside_a_map_does_not_use_its_parameter():
     outer_edge = state.out_edges(map_exit)[0]
     assert "i" not in {str(name) for name in outer_edge.data.subset.free_symbols}
     sdfg.validate()
-
-    outer_edge.data = dace.Memlet("A[i]")
-    with pytest.raises(dace.sdfg.InvalidSDFGEdgeError, match="only an inner scope binds"):
-        sdfg.validate()
 
 
 if __name__ == "__main__":

@@ -6,8 +6,7 @@ import math
 import pickle
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
 from functools import cache, lru_cache
 from typing import (
@@ -1216,11 +1215,28 @@ def printed_ceiling(x: sympy.Expr, y: sympy.Expr, facts: Facts) -> sympy.Expr:
     return -py_floor(-x, y)
 
 
-def are_integers(exprs: Iterable[sympy.Expr], facts: Facts | None) -> bool:
-    """Whether all expressions are integers under ``facts``. Without facts, every symbol counts as an integer."""
-    if facts is None:
-        return all(is_integral(expr) for expr in exprs)
-    return all(with_integers(expr, facts.integers).is_integer for expr in exprs)
+def are_integers(exprs: Iterable[sympy.Expr]) -> bool:
+    """Whether all expressions are integers. Every DaCe symbol counts as an integer."""
+    return all(
+        is_integral(expr) and all(isinstance(free, symbol) or free.is_integer for free in expr.free_symbols)
+        for expr in exprs
+    )
+
+
+def with_c_divisions(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
+    """``expr`` with C's integer division and modulo wherever the facts prove that they round as Python's do."""
+
+    def rounds_like_c(x: sympy.Expr, y: sympy.Expr) -> bool:
+        are_known_integers = all(with_integers(operand, facts.integers).is_integer for operand in (x, y))
+        return are_known_integers and divides_like_c(x, y, facts)
+
+    def quotient(x: sympy.Expr, y: sympy.Expr) -> sympy.Expr:
+        return int_floor(x, y) if rounds_like_c(x, y) else py_floor(x, y)
+
+    def remainder(x: sympy.Expr, y: sympy.Expr) -> sympy.Expr:
+        return CMod(x, y) if rounds_like_c(x, y) else sympy.Mod(x, y)
+
+    return sympy_intdiv_fix(expr, facts).replace(py_floor, quotient).replace(sympy.Mod, remainder)
 
 
 class __int_floor(int_floor):
@@ -2796,50 +2812,14 @@ def is_zero(expr: SymbolicType) -> bool:
     return number is not None and bool(number == 0)
 
 
-#: Returns the facts at the code being generated, or None outside code generation; see :func:`printing_facts`.
-_printing_facts: ContextVar[Callable[[], Facts | None]] = ContextVar("printing_facts", default=lambda: None)
-
-
-@contextmanager
-def printing_facts(provider: Callable[[], Facts]) -> Iterator[None]:
-    """Prints expressions under the facts ``provider`` returns. A division of integers that the facts prove nonnegative
-    becomes C's. Calls the provider once, when an expression first needs it. The provider itself prints without facts."""
-
-    @lru_cache(maxsize=1)
-    def lookup() -> Facts:
-        without_facts = _printing_facts.set(lambda: None)
-        try:
-            return provider()
-        finally:
-            _printing_facts.reset(without_facts)
-
-    token = _printing_facts.set(lookup)
-    try:
-        yield
-    finally:
-        _printing_facts.reset(token)
-
-
-def facts_to_print(expr: Any) -> Facts | None:
-    """The facts that decide how ``expr`` prints, or None if it rounds no division or no facts are known. Part of the key
-    of any cache of printed expressions."""
-    if isinstance(expr, SymExpr):
-        expr = expr.expr
-    if not isinstance(expr, sympy.Basic) or not expr.has(*ROUNDING_FUNCTIONS):
-        return None
-    facts = _printing_facts.get()()
-    return None if facts is None else facts.about({str(s) for s in expr.free_symbols})
-
-
 class DaceSympyPrinter(sympy.printing.str.StrPrinter):
     """Several notational corrections for integer math and C++ translation
     that sympy.printing.cxxcode does not provide."""
 
-    def __init__(self, arrays, cpp_mode=False, *args, facts: Facts | None = None, **kwargs):
+    def __init__(self, arrays, cpp_mode=False, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.arrays = arrays or set()
         self.cpp_mode = cpp_mode
-        self.facts = facts
         # Print floats at the shortest precision that round-trips (``3.14`` instead of
         # ``3.14000000000000``); higher-precision values (e.g. HUGE) still print in full.
         self._settings["full_prec"] = False
@@ -2901,7 +2881,7 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         # and its function spelling in Python, since ``//`` in an SDFG string floors (``py_floor``).
         if base == "int_floor" or (base == "py_floor" and self.cpp_mode and self.divides_like_c(*expr.args)):
             dividend, divisor = (self._print(arg) for arg in expr.args)
-            if self.cpp_mode and are_integers(expr.args, self.facts):
+            if self.cpp_mode and are_integers(expr.args):
                 return f"(({dividend}) / ({divisor}))"
             return f"int_floor({dividend}, {divisor})"
         if str(expr.func) == "ipow" and self.cpp_mode:
@@ -2925,15 +2905,15 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
         return f"ceil({self._print(expr.args[0])})"
 
     def divides_like_c(self, dividend: sympy.Expr, divisor: sympy.Expr) -> bool:
-        """Whether C's ``/`` and ``%`` round this division as Python's do."""
-        return divides_like_c(dividend, divisor, self.facts or Facts.none())
+        """Whether C's ``/`` and ``%`` round this division as Python's do, by the assumptions of its operands."""
+        return divides_like_c(dividend, divisor, Facts.none())
 
     def _print_Mod(self, expr):
         # Floored; ``%`` is C's and agrees only on a nonnegative dividend and a positive divisor
         dividend, divisor = expr.args
         if self.divides_like_c(dividend, divisor):
             # C++ ``%`` takes integers only; ``c_mod`` agrees here and takes a floating-point remainder too
-            if self.cpp_mode and not are_integers(expr.args, self.facts):
+            if self.cpp_mode and not are_integers(expr.args):
                 return f"c_mod({self._print(dividend)}, {self._print(divisor)})"
             return f"(({self._print(dividend)}) % ({self._print(divisor)}))"
         return f"{'py_mod' if self.cpp_mode else 'Mod'}({self._print(dividend)}, {self._print(divisor)})"
@@ -2941,7 +2921,7 @@ class DaceSympyPrinter(sympy.printing.str.StrPrinter):
     def _print_CMod(self, expr):
         dividend, divisor = expr.args
         # C++ ``%`` takes integers only; ``c_mod`` truncates a floating-point remainder with ``std::fmod``
-        if self.cpp_mode and not are_integers(expr.args, self.facts):
+        if self.cpp_mode and not are_integers(expr.args):
             return f"c_mod({self._print(dividend)}, {self._print(divisor)})"
         return f"(({self._print(dividend)}) % ({self._print(divisor)}))"
 
@@ -3027,11 +3007,11 @@ def symstr(sym, arrayexprs: frozenset[str] | None = None, cpp_mode=False) -> str
                      returns a Python expression.
     :return: Expression in string format depending on the value of ``cpp_mode``.
     """
-    return _symstr(sym, arrayexprs, cpp_mode, facts_to_print(sym))
+    return _symstr(sym, arrayexprs, cpp_mode)
 
 
 @lru_cache(maxsize=16384, typed=True)
-def _symstr(sym, arrayexprs: frozenset[str] | None, cpp_mode: bool, facts: Facts | None) -> str:
+def _symstr(sym, arrayexprs: frozenset[str] | None, cpp_mode: bool) -> str:
     if isinstance(sym, SymExpr):
         return symstr(sym.expr, arrayexprs, cpp_mode=cpp_mode)
 
@@ -3051,10 +3031,10 @@ def _symstr(sym, arrayexprs: frozenset[str] | None, cpp_mode: bool, facts: Facts
 
     try:
         sym = sympy_numeric_fix(sym)
-        sym = sympy_intdiv_fix(sym, facts or Facts.none())
+        sym = sympy_intdiv_fix(sym)
         sym = sympy_divide_fix(sym)
 
-        sstr = DaceSympyPrinter(arrayexprs, cpp_mode, facts=facts).doprint(sym)
+        sstr = DaceSympyPrinter(arrayexprs, cpp_mode).doprint(sym)
 
         if (
             isinstance(sym, symbol)
