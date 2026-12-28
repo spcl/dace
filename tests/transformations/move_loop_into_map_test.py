@@ -939,6 +939,16 @@ def test_an_accumulation_beside_the_map_keeps_the_loop():
     assert not MoveLoopIntoMap.can_be_applied_to(sdfg, loop=loop)
 
 
+# Reproducer (never remove): the iterator a later state reads was removed with the loop.
+def test_an_iterator_read_after_the_loop_keeps_the_loop():
+    sdfg, loop, _ = counted_increment()
+    assert MoveLoopIntoMap.can_be_applied_to(sdfg, loop=loop)
+    after = sdfg.add_state_after(loop, "after")
+    export = after.add_tasklet("export", {}, {"y"}, "y = k")
+    after.add_edge(export, "y", after.add_write("o"), None, dace.Memlet("o[0]"))
+    assert not MoveLoopIntoMap.can_be_applied_to(sdfg, loop=loop)
+
+
 if __name__ == "__main__":
     test_forward_loops_semantic_eq()
     test_backward_loops_semantic_eq()
@@ -976,3 +986,4 @@ if __name__ == "__main__":
     test_a_condition_in_the_map_body_reading_another_lane_keeps_the_loop()
     test_a_snapshot_beside_the_map_keeps_the_loop()
     test_an_accumulation_beside_the_map_keeps_the_loop()
+    test_an_iterator_read_after_the_loop_keeps_the_loop()

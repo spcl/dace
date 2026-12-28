@@ -1121,7 +1121,8 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             if found is None or any(a[0] in exported and not pins_lane(a[1], mparams) for a in found):
                 return False
 
-        return True
+        # The interchange removes the iterator: nothing outside the loop may read it
+        return not loop_analysis.counter_used_outside_loop(itervar, self.loop, sdfg)
 
     def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):
         if self.cfg_body and single_map_body(self.loop) is None:
