@@ -49,5 +49,81 @@ def test_split_recurrences_keep_a_factor_filled_before_the_loop():
     assert check(shared_factor, reference, {"N": 7}, **arrays) == 2
 
 
+@dace.program
+def bound_row(x: dace.float64[M, N], idx: dace.int64[N], a: dace.float64[N]):
+    for i in range(1, N):
+        k = idx[i]
+        a[i] = a[i - 1] + x[k, i]
+
+
+@dace.program
+def bound_source(x: dace.float64[2 * N], idx: dace.int64[N], a: dace.float64[N]):
+    for i in range(1, N):
+        k = idx[i]
+        a[i] = 0.5 * a[i - 1] + x[i + k]
+
+
+@dace.program
+def bound_accumulated(x: dace.float64[M, N], idx: dace.int64[N], out: dace.float64[N]):
+    s = 0.0
+    for i in range(N):
+        k = idx[i]
+        s += x[k, i]
+        out[i] = s
+
+
+@dace.program
+def bound_target(x: dace.float64[N], idx: dace.int64[N], a: dace.float64[2 * N]):
+    for i in range(1, N):
+        k = idx[i]
+        a[i + k] = 0.5 * a[i + k - 1] + x[i]
+
+
+def rows() -> np.ndarray:
+    return np.random.default_rng(1).integers(0, 5, 7)
+
+
+# Reproducer (never remove): the lifted scan indexed its operands with the last value of a symbol the loop assigns
+# (canonicalize review scans-1)
+def test_an_operand_index_assigned_in_the_loop_stays_per_iteration():
+    def reference(x, idx, a):
+        for i in range(1, len(a)):
+            a[i] = a[i - 1] + x[idx[i], i]
+
+    check(bound_row, reference, {"N": 7, "M": 5}, x=random(0, 5, 7), idx=rows(), a=random(1, 7))
+
+
+# Reproducer (never remove): the same for a shifted operand of a linear recurrence (canonicalize review scans-1)
+def test_a_shifted_operand_assigned_in_the_loop_stays_per_iteration():
+    def reference(x, idx, a):
+        for i in range(1, len(a)):
+            a[i] = 0.5 * a[i - 1] + x[i + idx[i]]
+
+    check(bound_source, reference, {"N": 7}, x=random(0, 14), idx=rows(), a=random(1, 7))
+
+
+# Reproducer (never remove): the scalar-carry lift dropped the assignment its input index used, KeyError "k" at the
+# call (canonicalize review scans-1)
+def test_an_accumulated_element_picked_in_the_loop_runs():
+    def reference(x, idx, out):
+        out[:] = np.cumsum(x[idx, np.arange(len(idx))])
+
+    check(bound_accumulated, reference, {"N": 7, "M": 5}, x=random(0, 5, 7), idx=rows(), out=np.zeros(7))
+
+
+# Reproducer (never remove): a recurrence written at an index the loop assigns became a scan at its last value
+# (canonicalize review scans-1)
+def test_a_recurrence_stored_at_an_index_assigned_in_the_loop_stays():
+    def reference(x, idx, a):
+        for i in range(1, len(x)):
+            a[i + idx[i]] = 0.5 * a[i + idx[i] - 1] + x[i]
+
+    check(bound_target, reference, {"N": 7}, x=random(0, 7), idx=rows(), a=random(1, 14))
+
+
 if __name__ == "__main__":
     test_split_recurrences_keep_a_factor_filled_before_the_loop()
+    test_an_operand_index_assigned_in_the_loop_stays_per_iteration()
+    test_a_shifted_operand_assigned_in_the_loop_stays_per_iteration()
+    test_an_accumulated_element_picked_in_the_loop_runs()
+    test_a_recurrence_stored_at_an_index_assigned_in_the_loop_stays()

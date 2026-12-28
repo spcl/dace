@@ -68,6 +68,7 @@ from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import
     _same_other_indices,
     _Scan,
     _trip,
+    bound_in_body,
     contiguous_scan_span,
     descend_to_content_state_candidates,
     element_parameter,
@@ -667,6 +668,12 @@ def _match_scalar_carry(loop: LoopRegion, sdfg: SDFG) -> _ScalarCarryScan | None
     if len(candidates) != 1:
         return None
     info = candidates[0]
+    # The rewrite drops the loop, its assignments included: no index may use one, and nothing outside may read one
+    indices = [info.delta_offset, info.out_offset]
+    indices += [expr for _, expr in (*info.delta_other_indices, *info.out_other_indices)]
+    bound = loop_analysis.interstate_assigned(loop)
+    if bound_in_body(loop, *indices) or loop_analysis.read_outside(sdfg, loop, bound, set()):
+        return None
 
     # 2. Body must not write any non-transient array other than ``info.out_name``. The rewrite drops the loop, so a
     # transient it fills besides the scan is lost too, unless nothing reads it afterwards.
