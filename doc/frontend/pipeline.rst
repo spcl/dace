@@ -121,6 +121,8 @@ removed. Consequently, a missing feature makes a program slower, but does not ch
 
 - Raise ``UnsupportedFeatureError``, with a category, for a valid program that the frontend cannot compile. Raise
   ``DaceSyntaxError`` only if Python or NumPy would report an error as well, or if a callback would give a wrong result.
+- Raise ``DaceUsageError`` if a program uses a construct or option of DaCe in a way that DaCe cannot honor, for example
+  a ``return`` statement in a ``dace.map``. No fallback catches this error: the user has to correct the program.
 - Keep callbacks small. Give a value of unknown type a name of its own, instead of running the statements around it in
   the interpreter.
 

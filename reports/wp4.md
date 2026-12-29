@@ -52,7 +52,8 @@ The async wrapper is removed for nextgen only. The classic frontend still uses i
 `frontend.strict_fallback` is read with a default of false (`parser.is_fallback_strict`); the key is not added to the
 schema. `tests/conftest.py` and the probe harness set it to true, so that whole-program fallback cannot hide a failure.
 `run_probes.py --fallback` runs the probes as users do. WP3 also edits `conftest.py`; keep one of the two.
-In strict mode, level 3 still catches `UnsupportedFeatureError` and `DaceSyntaxError`, but not internal errors.
+In strict mode, level 3 still catches `UnsupportedFeatureError` and `DaceSyntaxError`, but not internal errors
+(and never `DaceUsageError`).
 
 There is no program-level fallback if the interpreter cannot give the right result or the user forbids it: explicit
 dataflow, symbols in the body, `no_callbacks`, `typed_callbacks_only`, arguments that do not match the signature.
@@ -130,7 +131,63 @@ nextgen directory and `tests/numpy` were not run.
 - A failed C++ compilation also falls back, including a broken compiler installation. The warning contains the message.
 - Undecorated and decorated callees that assign outer variables run as one callback instead of being inlined.
 
-## Open questions
+## Rework after maintainer review
 
-- Should level 4 also apply to `DaceSyntaxError`s about misuse of DaCe (for example, a changed `dace.compiletime` value)?
-  It does now, because no type of error distinguishes them from valid Python that is rejected.
+Decision: wrong uses of DaCe constructs are errors and never fall back. Started from `fceedcb41`.
+
+`DaceUsageError` (in `dace/frontend/python/common.py`) is a subclass of `DaceSyntaxError`. These handlers let it pass:
+level 4 (`DaceProgram.__call__`), both handlers of inlined callees (`rules/calls.py`), and the preprocessing of callees
+(`CallTreeResolver`). The handler of statements only catches `UnsupportedFeatureError`. C++ compile failures still fall
+back.
+
+The twelve sites of the architecture report were all confirmed as misuse:
+
+| Site | Error |
+| --- | --- |
+| `rules/control_flow.py`, `_lower_map_loop` | `return` in a map |
+| `rules/control_flow.py`, `_reject_in_dataflow_scope` | `break`, `continue` in a map or consume scope |
+| `rules/dataflow_explicit.py` (7) | two intrinsic codes, symbol as memlet target, assignment to a symbol in a tasklet, container without a memlet, callback that returns an array, duplicate connector, unknown language |
+| `rules/calls.py`, `_check_argument_sizes` | argument smaller than declared |
+| `emitter.py`, `CallbackNotAllowedError` | `no_callbacks=True`; this class is now a subclass of `DaceUsageError` |
+| `rules/callbacks.py`, `_report_untyped_result` | `frontend.typed_callbacks_only` |
+
+Added sites:
+
+- `canonical/cpa.py`, `check_scope_exits`: exits from maps and consume scopes, before canonicalization. Otherwise a callee
+  with `return` in a map, or a map within `try`, became a callback before the check during lowering.
+- `canonical/passes.py`: `@dace.map` and `@dace.mapscope` functions without matching ranges, and malformed consume
+  functions. They became callbacks that defined the function without running it.
+- `rules/control_flow.py`: `dace.map` without an upper bound.
+- `rules/dataflow_explicit.py`: memlet without a local connector; consume scope of something that is not a stream.
+- `call_dispatch.py`: invalid calls to `dace.*` functions (`dace.reduce`, `dace.atomic`, `dace.ai`, ...) and to stream
+  methods; `replacements/reduction.py` (also a new check: a reduction lambda needs two parameters),
+  `replacements/streams.py`, `replacements/misc.py`; `frontend_nodes.py` keeps the class of errors in the conversion.
+- `memlet_parser.py`: number of accesses, two local variables, two containers.
+- `preprocessing.py`: `dace.unroll` with `break`, `continue` or `else`; `dace.inline`; `dace.always_inline`; consume
+  loops; fields of a `dace.struct`; assignment to a `dace.compiletime` parameter.
+- `rebound_values.py`: a called function changes a `dace.compiletime` value, or a value that a tasklet or `dace.unroll`
+  uses.
+- `parser.py`: arguments whose shapes give one symbol different values (`InconsistentSymbolsError`, still a `ValueError`).
+
+Not misuse, so these still fall back: unknown memlet containers (the interpreter may have them), `dace.map` with one
+target for several ranges (valid Python), generic `type` aliases, `Union` hints, return shapes and types.
+
+If a program also contains something that cannot be compiled and is found first (such as `yield`), the fallback runs
+before the wrong use is found.
+
+Tests: `tests/python_frontend/nextgen/wp4_usage_errors_test.py` (77 tests, with fallback enabled): each site in the program
+itself and through two inlined callees, and two tests that C++ compile failures still fall back. Changed tests:
+`consume_test.py` (a malformed consume function is an error instead of a callback that does nothing) and
+`assignment_statements_test.py` (two tests expected an error for `self.scalar += 1`, which is supported since WP4).
+
+Verification. The last frontend change is `f09b9576d`; later commits only change tests and documents.
+
+- Full probe run on `8266181e1` (`--compare baseline.jsonl -j 2`, strict mode): 301 ok, 116 rejected, 72 wrong, 5
+  exc-mismatch, 3 crash; 0 regressed, the same counts as before the rework.
+- The strict run never uses level 4, so the 116 rejected probes were also run with `--fallback`. None of them raises
+  `DaceUsageError`, so no probe relied on a misuse error that fell back. With fallback, 25 are `ok`; 75 count as `wrong`
+  only because DaCe prints "Failing SDFG saved for inspection" to stdout before the fallback (return values and
+  arguments agree); 16 fail while the compiled program runs, where level 4 must not start.
+- 1450 tests in the related files, including both WP4 files: 1427 passed, 22 failed. Three of these were outdated
+  expectations, which are fixed; those files and the usage tests were run again (100 passed). The other 19 need mpi4py,
+  BLAS, cupy or CUDA. The complete nextgen directory was not run.
