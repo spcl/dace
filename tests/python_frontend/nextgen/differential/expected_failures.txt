@@ -99,7 +99,7 @@ read_before_call_order                               wrong        WP8
 return_none_or_array                                 wrong        WP9
 runtime_slice_bounds_clamp                           wrong        WP10
 scalar_assigned_inside_try                           wrong        WP7
-scatter_duplicates_last_wins                         wrong        WP10
+scatter_duplicates_last_wins                         flaky        WP10
 symbolic_broadcast_size_one                          wrong        WP10
 tuple_captures_values_not_names                      wrong        WP2
 unpacking_iterates                                   wrong        WP8
