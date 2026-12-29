@@ -1034,6 +1034,7 @@ def test_every_lane_is_past_a_zero_fill_before_one_adds_to_it():
             assert any(getattr(n, "label", None) == "lane_barrier" for n in nx.descendants(state.nx, add))
 
 
+@pytest.mark.gpu
 def test_the_sums_after_a_zero_fill_match_numpy():
     cupy = pytest.importorskip("cupy")
     sdfg = canonical_gpu(pulls)
