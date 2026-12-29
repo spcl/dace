@@ -1790,8 +1790,8 @@ class OffloadToAccelerator(ppl.Pass):
         any state was split.
         """
         changed = False
-        pending = list(sdfg.states())
         launchers = self._taskloops | self._host_map_entries
+        pending = list(sdfg.states())
         while pending:
             state = pending.pop()
             scopes = state.scope_dict()
@@ -3101,37 +3101,6 @@ class OffloadToAccelerator(ppl.Pass):
 
         return components
 
-    def scope_closed_partition(
-        self, state: SDFGState, region: OrderedSet[nodes.Node], boundary: AbstractSet[nodes.Node]
-    ) -> OrderedSet[nodes.Node] | None:
-        """``region`` grown until every touched map scope lies wholly inside it, or None.
-
-        A partition cut by dataflow can split a map scope; wrapping half invalidates scopes/validation. None when
-        closing would swallow an excluded boundary (GPU map or device-wide call).
-        """
-        closed: OrderedSet = OrderedSet(region)
-        scope_children = state.scope_children()
-        queue = list(region)
-        while queue:
-            node = queue.pop()
-            entry: nodes.EntryNode | None
-            if isinstance(node, nodes.MapEntry):
-                entry = node
-            elif isinstance(node, nodes.MapExit):
-                entry = state.entry_node(node)
-            else:
-                continue
-            if entry is None:
-                continue
-            for extra in [entry, state.exit_node(entry), *scope_children[entry]]:
-                if extra is None or extra in closed:
-                    continue
-                if extra in boundary:
-                    return None
-                closed.add(extra)
-                queue.append(extra)
-        return closed
-
     def convex_pieces(self, state: SDFGState, partition: OrderedSet[nodes.Node]) -> list[OrderedSet[nodes.Node]]:
         """``partition`` split so no dataflow path leaves a piece and re-enters it.
 
@@ -3487,11 +3456,6 @@ class OffloadToAccelerator(ppl.Pass):
 
             # Tasklets turning host-pinned data into scalars stay host work: wrapped, a kernel would dereference
             # the host pointer, while the scalar reaches kernels by value.
-def ends_in_jump(region: ControlFlowRegion) -> bool:
-    """Whether every way through ``region`` ends in a return, a break or a continue."""
-    return all(isinstance(block, (ReturnBlock, BreakBlock, ContinueBlock)) for block in region.sink_nodes())
-
-
             pinned = host_connector_data(state)
             partition -= OrderedSet(
                 node for node in partition if self.reads_host_pins_into_scalars(sdfg, state, node, pinned)
@@ -3499,13 +3463,6 @@ def ends_in_jump(region: ControlFlowRegion) -> bool:
 
             # reduce partition to nodes which need to go into wrap
             self._remove_all_outer_access_nodes_from_group(state, partition)
-
-            # A partition is a dataflow component, but a map scope spans one: it can hold a lone MapEntry
-            # whose body and exit went to another component.
-            closed_partition = self.scope_closed_partition(state, partition, partition_nodes)
-            if closed_partition is None:
-                continue
-            partition = closed_partition
 
             # Wrap every piece before the fix-ups: two pieces of one partition can be adjacent.
             wrappers = [
@@ -3525,6 +3482,11 @@ def twin_name(name: str, side: str) -> str:
     if name.startswith("__return"):
         return f"buffer__return{name[len('__return') :]}_{side}"
     return f"{name}_{side}"
+
+
+def ends_in_jump(region: ControlFlowRegion) -> bool:
+    """Whether every way through ``region`` ends in a return, a break or a continue."""
+    return all(isinstance(block, (ReturnBlock, BreakBlock, ContinueBlock)) for block in region.sink_nodes())
 
 
 def header_reads(block: ControlFlowBlock) -> OrderedSet[str]:
