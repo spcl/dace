@@ -531,13 +531,14 @@ def empty_chain_then_kernel(length: int) -> dace.SDFG:
 
 def test_the_placement_does_not_recurse_once_per_block():
     """The placement spends no Python frame per block, so a chain longer than the interpreter's recursion limit
-    offloads, and the copy-in of ``A`` crosses the whole chain: nothing in it touches ``A``.
+    offloads, and ``A`` is copied in right before the kernel at its end.
     """
     sdfg = empty_chain_then_kernel(LONG_CHAIN)
     # The chain is structured already; ControlFlowRaising, which the pipeline would run first, is quadratic in it.
     OffloadToAccelerator().apply_pass(sdfg, {})
-    first = sdfg.start_block
-    assert first.label.startswith("copy_A_"), first.label
+    kernel = next(state for state in sdfg.states() if state.label == "kernel")
+    (before,) = sdfg.predecessors(kernel)
+    assert before.label.startswith("copy_A_"), before.label
     assert sdfg.number_of_nodes() == LONG_CHAIN + 3
 
 

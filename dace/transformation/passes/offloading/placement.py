@@ -70,11 +70,6 @@ class Placement:
                 desc.storage = dtypes.StorageType.Register
         self.fixed_storage = OrderedSet(self.scope_local)
         self.copies: list[twins.Copy] = []
-        # Before any renaming.
-        self.touched = {
-            state: state_wants.gpu | state_wants.cpu | OrderedSet(node.data for node in state.data_nodes())
-            for state, state_wants in wants.items()
-        }
 
     def apply(self) -> None:
         """Rename the accesses and insert the copies."""
@@ -96,7 +91,7 @@ class Placement:
                 self.move(current, dict.fromkeys(reads, False), region, blocks[index - 1], before=False)
                 twins.rename_interstate_reads(self.sdfg, region.in_edges(block))
             if isinstance(block, SDFGState):
-                self.visit_state(region, block, blocks[:index], current)
+                self.visit_state(region, block, current)
             elif isinstance(block, ReturnBlock):
                 self.restore(current, self.initial, region, block, before=True)
                 return None, block
@@ -106,23 +101,21 @@ class Placement:
             elif isinstance(block, ConditionalBlock):
                 current = self.visit_conditional(region, block, current, loop_entry)
             elif isinstance(block, LoopRegion):
-                self.visit_loop(region, block, blocks[:index], current)
+                self.visit_loop(region, block, current)
             elif isinstance(block, ControlFlowRegion):
                 current, _ = self.walk(block, current, loop_entry)
             if current is None:
                 return None, block
         return current, blocks[-1]
 
-    def visit_state(
-        self, region: ControlFlowRegion, state: SDFGState, above: list[ControlFlowBlock], where: Where
-    ) -> None:
+    def visit_state(self, region: ControlFlowRegion, state: SDFGState, where: Where) -> None:
         wants = self.wants[state]
         targets: Where = {**dict.fromkeys(wants.gpu, True), **dict.fromkeys(wants.cpu, False)}
         self.place_copy_destinations(state, where, targets)
         for name in wants.gpu:
             if where.get(name) is False and helpers.is_overwritten_by_a_map(self.sdfg, state, name):
                 where[name] = True  # nothing reads the value a copy right before the kernel would bring
-        self.move(where, targets, region, state, before=True, hoist_over=above)
+        self.move(where, targets, region, state, before=True)
         twins.rename_in_state(self.sdfg, state, where)
 
     def place_copy_destinations(self, state: SDFGState, where: Where, targets: Where) -> None:
@@ -138,12 +131,10 @@ class Placement:
             if side is not None and helpers.is_array(dst.data, self.sdfg):
                 targets[dst.data] = side
 
-    def visit_loop(
-        self, region: ControlFlowRegion, loop: LoopRegion, above: list[ControlFlowBlock], where: Where
-    ) -> None:
+    def visit_loop(self, region: ControlFlowRegion, loop: LoopRegion, where: Where) -> None:
         entry: Where = dict.fromkeys(helpers.header_reads(self.sdfg, loop), False)
         self.first_uses(loop, entry)
-        self.move(where, entry, region, loop, before=True, hoist_over=above)
+        self.move(where, entry, region, loop, before=True)
         twins.rename_header_reads(self.sdfg, loop, helpers.header_reads(self.sdfg, loop))
         body_end, last = self.walk(loop, dict(where), dict(where))
         if body_end is not None:
@@ -197,21 +188,14 @@ class Placement:
                 self.first_uses(block, entry)
 
     def move(
-        self,
-        where: Where,
-        targets: Where,
-        region: ControlFlowRegion,
-        block: ControlFlowBlock,
-        before: bool,
-        hoist_over: list[ControlFlowBlock] | None = None,
+        self, where: Where, targets: Where, region: ControlFlowRegion, block: ControlFlowBlock, before: bool
     ) -> None:
         """Put each container of ``targets`` where it is wanted, copying the ones that are elsewhere next to ``block``.
 
         A container with no location yet is placed on that side without a copy: a transient lives on the side of
-        its first use. A copy to the device moves above the ``hoist_over`` states that do not touch the container:
-        until it is needed it does not care where it is, and a run of kernels stays free of host states.
+        its first use.
         """
-        grouped: dict[tuple[ControlFlowBlock, bool], OrderedSet[str]] = {}
+        moved: dict[bool, OrderedSet[str]] = {}
         for name, on_gpu in targets.items():
             if name in self.scope_local:
                 continue
@@ -222,27 +206,9 @@ class Placement:
             if current is None:
                 self.place_transient(name, on_gpu)
             elif current != on_gpu:
-                anchor = block
-                if on_gpu and hoist_over:
-                    anchor = self.hoisted_anchor(region, hoist_over, block, name)
-                grouped.setdefault((anchor, on_gpu), OrderedSet()).add(name)
-        for (anchor, to_gpu), names in grouped.items():
-            self.copies.append(twins.Copy(region, anchor, before, names, to_gpu))
-
-    def hoisted_anchor(
-        self, region: ControlFlowRegion, above: list[ControlFlowBlock], block: ControlFlowBlock, name: str
-    ) -> ControlFlowBlock:
-        """The earliest block of ``above`` + ``block`` that ``name`` can be copied in front of."""
-        anchor = block
-        for previous in reversed(above):
-            if (
-                not isinstance(previous, SDFGState)
-                or name in self.touched[previous]
-                or name in self.edge_reads(region, anchor)
-            ):
-                break
-            anchor = previous
-        return anchor
+                moved.setdefault(on_gpu, OrderedSet()).add(name)
+        for to_gpu, names in moved.items():
+            self.copies.append(twins.Copy(region, block, before, names, to_gpu))
 
     def homes(self, names: Iterable[str]) -> Where:
         """The side each container is stored on. A loop leaves the ones it placed there."""

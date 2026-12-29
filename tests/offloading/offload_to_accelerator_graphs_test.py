@@ -541,13 +541,9 @@ def test_a_single_element_copy_computes_what_the_host_computes():
     )
 
 
-def device_map_state_sdfg(host_writer_between: bool, reads_b: bool = False) -> dace.SDFG:
-    """Two device states, and ``B`` first touched on the device in the second of them.
-
-    With ``host_writer_between`` a host state writing ``B`` sits between the two, which pins ``B``'s copy below it.
-    With ``reads_b`` the second map also reads ``B``, so its entry value is observed and has to be staged down.
-    """
-    sdfg = dace.SDFG("device_map_states_" + ("pinned" if host_writer_between else "free"))
+def device_map_state_sdfg() -> dace.SDFG:
+    """Two device states with a host state between them that writes ``B``, which the second one overwrites."""
+    sdfg = dace.SDFG("device_map_states")
     sdfg.add_array("A", [20], dace.float64)
     sdfg.add_array("B", [20], dace.float64)
 
@@ -557,23 +553,14 @@ def device_map_state_sdfg(host_writer_between: bool, reads_b: bool = False) -> d
     first.add_memlet_path(first.add_read("A"), entry, scale, dst_conn="x", memlet=dace.Memlet("A[i]"))
     first.add_memlet_path(scale, exit_, first.add_write("A"), src_conn="y", memlet=dace.Memlet("A[i]"))
 
-    previous = first
-    if host_writer_between:
-        seed = sdfg.add_state("seed_b")
-        sdfg.add_edge(previous, seed, dace.InterstateEdge())
-        one = seed.add_tasklet("one", {}, {"y"}, "y = 1.0")
-        seed.add_edge(one, "y", seed.add_write("B"), None, dace.Memlet("B[0]"))
-        previous = seed
+    seed = sdfg.add_state_after(first, "seed_b")
+    one = seed.add_tasklet("one", {}, {"y"}, "y = 1.0")
+    seed.add_edge(one, "y", seed.add_write("B"), None, dace.Memlet("B[0]"))
 
-    second = sdfg.add_state("fill_b")
-    sdfg.add_edge(previous, second, dace.InterstateEdge())
+    second = sdfg.add_state_after(seed, "fill_b")
     entry, exit_ = second.add_map("fill", dict(i="0:20"))
-    fill = second.add_tasklet(
-        "fill", {"x", "b"} if reads_b else {"x"}, {"y"}, "y = x + b" if reads_b else "y = x + 1.0"
-    )
+    fill = second.add_tasklet("fill", {"x"}, {"y"}, "y = x + 1.0")
     second.add_memlet_path(second.add_read("A"), entry, fill, dst_conn="x", memlet=dace.Memlet("A[i]"))
-    if reads_b:
-        second.add_memlet_path(second.add_read("B"), entry, fill, dst_conn="b", memlet=dace.Memlet("B[i]"))
     second.add_memlet_path(fill, exit_, second.add_write("B"), src_conn="y", memlet=dace.Memlet("B[i]"))
 
     sdfg.fill_scope_connectors()
@@ -595,27 +582,8 @@ def writes_container(state: dace.SDFGState, name: str) -> bool:
     return any(node.data == name and state.in_degree(node) > 0 for node in state.data_nodes())
 
 
-def test_a_device_copy_is_hoisted_above_the_states_that_do_not_touch_the_array():
-    """``B`` is only touched in the second of two device states, so its copy moves above the first: no host state sits
-    in the middle of a run of kernels that a persistent-kernel fusion would have to swallow.
-    """
-    sdfg = device_map_state_sdfg(host_writer_between=False, reads_b=True)
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
-
-    order = states_in_execution_order(sdfg)
-    device_at = [index for index, state in enumerate(order) if holds_device_map(state)]
-    assert len(device_at) == 2, f"expected both maps on the device, got {[s.label for s in order]}"
-    assert device_at == list(range(device_at[0], device_at[-1] + 1)), (
-        f"a host state sits between two device states: {[s.label for s in order]}"
-    )
-    assert writes_container(order[device_at[0] - 1], "B_gpu"), (
-        f"B's copy did not move above the device states: {[s.label for s in order]}"
-    )
-
-
 def test_a_device_copy_stays_below_a_host_state_that_writes_the_array():
-    """The hoist is only free where the array is untouched -- a host writer keeps the copy below it."""
-    sdfg = device_map_state_sdfg(host_writer_between=True)
+    sdfg = device_map_state_sdfg()
     ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
 
     order = states_in_execution_order(sdfg)
@@ -1019,7 +987,6 @@ def test_offloading_refuses_control_flow_that_raising_leaves_unstructured() -> N
 
 
 if __name__ == "__main__":
-    test_a_device_copy_is_hoisted_above_the_states_that_do_not_touch_the_array()
     test_a_device_copy_stays_below_a_host_state_that_writes_the_array()
     test_a_never_written_input_is_not_copied_back_to_the_host()
     test_a_container_nothing_touches_is_left_where_it_started()
