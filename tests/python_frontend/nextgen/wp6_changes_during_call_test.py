@@ -10,6 +10,7 @@ import collections
 import contextvars
 import heapq
 import json
+import math
 import operator
 import random
 import typing
@@ -19,6 +20,7 @@ import pytest
 
 import dace
 from dace.frontend.python import call_analysis
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
 class Part:
@@ -569,6 +571,47 @@ def test_attribute_that_refers_to_an_argument():
         keeper.run(A, B)
         assert np.all(A == value + 1) and np.all(B == 3 * (value + 1)) and np.all(previous == 5)
         assert keeper.ref is A
+
+
+LIMIT = 2.0
+
+
+def tasklet_statement(target, value):
+    with dace.tasklet:
+        x << value
+        y >> target[0]
+        y = math.sqrt(x) + x
+
+
+def tasklet_map(target, value):
+    @dace.map
+    def scaled(i: _[0:4]):
+        x << value
+        y >> target[i]
+        y = x * 2
+
+
+def map_scope(target, value):
+    @dace.mapscope
+    def scaled(i: _[0:4]):
+        target[i] = value * 2 + i
+
+
+@pytest.mark.parametrize("function", [tasklet_statement, tasklet_map, map_scope])
+def test_explicit_dataflow_changes_nothing(function):
+    """Memlets such as ``x << value`` are not operators of Python objects, and tasklets do not run Python code."""
+
+    @dace.program
+    def program(A: dace.float64[4]):
+        function(A, 4.0)
+        A += LIMIT
+
+    tree = program.to_schedule_tree()
+    assert not any(isinstance(node, tn.PythonCallbackNode) for node in tree.preorder_traversal())
+    A = np.zeros(4)
+    program(A)
+    expected = {tasklet_statement: [8, 2, 2, 2], tasklet_map: [10] * 4, map_scope: [10, 11, 12, 13]}
+    assert A.tolist() == expected[function]
 
 
 def test_error_in_analysis(monkeypatch):

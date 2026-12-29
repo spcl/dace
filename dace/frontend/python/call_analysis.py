@@ -1530,7 +1530,13 @@ class CallAnalysis:
         receivers: set[ast.expr] = set()
         updated: set[ast.expr] = set()
         called: set[ast.expr] = set()
+        compiled: set[ast.AST] = set()  # The contents of tasklets, which cannot run Python code
         for each in walk_function(node.body, False) if not scope.is_program else self._walk_program(node, scope):
+            if isinstance(each, ast.With) and self._is_dataflow([item.context_expr for item in each.items], scope):
+                compiled.update(child for statement in each.body for child in ast.walk(statement))
+                continue
+            if each in compiled and not isinstance(each, (ast.Attribute, ast.Subscript, ast.Name)):
+                continue  # In particular, ``a << A[0]`` is a memlet
             if isinstance(each, ast.AugAssign):
                 values = scope.objects(each.target)
                 if with_reads and isinstance(each.target, (ast.Attribute, ast.Subscript, ast.Name)):
@@ -1573,6 +1579,38 @@ class CallAnalysis:
                 elif each not in updated:
                     self._add_assignment(each, scope, result)
         return result
+
+    @staticmethod
+    def _is_dataflow(expressions: Iterable[ast.expr], scope: Scope, kinds: tuple[type, ...] | None = None) -> bool:
+        """
+        Whether a context manager or decorator defines a tasklet, map or consume scope.
+
+        :param kinds: The classes to look for, if not all of them.
+        """
+        from dace.frontend.python import interface  # Avoid import loop
+
+        if kinds is None:
+            kinds = (interface.tasklet, interface.map, interface.mapscope, interface.consume, interface.consumescope)
+        parts = (each for expression in expressions for each in ast.walk(expression))
+        return any(
+            value in kinds
+            for part in parts
+            if isinstance(part, (ast.Name, ast.Attribute, ast.Constant))
+            for value in scope.objects(part)
+            if isinstance(value, type)
+        )
+
+    def _uses_of_dataflow(self, tree: ast.FunctionDef, scope: Scope) -> Uses:
+        """What the function of a map, consume scope or tasklet uses. Its parameters are numbers or elements of streams."""
+        from dace.frontend.python import interface  # Avoid import loop
+
+        values = {**scope.values, **dict.fromkeys(scope.source.parameters, (PLAIN,))}
+        scope = Scope(scope.function, scope.source, values, self)
+        body: list[ast.stmt] = tree.body
+        if not self._is_dataflow(tree.decorator_list, scope, (interface.mapscope, interface.consumescope)):
+            tasklet = ast.withitem(context_expr=ast.Constant(value=interface.tasklet))
+            body = [ast.With(items=[tasklet], body=body)]
+        return self.uses(ast.Module(body=body, type_ignores=[]), scope)
 
     def _walk_program(self, node: ast.AST, scope: Scope) -> Iterator[ast.AST]:
         """Like :func:`ast.walk`, without the calls that are evaluated when the program is parsed."""
@@ -1641,8 +1679,10 @@ class CallAnalysis:
                 result.assigned[ANYTHING] = f'the source code of "{function.__qualname__}" is not available'
             return result
         tree, source = parsed
-        body = ast.Module(body=tree.body, type_ignores=[])
-        return self.uses(body, self._scope_of(callee, source))
+        scope = self._scope_of(callee, source)
+        if self._is_dataflow(tree.decorator_list, scope):
+            return self._uses_of_dataflow(tree, scope)
+        return self.uses(ast.Module(body=tree.body, type_ignores=[]), scope)
 
     def _scope_of(self, callee: _Callee, source: Source) -> Scope:
         key = callee.key()
