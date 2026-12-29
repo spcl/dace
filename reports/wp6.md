@@ -106,3 +106,23 @@ The last commit with frontend code is `e8b16bbc6`; later commits only change doc
 - The two new test files: 78 passed (one commit earlier; only expected failures and the order of one import changed since).
 - Six files that cover preprocessing and the cache, with the classic frontend: 91 passed, as at the baseline.
 - Not run: the full `tests/python_frontend/nextgen` directory, `tests/numpy`, and parallel parsing with threads.
+
+## Follow-up: guard after tasklets in called functions
+
+The full `nextgen` run of the lead failed in `explicit_dataflow_test.py::test_values_as_tasklet_inputs`: a program without
+callbacks at the baseline got checks of the global constant `FILL_VALUE` after each call of `fill`.
+
+- Cause: `fill` contains `with dace.tasklet: local << value`. The analysis of operators (rule 2) treated the memlet as a
+  call of `__lshift__` of the unknown object `local`, so `fill` "could change anything". No Python code runs there, so the
+  check was not needed. The test was right and is unchanged.
+- Fix (`b1fde5dc3`, `call_analysis.py`): operators and calls within tasklets are ignored, including functions with the
+  decorators `dace.map`, `dace.tasklet` and `dace.consume`. The parameters of these and of `dace.mapscope` and
+  `dace.consumescope` functions are plain values.
+- Test: `test_explicit_dataflow_changes_nothing`, with a tasklet, a map and a map scope. All three fail without the fix.
+
+Verification on `b1fde5dc3`, which replaces the statements above about the final commit:
+
+- Full probe suite against the baseline, without edits during the run: 497 probes, 10 changed, 0 regressed, with the same
+  callback counts as before. No other baseline-`ok` probe has more callbacks.
+- `explicit_dataflow_test.py`, `callback_budget_test.py`, `call_analysis_test.py`, `rebound_values_test.py` and both WP6
+  test files: 227 passed, 1 expected failure. Afterwards only the new test was made stricter, and it was run again.
