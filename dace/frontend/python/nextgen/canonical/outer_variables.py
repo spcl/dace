@@ -8,7 +8,8 @@ the variables by items and attributes of objects that all generated functions sh
 
 - Global variables that the program assigns become items of the real dictionary of the module.
 - Variables of the function that contains the program become the contents of their real closure cell.
-- Variables of the program that a nested function assigns are stored in a :class:`Variable`.
+- Variables of the program that a nested function assigns are stored in a :class:`Variable`. This also applies to
+  variables that the program assigns after it defined a nested function or class that reads them, which sees the new value.
 
 This happens before the global names of the program are resolved. Reads of existing global variables (except
 for arrays) and closure cells keep their name, as :mod:`dace.frontend.python.rebound_values` finds out which of them see a new value.
@@ -20,19 +21,23 @@ from typing import Any
 
 from dace import dtypes
 from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.nextgen.canonical.name_flow import name_flow
+
+# The names below end with underscores, because Python would change them to private names of classes otherwise
 
 #: The name of the dictionary with the global variables of the module, in programs that assign them
-MODULE_GLOBALS = "__dace_module_globals"
-_CELL_PREFIX = "__dace_cell_"
-_VARIABLE_PREFIX = "__shared_"
+MODULE_GLOBALS = "__dace_module_globals__"
+_CELL_NAME = "__dace_cell_{}__"
+_VARIABLE_NAME = "__shared_{}__"
 _VARIABLE_CLASS = "__dace_shared_variable"
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+_DEFINITIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
 
 
 class Variable:
-    """A variable of a program that a nested function assigns."""
+    """A variable that a program shares with its nested functions."""
 
     __slots__ = ("value", "_name")
 
@@ -58,6 +63,7 @@ class _Scope:
         self.bound: set[str] = set()
         self.global_names: set[str] = set()
         self.nonlocal_names: set[str] = set()
+        self.last_assigned: dict[str, int] = {}  #: The last line that assigns each variable
 
     def owner(self, name: str) -> "_Scope | str | None":
         """The scope that a name in this scope belongs to, ``"global"``, or None if no scope defines it."""
@@ -150,6 +156,7 @@ class _Collector(_ScopeVisitor):
     def visit_Name(self, node: ast.Name) -> ast.AST:
         if not isinstance(node.ctx, ast.Load):
             self.scope.bound.add(node.id)
+            self.scope.last_assigned[node.id] = max(node.lineno, self.scope.last_assigned.get(node.id, 0))
         return node
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> ast.AST:
@@ -193,7 +200,7 @@ class _Replacer(_ScopeVisitor):
         """The expression that replaces a variable in the current scope, or None if it keeps its name."""
         owner = self.scope.owner(name)
         if owner is self.program and name in self.shared:
-            variable = ast.Name(_VARIABLE_PREFIX + name, ast.Load())
+            variable = ast.Name(_VARIABLE_NAME.format(name), ast.Load())
             if is_load:
                 return ast.Call(func=ast.Attribute(value=variable, attr="get", ctx=ast.Load()), args=[], keywords=[])
             return ast.Attribute(value=variable, attr="value")
@@ -208,8 +215,8 @@ class _Replacer(_ScopeVisitor):
                 return ast.Call(func=function, args=[ast.Constant(name)], keywords=[])
             return ast.Subscript(value=variables, slice=ast.Constant(name))
         if owner is None and name in self.cells and not is_load:
-            self.used.add(_CELL_PREFIX + name)
-            return ast.Attribute(value=ast.Name(_CELL_PREFIX + name, ast.Load()), attr="cell_contents")
+            self.used.add(_CELL_NAME.format(name))
+            return ast.Attribute(value=ast.Name(_CELL_NAME.format(name), ast.Load()), attr="cell_contents")
         return None
 
     def visit_Name(self, node: ast.Name) -> ast.expr:
@@ -310,18 +317,42 @@ def assigns_outer_variables(tree: ast.AST) -> bool:
     return any(isinstance(node, (ast.Global, ast.Nonlocal)) for node in ast.walk(tree))
 
 
+def _assigned_after_capture(scopes: dict[ast.AST, _Scope], program: _Scope) -> set[str]:
+    """
+    The variables that the program assigns after it defined a function that reads them. This only includes functions that
+    always run in the interpreter: methods, and functions with several statements that are not generators.
+    """
+    result: set[str] = set()
+    for node, scope in scopes.items():
+        if scope.parent is None or not isinstance(node, _FUNCTIONS):
+            continue
+        body = node.body if isinstance(node.body, list) else [node.body]
+        if not isinstance(scope.parent.node, ast.ClassDef):
+            is_generator = any(isinstance(each, (ast.Yield, ast.YieldFrom)) for part in body for each in ast.walk(part))
+            if isinstance(node, ast.Lambda) or node.decorator_list or len(body) == 1 or is_generator:
+                continue
+        flow = name_flow(body)
+        result |= {
+            name
+            for name in flow.reads - scope.bound
+            if program.last_assigned.get(name, 0) > node.end_lineno and scope.owner(name) is program
+        }
+    return result
+
+
 def replace_outer_variables(tree: ast.Module, function: Any) -> tuple[ast.Module, dict[str, Any]]:
     """
-    Replaces variables in ``global`` and ``nonlocal`` statements by items and attributes of shared objects.
+    Replaces variables that several scopes use, and one of them assigns, by items and attributes of shared objects.
 
     :param tree: The program, which is modified.
     :param function: The function of the program.
     :return: The program, and the objects by the global names with which the program refers to them.
     :raises DaceSyntaxError: If a statement such as an import defines a variable of another scope.
     """
-    if not assigns_outer_variables(tree):
-        return tree, {}
     program_node = tree.body[0]
+    nested = (node for statement in program_node.body for node in ast.walk(statement))
+    if not any(isinstance(node, (*_DEFINITIONS, ast.Global, ast.Nonlocal)) for node in nested):
+        return tree, {}
     collector = _Collector()
     collector.visit(program_node)
     program = collector.scopes[program_node]
@@ -332,6 +363,9 @@ def replace_outer_variables(tree: ast.Module, function: Any) -> tuple[ast.Module
         for name in scope.nonlocal_names
         if scope.parent.owner(name) is program
     }
+    shared |= _assigned_after_capture(collector.scopes, program)
+    if not shared and not assigns_outer_variables(tree):
+        return tree, {}
     cells = dict(zip(function.__code__.co_freevars, function.__closure__ or ()))
     # The program refers to the memory of global arrays, even if another array replaces them before the next call
     known = {name for name, value in function.__globals__.items() if not dtypes.is_array(value)}
@@ -342,8 +376,8 @@ def replace_outer_variables(tree: ast.Module, function: Any) -> tuple[ast.Module
     if MODULE_GLOBALS in replacer.used:
         objects[MODULE_GLOBALS] = function.__globals__
     for name, cell in cells.items():
-        if _CELL_PREFIX + name in replacer.used:
-            objects[_CELL_PREFIX + name] = cell
+        if _CELL_NAME.format(name) in replacer.used:
+            objects[_CELL_NAME.format(name)] = cell
     if shared:
         objects[_VARIABLE_CLASS] = Variable
         program_node.body[:0] = _initial_values(shared, program_node)
@@ -353,8 +387,8 @@ def replace_outer_variables(tree: ast.Module, function: Any) -> tuple[ast.Module
 def _initial_values(shared: set[str], program: ast.FunctionDef) -> list[ast.stmt]:
     """Creates the shared variables, and stores the arguments of the program in them."""
     parameters = {each.arg for each in _parameters(program.args)}
-    code = [f"{_VARIABLE_PREFIX}{name} = {_VARIABLE_CLASS}({name!r})" for name in sorted(shared)]
-    code += [f"{_VARIABLE_PREFIX}{name}.value = {name}" for name in sorted(shared & parameters)]
+    code = [f"{_VARIABLE_NAME.format(name)} = {_VARIABLE_CLASS}({name!r})" for name in sorted(shared)]
+    code += [f"{_VARIABLE_NAME.format(name)}.value = {name}" for name in sorted(shared & parameters)]
     result = ast.parse("\n".join(code)).body
     for statement in result:
         for node in ast.walk(statement):

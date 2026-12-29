@@ -18,6 +18,8 @@ import dace
 
 SCALE = 3
 WINDOW = slice(1, 3)
+WEIGHTS = np.arange(4.0)
+COUNTER = 0
 NUMPY_GLOBAL = np.float32(2.5)
 Pair = namedtuple("Pair", ["first", "second"])
 
@@ -165,8 +167,70 @@ def special_classes(n):
     return Point(n) == Point(n, 1.5), Point(n).y, Color.BLUE.value, Color(1).name, text
 
 
+def globals_in_class(n):
+    class Reader:
+        __factor = 4
+        __product = __factor * 2
+
+        def __init__(self):
+            self.weights = WEIGHTS
+
+        def read(self):
+            return float(self.weights.sum()), len(WEIGHTS), float(max(WEIGHTS)) * self.__product
+
+        def count(self):
+            global COUNTER
+            COUNTER += 1
+            return COUNTER
+
+    first = COUNTER
+    return Reader().read(), Reader().count() - first
+
+
+def variable_assigned_after_class(n):
+    class Reader:
+        copy = n
+
+        def read(self):
+            return n
+
+        def default(self, n=n):
+            return n
+
+    def function():
+        result = {}
+        result["n"] = n
+        return result
+
+    n = 5
+    return Reader().read(), Reader().default(), Reader.copy, function()
+
+
+def loop_variable_assigned_after_class(n):
+    k = -1
+
+    class Reader:
+        def read(self):
+            return k
+
+    reader, values = Reader(), []
+    for k in range(3):
+        values.append(reader.read())
+    return values
+
+
 @pytest.mark.parametrize(
-    "function", [class_methods, class_with_protocols, class_with_attributes, lambda_in_class, special_classes]
+    "function",
+    [
+        class_methods,
+        class_with_protocols,
+        class_with_attributes,
+        lambda_in_class,
+        special_classes,
+        globals_in_class,
+        variable_assigned_after_class,
+        loop_variable_assigned_after_class,
+    ],
 )
 def test_classes(function):
     assert dace.program(function)(3) == function(3)

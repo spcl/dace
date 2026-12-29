@@ -86,6 +86,10 @@ READONLY_NUMPY_FUNCTIONS = frozenset(
     "random.random random.random_sample random.seed random.standard_normal random.uniform".split()
 )
 
+#: In classes, Python changes names that start with two underscores, unless they end with them as well. In callbacks, names
+#: of the frontend have this suffix in classes, and refer to the same object as the name without it.
+_NAME_IN_CLASS = "_in_class__"
+
 #: What Python calls for augmented assignments
 _IN_PLACE_OPERATORS = {
     ast.Add: operator.iadd,
@@ -791,6 +795,11 @@ class _CallbackInputs:
         """
         if name in self.containers or name in self.symbols or name in self.values:
             return
+        if name.endswith(_NAME_IN_CLASS):
+            source = name.removesuffix(_NAME_IN_CLASS)
+            self.add(source)
+            self.values[name] = ast.Name(id=source, ctx=ast.Load())
+            return
         context = self.state.context
         binding = context.resolve(name)
         if binding is None:
@@ -1180,6 +1189,7 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
 
     - Objects that preprocessing embedded as constants become names again.
     - Markers of canonicalization, such as :class:`OpaqueStmt`, become their original statements.
+    - Names that the frontend created are changed in classes (see :data:`_NAME_IN_CLASS`).
     - Fields of containers with a struct type (``a.x``) become subscripts (``a['x']``), as in NumPy.
     - ``A = A + b`` becomes ``A += b`` if it was one, since Python updates an array ``A`` in place. If canonicalization
       had to read ``A`` before (``t = A; A = t + b``), it becomes ``A = operator.iadd(t, b)``.
@@ -1213,6 +1223,15 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
                 return node
             subscript = ast.Subscript(value=node.value, slice=ast.Constant(value=node.attr), ctx=node.ctx)
             return ast.copy_location(subscript, node)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> ast.stmt:
+            self.generic_visit(node)
+            flow = name_flow(node.body)
+            names = {name for name in flow.reads - flow.bound if name.startswith("__") and not name.endswith("__")}
+            for each in (each for part in node.body for each in ast.walk(part)):
+                if isinstance(each, ast.Name) and each.id in names:
+                    each.id += _NAME_IN_CLASS
+            return node
 
         def visit_Call(self, node: ast.Call) -> ast.expr:
             # The name of an embedded callable can be the whole call expression. Only the function is needed here.
