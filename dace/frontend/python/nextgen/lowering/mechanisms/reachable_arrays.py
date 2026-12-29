@@ -106,13 +106,16 @@ def connect_reachable_arrays(root: tn.ScheduleTreeRoot) -> None:
 
     seen: set[str] = set()
     for node, names, scopes in callbacks:
+        # The first callback that an array belongs to cannot access its contents before it creates them
+        created = set() if isinstance(node, tn.SDFGCallNode) or _in_loop(node) else set(node.output_names)
+        created -= seen.union(node.input_names if created else ())
         seen.update(names)
         if isinstance(node, tn.SDFGCallNode):
             continue  # Its own callbacks were connected when it was parsed
         for name, needed in scopes_of.items():
             # The size of an array may be computed after this callback
             is_allocated = name in seen or not defined & {str(s) for s in root.containers[name].free_symbols}
-            if is_allocated and all(any(scope is other for other in scopes) for scope in needed):
+            if is_allocated and name not in created and all(any(scope is other for other in scopes) for scope in needed):
                 node.reachable_arrays.append(name)
         node.reachable_arrays = list(dict.fromkeys(node.reachable_arrays + visible))
 
@@ -123,6 +126,13 @@ def _has_callbacks(sdfg: SDFG) -> bool:
         for each in sdfg.all_sdfgs_recursive()
         for symbol_type in each.symbols.values()
     )
+
+
+def _in_loop(node: tn.ScheduleTreeNode) -> bool:
+    scope = node.parent
+    while scope is not None and not isinstance(scope, tn.LoopScope):
+        scope = scope.parent
+    return scope is not None
 
 
 def _dataflow_scopes(node: tn.ScheduleTreeNode) -> list[tn.DataflowScope]:

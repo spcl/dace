@@ -718,9 +718,12 @@ def _check_initial_copy(
                         receivers,
                         f'a function in it may modify the kept array while the loop assigns new values to "{name}"',
                     )
-                raise context.unsupported(
-                    f'A loop modifies the array of "{name}" and assigns another one to it', statement, "loop-stability"
-                )
+                message = f'A loop modifies the array of "{name}" and assigns another one to it'
+                receivers = context.receivers_capturing(name, flow.reads | flow.modified)
+                if receivers:  # Otherwise, nothing would notice that the loop uses a copy
+                    detail = f'Python may still use "{name}", which the loop modifies before it assigns a new array to it'
+                    raise KeptArrayError(message, context.filename, statement, "loop-stability", receivers, detail)
+                raise context.unsupported(message, statement, "loop-stability")
             if not assigned.isdisjoint(names) and not isinstance(
                 node, tn.LoopScope | tn.IfScope | tn.ElifScope | tn.ElseScope
             ):

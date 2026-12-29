@@ -586,7 +586,7 @@ def readonly(func: F) -> F:
     - ``log = dace.readonly(library.log)`` also supports callables without attributes, such as built-in functions and
       functions in C. It returns an object that calls them.
     - ``dace.readonly(log)(x)`` in a ``@dace.program`` only applies to this call. The compiled program does not mark
-      ``log``.
+      ``log``. If Python runs the program instead, it calls this function, which does.
 
     The result of the function may refer to an argument (``return array[1:]``), as the program knows where the result is
     used. DaCe does not check the declaration: if the function does modify an array, the program may use the previous

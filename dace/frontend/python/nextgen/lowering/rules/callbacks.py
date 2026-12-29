@@ -22,7 +22,7 @@ import inspect
 import operator
 import types
 import typing
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import numpy
@@ -221,8 +221,47 @@ def _kept_by_callback(
     for name, container in inputs.containers.items():
         if name not in copied and isinstance(context.containers[container], data.Array):
             name = names.get(name, name) if name.startswith("__previous") else name
+            if not _may_reach(name, calls, statements, is_native):
+                continue
             result[container] = kept_arrays.describe(name, calls, statement.originals[0], state)
     return result
+
+
+def _may_reach(
+    name: str, calls: list[ast.Call], statements: list[ast.stmt], is_native: Callable[[str], bool]
+) -> bool:
+    """
+    Whether an array can reach one of the given calls, or an object that exists after the statements.
+
+    :param name: The name of the array.
+    :param is_native: Whether a name refers to numbers or arrays of numbers.
+    """
+    aliases, count = {name}, 0
+    nodes = [node for statement in statements for node in ast.walk(statement)]
+    while len(aliases) > count:  # Names of objects that can refer to the array
+        count = len(aliases)
+        for node in nodes:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                sources, targets = [node.body], [ast.Name(node.name, ast.Store())]
+            elif isinstance(node, ast.Assign):
+                sources, targets = [node.value], node.targets
+            elif isinstance(node, (ast.AugAssign, ast.AnnAssign, ast.NamedExpr)):
+                sources, targets = [node.value or ast.Constant(None)], [node.target]
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+                sources, targets = [node.iter], [node.target]
+            elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+                sources, targets = [node.context_expr], [node.optional_vars]
+            elif isinstance(node, ast.Match):
+                sources, targets = [node.subject], [each for case in node.cases for each in [case.pattern]]
+            else:
+                continue
+            if any(not aliases.isdisjoint(name_flow(source).reads) for source in sources):
+                for target in targets:
+                    aliases |= {each.id for each in ast.walk(target) if isinstance(each, ast.Name)}
+                    aliases |= {each.name for each in ast.walk(target) if getattr(each, "name", None) is not None}
+    if any(not aliases.isdisjoint(name_flow(ast.Expr(call)).reads) for call in calls):
+        return True
+    return any(not is_native(each) for each in aliases & name_flow(statements).modified)
 
 
 def record_received(container: str, receiver: kept_arrays.KeptArray, state: LoweringState) -> None:
