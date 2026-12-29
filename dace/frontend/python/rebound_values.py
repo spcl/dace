@@ -734,7 +734,8 @@ class ReboundValueReader(ast.NodeTransformer):
         """
         for value in uses.read:
             if leads_to_objects(value):
-                entry = AnalyzedValue(value, value.name is None or value in uses.used)
+                is_container = value.name is None and not isinstance(value.owner, types.CellType)
+                entry = AnalyzedValue(value, is_container or value in uses.used)
                 self.closure.folded.setdefault(entry.key, entry)
 
     def _specialize(self, node: ast.Call) -> None:
