@@ -289,9 +289,7 @@ def _names_with_same_type(statements: list[ast.stmt], flow: NameFlow, state: Low
         if binding is None or binding.kind != "container" or binding.container in context.aliases.reversed:
             continue  # Reversed views only exist in the frontend
         descriptor = context.containers[binding.container]
-        is_typed = binding.declared or state.typed_targets.get(name) == binding.container
-        # TODO(WP9): All ``return`` statements share one container
-        if is_typed or name.startswith(f"{context.return_prefix}__return"):
+        if binding.declared or state.typed_targets.get(name) == binding.container:
             result.add(name)
         elif isinstance(descriptor, data.Scalar) and not isinstance(descriptor.dtype, dtypes.pyobject):
             candidates[name] = descriptor.dtype

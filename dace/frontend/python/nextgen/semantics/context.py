@@ -31,6 +31,7 @@ from dace.frontend.python.nextgen.semantics.callback_graphs import parse_functio
 from dace.frontend.python.nextgen.semantics.list_ownership import OwnershipAnalysis, SequenceAnalysis
 from dace.frontend.python.nextgen.semantics.liveness import LiveNames, annotate_liveness
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResults
+from dace.frontend.python.nextgen.semantics.return_form import ReturnForm
 from dace.frontend.python.nextgen.semantics.revisions import Observed, ObservedDict, Revision
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.intervals import Bounds, Ranges, SignFacts, proven_nonnegative
@@ -370,6 +371,8 @@ class ProgramContext(Observed):
 
         #: Names of generated return containers, in return-value order.
         self.return_names: list[str] = []
+        #: What all ``return`` statements of the current function have in common
+        self.return_form = ReturnForm(self.revision)
         #: Return containers whose type is not declared, so that another ``return`` can change it
         self.untyped_returns: set[str] = set()
 
@@ -906,6 +909,7 @@ class ProgramContext(Observed):
             self.globals,
             self.return_prefix,
             self.return_names,
+            self.return_form,
             self.expression_sources,
             self.return_dtype,
             self.name_facts,
@@ -927,6 +931,7 @@ class ProgramContext(Observed):
         self.globals = callee_globals
         self.return_prefix = return_prefix
         self.return_names = []
+        self.return_form = ReturnForm(self.revision)
         self.return_dtype = return_dtype
         self.name_facts = name_facts(body)
         self.live_names = LiveNames(annotate_liveness(body) if body is not None else None, self.revision)
@@ -942,6 +947,7 @@ class ProgramContext(Observed):
                 self.globals,
                 self.return_prefix,
                 self.return_names,
+                self.return_form,
                 self.expression_sources,
                 self.return_dtype,
                 self.name_facts,

@@ -29,6 +29,8 @@ category in brackets, so that reports can group callbacks by their cause:
   configuration entry ``frontend.strict_fallback``, it is raised instead,
 - ``code-generation`` — generating code for the statement failed after lowering
   (see ``DaceProgram._retry_with_callbacks``),
+- ``return-value`` — a returned value that is not one array type and shape on
+  all paths of the program,
 - ``interpreter-list`` — a list that the program modifies or shares, which is
   a Python object (see :mod:`dace.frontend.python.nextgen.semantics.list_ownership`),
 - ``safety-net`` — an uncategorized error reaching the totality net in
@@ -48,7 +50,6 @@ from dace.frontend.python.nextgen.canonical.exits import extract_exits, leaves_s
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
-from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
 def fallback_to_callback(
@@ -80,7 +81,9 @@ def fallback_to_callback(
     reason_text = f"[{resolved}] {reason}"
     results = {name: known for name, known in (results or {}).items() if _is_result(name, known, state)}
     if isinstance(statement, ast.Return):
-        _fallback_return(statement, state, reason_text, results)
+        from dace.frontend.python.nextgen.lowering.rules.returns import return_objects
+
+        return_objects(statement, state, reason_text, results)
         return
     if leaves_statement(statement):
         _fallback_with_exits(statement, state, reason_text, results)
@@ -154,7 +157,7 @@ def _fallback_with_exits(
                 name = values[node.targets[0].id]
                 descriptor = results.get(name)
                 if descriptor is not None:
-                    node.annotation = ast.Constant(_local_descriptor(descriptor))
+                    node.annotation = ast.Constant(local_descriptor(descriptor))
                     if isinstance(node.annotation.value, data.Array) and isinstance(node.value, ast.Constant):
                         # The value of the variable if the callback does not return
                         module = ast.Name(_constant_reference(numpy, state, "numpy"), ast.Load())
@@ -166,67 +169,7 @@ def _fallback_with_exits(
     state.lower_body(after)
 
 
-def _fallback_return(
-    statement: ast.Return, state: LoweringState, reason: str, results: dict[str, data.Data]
-) -> None:
-    """
-    Computes the value of a ``return`` statement in the interpreter. The callback assigns it to the return containers,
-    as it cannot return from the program itself.
-
-    :param results: The descriptors of the return containers that are known.
-    """
-    from dace.frontend.python.nextgen.lowering.rules.callbacks import lower_opaque
-
-    if statement.value is None:
-        state.emitter.emit(tn.ReturnNode())
-        return
-
-    prefix = state.context.return_prefix
-    # Tuple-ness follows the returned expression's syntax, as in ``rules.returns``
-    is_tuple = isinstance(statement.value, (ast.Tuple, ast.List))
-    values = statement.value.elts if is_tuple else [statement.value]
-    if all((f"__return_{index}" if is_tuple else "__return") in results for index in range(len(values))):
-        _return_typed_values(statement, values, is_tuple, state, reason, results)
-        return
-    names: list[str] = []
-    for index, value in enumerate(values):
-        base_name = f"__return_{index}" if is_tuple else "__return"
-        target_name = f"{prefix}{base_name}"
-        assign = ast.copy_location(
-            ast.Assign(targets=[ast.Name(id=target_name, ctx=ast.Store())], value=value), statement
-        )
-        ast.fix_missing_locations(assign)
-        flow = name_flow(assign)
-        lower_opaque(OpaqueStmt(assign, reason, flow.reads, flow.writes), state)
-        names.append(state.context.resolve(target_name).container)
-    state.context.return_names.extend(names)
-    state.emitter.emit(tn.ReturnNode(values=names))
-
-
-def _return_typed_values(
-    statement: ast.Return,
-    values: list[ast.expr],
-    is_tuple: bool,
-    state: LoweringState,
-    reason: str,
-    results: dict[str, data.Data],
-) -> None:
-    """Computes return values of known types in the interpreter, and returns them as if the program computed them."""
-    from dace.frontend.python.nextgen.lowering.rules.callbacks import lower_opaque
-
-    names = [ast.Name(state.context.fresh_name("__result"), ast.Load()) for _ in values]
-    code = []
-    for index, (name, value) in enumerate(zip(names, values)):
-        assign = ast.Assign(targets=[ast.Name(name.id, ast.Store())], value=value)
-        assign.annotation = ast.Constant(_local_descriptor(results[f"__return_{index}" if is_tuple else "__return"]))
-        code.append(ast.fix_missing_locations(ast.copy_location(assign, statement)))
-    flow = name_flow(code)
-    lower_opaque(OpaqueStmt(statement, reason, flow.reads, flow.writes, originals=code), state)
-    returned = ast.Return(ast.Tuple(names, ast.Load()) if is_tuple else names[0])
-    state.lower_body([ast.fix_missing_locations(ast.copy_location(returned, statement))])
-
-
-def _local_descriptor(returned: data.Data) -> data.Data:
+def local_descriptor(returned: data.Data) -> data.Data:
     """The type of a variable for a return value. Programs return numbers as arrays with one element."""
     if isinstance(returned, data.Scalar) or tuple(returned.shape) == (1,):
         return data.Scalar(returned.dtype)

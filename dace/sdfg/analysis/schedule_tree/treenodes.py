@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import builtins
+import ctypes
 import functools
 import hashlib
 import linecache
@@ -9,6 +10,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
+import numpy as np
 import sympy
 
 from dace import data, dtypes, nodes, subsets, symbolic
@@ -542,6 +544,48 @@ class ScheduleTreeScope(ScheduleTreeNode):
         )
 
 
+#: The name that the code of callbacks uses for :func:`own_arrays`
+OWN_ARRAYS = "dace_own_arrays"
+
+
+def own_arrays(value: Any) -> Any:
+    """
+    Copies NumPy arrays that refer to memory of a compiled program, so that Python can use them after the program freed
+    it. Arrays with memory of their own, such as arguments of the program, do not change.
+
+    :param value: An array, or any other object. Arrays in lists, tuples and dictionaries are copied as well, but not
+                  those in attributes of objects.
+    :return: The object, or a copy if it has to change. Lists and dictionaries are modified in place.
+    """
+    return _own_arrays(value, {})
+
+
+def _own_arrays(value: Any, visited: dict[int, Any]) -> Any:
+    if id(value) in visited:
+        return visited[id(value)]
+    result = value
+    if isinstance(value, np.ndarray):
+        owner = value
+        while isinstance(owner, np.ndarray) and owner.base is not None:
+            owner = owner.base
+        if isinstance(owner, memoryview):
+            owner = owner.obj
+        if isinstance(owner, (ctypes.Array, ctypes._SimpleCData, ctypes._Pointer)):
+            result = value.copy()
+    elif type(value) in (list, dict):
+        visited[id(value)] = value  # Can contain itself
+        for key, element in list(enumerate(value) if isinstance(value, list) else value.items()):
+            owned = _own_arrays(element, visited)
+            if owned is not element:
+                value[key] = owned
+    elif type(value) is tuple:
+        elements = tuple(_own_arrays(element, visited) for element in value)
+        if any(new is not old for new, old in zip(elements, value)):
+            result = elements
+    visited[id(value)] = result
+    return result
+
+
 def synthesized_callback_definition(source: str, name: str) -> ast.Module | None:
     """
     Parse the source of a synthesized callback, and accept it only if it is
@@ -611,6 +655,7 @@ def build_synthesized_callback(source: str, name: str, namespace: dict[str, Any]
     # directly does not, and a body that names any builtin would then fail to
     # resolve it -- inside the callback ABI, where nothing could report why.
     namespace.setdefault("__builtins__", builtins)
+    namespace.setdefault(OWN_ARRAYS, own_arrays)
     return types.FunctionType(function_code[0], namespace, name)
 
 

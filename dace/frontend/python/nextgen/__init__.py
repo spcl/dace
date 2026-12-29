@@ -37,13 +37,20 @@ from dace.frontend.python.nextgen.lowering.mechanisms.runtime_indices import war
 from dace.frontend.python.nextgen.lowering.mechanisms.thread_local import serialize_thread_local_scopes
 from dace.frontend.python.nextgen.lowering.parallel_calls import parse_callees
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
-from dace.frontend.python.nextgen.lowering.rules.returns import convert_return_values, warn_about_missing_results
+from dace.frontend.python.nextgen.lowering.rules.returns import (
+    add_missing_return,
+    convert_return_values,
+    own_returned_arrays,
+    remove_unused_results,
+    warn_about_missing_results,
+)
 from dace.frontend.python.nextgen.pipeline import CanonicalizationPipeline, PipelineContext
 from dace.frontend.python.nextgen.semantics.context import (
     ProgramContext,
     name_facts,
 )
 from dace.frontend.python.nextgen.semantics.liveness import LiveNames, annotate_liveness
+from dace.frontend.python.nextgen.semantics.return_form import ReturnForm
 from dace.frontend.python.nextgen.verify import verify_tree
 from dace.sdfg.sdfg import NestedDict
 
@@ -66,6 +73,7 @@ def build_schedule_tree(
     symbolic_arguments: frozenset[str] = frozenset(),
     no_callbacks: bool = False,
     interpreted: dict[tuple[Any, ...], Exception] | None = None,
+    return_form: ReturnForm | None = None,
 ) -> tn.ScheduleTreeRoot:
     """
     Builds a verified schedule tree from a preprocessed Python program.
@@ -87,6 +95,8 @@ def build_schedule_tree(
     :param no_callbacks: If True, raises an exception instead of creating callbacks to the Python interpreter.
     :param interpreted: The locations of statements that must run in the interpreter, because generating code for them
         failed (see :attr:`.LoweringState.interpreted`).
+    :param return_form: Which results are Python objects. The function calls itself again with this parameter if it finds
+        a ``return`` statement that disagrees with a previous one.
     :return: A verified :class:`ScheduleTreeRoot`.
     :raises CallbackNotAllowedError: If the program, or a function that it calls, needs a callback that is not allowed.
     """
@@ -141,6 +151,27 @@ def build_schedule_tree(
     context = create_context({})
 
     warn_about_missing_results(program, context)
+    context.return_form = (return_form or ReturnForm()).restarted(context.revision)
+    add_missing_return(program, context.return_form)
+
+    def restart(symbols: frozenset[str]) -> tn.ScheduleTreeRoot:
+        """Converts the program again, after finding out more about its results."""
+        return build_schedule_tree(
+            name,
+            dataclasses.replace(parsed_ast, preprocessed_ast=original_ast),
+            argtypes,
+            constants=constants,
+            callback_mapping=callback_mapping,
+            callbacks=callbacks,
+            arg_names=arg_names,
+            closure_arrays=closure_arrays,
+            closure=closure,
+            debug=debug,
+            symbolic_arguments=symbols,
+            no_callbacks=no_callbacks,
+            interpreted=interpreted,
+            return_form=context.return_form,
+        )
 
     # Lowering finds the results in the session of the outermost program
     parse_callees(program.body, context, create_separate_state)
@@ -154,35 +185,21 @@ def build_schedule_tree(
     try:
         state.lower_body(program.body)
     except RuntimeSizeError as error:
-        if not error.symbolic_arguments:
-            state.emitter.show_warnings()
-            state.emitter.raise_rejected_callbacks()
-            raise
-        return build_schedule_tree(
-            name,
-            dataclasses.replace(parsed_ast, preprocessed_ast=original_ast),
-            argtypes,
-            constants=constants,
-            callback_mapping=callback_mapping,
-            callbacks=callbacks,
-            arg_names=arg_names,
-            closure_arrays=closure_arrays,
-            closure=closure,
-            debug=debug,
-            symbolic_arguments=error.symbolic_arguments,
-            no_callbacks=no_callbacks,
-            interpreted=interpreted,
-        )
+        return restart(error.symbolic_arguments)
     except Exception:
         state.emitter.show_warnings()  # They can explain the error
         state.emitter.raise_rejected_callbacks()  # The error can be a result of the callback
         raise
     finally:
         state.progress.done()
+    if context.return_form.changed:
+        return restart(symbolic_arguments)
     state.emitter.show_warnings()
     state.emitter.raise_rejected_callbacks()
 
     convert_return_values(root, context.untyped_returns)
+    remove_unused_results(root)
+    own_returned_arrays(root, state)
 
     # The following passes need the complete tree, in which all uses of a container are visible
     elide_return_copies(root)

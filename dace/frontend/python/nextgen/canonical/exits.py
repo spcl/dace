@@ -39,9 +39,9 @@ def extract_exits(
     exit_variable = _assign(replacer.exit_name, 0)
     exit_variable.annotation = ast.Constant(dtypes.int64)
     before = [exit_variable, *(_assign(name, 0) for name in replacer.values)]
-    if return_type is not None and not is_tuple:
-        for assignment in before[1:]:
-            assignment.annotation = return_type
+    # Without a type hint, the values are Python objects, as only the interpreter knows their type
+    for assignment, annotation in zip(before[1:], _value_types(return_type, returns, is_tuple)):
+        assignment.annotation = annotation
     before.append(ast.While(ast.Constant(True), [*replaced, ast.Break()], []))
 
     result = [ast.Name(name, ast.Load()) for name in replacer.values]
@@ -49,6 +49,8 @@ def extract_exits(
     actions = {_RETURN: ast.Return(result), _BREAK: ast.Break(), _CONTINUE: ast.Continue()}
     if isinstance(statement, ast.Return):  # Always returns
         before = [each for each in replaced if isinstance(each, ast.Assign) and each.targets[0].id in replacer.values]
+        after = [actions[_RETURN]]
+    elif replacer.used == {_RETURN} and _always_returns([statement]):
         after = [actions[_RETURN]]
     else:
         after = [ast.If(_compare(replacer.exit_name, ast.Eq(), kind), [actions[kind]], []) for kind in replacer.used]
@@ -64,6 +66,53 @@ def leaves_statement(statement: ast.stmt) -> bool:
     replacer = _ExitReplacer("", [], False)
     replacer.replace([astutils.copy_tree(statement)])
     return bool(replacer.used)
+
+
+def _always_returns(body: list[ast.stmt]) -> bool:
+    """
+    Whether statements always return or raise an exception, so that the function does not return None after them. A
+    ``with`` statement may not, as its context manager can suppress an exception.
+    """
+    for node in body:
+        if isinstance(node, (ast.Return, ast.Raise)) or (isinstance(node, cpa.OpaqueStmt) and node.always_raises):
+            return True
+        if isinstance(node, cpa.NamedRegionStmt) and _always_returns(node.body):
+            return True
+        if isinstance(node, ast.If) and _always_returns(node.body) and _always_returns(node.orelse):
+            return True
+        if type(node).__name__ in ("Try", "TryStar"):
+            completes = _always_returns(node.body) or _always_returns(node.orelse)
+            if completes and all(_always_returns(handler.body) for handler in node.handlers):
+                return True
+            if _always_returns(node.finalbody):
+                return True
+        if isinstance(node, ast.While) and isinstance(node.test, ast.Constant) and node.test.value:
+            if not any(isinstance(child, ast.Break) for child in ast.walk(node)):
+                return True
+        if isinstance(node, (ast.For, ast.While, ast.Break, ast.Continue)):
+            return False  # Later statements may not run, or run more than once
+    return False
+
+
+def _value_types(return_type: ast.expr | None, returns: list[ast.Return], is_tuple: bool) -> list[ast.expr]:
+    """
+    The type of each result of a statement that returns, from the type annotation of the function.
+
+    :param return_type: The annotation, or None.
+    :param returns: The ``return`` statements.
+    :param is_tuple: Whether all of them return tuples of the same length.
+    :return: The type annotation of each value, or an empty list if the type is not known. A type hint does not describe
+             a result that is None on some paths.
+    """
+    if return_type is None or isinstance(return_type, ast.Constant) and return_type.value is None:
+        return []
+    values = [value for node in returns for value in (node.value.elts if is_tuple else [node.value])]
+    if any(value is None or isinstance(value, ast.Constant) and value.value is None for value in values):
+        return []
+    if not is_tuple:
+        return [] if any(isinstance(value, (ast.Tuple, ast.List)) for value in values) else [return_type]
+    is_hinted_tuple = isinstance(return_type, ast.Tuple) and len(return_type.elts) == len(returns[0].value.elts)
+    return list(return_type.elts) if is_hinted_tuple else []
 
 
 def _statements_of(node: ast.stmt) -> list[ast.stmt]:

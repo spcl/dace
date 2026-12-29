@@ -8,7 +8,6 @@ import numpy as np
 import pytest
 
 import dace
-from dace.frontend.python.common import DaceSyntaxError
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -202,9 +201,8 @@ def test_index_boolarr_rhs():
     A boolean mask on the right-hand side selects however many elements happen
     to satisfy it, so the result's size is only known while the program runs.
 
-    That is usable *inside* a program -- reducing it needs no allocation the
-    caller must make -- but it cannot be returned: a compiled program's caller
-    allocates the return value before the call.
+    The caller of a compiled program allocates return values before the call,
+    so a callback returns the selected elements as a Python object.
     """
 
     A = np.ndarray((20, 30), dtype=np.float64)
@@ -221,8 +219,7 @@ def test_index_boolarr_rhs():
     def return_masked(A: dace.float64[20, 30]):
         return A[A > 15]
 
-    with pytest.raises(DaceSyntaxError, match="data-dependent-shaped return values"):
-        return_masked.to_sdfg()
+    assert np.array_equal(return_masked(A), A[A > 15])
 
 
 @pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
