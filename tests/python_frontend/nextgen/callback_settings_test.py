@@ -171,7 +171,7 @@ def test_conservative_callbacks_local_arrays():
     assert np.allclose(A, 1)
 
 
-def test_callbacks_are_exact_by_default():
+def test_exact_callbacks():
     """Without the setting, a callback only accesses the arrays that it uses."""
 
     @dace.program
@@ -180,7 +180,10 @@ def test_callbacks_are_exact_by_default():
         B[0] = 1
         _change_kept()
 
-    with warnings.catch_warnings():
+    with (
+        warnings.catch_warnings(),
+        dace.config.set_temporary("frontend", "conservative_callbacks", value=False),
+    ):
         warnings.simplefilter("ignore")
         first, second = _callbacks(program.to_schedule_tree())
     assert first.read_containers == ["A"]
@@ -251,7 +254,7 @@ if __name__ == "__main__":
     test_force_callbacks_in_map()
     test_conservative_callbacks()
     test_conservative_callbacks_local_arrays()
-    test_callbacks_are_exact_by_default()
+    test_exact_callbacks()
     test_warning_names_the_expression()
     test_warning_names_the_statement()
     test_warning_names_a_tasklet()

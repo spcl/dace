@@ -521,7 +521,10 @@ def test_halo_exchange():
     simulation, expected = Simulation(), Simulation()
     sdfg = simulation.run.to_sdfg(simplify=True)
     assert len(sdfg.callback_objects) <= 2
-    assert not any(isinstance(each, dace.sdfg.state.ConditionalBlock) for each in sdfg.all_control_flow_blocks())
+    # The only condition ends the program if the callback raised an exception
+    blocks = [each for each in sdfg.all_control_flow_blocks() if isinstance(each, dace.sdfg.state.ConditionalBlock)]
+    conditions = [condition.as_string for each in blocks for condition, _ in each.branches]
+    assert conditions == ["__exception"] * len(sdfg.callback_objects)
     simulation.run()
     Simulation.run.f(expected)
     for name in ("first", "second", "unrelated"):

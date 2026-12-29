@@ -93,6 +93,10 @@ def _state(program, *args):
     return state
 
 
+def _hinted(array) -> float:
+    return array[0]
+
+
 def _content(state):
     """The contents of all tables in the lowering state."""
     result = {}
@@ -135,6 +139,7 @@ def _content(state):
         "if A[0] > 1:\n    return A\nif A[1] > 1:\n    return 1, 2",
         "B, C = A + 1, A + 2\nT = (C, B)\nB, C = T\nx, y = idx[:2]\nz, w = print(A)",
         "B = D = A + 1\nB[0] += print(A)\nB[idx[0]] += print(B)",
+        "B = A + 1\nx = _hinted(B)\nB = B * x\nfor i in range(3):\n    B = B + 1\n    _hinted(B)",
     ],
 )
 def test_rollback_restores_everything(code):
@@ -150,7 +155,7 @@ def test_rollback_restores_everything(code):
     body = CanonicalizationPipeline(default_passes()).run(ast.parse(source).body[0], context).body
     state.context.name_facts = name_facts(body)
     before = _content(state)
-    nodes = [(list(node.inputs), dict(node.names)) for node in before["children"]]
+    nodes = [(list(node.inputs), dict(node.names), dict(node.result_hints)) for node in before["children"]]
     with state.transaction() as transaction:
         state.lower_body(astutils.copy_tree(body))
         assert _content(state) != before
@@ -160,7 +165,7 @@ def test_rollback_restores_everything(code):
     for name in before:
         assert before[name] == after[name] and list(before[name]) == list(after[name]), name
     # The last callback is extended by the first one of the discarded code
-    assert nodes == [(node.inputs, node.names) for node in after["children"]]
+    assert nodes == [(node.inputs, node.names, node.result_hints) for node in after["children"]]
 
 
 def test_lowering_does_not_change_statements(monkeypatch):

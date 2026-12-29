@@ -29,6 +29,12 @@ from dace.sdfg.state import (
 
 PYTHON_STATE = "__pystate"  #: The container that serializes Python callbacks
 
+#: The container that tells whether a callback raised an exception. A conditional return follows every callback, so that the
+#: control flow of the SDFG contains this exit. Code generation tests for exceptions in all other cases (e.g., maps).
+EXCEPTION_FLAG = "__exception"
+EXCEPTION_OUTPUT = "__oexception"
+EXCEPTION_CODE = f"{EXCEPTION_OUTPUT} = __dace_exception_occurred()"  #: See ``exception.h``
+
 
 class FrontendNodeConverter(tn.ScheduleNodeVisitor):
     """
@@ -122,15 +128,37 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
             symbol_mapping.setdefault(symbol, symbol)
         call.symbol_mapping = symbol_mapping
         self._sdfg_calls.append(call)
+        if any(
+            isinstance(stype, dtypes.callback)
+            for each in inner.all_sdfgs_recursive()
+            for stype in each.symbols.values()
+        ):
+            # A return in the nested SDFG does not leave this one
+            self._start_new_state(sdfg)
+            _add_exception_flag(sdfg)
+            tasklet = nodes.Tasklet("check_exception", {}, {EXCEPTION_OUTPUT}, EXCEPTION_CODE, side_effects=True)
+            self._add_code_node(tasklet, {}, {EXCEPTION_OUTPUT: Memlet(data=EXCEPTION_FLAG, subset="0")}, sdfg)
+            self._release_connectors(EXCEPTION_FLAG)
+            self._insert_exit_after_exception(sdfg)
 
     # Python callbacks
+
+    def _release_connectors(self, name: str) -> None:
+        """Informs that the current nested SDFG has its own copy of a container instead of the one around it."""
+        if self._dataflow_stack:
+            for connectors in self._dataflow_stack[-1][1].values():
+                connectors.discard(name)
 
     def visit_PythonCallbackNode(self, node: tn.PythonCodeNode, sdfg: SDFG) -> None:
         """
         Converts a Python callback to a tasklet with side effects that calls a callback-typed symbol. The tasklets are
         serialized through the ``__pystate`` container and by a state of their own. Exceptions of the program are
         callbacks as well, which run after the program returns.
+
+        The SDFG returns after an exception: always for an exception of the program itself, and depending on
+        ``EXCEPTION_FLAG`` after a call into Python.
         """
+        is_raise = isinstance(node, tn.RaiseNode)
         name = node.outlined_function_name
         if name is None:
             raise NotImplementedError("Python callbacks without an outlined function cannot be converted.")
@@ -147,9 +175,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
         output_types = [containers[container] for container in node.output_names]
         written = list(dict.fromkeys(node.written_containers))
         return_type = output_types[0] if len(output_types) == 1 else (output_types or None)
-        callback_type = dtypes.callback(
-            return_type, *input_types, size_symbols=size_symbols, deferred=isinstance(node, tn.RaiseNode)
-        )
+        callback_type = dtypes.callback(return_type, *input_types, size_symbols=size_symbols, deferred=is_raise)
         if name not in sdfg.symbols:
             sdfg.add_symbol(name, callback_type)
         sdfg.callback_mapping.setdefault(name, root.callback_mapping.get(name, name))
@@ -172,6 +198,10 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
             by_pointer = is_output or isinstance(descriptor, data.Array)
             return dtypes.pointer(descriptor.dtype) if by_pointer and tuple(descriptor.shape) == (1,) else None
 
+        if not is_raise:
+            code += f"\n{EXCEPTION_CODE}"
+            _add_exception_flag(sdfg)
+
         tasklet = nodes.Tasklet(
             f"callback_{next(self._label_numbers)}",
             {**{f"__in_{c}": connector_type(c, False) for c in node.read_containers}, "__istate": dtypes.int32},
@@ -186,13 +216,18 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
         in_memlets["__istate"] = Memlet(data=PYTHON_STATE, subset="0")
         out_memlets = {f"__out_{c}": Memlet.from_array(c, containers[c]) for c in written}
         out_memlets["__ostate"] = Memlet(data=PYTHON_STATE, subset="0")
+        if not is_raise:
+            tasklet.add_out_connector(EXCEPTION_OUTPUT, dtypes.bool_)
+            out_memlets[EXCEPTION_OUTPUT] = Memlet(data=EXCEPTION_FLAG, subset="0")
 
         self._start_new_state(sdfg)
         self._add_code_node(tasklet, in_memlets, out_memlets, sdfg)
-        if self._dataflow_stack:
-            for connectors in self._dataflow_stack[-1][1].values():
-                connectors.discard(PYTHON_STATE)  # Every SDFG has its own
-        self._start_new_state(sdfg)
+        self._release_connectors(PYTHON_STATE)
+        self._release_connectors(EXCEPTION_FLAG)
+        if is_raise:
+            self._insert_exit_block(ReturnBlock(f"return_{next(self._label_numbers)}"))
+        else:
+            self._insert_exit_after_exception(sdfg)
 
     visit_RaiseNode = visit_PythonCallbackNode
 
@@ -334,6 +369,11 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
                         to_connect["inputs"].add(access.data)
                     if state.in_degree(access) > 0:
                         to_connect["outputs"].add(access.data)
+
+
+def _add_exception_flag(sdfg: SDFG) -> None:
+    if EXCEPTION_FLAG not in sdfg.arrays:
+        sdfg.add_scalar(EXCEPTION_FLAG, dtypes.bool_, transient=True)
 
 
 def viewed_container(name: str, views: Mapping[str, tuple[str, Memlet]]) -> str:

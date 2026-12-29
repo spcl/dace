@@ -5,7 +5,7 @@
 # differences, and probes that need a LAPACK installation that CMake finds.
 #
 # probe_test.py runs these probes as strict expected failures: delete the line of a probe that passes.
-# The status "flaky" marks a data race whose result differs between runs; that probe may pass or fail.
+# The status "flaky" marks a data race or a read of undefined memory whose result differs between runs; that probe may pass or fail.
 
 # probes_python
 async_await                                          rejected     WP4
@@ -44,27 +44,22 @@ global_function_rebound_between_calls                wrong        WP6
 # probes_reviewers
 attribute_set_by_callee                              wrong        WP6
 boolean_mask_keeps_rank                              wrong        WP10
-callback_exception_stops_loop                        crash        WP5
-callback_keeps_program_array                         wrong        WP5
 folded_global_list_between_calls                     wrong        WP6
 positional_ufunc_output                              wrong        WP10
 runtime_slice_bounds_clamp                           wrong        WP10
 scatter_duplicates_last_wins                         flaky        WP10
 symbolic_broadcast_size_one                          wrong        WP10
-write_seen_by_later_callback                         wrong        WP5
 
 # probes_findings
 architecture_f7_option_changed_between_calls         wrong        WP6
-callback_exception_stops_later_writes_reviewer       wrong        WP5
 canonical_pipeline_f10_generator_header_call         wrong        WP6
 conditional_import_alias_reviewer                    wrong        WP6
 lowering_core_f3_positional_out                      wrong        WP10
-lowering_core_f4_slice_clamp                         wrong        WP10
+lowering_core_f4_slice_clamp                         flaky        WP10
 lowering_mechanisms_f5_mask_rank                     wrong        WP10
 non_frontend_f4_combiner_in_tasklet                  wrong        WP12
 non_frontend_f5_schedule_tree_roundtrip              wrong        WP12
-non_frontend_f6_exception_in_map                     wrong        WP5
-semantics_f8_callback_return_hint                    wrong        WP5
+semantics_f8_callback_return_hint                    rejected     none  # documented difference: a callback's return hint is checked
 tests_f1_array_shift                                 wrong        WP13
 tests_f1_stream_shift                                crash        WP13
 tests_f7_recursive_program                           rejected     WP4

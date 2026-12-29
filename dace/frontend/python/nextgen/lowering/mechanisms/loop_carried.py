@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from dace import data, dtypes
+from dace.config import Config
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics.aliases import UNKNOWN, AliasRegistry
@@ -167,6 +168,7 @@ def lower_loop(
             known_references = dict(aliases.references)
             known_roots = {name: aliases.roots(name) for name in known_references}
             known_escaped = frozenset(aliases.escaped)
+            known_received = frozenset(aliases.received)
             existing, first_reuse = set(state.context.containers), len(aliases.reuses)
             aliases.distinct = distinct
             for references in exchanged:
@@ -206,6 +208,8 @@ def lower_loop(
                     return
                 distinct = distinct - changed_references
             only_exchanges = _only_exchanges(missing, before, exits, state)
+            # Callbacks in the loop will receive the copies, and only those before it could keep the original arrays
+            aliases.received = set(known_received)
             _check_initial_copies(missing, before, transaction.emitted, exits, statement, state)
             transaction.rollback()
         learned.record(aliases)
@@ -633,10 +637,17 @@ def _check_initial_copy(
         return
     assigned = {point.names.bindings[name].container for point in exits}
     roots = aliases.roots(container)
+    # Functions in Python can also modify the arrays that they received before the loop
+    kept = aliases.received | aliases.escaped if Config.get_bool("frontend", "conservative_callbacks") else set()
+    live = live_in_next_iteration(statement)
+    is_read = live is None or name in live
 
     def written(node: tn.ScheduleTreeNode) -> set[str]:
-        nodes = (each for each in node.preorder_traversal() if not isinstance(each, tn.ScheduleTreeScope))
-        return {memlet.data for each in nodes for memlet in each.output_memlets(state.emitter.root)}
+        nodes = [each for each in node.preorder_traversal() if not isinstance(each, tn.ScheduleTreeScope)]
+        result = {memlet.data for each in nodes for memlet in each.output_memlets(state.emitter.root)}
+        if is_read and any(isinstance(each, tn.PythonCallbackNode) and each.modifies_arrays for each in nodes):
+            result |= kept
+        return result
 
     for scope in (node for node in loop if isinstance(node, tn.LoopScope | tn.MapScope)):
         for node in scope.children:

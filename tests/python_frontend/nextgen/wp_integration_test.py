@@ -704,6 +704,282 @@ def test_result(function):
         _assert_same(result, expected)
 
 
+# WP5 with the other packages: arrays that Python functions keep, exceptions, and declared types of callback results
+
+KEPT = []
+KEEPING = []
+
+
+def keeps(callbacks):
+    """Registers a program that can pass arrays to functions that keep them, and its number of callbacks."""
+
+    def register(function):
+        KEEPING.append(pytest.param(function, callbacks, id=function.__name__))
+        return function
+
+    return register
+
+
+def _in_python(function):
+    """A decorator that DaCe does not know, so that the function runs in Python."""
+    return function
+
+
+@_in_python
+def _keep(array):
+    KEPT.append(array)
+
+
+@_in_python
+def _increment(array):
+    return array + 1
+
+
+@_in_python
+def _change_kept():
+    KEPT[0][1] = 50.0
+
+
+@_in_python
+def _fail_at(i, n):
+    if i == n:
+        raise ValueError(f"at {i}")
+
+
+@keeps(callbacks=1)
+def array_of_kept_view(A):
+    B = A * 2
+    view = B[2:5]
+    _keep(view)
+    B = B * 3
+    return B
+
+
+@keeps(callbacks=2)
+def callback_assigns_declared_array(A):
+    B: dace.float64[6] = A * 2
+    _keep(B)
+    B = _increment(B)
+    B[0] = 1.0
+    return B
+
+
+@keeps(callbacks=1)
+def loops_after_kept_array(A):
+    """The loops are compiled, and use new arrays."""
+    x = A * 1.0
+    _keep(x)
+    for i in range(3):
+        for _ in range(2):
+            x = x * 2
+        x = x + i
+    x[0] = 3.0
+    return x
+
+
+@keeps(callbacks=2)
+def kept_array_changes_in_loop(A):
+    """The loop must not use a copy of ``x`` when a function modifies the array that it kept."""
+    x = A * 3
+    _keep(x)
+    for i in range(2):
+        _change_kept()
+        x = A + x
+    return x
+
+
+@_in_python
+def _modify(array):
+    array[0] = array[0] + 1
+
+
+@keeps(callbacks=1)
+def array_received_in_loop(A):
+    """The loops are compiled, although the function could keep ``x``."""
+    x = A * 1.0
+    for i in range(2):
+        for _ in range(3):
+            _modify(x)
+            x = x + 1
+        x = x * 2
+    return x
+
+
+@keeps(callbacks=1)
+def printed_array(A):
+    """``print`` does not keep the array."""
+    x = A * 1.0
+    print(x)
+    for i in range(3):
+        x[1] = i + 5.0
+        x = x + 1
+    return x
+
+
+@keeps(callbacks=7)
+def kept_array_in_list(A):
+    B = A + 1
+    values = [B]
+    _keep(B)
+    B = B * 2
+    values.append(B)
+    _change_kept()
+    return values[0][1] + values[1][1]
+
+
+@keeps(callbacks=1)
+def exchange_after_kept_array(A):
+    u = A * 1.0
+    v = A * 2.0
+    _keep(u)
+    for i in range(3):
+        v[1:5] = u[0:4] + 1
+        u, v = v, u
+    return u
+
+
+@keeps(callbacks=1)
+def exception_in_loop(A):
+    for i in range(6):
+        A[i] = i + 10.0
+        _fail_at(i, 3)
+        A[i] = 0.0
+    A[5] = 99.0
+
+
+def _callee_with_exception(X, k):
+    X[0] = k
+    _fail_at(k, 2)
+    X[1] = k
+    return X[0], X[1]
+
+
+@keeps(callbacks=1)
+def exception_in_inlined_function(A):
+    total = 0.0
+    for k in range(4):
+        first, second = _callee_with_exception(A, k)
+        total = total + first * second
+        A[5] = total
+    return total
+
+
+@keeps(callbacks=2)
+def exception_before_returned_object(A):
+    A[0] = 1.0
+    if A[1] > 0:
+        _fail_at(1, 1)
+        A[2] = 77.0
+        return {"A": A}
+    A[3] = 88.0
+    return None
+
+
+@pytest.mark.parametrize("function, callbacks", KEEPING)
+def test_kept_arrays_and_exceptions(function, callbacks):
+    def run(function):
+        KEPT.clear()
+        argument, result, error = np.arange(1.0, 7.0), None, None
+        try:
+            result = function(argument)
+        except ValueError as raised:
+            error = str(raised)
+        junk = [np.full(6, 7.0) for _ in range(50)]  # Uses the memory of arrays that do not exist anymore
+        arrays = [np.copy(each) for each in KEPT]
+        del junk
+        return result, error, [argument, *arrays]
+
+    expected = run(function)
+    program = dace.program(function)
+    for call in range(2):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = run(program)
+        if call == 0:
+            messages = [str(each.message) for each in caught]
+            assert sum("creating callback" in message for message in messages) == callbacks
+            is_loop_in_python = function is kept_array_changes_in_loop
+            assert any("[loop-stability]" in message for message in messages) == is_loop_in_python
+        assert result[1] == expected[1]
+        if expected[0] is not None:
+            np.testing.assert_allclose(np.squeeze(result[0]), expected[0])
+        assert len(result[2]) == len(expected[2])
+        for each, other in zip(result[2], expected[2]):
+            np.testing.assert_allclose(each, other)
+
+
+def test_returned_object_shares_kept_array():
+    """Objects that a program returns refer to its arrays without a copy, which stay allocated (WP9)."""
+
+    def function(A):
+        B = A * 2
+        _keep(B)
+        return {"B": B, "part": B[1:3]}
+
+    program = dace.program(function)
+    for _ in range(2):
+        KEPT.clear()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            result = program(np.arange(6.0))
+        KEPT[0][1] = 50.0
+        junk = [np.full(6, 7.0) for _ in range(50)]
+        assert result["B"][1] == 50 and result["part"][0] == 50 and result["B"][5] == 10
+        del junk
+
+
+RESULT = []
+
+
+@_in_python
+def _result(array):
+    return RESULT[0]
+
+
+@dace.program
+def declared_number(A: dace.float64[6]):
+    y: dace.int64 = _result(A)
+    return y + 1
+
+
+@dace.program
+def declared_before(A: dace.float64[6]):
+    y: dace.int64 = 3
+    y = _result(A)
+    return y + 1
+
+
+@dace.program
+def declared_array(A: dace.float64[6]):
+    y: dace.int64[6] = _result(A)
+    return y + 1
+
+
+@dace.program
+def declared_return(A: dace.float64[6]) -> dace.int64:
+    return _result(A)
+
+
+@pytest.mark.parametrize(
+    "program, fits, others",
+    [
+        (declared_number, 3, [2.5, None]),
+        (declared_before, 3, [2.5]),
+        (declared_array, np.arange(6.0), [np.full(6, 1.5)]),
+        (declared_return, 3, [2.5]),
+    ],
+)
+def test_callback_result_of_declared_type(program, fits, others):
+    """A result is never converted silently, as opposed to values that generated code computes."""
+    RESULT[:] = [fits]
+    offset = 0 if program is declared_return else 1
+    np.testing.assert_array_equal(np.squeeze(program(np.ones(6))), fits + offset)
+    for value in others:
+        RESULT[:] = [value]
+        with pytest.raises(TypeError, match="declares the type of the result as"):
+            program(np.ones(6))
+
+
 if __name__ == "__main__":
     for each in PROGRAMS:
         test_program(*each.values)

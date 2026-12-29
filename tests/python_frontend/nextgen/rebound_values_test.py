@@ -532,7 +532,8 @@ def test_contents_of_arrays(name):
     model, a = Opaque(), np.zeros(4)
     model.replaced = {"array": None}
     program = getattr(model, name)
-    (callback,) = _callbacks(program, a)
+    with dace.config.set_temporary("frontend", "conservative_callbacks", value=False):
+        (callback,) = _callbacks(program, a)
     assert callback.reachable_arrays == (["__g_self_array"] if name == "contents" else ["a", "__g_self_array"])
     program(a)
     assert np.all(a == 3)

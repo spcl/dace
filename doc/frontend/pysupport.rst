@@ -231,8 +231,9 @@ Supported with the same constraints for targets as in assignment statements.
 
 Supported. A DaCe type (``x: dace.float32 = 0``, ``x: dace.float64[20]``) determines the type of the underlying data
 container, and the values that are assigned to the name are converted to it. Python ignores other annotations, such as
-``x: int = 0``, and so do programs: the type of the name is the type of its value. They are only used for the results of
-callbacks, whose type is not known otherwise (``x: float = f(a)``).
+``x: int = 0``, and so do programs: the type of the name is the type of its value. This includes the results of
+callbacks, whose type is defined by a DaCe type (``x: dace.float64 = f(a)``) or the return type hint of the function. If
+such a result does not fit the type, the program raises a ``TypeError``.
 
 Note that annotated assignments to *compile-time constants* in the closure are
 rejected by ``DisallowedAssignmentChecker`` during preprocessing.
@@ -270,8 +271,10 @@ Unsupported
 7.8 The raise statement
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-Supported. The program ends at this point, and the caller receives the exception. Maps cannot be left early, so that
-other iterations of a map still run.
+Supported. The program ends at this point, and the caller receives the exception. In a map, the iteration ends at this
+point and no other iterations start, but iterations that run at the same time in other threads are completed. The same
+applies to exceptions in Python functions that the program calls. Arrays contain everything that the program wrote before
+the exception.
 
 Raising an exception does not need a callback. The program stores the numbers, array elements, and sizes of arrays that
 the exception contains, and Python creates the exception after the program returned. The exception can have any class, and

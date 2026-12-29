@@ -44,10 +44,10 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
 )
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
 from dace.frontend.python.nextgen.semantics import structures as structure_support
-from dace.frontend.python.nextgen.semantics.context import Binding
 from dace.frontend.python.nextgen.semantics.inferred import Inferred, is_none_literal
 from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
 from dace.frontend.python.nextgen.semantics.liveness import live_after
+from dace.frontend.python.nextgen.semantics.type_hints import is_declaration
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -469,7 +469,7 @@ def _lower_name_assign(
         state.context.bind_constant(target.id, inferred.value)
         return
 
-    previous = state.context.resolve(target.id)
+    previous, previous_name = state.context.resolve(target.id), None
     target_access = prepare_name_target(target, inferred, state, statement)
     state.typed_targets[target.id] = target_access.container
     if (
@@ -479,7 +479,10 @@ def _lower_name_assign(
         and any(isinstance(node, ast.Name) and node.id == target.id for node in ast.walk(value))
     ):
         # The value reads the previous container of the name (``x = x + 0.5`` with an integer x)
-        value = statement.value = _rename_previous(value, target.id, previous, state)
+        previous_name = state.context.fresh_name(f"__previous_{target.id}")
+        state.context.bindings[previous_name] = previous
+        rename = astutils.ASTFindReplace({target.id: ast.Name(previous_name)})
+        value = statement.value = rename.visit(astutils.copy_tree(value))
     # Record compile-time values for use in shapes and subsets (``C[k]`` after ``k = i * N + j``). This is only correct
     # for temporaries and names in ``foldable_scalar_names``, which are assigned once.
     facts = state.context.name_facts
@@ -487,13 +490,8 @@ def _lower_name_assign(
     is_foldable = is_temporary or target.id in facts.foldable
     state.context.record_value(target_access.container, _compile_time_scalar_value(inferred) if is_foldable else None)
     dispatch.lower_computation(target_access, value, statement, state)
-
-
-def _rename_previous(value: ast.expr, name: str, previous: Binding, state: LoweringState) -> ast.expr:
-    """Copies an expression in which a name that now has another meaning keeps its previous meaning."""
-    old_name = state.context.fresh_name(f"__previous_{name}")
-    state.context.bindings[old_name] = previous
-    return astutils.ASTFindReplace({name: ast.Name(old_name)}).visit(astutils.copy_tree(value))
+    if previous_name is not None:  # Only this statement uses the name, so it must not count as another one of the array
+        state.context.bindings.pop(previous_name, None)
 
 
 def _compile_time_scalar_value(inferred: Inferred) -> Any | None:
@@ -855,14 +853,13 @@ def apply_annotation_hint(target_name: str, statement: ast.stmt, state: Lowering
     Registers the target of an annotated assignment with its declared type, if the name does not refer to a container.
 
     Only types of DaCe (``dace.float32``, ``dace.float64[20]``) are declarations. Python ignores other annotations
-    (``int``, ``numpy.ndarray``), so the assigned values determine the type. The annotation only provides the type of
-    results that inference cannot determine (see :mod:`~dace.frontend.python.nextgen.lowering.rules.callbacks`).
+    (``int``, ``numpy.ndarray``), so the assigned values determine the type, also for the results of callbacks.
     """
     annotation = getattr(statement, "annotation", None)
     descriptor = annotation_descriptor(annotation, state)
     if descriptor is None:
         return
-    if not is_declaration(annotation, state):
+    if not is_declaration(_annotation_value(annotation, state)):
         if isinstance(statement, ast.Assign):
             _warn_about_mismatch(target_name, descriptor, statement, state, is_declared=False)
         return
@@ -910,16 +907,18 @@ def _annotation_value(annotation: ast.expr | None, state: LoweringState) -> Any 
         return None
 
 
-def is_declaration(annotation: ast.expr | None, state: LoweringState) -> bool:
-    """Whether an annotation is a type of DaCe, which defines the type of a container, as opposed to a type hint."""
-    value = _annotation_value(annotation, state)
-    return isinstance(value, (data.Data, dtypes.typeclass)) or hasattr(value, "__descriptor__")
+def annotation_descriptor(
+    annotation: ast.expr | None, state: LoweringState, declarations_only: bool = False
+) -> data.Data | None:
+    """
+    Returns the data descriptor of an annotation, or None if it does not define one.
 
-
-def annotation_descriptor(annotation: ast.expr | None, state: LoweringState) -> data.Data | None:
-    """Returns the data descriptor of an annotation, or None if it does not define one."""
+    :param annotation: The annotation, if any.
+    :param state: The active lowering state.
+    :param declarations_only: If True, ignores hints that are not DaCe types, such as ``int``.
+    """
     value = _annotation_value(annotation, state)
-    if value is None:
+    if value is None or (declarations_only and not is_declaration(value)):
         return None
     try:
         descriptor = data.create_datadescriptor(value)

@@ -18,9 +18,14 @@ Arrays are passed by reference and the called functions may modify them, unless 
 
 import ast
 import builtins
+import inspect
 import operator
 import types
+import typing
+from collections.abc import Iterable
 from typing import Any
+
+import numpy
 
 from dace import data, dtypes, symbolic
 from dace.config import Config
@@ -35,19 +40,49 @@ from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.provenance import describe_statement
 from dace.frontend.python.nextgen.semantics import none_tests
 from dace.frontend.python.nextgen.semantics.indexing import NEWAXIS, AxisKind
-from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint, return_hint
+from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, is_declaration, item_hint, return_hint
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
-#: Functions that do not modify their arguments. Functions of ``numpy`` and ``math`` do not either, except for
-#: ``MODIFYING_FUNCTIONS`` and calls with an ``out`` argument.
+#: Functions that do not modify their arguments, unless they call another function (``key=f``). Functions of ``math`` do
+#: not either, as they only use numbers. All other functions may modify their arguments.
 READONLY_FUNCTIONS = frozenset(
     {abs, all, any, bool, complex, dict, divmod, float, hash, id, int, isinstance, len, list, max, min, pow, print}
     | {range, repr, round, set, sorted, str, sum, tuple, type, zip, enumerate, reversed}
 )
-MODIFYING_FUNCTIONS = frozenset(
-    {"copyto", "fill_diagonal", "place", "put", "put_along_axis", "putmask", "shuffle", "asarray", "ravel"}
+#: Functions of ``numpy`` that do not modify their arguments (without an ``out`` argument) and do not return views of
+#: them. The same applies to NumPy universal functions.
+READONLY_NUMPY_FUNCTIONS = frozenset(
+    # Creation
+    "arange array copy empty empty_like eye full full_like geomspace identity indices linspace logspace ones ones_like "
+    "tri tril triu vander zeros zeros_like diag_indices tril_indices triu_indices "
+    # Reductions and statistics
+    "all allclose any argmax argmin argwhere array_equal array_equiv average bincount corrcoef correlate "
+    "count_nonzero cov cumprod cumsum digitize histogram histogram2d histogram_bin_edges histogramdd amax amin max min "
+    "mean median nanargmax nanargmin nancumprod nancumsum nanmax nanmean nanmedian nanmin nanpercentile nanprod "
+    "nanquantile nanstd nansum nanvar percentile prod ptp quantile std sum trace trapezoid trapz var "
+    # Element-wise functions
+    "angle around clip convolve diff ediff1d fix gradient i0 interp isclose iscomplex isneginf isposinf isreal "
+    "real_if_close round sinc unwrap where "
+    # Combining and reordering, which copy their arguments
+    "append argpartition argsort block choose column_stack compress concatenate delete dstack extract flatnonzero "
+    "hstack insert lexsort nonzero pad partition repeat resize roll searchsorted select setdiff1d setxor1d intersect1d "
+    "in1d isin sort sort_complex stack take take_along_axis tile union1d unique vstack row_stack "
+    # Linear algebra
+    "cross dot einsum inner kron outer tensordot vdot linalg.cholesky linalg.cond linalg.det linalg.eig linalg.eigh "
+    "linalg.eigvals linalg.eigvalsh linalg.inv linalg.lstsq linalg.matrix_norm linalg.matrix_power linalg.matrix_rank "
+    "linalg.multi_dot linalg.norm linalg.pinv linalg.qr linalg.slogdet linalg.solve linalg.svd linalg.svdvals "
+    "linalg.tensorinv linalg.tensorsolve linalg.vector_norm "
+    "fft.fft fft.fft2 fft.fftfreq fft.fftn fft.fftshift fft.hfft fft.ifft fft.ifft2 fft.ifftn fft.ifftshift fft.ihfft "
+    "fft.irfft fft.irfft2 fft.irfftn fft.rfft fft.rfft2 fft.rfftfreq fft.rfftn "
+    "poly polyadd polyder polydiv polyfit polyint polymul polysub polyval roots "
+    # Properties and output
+    "array2string array_repr array_str can_cast isscalar may_share_memory min_scalar_type ndim promote_types "
+    "result_type save savetxt savez savez_compressed shape shares_memory size "
+    # Random numbers
+    "random.choice random.normal random.permutation random.poisson random.rand random.randint random.randn "
+    "random.random random.random_sample random.seed random.standard_normal random.uniform".split()
 )
 
 #: What Python calls for augmented assignments
@@ -124,6 +159,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         inputs=list(inputs.containers),
         outputs=sorted(flow.bound),
         symbols=list(inputs.symbols),
+        result_hints=_result_hints(flow.bound, statement, state),
         modifies_arrays=not all(_is_readonly_call(call, state) for call in _calls(statements)) or bool(flow.modified),
     )
 
@@ -147,6 +183,10 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         state.context.record_value(node.names[name])
     if accesses:
         state.context.callback_accesses.append((previous, accesses))
+    if node.modifies_arrays or not all(_is_readonly_call(call, state, may_keep=False) for call in _calls(statements)):
+        for container in inputs.containers.values():
+            if isinstance(state.context.containers[container], data.Array):
+                state.context.aliases.record_received(container)
 
     if statement.always_raises:
         _leave_program(state)
@@ -168,7 +208,6 @@ def _record_references(results: set[str], inputs: "_CallbackInputs", state: Lowe
         container = context.container_of(name)
         if given and is_object(container):
             context.aliases.record_reference(container, *given)
-            _keep_allocated(given, state)
 
 
 def _record_stored_arrays(
@@ -205,7 +244,6 @@ def _record_stored_arrays(
         context.aliases.record_reference(container, *arrays)
     for container in arrays:
         context.aliases.record_escape(container)
-    _keep_allocated(arrays, state)
 
 
 def _arrays_of_objects(inputs: "_CallbackInputs", state: LoweringState) -> list[str]:
@@ -221,20 +259,6 @@ def _arrays_of_objects(inputs: "_CallbackInputs", state: LoweringState) -> list[
         and isinstance(context.containers[each], data.Array)
         and not isinstance(context.containers[each].dtype, dtypes.pyobject)
     )
-
-
-def _keep_allocated(containers: list[str], state: LoweringState) -> None:
-    """Allocates arrays until the program ends, as Python objects can use their memory after the last access."""
-    # TODO(WP5): Objects that outlive the program, and arrays in maps
-    if state.emitter.in_dataflow_scope:
-        return
-    for container in containers:
-        for root in state.context.aliases.roots(container):
-            descriptor = state.context.containers.get(root)
-            if type(descriptor) is data.Array and descriptor.transient:
-                if descriptor.lifetime.is_automatic:
-                    state.context.revision.record_attributes(descriptor, "lifetime")
-                    descriptor.lifetime = dtypes.AllocationLifetime.SDFG
 
 
 def _leave_program(state: LoweringState) -> None:
@@ -525,11 +549,13 @@ def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode, state: 
     if len(set(names.values())) != len(names) and (previous.outputs or node.outputs):
         return False
     attributes = ("names", "inputs", "outputs", "symbols", "modifies_arrays", "reachable_arrays", "code", "reason")
-    state.context.revision.record_attributes(previous, *attributes)
+    state.context.revision.record_attributes(previous, *attributes, "result_hints")
     previous.names = names
     previous.inputs += [name for name in node.inputs if name not in previous.outputs and name not in previous.inputs]
     previous.outputs += [name for name in node.outputs if name not in previous.outputs]
     previous.symbols += [name for name in node.symbols if name not in previous.symbols]
+    hints = {name: hint for name, hint in previous.result_hints.items() if name not in node.outputs}
+    previous.result_hints = {**hints, **node.result_hints}
     previous.modifies_arrays |= node.modifies_arrays
     previous.reachable_arrays = list(dict.fromkeys(previous.reachable_arrays + node.reachable_arrays))
     previous.code = CodeBlock(previous.code.code + node.code.code)
@@ -557,11 +583,19 @@ def _has_accesses(call: ast.Call) -> bool:
     return hasattr(call, "closure_arrays")
 
 
-def _is_readonly_call(call: ast.Call, state: LoweringState) -> bool:
-    """Checks whether a call is known not to modify its arguments."""
+def _is_readonly_call(call: ast.Call, state: LoweringState, may_keep: bool = True) -> bool:
+    """
+    Checks whether a call is known not to modify its arguments.
+
+    :param call: The call.
+    :param state: The active lowering state.
+    :param may_keep: Whether to include functions that are marked with ``dace.readonly``, which may still keep a reference
+                     to an argument.
+    """
     from dace.frontend.python.interface import is_readonly  # Avoid import loop
 
-    if any(keyword.arg == "out" for keyword in call.keywords):
+    keywords = {keyword.arg for keyword in call.keywords}
+    if "out" in keywords or None in keywords:  # ``**arguments`` can contain any argument
         return False
     if isinstance(call.func, ast.Name):
         callee = _global_value(call.func.id, state)
@@ -571,14 +605,32 @@ def _is_readonly_call(call: ast.Call, state: LoweringState) -> bool:
     else:
         name, callee = state.inference.calls.resolve_callee(call.func)
     if is_readonly(callee):
-        return True
+        return may_keep
     try:
         if callee in READONLY_FUNCTIONS:
-            return True
+            return "key" not in keywords and "default" not in keywords
     except TypeError:  # Unhashable
         return False
-    module, _, function = (name or "").rpartition(".")
-    return module.split(".")[0] in ("numpy", "math") and function not in MODIFYING_FUNCTIONS
+    module, _, function = (name or "").partition(".")
+    if module == "math":
+        return True
+    if module != "numpy" or any(isinstance(argument, ast.Starred) for argument in call.args):
+        return False
+    if isinstance(callee, numpy.ufunc):
+        return len(call.args) <= callee.nin
+    if function not in READONLY_NUMPY_FUNCTIONS or "copy" in keywords:
+        return False
+    return len(call.args) <= _position_of_out(callee)
+
+
+def _position_of_out(function: Any) -> float:
+    """Returns the number of positional arguments of a NumPy function that come before its ``out`` argument, if any."""
+    try:
+        parameters = list(inspect.signature(function).parameters.values())
+    except (TypeError, ValueError):  # A few functions in C, which describe their arguments in the documentation
+        return 2
+    names = [each.name for each in parameters if each.kind is not inspect.Parameter.KEYWORD_ONLY]
+    return names.index("out") if "out" in names else float("inf")
 
 
 def _global_value(name: str, state: LoweringState) -> Any:
@@ -737,8 +789,8 @@ class _CallbackInputs:
 def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState) -> data.Data | None:
     """
     Returns the descriptor that the program declares for a result of the statement, or None. It can be declared by an
-    annotation (``a: dace.float64[20] = f(b)``), also of another assignment to the name, or by the return type hint of
-    the called function.
+    annotation with a DaCe type (``a: dace.float64[20] = f(b)``), also of another assignment to the name, or by the
+    return type hint of the called function, which can be any type.
     """
     from dace.frontend.python.nextgen.lowering.rules.assign import annotation_descriptor
 
@@ -751,18 +803,23 @@ def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState)
                 and node.targets[0].id == name
             ):
                 continue
-            descriptor = annotation_descriptor(getattr(node, "annotation", None), state)
+            descriptor = annotation_descriptor(getattr(node, "annotation", None), state, declarations_only=True)
             if descriptor is not None:
                 return descriptor
             descriptor = _return_hint_descriptor(node.value, state)
             if descriptor is not None:
                 return descriptor
-    # An annotation applies to the variable, and not only to one assignment (``x: float = 0`` before ``x, y = f()``)
-    return annotation_descriptor(state.context.name_facts.annotations.get(name), state)
+    # An annotation applies to the variable, and not only to one assignment (``x: dace.float64 = 0`` before ``x, y = f()``)
+    return annotation_descriptor(state.context.name_facts.annotations.get(name), state, declarations_only=True)
 
 
 def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data | None:
     """Returns the descriptor from the return type hint of the function that a value calls, or None if there is none."""
+    return hint_descriptor(_hint_of_call(value, state))
+
+
+def _hint_of_call(value: ast.expr, state: LoweringState) -> Any | None:
+    """Returns the return type hint of the function that a value calls, or None if there is none."""
     if not isinstance(value, ast.Call):
         return None
     try:
@@ -772,10 +829,40 @@ def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data 
     if hasattr(value.func, "rebound_value"):
         callee = _global_value(value.func.id, state)
     if callee is len:
-        return data.Scalar(dtypes.int64)
+        return dtypes.int64
     if callee is next and value.args:
-        return hint_descriptor(item_hint(iteration.object_hint(value.args[0], state)))
-    return hint_descriptor(return_hint(callee))
+        return item_hint(iteration.object_hint(value.args[0], state))
+    return return_hint(callee)
+
+
+def _result_hints(names: Iterable[str], statement: OpaqueStmt, state: LoweringState) -> dict[str, tuple[str, str]]:
+    """
+    Finds the results whose type is defined by a return type hint that is not a DaCe type.
+
+    :param names: The names that the statement binds.
+    :param statement: The statement that runs in the callback.
+    :param state: The active lowering state.
+    :return: The function and the hint of each of these results, for error messages.
+    """
+    from dace.frontend.python.nextgen.lowering.rules.assign import annotation_descriptor
+
+    result: dict[str, tuple[str, str]] = {}
+    for assignment in (node for original in statement.originals for node in ast.walk(original)):
+        if not isinstance(assignment, ast.Assign) or len(assignment.targets) != 1:
+            continue
+        if annotation_descriptor(getattr(assignment, "annotation", None), state, declarations_only=True) is not None:
+            continue  # The declaration of the variable defines the type instead
+        hint, target = _hint_of_call(assignment.value, state), assignment.targets[0]
+        pairs = [(target, hint)]
+        if isinstance(target, ast.Tuple) and typing.get_origin(hint) is tuple:
+            pairs = list(zip(target.elts, typing.get_args(hint)))
+        for each, element_hint in pairs:
+            if not isinstance(each, ast.Name) or each.id not in names or is_declaration(element_hint):
+                continue
+            if hint_descriptor(element_hint) is not None:
+                function = getattr(assignment.value.func, "qualname", None) or astutils.rname(assignment.value.func)
+                result[each.id] = function, getattr(element_hint, "__name__", str(element_hint))
+    return result
 
 
 def _record_object_type(container: str, statement: OpaqueStmt, state: LoweringState) -> None:

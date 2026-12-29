@@ -68,12 +68,22 @@ the code that runs in Python, the reason, and what you can do to compile it. The
 * ``frontend.typed_callbacks_only``: Raises an error if the return type of a callback is not known.
 * ``frontend.dont_fuse_callbacks``: Keeps every callback separate from the surrounding computations.
 * ``frontend.conservative_callbacks``: Assumes that every callback may read and write all arguments and global arrays,
-  and all arrays that any callback received or returned. By default, a callback only accesses the arrays that it uses.
-  Enable this if your functions keep references to arrays and access them in later calls. Note that the program can
-  reuse the memory of a local array when its variable is assigned again.
+  and all arrays that any callback received or returned (enabled by default). If it is disabled, a callback only accesses
+  the arrays that it uses, which allows more optimizations. Only disable this if your functions do not keep references to
+  arrays, and if you do not use the arrays after an exception. Note that a program reuses the memory of a local array if
+  a loop assigns its variable again.
 
 A function that does not modify its arguments can be marked with ``@dace.readonly``, which allows more optimizations
-around the callback.
+around the callback. Without this decorator, only built-in functions, functions of ``math``, and most functions of NumPy
+are known not to modify their arguments.
+
+The arrays that a function receives share the memory of the program. A function can keep them: the program then frees a
+local array only when no Python object uses it anymore (except on GPUs). If a function raises an exception, the program
+ends at this point.
+
+The return type hint of the function (``-> float``) or an annotation with a DaCe type (``x: dace.float64 = f()``) defines
+the type of a result, so that computations with it are compiled. If the value does not fit, the program raises a
+``TypeError``. Annotations of variables with other types, such as ``int``, are ignored as in Python.
 
 To ensure that a program never uses the Python interpreter, create it with ``no_callbacks=True``. Everything that would
 become a callback then raises a ``CallbackNotAllowedError`` during parsing, which lists the code and the reasons:

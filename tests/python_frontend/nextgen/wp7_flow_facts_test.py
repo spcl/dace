@@ -444,15 +444,25 @@ def test_dace_annotation_is_a_declaration():
     assert program(3.0) == 1
 
 
-def test_annotation_types_later_callback_result():
+@pytest.mark.parametrize("annotation", ["dace.float64", "float"])
+def test_annotation_and_later_callback_result(annotation):
+    """A type of DaCe declares the result, so that the loop is compiled. A Python hint does not (WP5)."""
+
     def program(A):
+        x: dace.float64 = 0
+        for i in range(3):
+            x = _lookup("number")
+            A[i] = x
+        return x
+
+    def hinted(A):
         x: float = 0
         for i in range(3):
             x = _lookup("number")
             A[i] = x
         return x
 
-    check(program, (np.arange(4.0),), callbacks=1)
+    check(program if annotation == "dace.float64" else hinted, (np.arange(4.0),), callbacks=1)
 
 
 # Results of callbacks

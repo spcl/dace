@@ -14,6 +14,9 @@ namespace dace {
      *
      * Programs do not throw C++ exceptions and do not need Python. They record the first exception, whose name is not
      * null, and return. The caller obtains this object with ``__dace_get_exception``.
+     *
+     * If a callback into Python raises an exception, the function that called it only sets ``failed``. In both cases, the
+     * program tests this flag after the call and jumps to its end.
      * dace.codegen.compiled_sdfg.ProgramException must have the same layout.
      */
     struct ProgramException {
@@ -23,6 +26,7 @@ namespace dace {
         const char *description = nullptr;        ///< The statement that raises the exception
         unsigned char *arguments = nullptr;       ///< The arguments of the function, ARGUMENT_BYTES bytes each
         std::atomic<bool> claimed{false};
+        std::atomic<bool> failed{false};  ///< Whether the program must end, also set by the caller (from callbacks)
 
         ProgramException() = default;
         ProgramException(const ProgramException &) = delete;
@@ -41,14 +45,22 @@ namespace dace {
             ((std::memcpy(next, &values, sizeof(Arguments)), next += ARGUMENT_BYTES), ...);
             description = statement;
             name.store(function, std::memory_order_release);
+            failed.store(true, std::memory_order_release);
         }
+
+        /// Whether the program or a callback raised an exception
+        bool occurred() const { return failed.load(std::memory_order_relaxed); }
 
         void reset() {
             name.store(nullptr, std::memory_order_relaxed);
             claimed.store(false, std::memory_order_relaxed);
+            failed.store(false, std::memory_order_relaxed);
         }
     };
 
 }  // namespace dace
+
+/// Whether the program must end because of an exception, for the code of tasklets
+#define __dace_exception_occurred() (__state->exception.occurred())
 
 #endif  // __DACE_EXCEPTION_H

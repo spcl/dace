@@ -4,6 +4,7 @@ import copy
 import pathlib
 import re
 import warnings
+from collections.abc import Collection
 from typing import Any
 
 import networkx as nx
@@ -21,9 +22,12 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes, utils
 from dace.sdfg import scope as sdscope
 from dace.sdfg.analysis import cfg as cfg_analysis
+from dace.sdfg.analysis.schedule_tree.frontend_nodes import EXCEPTION_FLAG
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
+    BreakBlock,
     ConditionalBlock,
+    ContinueBlock,
     ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
@@ -41,8 +45,10 @@ def _get_or_eval_sdfg_first_arg(func, sdfg):
 
 
 def _raises_exceptions(sdfg: SDFG) -> bool:
-    """Whether the program can raise exceptions (see ``dace.dtypes.callback``, ``deferred``)."""
-    return any(each.is_deferred_callback(name) for each in sdfg.all_sdfgs_recursive() for name in each.symbols)
+    """Whether the program can raise exceptions, by itself or in a callback (see ``dace.dtypes.callback``)."""
+    return any(
+        isinstance(stype, dtypes.callback) for each in sdfg.all_sdfgs_recursive() for stype in each.symbols.values()
+    )
 
 
 def constant_as_stored(desc: data.Array, value: Any) -> np.ndarray:
@@ -72,7 +78,13 @@ class DaCeCodeGenerator:
     state machines, and uses a dispatcher to generate code for
     individual states based on the target."""
 
-    def __init__(self, sdfg: SDFG):
+    def __init__(self, sdfg: SDFG, shared_arrays: Collection[tuple[SDFG, str]] = ()):
+        """
+        :param sdfg: The top-level SDFG to generate code for.
+        :param shared_arrays: The SDFGs and names of the arrays whose memory callbacks receive (see
+                              :mod:`dace.codegen.shared_arrays`).
+        """
+        self.shared_arrays = shared_arrays
         self._dispatcher = disp.TargetDispatcher(self)
         self._dispatcher.register_state_dispatcher(self)
         self._initcode = CodeIOStream()
@@ -93,6 +105,8 @@ class DaCeCodeGenerator:
         # The symbols visible in each state, shared by all nodes of the state (filled during code generation)
         self._symbol_resolver = SymbolResolver()
         self._struct_types: dict[SDFG, dict[str, dtypes.struct]] = {}
+        self._has_exceptions = _raises_exceptions(sdfg)
+        self._may_raise: dict[SDFG, bool] = {}
         fsyms = self.free_symbols(sdfg)
         self.arglist = sdfg.arglist(scalars_only=False, free_symbols=fsyms)
 
@@ -313,8 +327,10 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
             if config.Config.get_bool("instrumentation", "report_each_invocation"):
                 callsite_stream.write("__state->report.reset();", sdfg)
 
-        if _raises_exceptions(sdfg):
+        if self._has_exceptions:
             self.statestruct.append("dace::ProgramException exception;")
+        if self.shared_arrays:
+            self.statestruct.append("dace::SharedArrays shared_arrays;")
 
         self.generate_fileheader(sdfg, global_stream, "frame")
 
@@ -368,13 +384,27 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
             gpu_drain_call = "    __dace_gpu_drain_error(__state);\n"
 
         exception_reset = ""
-        if _raises_exceptions(sdfg):
+        if self._has_exceptions:
             exception_reset = "    __state->exception.reset();\n"
             callsite_stream.write(
                 f"""
 DACE_EXPORTED const dace::ProgramException *__dace_get_exception({mangle_dace_state_struct_name(fname)} *__state)
 {{
     return &__state->exception;
+}}""",
+                sdfg,
+            )
+        if self.shared_arrays:
+            callsite_stream.write(
+                f"""
+DACE_EXPORTED int __dace_share_array({mangle_dace_state_struct_name(fname)} *__state, void *address, void (*release)(void *), void **begin, std::size_t *alignment)
+{{
+    return __state->shared_arrays.share(address, release, begin, alignment);
+}}
+
+DACE_EXPORTED void __dace_free_array(void *array, std::size_t alignment)
+{{
+    dace::SharedArrays::free(array, alignment);
 }}""",
                 sdfg,
             )
@@ -1262,7 +1292,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         deallocated in the blocks that the jump skips. Arrays that are deallocated at the end of the SDFG are not
         included, as every jump ends up there.
 
-        :param jump: The break, continue, or return block.
+        :param jump: The break, continue, or return block, or a state that ends the program after an exception.
         :param function_stream: Stream to write to (global).
         :param callsite_stream: Stream to write to (at call site).
         """
@@ -1273,6 +1303,9 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             for owner, state, node, _, allocate, deallocate in self.to_allocate.get(block, ()):
                 if owner is not sdfg or isinstance(node.desc(sdfg), (data.View, data.Reference)):
                     continue
+                if deallocate and block is jump:
+                    allocated_at.pop(node.data, None)
+                    continue  # A state deallocates its arrays before the jump
                 if allocate:
                     allocated_at[node.data] = block
                 if deallocate:
@@ -1292,6 +1325,75 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         function_stream,
                         callsite_stream,
                     )
+
+    def may_raise(self, sdfg: SDFG, node: nodes.Node) -> bool:
+        """
+        Whether a node can end the program with an exception: a tasklet that calls a Python function or raises an
+        exception itself, or a nested SDFG with such a tasklet.
+
+        :param sdfg: The SDFG that contains the node.
+        :param node: The node.
+        """
+        if not self._has_exceptions:
+            return False
+        if isinstance(node, nodes.Tasklet):
+            return node.calls_callback(sdfg)
+        if isinstance(node, nodes.NestedSDFG):
+            if node.sdfg not in self._may_raise:
+                self._may_raise[node.sdfg] = any(self.state_may_raise(state) for state in node.sdfg.states())
+            return self._may_raise[node.sdfg]
+        return False
+
+    def state_may_raise(self, state: SDFGState) -> bool:
+        """Whether a node of a state can end the program with an exception (see :meth:`may_raise`)."""
+        return self._has_exceptions and any(self.may_raise(state.sdfg, node) for node in state.nodes())
+
+    def has_exit_after_exception(self, state: SDFGState, node: nodes.Node) -> bool:
+        """
+        Whether the control flow of the SDFG leaves it after an exception in a tasklet, so that no check is necessary: a
+        return block follows the state, or a condition that uses the ``EXCEPTION_FLAG`` that the tasklet writes.
+        """
+        if not isinstance(node, nodes.Tasklet) or state.entry_node(node) is not None:
+            return False
+        if any(edge.data.data == EXCEPTION_FLAG for edge in state.out_edges(node)):
+            return True
+        successors = state.parent_graph.successors(state)
+        return len(successors) == 1 and isinstance(successors[0], ReturnBlock)
+
+    def needs_exit_after_exception(self, state: SDFGState) -> bool:
+        """Whether a node of a state can raise an exception after which the SDFG itself does not end the program."""
+        return self._has_exceptions and any(
+            self.may_raise(state.sdfg, node) and not self.has_exit_after_exception(state, node)
+            for node in state.nodes()
+        )
+
+    def scope_may_raise(self, state: SDFGState, entry: nodes.EntryNode) -> bool:
+        """Whether a node in a scope can end the program with an exception (see :meth:`may_raise`)."""
+        return self._has_exceptions and any(
+            self.may_raise(state.sdfg, node) for node in state.scope_subgraph(entry, include_entry=False).nodes()
+        )
+
+    def generate_iteration_exit(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        entry: nodes.MapEntry,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ) -> None:
+        """
+        Ends an iteration of a map after an exception. The other iterations check for exceptions when they start.
+
+        :param sdfg: The SDFG that contains the map.
+        :param cfg: The control flow region that contains the map.
+        :param entry: The entry of the map, which must consist of loops.
+        :param function_stream: Stream to write to (global).
+        :param callsite_stream: Stream to write to, within the innermost loop.
+        """
+        callsite_stream.write(f"if ({cflow.EXCEPTION_OCCURRED}) {{", sdfg)
+        with self._dispatcher.declared_arrays.preserved():  # The code after the jump still uses the arrays
+            self.deallocate_arrays_in_scope(sdfg, cfg, entry, function_stream, callsite_stream)
+        callsite_stream.write("continue;\n}", sdfg)
 
     def generate_code(
         self, sdfg: SDFG, schedule: dtypes.ScheduleType | None, cfg_id: str = ""
@@ -1629,10 +1731,13 @@ def blocks_with_constant_size(states: list[SDFGState], sizes: set[str]) -> list[
 
 
 def regions_left_by_jump(jump: ControlFlowBlock) -> list[ControlFlowRegion]:
-    """The control flow regions whose remaining blocks a break, continue, or return block skips, innermost first."""
+    """
+    The control flow regions whose remaining blocks a jump skips, innermost first. Return blocks, and states that raise an
+    exception, leave the SDFG.
+    """
     regions = [jump.parent_graph]
     while not isinstance(regions[-1], SDFG) and (
-        isinstance(jump, ReturnBlock) or not isinstance(regions[-1], LoopRegion)
+        not isinstance(jump, (BreakBlock, ContinueBlock)) or not isinstance(regions[-1], LoopRegion)
     ):
         regions.append(regions[-1].parent_graph)
     return regions

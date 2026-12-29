@@ -1,14 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A module that contains various DaCe type definitions."""
 
+import ast
 import builtins
 import copy
 import ctypes
 import inspect
 import json
+import numbers
 import re
+import threading
+import warnings
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import wraps
@@ -1076,6 +1080,80 @@ def ptrtocupy(ptr, inner_ctype, shape):
     return cp.ndarray(shape=shape, dtype=inner_ctype, memptr=cp.cuda.MemoryPointer(umem, 0))
 
 
+class ArrayHandle:
+    """
+    Python's reference to an array that a program allocated. Every view of the array refers to the handle, and so does the
+    program until it is done with the array. The memory is freed when nothing refers to the handle anymore.
+    """
+
+    __slots__ = ("__weakref__", "_free", "address", "alignment")
+
+    def __init__(self, address: int, alignment: int, free: Callable[[int, int], None]) -> None:
+        """
+        :param address: The address of the array.
+        :param alignment: The alignment that the program requested.
+        :param free: The function that frees the memory. It must be usable after the program was deleted.
+        """
+        self.address, self.alignment, self._free = address, alignment, free
+
+    def __del__(self) -> None:
+        self._free(self.address, self.alignment)
+
+
+class ArgumentObjects(dict):
+    """
+    Maps pointers in the arguments of a program to the original Python objects and their descriptors, and creates the arrays
+    that callbacks receive. An array keeps its memory alive, which belongs to an argument or to the program.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        #: Finds the array of the program that contains an address (see ``CompiledSDFG``)
+        self.find_allocation: Callable[[int], tuple[int, int] | None] | None = None
+        #: Creates a function that frees an array of the program, given its address and alignment
+        self.create_deleter: Callable[[], Callable[[int, int], None]] | None = None
+        #: The handles that the program itself refers to, and the existing views of each
+        self._shared: dict[int, tuple[ArrayHandle, dict[tuple, numpy.ndarray]]] = {}
+        self._lock = threading.RLock()  # Several threads can call callbacks, but an array must only have one handle
+
+    def view(self, descriptor: "data.Data", address: int, symbols: dict[str, Any] | None) -> numpy.ndarray:
+        """
+        Returns an array that shares the memory at an address. Later callbacks receive the same object.
+
+        :param descriptor: The descriptor of the array.
+        :param address: The address of the array.
+        :param symbols: The values of the symbols in the descriptor.
+        """
+        from dace import data
+
+        allocation = self.find_allocation(address) if self.find_allocation is not None else None
+        if allocation is None:
+            return data.make_reference_from_descriptor(descriptor, address, symbols, self._argument_at(address))
+        begin, alignment = allocation
+        with self._lock:
+            if begin not in self._shared:
+                self._shared[begin] = ArrayHandle(begin, alignment, self.create_deleter()), {}
+            handle, views = self._shared[begin]
+            result = data.make_reference_from_descriptor(descriptor, address, symbols, handle)
+            return views.setdefault((address, result.dtype, result.shape, result.strides), result)
+
+    def release(self, begin: int) -> None:
+        """Drops the reference of the program to one of its arrays."""
+        with self._lock:
+            del self._shared[begin]
+
+    def _argument_at(self, address: int) -> numpy.ndarray | None:
+        """Returns the argument that contains an address, if it is an array."""
+        for array, _ in list(self.values()):  # A copy, as callbacks can run in several threads
+            if not isinstance(array, numpy.ndarray) or not array.size:
+                continue
+            extents = [(size - 1) * stride for size, stride in zip(array.shape, array.strides)]
+            offset = address - array.ctypes.data
+            if sum(min(0, e) for e in extents) <= offset < sum(max(0, e) for e in extents) + array.itemsize:
+                return array
+        return None
+
+
 class _PyObjectOutParameter:
     """
     A length-1 assignable view over a ``PyObject*`` callback out-parameter
@@ -1091,10 +1169,89 @@ class _PyObjectOutParameter:
         self._slot[0] = value
 
 
+def _result_error(value: object, dtype: object, hint: tuple[str, str] | None = None) -> TypeError:
+    if hint is not None:
+        return TypeError(
+            f'The Python function "{hint[0]}" has the return type hint "{hint[1]}", but returned a value of type '
+            f"{type(value).__name__}: {value!r}. The program was compiled for the type in the hint. Change the hint, or "
+            "remove it to use the result as a Python object."
+        )
+    return TypeError(
+        f"A Python callback returned {value!r} ({type(value).__name__}), but the program declares the type of the result "
+        f"as {dtype}. Change the type annotation of the variable, or the return type hint of the function."
+    )
+
+
+def _checked_result(
+    value: object, dtype: typeclass, hint: tuple[str, str] | None = None
+) -> bool | int | float | complex:
+    """
+    Converts the result of a callback to a declared type. Numbers of other types are only converted if this keeps their
+    value, except that floating-point numbers can lose precision.
+
+    :param value: The result.
+    :param dtype: The declared type, one of ``_CHECKED_RESULT_TYPES``.
+    :param hint: The function and its return type hint, if the hint is not a DaCe type. In this case, arrays with one
+                 element are not numbers.
+    :return: A value that ``ctypes`` can convert without loss.
+    :raises TypeError: If the value does not fit.
+    """
+    result = value
+    if hint is None and isinstance(value, numpy.ndarray) and value.size == 1:
+        value = value.item()
+    if issubclass(dtype.type, numpy.floating):
+        if hasattr(type(value), "__float__") or hasattr(type(value), "__index__"):
+            if not isinstance(value, (numpy.complexfloating, numpy.ndarray)):
+                is_integer = isinstance(value, builtins.int)
+                if not is_integer or (abs(value) < 2**1023 and int(float(value)) == value):
+                    return float(value)
+    elif issubclass(dtype.type, numpy.complexfloating):
+        if isinstance(value, numbers.Number):  # NumPy registers its types as well
+            return complex(value)
+    elif isinstance(value, numpy.bool_) or (hasattr(type(value), "__index__") and not isinstance(value, numpy.ndarray)):
+        number = int(value)
+        if dtype == bool_:
+            if number in (0, 1):
+                return builtins.bool(number)
+        elif numpy.iinfo(dtype.type).min <= number <= numpy.iinfo(dtype.type).max:
+            return number
+    raise _result_error(result, dtype, hint)
+
+
+def _checked_elements(value: object, target: numpy.ndarray) -> object:
+    """
+    Checks that the elements of an array that a callback returned keep their value in an array of the declared type, except
+    that floating-point numbers can lose precision.
+
+    :param value: The array, or anything that NumPy can convert to one.
+    :param target: The array that will contain the result.
+    :return: The value to assign to the elements of the target.
+    :raises TypeError: If an element does not fit.
+    """
+    if target.dtype.kind not in "biufc":
+        return value
+    array = numpy.asarray(value)
+    if numpy.can_cast(array.dtype, target.dtype, casting="safe"):
+        return array
+    if target.dtype.kind in "fc" and numpy.can_cast(array.dtype, target.dtype, casting="same_kind"):
+        return array
+    if array.dtype.kind in "biufc":
+        with numpy.errstate(invalid="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # A complex number can lose its imaginary part
+            converted = array.astype(target.dtype)
+        if numpy.array_equal(converted, array):
+            return converted
+    raise _result_error(value, target.dtype)
+
+
 class callback(typeclass):
     """
     Looks like ``dace.callback([None, <some_native_type>], *types)``
     """
+
+    #: A function with a documentation that starts with this text defines the function and type hint of each result, as a
+    #: list of tuples or None
+    RESULT_HINTS = "Type hints of the results: "
 
     def __init__(self, return_types, *variadic_args, size_symbols: Sequence[str] = (), deferred: bool = False):
         """
@@ -1225,6 +1382,8 @@ class callback(typeclass):
         :param other_arguments: The values of the arguments and symbols of the calling program.
         :param refs: An optional list that keeps returned objects alive.
         :param argument_to_pyobject: An optional mapping from pointers to the original objects of the program arguments.
+                                     If it is an :class:`ArgumentObjects` mapping, the arrays that the function receives
+                                     keep their memory alive.
         :param errors: An optional list that receives an exception raised by the function. Exceptions cannot pass
                        through generated code, so that the caller has to raise it after the program returns. As long
                        as the list is not empty, the function is not called and default values are returned instead.
@@ -1248,7 +1407,21 @@ class callback(typeclass):
                         return argument_to_pyobject[a][0]
             except TypeError:  # Unhashable type
                 pass
-            return data.make_reference_from_descriptor(arg, a, *args)
+            symbols = args[0] if args else None
+            if isinstance(argument_to_pyobject, ArgumentObjects) and isinstance(a, builtins.int):
+                return argument_to_pyobject.view(arg, a, symbols)
+            return data.make_reference_from_descriptor(arg, a, symbols)
+
+        def _object_array_converter(arg: data.Data, a: int, *args):
+            """
+            NumPy releases the previous elements of an array of objects that it assigns. The array of the program is
+            uninitialized memory in the beginning, so that this must not happen.
+            """
+            pointers = copy.copy(arg)
+            pointers.dtype = uint64
+            symbols = args[0] if args else None
+            data.make_reference_from_descriptor(pointers, a, symbols)[...] = 0
+            return data.make_reference_from_descriptor(arg, a, symbols)
 
         def _identity(a, *args):
             return a
@@ -1272,7 +1445,9 @@ class callback(typeclass):
         returns_value = self.is_scalar_function()
         ret_converters = []
         for arg in self.return_types:
-            if isinstance(arg, data.Array):
+            if isinstance(arg, data.Array) and isinstance(arg.dtype, pyobject):
+                ret_converters.append(partial(_object_array_converter, arg))
+            elif isinstance(arg, data.Array):
                 ret_converters.append(partial(_pyobject_converter, arg))
             elif isinstance(arg, data.Scalar) and arg.dtype == string:
                 ret_converters.append(lambda a, *args: ctypes.cast(a, ctypes.c_char_p).value.decode("utf-8"))
@@ -1290,6 +1465,11 @@ class callback(typeclass):
         first_size = first_output - len(self.size_symbols)
         converts_value = returns_value and ret_converters and ret_converters[0] is not _identity
         returns_object = returns_value and ret_converters and isinstance(self.cfunc_return_type(), pyobject)
+        returned_type = self.cfunc_return_type() if returns_value else None
+        hints: list[tuple[str, str] | None] = [None] * len(self.return_types)
+        documentation = getattr(pyfunc, "__doc__", None)
+        if isinstance(documentation, str) and documentation.startswith(self.RESULT_HINTS):
+            hints = ast.literal_eval(documentation.removeprefix(self.RESULT_HINTS))
 
         def trampoline(*arguments):
             symbols = {**other_arguments, **dict(zip(self.size_symbols, arguments[first_size:first_output]))}
@@ -1298,22 +1478,25 @@ class callback(typeclass):
                 result = pyfunc(*inputs)
                 if refs is not None and (converts_value or returns_object):
                     refs.append(result)  # Keep reference so that garbage collection does not free object
-                if isinstance(result, numpy.bool_):
-                    result = bool(result)  # Not convertible to integers
+                if returned_type in _CHECKED_RESULT_TYPES:
+                    return _checked_result(result, returned_type, hints[0])
                 return ret_converters[0](result, symbols) if converts_value else result
 
             outputs = [convert(a, symbols) for convert, a in zip(ret_converters, arguments[first_output:])]
             result = pyfunc(*inputs)
-            for output, value in zip(outputs, [result] if len(outputs) == 1 else result):
+            values = [result] if len(outputs) == 1 else result
+            for output, value, arg, hint in zip(outputs, values, self.return_types, hints):
+                if isinstance(arg, data.Scalar) and (arg.dtype in _CHECKED_RESULT_TYPES or arg.dtype.is_complex()):
+                    value = _checked_result(value, arg.dtype, hint)
                 if isinstance(output, numpy.ndarray) and output.size != numpy.size(value):
                     # NumPy would repeat values if the shape permits it
                     raise ValueError(
                         f"A Python callback returned a value of shape {numpy.shape(value)}, but the program stores it "
                         f"in an array of shape {output.shape}. Assign the result to a new variable instead."
                     )
-                output[:] = value
-                if refs is not None:
-                    refs.append(value)
+                output[:] = _checked_elements(value, output) if isinstance(output, numpy.ndarray) else value
+                if refs is not None and not (isinstance(output, numpy.ndarray) and output.dtype.kind in "biufc"):
+                    refs.append(value)  # The program has a copy of numbers, but only a pointer to objects
 
         if errors is None:
             return trampoline
@@ -1532,6 +1715,9 @@ INT_TYPES = {int8, int16, int32, int64, uintp, uint8, uint16, uint32, uint64}
 # Since this overrides the builtin bool, this should be after the
 # DTYPE_TO_TYPECLASS dictionary
 bool = bool_
+
+#: Declared types of callback results that are checked before the program receives the value
+_CHECKED_RESULT_TYPES = (bool_, int8, int16, int32, int64, uint8, uint16, uint32, uint64, float32, float64)
 
 TYPECLASS_TO_STRING = {
     bool: "dace::bool_",

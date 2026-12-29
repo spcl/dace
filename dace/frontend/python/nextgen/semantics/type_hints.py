@@ -38,8 +38,20 @@ def item_hint(hint: Any) -> Any | None:
     return return_hint(getattr(hint, "__next__", None)) or (item_hint(iterator) if iterator is not hint else None)
 
 
+def is_declaration(hint: Any) -> bool:
+    """
+    Whether a type hint of a local variable declares its type, i.e., is a DaCe type (``dace.float64``,
+    ``dace.float64[20]``) or an object that defines a descriptor. Python ignores all other hints, such as ``int``, so
+    that the value can have another type.
+    """
+    return isinstance(hint, (dtypes.typeclass, data.Data)) or hasattr(hint, "__descriptor__")
+
+
 def hint_descriptor(hint: Any) -> data.Data | None:
-    """The data descriptor of a value with a type hint, or None if generated code cannot use the value."""
+    """
+    The data descriptor of a value that a Python function returns, according to its type hint, or None if generated code
+    cannot use the value. Any hint defines the type, such as ``float``, and Python checks the value when the function runs.
+    """
     if hint is None:
         return None
     try:

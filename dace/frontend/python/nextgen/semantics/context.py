@@ -688,7 +688,7 @@ class ProgramContext(Observed):
         container = self.bindings[source_name].container
         if isinstance(self.containers[container], data.Scalar):
             return False
-        if not self.owns_private_memory(container) or container in self.aliases.pinned:
+        if not self.owns_private_memory(container) or container in self.aliases.pinned | self.aliases.received:
             return True
         # The name of the same container has always counted as a use, even if nothing reads it
         if any(name != source_name and binding.container == container for name, binding in self.bindings.items()):

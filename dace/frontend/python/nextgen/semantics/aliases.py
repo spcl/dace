@@ -7,7 +7,8 @@ have the same container. The registry describes how containers relate to each ot
 
 - A **view** refers to a part of exactly one other container.
 - A **reference** can refer to one of several containers, depending on the path that the program takes.
-- An **escaped** container belongs to an object that Python code may keep.
+- An **escaped** container belongs to an object that Python code keeps.
+- A **received** container was passed to a function in Python, which may keep it.
 
 The *roots* of a container are the containers with memory of their own that it can refer to. Lowering only adds relations,
 as code that is lowered earlier can run again after a later assignment (in loops). This makes them independent of the
@@ -58,8 +59,11 @@ class AliasRegistry(Observed):
         self.references: dict[str, frozenset[str]] = {}
         #: Views that only describe an array with another shape, but are the same object in Python
         self.same_object: dict[str, str] = {}
-        #: Containers whose memory Python code may keep
+        #: Containers whose memory Python code keeps. A loop cannot create such an array in each iteration
         self.escaped: set[str] = set()
+        #: Containers that callbacks received, whose memory the called functions may keep without the frontend knowing. A
+        #: name must not overwrite them, but this is no reason to run a loop in Python
+        self.received: set[str] = set()
         #: Containers that a name must not overwrite, since an iteration of a loop needs their previous value
         self.pinned: set[str] = set()
         #: The assignments that overwrote an array, in the order of lowering
@@ -101,6 +105,10 @@ class AliasRegistry(Observed):
     def record_escape(self, container: str) -> None:
         """Records that Python code may keep an object with the memory of a container, for example in a list."""
         self.escaped |= self.roots(container) - {UNKNOWN}
+
+    def record_received(self, container: str) -> None:
+        """Records that a function in Python received the memory of a container and may keep it."""
+        self.received |= self.roots(container) - {UNKNOWN}
 
     def record_distinct(self, references: Iterable[str]) -> None:
         """Records that references refer to different memory until one of them is set."""

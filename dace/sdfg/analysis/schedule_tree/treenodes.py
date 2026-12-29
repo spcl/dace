@@ -551,7 +551,8 @@ OWN_ARRAYS = "dace_own_arrays"
 def own_arrays(value: Any) -> Any:
     """
     Copies NumPy arrays that refer to memory of a compiled program, so that Python can use them after the program freed
-    it. Arrays with memory of their own, such as arguments of the program, do not change.
+    it. Arrays that keep their memory alive do not change: those with memory of their own, such as arguments of the program,
+    and views of the arrays that callbacks received (see :class:`dace.dtypes.ArrayHandle`).
 
     :param value: An array, or any other object. Arrays in lists, tuples and dictionaries are copied as well, but not
                   those in attributes of objects.
@@ -570,7 +571,8 @@ def _own_arrays(value: Any, visited: dict[int, Any]) -> Any:
             owner = owner.base
         if isinstance(owner, memoryview):
             owner = owner.obj
-        if isinstance(owner, (ctypes.Array, ctypes._SimpleCData, ctypes._Pointer)):
+        is_foreign = isinstance(owner, (ctypes.Array, ctypes._SimpleCData, ctypes._Pointer))
+        if is_foreign and getattr(owner, "owner", None) is None:
             result = value.copy()
     elif type(value) in (list, dict):
         visited[id(value)] = value  # Can contain itself
@@ -1072,6 +1074,8 @@ class PythonCodeNode(ContainerAccessNode):
     inputs: list[str] = field(default_factory=list)  #: Names of containers that the code reads
     outputs: list[str] = field(default_factory=list)  #: Names of containers that the code assigns
     symbols: list[str] = field(default_factory=list)  #: Names of symbols that the code reads
+    #: The function and the type hint that define the type of a name in ``outputs``, for errors if a value has another type
+    result_hints: dict[str, tuple[str, str]] = field(default_factory=dict)
     modifies_arrays: bool = True  #: Whether the code may modify the contents of its input arrays
     #: Containers that the code may access without receiving them as an argument (see ``frontend.conservative_callbacks``)
     reachable_arrays: list[str] = field(default_factory=list)
@@ -1099,6 +1103,9 @@ class PythonCodeNode(ContainerAccessNode):
         result = f"return {', '.join(self.outputs)}" if self.outputs else "pass"
         definition = ast.parse(f"def {self.outlined_function_name}({parameters}): {result}")
         definition.body[0].body[:0] = self.code.code
+        if self.result_hints:  # As the documentation, which is a part of the source code and of the function
+            hints = [self.result_hints.get(name) for name in self.outputs]
+            definition.body[0].body.insert(0, ast.Expr(ast.Constant(f"{dtypes.callback.RESULT_HINTS}{hints!r}")))
         # In contrast to ``astutils.unparse``, this supports all of Python, such as f-strings and ``match``
         return ast.unparse(definition)
 
@@ -1155,7 +1162,8 @@ class RaiseNode(PythonCodeNode):
     Raises an exception without a callback. The program only stores the values of the inputs, which are scalars and
     symbols, and the Python code that creates the exception runs after the program returned.
 
-    The node does not leave the program, for which a :class:`ReturnNode` follows it, unless it is in a map.
+    The generated code leaves the program, or the iteration of a map, after this node. The :class:`ReturnNode` that follows
+    it outside of maps shows this to analyses.
     """
 
     description: str = ""  #: The original statement and its location, for programs that Python does not call

@@ -961,13 +961,14 @@ required:
             conservative_callbacks:
                 type: bool
                 title: Callbacks may access all visible arrays
-                default: false
+                default: true
                 description: >
                     If enabled, the new Python frontend assumes that every callback into Python may read and write all
                     arguments and global arrays of the program, and all arrays that are passed to or returned by any
-                    callback, instead of only the arrays that the callback uses. Enable this if a function keeps
-                    a reference to an array and accesses it in a later call. This prevents optimizations around
-                    callbacks. Functions that are marked with ``dace.readonly`` are assumed to only read the arrays.
+                    callback, instead of only the arrays that the callback uses. This is necessary if a function keeps
+                    a reference to an array and accesses it in a later call, and if the arrays must have the right
+                    contents after an exception in a callback. It prevents optimizations around callbacks. Functions
+                    that are marked with ``dace.readonly`` are assumed to only read the arrays.
 
             typed_callbacks_only:
                 type: bool

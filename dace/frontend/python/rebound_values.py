@@ -119,7 +119,7 @@ def _reader(expression: ast.expr, root: str, scope: Scope, number_type: Any) -> 
             return value
 
         if number_type is not None:
-            read.__annotations__ = {"return": number_type}
+            read.__annotations__ = {"return": dtypes.typeclass(number_type)}  # Declares the type (see ``type_hints``)
         _READERS[key] = result = read
     return result
 
