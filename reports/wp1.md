@@ -8,7 +8,7 @@ Started from `16242854f` (`fix/base`).
 | --- | --- | --- |
 | Alias registry | done | `semantics/aliases.py` (`AliasRegistry`), `ProgramContext.aliases` |
 | Rule 1, rebinding allocates | done | `ProgramContext.is_captured`, `rules/assign.py` `prepare_name_target`, `mechanisms/loop_carried.py` |
-| Rule 2, constants do not fill arrays | done | `prepare_name_target`; the fill remains for `dace.ndarray(...)` and type hints |
+| Rule 2, constants do not fill arrays | done | `prepare_name_target`, also for `dace.ndarray(...)` and type hints |
 | Rule 3, inlined calls return aliases | done for inlined calls | `rules/returns.py` `_alias_of`, `rules/calls.py` `_merge_returns`, `_bind_call_results` |
 | Rule 4, reversed views | done | `access.translate`, `create_reversed_view`; `reversed_copies` and its error are deleted |
 | Rule 5, overlap | done | `mechanisms/overlap.py`, `mechanisms/advanced_indexing.py` (index arrays and masks) |
@@ -32,16 +32,14 @@ Started from `16242854f` (`fix/base`).
 
 - The registry is not part of `BindingSnapshot`. `restore` also runs between the branches of an `if`, and would forget
   references that a branch set. Relations are only added, which is conservative after a rollback.
-- Rule 7 says that undecided cases become callbacks. Each callback receives new array objects, so `is` would always be
-  False there. Undecided cases compare pointers in generated code instead (also correct for `f(A, A)`). In maps, or if a
-  reference can be a view of the other operand, the program is rejected with `DaceSyntaxError`.
+- Rule 7: an identity that the registry cannot decide is a callback, but only for the test (`same = x is A`), and not for
+  the whole `if` statement. The callback compares the memory of its arguments, as it receives new array objects.
 - Not in the plan, but wrong for the same cause and fixed: `x += 1` on a name that branches merged, `x = A[0:5]; x = x * 2`
   wrote into `A`, `y += b` with another type on a view was lost, views of a reference that is set again, unpacked tuple
   results were copied, a view that depends on the variable of a finished loop (now a callback).
 
 ## Files outside the ownership
 
-- `dace/transformation/passes/reference_reduction.py`: removes a node that `ReferenceToView` left isolated.
 - `dace/sdfg/analysis/schedule_tree/tree_to_sdfg.py`: a state boundary keeps the order of writes to one of several
   results of a nested SDFG. `InlineSDFGs` lost it; unpacking copies had hidden this.
 - `rules/callbacks.py` (WP2, WP5, WP7, WP11): inputs that are reversed views, an array with several names is passed once,
@@ -83,6 +81,30 @@ Changed assertions:
 
 Now `ok`, and removed from `expected_failures.txt`: all 13 with the owner WP1, which includes the ten acceptance probes.
 
+## Rework after maintainer review
+
+1. No fill on rebinding. A constant always rebinds the name of an array, including declared arrays and arrays with one
+   element. `Binding.defined` is removed. `b: dace.float64[5] = 0` therefore binds a number as well, as in Python. Type
+   hints of scalars (`x: dace.float32 = 0`) still declare the type of the scalar.
+   Programs changed to `[:]`, found with two scripts over `tests/`, `samples/`, `doc/` and `tutorials/`:
+   - `tests/python_frontend/assignment_statements_test.py` (`single_target`)
+   - `tests/passes/scalar_to_symbol_test.py` (`testprog8`)
+   - `tests/python_frontend/nextgen/join_test.py` (`choose`)
+
+   No sample, tutorial or document relied on the fill. The first two files also pass with the classic frontend.
+2. `dace/transformation/` is unchanged. Two edits of `reference_reduction.py` are reverted:
+   - Control flow no longer compares pointers, so references in conditions do not have to be protected.
+   - `ReferenceToView` can leave an isolated node if one state sets a reference from another reference, which then fails
+     validation. The frontend created this for `return` in a loop. It now binds the result to the first reference
+     instead. Other programs with such a chain could still fail; 90 random programs did not.
+
+The edit of `dace/sdfg/analysis/schedule_tree/tree_to_sdfg.py` is outside `dace/transformation` and remains.
+
+Verification of the final code: full probe suite at `b55be859e` (`-j 2 --compare baseline.jsonl`): 13 changed (the 13 WP1 probes),
+0 regressed, no callback count changed. The WP1 tests, the three changed files, `tests/sdfg/reference_test.py` (the only
+file that covers `ReferenceToView`; `tests/passes` has none) and five related `nextgen` files pass: 323 passed. The
+results under "Verification" are older.
+
 ## Commits
 
 - `d48567fca` New Python frontend: alias registry, rebinding allocates new arrays, inlined calls return aliases
@@ -96,16 +118,16 @@ Now `ok`, and removed from `expected_failures.txt`: all 13 with the owner WP1, w
 - `c43cf8100` New Python frontend: arrays that Python objects refer to stay allocated
 - `878f9cd61` Add the WP1 report
 - `a3d5197ed` New Python frontend: references keep the layout of their arrays, callbacks access the arrays of their objects
+- `b55be859e` New Python frontend: constants always rebind names, undecided identity is a callback, core transformations are unchanged
 
 ## Open questions
 
-- Is a pointer comparison acceptable for `A is B`, instead of the callback in the plan?
-- `b = dace.ndarray(...); b = 0` still fills the array, which differs from Python. Should it?
+- None.
 
 ## Remaining
 
-- An array that a callback stores in an object is another object than the array of the next callback, so `obj is x` is
-  False although both are the same array (WP5, WP11).
+- Two objects that different callbacks created from the same array are different objects, so `obj1 is obj2` is False.
+  In `x is A`, a reference to a view `A[:]` counts as `A`.
 - More loops and branches with conflicting aliases become callbacks, whose results have no known type. Slicing such a
   result is still an error (WP11).
 
