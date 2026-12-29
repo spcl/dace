@@ -9,7 +9,6 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
     ReinferConnectorTypes,
     SynchronizeStreamUnawareGPUCallbacks,
 )
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.insert_host_waits import InsertHostWaits
 from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
@@ -28,8 +27,8 @@ class GPUCodegenPreprocessPipeline(Pipeline):
     def __init__(self):
         # Order requirements:
         #   * ReadRangeElementsOnHost before InsertExplicitCopies, which lowers its reads of GPU memory
-        #   * AutoGPUStreamScheduler, GPUStreamWiring and InsertHostWaits after InsertExplicitCopies; ExpandLibraryNodes
-        #     after them carries each library node's stream onto its expansion
+        #   * GPUStreamWiring and InsertHostWaits after both, which add copies; ExpandLibraryNodes after them carries
+        #     each library node's stream onto its expansion
         #   * LowerStridedGPUMaps before MoveArrayOutOfKernel: arrays get a slice per thread rather than per iteration
         #   * MoveArrayOutOfKernel before AddThreadBlockMaps: host-side allocation sizes take no thread-block symbols
         #   * ConvertLengthOneArraysToScalars before PromoteScalarOutputsToArrays, which turns the scalars in GPU
@@ -48,7 +47,6 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 MoveArrayOutOfKernel(),
                 ReadRangeElementsOnHost(),
                 InsertExplicitCopies(),
-                AutoGPUStreamScheduler(),
                 GPUStreamWiring(),
                 InsertHostWaits(),
                 ExpandLibraryNodes(),

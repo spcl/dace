@@ -12,7 +12,7 @@ def test_reserved_name_collision_rejected():
     sdfg = dace.SDFG("reserved_name_collision")
     sdfg.add_array(GPU_STREAM_ARRAY, [4], dace.float64)
     with pytest.raises(NameError):
-        allocate_stream_array(sdfg, 4)
+        allocate_stream_array(sdfg)
 
 
 if __name__ == "__main__":

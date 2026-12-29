@@ -24,3 +24,24 @@ class CUDA:
     init_code = ""
     finalize_code = ""
     dependencies = []
+
+
+@dace.library.environment
+class CooperativeLaunch:
+    """Of a tasklet that makes the blocks of a grid wait for each other: the device must run all of them at once, so
+    the kernel around it is launched cooperatively."""
+
+    cmake_minimum_version = None
+    cmake_packages = []
+    cmake_variables = {}
+    cmake_includes = []
+    cmake_libraries = []
+    cmake_compile_flags = []
+    cmake_link_flags = []
+    cmake_files = []
+
+    headers = []
+    state_fields = []
+    init_code = ""
+    finalize_code = ""
+    dependencies = [CUDA]

@@ -85,18 +85,17 @@ def test_gpu_kernel_inside_cpu_multicore_map_threads_stream_through_scope():
     assert all(e.src is host_entry for e in state.in_edges(gpu_entry) if e.dst_conn == STREAM_CONNECTOR)
 
 
-def test_two_streams_inside_one_sequential_map_widen_outer_memlet():
-    """Two kernels on different streams inside one ``Sequential`` map thread ``gpu_streams[0:2]`` through the map."""
+def test_two_kernels_inside_one_sequential_map_share_the_stream_of_the_map():
+    """Two kernels inside one ``Sequential`` map take the stream from one edge into the map."""
     from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 
-    sdfg = dace.SDFG("seq_two_streams")
+    sdfg = dace.SDFG("seq_two_kernels")
     for name in ("A", "B", "C", "D"):
         sdfg.add_array(name, [4], dace.float64, storage=dace.dtypes.StorageType.GPU_Global)
     state = sdfg.add_state("s", is_start_block=True)
     seq_entry, seq_exit = state.add_map("seq", {"t": "0:2"}, schedule=dace.dtypes.ScheduleType.Sequential)
     for idx, (inp, out) in enumerate((("A", "B"), ("C", "D"))):
         me, mx = state.add_map(f"g{idx}", {"i": "0:4"}, schedule=dace.dtypes.ScheduleType.GPU_Device)
-        me.gpu_stream_id = idx
         tk = state.add_tasklet(f"t{idx}", {"x": dace.float64}, {"y": dace.float64}, "y = x")
         state.add_memlet_path(state.add_read(inp), seq_entry, me, tk, dst_conn="x", memlet=dace.Memlet(f"{inp}[i]"))
         state.add_memlet_path(tk, mx, seq_exit, state.add_write(out), src_conn="y", memlet=dace.Memlet(f"{out}[i]"))
@@ -104,10 +103,12 @@ def test_two_streams_inside_one_sequential_map_widen_outer_memlet():
     GPUStreamWiring().apply_pass(sdfg, {})
     sdfg.validate()
     outer_edges = [e for e in state.in_edges(seq_entry) if e.dst_conn == f"IN_{STREAM_CONNECTOR}"]
-    assert len(outer_edges) == 1 and str(outer_edges[0].data.subset) == "0:2"
+    assert len(outer_edges) == 1 and str(outer_edges[0].data.subset) == "0"
+    kernels = [n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry) and n is not seq_entry]
+    assert all(len(list(state.in_edges_by_connector(kernel, STREAM_CONNECTOR))) == 1 for kernel in kernels)
 
 
 if __name__ == "__main__":
     test_stream_reaches_a_nested_sdfg_inside_a_host_map()
     test_gpu_kernel_inside_cpu_multicore_map_threads_stream_through_scope()
-    test_two_streams_inside_one_sequential_map_widen_outer_memlet()
+    test_two_kernels_inside_one_sequential_map_share_the_stream_of_the_map()

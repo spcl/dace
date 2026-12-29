@@ -46,7 +46,10 @@ class GPUEventProvider(InstrumentationProvider):
         return f"{self.backend}EventDestroy(__dace_ev_{id});"
 
     def _record_event(self, id, stream):
-        if stream == -1:
+        concurrent_streams = int(config.Config.get("compiler", "cuda", "max_concurrent_streams"))
+        if config.Config.get("compiler", "cuda", "implementation") == "new":
+            streamstr = common.gpu_stream_expr(0)  # Its only stream
+        elif concurrent_streams < 0 or stream == -1:
             streamstr = "nullptr"
         else:
             streamstr = f"__state->gpu_context->streams[{stream}]"
@@ -140,7 +143,7 @@ __state->report.add_completion("{timer_name}", "GPU", __dace_ts_start_{idstr}, _
                 raise TypeError("GPU Event instrumentation only applies to GPU_Device map scopes")
 
             idstr = "b" + self._idstr(cfg, state, node)
-            stream = gpu_stream_of(node, state)
+            stream = getattr(node, "_cuda_stream", -1)
             outer_stream.write(self._record_event(idstr, stream), cfg, state_id, node)
 
     def on_scope_exit(
@@ -158,7 +161,7 @@ __state->report.add_completion("{timer_name}", "GPU", __dace_ts_start_{idstr}, _
         s = self._get_sobj(node)
         if s.instrument == dtypes.InstrumentationType.GPU_Events:
             idstr = "e" + self._idstr(cfg, state, entry_node)
-            stream = gpu_stream_of(node, state)
+            stream = getattr(node, "_cuda_stream", -1)
             outer_stream.write(self._record_event(idstr, stream), cfg, state_id, node)
             outer_stream.write(
                 self._report(f"{type(s).__name__} {s.label}", cfg, state, entry_node), cfg, state_id, node
@@ -181,7 +184,7 @@ __state->report.add_completion("{timer_name}", "GPU", __dace_ts_start_{idstr}, _
         if node.instrument == dtypes.InstrumentationType.GPU_Events:
             state_id = state.parent_graph.node_id(state)
             idstr = "b" + self._idstr(cfg, state, node)
-            stream = gpu_stream_of(node, state)
+            stream = getattr(node, "_cuda_stream", -1)
             outer_stream.write(self._record_event(idstr, stream), cfg, state_id, node)
 
     def on_node_end(
@@ -201,25 +204,8 @@ __state->report.add_completion("{timer_name}", "GPU", __dace_ts_start_{idstr}, _
         if node.instrument == dtypes.InstrumentationType.GPU_Events:
             state_id = state.parent_graph.node_id(state)
             idstr = "e" + self._idstr(cfg, state, node)
-            stream = gpu_stream_of(node, state)
+            stream = getattr(node, "_cuda_stream", -1)
             outer_stream.write(self._record_event(idstr, stream), cfg, state_id, node)
             outer_stream.write(
                 self._report(f"{type(node).__name__} {node.label}", cfg, state, node), cfg, state_id, node
             )
-
-
-def gpu_stream_of(node: nodes.Node, state: SDFGState) -> int:
-    """The GPU stream a node runs on, or ``-1`` (recorded on the default stream).
-
-    The new GPU codegen schedules ``Node.gpu_stream_id`` and a map exit takes its entry's; the old GPU
-    codegen attaches ``_cuda_stream`` to the node dynamically.
-    """
-    if isinstance(node, nodes.MapExit):
-        entry = state.entry_node(node)
-        if entry is not None and entry.gpu_stream_id is not None:
-            return entry.gpu_stream_id
-    if node.gpu_stream_id is not None:
-        return node.gpu_stream_id
-    if int(config.Config.get("compiler", "cuda", "max_concurrent_streams")) < 0:
-        return -1  # the old GPU codegen runs everything on the default stream
-    return getattr(node, "_cuda_stream", -1)

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``GPU_Events`` instrumentation reads a node's stream from ``Node.gpu_stream_id`` (a map exit takes its entry's)."""
+"""``GPU_Events`` instrumentation records on the stream that runs the work."""
 
 import re
 import warnings

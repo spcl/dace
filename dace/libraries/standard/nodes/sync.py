@@ -7,6 +7,7 @@ import enum
 import dace
 from dace import dtypes, library, nodes, properties
 from dace.codegen.common import get_gpu_backend
+from dace.libraries.standard.environments.cuda import CooperativeLaunch
 from dace.transformation.transformation import ExpandTransformation
 
 
@@ -105,6 +106,8 @@ def _expand(node: Sync, state: dace.SDFGState, backend: str) -> nodes.Tasklet:
         language=dace.Language.CPP,
         side_effects=True,
     )
+    if node.scope == SyncScope.GRID:
+        tasklet.environments = {CooperativeLaunch.full_class_path()}
     # Without edges to take over, the expansion would not add the tasklet to the state
     state.add_node(tasklet)
     return tasklet

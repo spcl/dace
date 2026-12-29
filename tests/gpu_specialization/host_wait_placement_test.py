@@ -202,7 +202,7 @@ def test_two_nested_sdfgs_in_one_sequential_map_share_the_stream_edge():
         state.add_memlet_path(state.add_read(src), entry, node, dst_conn="x", memlet=dace.Memlet(f"{src}[0:4]"))
         state.add_memlet_path(node, exit_, state.add_write(dst), src_conn="y", memlet=dace.Memlet(f"{dst}[0:4]"))
 
-    allocate_stream_array(outer, 1)
+    allocate_stream_array(outer)
 
     outer.validate()
     assert len([e for e in state.in_edges(entry) if e.dst_conn == f"IN_{STREAM_CONNECTOR}"]) == 1
@@ -225,12 +225,12 @@ def test_exit_waits_for_a_loop_writing_host_output_without_the_exit_sync():
 def test_auto_puts_a_persistent_kernel_on_stream_zero():
     sdfg = dace.SDFG("auto_persistent")
     sdfg.add_array("G", [8], dace.float64, storage=GLOBAL)
-    entry = add_kernel(sdfg.add_state("s"), "G", schedule=dace.ScheduleType.GPU_Persistent)
+    state = sdfg.add_state("s")
+    entry = add_kernel(state, "G", schedule=dace.ScheduleType.GPU_Persistent)
 
     schedule(sdfg)
 
-    assert entry.gpu_stream_id == 0
-    assert STREAM_CONNECTOR in entry.in_connectors
+    assert [str(e.data) for e in state.in_edges_by_connector(entry, STREAM_CONNECTOR)] == ["gpu_streams[0]"]
 
 
 def test_interleaved_gpu_host_gpu_state_waits_inside():

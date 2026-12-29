@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Sync placement of ``AutoGPUStreamScheduler`` after a host state that follows queued GPU work."""
+"""Sync placement of ``GPUStreamPipeline`` after a host state that follows queued GPU work."""
 
 import dace
 from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline

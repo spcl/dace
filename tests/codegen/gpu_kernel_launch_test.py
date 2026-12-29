@@ -9,6 +9,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 
 GLOBAL = dtypes.StorageType.GPU_Global
 IMPLEMENTATIONS = ("old", "new")
@@ -123,6 +124,19 @@ def test_a_data_dependent_thread_block_map_runs(implementation):
     "scope, launch", ((SyncScope.GRID, "LaunchCooperativeKernel"), (SyncScope.BLOCK, "LaunchKernel"))
 )
 def test_a_kernel_with_a_grid_barrier_launches_cooperatively(scope, launch):
+    _, device = generated(kernel_with_barrier(scope), "new")
+    assert re.search(rf"(cuda|hip){launch}\(", device), device
+
+
+# Reproducer (never remove): __restrict__ let the compiler move accesses of a written array across a warp barrier (third #2259 review, 3)
+@pytest.mark.parametrize("scope", (SyncScope.WARP, SyncScope.BLOCK))
+def test_an_array_that_other_threads_write_is_not_restricted(scope):
+    _, device = generated(kernel_with_barrier(scope), "new")
+    assert re.search(r"__global__ void[^\n]*\bint ?\* ?A\b", device), device
+
+
+def kernel_with_barrier(scope: SyncScope) -> dace.SDFG:
+    """A kernel that writes ``A`` after a barrier of ``scope``."""
     sdfg = dace.SDFG(f"barrier_{scope.name.lower()}")
     sdfg.add_array("A", [32], dace.int32, storage=GLOBAL)
     state = sdfg.add_state()
@@ -135,8 +149,34 @@ def test_a_kernel_with_a_grid_barrier_launches_cooperatively(scope, launch):
     state.add_nedge(entry, sync, dace.Memlet())
     state.add_nedge(sync, block, dace.Memlet())
     state.add_memlet_path(block_exit, exit_node, state.add_write("A"), src_conn="OUT_A", memlet=dace.Memlet("A[0:32]"))
-    _, device = generated(sdfg, "new")
-    assert re.search(rf"(cuda|hip){launch}\(", device), device
+    return sdfg
+
+
+# Reproducer (never remove): a copy that code generation added to an SDFG with a wired stream got no stream and no wait (third #2259 review, 5)
+def test_a_range_element_in_device_memory_is_read_after_the_stream_is_wired():
+    sdfg = count_up_to_element("wired_before", GLOBAL, "limit")
+    GPUStreamPipeline().apply_pass(sdfg, {})
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        host, _ = generated(sdfg, "new")
+    copy = host.index("cudaMemcpyDeviceToHost, __dace_current_stream)")
+    assert host.index("cudaStreamSynchronize(", copy) < host.rindex("__dace_runkernel_count_0"), host
+
+
+def test_gpu_work_added_after_the_stream_is_wired_is_refused():
+    sdfg = count_up_to_element("added_late", dtypes.StorageType.CPU_Heap, "limit")
+    GPUStreamPipeline().apply_pass(sdfg, {})
+    late = sdfg.add_state_after(sdfg.sink_nodes()[0], "late")
+    late.add_mapped_tasklet(
+        "late",
+        {"i": "0:64"},
+        {},
+        "o = 0",
+        {"o": dace.Memlet("A[i]")},
+        schedule=dtypes.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    with pytest.raises(ValueError, match="after its stream was wired"):
+        generated(sdfg, "new")
 
 
 # Reproducer (never remove): a tasklet of block 0 also ran in the first block of every other row (second #2259 review, 17)
@@ -181,3 +221,7 @@ if __name__ == "__main__":
         test_a_data_dependent_thread_block_map_runs(generator)
     test_a_kernel_with_a_grid_barrier_launches_cooperatively(SyncScope.GRID, "LaunchCooperativeKernel")
     test_a_kernel_with_a_grid_barrier_launches_cooperatively(SyncScope.BLOCK, "LaunchKernel")
+    for barrier in (SyncScope.WARP, SyncScope.BLOCK):
+        test_an_array_that_other_threads_write_is_not_restricted(barrier)
+    test_a_range_element_in_device_memory_is_read_after_the_stream_is_wired()
+    test_gpu_work_added_after_the_stream_is_wired_is_refused()

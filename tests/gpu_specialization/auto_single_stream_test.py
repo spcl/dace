@@ -6,6 +6,7 @@ import numpy as np
 import dace
 from dace.transformation.passes.gpu_specialization.drop_exit_stream_sync import DropExitStreamSync
 from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import STREAM_CONNECTOR
 from tests.gpu_specialization.host_wait_checker import HostWaitChecker
 from tests.utils import gpu_stream_sdfg, stream_syncs
 
@@ -62,9 +63,14 @@ def add_gpu_state(sdfg: dace.SDFG, label: str, array: str) -> dace.SDFGState:
     return state
 
 
-def stream_ids(sdfg: dace.SDFG) -> set[int]:
-    all_nodes = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Node)]
-    return {node.gpu_stream_id for node in all_nodes if node.gpu_stream_id is not None}
+def kernel_streams(sdfg: dace.SDFG) -> set[str]:
+    """The streams that the kernels of ``sdfg`` take."""
+    return {
+        str(edge.data)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
+        for edge in state.in_edges_by_connector(node, STREAM_CONNECTOR)
+    }
 
 
 def test_independent_host_work_in_a_nested_sdfg_does_not_wait():
@@ -72,7 +78,7 @@ def test_independent_host_work_in_a_nested_sdfg_does_not_wait():
     outer = mixed_host_gpu_sdfg()
     GPUStreamPipeline().apply_pass(outer, {})
     HostWaitChecker(outer)
-    assert stream_ids(outer) == {0}
+    assert kernel_streams(outer) == {"gpu_streams[0]"}
     ((level, wait),) = all_sync_states(outer)
     assert level is outer and outer.out_degree(wait) == 0
 
@@ -95,7 +101,7 @@ def test_gpu_states_around_a_state_with_host_work_do_not_wait():
         assert outer.out_edges(src)[0].dst is dst, f"no sync state between the GPU states {src} and {dst}"
         assert not stream_syncs(src), f"{src} waits for nothing: stream 0 orders {dst} after it"
     assert len(all_sync_states(outer)) == 1
-    assert stream_ids(outer) == {0}
+    assert kernel_streams(outer) == {"gpu_streams[0]"}
 
 
 # Stencil chains: many GPU maps writing GPU transients that later maps read. Every node runs on stream 0, with one
@@ -196,14 +202,7 @@ def test_drop_exit_stream_sync_removes_the_wait_of_a_gpu_resident_sink():
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     assert "LaunchKernel(" in code and "StreamSynchronize" not in code
-    streams = {
-        n.gpu_stream_id
-        for nsdfg in sdfg.all_sdfgs_recursive()
-        for s in nsdfg.states()
-        for n in s.nodes()
-        if n.gpu_stream_id is not None
-    }
-    assert streams == {0}, f"streams must still be wired for ordering, got {streams}"
+    assert kernel_streams(sdfg) == {"gpu_streams[0]"}, "the kernels must stay on the stream, which orders them"
 
 
 def test_drop_exit_stream_sync_keeps_the_wait_after_a_host_visible_output():

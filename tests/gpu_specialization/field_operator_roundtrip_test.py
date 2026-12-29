@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A ``__field_operator_testee`` SDFG (register scalars, a nested SDFG, ``GPU_Global`` transients, and two
 conditionals guarded by ``metrics_level >= 10``) compiles, round-trips through serialization after the GPU pipeline
-ran, compiles again and computes the right result: ``gpu_stream_id`` and the wiring must survive."""
+ran, compiles again and computes the right result: the wiring must survive."""
 
 import os
 import tempfile
@@ -118,7 +118,7 @@ def test_field_operator_roundtrip_and_run():
     """Mid-flight save/load: build -> compile (warms pipeline) -> save -> reload -> compile -> run."""
     sdfg = build_field_operator_sdfg()
 
-    # Compiling sets ``gpu_stream_id`` and wires ``gpu_streams``; both survive the round trip
+    # Compiling wires ``gpu_streams``, which survives the round trip
     sdfg.compile()
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -126,7 +126,7 @@ def test_field_operator_roundtrip_and_run():
         sdfg.save(path)
         reloaded = dace.SDFG.from_file(path)
 
-    # The reloaded SDFG compiles with its persisted stream assignments
+    # The reloaded SDFG compiles with its stream
     reloaded.compile()
 
     n, m = 16, 8

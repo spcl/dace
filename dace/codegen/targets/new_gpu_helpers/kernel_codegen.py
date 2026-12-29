@@ -19,7 +19,6 @@ from dace.codegen.targets.cuda import (
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import BARRIER_CALLS, calls_in_kernel
 
 
 def pool_release_states(top_sdfg: SDFG) -> dict[tuple[SDFG, str], SDFGState]:
@@ -80,7 +79,7 @@ def location_index_exprs(grid_dims, block_dims) -> list[tuple[str, str]]:
     """The ``Tasklet.location`` keys a GPU tasklet honors, with the flat index each one selects on."""
     return [
         ("gpu_thread", flat_thread_id(block_dims)),
-        ("gpu_warp", f"(({flat_thread_id(block_dims)}) / warpSize)"),
+        ("gpu_warp", f"(({flat_thread_id(block_dims)}) / {common.gpu_warp_size()})"),
         ("gpu_block", flat_block_id(grid_dims)),
     ]
 
@@ -186,11 +185,3 @@ def index_definitions(gpu_map: nodes.Map, axis: str, index_types: dict[str, dtyp
             index = f"({index} + {_topy(begin)})"
         result.append((param, index))
     return result
-
-
-def threads_communicate(state: SDFGState, kernel: nodes.MapEntry) -> bool:
-    """Whether threads of ``kernel`` wait for each other, or pass elements through a stream."""
-    return calls_in_kernel(state, kernel, BARRIER_CALLS) or any(
-        isinstance(node, nodes.AccessNode) and isinstance(node.desc(parent.sdfg), dt.Stream)
-        for node, parent in state.scope_subgraph(kernel).all_nodes_recursive()
-    )

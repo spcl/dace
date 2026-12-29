@@ -1,12 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Stream scheduling runs on the root SDFG only."""
+"""The stream is wired on the root SDFG only."""
 
 import pytest
 
 import dace
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
-    AutoGPUStreamScheduler,
-)
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 
 
 def test_apply_pass_rejects_non_root_sdfg():
@@ -14,7 +12,7 @@ def test_apply_pass_rejects_non_root_sdfg():
     inner = dace.SDFG("inner")
     inner._parent_sdfg = outer
     with pytest.raises(ValueError, match="root SDFG"):
-        AutoGPUStreamScheduler().apply_pass(inner, {})
+        GPUStreamWiring().apply_pass(inner, {})
 
 
 if __name__ == "__main__":

@@ -50,17 +50,10 @@ def test_pipeline_idempotent_on_simple_sdfg():
     assert is_stream_wiring_applied(sdfg), "first pass must mark wiring as applied"
     assert GPU_STREAM_ARRAY in sdfg.arrays
     sig_after_first = topology_signature(sdfg)
-    streams_after_first = {
-        id(n): n.gpu_stream_id for s in sdfg.states() for n in s.nodes() if n.gpu_stream_id is not None
-    }
 
     pipeline.apply_pass(sdfg, {})
 
     assert topology_signature(sdfg) == sig_after_first, "re-application must not mutate topology"
-    streams_after_second = {
-        id(n): n.gpu_stream_id for s in sdfg.states() for n in s.nodes() if n.gpu_stream_id is not None
-    }
-    assert streams_after_first == streams_after_second, "re-application must preserve assignments"
     # Defensive: still exactly one ``gpu_streams`` array.
     assert sum(1 for k in sdfg.arrays if k == GPU_STREAM_ARRAY) == 1
 

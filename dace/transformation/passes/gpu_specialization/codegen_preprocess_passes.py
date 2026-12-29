@@ -218,8 +218,8 @@ class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
         for state, node in targets:
             warnings.warn(
                 f'Callback "{node.label}" accesses GPU memory but is not stream-aware, so a full device '
-                'synchronization is emitted after it. Add a "dace.current_stream" argument to the callback '
-                "and use it (e.g. cupy ExternalStream) to keep the work asynchronous.",
+                "synchronization is emitted after it. To keep the work asynchronous, run it on the stream "
+                "__dace_current_stream, which the code of a C++ tasklet can name.",
                 UserWarning,
             )
             insert_sync_after(state, node, "gpu_callback_device_synchronization", SyncScope.DEVICE)

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Sync counts of :class:`AutoGPUStreamScheduler` on small host/GPU programs, checked against numpy."""
+"""Sync counts of :class:`InsertHostWaits` on small host/GPU programs, checked against numpy."""
 
 import numpy as np
 import pytest

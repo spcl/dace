@@ -28,18 +28,6 @@ def is_stream_wiring_applied(sdfg: SDFG) -> bool:
     return GPU_STREAM_ARRAY in sdfg.arrays
 
 
-def enclosing_host_scopes(state: SDFGState, node: nodes.Node) -> list[nodes.EntryNode]:
-    """Outermost-first chain of the non-GPU-kernel scopes enclosing ``node`` in ``state``."""
-    scope = state.scope_dict()
-    chain = []
-    entry = scope[node]
-    while entry is not None:
-        if not (isinstance(entry, nodes.MapEntry) and entry.map.schedule in dtypes.GPU_KERNEL_SCHEDULES):
-            chain.append(entry)
-        entry = scope[entry]
-    return chain[::-1]
-
-
 def enclosing_map_chain(state: SDFGState, node: nodes.Node, schedule: dtypes.ScheduleType) -> list[nodes.MapEntry]:
     """Outermost-first chain of the ``schedule`` maps enclosing ``node`` in ``state``."""
     scope = state.scope_dict()
@@ -150,52 +138,9 @@ def is_already_lowered_gpu_runtime_call(node) -> bool:
     return isinstance(node, nodes.Tasklet) and (has_stream_connector(node) or STREAM_CONNECTOR in node.code.as_string)
 
 
-def is_gpu_relevant_node(node, sdfg: SDFG, state: SDFGState) -> bool:
-    """Nodes implying the enclosing component involves GPU work: the stream consumers plus the
-    AccessNodes of ``GPU_Global`` arrays."""
-    if is_gpu_stream_consumer(node, sdfg, state):
-        return True
-    if isinstance(node, nodes.AccessNode):
-        return sdfg.arrays[node.data].storage == dtypes.StorageType.GPU_Global
-    return False
-
-
 def has_stream_connector(node) -> bool:
     """Whether ``node`` carries an in-connector typed ``gpuStream_t``, whatever its name."""
     return dtypes.gpuStream_t in node.in_connectors.values()
-
-
-def find_inner_gpu_consumers(sdfg: SDFG):
-    """Yield ``(node, sdfg, state)`` for every GPU stream consumer in ``sdfg`` and its nested SDFGs."""
-    for nsdfg in sdfg.all_sdfgs_recursive():
-        for state in nsdfg.states():
-            for node in state.nodes():
-                if is_gpu_stream_consumer(node, nsdfg, state):
-                    yield node, nsdfg, state
-
-
-def persisted_stream_assignments(sdfg: SDFG) -> dict[nodes.Node, int]:
-    """Every ``Node.gpu_stream_id`` set across the hierarchy; the per-node property is the durable record."""
-    return {
-        n: n.gpu_stream_id
-        for n, _ in sdfg.all_nodes_recursive()
-        if isinstance(n, nodes.Node) and n.gpu_stream_id is not None
-    }
-
-
-#: What the C++ code of a tasklet calls to make the blocks of a grid, or the threads of a block, wait for each other
-GRID_BARRIER_CALLS = ("this_grid().sync",)
-BARRIER_CALLS = ("__syncthreads", *GRID_BARRIER_CALLS)
-
-
-def calls_in_kernel(state: SDFGState, kernel: nodes.MapEntry, calls: tuple[str, ...]) -> bool:
-    """Whether a C++ tasklet of ``kernel`` contains one of ``calls``."""
-    return any(
-        isinstance(node, nodes.Tasklet)
-        and node.language == dtypes.Language.CPP
-        and any(call in node.code.as_string for call in calls)
-        for node, _ in state.scope_subgraph(kernel).all_nodes_recursive()
-    )
 
 
 def insert_sync_after(state: SDFGState, node: nodes.Node, label: str, scope: SyncScope) -> None:

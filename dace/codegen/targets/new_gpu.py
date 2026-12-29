@@ -20,10 +20,6 @@ from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
 from dace.codegen.targets.cuda import _DYNAMIC_SHARED_MEMORY_SYMBOL, CUDACodeGen
 from dace.codegen.targets.gpu_data_streams import allocate_data_stream, deallocate_data_stream, mark_device_queues
-from dace.codegen.targets.new_gpu_helpers.gpu_utils import (
-    assigned_stream_expr,
-    num_gpu_streams,
-)
 from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
     dynamic_map_input_args,
     dynamic_shared_memory_request,
@@ -33,7 +29,6 @@ from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
     pool_release_states,
     pooled_transients,
     reset_shared_code,
-    threads_communicate,
 )
 from dace.codegen.targets.new_gpu_helpers.scope_strategies import (
     KernelScopeGenerator,
@@ -43,6 +38,7 @@ from dace.codegen.targets.new_gpu_helpers.scope_strategies import (
 )
 from dace.config import Config
 from dace.frontend import operations
+from dace.libraries.standard.environments.cuda import CooperativeLaunch
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg import utils as sdutil
@@ -52,7 +48,6 @@ from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation import gpu_helpers
 from dace.transformation.passes import gpu_shared_memory
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GRID_BARRIER_CALLS, calls_in_kernel
 from dace.transformation.passes.gpu_specialization.insert_block_barriers import InsertBlockBarriers
 
 if TYPE_CHECKING:
@@ -68,6 +63,9 @@ NEW_GPU_SCHEDULES = [
 
 #: GPU schedules this code generator refuses
 UNSUPPORTED_GPU_SCHEDULES = [schedule for schedule in dtypes.GPU_SCHEDULES if schedule not in NEW_GPU_SCHEDULES]
+
+#: The one stream that runs all GPU work of a program
+GPU_STREAM = common.gpu_stream_expr(0)
 
 #: The stream parameter of a kernel wrapper
 KERNEL_STREAM_ARG = "gpu_stream"
@@ -127,7 +125,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
                 self._dispatcher.register_copy_dispatcher(other_storage, storage, None, self)
 
         self._current_kernel_spec: KernelSpec | None = None
-        self._num_gpu_streams: int = 0
         self._kernel_arglists: dict[nodes.MapEntry, dict[str, dt.Data]] = {}
 
     def preprocess(self, sdfg: SDFG):
@@ -166,9 +163,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
         # Library-node expansion adds new nested SDFGs with new cfg_ids; re-seed
         # the framecode's symbol/constant cache so lookups succeed for them.
         self._frame.resolve_symbols_and_constants(sdfg)
-
-        # Streams are read off ``Node.gpu_stream_id``, so a deserialized SDFG needs no re-scheduling.
-        self._num_gpu_streams = num_gpu_streams(sdfg)
 
         InsertBlockBarriers().apply_pass(sdfg, {})
         # Its barriers come after the pipeline expanded the library nodes
@@ -569,10 +563,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
                 if isinstance(data_descriptor, dt.Array) and data_descriptor.start_offset != 0:
                     ptrname = f"({ptrname} - {sym2cpp(data_descriptor.start_offset)})"
 
-                user = next(node for node in state.data_nodes() if node.data == name)
-                callsite_stream.write(
-                    f"DACE_GPU_CHECK({backend}FreeAsync({ptrname}, {assigned_stream_expr(user)}));\n", pool_sdfg
-                )
+                callsite_stream.write(f"DACE_GPU_CHECK({backend}FreeAsync({ptrname}, {GPU_STREAM}));\n", pool_sdfg)
 
         for instr in self._frame._dispatcher.instrumentation.values():
             if instr is not None:
@@ -610,13 +601,11 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
     def generate_nsdfg_header(self, sdfg, cfg, state, state_id, node, memlet_references, sdfg_label):
         # As the kernel's own parameters: another thread may write global memory that this function reads
-        may_alias = ()
-        if self._in_device_code and self._current_kernel_spec.threads_communicate:
-            may_alias = OrderedSet(
-                name
-                for name, desc in node.sdfg.arrays.items()
-                if desc.storage not in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register)
-            )
+        may_alias = OrderedSet(
+            name
+            for name, desc in node.sdfg.arrays.items()
+            if desc.storage not in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register)
+        )
         return "DACE_DFI " + self._cpu_codegen.generate_nsdfg_header(
             sdfg,
             cfg,
@@ -846,9 +835,8 @@ class NewGPUCodeGen(TargetCodeGenerator):
         arrsize_malloc = f"{sym2cpp(nodedesc.total_size)} * sizeof({nodedesc.dtype.ctype})"
 
         if nodedesc.pool:
-            gpu_stream = assigned_stream_expr(node)
             allocation_stream.write(
-                f"DACE_GPU_CHECK({self.backend}MallocAsync((void**)&{dataname}, {arrsize_malloc}, {gpu_stream}));\n",
+                f"DACE_GPU_CHECK({self.backend}MallocAsync((void**)&{dataname}, {arrsize_malloc}, {GPU_STREAM}));\n",
                 cfg,
                 state_id,
                 node,
@@ -861,8 +849,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
         if node.setzero:
             # On the stream of the kernels: the default stream does not order it before them
             allocation_stream.write(
-                f"DACE_GPU_CHECK({self.backend}MemsetAsync({dataname}, 0, {arrsize_malloc}, "
-                f"{assigned_stream_expr(node)}));\n",
+                f"DACE_GPU_CHECK({self.backend}MemsetAsync({dataname}, 0, {arrsize_malloc}, {GPU_STREAM}));\n",
                 cfg,
                 state_id,
                 node,
@@ -963,9 +950,8 @@ class NewGPUCodeGen(TargetCodeGenerator):
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if nodedesc.pool:
                 if (sdfg, node.data) not in self.pool_release:  # generate_state frees the others
-                    gpu_stream = assigned_stream_expr(node)
                     callsite_stream.write(
-                        f"DACE_GPU_CHECK({self.backend}FreeAsync({dataname}, {gpu_stream}));\n", cfg, state_id, node
+                        f"DACE_GPU_CHECK({self.backend}FreeAsync({dataname}, {GPU_STREAM}));\n", cfg, state_id, node
                     )
             else:
                 callsite_stream.write(f"DACE_GPU_CHECK({self.backend}Free({dataname}));\n", cfg, state_id, node)
@@ -981,9 +967,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
     def get_generated_codeobjects(self):
         has_pool = any(pooled_transients(nested) for nested in self._global_sdfg.all_sdfgs_recursive())
-        self._codeobject.code = CUDACodeGen.runtime_code(
-            self, self.target_name, has_pool, self._num_gpu_streams, nevents=0
-        )
+        self._codeobject.code = CUDACodeGen.runtime_code(self, self.target_name, has_pool, nstreams=1, nevents=0)
         return [self._codeobject]
 
     @staticmethod
@@ -1044,10 +1028,6 @@ class KernelSpec:
         }
         self.kernel_constants: set[str] = (kernel_const_data | kernel_const_symbols) - written_pointers
 
-        #: Whether a thread of the kernel may read what another one wrote. ``__restrict__`` promises that nothing else
-        #: modifies the data, which would let the compiler read it before the threads synchronize.
-        self.threads_communicate: bool = threads_communicate(kernel_parent_state, kernel_map_entry)
-
         restore_in_device_code = cudaCodeGen._in_device_code
 
         # Device-side pointer names: ptr() resolves persistent arrays into __state in device code
@@ -1063,7 +1043,8 @@ class KernelSpec:
             argument = VariableType.of_argument(data)
             if name in self.kernel_constants:
                 argument = replace(argument, read_only=True)
-            elif self.threads_communicate and isinstance(data, dt.Array):
+            elif isinstance(data, dt.Array):
+                # Another thread may write it. ``__restrict__`` would let the compiler read it before a barrier.
                 argument = replace(argument, restrict=False)
             args_typed.append(argument.declare(arg_name))
         self.args_typed: list[str] = args_typed
@@ -1107,7 +1088,10 @@ class KernelSpec:
         )
         self.grid_dims, self.block_dims = dimensions.grid_size, dimensions.block_size
         #: Whether the blocks of the grid wait for each other. Then the device must hold all of them.
-        self.synchronizes_grid: bool = calls_in_kernel(kernel_parent_state, kernel_map_entry, GRID_BARRIER_CALLS)
+        self.synchronizes_grid: bool = any(
+            isinstance(node, nodes.Tasklet) and CooperativeLaunch.full_class_path() in node.environments
+            for node, _ in kernel_parent_state.scope_subgraph(kernel_map_entry).all_nodes_recursive()
+        )
         self.index_types: dict[str, dtypes.typeclass] = common.gpu_map_index_types(
             sdfg, kernel_parent_state, kernel_map_entry
         )

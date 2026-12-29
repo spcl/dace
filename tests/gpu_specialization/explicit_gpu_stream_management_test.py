@@ -120,16 +120,16 @@ def test_three_kernels_dependent_and_independent():
 
 
 def stream_layout(sdfg: dace.SDFG) -> list[tuple[str, str, str]]:
-    """Every node of ``sdfg`` with its state and stream id."""
+    """Every node of ``sdfg`` with its state and the stream it takes."""
     return sorted(
-        (state.label, str(node), str(node.gpu_stream_id))
+        (state.label, str(node), str([str(edge.data) for edge in state.in_edges_by_connector(node, STREAM_CONNECTOR)]))
         for node, state in sdfg.all_nodes_recursive()
         if isinstance(node, dace.nodes.Node)
     )
 
 
 def test_rerun_after_sync_expansion_keeps_streams_and_syncs():
-    """The pipeline on a wired SDFG whose syncs are expanded adds no sync, state or stream id."""
+    """The pipeline on a wired SDFG whose syncs are expanded adds no sync, state or stream."""
 
     @dace.program
     def two_copies(A: dace.uint32[128], B: dace.uint32[128], C: dace.uint32[128], D: dace.uint32[128]):
@@ -427,8 +427,7 @@ def test_kernel_gets_a_stream_and_a_wait(schedule, storage):
 
     gpu_stream_pipeline.apply_pass(sdfg, {})
 
-    assert entry.gpu_stream_id == 0
-    assert STREAM_CONNECTOR in entry.in_connectors
+    assert [str(e.data) for e in state.in_edges_by_connector(entry, STREAM_CONNECTOR)] == ["gpu_streams[0]"]
     waits = stream_waits(sdfg)
     assert len(waits) == 1
     assert synced_streams(*waits[0]) == [0]
