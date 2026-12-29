@@ -205,14 +205,15 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
         if itervar in sdfg.symbols:
             sdfg.remove_symbol(itervar)
 
-        # Add missing data/symbols
+        # Add missing data/symbols, among them the iterators of the loops around this one
+        visible = body.symbols_defined_at_state()
         for s in nsdfg.sdfg.free_symbols:
             if s in nsdfg.symbol_mapping:
                 continue
-            if s in sdfg.symbols:
+            if s in visible:
                 nsdfg.symbol_mapping[s] = s
                 if s not in nsdfg.sdfg.symbols:
-                    nsdfg.sdfg.add_symbol(s, sdfg.symbols[s])
+                    nsdfg.sdfg.add_symbol(s, visible[s])
             elif s in sdfg.arrays:
                 desc = sdfg.arrays[s]
                 access = body.add_access(s)

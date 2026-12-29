@@ -388,7 +388,30 @@ def test_more_than_a_map_4():
     assert count == 0
 
 
+# Reproducer (never remove): "Free symbol t is neither a symbol nor data" (polybench adi with auto-optimization)
+def test_loop_range_reads_an_outer_iterator():
+    @dace.program
+    def triangle(A: dace.float64[4, 6]):
+        for t in range(3):
+            for i in range(t + 1, 6):
+                for j in dace.map[0:4]:
+                    A[j, i] = A[j, i - 1] + 1
+
+    sdfg = triangle.to_sdfg(simplify=True)
+    assert sdfg.apply_transformations(MoveLoopIntoMap) == 1
+    sdfg.validate()
+
+    result = np.random.default_rng(0).random((4, 6))
+    expected = result.copy()
+    for t in range(3):
+        for i in range(t + 1, 6):
+            expected[:, i] = expected[:, i - 1] + 1
+    sdfg(A=result)
+    assert np.array_equal(result, expected)
+
+
 if __name__ == "__main__":
+    test_loop_range_reads_an_outer_iterator()
     test_forward_loops_semantic_eq()
     test_backward_loops_semantic_eq()
     test_multiple_edges()
