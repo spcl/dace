@@ -217,6 +217,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
             code,
             side_effects=True,
         )
+        tasklet.callback_reason = node.reason  # Not serialized, for tests/callback_report.py
         in_memlets = {f"__in_{c}": Memlet.from_array(c, containers[c]) for c in node.read_containers}
         in_memlets["__istate"] = Memlet(data=PYTHON_STATE, subset="0")
         out_memlets = {f"__out_{c}": Memlet.from_array(c, containers[c]) for c in written}

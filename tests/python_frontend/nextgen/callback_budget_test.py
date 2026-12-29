@@ -16,9 +16,9 @@ import numpy as np
 import pytest
 
 import dace
-from dace import dtypes, nodes
 from dace.config import set_temporary
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+from tests.callback_report import generated_callbacks
 
 N = dace.symbol("N")
 
@@ -28,12 +28,7 @@ WORK = (ast.Call, ast.BinOp, ast.BoolOp, ast.Compare, ast.IfExp, ast.For, ast.Wh
 
 def count_callbacks(sdfg: dace.SDFG) -> int:
     """Counts the tasklets that call into the Python interpreter."""
-    result = 0
-    for node, state in sdfg.all_nodes_recursive():
-        if isinstance(node, nodes.Tasklet):
-            names = {syntax.id for syntax in ast.walk(ast.parse(node.code.as_string)) if isinstance(syntax, ast.Name)}
-            result += any(isinstance(state.sdfg.symbols.get(name), dtypes.callback) for name in names)
-    return result
+    return len(generated_callbacks(sdfg))
 
 
 def callback_work(tree: tn.ScheduleTreeRoot) -> int:

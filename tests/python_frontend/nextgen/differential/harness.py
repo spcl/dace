@@ -192,6 +192,7 @@ def run_probe(name, nextgen=True):
         c = re.search(r'code: (.*)', m)
         reasons.append('[%s] %s | %s' % (r.group(1) if r else '?', (r.group(2) if r else '')[:90], (c.group(1) if c else '')[:70]))
     res['callback_reasons'] = reasons
+    res['interpreted'] = any('Python interpreter runs the entire program' in ' '.join(str(x.message).split()) for x in w)
     res['other_warnings'] = sorted({' '.join(str(x.message).split())[:160] for x in w if 'creating callback' not in str(x.message)})[:5]
 
     problems = []
