@@ -416,7 +416,7 @@ class SymbolAccessSets(ppl.ControlFlowRegionPass):
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         # If anything was modified, reapply
-        return modified & ppl.Modifies.States | ppl.Modifies.Edges | ppl.Modifies.Symbols | ppl.Modifies.Nodes
+        return modified & (ppl.Modifies.States | ppl.Modifies.Edges | ppl.Modifies.Symbols | ppl.Modifies.Nodes)
 
     def apply(
         self, region: ControlFlowRegion, _
@@ -565,8 +565,8 @@ class FindSingleUseData(ppl.Pass):
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        # If anything was modified, reapply
-        return modified & ppl.Modifies.AccessNodes & ppl.Modifies.CFG
+        # Data is counted by its access nodes and its uses on inter-state edges and in control flow conditions
+        return modified & (ppl.Modifies.AccessNodes | ppl.Modifies.CFG)
 
     def apply_pass(self, sdfg: SDFG, _) -> dict[SDFG, OrderedSet[str]]:
         """
@@ -671,7 +671,7 @@ class SymbolWriteScopes(ppl.ControlFlowRegionPass):
         return ppl.Modifies.Nothing
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return modified & ppl.Modifies.Symbols | ppl.Modifies.CFG | ppl.Modifies.Edges | ppl.Modifies.Nodes
+        return modified & (ppl.Modifies.Symbols | ppl.Modifies.CFG | ppl.Modifies.Edges | ppl.Modifies.Nodes)
 
     def depends_on(self):
         return [SymbolAccessSets, ControlFlowBlockReachability]

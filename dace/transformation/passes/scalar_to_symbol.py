@@ -135,7 +135,7 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
             continue
         if desc.total_size != 1:
             continue
-        if desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+        if desc.lifetime.outlives_call:
             continue
         candidates.add(aname)
 
@@ -730,6 +730,10 @@ class ScalarToSymbolPromotion(passes.Pass):
 
     def modifies(self) -> passes.Modifies:
         return passes.Modifies.Descriptors | passes.Modifies.Symbols | passes.Modifies.Nodes | passes.Modifies.Edges
+
+    def should_reapply(self, modified: passes.Modifies) -> bool:
+        # Promotion depends on descriptors, dataflow, and all inter-state edges
+        return modified != passes.Modifies.Nothing
 
     def apply_pass(self, sdfg: SDFG, _: dict[Any, Any]) -> set[str]:
         """
