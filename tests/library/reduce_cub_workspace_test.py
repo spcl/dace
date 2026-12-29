@@ -9,6 +9,7 @@ as it found it -- on fresh device memory, a clean array of zeros with no error r
 These assert on emitted code, so they need a CUDA toolchain for neither compilation nor a run.
 """
 
+import contextlib
 import os
 import re
 
@@ -17,6 +18,9 @@ import pytest
 
 import dace
 import dace.libraries.standard as std
+from dace.codegen import common
+from dace.codegen.compiler import _get_or_eval
+from dace.libraries.standard.environments.cuda import CUDA
 
 # (shape, reduced axes, output shape) for the two CUB entry points the expansion can reach:
 # a trailing-axes reduction lowers to DeviceSegmentedReduce, an all-axes one to DeviceReduce.
@@ -43,7 +47,7 @@ def generated_code_for(in_shape, axes, out_shape) -> str:
     rednode.implementation = "CUDA (device)"
 
     generated = sdfg.generate_code()
-    assert any(code.language == "cu" for code in generated), "the reduction did not lower to a CUDA file"
+    assert any(code.title == "CUDA" for code in generated), "the reduction did not lower to a GPU file"
     return "\n".join(code.clean_code for code in generated)
 
 
@@ -123,10 +127,42 @@ def test_the_recorded_error_is_the_first_one():
     )
 
 
+@contextlib.contextmanager
+def gpu_backend(name: str):
+    """Selects the GPU backend, which ``get_gpu_backend`` caches."""
+    common.get_gpu_backend.cache_clear()
+    try:
+        with dace.config.set_temporary("compiler", "cuda", "backend", value=name):
+            yield
+    finally:
+        common.get_gpu_backend.cache_clear()
+
+
+# Reproducer (never remove): the CUB reduction spelled CUDA names under HIP and did not compile (#2259)
+@pytest.mark.parametrize("in_shape,axes,out_shape", CUB_CASES)
+def test_the_reduction_uses_hipcub_on_the_hip_backend(in_shape, axes, out_shape):
+    with gpu_backend("hip"):
+        code = generated_code_for(in_shape, axes, out_shape)
+    assert re.search(r"\bhipcub::Device\w*Reduce::", code), "no hipCUB call was emitted"
+    cuda_names = re.findall(r"(?<![\w:])cub::\w+|\bcuda(?:Malloc|Free|Error_t|Stream_t)\b", code)
+    assert not cuda_names, f"CUDA names in HIP code: {sorted(set(cuda_names))}"
+
+
+# Reproducer (never remove): HIP builds asked CMake for the CUDA package (#2259)
+def test_the_cub_environment_needs_the_cuda_package_only_on_the_cuda_backend():
+    packages = {}
+    for backend in ("cuda", "hip"):
+        with gpu_backend(backend):
+            packages[backend] = _get_or_eval(CUDA.cmake_packages)
+    assert packages == {"cuda": ["CUDA"], "hip": []}
+
+
 if __name__ == "__main__":
     for shape, ax, out in CUB_CASES:
         test_the_cub_workspace_size_query_is_checked(shape, ax, out)
         test_the_cub_workspace_is_never_allocated_zero_bytes_and_is_checked(shape, ax, out)
         test_the_reduction_itself_reports_its_status(shape, ax, out)
+        test_the_reduction_uses_hipcub_on_the_hip_backend(shape, ax, out)
+    test_the_cub_environment_needs_the_cuda_package_only_on_the_cuda_backend()
     test_the_check_macro_evaluates_its_argument_once()
     test_the_recorded_error_is_the_first_one()

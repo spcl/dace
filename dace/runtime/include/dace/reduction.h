@@ -1,4 +1,4 @@
-// Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 #ifndef __DACE_REDUCTION_H
 #define __DACE_REDUCTION_H
 
@@ -25,6 +25,16 @@
 #include "../../../external/cub/cub/iterator/counting_input_iterator.cuh"
 #include "../../../external/cub/cub/iterator/transform_input_iterator.cuh"
 #endif
+#endif
+
+#ifdef __HIPCC__
+// hipCUB is a package of its own, needed only by programs with a ``CUDA (device)`` reduction
+#if __has_include(<hipcub/hipcub.hpp>)
+#include <hipcub/hipcub.hpp>
+#endif
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/iterator/transform_iterator.h>
+#define DACE_THRUST_ITERATORS
 #endif
 
 #if defined(__CUDACC__) && !defined(__HIPCC__)
@@ -749,7 +759,7 @@ namespace dace {
 #endif
     };
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)
     struct StridedIteratorHelper {
         explicit StridedIteratorHelper(size_t stride) : stride(stride) {}
         size_t stride;
