@@ -980,6 +980,132 @@ def test_callback_result_of_declared_type(program, fits, others):
             program(np.ones(6))
 
 
+# WP6 with the other packages: what runs while a program is parsed, and names of imports
+
+CALLS = []
+SCALES = [5.0]
+
+
+def record(value):
+    CALLS.append(value)
+    return float(value) + len(CALLS)
+
+
+class _Box:
+    def items(self):
+        return [record(1.0), 2.0]
+
+
+def make_box():
+    CALLS.append("box")
+    return _Box()
+
+
+def make_function(factor):
+    CALLS.append(factor)
+    return lambda value: value * factor
+
+
+def nested_calls_with_literals(A):
+    return A + record(record(3.0))
+
+
+def literal_in_index(A):
+    return A * [1.0, 2.0, 3.0][int(record(0.0)) - 1]
+
+
+def literal_in_condition(A):
+    if record(1.0) > 1.5:
+        A += 1
+    return A * (2.0 if record(1.0) > 5 else 3.0)
+
+
+def loop_over_result_of_call(A):
+    for value in make_box().items():
+        A += value
+    return A
+
+
+def result_of_call_is_called(A):
+    return make_function(2.0)(A)
+
+
+def unrolled_loop_with_unknown_values(A):
+    """The element of the array depends on data, and the type of the value is not known."""
+    for i, value in zip(range(3), [record(1.0), record(2.0)]):
+        A[i] += value
+    return A
+
+
+def total_of_calls() -> dace.float64:
+    return float(sum(each for each in CALLS))
+
+
+def result_of_unknown_type_in_array(A):
+    """The list can change in the program, so that the type of its elements is not known."""
+    record(A[0])
+    A[1] = total_of_calls()
+    return A
+
+
+def default_list(A, values=[1, 2, 3]):
+    for value in values:
+        A += value
+    return A * len(values)
+
+
+def default_tuple_is_assigned(A, values=(1, 2)):
+    if A[0] > 0:
+        values = (3, 4)
+    return A * values[0] + values[1]
+
+
+def parameter_is_imported(A, module=None):
+    if A[0] > 0:
+        import math as module
+    return 0.0 if module is None else 1.0
+
+
+def nested_function_imports_name_of_global(A):
+    def scale():
+        from math import tau as SCALES
+
+        return SCALES
+
+    return A * scale() + SCALES[0]
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        nested_calls_with_literals,
+        literal_in_index,
+        literal_in_condition,
+        loop_over_result_of_call,
+        result_of_call_is_called,
+        unrolled_loop_with_unknown_values,
+        result_of_unknown_type_in_array,
+        default_list,
+        default_tuple_is_assigned,
+        parameter_is_imported,
+        nested_function_imports_name_of_global,
+    ],
+    ids=lambda function: function.__name__,
+)
+def test_calls_run_only_when_the_program_runs(function):
+    """Compares results, arguments and the order of all calls with CPython. The second call uses the cached program."""
+    program = dace.program(function)
+    expected_argument, argument = np.arange(1.0, 4.0), np.arange(1.0, 4.0)
+    for _ in range(2):
+        CALLS.clear()
+        expected, expected_calls = np.copy(function(expected_argument)), list(CALLS)
+        CALLS.clear()
+        result = np.copy(program(argument))
+        np.testing.assert_allclose(np.squeeze(result), expected)
+        np.testing.assert_allclose(argument, expected_argument)
+        assert CALLS == expected_calls
+
+
 if __name__ == "__main__":
     for each in PROGRAMS:
         test_program(*each.values)

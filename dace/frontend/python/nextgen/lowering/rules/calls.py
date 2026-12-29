@@ -734,6 +734,7 @@ def _parse_callee(
         **preprocessing.next_frontend_options(),
         local_names=local_names,
         rebound_values=callee.rebound_values,
+        constant_names=(*callee.argnames, *([] if callee.objname is None else [callee.objname])),
     )
 
     program_ast = parsed_ast.preprocessed_ast
@@ -1004,6 +1005,13 @@ def _bind_call_results(target: ast.expr | None, returned: list[str], statement: 
     if isinstance(target, ast.Subscript) and len(returned) == 1:
         target_access = resolve_access(target, state)
         source_access = DataAccess.whole(returned[0], state.context.containers[returned[0]])
+        is_object = isinstance(source_access.descriptor.dtype, dtypes.pyobject)
+        if is_object and target_access is not None and not isinstance(target_access.descriptor.dtype, dtypes.pyobject):
+            raise state.context.unsupported(
+                "The type of the result is not known, so that only Python can convert it",
+                statement,
+                "pyobject-propagation",
+            )
         if target_access is not None:
             if overlap.may_overlap(source_access, target_access, state):
                 source_access = overlap.copy_to_temporary(source_access, state)

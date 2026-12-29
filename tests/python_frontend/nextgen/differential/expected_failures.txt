@@ -39,21 +39,15 @@ scalar_extraction_types                              rejected     WP11
 zero_dim_and_numpy_scalars                           wrong        WP10
 
 # probes_callbacks
-global_function_rebound_between_calls                wrong        WP6
 
 # probes_reviewers
-attribute_set_by_callee                              wrong        WP6
 boolean_mask_keeps_rank                              wrong        WP10
-folded_global_list_between_calls                     wrong        WP6
 positional_ufunc_output                              wrong        WP10
 runtime_slice_bounds_clamp                           wrong        WP10
 scatter_duplicates_last_wins                         flaky        WP10
 symbolic_broadcast_size_one                          wrong        WP10
 
 # probes_findings
-architecture_f7_option_changed_between_calls         wrong        WP6
-canonical_pipeline_f10_generator_header_call         wrong        WP6
-conditional_import_alias_reviewer                    wrong        WP6
 lowering_core_f3_positional_out                      wrong        WP10
 lowering_core_f4_slice_clamp                         flaky        WP10
 lowering_mechanisms_f5_mask_rank                     wrong        WP10
@@ -63,9 +57,6 @@ semantics_f8_callback_return_hint                    rejected     none  # docume
 tests_f1_array_shift                                 wrong        WP13
 tests_f1_stream_shift                                crash        WP13
 tests_f7_recursive_program                           rejected     WP4
-toplevel_frontend_f2_pandas_callback                 rejected     WP6
-toplevel_frontend_f3_local_import_value              wrong        WP6
-toplevel_frontend_f7_rebound_array_attribute         rejected     WP6,WP4
 toplevel_frontend_f9_slice_object_classic            wrong        WP13
 
 # probes_split_python

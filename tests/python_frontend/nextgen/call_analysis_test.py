@@ -118,7 +118,7 @@ def uses_local_class():
         return 1
 
 
-def index_into_new_list(order):
+def index_into_new_list(order: "tuple[int, ...]"):
     result = [0] * len(order)
     for i, index in enumerate(np.argsort(order)):
         result[index] = i

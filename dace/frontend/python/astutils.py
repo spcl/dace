@@ -224,6 +224,10 @@ def rname(node):
     if isinstance(node, ast.Call):  # form @dace.attr(...)
         if isinstance(node.func, ast.Name):
             return node.func.id
+        if isinstance(node.func, ast.Constant) and hasattr(node.func, "qualname"):  # Inserted by preprocessing
+            return node.func.qualname
+        if isinstance(node.func, (ast.Call, ast.Subscript)):  # form f(...)(...)
+            return rname(node.func)
         if not isinstance(node.func, ast.Attribute):
             raise TypeError(f"Unexpected call expression type {type(node.func).__name__}: {unparse(node.func)}")
         name = node.func.attr

@@ -23,6 +23,7 @@ from dace.sdfg.state import (
     ContinueBlock,
     ControlFlowBlock,
     FunctionCallRegion,
+    LoopRegion,
     ReturnBlock,
     SDFGState,
 )
@@ -118,6 +119,10 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
         call = nodes.NestedSDFG(
             inner.label, inner, dict.fromkeys(inputs), dict.fromkeys(outputs), symbol_mapping=symbol_mapping
         )
+        call.no_inline = _returns_from_loop(inner)
+        if call.no_inline:
+            # Its order in a state would need empty memlets between containers, which scalar promotion does not support
+            self._start_new_state(sdfg)
         self._add_code_node(
             call,
             {p: Memlet.from_array(c, containers[c]) for p, c in inputs.items()},
@@ -553,6 +558,21 @@ def _end_of_chain(block: ControlFlowBlock, created: set[SDFGState]) -> ControlFl
         if len(successors) != 1:
             return block
         block = successors[0]
+
+
+def _returns_from_loop(sdfg: SDFG) -> bool:
+    """
+    Whether an SDFG has a return in a loop, for example after an exception. Inlining would replace the loop by states with
+    several exits, in which simplification could merge the last state of the body with the first one of the loop.
+    """
+    for block in sdfg.all_control_flow_blocks():
+        if isinstance(block, ReturnBlock):
+            region = block.parent_graph
+            while region is not None and region is not sdfg:
+                if isinstance(region, LoopRegion):
+                    return True
+                region = region.parent_graph
+    return False
 
 
 def _bind_descriptor_symbols(declared: data.Data, actual: data.Data, symbol_mapping: dict[str, Any]) -> None:

@@ -872,6 +872,10 @@ def lower_indirect_write(
 
     code, operands = substitute_data_operands(value, state, connector_prefix="__val")
     for connector, operand in operands:
+        if isinstance(operand.descriptor.dtype, dtypes.pyobject):
+            raise state.context.unsupported(
+                f'The type of "{state.context.describe_expression(value)}" is not known', statement, "pyobject-propagation"
+            )
         in_memlets[connector] = Memlet(data=operand.container, subset=operand.subset)
 
     # The subset covers all elements that the index may refer to, but only one of them is written. Without an explicit

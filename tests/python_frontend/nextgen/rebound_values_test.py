@@ -12,7 +12,6 @@ import pytest
 
 import dace
 from dace.frontend.python.call_analysis import ReboundValue
-from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.rebound_values import ValueGuard
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -300,7 +299,7 @@ def test_nested_program_before_and_after_update(name):
 
 
 class Rebinds:
-    """Methods that replace something other than a number, which their program uses afterwards."""
+    """Methods that replace something other than a number, which some of the programs use afterwards."""
 
     def __init__(self):
         self.array = np.ones(4)
@@ -369,9 +368,14 @@ class Rebinds:
     "name",
     ["array_attribute", "array_in_loop", "text", "list_contents", "item_with_runtime_index"],
 )
-def test_replaced_values_are_errors(name):
-    with pytest.raises(DaceSyntaxError, match="Only numbers can change while a program runs"):
-        getattr(Rebinds(), name)(np.ones(4))
+def test_replaced_values_are_read_again(name):
+    """Python runs the statements that use values other than numbers."""
+    model, expected_model = Rebinds(), Rebinds()
+    for _ in range(2):
+        a, expected = np.ones(4), np.ones(4)
+        getattr(model, name)(a)
+        getattr(Rebinds, name).f(expected_model, expected)
+        assert np.array_equal(a, expected)
 
 
 def test_unrelated_assignments():

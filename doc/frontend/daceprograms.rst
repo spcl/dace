@@ -372,17 +372,19 @@ DaCe reads the source code of the called functions, including the functions that
     * If nothing can assign a number before the program uses it, the number is a compile-time constant.
     * Otherwise, the program reads the number again after the call. Its type is the type hint in the class or constructor,
       as above, or the type of the value when the program is compiled. A value that does not fit this type is an error.
-    * All other values, such as arrays, objects and strings, are a fixed part of the program. If a called function assigns
-      one that the program uses afterwards, compilation fails. Functions can modify the contents of arrays
-      (``self.weights[:] = 0``), but they cannot replace the array (``self.weights = np.zeros(20)``).
+      If functions assign numbers of different types, statements that use the attribute run in the Python interpreter.
+    * If a called function assigns another value, such as an array (``self.weights = np.zeros(20)``), an object or a
+      string, the statements that use it afterwards run in the Python interpreter. Modifying the contents of an array
+      instead (``self.weights[:] = 0``) keeps them compiled.
     * Attributes that the program does not use after the call, for example for debugging, have no effect.
 
 Sometimes, the source code does not show what a function does: if it uses ``setattr``, ``globals()``, ``locals()``,
-``vars()``, ``__dict__``, ``eval`` or ``exec``, if it calls an object that is only known at run time, or if there is no
-Python source code. DaCe then assumes that the function can change everything. The program reads numbers again after the
+``vars()``, ``__dict__``, ``eval`` or ``exec``, if it calls or assigns an attribute of an object that is only known at run
+time, if it calls an installed package other than NumPy and similar ones, or if there is no Python source code. DaCe then assumes that the function can change everything. The program reads numbers again after the
 call, does not move computations with visible arrays across it, and raises an error if the call replaced one of the other
 values that the program uses afterwards. Functions of the Python standard library, NumPy, and similar packages are assumed
-not to assign attributes. Type hints of parameters (``name: str``, ``field: np.ndarray``) help DaCe to understand a function.
+not to assign attributes themselves, but they can call the methods of objects that they receive. Special methods, such as
+those of overloaded operators, are taken into account. Type hints of parameters (``name: str``, ``field: np.ndarray``) help DaCe to understand a function.
 
 Numbers that decide branches and sizes, such as those of a configuration, usually do not change. They remain compile-time
 constants after such a call, and the program raises an error if the call changed one of them:
@@ -403,7 +405,9 @@ constants after such a call, and the program raises an error if the call changed
 To find conditions that remain in a program because a value could change, set the configuration entry ``debugprint``. DaCe
 then prints each of them, with the function call that is the reason.
 
-DaCe does not take into account code that Python runs implicitly, e.g., for overloaded operators.
+Values that change between two calls of a program do not need any declaration. The program is compiled again if a global
+variable, an attribute, the length of a list, a condition, a called function, or anything else that was evaluated to
+compile it has another value.
 
 
 Compile-Time Arguments
