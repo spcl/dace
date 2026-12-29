@@ -35,6 +35,7 @@ def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str =
     if state.inference.has_runtime_elements(sequence):
         descriptor = state.inference.sequence_descriptor(sequence)
         name = state.context.add_container(name_hint, descriptor)
+        state.context.number_lists.add(name)
         state.context.bind(name, name)
         for i, element in enumerate(sequence.elements):
             target = ast.Subscript(ast.Name(name, ast.Load()), ast.Constant(i), ast.Store())
@@ -47,6 +48,7 @@ def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str =
         raise state.context.unsupported("Strings and objects cannot be stored in an array", element, "static-sequence")
     descriptor = data.Array(dtypes.dtype_to_typeclass(array.dtype.type), list(array.shape))
     container_name = state.context.add_constant_container(name_hint, descriptor, array)
+    state.context.number_lists.add(container_name)
     # Makes the container available as a name, so that expressions can refer to it
     state.context.bind(container_name, container_name)
     return DataAccess.whole(container_name, descriptor)

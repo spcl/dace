@@ -297,6 +297,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         self._statement_locations: set[tuple[Any, ...]] = set()  #: The statements of the last parsed schedule tree
         #: Parameters that the program modifies (see :meth:`_modified_lists`), or None if this is not known yet
         self._modified_parameters: set[str] | None = None
+        self._list_arguments: tuple[str, ...] = ()  #: Lists of the current call, whose elements are Python numbers
         self.validate: bool = True  #: Whether to validate on code generation
         self.recreate_sdfg = recreate_sdfg
         self.regenerate_code = regenerate_code
@@ -754,7 +755,7 @@ class DaceProgram(pycommon.SDFGConvertible):
 
         :param constants: The compile-time arguments of the program.
         """
-        return tuple((value.key, value.fingerprint(constants)) for value in self._folded)
+        return self._list_arguments + tuple((value.key, value.fingerprint(constants)) for value in self._folded)
 
     def _cached_entry(
         self, argtypes: ArgTypes, specified: set[str], constant_args: dict[str, Any]
@@ -1245,6 +1246,8 @@ class DaceProgram(pycommon.SDFGConvertible):
         arg_mapping: dict[str, Any] = {}
         gvar_mapping: dict[str, Any] = {}
         specified_args: set[str] = set()
+        given = [*zip(self.argnames, given_args), *sorted(given_kwargs.items())]
+        self._list_arguments = tuple(name for name, value in given if isinstance(value, list))
 
         # Filter symbols out of given keyword arguments
         given_kwargs = {k: v for k, v in given_kwargs.items() if k not in self.symbols}
@@ -1677,6 +1680,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             interpreted=self._interpreted,
             reported=self._reported_kept_arrays,
             return_hint=self.return_hint(),
+            number_lists=self._list_arguments,
         )
 
     def _generate_pdp(

@@ -45,7 +45,7 @@ from dace.frontend.python.nextgen.common import (
 )
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
-from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, kept_arrays, overlap, streams
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, kept_arrays, numpy_scalars, overlap, streams
 from dace.frontend.python.nextgen.lowering.registry import (
     LoweringState,
     RecordedCall,
@@ -337,6 +337,7 @@ def _inline_body(
     scope = tn.FunctionCallScope(
         call=tn.FrontendFunctionCall(callee_name=callee.name, arguments=argument_labels), children=[]
     )
+    state.context.numpy_scalars |= numpy_scalars.containers_in(parameter_bindings.values(), state)
     with state.context.inline_scope(
         callee.f,
         parameter_bindings,

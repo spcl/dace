@@ -35,7 +35,7 @@ from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
-from dace.frontend.python.nextgen.lowering.mechanisms import iteration, kept_arrays
+from dace.frontend.python.nextgen.lowering.mechanisms import iteration, kept_arrays, numpy_scalars
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.provenance import describe_statement
 from dace.frontend.python.nextgen.semantics import none_tests
@@ -157,6 +157,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         inputs=list(inputs.containers),
         outputs=sorted(flow.bound),
         symbols=list(inputs.symbols),
+        numpy_scalars=inputs.numpy_scalars,
         result_hints=_result_hints(flow.bound, statement, state),
         modifies_arrays=not all(_is_readonly_call(call, state) for call in _calls(statements)) or bool(flow.modified),
     )
@@ -664,7 +665,10 @@ def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode, state: 
     if len(set(names.values())) != len(names) and (previous.outputs or node.outputs):
         return False
     attributes = ("names", "inputs", "outputs", "symbols", "modifies_arrays", "reachable_arrays", "code", "reason")
-    state.context.revision.record_attributes(previous, *attributes, "result_hints")
+    state.context.revision.record_attributes(previous, *attributes, "result_hints", "numpy_scalars")
+    # The interpreter already has the object if both callbacks use a name
+    scalars = {name: each for name, each in node.numpy_scalars.items() if name not in previous.names}
+    previous.numpy_scalars = {**previous.numpy_scalars, **scalars}
     previous.names = names
     previous.inputs += [name for name in node.inputs if name not in previous.outputs and name not in previous.inputs]
     previous.outputs += [name for name in node.outputs if name not in previous.outputs]
@@ -773,6 +777,7 @@ class _CallbackInputs:
         self.state = state
         self.containers: dict[str, str] = {}  #: Names that are passed as an argument, and their containers
         self.symbols: dict[str, str] = {}  #: Names that are passed as an argument, and their symbols
+        self.numpy_scalars: dict[str, str] = {}  #: Names of containers that are NumPy scalars, and their types
         #: Names that are assigned at the start of the callback, in this order
         self.values: dict[str, ast.expr] = {}
 
@@ -813,10 +818,13 @@ class _CallbackInputs:
                 self.values[name] = ast.Name(id=existing, ctx=ast.Load())
                 return
         self.containers[name] = container
+        scalar_type = numpy_scalars.scalar_type(name, self.state)
+        if scalar_type is not None:
+            self.numpy_scalars[name] = scalar_type
 
     def rename(self, name: str, new_name: str) -> None:
         """Changes the name of an argument, also where the values of other names use it."""
-        for arguments in (self.containers, self.symbols):
+        for arguments in (self.containers, self.symbols, self.numpy_scalars):
             if name in arguments:
                 arguments[new_name] = arguments.pop(name)
         replacement = astutils.ASTFindReplace({name: ast.Name(new_name, ast.Load())})
