@@ -594,7 +594,8 @@ class _ListFlow:
         if _is_builtin(callee, _VALUE_FUNCTIONS):
             return _Value()
         if _is_builtin(callee, _COPYING_FUNCTIONS):
-            return everything.copy()
+            contained = [value.container() for value in keywords]  # ``dict(name=values)``
+            return _Value.union([*(value.copy() for value in arguments), *contained])
         if _is_builtin(callee, _ITERATING_FUNCTIONS):
             if callee in (map, filter):  # Any function
                 self.demand(everything.elements)

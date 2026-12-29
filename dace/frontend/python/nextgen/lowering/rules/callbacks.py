@@ -182,16 +182,14 @@ def _record_stored_arrays(
     def is_object(container: str) -> bool:
         return isinstance(context.containers[container].dtype, dtypes.pyobject)
 
-    created = {name for name in flow.bound if context.sequences.is_owned(name)}
-    if created:
-        stored = flow.reads - created
-        lists = created
-    else:
-        given = [*inputs.containers.values()]
-        if not any(map(is_object, given)) or all(map(is_object, given)):
-            return
-        # The analysis includes the arguments of functions that may keep them
-        lists = stored = context.sequences.modified_lists(statements)
+    given = [*inputs.containers.values()]
+    if not any(isinstance(context.containers[each], data.Array) for each in given):
+        return
+    lists = {name for name in flow.bound if context.sequences.is_owned(name)}
+    stored = flow.reads if lists else set()
+    if any(map(is_object, given)):  # The analysis includes the arguments of functions that may keep them
+        modified = context.sequences.modified_lists(statements)
+        lists, stored = lists | modified, stored | modified
     lists = {each for name in lists for each in containers_of(name) if is_object(each)}
     stored = {each for name in stored for each in containers_of(name)}
     arrays = sorted(each for each in stored if isinstance(context.containers[each], data.Array))
