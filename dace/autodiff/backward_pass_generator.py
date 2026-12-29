@@ -816,7 +816,8 @@ class BackwardPassGenerator:
             # Create a copy of new memlet that will keep its other subset
             # We want to copy the elements to their same indices in the new tmp array
             # Create a new memlet that copies what memlet is writing to to the tmp
-            new_memlet_subset = memlet.subset if memlet.data == forward_node.data else memlet.other_subset
+            # In a copy within one container, only the direction of the memlet tells which region is written
+            new_memlet_subset = memlet.dst_subset
             original_to_tmp_memlet = dace.Memlet(
                 data=backward_node.data,
                 subset=copy.deepcopy(new_memlet_subset),
@@ -1863,7 +1864,7 @@ class BackwardPassGenerator:
                         zero_in_dege = backward_state.in_edges(node)
                         assert len(zero_in_dege) == 1
                         zeroed_memlet = zero_in_dege[0].data
-                        if zeroed_memlet.subset == edge.data.subset:
+                        if zeroed_memlet.subset == edge.data.get_dst_subset(edge, forward_state):
                             backward_dst_node = node
                             break
 
@@ -1887,24 +1888,11 @@ class BackwardPassGenerator:
 
                 # If this is a connection between two access nodes we need to flip the memlet subsets
                 if isinstance(forward_node, nodes.AccessNode):
-                    # Special case for when the two access nodes are the same
-                    if forward_node.data == dest_node.data and fwd_memlet.other_subset is not None:
-                        new_memlet = dace.Memlet(
-                            data=self.reverse_map[forward_node].data,
-                            subset=copy.deepcopy(fwd_memlet.other_subset),
-                            other_subset=copy.deepcopy(fwd_memlet.subset),
-                        )
-                    else:
-                        new_memlet = dace.Memlet(
-                            data=self.reverse_map[forward_node].data,
-                            subset=copy.deepcopy(
-                                fwd_memlet.subset if fwd_memlet.data == forward_node.data else fwd_memlet.other_subset
-                            ),
-                            other_subset=copy.deepcopy(
-                                fwd_memlet.other_subset if fwd_memlet.data == forward_node.data else fwd_memlet.subset
-                            ),
-                        )
-                    memlet = new_memlet
+                    memlet = dace.Memlet(
+                        data=self.reverse_map[forward_node].data,
+                        subset=copy.deepcopy(fwd_memlet.get_src_subset(edge, forward_state)),
+                        other_subset=copy.deepcopy(fwd_memlet.get_dst_subset(edge, forward_state)),
+                    )
             if input_conn not in self.result_map[dest_node].required_grad_names:
                 continue
             new_edge = backward_state.add_edge(
