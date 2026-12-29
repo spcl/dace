@@ -89,7 +89,6 @@ def single_body_nsdfg(state: SDFGState, entry: MapEntry) -> NestedSDFG:
     return xfh.nest_state_subgraph(state.sdfg, state, SubgraphView(state, body))
 
 
-@transformation.explicit_cf_compatible
 class MoveIfIntoMap(transformation.MultiStateTransformation):
     """
     Pushes a single-branch conditional block, and the guard that computes its condition, into each inner map.
