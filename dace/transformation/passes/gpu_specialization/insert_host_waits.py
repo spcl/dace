@@ -95,7 +95,6 @@ class QueuedWork:
         #: What is queued at the jumps out of each loop and nested SDFG
         self.at_jumps: dict[tuple[type, AbstractControlFlowRegion], Queue] = {}
         self.host_accesses: dict[Any, Accesses] = {}
-        self.has_gpu_work: dict[Any, bool] = {}
         self.containers: dict[tuple[SDFG, SDFGState | None, str], Container] = {}
         self.freed_with_sdfg: dict[SDFG, OrderedSet] = {}
         self.walk_region(sdfg, OrderedSet())
@@ -135,7 +134,7 @@ class QueuedWork:
         if isinstance(node, nodes.AccessNode):
             self.add_direct_copies(state, node, host)
             return host, queued
-        last = state.exit_node(node) if isinstance(node, nodes.EntryNode) else node
+        last = state.exit_node(node) if isinstance(node, nodes.EntryNode) else node  # A kernel
         operands = [(e, e.dst_conn, node.in_connectors, "reads") for e in state.in_edges(node)]
         operands += [(e, e.src_conn, last.out_connectors, "writes") for e in state.out_edges(last)]
         for edge, connector, connectors, kind in operands:
@@ -163,24 +162,6 @@ class QueuedWork:
             host.reads.add(self.container(state.sdfg, ends[0].data, state))
             host.writes.add(self.container(state.sdfg, ends[1].data, state))
 
-    def is_active(self, element: Any, state: SDFGState | None = None) -> bool:
-        """Whether a node, block or SDFG queues GPU work or waits for it."""
-        if element not in self.has_gpu_work:
-            if isinstance(element, nodes.NestedSDFG):
-                active = self.is_active(element.sdfg)
-            elif isinstance(element, nodes.Node):
-                active = is_host_wait(element) or is_gpu_stream_consumer(element, state.sdfg, state)
-                if not active and isinstance(element, nodes.EntryNode):
-                    active = any(self.is_active(child, state) for child in self.children(state, element))
-            elif isinstance(element, SDFGState):
-                active = any(self.is_active(node, element) for node in self.children(element, None))
-            elif isinstance(element, AbstractControlFlowRegion):
-                active = any(self.is_active(block) for block in element.nodes())
-            else:
-                active = False
-            self.has_gpu_work[element] = active
-        return self.has_gpu_work[element]
-
     def children(self, state: SDFGState, scope: nodes.EntryNode | None) -> list[nodes.Node]:
         return [node for node in state.scope_children()[scope] if not isinstance(node, nodes.ExitNode)]
 
@@ -192,12 +173,12 @@ class QueuedWork:
 
     def find_host_accesses(self, element: Any, state: SDFGState | None) -> Accesses:
         result = Accesses()
-        if isinstance(element, nodes.NestedSDFG) and self.is_active(element):
+        if isinstance(element, nodes.NestedSDFG):
             return self.by_host(element.sdfg)
         if isinstance(element, nodes.Node):
             if is_gpu_stream_consumer(element, state.sdfg, state):
                 result, self.queued[element] = self.node_accesses(state, element, on_gpu=True)
-            elif isinstance(element, nodes.EntryNode) and self.is_active(element, state):
+            elif isinstance(element, nodes.EntryNode):
                 for edge in state.in_edges(element):
                     if not edge.data.is_empty() and not (edge.dst_conn or "").startswith("IN_"):
                         result.reads.add(self.container(state.sdfg, edge.data.data, state))
@@ -307,15 +288,17 @@ class QueuedWork:
             elif node in self.queued:
                 left[node] = OrderedSet([node])
                 here.add(node)
-            elif self.is_active(node, state):
+            elif isinstance(node, (nodes.EntryNode, nodes.NestedSDFG)):
                 entering = OrderedSet(work for entry in here for work in left[entry])
                 if isinstance(node, nodes.NestedSDFG):
-                    left[node] = self.walk_sdfg(node.sdfg, entering)
+                    after = self.walk_sdfg(node.sdfg, entering)
                 else:
-                    left[node] = self.repeat(lambda q, entry=node: self.walk_scope(state, entry, q), entering)
-                waited |= here
-                done |= here
-                here = OrderedSet([node])
+                    after = self.repeat(lambda q, entry=node: self.walk_scope(state, entry, q), entering)
+                if after != entering:  # Else it neither queues work nor waits
+                    left[node] = after
+                    waited |= here
+                    done |= here
+                    here = OrderedSet([node])
             live[node], covered[node] = here, waited
 
         rest = [entry for entry in left if entry not in done]
@@ -337,7 +320,7 @@ class QueuedWork:
             return OrderedSet()
         if isinstance(block, SDFGState):
             self.queue_before[block] = queue
-            return self.walk_scope(block, None, queue) if self.is_active(block) else queue
+            return self.walk_scope(block, None, queue)
         if isinstance(block, ConditionalBlock):
             after = OrderedSet() if any(condition is None for condition, _ in block.branches) else queue
             for _, branch in block.branches:

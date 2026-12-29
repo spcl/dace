@@ -77,6 +77,26 @@ def test_a_state_waits_between_its_kernel_and_its_host_work():
     assert len(stream_syncs(state)) == 1
 
 
+def test_kernels_in_host_maps_wait_once_at_the_end():
+    """Three dependent kernels, each in a host map over blocks: the stream orders them."""
+    sdfg = program("blocks", device="GHIJ")
+    previous = None
+    for source, target in ("GH", "HI", "IJ"):
+        state = sdfg.add_state(f"to_{target}")
+        blocks, blocks_exit = state.add_map("blocks", {"b": "0:4"}, schedule=dtypes.ScheduleType.Sequential)
+        entry, exit_node = state.add_map("kernel", {"i": "0:8"}, schedule=dtypes.ScheduleType.GPU_Device)
+        tasklet = state.add_tasklet("add", {"a"}, {"b"}, "b = a + 1")
+        path = (state.add_read(source), blocks, entry, tasklet)
+        state.add_memlet_path(*path, dst_conn="a", memlet=dace.Memlet(f"{source}[i]"))
+        path = (tasklet, exit_node, blocks_exit, state.add_write(target))
+        state.add_memlet_path(*path, src_conn="b", memlet=dace.Memlet(f"{target}[i]"))
+        if previous is not None:
+            sdfg.add_edge(previous, state, dace.InterstateEdge())
+        previous = state
+    assert place_waits(sdfg) == 1
+    assert stream_syncs(sdfg.sink_nodes()[0])
+
+
 def test_independent_host_work_does_not_wait():
     sdfg = program("independent", host="AB", device="GH")
     first, second = sdfg.add_state(), sdfg.add_state()
@@ -228,6 +248,7 @@ def test_random_programs_have_no_conflict(seed):
 if __name__ == "__main__":
     test_the_checker_finds_a_missing_wait()
     test_a_state_waits_between_its_kernel_and_its_host_work()
+    test_kernels_in_host_maps_wait_once_at_the_end()
     test_independent_host_work_does_not_wait()
     test_a_wait_before_two_edges_keeps_their_conditions(True)
     test_a_wait_before_two_edges_keeps_their_conditions(False)
