@@ -45,7 +45,7 @@ OPEN_LOOPS = {
     "loop_ii_1058": (0.952, 202),
     "loop_ii_567": (0.978, 17),
     "loop_ijt_562": (0.0, 0),
-    "while_1101": (0.0, 0),
+    "while_1141": (0.0, 0),
     "while_390": (0.0, 0),
 }
 #: Loops after canonicalization (measured 2026-12-24). The exchange loop ``ijt_562`` and the band loop ``ii_567`` are loops: a buffer
