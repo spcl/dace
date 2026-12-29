@@ -8,6 +8,7 @@ import functools
 import importlib
 import inspect
 import itertools
+import math
 import numbers
 import re
 import sys
@@ -433,6 +434,29 @@ class DeadCodeEliminator(ast.NodeTransformer):
         return node
 
 
+def is_replaced_by_name(name: str, function: Any) -> bool:
+    """
+    Checks whether the replacement registry contains a function under the name that a program calls it by.
+
+    DaCe registers some functions of Python, ``math`` and NumPy without their module, such as ``log`` and ``sum``. A
+    user can give these names to any other function or callable object, which is then not replaced.
+
+    :param name: The name in the program.
+    :param function: The function or callable object that the name stands for.
+    """
+    from dace.frontend.common import op_repository as oprepo
+
+    implementation = oprepo.Replacements.get(name)
+    if implementation is None:
+        return False
+    if "." in name or not implementation.__module__.startswith("dace."):
+        return True
+    if any(getattr(module, name, None) is function for module in (builtins, math, numpy)):
+        return True
+    module = getattr(function, "__module__", None) or type(function).__module__
+    return module.split(".")[0] == "dace"
+
+
 def has_replacement(callobj: Callable, parent_object: Any | None = None, node: ast.AST | None = None) -> bool:
     """
     Returns True if the function/operator replacement repository
@@ -472,15 +496,15 @@ def has_replacement(callobj: Callable, parent_object: Any | None = None, node: a
     # Functions
     # Special case: Constructor method (e.g., numpy.ndarray)
     if classname == "type":
-        cbqualname = astutils.rname(node)
-        if oprepo.Replacements.get(cbqualname) is not None:
+        if is_replaced_by_name(astutils.rname(node), parent_object):
             return True
     full_func_name = callobj.__module__ + "." + callobj.__qualname__
     if oprepo.Replacements.get(full_func_name) is not None:
         return True
 
     # Also try the function as it is called in the AST
-    return oprepo.Replacements.get(astutils.rname(node)) is not None
+    called = parent_object if callobj.__name__ == "__call__" else callobj
+    return is_replaced_by_name(astutils.rname(node), called)
 
 
 def is_forced_callback(names: Iterable[str], is_undecorated: bool = False) -> bool:

@@ -6,9 +6,7 @@ Types come from the replacement registry, either from a function that infers the
 """
 
 import ast
-import builtins
 import copy
-import math
 import numbers
 import types
 from typing import TYPE_CHECKING, Any
@@ -26,6 +24,7 @@ from dace.frontend.python.nextgen.common import (
 )
 from dace.frontend.python.nextgen.semantics.inferred import Inferred, is_literal_constant
 from dace.frontend.python.nextgen.semantics.replacement_results import ResolvedCall
+from dace.frontend.python.preprocessing import is_replaced_by_name
 from dace.sdfg.analysis.schedule_tree import frontend_nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -84,17 +83,6 @@ def _qualified_object_name(obj: Any, fallback: str | None) -> str | None:
 def is_registered(name: str | None) -> bool:
     """Whether the replacement registry has a function with this name."""
     return name is not None and oprepo.Replacements.get(name) is not None
-
-
-def _is_builtin_function(function: Any, name: str) -> bool:
-    """
-    Whether a function is the one that an unqualified name stands for in the replacement registry: a function of Python,
-    ``math``, ``numpy`` or DaCe with this name.
-    """
-    if any(getattr(module, name, None) is function for module in (builtins, math, numpy)):
-        return True
-    module = getattr(function, "__module__", None) or type(function).__module__
-    return module.split(".")[0] == "dace"
 
 
 class CallInference:
@@ -172,12 +160,11 @@ class CallInference:
             if is_registered(name):
                 return name
         # Another function can have the name of a built-in replacement, such as ``log``, or ``sqrt`` from ``cmath``
-        implementation = oprepo.Replacements.get(names[-1])
-        if implementation is not None:
-            is_builtin = implementation.__module__.startswith("dace.") and "." not in names[-1]
-            if resolved is None or not is_builtin or _is_builtin_function(resolved, names[-1]):
-                return names[-1]
-        return names[0]
+        if resolved is None or not is_registered(names[-1]) or is_replaced_by_name(names[-1], resolved):
+            return names[-1] if is_registered(names[-1]) else names[0]
+        if len(names) > 1:
+            return names[0]
+        return f"{type(resolved).__module__}.{type(resolved).__qualname__}.__call__"  # An object without a name
 
     def resolve_ufunc_call(self, node: ast.Call) -> tuple[Any, str | None] | None:
         """
