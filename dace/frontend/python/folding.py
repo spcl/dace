@@ -286,6 +286,8 @@ class _SourceRestorer(ast.NodeTransformer):
         name = getattr(node, "qualname", None)
         if name is None or isinstance(node.value, (bool, int, float, complex, str, bytes, type(None))):
             return node  # The constant is another entry of the cache key
+        if isinstance(getattr(node, "oldnode", None), ast.Call):  # A function, whose name is that of the entire call
+            return node.oldnode.func
         return ast.parse(name, mode="eval").body
 
     def visit_Name(self, node: ast.Name) -> ast.expr:

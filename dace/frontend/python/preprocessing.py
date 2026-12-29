@@ -1405,6 +1405,35 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             )
 
 
+class _NewContextManager:
+    """
+    Creates the context manager of ``with Timer(3.0):`` whenever the program reaches the statement. Parsing the program
+    must not call ``Timer``, which can have effects, and many context managers can only be used once.
+    """
+
+    def __init__(self, expression: ast.expr, closure: SDFGClosure) -> None:
+        """
+        :raises SyntaxError: If the expression uses variables of the program.
+        """
+        self._namespace = closure.namespace
+        self._source = folding.original_source(expression, {name: a[0] for name, a in closure.closure_arrays.items()})
+        used = set(folding.compile_expression(self._source)[1])
+        code = self._namespace.function.__code__
+        known = self._namespace.parameters | self._namespace.kept.keys() | self._namespace.imported.keys()
+        if used & {*code.co_varnames, *code.co_cellvars} - known:
+            raise SyntaxError("The context manager depends on variables of the program")
+        self._active: list[Any] = []
+
+    def enter(self) -> Any:
+        manager = self._namespace.evaluate(self._source)
+        result = manager.__enter__()
+        self._active.append(manager)
+        return result
+
+    def exit(self) -> None:
+        self._active.pop().__exit__(None, None, None)
+
+
 class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
     """
     Since exceptions are disabled in dace programs, AST with ``with`` statements
@@ -1460,6 +1489,9 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
                 break
 
             for mgrname, mgr in reversed(self.context_managers[stmt]):
+                if isinstance(mgr, _NewContextManager):
+                    result.append(ast.copy_location(ast.Expr(self._call(f"{mgrname}_exit", mgr.exit, stmt)), stmt))
+                    continue
                 # Call __exit__ (without exception management all three arguments are set to None)
                 exit_call = ast.copy_location(ast.parse(f"{mgrname}.__exit__(None, None, None)").body[0], stmt)
                 exit_call.value = self._register_callback(exit_call.value, mgr.__exit__)
@@ -1469,20 +1501,20 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
 
         return result
 
+    def _call(self, name: str, function: Callable[..., Any], node: ast.With) -> ast.Call:
+        """Creates a callback without arguments and a call to it."""
+        name = utils.find_new_name(name, self.resolver.closure.callbacks)
+        self.resolver.closure.callbacks[name] = (name, function, False)
+        return ast.fix_missing_locations(ast.copy_location(ast.Call(ast.Name(name, ast.Load()), [], []), node))
+
     def _add_entries(self, node: ast.With) -> list[ast.AST]:
         result = []
         ctx_mgr_names = []
         for i, item in enumerate(node.items):
             # Check if manager is parse-time evaluatable
             try:
-                if isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Name):
-                    fname = item.context_expr.func.id
-                    if fname in self.resolver.closure.callbacks:
-                        newglobals = copy.copy(self.globals)
-                        newglobals[fname] = self.resolver.closure.callbacks[fname][1]
-                        ctxmgr = astutils.evalnode(item.context_expr, newglobals)
-                    else:
-                        ctxmgr = astutils.evalnode(item.context_expr, self.globals)
+                if isinstance(item.context_expr, ast.Call):
+                    ctxmgr = _NewContextManager(item.context_expr, self.resolver.closure)
                 else:
                     ctxmgr = astutils.evalnode(item.context_expr, self.globals)
             except SyntaxError:
@@ -1492,17 +1524,19 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
                 )
 
             # Create manager as part of closure
-            mgr_name = utils.find_new_name(
-                f"__with_{item.context_expr.qualname if hasattr(item.context_expr, 'qualname') else item.context_expr.id}",
-                self.names,
-            )
-            mgr = self.resolver.global_value_to_node(ctxmgr, node, mgr_name, keep_object=True)
-            ctx_mgr_names.append((mgr.id, ctxmgr))
+            qualname = getattr(item.context_expr, "qualname", None) or astutils.rname(item.context_expr)
+            mgr_name = utils.find_new_name("__with_" + re.sub(r"\W", "_", qualname), self.names)
             self.names.add(mgr_name)
+            if isinstance(ctxmgr, _NewContextManager):
+                ctx_mgr_names.append((mgr_name, ctxmgr))
+                enter_call = ast.copy_location(ast.Expr(self._call(f"{mgr_name}_enter", ctxmgr.enter, node)), node)
+            else:
+                mgr = self.resolver.global_value_to_node(ctxmgr, node, mgr_name, keep_object=True)
+                ctx_mgr_names.append((mgr.id, ctxmgr))
 
-            # Call __enter__
-            enter_call = ast.copy_location(ast.parse(f"{mgr.id}.__enter__()").body[0], node)
-            enter_call.value = self._register_callback(enter_call.value, ctxmgr.__enter__)
+                # Call __enter__
+                enter_call = ast.copy_location(ast.parse(f"{mgr.id}.__enter__()").body[0], node)
+                enter_call.value = self._register_callback(enter_call.value, ctxmgr.__enter__)
             if item.optional_vars is not None:
                 enter_call = ast.copy_location(
                     ast.Assign(targets=[item.optional_vars], value=enter_call.value, type_comment=None), node
