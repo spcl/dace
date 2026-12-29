@@ -17,9 +17,11 @@ from dace import data as dt
 from dace import dtypes, subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import is_in_scope
 from dace.sdfg.sdfg import SDFG, memoize_facts
-from dace.sdfg.state import SymbolResolver
+from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.pass_pipeline import Modifies
 from dace.transformation.passes.gpu_shared_memory import is_shared_container
@@ -186,6 +188,12 @@ class InlineTaskletConnectors(ppl.Pass):
         if is_in_scope(osdfg, state, node, [dtypes.ScheduleType.SVE_Map]):
             return {}
 
+        # A local of the body hides a container of the same name
+        stored = {n.id for stmt in node.code.code for n in ast.walk(stmt) if isinstance(n, ast.Name) and is_store(n)}
+        accesses = {name: access for name, access in accesses.items() if access[0] not in stored}
+        for name in reads_after_writes_through_views(state, node, [name for name in accesses if name in in_acc]):
+            del accesses[name]
+
         candidates = [name for name in in_acc if name not in inout and name in accesses]
         # Only an input sharing its container with another output can alias: the facts of the scope (a derivation per
         # state) are needed for no other tasklet
@@ -229,6 +237,34 @@ class InlineTaskletConnectors(ppl.Pass):
 def is_transient(sdfg: SDFG, data: str) -> bool:
     """Whether ``data`` is a container that ``sdfg`` itself declares."""
     return data in sdfg.arrays and sdfg.arrays[data].transient
+
+
+def is_store(name: ast.Name) -> bool:
+    return isinstance(name.ctx, ast.Store)
+
+
+def share_memory_through_view(state: SDFGState, read: MultiConnectorEdge, write: MultiConnectorEdge) -> bool:
+    """Whether an input and an output edge of a tasklet access one container under two names. Only views do that."""
+    if read.data.data == write.data.data:
+        return False
+    ends = (state.memlet_path(read)[0].src, state.memlet_path(write)[-1].dst)
+    if not all(isinstance(end, nodes.AccessNode) for end in ends):
+        return False
+    if not any(isinstance(end.desc(state.sdfg), dt.View) for end in ends):
+        return False
+    viewed = [sdutil.get_last_view_node(state, end) for end in ends]
+    return None in viewed or viewed[0].data == viewed[1].data
+
+
+def reads_after_writes_through_views(state: SDFGState, node: nodes.Tasklet, inputs: list[str]) -> list[str]:
+    """The ``inputs`` that ``node`` may read after it stored to the same container under another name."""
+    late = []
+    for read in state.in_edges(node):
+        if read.dst_conn in inputs:
+            writers = [w.src_conn for w in state.out_edges(node) if share_memory_through_view(state, read, w)]
+            if writers and reads_after_write(node.code.code, read.dst_conn, writers):
+                late.append(read.dst_conn)
+    return late
 
 
 def partly_inlined_updates(state, node: nodes.Tasklet, inlined: set[str]) -> set[str]:

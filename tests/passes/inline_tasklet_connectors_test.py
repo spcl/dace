@@ -6,6 +6,7 @@ import copy
 import functools
 
 import numpy as np
+import pytest
 
 import dace
 from dace.codegen import codegen
@@ -350,6 +351,54 @@ def test_a_read_after_a_dynamic_write_of_its_element_keeps_its_copy():
     assert np.array_equal(x_inout[0::2], values[0::2] + 1.0) and np.array_equal(y, values[0::2] * 2.0), (x_inout, y)
 
 
+def stored_then_read_sdfg(name: str, language: dace.Language, through_view: bool) -> dace.SDFG:
+    """The tasklet stores ``X[0] + 1`` to ``X[0]`` and then computes ``Y[0]`` from the old ``X[0]``."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("X", [8], dace.float64)
+    sdfg.add_array("Y", [8], dace.float64)
+    state = sdfg.add_state()
+    code = "o = x + 1\ny = x * 2" if language == dace.Language.Python else "o = x + 1; y = x * 2;"
+    tasklet = state.add_tasklet("body", {"x": None}, {"o": None, "y": None}, code, language=language)
+    state.add_edge(state.add_read("X"), None, tasklet, "x", dace.Memlet("X[0]"))
+    state.add_edge(tasklet, "y", state.add_write("Y"), None, dace.Memlet("Y[0]"))
+    if through_view:
+        sdfg.add_view("V", [8], dace.float64)
+        view = state.add_access("V")
+        state.add_edge(tasklet, "o", view, None, dace.Memlet("V[0]"))
+        state.add_edge(view, "views", state.add_write("X"), None, dace.Memlet("X[0:8]"))
+    else:
+        state.add_edge(tasklet, "o", state.add_write("X"), None, dace.Memlet("X[0]"))
+    return sdfg
+
+
+# Reproducer (never remove): Y was computed from the X just stored, through a view or in C++ (4386076e5f)
+@pytest.mark.parametrize("language", [dace.Language.Python, dace.Language.CPP], ids=str)
+@pytest.mark.parametrize("through_view", [False, True])
+def test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(language, through_view):
+    name = f"stored_then_read_{str(language).rsplit('.', 1)[-1]}_{through_view}"
+    x, y = np.full(8, 3.0), np.zeros(8)
+    stored_then_read_sdfg(name, language, through_view)(X=x, Y=y)
+    assert (x[0], y[0]) == (4.0, 6.0)
+
+
+# Reproducer (never remove): a tasklet local named like the container it reads did not compile (4386076e5f)
+def test_a_local_named_like_the_container_keeps_the_copy():
+    sdfg = dace.SDFG("local_named_like_container")
+    sdfg.add_array("X", [8], dace.float64)
+    sdfg.add_array("Y", [8], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "body",
+        dict(i="0:8"),
+        dict(x=dace.Memlet("X[i]")),
+        "X = 2 * x\ny = X + x",
+        dict(y=dace.Memlet("Y[i]")),
+        external_edges=True,
+    )
+    x, y = np.arange(8.0), np.zeros(8)
+    sdfg(X=x, Y=y)
+    assert np.array_equal(x, np.arange(8.0)) and np.array_equal(y, 3 * np.arange(8.0))
+
+
 if __name__ == "__main__":
     test_elementwise_inlined_and_valid()
     test_stencil_offsets()
@@ -368,4 +417,8 @@ if __name__ == "__main__":
     test_an_argument_inlined_next_to_a_cpp_reader_computes()
     test_a_value_read_before_a_cpp_tasklet_overwrites_its_element_stays_the_old_one()
     test_a_read_after_a_dynamic_write_of_its_element_keeps_its_copy()
+    for through_view in (False, True):
+        test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(dace.Language.Python, through_view)
+        test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(dace.Language.CPP, through_view)
+    test_a_local_named_like_the_container_keeps_the_copy()
     print("ok")
