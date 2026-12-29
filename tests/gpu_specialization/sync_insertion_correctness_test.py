@@ -81,9 +81,7 @@ def mixed_class_single_state(A: dace.float64[N_SYM], B: dace.float64[N_SYM]):
 
 
 def test_mixed_class_single_state_has_one_sync_and_matches_numpy():
-    """Host-side scratch init feeds a parallel-map consumer. ``SplitStateByGPUClass``
-    must lift the prefix out; expect one program-end sync (the residual sink is the
-    GPU kernel state)."""
+    """Host-side scratch init feeds a parallel-map consumer. Expect one sync, before the program ends."""
     N = 48
     A = np.array(np.linspace(2.0, 4.0, N, dtype=np.float64))
     B = np.zeros(N, dtype=np.float64)

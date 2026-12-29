@@ -4,20 +4,19 @@
 The passes run in this order (``depends_on`` pulls in the first two)::
 
     InsertExplicitCopies                     GPU copies become CopyLibraryNodes
-    SplitStateByGPUClass                     splits a state that mixes host and GPU work
-    AutoGPUStreamScheduler.assign_streams    sets Node.gpu_stream_id on the root SDFG
-    GPUStreamWiring                          allocates gpu_streams, chains the consumers of the stream, then calls
-                                             AutoGPUStreamScheduler.insert_syncs (Sync nodes, sync states)
+    AutoGPUStreamScheduler                   sets Node.gpu_stream_id
+    GPUStreamWiring                          allocates gpu_streams and chains the consumers of the stream
+    InsertHostWaits                          makes the host wait where it needs the results of GPU work
 """
 
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
+from dace.transformation.passes.gpu_specialization.insert_host_waits import InsertHostWaits
 
 
 class GPUStreamPipeline(ppl.Pipeline):
     """Schedules, then wires, the GPU stream of a root SDFG."""
 
     def __init__(self):
-        scheduler = AutoGPUStreamScheduler()
-        super().__init__([scheduler, GPUStreamWiring(scheduler)])
+        super().__init__([AutoGPUStreamScheduler(), GPUStreamWiring(), InsertHostWaits()])

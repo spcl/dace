@@ -6,15 +6,12 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import nodes
 from dace.sdfg.state import ReturnBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
-    block_states,
-    pending_gpu_before,
-    sink_writes_host_visible_output,
-)
+from dace.transformation.passes.gpu_specialization.insert_host_waits import UNKNOWN, QueuedWork
 
 
 def is_stream_wait(state: SDFGState) -> bool:
@@ -24,8 +21,8 @@ def is_stream_wait(state: SDFGState) -> bool:
 
 
 class DropExitStreamSync(ppl.Pass):
-    """Empties the states that wait for the GPU stream right before the program returns, except after GPU work that writes
-    a host array of the caller.
+    """Empties the states that wait for the GPU stream right before the program returns, except after GPU work that uses
+    host memory.
 
     For an application that shares one GPU stream across its SDFG calls (``__dace_gpu_set_all_streams``) and waits before
     its own host reads. Run it on the root SDFG after
@@ -41,14 +38,17 @@ class DropExitStreamSync(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Returns the number of waits removed, or ``None`` if there was none."""
         waits = OrderedSet(state for state in sdfg.states() if is_stream_wait(state))
+        work = QueuedWork(sdfg)
         dropped = 0
         for state in waits:
             region = state.parent_graph
             followers = region.successors(state)
             if not all(isinstance(block, ReturnBlock) for block in followers) or not (followers or region is sdfg):
                 continue
-            pending = pending_gpu_before(region, state, sdfg, waits)
-            if any(sink_writes_host_visible_output(s) for block in pending for s in block_states(block)):
+            used = OrderedSet()
+            for node in work.queue_before.get(state, ()):
+                used |= work.queued[node].reads | work.queued[node].writes
+            if UNKNOWN in used or any(owner.arrays[name].storage not in GPU_RESIDENT_STORAGES for owner, name in used):
                 continue
             state.remove_nodes_from(list(state.nodes()))
             dropped += 1

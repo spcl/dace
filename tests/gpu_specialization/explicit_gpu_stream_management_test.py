@@ -2,7 +2,6 @@
 """Tests for explicit GPU stream assignment and stream sync insertion."""
 
 import pytest
-from ordered_set import OrderedSet
 
 import dace
 from dace.codegen import common
@@ -14,10 +13,6 @@ from dace.libraries.standard.nodes.sync import Sync
 from dace.transformation.interstate import StateFusionExtended
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
-    insert_state_end_syncs,
-)
-from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import allocate_stream_array
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
@@ -414,20 +409,6 @@ def test_preexpanded_legacy_ambient_stream_tasklet_is_wired():
     )
 
 
-def test_state_end_sync_refuses_a_stream_sink_without_an_assigned_writer():
-    """A ``gpu_streams`` sink whose writer has no stream cannot be ordered before the state's sync."""
-    sdfg = dace.SDFG("unassigned_stream_sink")
-    allocate_stream_array(sdfg, 1)
-    state = sdfg.add_state("s")
-    writer = state.add_tasklet("unassigned", {}, {"stream_out"}, "")
-    state.add_edge(
-        writer, "stream_out", state.add_access(GPU_STREAM_ARRAY), None, dace.Memlet(f"{GPU_STREAM_ARRAY}[0]")
-    )
-
-    with pytest.raises(NotImplementedError, match="not written by a node with an assigned stream"):
-        insert_state_end_syncs({state: OrderedSet([0])}, {})
-
-
 @pytest.mark.parametrize(
     "schedule,storage",
     [
@@ -462,7 +443,6 @@ if __name__ == "__main__":
     test_libnode_expansion_propagates_stream_to_child_libnode()
     test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes()
     test_preexpanded_legacy_ambient_stream_tasklet_is_wired()
-    test_state_end_sync_refuses_a_stream_sink_without_an_assigned_writer()
     test_rerun_after_sync_expansion_keeps_streams_and_syncs()
     test_kernel_gets_a_stream_and_a_wait(dace.dtypes.ScheduleType.GPU_Persistent, dace.dtypes.StorageType.GPU_Global)
     test_kernel_gets_a_stream_and_a_wait(dace.dtypes.ScheduleType.GPU_Device, dace.dtypes.StorageType.CPU_Pinned)
