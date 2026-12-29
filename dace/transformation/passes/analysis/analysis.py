@@ -20,7 +20,6 @@ from dace.sdfg.propagation import align_memlet
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 
 WriteScopeDict = dict[
@@ -38,7 +37,6 @@ SymbolScopeDict = dict[str, dict[Edge[InterstateEdge], set[Edge[InterstateEdge] 
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class StateReachability(ppl.Pass):
     """
     Evaluates state reachability (which other states can be executed after each state).
@@ -77,7 +75,6 @@ class StateReachability(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ControlFlowBlockReachability(ppl.Pass):
     """
     Evaluates control flow block reachability (which control flow block can be executed after each control flow block)
@@ -407,7 +404,6 @@ def _transitive_closure_bitsets(succ: list[list[int]]) -> list[int]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SymbolAccessSets(ppl.ControlFlowRegionPass):
     """
     Evaluates symbol access sets (which symbols are read/written in each control flow block or interstate edge).
@@ -438,7 +434,6 @@ class SymbolAccessSets(ppl.ControlFlowRegionPass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AccessSets(ppl.Pass):
     """
     Evaluates memory access sets (which arrays/data descriptors are read/written in each control flow block).
@@ -511,7 +506,6 @@ class AccessSets(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FindAccessStates(ppl.Pass):
     """
     For each data descriptor, creates a set of states in which access nodes of that data are used.
@@ -550,7 +544,6 @@ class FindAccessStates(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FindSingleUseData(ppl.Pass):
     """
     For each SDFG find all data descriptors that are referenced in exactly one location.
@@ -623,7 +616,6 @@ class FindSingleUseData(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FindAccessNodes(ppl.Pass):
     """
     For each data descriptor, creates a dictionary mapping states to all read and write access nodes with the given
@@ -667,7 +659,6 @@ class FindAccessNodes(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SymbolWriteScopes(ppl.ControlFlowRegionPass):
     """
     For each symbol, create a dictionary mapping each interstate edge writing to that symbol to the set of interstate
@@ -773,7 +764,6 @@ class SymbolWriteScopes(ppl.ControlFlowRegionPass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ScalarWriteShadowScopes(ppl.Pass):
     """
     For each scalar or array of size 1, create a dictionary mapping writes to that data container to the set of reads
@@ -1040,7 +1030,6 @@ class ScalarWriteShadowScopes(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AccessRanges(ppl.Pass):
     """
     For each data descriptor, finds all memlets used to access it (read/write ranges).
@@ -1078,7 +1067,6 @@ class AccessRanges(ppl.Pass):
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FindReferenceSources(ppl.Pass):
     """
     For each Reference data descriptor, finds all memlets used to set it. If a Tasklet was used
@@ -1171,7 +1159,6 @@ class FindReferenceSources(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DeriveSDFGConstraints(ppl.Pass):
     CATEGORY: str = "Analysis"
 
@@ -1212,7 +1199,6 @@ class DeriveSDFGConstraints(ppl.Pass):
         return {}, invariants, {}
 
 
-@transformation.explicit_cf_compatible
 class StatePropagation(ppl.ControlFlowRegionPass):
     """
     Analyze a control flow region to determine the number of times each block inside of it is executed in the form of a
@@ -1222,9 +1208,12 @@ class StatePropagation(ppl.ControlFlowRegionPass):
     number of executions being 0 indicates that the number of executions is dynamically unbounded.
     Additionally, the pass annotates each block with a `ranges` property, which indicates for loop variables defined
     at that block what range of values the variable may take on.
+    The SDFG the pass is applied to is executed exactly once, so the counts of a nested SDFG analyzed on its own are
+    per invocation (as memlet propagation out of it requires). An SDFG nested in the analyzed one is executed as many
+    times as its parent state is.
     Note: This path directly annotates the graph.
-    This pass supersedes `dace.sdfg.propagation.propagate_states` and is based on its algorithm, with significant
-    simplifications thanks to the use of control flow regions.
+    This pass is what ``dace.sdfg.propagation.propagate_states`` runs, and is based on its former state-machine
+    algorithm, with significant simplifications thanks to the use of control flow regions.
     """
 
     CATEGORY: str = "Analysis"
@@ -1233,6 +1222,14 @@ class StatePropagation(ppl.ControlFlowRegionPass):
         super().__init__()
         self.top_down = True
         self.apply_to_conditionals = True
+        self._analyzed_sdfg: SDFG | None = None
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[int, Any | None] | None:
+        self._analyzed_sdfg = sdfg
+        try:
+            return super().apply_pass(sdfg, pipeline_results)
+        finally:
+            self._analyzed_sdfg = None
 
     def depends_on(self):
         return [ControlFlowBlockReachability]
@@ -1310,9 +1307,9 @@ class StatePropagation(ppl.ControlFlowRegionPass):
                 b.ranges = region.ranges
         else:
             if isinstance(region, SDFG):
-                # The root SDFG is executed exactly once, any other, nested SDFG is executed as many times as the parent
-                # state is.
-                if region is region.root_sdfg:
+                # The analyzed (or root) SDFG is executed exactly once, any other, nested SDFG is executed as many times
+                # as the parent state is.
+                if region is self._analyzed_sdfg or region is region.root_sdfg:
                     region.executions = 1
                     region.dynamic_executions = False
                 elif region.parent:
@@ -1382,7 +1379,6 @@ class StatePropagation(ppl.ControlFlowRegionPass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ConditionUniqueWrites(ppl.Pass):
     """
     Finds all access nodes in ConditionalBlocks, which are not written in all branches (i.e. these locations are not guaranteed to be written to).

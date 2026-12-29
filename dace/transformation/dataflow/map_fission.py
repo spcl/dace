@@ -19,7 +19,6 @@ from dace.symbolic import pystr_to_symbolic
 from dace.transformation import helpers, transformation
 
 
-@transformation.explicit_cf_compatible
 class MapFission(transformation.SingleStateTransformation):
     """Implements the MapFission transformation.
     Map fission refers to subsuming a map scope into its internal subgraph,

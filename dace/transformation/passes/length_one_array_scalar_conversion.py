@@ -47,7 +47,6 @@ from dace.sdfg import SDFG, InterstateEdge, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 #: Rewrites one source-text slot; see :func:`rewrite_code_slots`.
 CodeSlotRewriter = Callable[[str], str]
@@ -274,7 +273,6 @@ def _copyout_state(sdfg: SDFG) -> SDFGState:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ConvertLengthOneArraysToScalars(ppl.Pass):
     """Rewrite every length-1 ``Array`` (shape ``(1,)``) to a true ``Scalar`` of the same dtype, and
     drop the ``[0]`` accessors that referenced it. Transient arrays are rewritten in place; a
@@ -549,7 +547,6 @@ class ConvertLengthOneArraysToScalars(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ConvertScalarsToLengthOneArrays(ppl.Pass):
     """Inverse of ``ConvertLengthOneArraysToScalars``: rewrite every ``Scalar`` to a length-1 ``Array``
     (shape ``(1,)``). Transient scalars are rewritten in place; a non-transient scalar is STAGED into a

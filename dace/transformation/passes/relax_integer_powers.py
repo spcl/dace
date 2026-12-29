@@ -24,7 +24,6 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic import ipow
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 #: The facts at the expression being relaxed, derived only when it holds a power.
 FactsOf = Callable[[], symbolic.Facts]
@@ -223,7 +222,6 @@ class PowerRelaxer:
                     self.relax_subset(sub, at(edge.dst))
 
 
-@transformation.explicit_cf_compatible
 class RelaxIntegerPowers(ppl.Pass):
     """Prepares size, subscript and bound expressions for code generation. Lowers a power with a nonnegative integer
     exponent to ``ipow``, and Python's division and modulo to C's where both round alike."""

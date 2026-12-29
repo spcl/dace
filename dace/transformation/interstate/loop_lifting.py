@@ -12,7 +12,6 @@ from dace.transformation.interstate.loop_detection import DetectLoop
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
     def can_be_applied(
         self,
@@ -258,5 +257,4 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
             keep_iterator_type(loop, sdfg.symbols[itvar], sdfg.symbols)
             sdfg.remove_symbol(itvar)
 
-        sdfg.root_sdfg.using_explicit_control_flow = True
         sdfg.reset_cfg_list()

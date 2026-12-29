@@ -37,7 +37,6 @@ def _is_view_of(state: SDFGState, node: nodes.Node, viewed: nodes.AccessNode) ->
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class InlineSDFG(transformation.SingleStateTransformation):
     """
     Inlines a single-state nested SDFG into a top-level SDFG.
@@ -994,7 +993,6 @@ def _rename_copy_memlet(edge: MultiConnectorEdge, state: SDFGState, new_data: st
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class InlineTransients(transformation.SingleStateTransformation):
     """
     Inlines all transient arrays that are not used anywhere else into a nested SDFG.
@@ -1108,7 +1106,6 @@ class InlineTransients(transformation.SingleStateTransformation):
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class RefineNestedAccess(transformation.SingleStateTransformation):
     """
     THIS TRANSFORMATION IS DEPRECATED AND WILL BE REMOVED IN A FUTURE VERSION.
@@ -1156,7 +1153,6 @@ class RefineNestedAccess(transformation.SingleStateTransformation):
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class NestSDFG(transformation.MultiStateTransformation):
     """Implements SDFG Nesting, taking an SDFG as an input and creating a
     nested SDFG node from it."""
