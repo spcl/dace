@@ -13,6 +13,15 @@ Scalar-to-Symbol Promotion
    :show-inheritance:
 
 
+Symbol-to-Scalar Demotion
+-------------------------
+
+.. automodule:: dace.transformation.passes.demote_non_structural_symbols
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+
 Dead Memory Elimination and Merging
 -----------------------------------
 
