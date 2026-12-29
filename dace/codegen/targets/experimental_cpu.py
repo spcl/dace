@@ -341,7 +341,9 @@ def hands_on_unchanged(
         and isinstance(dst_node, nodes.AccessNode)
         and src_node.data == dst_node.data
         and all(
-            e.data.data == src_node.data and (e.data.other_subset is None or e.data.other_subset == e.data.subset)
+            e.data.data == src_node.data
+            and e.data.wcr is None
+            and (e.data.other_subset is None or e.data.other_subset == e.data.subset)
             for e in dfg.memlet_path(edge)
         )
     )

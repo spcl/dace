@@ -321,8 +321,7 @@ def broadcast_count(A: dace.int32[N, WIDTH], counts: dace.int32[N], out: dace.in
                 o = c
 
 
-@pytest.mark.gpu
-def test_global_memory_written_by_one_thread():
+def broadcast_count_on_the_gpu() -> dace.SDFG:
     sdfg = broadcast_count.to_sdfg(simplify=True)
     for desc in sdfg.arrays.values():
         if not desc.transient:
@@ -330,6 +329,21 @@ def test_global_memory_written_by_one_thread():
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.params == ["i"]:
             node.map.schedule = dace.ScheduleType.GPU_Device
+    return sdfg
+
+
+# Reproducer (never remove): the legacy generator copied counts[0] onto counts[i] in every block (the node "counts" of the
+# map writes to the one behind its exit), a race that also changed "out" (review for spcl/dace main, 89bb344bcb)
+@pytest.mark.parametrize("implementation", ("legacy", "experimental"))
+def test_an_element_handed_on_through_a_map_exit_is_no_copy(implementation):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = next(c for c in broadcast_count_on_the_gpu().generate_code() if c.language == "cu").clean_code
+    assert "GlobalToGlobal" not in code, code
+
+
+@pytest.mark.gpu
+def test_global_memory_written_by_one_thread():
+    sdfg = broadcast_count_on_the_gpu()
     code = next(c for c in sdfg.generate_code() if c.language == "cu").clean_code
     # The threads communicate through "counts", which the compiler must then not assume is modified by nobody else
     kernel = code[code.index("__global__") :]
@@ -348,6 +362,8 @@ def test_global_memory_written_by_one_thread():
 
 if __name__ == "__main__":
     test_block_reduction_across_states()
+    for generator in ("legacy", "experimental"):
+        test_an_element_handed_on_through_a_map_exit_is_no_copy(generator)
     test_global_memory_written_by_one_thread()
     test_states_order_global_memory()
     test_transitions_read_after_thread_block_maps()
