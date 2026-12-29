@@ -15,9 +15,10 @@ from dace import dtypes
 from dace.properties import CodeBlock
 from dace.sdfg import infer_types
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation.auto.data_placement import ApplyGPUStorage
 from dace.transformation.interstate import StateFusion
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 
 N = dace.symbol("N")
@@ -337,7 +338,58 @@ def test_a_value_written_and_read_inside_a_size1_kernel_leaves_it():
     assert takes and not any(re.search(r"const double[^,]*\bA_gpu\b", line) for line in takes), takes
 
 
+def one_arm_returns(kernel_first: bool) -> dace.SDFG:
+    """One arm writes ``A`` on the host and returns, the other in a kernel, and a kernel reads ``A`` after them."""
+    sdfg = dace.SDFG("one_arm_returns")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64)
+    sdfg.add_symbol("c", dace.int64)
+    versions = ConditionalBlock("versions")
+    sdfg.add_node(versions, is_start_block=True)
+    leaves, goes_on = (ControlFlowRegion(label, sdfg=sdfg) for label in ("leaves", "goes_on"))
+    arms = (goes_on, leaves) if kernel_first else (leaves, goes_on)
+    versions.add_branch(CodeBlock("c > 0"), arms[0])
+    versions.add_branch(None, arms[1])
+    write = leaves.add_state("host_write", is_start_block=True)
+    five = write.add_tasklet("five", {}, {"o"}, "o = 5.0")
+    write.add_edge(five, "o", write.add_write("A"), None, dace.Memlet("A[0]"))
+    leave = ReturnBlock("leave")
+    leaves.add_node(leave)
+    leaves.add_edge(write, leave, dace.InterstateEdge())
+    after = sdfg.add_state("after")
+    sdfg.add_edge(versions, after, dace.InterstateEdge())
+    for state, out in ((goes_on.add_state("bump", is_start_block=True), "A"), (after, "B")):
+        state.add_mapped_tasklet(
+            f"write_{out}",
+            {"i": "0:N"},
+            {"a": dace.Memlet("A[i]")},
+            "o = a + 1",
+            {"o": dace.Memlet(f"{out}[i]")},
+            external_edges=True,
+        )
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): the arm that returns set where the other one leaves its data, OffloadToAccelerator: the array
+# went to the host and back between two kernels, or to the device right before the return (4c93428a96)
+@pytest.mark.parametrize("kernel_first", (True, False))
+def test_an_arm_that_returns_does_not_place_the_data_after_the_branch(kernel_first):
+    sdfg = one_arm_returns(kernel_first)
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+    versions = next(block for block in sdfg.nodes() if isinstance(block, ConditionalBlock))
+    arms = {arm.label: arm for _, arm in versions.branches}
+    copies = {
+        label: [state.label for state in arm.states() if state.label.startswith("copy")] for label, arm in arms.items()
+    }
+    assert copies["leaves"] == [], copies
+    assert not any("to_host" in label for label in copies["goes_on"]), copies
+
+
 if __name__ == "__main__":
+    for kernel_first in (True, False):
+        test_an_arm_that_returns_does_not_place_the_data_after_the_branch(kernel_first)
     test_an_early_return_hands_back_what_the_host_wrote()
     test_a_host_write_between_two_kernels_reaches_the_device()
     test_a_branch_reads_an_array_that_the_device_overwrites_later()

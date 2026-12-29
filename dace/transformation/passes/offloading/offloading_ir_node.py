@@ -88,7 +88,8 @@ class OffloadingIRNode:
             if any(next is self.close for next in node.next):
                 routes[node] = 1
             elif expanded:  # the IR is a DAG, so every child is counted before its parent pops again
-                routes[node] = min(2, sum(routes[next] for next in node.next))
+                # An arm that jumps out of the section has no next node yet, and is a route of its own
+                routes[node] = min(2, sum(routes[next] for next in node.next)) if node.next else 1
             else:
                 stack.append((node, True))
                 stack.extend((next, False) for next in node.next if next not in routes)

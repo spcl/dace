@@ -2337,10 +2337,11 @@ class OffloadToAccelerator(ppl.Pass):
                     outer_node.append_node(curr_node)
 
                 if isinstance(block, ConditionalBlock):
-                    # parse branches and connect each branch to close node
-                    for _, branch in block.branches:
-                        branch_end: OffloadingIRNode = self._parse_to_IR(sdfg, branch, curr_node)
-                        # TODO: FIND ALL TAILS
+                    ends = [(branch, self._parse_to_IR(sdfg, branch, curr_node)) for _, branch in block.branches]
+                    # An arm that ends in a jump has no say in where the others leave their data. If all do, nothing
+                    # reaches the blocks after the conditional, and they are placed as if every arm did.
+                    arriving = [end for branch, end in ends if not ends_in_jump(branch)]
+                    for branch_end in arriving or [end for _, end in ends]:
                         branch_end.append_node(required(outer_node.close))
 
                 # loop
@@ -3483,6 +3484,11 @@ class OffloadToAccelerator(ppl.Pass):
 
             # Tasklets turning host-pinned data into scalars stay host work: wrapped, a kernel would dereference
             # the host pointer, while the scalar reaches kernels by value.
+def ends_in_jump(region: ControlFlowRegion) -> bool:
+    """Whether every way through ``region`` ends in a return, a break or a continue."""
+    return all(isinstance(block, (ReturnBlock, BreakBlock, ContinueBlock)) for block in region.sink_nodes())
+
+
             pinned = host_connector_data(state)
             partition -= OrderedSet(
                 node for node in partition if self.reads_host_pins_into_scalars(sdfg, state, node, pinned)
