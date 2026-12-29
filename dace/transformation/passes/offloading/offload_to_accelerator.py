@@ -551,7 +551,9 @@ class OffloadToAccelerator(ppl.Pass):
             for node in state.data_nodes():
                 if node.data in sdfg.arrays:
                     sources.setdefault(node.data, OrderedSet()).update(
-                        edge.src.data if isinstance(edge.src, nodes.AccessNode) else "" for edge in state.in_edges(node)
+                        edge.src.data if isinstance(edge.src, nodes.AccessNode) else ""
+                        for edge in state.in_edges(node)
+                        if not edge.data.is_empty()
                     )
 
         def on_device(name: str) -> bool:

@@ -138,7 +138,31 @@ def test_a_seeded_accumulation_on_the_device_keeps_the_values():
         assert float(b[0]) == np.max(np.abs(values)), (values, b)
 
 
+# Reproducer (never remove): an edge that only orders a scalar after a tasklet counted as a write of it, so the element went to
+# the host and the program waited for it ahead of a launch (tsvc_2_s255, 01c3fc5fa9)
+def test_an_element_that_only_a_size1_kernel_reads_stays_on_the_device():
+    sdfg = dace.SDFG("element_for_a_size1_kernel")
+    sdfg.add_symbol("N", dace.int64)
+    for name in "ab":
+        sdfg.add_array(name, ["N"], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_scalar("x", dace.float64, transient=True)
+    state = sdfg.add_state()
+    double = {"v": dace.Memlet("b[i]")}, "w = 2.0 * v", {"w": dace.Memlet("a[i]")}
+    state.add_mapped_tasklet("double", {"i": "2:N"}, *double, external_edges=True)
+    element, again = state.add_access("x"), state.add_access("x")
+    state.add_nedge(state.add_read("b"), element, dace.Memlet("b[N - 1]"))
+    readers = [state.add_tasklet(f"reader_{k}", {"v"}, {"w"}, "w = v + 1.0") for k in range(2)]
+    state.add_nedge(readers[0], again, dace.Memlet())
+    for k, access in enumerate((element, again)):
+        state.add_edge(access, None, readers[k], "v", dace.Memlet("x[0]"))
+        state.add_edge(readers[k], "w", state.add_write("a"), None, dace.Memlet(f"a[{k}]"))
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert sdfg.arrays["x"].storage is dtypes.StorageType.GPU_Global
+
+
 if __name__ == "__main__":
+    test_an_element_that_only_a_size1_kernel_reads_stays_on_the_device()
     test_a_device_staged_scalar_is_not_copied_back_to_the_host()
     test_a_device_staged_scalar_keeps_the_running_maximum()
     test_the_seed_of_a_device_accumulation_is_computed_on_the_device()
