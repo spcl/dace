@@ -14,6 +14,7 @@ import numpy
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
+from dace.frontend.python.iterators import BINARY_OPERATORS
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indexed_subset,
@@ -22,7 +23,7 @@ from dace.frontend.python.nextgen.lowering.access import (
     substitute_data_operands,
 )
 from dace.frontend.python.nextgen.lowering.mechanisms import overlap, runtime_checks
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics.inferred import broadcast_shapes
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -90,10 +91,89 @@ def emit_computation(
         operands = [node.left, *node.comparators] if isinstance(node, ast.Compare) else operands
         if any(isinstance(each, (ast.Tuple, ast.List)) for each in operands):
             raise state.context.unsupported("Generated code does not support operators on sequences", value, "operator")
+    if isinstance(value, ast.BinOp):
+        _check_operands_of_operator(value, statement, state)
     value = replace_boolean_inversion(value, state)
     code, operands = substitute_data_operands(value, state)
     code = _cast_operands(code, value, state)
     emit_elementwise(target, code, operands, statement, state, wcr=wcr)
+
+
+def _check_operands_of_operator(value: ast.BinOp, statement: ast.stmt, state: LoweringState) -> None:
+    """
+    Emits a check for operands that are an error in Python or NumPy and have an undefined result in C++: a zero divisor
+    of a Python number, and a negative exponent of an integer.
+
+    There is no check if the operands are known to be valid, nor in each iteration of a map. The size of an array is
+    assumed to be large enough for the program (as in ``1 / (N - 1)``).
+    """
+    if state.emitter.in_dataflow_scope:
+        return
+    inference = state.inference
+    operand_values = inference.binary_operand_values(value)
+    if operand_values is None:
+        return
+    _check_python_integers(value, operand_values, statement, state)
+    divisor = value.right
+    operand = inference.infer(divisor)
+    names = symbolic.symlist(operand.value) if operand.kind == "symbolic" else None
+    is_size = bool(names) and state.context.size_symbols.issuperset(names)
+    code = f"({astutils.unparse(divisor)})"
+
+    def is_nonnegative(expression: str) -> bool | None:
+        return inference.is_nonnegative(ast.parse(expression, mode="eval").body, 1)
+
+    if isinstance(value.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+        # The operators of NumPy have a result
+        if is_size or not all(isinstance(each, (int, float, complex)) for each in operand_values):
+            return
+        if operand.kind == "constant" and operand.value != 0:
+            return
+        if operand.kind == "symbolic" and (is_nonnegative(f"{code} - 1") or is_nonnegative(f"-{code} - 1")):
+            return
+        types = [type(each) for each in operand_values]
+        try:
+            BINARY_OPERATORS[type(value.op)](types[0](1), types[1](0))
+        except ZeroDivisionError as error:
+            runtime_checks.raise_if(f"{code} == 0", "ZeroDivisionError", str(error), statement, state)
+    elif isinstance(value.op, ast.Pow):
+        dtype = inference.binary_operation_dtype(value)
+        if is_size or operand.kind == "constant" or dtype not in dtypes.INTEGER_TYPES or is_nonnegative(code):
+            return
+        if all(isinstance(each, int) for each in operand_values):
+            message = (
+                "The power of a Python integer with a negative exponent is a fraction, but the program computes "
+                "integers. Convert the base to a floating-point number"
+            )
+        else:
+            message = "Integers to negative integer powers are not allowed."
+        condition = f"{code} < 0"
+        if operand.is_data and isinstance(operand.descriptor, data.Array):
+            names = [state.context.fresh_name("__negative") for _ in range(2)]
+            for assignment in (f"{names[0]} = {condition}", f"{names[1]} = {names[0]}.any()"):
+                node = ast.fix_missing_locations(ast.copy_location(ast.parse(assignment).body[0], statement))
+                lower_statement(node, state)
+            condition = names[1]
+        runtime_checks.raise_if(condition, "ValueError", message, statement, state)
+
+
+def _check_python_integers(
+    value: ast.BinOp, operand_values: list, statement: ast.stmt, state: LoweringState
+) -> None:
+    """
+    Emits a check for the value of a Python integer in an operation with an array of narrower integers, which NumPy
+    converts to the type of the array. There is no check for scalars, as it could prevent loops from being parallelized.
+    """
+    for side, array in zip((value.left, value.right), reversed(operand_values)):
+        if not isinstance(array, data.Array) or not state.inference.is_python_number(side):
+            continue
+        dtype = numpy.dtype(array.dtype.type)
+        if dtype.kind not in "iu" or dtype.itemsize == 8 or state.inference.infer(side).dtype != dtypes.int64:
+            continue
+        code, limits = f"({astutils.unparse(side)})", numpy.iinfo(dtype)
+        message = f"Python integer out of bounds for {dtype}"
+        condition = f"{code} < {limits.min} or {code} > {limits.max}"
+        runtime_checks.raise_if(condition, "OverflowError", message, statement, state)
 
 
 def replace_boolean_inversion(value: ast.expr, state: LoweringState) -> ast.expr:
@@ -114,6 +194,8 @@ class _BooleanInversion(ast.NodeTransformer):
 
 def _is_boolean(node: ast.expr, state: LoweringState) -> bool:
     """Whether an expression is a boolean array or NumPy scalar."""
+    if state.inference.is_python_number(node):
+        return False
     inferred = state.inference.infer(node)
     return inferred.is_data and inferred.descriptor.dtype in (dtypes.bool, dtypes.bool_)
 

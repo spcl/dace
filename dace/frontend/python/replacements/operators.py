@@ -149,6 +149,10 @@ def _is_op_bitwise(op: str):
     return False
 
 
+def _is_op_bitwise_logic(op: str):
+    return op in {"BitOr", "BitXor", "BitAnd"}
+
+
 def _is_op_boolean(op: str):
     if op in {
         "And",
@@ -299,6 +303,9 @@ def _result_type(
                 restype = _floating_type(max(dtype1, dtype2, key=lambda dtype: dtype.bytes))
             elif operator in ("FloorDiv", "Mod", "Pow", "LShift", "RShift", *MODULO_CALLS) and restype == dtypes.bool_:
                 restype = dtypes.int8
+            if restype in (dtypes.bool_, dtypes.int8) and not _is_op_bitwise_logic(operator):
+                if all(type(argument) is bool for argument in arguments):  # Integers in Python, unlike NumPy booleans
+                    restype = dtypes.int64
 
             exponent = arguments[1] if operator == "Pow" and is_integer else None
             if isinstance(exponent, Number) and exponent < 0:

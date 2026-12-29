@@ -172,14 +172,16 @@ class NameFacts:
         return name not in self.reads or any(id(statement) not in block for block in self.reads[name])
 
 
-def name_facts(body: list[ast.stmt] | None) -> NameFacts:
+def name_facts(body: list[ast.stmt] | None, parameters: Mapping[str, bool] | None = None) -> NameFacts:
     """
     Computes the facts about the names of a function from a summary of all of their definitions.
 
     :param body: The canonical statements, or None if the function has no statements that define names.
+    :param parameters: Whether each parameter of the function is a Python number when the function is called.
     """
+    parameters = parameters or {}
     if body is None:
-        return NameFacts()
+        return NameFacts(python_numbers=frozenset(name for name, is_number in parameters.items() if is_number))
     summary = summarize_definitions(body)
     data_sourced = {
         name
@@ -189,7 +191,7 @@ def name_facts(body: list[ast.stmt] | None) -> NameFacts:
     return NameFacts(
         frozenset(summary.definitions),
         frozenset(data_sourced),
-        frozenset(_python_number_names(summary)),
+        frozenset(_python_number_names(summary, parameters)),
         frozenset(
             name for name, each in summary.definitions.items() if len(each) > 1 or each[0].value is None
         ),
@@ -199,24 +201,45 @@ def name_facts(body: list[ast.stmt] | None) -> NameFacts:
     )
 
 
-def _python_number_names(summary: DefinitionSummary) -> set[str]:
-    """The names whose assigned values are all Python numbers (see :class:`NameFacts`)."""
+#: Functions that always return a Python number
+_NUMBER_FUNCTIONS = frozenset({"int", "float", "bool", "complex", "len"})
+
+
+def _python_number_names(summary: DefinitionSummary, parameters: Mapping[str, bool]) -> set[str]:
+    """
+    The names whose values are all Python numbers (see :class:`NameFacts`).
+
+    :param parameters: Whether each parameter is a Python number when the function is called.
+    """
     values = {
-        name: [each.value for each in definitions if not each.is_none]
+        name: [ast.Constant(0) if each.is_counter else each.value for each in definitions if not each.is_none]
         for name, definitions in summary.definitions.items()
     }
     result = {name for name, assigned in values.items() if assigned and None not in assigned}
+    for name, is_number_argument in parameters.items():
+        if not is_number_argument:
+            result.discard(name)
+        elif name not in values:
+            result.add(name)
 
     def is_number(value: ast.expr) -> bool:
         if isinstance(value, ast.Constant):
-            return type(value.value) in (int, float, complex)
+            return type(value.value) in (bool, int, float, complex)
         if isinstance(value, ast.Name):
             return value.id in result
         if isinstance(value, ast.UnaryOp):
-            return not isinstance(value.op, ast.Not) and is_number(value.operand)
+            return isinstance(value.op, ast.Not) or is_number(value.operand)
+        if isinstance(value, ast.Compare):
+            return is_number(value.left) and all(map(is_number, value.comparators))
+        if isinstance(value, ast.BoolOp):
+            return all(map(is_number, value.values))
+        if isinstance(value, ast.Call):
+            return isinstance(value.func, ast.Name) and value.func.id in _NUMBER_FUNCTIONS
+        if isinstance(value, ast.Subscript):
+            return isinstance(value.value, ast.Attribute) and value.value.attr == "shape"
         return isinstance(value, ast.BinOp) and is_number(value.left) and is_number(value.right)
 
-    while others := {name for name in result if not all(map(is_number, values[name]))}:
+    while others := {name for name in result if not all(map(is_number, values.get(name, ())))}:
         result -= others
     return result
 
@@ -412,6 +435,9 @@ class ProgramContext(Observed):
         self.symbolic_scalar_values: dict[str, Any] = {}
         #: Facts about the names of the current function that hold on all of its paths.
         self.name_facts = NameFacts()
+
+        #: The arguments that are symbols and were NumPy scalars in the call
+        self.numpy_scalar_symbols: frozenset[str] = frozenset()
 
         #: Names in explicit tasklets, which may refer to constants that are added to the SDFG later on
         self.tasklet_names: set[str] = set()
@@ -938,6 +964,10 @@ class ProgramContext(Observed):
             self.live_names,
         )
         self.inline_stack.append(function)
+        numbers = {
+            binding.container for name, binding in self.bindings.items() if name in self.name_facts.python_numbers
+        }
+        parameters = {name: container in numbers for name, container in parameter_bindings.items()}
         self.no_callbacks = self.no_callbacks or no_callbacks
         self.caller_containers = frozenset(parameter_bindings.values())
         # The names of temporaries are only unique within a function
@@ -953,7 +983,7 @@ class ProgramContext(Observed):
         self.return_form = ReturnForm(self.revision)
         self.return_dtype = return_dtype
         self.return_hint = return_hint
-        self.name_facts = name_facts(body)
+        self.name_facts = name_facts(body, parameters)
         self.live_names = LiveNames(annotate_liveness(body) if body is not None else None, self.revision)
         self.analyze_sequences(body or [])
         try:

@@ -66,6 +66,14 @@ def frontend_options() -> tuple[tuple[str, Any], ...]:
     return tuple((name, repr(value)) for name, value in options.items() if name not in _OPTIONS_WITHOUT_EFFECT)
 
 
+def is_python_number(descriptor: dt.Data) -> bool:
+    """
+    Whether a descriptor was created for a Python number instead of a NumPy scalar of the same type, whose operators
+    differ. Descriptors do not store this, so that only the arguments of a program have the information.
+    """
+    return getattr(descriptor, "is_python_number", False)
+
+
 @dataclass
 class ProgramCacheKey:
     """A key object representing a single instance of a DaCe program."""
@@ -95,7 +103,7 @@ class ProgramCacheKey:
         self.folded_values = folded_values
         # Freeze entry
         self._tuple = (
-            tuple((k, str(v.to_json())) for k, v in sorted(arg_types.items())),
+            tuple((k, str(v.to_json()), is_python_number(v)) for k, v in sorted(arg_types.items())),
             tuple((k, str(v.to_json())) for k, v in sorted(closure_types.items())),
             tuple((k, _identify(v)) for k, v in sorted(closure_constants.items())),
             tuple(sorted(_make_sortable(a) for a in specified_args)),
