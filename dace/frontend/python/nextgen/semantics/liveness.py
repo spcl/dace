@@ -8,6 +8,7 @@ passes on when it copies or moves them:
 
 - ``live_after``: the names that are live after the statement, before the next one runs.
 - ``live_in_next_iteration``: for loops, the names whose value an iteration takes from the previous one.
+- ``followed_by``: for loops, the statements that can run after it.
 
 Statements that lowering creates do not have these attributes. All names are considered live after them.
 """
@@ -32,7 +33,24 @@ def annotate_liveness(body: list[ast.stmt]) -> frozenset[str]:
     """
     analysis = _Liveness()
     analysis.annotate(body, _NOTHING, _NOTHING, _NOTHING)
+    _annotate_loops(body, [])
     return frozenset(analysis.names)
+
+
+def _annotate_loops(body: list[ast.stmt], following: list[ast.stmt]) -> None:
+    """Sets the ``followed_by`` attribute of all loops in a list of statements."""
+    for i, statement in enumerate(body):
+        nested = [*(getattr(statement, "body", None) or ()), *(getattr(statement, "orelse", None) or ())]
+        if not nested:
+            continue
+        after = [*body[i + 1 :], *following]
+        if isinstance(statement, (ast.For, ast.While)):
+            statement.followed_by = (*statement.orelse, *after)  # Not a list, whose statements would be copied as well
+            _annotate_loops(statement.body, [statement, *after])
+            _annotate_loops(statement.orelse, after)
+        else:
+            _annotate_loops(statement.body, after)
+            _annotate_loops(getattr(statement, "orelse", None) or [], after)
 
 
 def live_after(statement: ast.stmt) -> frozenset[str] | None:
@@ -47,7 +65,7 @@ def live_in_next_iteration(loop: ast.stmt) -> frozenset[str] | None:
 
 def inherit_liveness(new: ast.stmt, old: ast.stmt) -> ast.stmt:
     """Declares that a statement replaces another one, and returns it."""
-    for name in ("live_after", "live_in_next_iteration"):
+    for name in ("live_after", "live_in_next_iteration", "followed_by"):
         if hasattr(old, name):
             setattr(new, name, getattr(old, name))
     return new
@@ -151,7 +169,7 @@ class _Liveness:
             else:
                 read, assigned = self._effects_of(statement)
                 updated = read if isinstance(statement, ast.Return) else read | (live - assigned)
-            live = live if updated == live else updated  # Most statements can share a set
+            live = live if updated == live else frozenset(updated)  # Most statements can share a set
         return live
 
     def _effects_of(self, statement: ast.stmt) -> tuple[frozenset[str], frozenset[str]]:

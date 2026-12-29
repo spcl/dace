@@ -134,6 +134,10 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     }
     for name in sorted(kept - flow.modified):
         _separate_array(name, name in flow.reads | unassigned, flow.reads, statement, state)
+    live = state.context.live_names
+    for name in unassigned - flow.reads - kept:
+        if not live.contains(name, live.current()):  # Nothing uses its value, which may be the symbol of an earlier loop
+            inputs.values[name] = ast.Constant(value=None)
     # The inputs must be known before the names refer to the results
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
@@ -487,7 +491,11 @@ def _kept_results(
     for name in names - only_updated:
         if not isinstance(context.containers[context.container_of(name)], data.Array):
             continue
-        if (live is None or name in live) and _may_reach(name, calls, statements, lambda _: True):
+        first = next((i for i, each in enumerate(statements) if name in name_flow(each).bound), 0)
+        if isinstance(statements[first], ast.Assign):  # Reads the previous value (``x = f(x)``)
+            first += 1
+        received = [call for call in calls if any(call is each for each in _calls(statements[first:]))]
+        if received and (live is None or name in live) and _may_reach(name, received, statements, lambda _: True):
             result.add(name)
             receiver = kept_arrays.describe(name, calls, statements[0], state)
             state.emitter.report_kept(

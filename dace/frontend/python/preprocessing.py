@@ -1708,6 +1708,8 @@ class LoopUnroller(ast.NodeTransformer):
 
         if explicitly_requested and cannot_unroll:
             raise DaceUsageError(None, node, 'Cannot unroll loop due to "break", "continue", or "else" statements.')
+        if node.orelse:
+            return node
 
         if self.keep_ranges and not explicitly_requested and _changes_items(node):
             return node  # Each iteration would read the new value, but the items were evaluated before the loop
@@ -1842,6 +1844,15 @@ class LoopUnroller(ast.NodeTransformer):
             elembody = [astutils.copy_tree(stmt) for stmt in node.body]
             replace = astutils.ASTFindReplace(dict(zip(to_replace, elem)))
             new_body.extend(replace.visit(stmt) for stmt in elembody)
+
+        if cannot_unroll:
+            # Without the loop, ``break`` would leave the surrounding one. Conditions with the elements of the loop can
+            # be known, so that no such statement remains (``for x in objects: if x.skip: break``)
+            remaining = ast.Module([astutils.copy_tree(stmt) for stmt in new_body], [])
+            cflow_finder = _FindBreakContinueStmts()
+            cflow_finder.visit(ConditionalCodeResolver(self.globals, self.resolver).visit(remaining))
+            if cflow_finder.has_cflow:
+                return node
 
         return new_body
 

@@ -31,6 +31,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
     loop_carried,
     static_values,
 )
+from dace.frontend.python.nextgen.lowering.mechanisms.conditional_rebinding import track_assignments
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.frontend.python.nextgen.semantics.inferred import is_fractional
@@ -195,11 +196,19 @@ def _check_names(expression: ast.expr, state: LoweringState) -> None:
 
 @rule(ast.While)
 def lower_while(statement: ast.While, state: LoweringState) -> None:
+    tracked = track_assignments(statement, state)
+    if tracked is not None:
+        state.lower_body(tracked)
+        return
     loop_carried.lower_loop(statement, lambda s: _lower_while_loop(statement, s), state, set())
 
 
 @rule(ast.For)
 def lower_for(statement: ast.For, state: LoweringState) -> None:
+    tracked = track_assignments(statement, state)
+    if tracked is not None:
+        state.lower_body(tracked)
+        return
     if cpa.is_range_iterator(statement.iter, state.context.globals):
         arguments = [_convert_python_object(argument, "int", dtypes.int64, state) for argument in statement.iter.args]
         # Surrounding loops can lower the statement again, so it must not change
