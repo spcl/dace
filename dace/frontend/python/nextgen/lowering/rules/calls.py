@@ -33,6 +33,7 @@ from dace.frontend.python.common import (
     SDFGConvertible,
     closure_array_identities,
     closure_constant_descriptor,
+    containers_of_keywords,
     interpreter_callable,
 )
 from dace.frontend.python.nextgen.canonical import cpa
@@ -63,8 +64,10 @@ from dace.frontend.python.nextgen.lowering.rules.returns import (
 from dace.frontend.python.nextgen.provenance import EXPRESSION_SOURCE_ATTRIBUTE
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.frontend.python.return_hints import ReturnHint
+from dace.sdfg.analysis.schedule_tree import frontend_nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.copying import copy_sdfg
+from dace.sdfg.replace import replace_properties_dict
 from dace.utils import find_new_name, prod
 
 
@@ -1369,6 +1372,31 @@ def _record_kept_arrays(
         context.aliases.record_received(key, receiver)
 
 
+def _result_descriptor_of_sdfg(
+    sdfg: Any, name: str, arguments: dict[str, str], statement: ast.stmt, state: LoweringState
+) -> data.Data:
+    """
+    The type of a result of an SDFG call. The sizes of the arguments replace the symbols of the SDFG, as in
+    ``return A + 1`` with ``A: dace.float64[N]``.
+    """
+    context, mapping = state.context, {}
+    result = copy.deepcopy(sdfg.arrays[name])
+    for parameter, argument in arguments.items():
+        if argument in context.containers and parameter in sdfg.arrays:
+            frontend_nodes.bind_descriptor_symbols(sdfg.arrays[parameter], context.containers[argument], mapping)
+        elif parameter in sdfg.symbols:
+            mapping[parameter] = symbolic.pystr_to_symbolic(argument)
+    symbolic.safe_replace(mapping, lambda replaced: replace_properties_dict(result, replaced))
+    unknown = {str(symbol) for symbol in result.free_symbols} - context.symbols.keys() - context.constants.keys()
+    if unknown:
+        raise context.unsupported(
+            f'The size of the result of "{sdfg.name}" depends on {sorted(unknown)}, which only it defines',
+            statement,
+            "inline-fallback",
+        )
+    return result
+
+
 def _lower_sdfg_call(
     target: ast.expr | None,
     call: ast.Call,
@@ -1385,13 +1413,16 @@ def _lower_sdfg_call(
     sdfg, owns_sdfg = _with_unique_callbacks(sdfg, state, owns_sdfg)
     arguments: dict[str, str] = {}
     argument_names, constant_names = _sdfg_positional_parameters(callee, sdfg)
+    containers = containers_of_keywords([name for name in argument_names if name is not None])
     for name, argument in zip(argument_names, call.args):
         if name is None:  # Compile-time argument, which is part of the SDFG
             continue
+        name = containers.get(name, name)
         arguments[name] = _sdfg_call_argument(name, argument, sdfg, statement, state)
     for keyword in call.keywords:
         if keyword.arg is not None and keyword.arg not in constant_names:
-            arguments[keyword.arg] = _sdfg_call_argument(keyword.arg, keyword.value, sdfg, statement, state)
+            name = containers.get(keyword.arg, keyword.arg)
+            arguments[name] = _sdfg_call_argument(name, keyword.value, sdfg, statement, state)
     # Global arrays of the callee, which can have another name in this program
     closure = callee.__sdfg_closure__() if hasattr(callee, "__sdfg_closure__") else {}
     for name, array in closure.items():
@@ -1409,7 +1440,8 @@ def _lower_sdfg_call(
             return_targets.append(arguments.pop(name))
             continue
         hint = target.id if isinstance(target, ast.Name) and len(returned) == 1 else f"__{sdfg.name}_result"
-        return_targets.append(state.context.add_container(hint, copy.deepcopy(sdfg.arrays[name])))
+        descriptor = _result_descriptor_of_sdfg(sdfg, name, arguments, statement, state)
+        return_targets.append(state.context.add_container(hint, descriptor))
 
     state.emitter.emit(
         tn.SDFGCallNode(

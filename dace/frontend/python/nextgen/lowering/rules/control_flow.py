@@ -13,7 +13,7 @@ import numpy
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
-from dace.frontend.python.common import DaceSyntaxError, DaceUsageError
+from dace.frontend.python.common import CPP_KEYWORDS, DaceSyntaxError, DaceUsageError
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
@@ -309,9 +309,10 @@ def _is_forward(step: str, state: LoweringState) -> bool | None:
 def _iteration_symbol(name: str, state: LoweringState) -> str:
     """
     Returns the symbol for the variable of a loop or map. It has another name if a container has the same name (``i = 1``
-    before the loop), which SDFGs do not support, or an enclosing loop, whose value would change.
+    before the loop), which SDFGs do not support, or an enclosing loop, whose value would change, or if the name is a
+    keyword in C++.
     """
-    if name in state.context.containers or name in state.context.active_symbols:
+    if name in CPP_KEYWORDS or name in state.context.containers or name in state.context.active_symbols:
         return state.context.fresh_name(f"{name}_")
     return name
 

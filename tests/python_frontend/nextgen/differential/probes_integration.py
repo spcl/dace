@@ -360,6 +360,31 @@ def tick(x):
     return x + 0.5
 
 
+# Found with the previous ones: loops over lists were unrolled although they contain ``break`` or ``continue``
+
+
+@probe('integ.loops', A4)
+def break_in_loop_over_list(A):
+    for j in range(3):
+        for x in [A[1], 4.0]:
+            if x > 3:
+                break
+            A[0] += 1
+        A[2] += 1
+    return A
+
+
+@probe('integ.loops', A4)
+def continue_and_else_in_loop_over_list(A):
+    for i in (1, 2, 3):
+        if i == 2:
+            continue
+        A[i] += 1
+    else:
+        A[0] = 9
+    return A
+
+
 # ----------------------------------------------------------------------------------------------- B4: isolated nodes
 
 
@@ -390,12 +415,12 @@ def modified_parameter_named_like_keyword(register):
 # ----------------------------------------------------------------------------------- B6: sizes of nested programs
 
 
-@dace.program
+@dace.program(inline=False)
 def plus_one(A: dace.float64[N]):
     return A + 1
 
 
-@dace.program
+@dace.program(inline=False)
 def first_half(A: dace.float64[N]):
     return A[:N // 2] * 2
 
@@ -407,8 +432,7 @@ def nested_program_with_symbolic_result(A):
 
 @probe('integ.nested', lambda: (np.arange(6.0), ))
 def nested_program_with_symbolic_part(A: dace.float64[N]):
-    B = first_half(A)
-    return B + plus_one(A[2:5])
+    return first_half(A) + plus_one(A[:3] * 2)
 
 
 # ---------------------------------------------------------------------------------------------------- B7: hints

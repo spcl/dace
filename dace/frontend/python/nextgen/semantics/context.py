@@ -20,7 +20,7 @@ import sympy
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.common import SDFGClosure
+from dace.frontend.python.common import CPP_KEYWORDS, SDFGClosure, containers_of_keywords
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical.name_flow import DefinitionSummary, name_flow, summarize_definitions
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
@@ -36,16 +36,6 @@ from dace.frontend.python.nextgen.semantics.revisions import Observed, ObservedD
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.intervals import Bounds, Ranges, SignFacts, proven_nonnegative
 from dace.sdfg.sdfg import NestedDict
-
-
-#: Names that Python programs can use, but variables in generated code cannot
-_CPP_KEYWORDS = frozenset(
-    "alignas alignof and_eq asm auto bitand bitor bool case catch char compl const const_cast constexpr decltype "
-    "default delete do double dynamic_cast enum explicit export extern float friend goto inline int long mutable "
-    "namespace new noexcept not_eq nullptr operator or_eq private protected public register reinterpret_cast "
-    "restrict short signed sizeof static static_assert static_cast struct switch template this thread_local throw "
-    "typedef typeid typename union unsigned using virtual void volatile wchar_t xor xor_eq".split()
-)
 
 
 @dataclass
@@ -436,12 +426,16 @@ class ProgramContext(Observed):
         self._name_counter = 0
         self._map_label_counters: dict[str, int] = {}
 
+        #: The containers of the arguments that have another name (see :func:`containers_of_keywords`)
+        self.argument_containers = containers_of_keywords(argtypes)
+
         for argument_name, descriptor in argtypes.items():
             if argument_name in symbolic_arguments:
-                self.bind_symbol(argument_name, descriptor.dtype)
+                self.bind_symbol(argument_name, descriptor.dtype, self.argument_containers.get(argument_name))
                 continue
-            self.containers[argument_name] = descriptor
-            self.bindings[argument_name] = Binding(kind="container", container=argument_name)
+            container = self.argument_containers.get(argument_name, argument_name)
+            self.containers[container] = descriptor
+            self.bindings[argument_name] = Binding(kind="container", container=container)
             for free_symbol in descriptor.free_symbols:
                 self.symbols.setdefault(free_symbol.name, free_symbol)
         for value in global_vars.values():
@@ -470,15 +464,16 @@ class ProgramContext(Observed):
 
     def constant_integer_arguments(self) -> frozenset[str]:
         """Returns the names of integer arguments that are containers, although the program never assigns them."""
+        names = {container: name for name, container in self.argument_containers.items()}
         return frozenset(
-            name
-            for name, descriptor in self.containers.items()
+            names.get(container, container)
+            for container, descriptor in self.containers.items()
             if isinstance(descriptor, data.Scalar)
             and not descriptor.transient
             and descriptor.dtype in dtypes.INTEGER_TYPES
             and descriptor.dtype not in (dtypes.bool, dtypes.bool_)
-            and self.bindings.get(name) == Binding(kind="container", container=name)
-            and name not in self.assigned_source_names
+            and self.bindings.get(names.get(container, container)) == Binding(kind="container", container=container)
+            and names.get(container, container) not in self.assigned_source_names
         )
 
     def fresh_name(self, prefix: str = "__tmp") -> str:
@@ -535,7 +530,7 @@ class ProgramContext(Observed):
         descriptor.transient = transient
         _settle_optional(descriptor)
         actual_name = name
-        is_reserved = transient and actual_name in _CPP_KEYWORDS  # Arguments keep the name that the caller uses
+        is_reserved = transient and actual_name in CPP_KEYWORDS  # See ``containers_of_keywords`` for arguments
         if actual_name in self.containers or actual_name in self.symbols or is_reserved:
             actual_name = self.fresh_name(f"{name}_")
         self.containers[actual_name] = descriptor

@@ -1550,7 +1550,12 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
     def visit_With(self, node: ast.With):
         # Avoid parsing "with dace.tasklet"
         try:
-            evald = self.resolver.evaluate(node.items[0].context_expr, self.globals)
+            manager = node.items[0].context_expr
+            if isinstance(manager, ast.Call):  # The arguments may be wrong, which is an error later on
+                function = self.resolver.evaluate(manager.func, self.globals)
+                if function is dace.tasklet or function is dace.named:
+                    return self.generic_visit(node)
+            evald = self.resolver.evaluate(manager, self.globals)
             if evald is dace.tasklet or evald is dace.named or isinstance(evald, (dace.tasklet, dace.named)):
                 return self.generic_visit(node)
         except SyntaxError:

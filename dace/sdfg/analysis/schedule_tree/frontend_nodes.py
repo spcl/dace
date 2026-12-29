@@ -100,7 +100,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
 
         explicit = dict(symbol_mapping)
         for parameter, container in connections.items():
-            _bind_descriptor_symbols(inner.arrays[parameter], containers[container], symbol_mapping)
+            bind_descriptor_symbols(inner.arrays[parameter], containers[container], symbol_mapping)
         symbol_mapping.update(explicit)
 
         returned = [name for name, each in inner.arrays.items() if name.startswith("__return") and not each.transient]
@@ -578,7 +578,7 @@ def _returns_from_loop(sdfg: SDFG) -> bool:
     return False
 
 
-def _bind_descriptor_symbols(declared: data.Data, actual: data.Data, symbol_mapping: dict[str, Any]) -> None:
+def bind_descriptor_symbols(declared: data.Data, actual: data.Data, symbol_mapping: dict[str, Any]) -> None:
     """
     Maps the symbols that a callee declares as extents or strides of an argument to the values of the passed container.
     Symbols that two dimensions define differently keep their own name.

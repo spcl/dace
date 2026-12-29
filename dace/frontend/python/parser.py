@@ -849,6 +849,9 @@ class DaceProgram(pycommon.SDFGConvertible):
             if aname not in self.constant_args:
                 result[aname] = arg
         result.update(kwargs)
+        for name, container in pycommon.containers_of_keywords(self.argnames).items():
+            if name in result and container in sdfg.arg_names:
+                result[container] = result.pop(name)
 
         # Add closure arguments to the call
         result.update(self.__sdfg_closure__())
@@ -1825,7 +1828,8 @@ class DaceProgram(pycommon.SDFGConvertible):
             raise
 
         # Set SDFG argument names, filtering out constants
-        sdfg.arg_names = [a for a in self.argnames if a in argtypes]
+        containers = pycommon.containers_of_keywords(self.argnames) if Config.get_bool("frontend", "use_nextgen") else {}
+        sdfg.arg_names = [containers.get(a, a) for a in self.argnames if a in argtypes]
 
         # TODO: Add to parsed SDFG cache
 
