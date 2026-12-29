@@ -60,7 +60,7 @@ dataflow, symbols in the body, `no_callbacks`, `typed_callbacks_only`, arguments
 ## Probes
 
 Full run on `8dc76634d`, the last commit with a frontend change, in strict mode: 301 ok, 116 rejected, 72 wrong, 5 exc-mismatch, 3 crash (baseline: 250 ok, 154 rejected,
-84 wrong, 5 exc-mismatch, 4 crash). 51 probes are fixed, none regressed, and none became wrong. By family, with splits:
+84 wrong, 5 exc-mismatch, 4 crash). 50 probes are fixed (51 with the data race `integer_array_assign_duplicates_last_wins`), none regressed, and none became wrong. By family, with splits:
 
 - `async_await`: 1 probe (was rejected)
 - `augassign_index_evaluated_once`: 1 probe (was wrong)
@@ -101,7 +101,7 @@ was wrong in `list_append_then_use` and `list_accumulator`.
   (`test_modified_sequence`: likewise), `callback_autodetect_test.py` (the two async tests expect the coroutine to run,
   which CPython does not do; they now select the classic frontend).
 
-Run on `8dc76634d`: 39 related test files (the new one, the nextgen files about calls, callbacks, closures, rebound
+Run on `8dc76634d`: 43 related test files (the new one, the nextgen files about calls, callbacks, closures, rebound
 values, statements, parsing and NumPy style, and `callback_autodetect`, `callee_autodetect`, `method`,
 `fields_and_global_arrays`): 933 passed, 14 failed because of missing packages (mpi4py 5, BLAS 8, cupy 1). The complete
 nextgen directory and `tests/numpy` were not run.
