@@ -87,13 +87,17 @@ class Locations:
             (gpu if node.schedule in dtypes.GPU_SCHEDULES else cpu).update(self.used_by_node(state, node))
             return
         inner = Locations(node.sdfg).of_sdfg()
+        on_device: OrderedSet[str] = OrderedSet()
+        on_host: OrderedSet[str] = OrderedSet()
         for edge in state.all_edges(node):
             connector = edge.dst_conn if edge.dst is node else edge.src_conn
             if edge.data.is_empty() or not helpers.is_array(edge.data.data, self.sdfg):
                 continue
             if connector in inner.gpu:
-                gpu.add(edge.data.data)
+                on_device.add(edge.data.data)
             elif connector in inner.cpu and (
                 not isinstance(node.sdfg.arrays[connector], data.Scalar) or connector in node.out_connectors
             ):
-                cpu.add(edge.data.data)
+                on_host.add(edge.data.data)
+        gpu |= on_device
+        cpu |= on_host - on_device  # the body copies what it uses on both sides

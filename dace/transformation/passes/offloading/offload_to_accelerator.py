@@ -4,7 +4,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
-from dace import Memlet, dtypes, properties, subsets
+from dace import Memlet, data, dtypes, properties, subsets
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.memlet_utils import memlet_to_map
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
@@ -16,8 +16,9 @@ from dace.transformation.passes.offloading.locations import Locations, Wants
 from dace.transformation.passes.offloading.placement import Placement
 from dace.transformation.passes.offloading.single_element import (
     bind_body,
+    device_written_scalars_to_arrays,
+    overlapping_connectors,
     read_elements_in_kernels,
-    retype_single_elements,
     stage_kernel_ranges_on_host,
 )
 from dace.transformation.passes.offloading.size1_wrappers import wrap_host_code
@@ -55,10 +56,12 @@ class OffloadToAccelerator(ppl.Pass):
             )
         callbacks = helpers.callback_symbol_names(sdfg)
         for level in helpers.host_levels(sdfg):
+            refuse_references(level)
+            FoldConstantTables().apply_pass(level, {})
             isolate_callbacks(level, callbacks)
             accumulating_copies_to_code(level)
         assign_schedules(sdfg)
-        self.offload_level(sdfg)
+        self.offload_level(sdfg, OrderedSet())
         helpers.refuse_by_value_scalars_the_device_writes(sdfg)
         return (
             OrderedSet(
@@ -70,33 +73,36 @@ class OffloadToAccelerator(ppl.Pass):
             or None
         )
 
-    def offload_level(self, sdfg: SDFG) -> None:
-        """Places the data of one host level, then of every nested SDFG at it."""
+    def offload_level(self, sdfg: SDFG, overlapping: OrderedSet[str]) -> None:
+        """Places the data of one host level, then of every nested SDFG at it.
+
+        :param overlapping: arguments of ``sdfg`` that are overlapping parts of one container.
+        """
         # Host code and each kernel declare a constant locally, so it is a register on either side.
         for name in sdfg.constants:
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
-        Placement(sdfg, self.settle(sdfg)).apply()
+        Placement(sdfg, self.settle(sdfg), overlapping).apply()
         stage_kernel_ranges_on_host(sdfg)
 
         for state in sdfg.states():
             for node in helpers.host_level_nested_sdfgs(state):
                 bind_body(sdfg, state, node)
-                self.offload_level(node.sdfg)
+                self.offload_level(node.sdfg, overlapping_connectors(state, node))
 
     def settle(self, sdfg: SDFG) -> dict[SDFGState, Wants]:
         """Re-types single elements and wraps the host code of hybrid states until no state wants a container on
         both sides; returns what the states want."""
-        retyped: OrderedSet[tuple[str, bool]] = OrderedSet()
-        # A round asks a new question about a container's form, or wraps host code that then is a kernel.
-        for _ in range(2 * len(sdfg.arrays) + 2):
+        # A round makes arrays of scalars, wraps host code that then is a kernel, or gives a nested SDFG its own state.
+        bodies = sum(len(helpers.host_level_nested_sdfgs(state)) for state in sdfg.states())
+        for _ in range(2 * len(sdfg.arrays) + bodies + 2):
             read_elements_in_kernels(sdfg)
             locations = Locations(sdfg)
             wants = {state: locations.of_state(state) for state in sdfg.states()}
-            changed = retype_single_elements(sdfg, retyped)
-            retyped |= changed
+            changed = device_written_scalars_to_arrays(sdfg)
             for state in locations.hybrid_states:
-                wrap_host_code(sdfg, state)
+                if not isolate_body(state):
+                    wrap_host_code(sdfg, state)
             if locations.hybrid_states:
                 # No validation: host code may still read an array that the caller stored on the device.
                 fusion = FullMapFusion(
@@ -144,6 +150,32 @@ def isolate_callbacks(sdfg: SDFG, callbacks: OrderedSet[str]) -> None:
         pending += [before, after]
 
 
+def isolate_body(state: SDFGState) -> bool:
+    """Splits ``state`` around a nested SDFG that launches kernels, if other code shares the state: that code cannot be
+    wrapped with it, and a copy fits in between. Returns whether it did."""
+    if sum(isinstance(node, (nodes.CodeNode, nodes.EntryNode)) for node in state.scope_children()[None]) == 1:
+        return False
+    for node in helpers.host_level_nested_sdfgs(state):
+        if helpers.is_device_work(node) and isolate_nested_sdfg(state, node, test_if_applicable=True):
+            isolate_nested_sdfg(state, node)
+            return True
+    return False
+
+
+def refuse_references(sdfg: SDFG) -> None:
+    """Raise if a map or library node accesses a reference: no copy can follow the container it is set to."""
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            if isinstance(node.desc(sdfg), data.Reference) and any(
+                isinstance(end, (nodes.EntryNode, nodes.ExitNode, nodes.LibraryNode))
+                for edge in state.all_edges(node)
+                for end in (edge.src, edge.dst)
+            ):
+                raise NotImplementedError(
+                    f"kernels cannot access the reference {node.data!r}: access its container instead"
+                )
+
+
 def accumulating_copies_to_code(sdfg: SDFG) -> None:
     """Turns each copy with a WCR outside every map into a map, or a tasklet for one element: no transfer adds."""
     for state in sdfg.states():
@@ -189,11 +221,3 @@ def assign_schedules(sdfg: SDFG, host_level: bool = True) -> None:
                     node.schedule = dtypes.ScheduleType.Sequential
             elif isinstance(node, nodes.NestedSDFG):
                 assign_schedules(node.sdfg, on_device)
-
-
-def fold_constant_tables(sdfg: SDFG) -> None:
-    """Runs ``FoldConstantTables`` on ``sdfg`` and every SDFG nested at one of its host levels, after
-    ``ControlFlowRaising``."""
-    ControlFlowRaising().apply_pass(sdfg, {})
-    for level in helpers.host_levels(sdfg):
-        FoldConstantTables().apply_pass(level, {})

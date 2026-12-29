@@ -2,6 +2,7 @@
 """Facts about containers and nodes shared by the offloading phases."""
 
 import math
+import re
 from collections.abc import Callable, Container, Iterable, Iterator
 
 from ordered_set import OrderedSet
@@ -39,8 +40,8 @@ def is_callback_tasklet(node: nodes.Node, callbacks: Container[str]) -> bool:
         return False
     if PYSTATE_CONNECTORS.intersection(node.in_connectors) or PYSTATE_CONNECTORS.intersection(node.out_connectors):
         return True
-    code = node.code.as_string or ""
-    return any(name in code for name in callbacks)  # type: ignore[attr-defined]
+    # Whole names: ``float`` calls no callback ``f``
+    return any(name in callbacks for name in re.findall(r"[A-Za-z_]\w*", node.code.as_string or ""))
 
 
 def holds(node: nodes.Node, predicate: Callable[[nodes.Node], bool]) -> bool:
@@ -167,12 +168,6 @@ def is_array(data_name: str, sdfg: SDFG) -> bool:
         and not isinstance(desc, (data.View, data.Structure, data.ContainerArray))
         and data_name not in sdfg.constants
     )
-
-
-def is_length1_array(data_name: str, sdfg: SDFG) -> bool:
-    """A length-1 array, not a view (a Scalar cannot carry the ``views`` edge)."""
-    desc = sdfg.arrays[data_name]
-    return is_array(data_name, sdfg) and len(desc.shape) == 1 and desc.shape[0] == 1
 
 
 def enclosing_kernel(scopes: dict[nodes.Node, nodes.Node | None], node: nodes.Node) -> nodes.MapEntry | None:

@@ -61,6 +61,8 @@ def literal_fills(sdfg: SDFG) -> dict[str, Fill]:
             desc = sdfg.arrays[node.data]
             if type(desc) is not data.Array or not desc.transient or len(desc.shape) != 1:
                 continue
+            if symbolic.issymbolic(desc.total_size):
+                continue
             for edge in state.in_edges(node):
                 write = literal_write(state, edge)
                 owner = fills.setdefault(node.data, (state, {}))[0]

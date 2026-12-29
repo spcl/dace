@@ -21,7 +21,7 @@ from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import data, dtypes
-from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -31,19 +31,27 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
-from dace.transformation.passes.offloading import twins
 from dace.transformation.passes.offloading.locations import Wants
+from dace.transformation.passes.offloading.twins import Copy, Twins, place_views_and_streams
 
 #: Container name -> True when it is on the device, False on the host.
 Where = dict[str, bool]
+
+#: Lifetimes of transients that keep their value between two calls.
+OUTLIVE_THE_CALL = (
+    dtypes.AllocationLifetime.Persistent,
+    dtypes.AllocationLifetime.External,
+    dtypes.AllocationLifetime.Global,
+)
 
 
 class Placement:
     """Place the containers of one SDFG, given what each of its states wants; run it with :meth:`apply`."""
 
-    def __init__(self, sdfg: SDFG, wants: dict[SDFGState, Wants]) -> None:
+    def __init__(self, sdfg: SDFG, wants: dict[SDFGState, Wants], overlapping: OrderedSet[str]) -> None:
         self.sdfg = sdfg
         self.wants = wants
+        self.twins = Twins(sdfg, overlapping)
         self.initial: Where = {
             name: helpers.is_array_stored_on_GPU(sdfg, name)
             for name, desc in sdfg.arrays.items()
@@ -69,15 +77,23 @@ class Placement:
             if desc.storage == dtypes.StorageType.Default and touching[name][0] not in with_blocks:
                 desc.storage = dtypes.StorageType.Register
         self.fixed_storage = OrderedSet(self.scope_local)
-        self.copies: list[twins.Copy] = []
+        self.copies: list[Copy] = []
+        # A transient that outlives the call is found, and left, where the program uses it first.
+        first: Where = {}
+        self.first_uses(sdfg, first)
+        for name, on_gpu in first.items():
+            desc = sdfg.arrays[name]
+            if desc.transient and desc.lifetime in OUTLIVE_THE_CALL and name not in self.scope_local:
+                self.place_transient(name, on_gpu)
+                self.initial[name] = on_gpu
 
     def apply(self) -> None:
         """Rename the accesses and insert the copies."""
         where, last = self.walk(self.sdfg, dict(self.initial), {})
         if where is not None:
             self.restore(where, self.initial, self.sdfg, last, before=False)
-        twins.insert_copies(self.sdfg, self.copies)
-        twins.place_views(self.sdfg)
+        self.twins.insert_copies(self.copies)
+        place_views_and_streams(self.sdfg)
 
     def walk(self, region: ControlFlowRegion, where: Where, loop_entry: Where) -> tuple[Where | None, ControlFlowBlock]:
         """Walk ``region`` from ``where``; return where it ends (None if it leaves through ``return``, ``break`` or
@@ -89,7 +105,7 @@ class Placement:
             reads = self.edge_reads(region, block)
             if reads:  # an interstate edge is host code: copy right after the block it leaves
                 self.move(current, dict.fromkeys(reads, False), region, blocks[index - 1], before=False)
-                twins.rename_interstate_reads(self.sdfg, region.in_edges(block))
+                self.twins.rename_interstate_reads(region.in_edges(block), reads)
             if isinstance(block, SDFGState):
                 self.visit_state(region, block, current)
             elif isinstance(block, ReturnBlock):
@@ -111,31 +127,17 @@ class Placement:
     def visit_state(self, region: ControlFlowRegion, state: SDFGState, where: Where) -> None:
         wants = self.wants[state]
         targets: Where = {**dict.fromkeys(wants.gpu, True), **dict.fromkeys(wants.cpu, False)}
-        self.place_copy_destinations(state, where, targets)
         for name in wants.gpu:
             if where.get(name) is False and helpers.is_overwritten_by_a_map(self.sdfg, state, name):
                 where[name] = True  # nothing reads the value a copy right before the kernel would bring
         self.move(where, targets, region, state, before=True)
-        twins.rename_in_state(self.sdfg, state, where)
-
-    def place_copy_destinations(self, state: SDFGState, where: Where, targets: Where) -> None:
-        """A top-level container-to-container copy writes a container with no location yet on its source's side."""
-        scopes = state.scope_dict()
-        for edge in state.edges():
-            src, dst = edge.src, edge.dst
-            if not (isinstance(src, nodes.AccessNode) and isinstance(dst, nodes.AccessNode)) or edge.data.is_empty():
-                continue
-            if scopes[src] is not None or scopes[dst] is not None or dst.data in where or dst.data in targets:
-                continue
-            side = targets.get(src.data, where.get(src.data))
-            if side is not None and helpers.is_array(dst.data, self.sdfg):
-                targets[dst.data] = side
+        self.twins.rename_in_state(state, where)
 
     def visit_loop(self, region: ControlFlowRegion, loop: LoopRegion, where: Where) -> None:
         entry: Where = dict.fromkeys(helpers.header_reads(self.sdfg, loop), False)
         self.first_uses(loop, entry)
         self.move(where, entry, region, loop, before=True)
-        twins.rename_header_reads(self.sdfg, loop, helpers.header_reads(self.sdfg, loop))
+        loop.replace_meta_accesses(self.twins.host_names(helpers.header_reads(self.sdfg, loop)))
         body_end, last = self.walk(loop, dict(where), dict(where))
         if body_end is not None:
             self.restore(body_end, {**self.homes(body_end), **where}, loop, last, before=False)
@@ -144,7 +146,7 @@ class Placement:
         self, region: ControlFlowRegion, block: ConditionalBlock, where: Where, loop_entry: Where
     ) -> Where | None:
         self.move(where, dict.fromkeys(helpers.header_reads(self.sdfg, block), False), region, block, before=True)
-        twins.rename_header_reads(self.sdfg, block, helpers.header_reads(self.sdfg, block))
+        block.replace_meta_accesses(self.twins.host_names(helpers.header_reads(self.sdfg, block)))
         exits = []
         for _, arm in block.branches:
             end, last = self.walk(arm, dict(where), loop_entry)
@@ -208,7 +210,7 @@ class Placement:
             elif current != on_gpu:
                 moved.setdefault(on_gpu, OrderedSet()).add(name)
         for to_gpu, names in moved.items():
-            self.copies.append(twins.Copy(region, block, before, names, to_gpu))
+            self.copies.append(Copy(region, block, before, names, to_gpu))
 
     def homes(self, names: Iterable[str]) -> Where:
         """The side each container is stored on. A loop leaves the ones it placed there."""

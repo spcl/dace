@@ -3249,8 +3249,7 @@ class SDFG(ControlFlowRegion):
         return sum(len(v) for v in results.values())
 
     def apply_gpu_transformations(self, validate=True, simplify=True, host_maps=None):
-        """Folds constant tables with ``FoldConstantTables``, then offloads the SDFG to the accelerator with
-        ``OffloadToAccelerator``, in place.
+        """Offloads the SDFG to the accelerator with ``OffloadToAccelerator``, in place.
 
         :param validate: validate the SDFG afterwards.
         :param simplify: simplify the SDFG afterwards.
@@ -3258,11 +3257,14 @@ class SDFG(ControlFlowRegion):
         """
         # Avoiding import loops
         from dace.transformation import pass_pipeline as ppl
-        from dace.transformation.passes.offloading import OffloadToAccelerator, fold_constant_tables
+        from dace.transformation.passes.offloading import OffloadToAccelerator
         from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 
+        labels = {node.map.label for node, _ in self.all_nodes_recursive() if isinstance(node, nd.MapEntry)}
+        unknown = [label for label in host_maps or [] if label not in labels]
+        if unknown:
+            raise ValueError(f"host_maps names {unknown}, which no map is labeled")
         LaunchingMapsToLoops(host_maps or []).apply_pass(self, {})
-        fold_constant_tables(self)
         ppl.Pipeline([OffloadToAccelerator()]).apply_pass(self, {})
         if simplify:
             self.simplify()
