@@ -100,6 +100,7 @@ def _content(state):
             if isinstance(value, (dict, set, list)) and name not in ("globals", "loop_types", "_scope_stack"):
                 result[type(owner).__name__, name] = copy.copy(value)
     result["callback_mapping"] = dict(state.emitter.root.callback_mapping)
+    result["sequences"] = [state.context.sequences]
     result["children"] = list(state.emitter.current_scope.children)
     return result
 
@@ -122,6 +123,8 @@ def _content(state):
         "B = A + 1\nC = B[2:5]\nfor i in range(3):\n    C[0] = i\n    B = B * 2\n    print(C)",
         "B, C = A + 1, A + 2\nfor i in range(3):\n    B[1:] = C[:-1]\n    B, C = C, B",
         "D = A[::-1]\nE = D[idx]\nx = A is D",
+        "B = A + 1\nL = [B, 1]\nM = L\nL.append(idx)\nB = B * 2\nprint(M)",
+        "x = A[0]\nT = (x, A[1:3])\nx = x + 1\nB = T[1]\nB[0] = T[0]",
     ],
 )
 def test_rollback_restores_everything(code):

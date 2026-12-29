@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Tests of programs that need the mechanisms of several work packages of the fix plan at once. Every program must have the
-same results as in CPython, and as many callbacks as given.
+same results as in CPython, and as many statements that become callbacks as given.
 """
 
 import warnings
@@ -106,6 +106,155 @@ def gather_from_reversed_view(A: dace.float64[6]):
     B = r[indices] * 2.0
     r[0] = 99.0
     return B + A[5]
+
+
+# WP1 and WP2: arrays in lists and tuples
+
+
+@program(callbacks=4)
+def array_in_list_is_not_overwritten(A: dace.float64[6]):
+    a = A + 0.0
+    values = []
+    values.append(a)
+    a = a * 2.0
+    return values[0][1] + a[1]
+
+
+@program(callbacks=5)
+def array_in_list_is_the_same_object(A: dace.float64[6]):
+    a = A + 0.0
+    v = a[1:3]
+    values = [0, 0]
+    values[1] = (v, 1)
+    a[1] = 50.0
+    a = a * 2.0
+    return values[1][0][0] + a[1]
+
+
+@program(callbacks=7)
+def array_in_nested_list(A: dace.float64[6]):
+    a = A + 0.0
+    outer = []
+    inner = []
+    outer.append(inner)
+    inner.append(a)
+    a = a * 2.0
+    return outer[0][0][1] + a[1]
+
+
+@program(callbacks=4)
+def reversed_view_in_list(A: dace.float64[6]):
+    a = A + 0.0
+    values = []
+    values.append(a[::-1])
+    a[0] = 77.0
+    return values[0][5]
+
+
+@program(callbacks=9)
+def list_of_new_arrays(A: dace.float64[6]):
+    """Generated code would use the same memory for ``t`` in each iteration."""
+    values = []
+    for i in range(3):
+        t = A * i
+        values.append(t)
+    return values[0][1] + 10 * values[1][1] + 100 * values[2][1]
+
+
+@program(callbacks=9)
+def list_of_rebound_array(A: dace.float64[6]):
+    a = A + 0.0
+    values = []
+    for i in range(3):
+        values.append(a)
+        a = a + 1.0
+    return values[0][1] + 10 * values[1][1] + 100 * values[2][1]
+
+
+@program(callbacks=7)
+def list_of_one_array(A: dace.float64[6]):
+    """``b`` can still reuse its memory."""
+    a = A + 0.0
+    b = A + 1.0
+    values = []
+    for i in range(3):
+        a[0] += 1.0
+        b = b * 2.0
+        values.append(a)
+    return values[0][0] + 10 * values[2][0] + b[1]
+
+
+@program(callbacks=9)
+def assignment_before_append_in_loop(A: dace.float64[6]):
+    """When ``a`` is assigned, it is only known from the previous iteration that the list contains its array."""
+    a = A + 0.0
+    values = []
+    for i in range(3):
+        a = a + 1.0
+        values.append(a)
+    return values[0][1] + 10 * values[1][1] + 100 * values[2][1]
+
+
+@program(callbacks=6)
+def array_moved_between_lists(A: dace.float64[6]):
+    """One callback assigns the list ``last``, and another one stores its array in another list."""
+    a = A + 0.0
+    first = [a]
+    second = [1]
+    last = first.pop()
+    second.append(last)
+    a = a * 2.0
+    return second[1][1] + a[1]
+
+
+@program(callbacks=6)
+def array_in_list_of_dictionary(A: dace.float64[6]):
+    a = A + 0.0
+    values = []
+    named = dict(values=values)
+    named["values"].append(a)
+    a = a * 2.0
+    return values[0][1] + a[1]
+
+
+@program()
+def view_in_tuple(A: dace.float64[6]):
+    a = A + 0.0
+    t = (a, a[::-1], 2.0)
+    r = t[1]
+    r[0] = 9.0
+    a = a * t[2]
+    return t[0][5] + t[1][0] + a[5]
+
+
+@program()
+def exchange_through_tuple(A: dace.float64[6]):
+    u = A + 0.0
+    v = A * 2.0
+    for i in range(3):
+        t = (v, u)
+        u = t[0]
+        v = t[1]
+        u[0] += 1.0
+    return u - v
+
+
+@dace.program
+def _two_results(A: dace.float64[6]):
+    b = A * 2.0
+    c = A * 3.0
+    return b, c
+
+
+@program()
+def write_to_result_in_tuple(A: dace.float64[6]):
+    """An element of the results of a call is the same array, also if the call becomes a nested SDFG."""
+    t = _two_results(A)
+    d = t[0]
+    d[0] = 7.0
+    e = t[1]
+    e[:] = e + d
+    return t[0][0] + t[1][0] + d[1]
 
 
 @pytest.mark.parametrize("function, callbacks", PROGRAMS)
