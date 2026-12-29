@@ -11,7 +11,6 @@ from dace.transformation import transformation as xf
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class ConditionFusion(xf.MultiStateTransformation):
     """
     Fuses conditional blocks that are either nested or consecutive.

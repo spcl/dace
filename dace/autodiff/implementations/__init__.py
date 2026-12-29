@@ -26,6 +26,7 @@ Implementation Categories
    - Depthwise convolution backward pass
 """
 
+import dace.autodiff.implementations.dace_copy_node
 import dace.autodiff.implementations.dace_reduction_nodes
 from dace.autodiff.implementations.dace_nodes import DaceNodeBackwardImplementations
 
