@@ -508,7 +508,7 @@ static DACE_CONSTEXPR DACE_HDFI T sign_numpy_2(const T &x) {
 }
 template <typename T>
 static DACE_CONSTEXPR DACE_HDFI std::complex<T> sign_numpy_2(const std::complex<T> &x) {
-    return (x.real() != 0 && x.imag() != 0) ? x / std::abs(x) : std::complex<T>(0, 0);
+    return (x.real() != 0 || x.imag() != 0) ? x / std::abs(x) : std::complex<T>(0, 0);
 }
 
 // Computes the Heaviside step function
