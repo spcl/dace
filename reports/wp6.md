@@ -99,10 +99,10 @@ Callback counts of baseline-`ok` probes that rose:
 The last commit with frontend code is `e8b16bbc6`; later commits only change documentation and this report.
 
 - Full probe suite against the baseline on `e8b16bbc6`: 497 probes, 10 changed, 0 regressed. During this run, `folding.py`
-  had an additional check for data classes for less than a minute, which was then reverted. One or two probes may have run
-  with it.
+  had an additional check for data classes for a short time, which was then reverted. A few probes ran with it.
 - 28 related files in `tests/python_frontend/nextgen`: 587 passed, 13 failed. Eight failures (`test_force_callbacks`, CMake
   configuration) also occur at the baseline, five need `mpi4py`, which is not installed.
 - 17 related files in `tests/python_frontend`: 270 passed, 1 failed (needs `cupy`).
 - The two new test files: 78 passed (one commit earlier; only expected failures and the order of one import changed since).
+- Six files that cover preprocessing and the cache, with the classic frontend: 91 passed, as at the baseline.
 - Not run: the full `tests/python_frontend/nextgen` directory, `tests/numpy`, and parallel parsing with threads.
