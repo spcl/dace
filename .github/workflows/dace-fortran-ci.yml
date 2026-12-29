@@ -11,7 +11,7 @@ name: dace-fortran
 
 on:
   push:
-    branches: [ main, ci-fix ]
+    branches: [ main, ci-fix, extended ]
   pull_request:
     branches: [ main, ci-fix ]
   merge_group:
