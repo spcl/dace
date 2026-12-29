@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import os
 import re
 import struct
@@ -146,7 +147,6 @@ class InstrumentedDataReport:
                 self.loaded_values[item, i] = nparr
                 results.append(view)
         else:
-            # Types symbols by the states' defined symbols, including loop and map iterators
             types = {name: dtype for state in self.sdfg.states() for name, dtype in state.defined_symbols().items()}
             if item not in types:
                 raise KeyError(f"Item {item} not found in report")

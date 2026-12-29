@@ -25,6 +25,7 @@ from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes as nd
 from dace.sdfg import state as dstate
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_scopes import take_types_of_parent
 
 #: Global that the generated ``symbolic_execution`` source reads its pre-built symbols from, so
 #: minting happens here -- where the dtypes are known -- instead of inside an exec'd string.
@@ -99,12 +100,9 @@ def add_backward_desc(
 def connector_symbol(name: str, dtype: dtypes.typeclass | None = None) -> symbolic.symbol:
     """Mint the DaCe symbol standing for a tasklet connector or an SDFG symbol.
 
-    Always a ``symbolic.symbol``, never a bare ``sympy.Symbol``: the two compare unequal while
-    still substituting for one another, which is what makes ``diff()`` return a silent zero.
+    Never a ``sympy.Symbol``, which compares unequal to it and makes ``diff()`` return zero.
     """
-    if isinstance(dtype, dtypes.typeclass):
-        return symbolic.symbol(name, dtype)
-    return symbolic.symbol(name)
+    return symbolic.symbol(name, dtype)
 
 
 def backward_symbol_mapping(nested_sdfg: SDFG, parent_state: SDFGState) -> dict[str, symbolic.symbol]:
@@ -115,8 +113,11 @@ def backward_symbol_mapping(nested_sdfg: SDFG, parent_state: SDFGState) -> dict[
     only *after* its own missing-symbol check, which therefore can never fire, and the default maps
     every symbol to a bare name, dropping the dtype the parent declared for it. A symbol the parent
     does not declare is scope-local (a map parameter, say) and has no dtype to carry over.
+
+    Gives the symbols that ``nested_sdfg`` declares the types of the parent.
     """
     parent_symbols = parent_state.sdfg.symbols
+    take_types_of_parent(nested_sdfg, parent_symbols)
     return {name: connector_symbol(name, parent_symbols.get(name)) for name in sorted(nested_sdfg.free_symbols)}
 
 

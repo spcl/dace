@@ -781,7 +781,7 @@ def _expand_over_loop(
         if coeff.has(ivar) or off.has(ivar):
             return None  # non-linear
         if not (
-            symbolic.integral_quotient(coeff)
+            symbolic.is_integral(coeff)
             and symbolic.ask(symbolic.predicate_relation(symbolic.Predicate.POSITIVE, coeff), facts)
             is symbolic.Truth.TRUE
         ):

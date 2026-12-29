@@ -291,7 +291,7 @@ def same_buffer(node: nodes.Node, state: SDFGState) -> bool:
         return False
     if inp.subset == out.subset:
         return True
-    if disjoint(inp.subset, out.subset, state.sdfg.facts()):
+    if disjoint(inp.subset, out.subset, state.facts_at(node)):
         return False
     raise ValueError(
         f'{type(node).__name__} "{node.label}" reads {inp.data}[{inp.subset}] and writes the (possibly) overlapping '

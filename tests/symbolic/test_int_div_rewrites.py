@@ -17,9 +17,12 @@ import sympy
 import dace
 from dace import dtypes
 from dace.symbolic import (
+    Facts,
+    Predicate,
     deserialize_symbolic,
     int_ceil,
     int_floor,
+    predicate_relation,
     py_floor,
     pystr_to_symbolic,
     symbol,
@@ -131,9 +134,10 @@ def test_ceiling_of_an_integer_prints_as_its_argument():
 def test_division_by_an_integer_still_rewrites(rounding, expected):
     """The rewrite keeps a typed integer function; a ceiling is int_ceil, whose runtime helper rounds up for every sign."""
     if expected is None:
-        nonnegative = dace.symbol("K", nonnegative=True)
-        rewritten = sympy_intdiv_fix(rounding(nonnegative / 8))
-        assert rewritten == int_ceil(nonnegative, 8)
+        k = dace.symbol("K")
+        nonnegative = Facts([predicate_relation(Predicate.NONNEGATIVE, k)], frozenset({"K"}))
+        rewritten = sympy_intdiv_fix(rounding(k / 8), nonnegative)
+        assert rewritten == int_ceil(k, 8)
     else:
         rewritten = sympy_intdiv_fix(rounding(N / 8))
         assert rewritten == expected

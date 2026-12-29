@@ -1,5 +1,7 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
+import pytest
 from scipy import sparse
 
 import dace
@@ -630,6 +632,13 @@ def test_read_struct_member_interstate_edge():
     assert np.allclose(arr, arr_validate)
 
 
+# Reproducer (never remove): a symbolic expression as a member raised ``KeyError`` (Structure) (#2673)
+def test_a_member_needs_a_type():
+    assert dace.data.Structure({"n": dace.symbol("N", dace.int64)}).dtype.base_type.fields == {"n": dace.int64}
+    with pytest.raises(TypeError, match="unsupported type"):
+        dace.data.Structure({"n": dace.symbolic.SymExpr("N", "N + 1")})
+
+
 if __name__ == "__main__":
     test_read_structure()
     test_write_structure()
@@ -640,3 +649,4 @@ if __name__ == "__main__":
     test_direct_read_nested_structure()
     test_direct_read_structure_loops()
     test_read_struct_member_interstate_edge()
+    test_a_member_needs_a_type()

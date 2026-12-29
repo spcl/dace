@@ -132,7 +132,7 @@ def rename_same_named_range_inputs(state: SDFGState, name: str) -> None:
                 for s in expr.free_symbols
                 if str(s) == name
             }
-            entry.map.range.replace({s: symbolic.symbol(fresh, s.dtype) for s in olds})
+            entry.map.range.replace({s: symbolic.symbol(fresh) for s in olds})
 
 
 def push_promotion_into_nested(state: SDFGState, name: str, storage: dtypes.StorageType | None = None) -> None:

@@ -165,18 +165,8 @@ class StripMining(transformation.SingleStateTransformation):
         return self.map_entry.map.label + ": " + str(self.map_entry.map.params)
 
     def apply(self, graph: SDFGState, sdfg: SDFG) -> nodes.Map:
-        # Strip-mine selected dimension. The new bounds are parsed from strings, so name the symbols at the dtype
-        # the scope declares them.
-        defined = graph.symbols_defined_at(self.map_entry)
-        scope = dict(defined)
-        scope.update(self.map_entry.new_symbols(sdfg, graph, scope))
-        # ``_find_new_dim`` reads the same table before the graph changes; resolving it again walks every scope.
-        self._entry_symbols = (self.map_entry, defined)
-        try:
-            with symbolic.serialization_symbol_dtypes(scope, inherit=True):
-                _, _, new_map = self._stripmine(sdfg, graph, self.map_entry)
-        finally:
-            self._entry_symbols = None
+        # Strip-mine selected dimension.
+        _, _, new_map = self._stripmine(sdfg, graph, self.map_entry)
         return new_map
 
     def _find_new_dim(self, sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, prefix: str, target_dim: str):
@@ -185,15 +175,10 @@ class StripMining(transformation.SingleStateTransformation):
             return target_dim
         candidate = f"{prefix}_{target_dim}"
         index = 1
-        cached = getattr(self, "_entry_symbols", None)
-        defined_at = cached[1] if cached is not None and cached[0] is entry else state.symbols_defined_at(entry)
-        defined_vars = {str(s) for s in (defined_at.keys() | sdfg.symbols.keys())}
+        defined_vars = state.symbols_defined_at(entry).keys() | sdfg.symbols.keys()
         while candidate in defined_vars:
             candidate = "%s%d_%s" % (prefix, index, target_dim)
             index += 1
-        # The tile iterates the same domain as the dimension it tiles, so it is declared at that dimension's dtype.
-        declared = entry.new_symbols(sdfg, state, defined_at)
-        symbolic.declare_symbol_dtype(candidate, declared[target_dim])
         return candidate
 
     def _create_strided_range(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
@@ -283,7 +268,7 @@ class StripMining(transformation.SingleStateTransformation):
         else:
             # include offset
             td_from_new_exact = symbolic.pystr_to_symbolic(
-                f"max({symbolic.symstr(td_from)},{symbolic.symstr(td_from)} + {symbolic.symstrtr(tile_stride)} * {symbolic.symstr(new_dim)} - {symbolic.symstr(offset)})"
+                f"max({symbolic.symstr(td_from)},{symbolic.symstr(td_from)} + {symbolic.symstr(tile_stride)} * {symbolic.symstr(new_dim)} - {symbolic.symstr(offset)})"
             )
             td_from_new_approx = symbolic.pystr_to_symbolic(
                 f"{symbolic.symstr(td_from)} + {symbolic.symstr(tile_stride)} * {symbolic.symstr(new_dim)} - {symbolic.symstr(offset)} "

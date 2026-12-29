@@ -28,6 +28,7 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.sdfg.symbol_repo import NO_PREDICATES
 
 
 class StateBoundaryBehavior(Enum):
@@ -123,6 +124,9 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
         self._known_data_outside_nestedSDFG: set[str] | None = None
         """In case we are inside a nested SDFG, this list previously accessed data (arrays and scalars) outside the nestedSDFG."""
+
+        #: The types of the names visible around each nested SDFG. Its parent declares them only after the visit.
+        self._outer_types: dict[SDFG, dict[str, dtypes.typeclass]] = {}
 
         self._interstate_symbols: list[tn.AssignNode] = []
         """Interstate symbol assignments. Will be assigned with the next state transition."""
@@ -594,6 +598,14 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
         merge_state = self._pop_state("merge_state")
         self._current_state = merge_state
 
+    def _visible_types(self, sdfg: SDFG) -> dict[str, dtypes.typeclass]:
+        """The types of the names visible at the current position in ``sdfg``."""
+        types = {**self._outer_types.get(sdfg, {}), **self._current_state.defined_symbols()}
+        scopes = [scope for scope, _ in self._dataflow_stack if scope in self._current_state.nodes()]
+        for scope in scopes:
+            types.update(scope.new_symbols(sdfg, self._current_state, types))
+        return types
+
     def _insert_nested_sdfg(self, node: tn.ScheduleTreeScope, sdfg: SDFG, scope_body: bool) -> nodes.NestedSDFG:
         """
         Converts the children of a scope into a nested SDFG and connects it in the current state.
@@ -616,6 +628,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
 
         # prepare inner SDFG
         inner_sdfg = SDFG("nested_sdfg", parent=self._current_state)
+        self._outer_types[inner_sdfg] = self._visible_types(sdfg)
         start_state = inner_sdfg.add_state("nested_root", is_start_block=True)
 
         # Containers that an iteration allocates are transients of the nested SDFG, if it is the iteration
@@ -644,6 +657,7 @@ class _StreeToSDFG(tn.ScheduleNodeVisitor):
             sdfg=inner_sdfg,
             inputs=dict.fromkeys(connectors["inputs"]),
             outputs=dict.fromkeys(connectors["outputs"]),
+            defined_symbols=self._outer_types.pop(inner_sdfg),
         )
         if scope_body:
             self._connect_nested_sdfg_in_map(nsdfg, inner_sdfg)
@@ -1454,10 +1468,11 @@ def from_schedule_tree(
     result.constants_prop = copy.deepcopy(stree.constants)
     result.callback_mapping = copy.deepcopy(stree.callback_mapping)
     for name, dtype in stree.symbols.items():
-        if not isinstance(dtype, dtypes.typeclass):
-            raise TypeError(f'Symbol "{name}" of the schedule tree has no type')
-        result.add_symbol(name, dtype)
-    for relation in stree.facts.relations:
+        if isinstance(dtype, symbolic.symbol):
+            result.add_symbol(name, dtype.declaration.dtype, predicates=dtype.declaration.predicates)
+        else:
+            result.add_symbol(name, dtype, predicates=stree.symbol_repo.predicates.get(name, NO_PREDICATES))
+    for relation in stree.symbol_repo.relations:
         result.add_symbol_relation(relation)
     for code, tree_code in (
         (result.global_code, stree.global_code),
@@ -2006,8 +2021,8 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
     :param scope: The scope to insert state boundaries in.
     :param views: Views defined before this scope, mapping view names to memlets on the viewed containers.
     """
-    reads: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict(facts=scope.tree_facts())
-    writes: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict(facts=scope.tree_facts())
+    reads: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict(facts=scope.get_root().facts)
+    writes: mmu.MemletDict[list[tn.ScheduleTreeNode]] = mmu.MemletDict(facts=scope.get_root().facts)
     parents: dict[int, set[int]] = defaultdict(set)
     boundaries_to_insert: list[int] = []
     views = dict(views) if views is not None else {}

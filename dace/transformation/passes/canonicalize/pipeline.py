@@ -9,7 +9,7 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, nodes, properties, symbolic
+from dace import SDFG, nodes, properties
 from dace.libraries.fft.hermitian import MarkHermitianInputs
 from dace.sdfg.state import ControlFlowRegion, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
@@ -87,7 +87,6 @@ from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowEli
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
 from dace.transformation.passes.detach_disjoint_reads import DetachDisjointReads
 from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
-from dace.transformation.passes.equalize_symbol_dtypes import EqualizeSymbolDtypes, equalize
 from dace.transformation.passes.fusion_inline import FuseStates, InlineControlFlowRegions
 from dace.transformation.passes.hoist_interstate_assignments import HoistInterstateAssignments
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
@@ -304,7 +303,6 @@ class StructuralCleanup(ppl.Pass):
         walk_fuse = FuseStates(aggressive_merges=True)
         walk_fuse.progress = False
         return [
-            EqualizeSymbolDtypes(),
             *symbol_phase(),
             SymbolDedup(),
             ForwardValues(scopes=False),
@@ -327,8 +325,7 @@ class StructuralCleanup(ppl.Pass):
                 continue
             unit_changed = changed_the_graph(unit, unit.apply_pass(sdfg, {}))
             settled.record(unit, unit_changed)
-            # A symbol is its name: giving its occurrences the declared dtype leaves nothing to rewrite again
-            changed += unit_changed and not isinstance(unit, EqualizeSymbolDtypes)
+            changed += unit_changed
         return changed or None
 
 
@@ -1012,7 +1009,6 @@ class CanonicalizationPipeline(ppl.Pass):
             if self.validate_all and result is not None and not is_pipeline:
                 sdfg.validate()
         disable_openmp_sections(sdfg)
-        equalize(sdfg)
         FloatToDiscreteFlow().apply_pass(sdfg, {})
         if self.validate:
             sdfg.validate()
@@ -1043,10 +1039,7 @@ def canonicalize(
     recording = recorder.recording(sdfg) if recorder is not None else contextlib.nullcontext()
     with recording:
         InferPremises().apply_pass(sdfg, {})
-        # Loop bounds are string-backed; re-parse them under the SDFG's symbol dtypes.
-        authority = {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}
-        with symbolic.serialization_symbol_dtypes(authority):
-            canonicalize_under_authority(sdfg, pipeline)
+        run_pipeline(sdfg, pipeline)
     if recorder is None:
         return sdfg
     recorder.finish(sdfg)
@@ -1057,8 +1050,8 @@ def canonicalize(
     return sdfg
 
 
-def canonicalize_under_authority(sdfg: SDFG, pipeline: CanonicalizationPipeline) -> None:
-    """The body of :func:`canonicalize`, run with the SDFG's symbol dtypes already in scope."""
+def run_pipeline(sdfg: SDFG, pipeline: CanonicalizationPipeline) -> None:
+    """The body of :func:`canonicalize`."""
     with private_large_fills(pipeline.target == "cpu"):
         pipeline.apply_pass(sdfg, {})
     # Outside the recipe: both run for every choice of ``stages``, and canon_stats does not record them.

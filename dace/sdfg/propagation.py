@@ -960,7 +960,7 @@ def propagate_states(sdfg: "SDFG", concretize_dynamic_unbounded: bool = False) -
                     # This resolves ranges based on the order of iteration
                     # variables pushed on to the stack if we're in a nested
                     # loop.
-                    loop_executions = symbolic.ceiling_div((stop + 1) - start, stride)
+                    loop_executions = symbolic.ceil_div((stop + 1) - start, stride)
                     for outer_itvar_string in reversed(itvar_stack):
                         outer_range = state.ranges[outer_itvar_string]
                         outer_start = outer_range[0][0]
@@ -969,7 +969,7 @@ def propagate_states(sdfg: "SDFG", concretize_dynamic_unbounded: bool = False) -
                         outer_itvar = symbolic.pystr_to_symbolic(outer_itvar_string)
                         exec_repl = loop_executions.subs({outer_itvar: (outer_itvar * outer_stride + outer_start)})
                         loop_executions = Sum(
-                            exec_repl, (outer_itvar, 0, symbolic.ceiling_div(outer_stop - outer_start, outer_stride))
+                            exec_repl, (outer_itvar, 0, symbolic.ceil_div(outer_stop - outer_start, outer_stride))
                         )
                     loop_executions = loop_executions.doit()
 
@@ -1931,8 +1931,8 @@ def align_memlet(state, e: gr.MultiConnectorEdge[Memlet], dst: bool) -> Memlet:
 # External API
 def names_only_constant_params(entry: nodes.MapEntry, memlets: list[Memlet], arr: data.Data, sdfg: "SDFG") -> bool:
     """Whether the range of ``entry`` is constant and ``memlets`` and the shape of ``arr`` name nothing but its
-    parameters, about which nothing is declared: then no fact from outside the map says anything about them."""
-    if entry.map.range.free_symbols or entry in sdfg.symbol_repo.scopes or arr.free_symbols:
+    parameters: then no fact from outside the map says anything about them."""
+    if entry.map.range.free_symbols or arr.free_symbols:
         return False
     names = set().union(*(memlet.free_symbols for memlet in memlets))
     return names <= set(entry.map.params)

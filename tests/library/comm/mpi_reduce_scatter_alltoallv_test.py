@@ -85,6 +85,7 @@ def test_alltoallv_uneven():
     total_send = sum(send_counts)
     total_recv = sum(recv_counts)
     sdfg = _collective_sdfg("alltoallv_uneven", node, total_send, total_recv)
+    sdfg.add_symbol("me", me.declaration.dtype)
     compiled = _compile_in_turn(sdfg)
 
     inbuf = np.concatenate([np.full(rank + d + 1, 100.0 * rank + d) for d in range(size)])

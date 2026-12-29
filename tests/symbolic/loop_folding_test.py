@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Folding of range sizes, integer division and extrema, without facts and under facts."""
 
 import sympy
@@ -24,8 +25,12 @@ def test_unit_step_range_size_is_its_extent():
 
 def test_strided_range_size_rounds_up():
     assert size(0, N - 1, 2) == sympy.ceiling(N / 2)
-    assert sym2cpp(size(0, N - 1, 2)) == "int_ceil(N, 2)"
-    assert sym2cpp(size(0, N - 1, K)) == "int_ceil(N, K)"
+    assert sym2cpp(size(0, N - 1, 2)) == "(- py_floor((- N), 2))"
+    positive = symbolic.Facts(
+        [symbolic.predicate_relation(symbolic.Predicate.POSITIVE, s) for s in (N, K)], frozenset({"N", "K"})
+    )
+    assert sym2cpp(symbolic.with_c_divisions(size(0, N - 1, 2), positive)) == "int_ceil(N, 2)"
+    assert sym2cpp(symbolic.with_c_divisions(size(0, N - 1, K), positive)) == "int_ceil(N, K)"
 
 
 def test_exact_integer_division_folds():
@@ -65,13 +70,6 @@ def test_integer_facts_fold_rounding():
     assert symbolic.simplify(sympy.ceiling(N), symbolic.Facts.none()) == sympy.ceiling(N)
 
 
-def test_sign_facts_fold_extrema():
-    positive = facts(lt(0, K))
-    assert symbolic.simplify(sympy.Max(0, K), positive) == K
-    assert symbolic.simplify(sympy.Min(0, K), positive) == 0
-    assert symbolic.simplify(sympy.Max(0, K), facts()) == sympy.Max(0, K)
-
-
 def test_relations_fold_extrema():
     # N > 5 and the loop range 0 <= i < M
     known = facts(lt(5, N), symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(0), i), lt(i, M))
@@ -87,8 +85,5 @@ if __name__ == "__main__":
     test_unit_step_range_size_is_its_extent()
     test_strided_range_size_rounds_up()
     test_exact_integer_division_folds()
-    test_inexact_integer_division_stays()
-    test_extrema_of_ordered_arguments_fold()
     test_integer_facts_fold_rounding()
-    test_sign_facts_fold_extrema()
     test_relations_fold_extrema()

@@ -593,7 +593,7 @@ class ChunkAntiDependence(ppl.Pass):
             nested.sdfg.arrays[snap] = desc
             for sym in desc.free_symbols:
                 if str(sym) not in nested.sdfg.symbols:
-                    nested.sdfg.add_symbol(str(sym), sym.dtype)
+                    nested.sdfg.add_symbol(str(sym), state.symbols_defined_at(nested)[str(sym)])
                 if str(sym) not in nested.symbol_mapping:
                     nested.symbol_mapping[str(sym)] = sym
             inner_slot, inner_base = slot, base

@@ -214,65 +214,6 @@ def test_union_around_loop_does_not_assume_it_runs():
     assert edge.data.subset.ranges == [(1, sympy.Max(1, N - 1), 1)], edge.data.subset
 
 
-def test_wrapped_index_covers_the_modulo():
-    """``A[(i + 3) % N]`` over ``i in 0:N`` wraps, so it reads all of ``A[0:N]``, not ``A[3 % N:2 % N + 1]``."""
-    N = dace.symbol("N")
-
-    @dace.program
-    def wrapped_read(A: dace.float64[N], B: dace.float64[N]):
-        for i in dace.map[0:N]:
-            B[i] = A[(i + 3) % N]
-
-    sdfg = wrapped_read.to_sdfg(simplify=True)
-    (edge,) = [e for e in sdfg.start_state.edges() if e.data.data == "A" and isinstance(e.src, dace.nodes.AccessNode)]
-    assert edge.data.subset.ranges == [(0, N - 1, 1)], edge.data.subset
-
-
-def test_constant_range_index_with_an_outer_parameter_covers_the_modulo():
-    """``tw[(i * n) % 21]`` over a constant inner ``n in 0:21`` depends on the outer ``i``: it reads all of ``tw``."""
-    sdfg = dace.SDFG("constant_range_outer_parameter")
-    sdfg.add_array("tw", [21], dace.float64)
-    sdfg.add_array("out", [8, 21], dace.float64)
-    state = sdfg.add_state()
-    outer_entry, outer_exit = state.add_map("outer", {"i": "0:8"})
-    inner_entry, inner_exit = state.add_map("inner", {"n": "0:21"})
-    tasklet = state.add_tasklet("copy", {"inp"}, {"o"}, "o = inp")
-    state.add_memlet_path(
-        state.add_read("tw"), outer_entry, inner_entry, tasklet, dst_conn="inp", memlet=dace.Memlet("tw[(i * n) % 21]")
-    )
-    state.add_memlet_path(
-        tasklet, inner_exit, outer_exit, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[i, n]")
-    )
-    (edge,) = [e for e in state.in_edges(inner_entry) if e.data.data == "tw"]
-    assert edge.data.subset.ranges == [(0, 20, 1)], edge.data.subset
-
-
-def test_multiplier_of_unknown_sign():
-    """``A[K * i]`` may run either way through ``A``, so it reads all of it; ``A[P * i]`` with a positive ``P`` reads
-    every ``P``-th element up to ``P * (N - 1)``."""
-    N = dace.symbol("N")
-    K = dace.symbol("K")
-    P = dace.symbol("P", positive=True)
-
-    @dace.program
-    def unknown_sign_read(A: dace.float64[N], B: dace.float64[N]):
-        for i in dace.map[0:N]:
-            B[i] = A[K * i]
-
-    @dace.program
-    def positive_read(A: dace.float64[N], B: dace.float64[N]):
-        for i in dace.map[0:N]:
-            B[i] = A[P * i]
-
-    for program, expected in ((unknown_sign_read, (0, N - 1, 1)), (positive_read, (0, P * (N - 1), P))):
-        sdfg = program.to_sdfg(simplify=True)
-        (edge,) = [
-            e for e in sdfg.start_state.edges() if e.data.data == "A" and isinstance(e.src, dace.nodes.AccessNode)
-        ]
-        ((begin, end, step),) = edge.data.subset.ranges
-        assert all(sympy.expand(a - b) == 0 for a, b in zip((begin, end, step), expected)), edge.data.subset
-
-
 def test_strided_write_keeps_the_multiplier():
     """``C[2 * i]`` covers every second element, not the first ``N``.
 
@@ -427,15 +368,11 @@ def test_typed_parameter_symbol():
     memlet = dace.Memlet(data="A", subset=dace.subsets.Range([(i, i, 1), (j, j, 1)]))
 
     # Scope-local range: only ``i`` and ``N`` are defined outside, so the dimension over ``j`` is overapproximated
-    local = propagate_subset(
-        [memlet], arr, ["j"], dace.subsets.Range([(b, e - 1, 1)]), dace.symbolic.Facts.none(), defined_variables={i, N}
-    )
+    local = propagate_subset([memlet], arr, ["j"], dace.subsets.Range([(b, e - 1, 1)]), defined_variables={i, N})
     assert local.subset == dace.subsets.Range([(i, i, 1), (0, N - 1, 1)]), local.subset
 
     # Defined range: the typed ``j`` is still the parameter and is propagated exactly
-    defined = propagate_subset(
-        [memlet], arr, ["j"], dace.subsets.Range([(0, N - 1, 1)]), dace.symbolic.Facts.none(), defined_variables={i, N}
-    )
+    defined = propagate_subset([memlet], arr, ["j"], dace.subsets.Range([(0, N - 1, 1)]), defined_variables={i, N})
     assert defined.subset == dace.subsets.Range([(i, i, 1), (0, N - 1, 1)]), defined.subset
     assert "j" not in defined.subset.free_symbols
 
@@ -447,6 +384,7 @@ def test_nested_sdfg_connector_in_mapped_symbols():
     """
     M = dace.symbol("M")
     outer = dace.SDFG("prop_mapped_connector")
+    outer.add_symbol("M", dace.int64)
     outer.add_array("A", [M + 1], dace.float64)
     outer.add_array("B", [M + 1], dace.float64)
     state = outer.add_state()
@@ -750,6 +688,65 @@ def test_propagate_tile_through_symexpr(use_exact: bool):
         assert outer.volume == TS * TS * sympy.ceiling(N / TS) * sympy.ceiling(M / TS), outer.volume
 
 
+def test_wrapped_index_covers_the_modulo():
+    """``A[(i + 3) % N]`` over ``i in 0:N`` wraps, so it reads all of ``A[0:N]``, not ``A[3 % N:2 % N + 1]``."""
+    N = dace.symbol("N")
+
+    @dace.program
+    def wrapped_read(A: dace.float64[N], B: dace.float64[N]):
+        for i in dace.map[0:N]:
+            B[i] = A[(i + 3) % N]
+
+    sdfg = wrapped_read.to_sdfg(simplify=True)
+    (edge,) = [e for e in sdfg.start_state.edges() if e.data.data == "A" and isinstance(e.src, dace.nodes.AccessNode)]
+    assert edge.data.subset.ranges == [(0, N - 1, 1)], edge.data.subset
+
+
+def test_constant_range_index_with_an_outer_parameter_covers_the_modulo():
+    """``tw[(i * n) % 21]`` over a constant inner ``n in 0:21`` depends on the outer ``i``: it reads all of ``tw``."""
+    sdfg = dace.SDFG("constant_range_outer_parameter")
+    sdfg.add_array("tw", [21], dace.float64)
+    sdfg.add_array("out", [8, 21], dace.float64)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("outer", {"i": "0:8"})
+    inner_entry, inner_exit = state.add_map("inner", {"n": "0:21"})
+    tasklet = state.add_tasklet("copy", {"inp"}, {"o"}, "o = inp")
+    state.add_memlet_path(
+        state.add_read("tw"), outer_entry, inner_entry, tasklet, dst_conn="inp", memlet=dace.Memlet("tw[(i * n) % 21]")
+    )
+    state.add_memlet_path(
+        tasklet, inner_exit, outer_exit, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[i, n]")
+    )
+    (edge,) = [e for e in state.in_edges(inner_entry) if e.data.data == "tw"]
+    assert edge.data.subset.ranges == [(0, 20, 1)], edge.data.subset
+
+
+def test_multiplier_of_unknown_sign():
+    """``A[K * i]`` may run either way through ``A``, so it reads all of it; ``A[P * i]`` with a positive ``P`` reads
+    every ``P``-th element up to ``P * (N - 1)``."""
+    N = dace.symbol("N")
+    K = dace.symbol("K")
+    P = dace.symbol("P", positive=True)
+
+    @dace.program
+    def unknown_sign_read(A: dace.float64[N], B: dace.float64[N]):
+        for i in dace.map[0:N]:
+            B[i] = A[K * i]
+
+    @dace.program
+    def positive_read(A: dace.float64[N], B: dace.float64[N]):
+        for i in dace.map[0:N]:
+            B[i] = A[P * i]
+
+    for program, expected in ((unknown_sign_read, (0, N - 1, 1)), (positive_read, (0, P * (N - 1), P))):
+        sdfg = program.to_sdfg(simplify=True)
+        (edge,) = [
+            e for e in sdfg.start_state.edges() if e.data.data == "A" and isinstance(e.src, dace.nodes.AccessNode)
+        ]
+        ((begin, end, step),) = edge.data.subset.ranges
+        assert all(sympy.expand(a - b) == 0 for a, b in zip((begin, end, step), expected)), edge.data.subset
+
+
 if __name__ == "__main__":
     test_undefined_symbol_propagation()
     test_conditional()
@@ -758,8 +755,6 @@ if __name__ == "__main__":
     test_nsdfg_memlet_propagation_with_one_sparse_dimension()
     test_nested_conditional_in_loop_in_map()
     test_union_around_loop_does_not_assume_it_runs()
-    test_wrapped_index_covers_the_modulo()
-    test_multiplier_of_unknown_sign()
     test_strided_write_keeps_the_multiplier()
     test_a_supplied_symbol_table_propagates_what_the_derived_one_does()
     test_a_strided_range_keeps_the_dtype_of_its_bound_symbols()
@@ -787,3 +782,5 @@ if __name__ == "__main__":
     test_negative_multiplier_propagates_to_an_ordered_interval()
     test_propagate_tile_through_symexpr(False)
     test_propagate_tile_through_symexpr(True)
+    test_wrapped_index_covers_the_modulo()
+    test_multiplier_of_unknown_sign()

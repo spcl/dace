@@ -165,7 +165,7 @@ def infer_in_bounds_extents(sdfg: SDFG) -> dict[str, int]:
     for name, low in sorted(bounds.items()):
         relation = symbolic.comparison_relation(sympy.Ge(symbolic.symbol(name), low))
         if relation is not None and low > 1:
-            sdfg.symbol_repo.add_relation(relation, source=symbolic.PremiseSource.INFERRED)
+            sdfg.add_symbol_relation(relation)
     return {name: low for name, low in bounds.items() if low > 1}
 
 

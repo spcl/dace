@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Implementation selection for ``FillLibraryNode``."""
 
 from typing import TYPE_CHECKING
@@ -29,6 +30,7 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
     :returns: One of ``'CUDA (block)'``, ``'pure'``, ``'CUDA'``, ``'CPU'``, or ``'tasklet'``.
     """
     _out_name, out, out_subset = node.validate(parent_state.sdfg, parent_state)
+    facts = parent_state.facts_at(node)
     value_info = node.value_descriptor(parent_state)
     is_dynamic = value_info is not None
 
@@ -63,7 +65,7 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
         # Contiguous CPU/Default/Register destination with a dynamic <=32-bit value.
         allowed = host_storages(node, parent_state)
         if out.storage in allowed and not (
-            is_parallel_cpu_transfer_size(out_subset.num_elements(), parent_state.sdfg.facts())
+            is_parallel_cpu_transfer_size(out_subset.num_elements(), facts)
             and not transfer_runs_on_one_core(node, parent_state)
         ):
             return "CPU"
@@ -81,7 +83,7 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
     allowed = host_storages(node, parent_state)
     if (
         out.storage in allowed
-        and is_parallel_cpu_transfer_size(out_subset.num_elements(), parent_state.sdfg.facts())
+        and is_parallel_cpu_transfer_size(out_subset.num_elements(), facts)
         and not transfer_runs_on_one_core(node, parent_state)
     ):
         return "pure"

@@ -11,14 +11,14 @@ the SDFG's facts and the enclosing iterator ranges (``K - i - 1`` with ``for i i
 """
 
 import ast
+import functools
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cache
-from typing import Any, cast
+from typing import Any
 
 import sympy
 
-from dace import SDFG, data, subsets, symbolic, symbolic_facts
+from dace import SDFG, data, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
@@ -26,7 +26,6 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.symbolic import ipow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.passes import parse_or_none
 
 #: The facts at the expression being relaxed, derived only when it holds a power.
 FactsOf = Callable[[], symbolic.Facts]
@@ -52,28 +51,13 @@ def exponent_relaxes_to_ipow(exp: symbolic.SymbolicType, facts: symbolic.Facts) 
     return relaxed_exponent(sympy.sympify(exp), facts) is not None
 
 
-class PowToIpow(ast.NodeTransformer):
-    """Rewrites ``base ** exp`` to ``ipow(base, exp)`` where :func:`relaxed_exponent` proves ``exp`` a non-negative
-    integer."""
-
-    def __init__(self, relaxer: "PowerRelaxer", facts_of: FactsOf):
-        self.relaxer, self.facts_of = relaxer, facts_of
-
-    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
-        self.generic_visit(node)
-        if not isinstance(node.op, ast.Pow):
-            return node
-        exp = parse_or_none.parse_or_none(astutils.unparse(node.right))
-        if not isinstance(exp, sympy.Basic):  # a non-symbolic exponent stays a power
-            return node
-        result = relaxed_exponent(exp, self.facts_of())
-        if result is None:
-            return node
-        self.relaxer.relaxed += 1
-        power = node.right if result.free_symbols else ast.Constant(int(result))
-        return ast.copy_location(
-            ast.Call(func=ast.Name(id="ipow", ctx=ast.Load()), args=[node.left, power], keywords=[]), node
-        )
+def symbolic_operand(node: ast.expr) -> sympy.Expr | None:
+    """The symbolic expression of a Python expression, or None if it has none, such as a slice or a comparison."""
+    try:
+        expr = symbolic.pystr_to_symbolic(astutils.unparse(node))
+    except (sympy.SympifyError, SyntaxError, TypeError):
+        return None
+    return expr if isinstance(expr, sympy.Expr) else None
 
 
 @dataclass(slots=True)
@@ -85,28 +69,25 @@ class PowerRelaxer:
     relaxed: int = 0
 
     def relax(self, expr: Any, facts_of: FactsOf) -> Any:
-        core = expr.expr if isinstance(expr, symbolic.SymExpr) else expr
-        if not isinstance(core, sympy.Basic) or not core.has(sympy.Pow):
+        if isinstance(expr, symbolic.SymExpr):
+            return symbolic.SymExpr(self.relax(expr.expr, facts_of), self.relax(expr.approx, facts_of))
+        if not isinstance(expr, sympy.Basic) or not expr.has(sympy.Pow, *symbolic.ROUNDING_FUNCTIONS):
             return expr
         facts = facts_of()
+        before = self.relaxed
 
         def to_ipow(base: sympy.Expr, exp: sympy.Expr) -> sympy.Expr:
             result = relaxed_exponent(exp, facts)
             if result is None:
                 return base**exp
             self.relaxed += 1
-            return cast(sympy.Expr, ipow(base, result if not result.free_symbols else exp))
+            return ipow(base, result if not result.free_symbols else exp)
 
-        relaxed = core.replace(sympy.Pow, to_ipow)
-        # Drops a floor or ceiling around an integer ``ipow``
-        return relaxed.replace(
-            lambda node: (
-                isinstance(node, (sympy.ceiling, sympy.floor))
-                and node.args[0].has(ipow)
-                and symbolic_facts.with_integers(node.args[0], facts.integers).is_integer is True
-            ),
-            lambda node: node.args[0],
-        )
+        powers = symbolic.with_c_divisions(expr, facts).replace(sympy.Pow, to_ipow)
+        result = symbolic.drop_integer_rounding(powers, facts.integers)
+        if self.relaxed == before and result != expr:  # only a rounding changed
+            self.relaxed += 1
+        return result
 
     def relax_subset(self, sub: subsets.Subset, facts_of: FactsOf) -> None:
         if isinstance(sub, subsets.Range):
@@ -119,19 +100,51 @@ class PowerRelaxer:
         desc.total_size = self.relax(desc.total_size, facts_of)
 
     def relax_text(self, text: str, facts_of: FactsOf) -> str | None:
-        """The Python expression with each provable ``**`` rewritten to ``ipow``, or None if none was.
+        """The Python expression with each provable ``**`` rewritten to ``ipow`` and ``//`` to ``int_floor``, or None if
+        none was.
 
         Rewrites the ``**`` nodes of the AST in place: a round trip through SymPy would reorder the floating-point
         arithmetic around them and print array accesses as ``Subscript(...)`` calls.
         """
-        if not text or "**" not in text:
+        if not text or not any(operation in text for operation in ("**", "//", "py_floor")):
             return None
         try:
             tree = ast.parse(text)
         except SyntaxError:
             return None
+        relaxer = self
+
+        class PowToIpow(ast.NodeTransformer):
+            def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+                self.generic_visit(node)
+                if isinstance(node.op, ast.FloorDiv):
+                    call = ast.Call(ast.Name("py_floor", ast.Load()), [node.left, node.right], [])
+                    lowered = self.visit_Call(ast.copy_location(call, node))
+                    return node if astutils.rname(lowered) == "py_floor" else lowered
+                if not isinstance(node.op, ast.Pow):
+                    return node
+                exp = symbolic_operand(node.right)  # a non-symbolic exponent stays a power
+                result = None if exp is None else relaxed_exponent(exp, facts_of())
+                if result is None:
+                    return node
+                relaxer.relaxed += 1
+                power = node.right if result.free_symbols else ast.Constant(int(result))
+                return ast.copy_location(ast.Call(ast.Name("ipow", ast.Load()), [node.left, power], []), node)
+
+            def visit_Call(self, node: ast.Call) -> ast.AST:
+                self.generic_visit(node)
+                if astutils.rname(node) != "py_floor":
+                    return node
+                quotient = symbolic_operand(node)  # a non-symbolic division stays Python's
+                if quotient is not None and isinstance(
+                    symbolic.with_c_divisions(quotient, facts_of()), symbolic.int_floor
+                ):
+                    relaxer.relaxed += 1
+                    node.func = ast.copy_location(ast.Name("int_floor", ast.Load()), node.func)
+                return node
+
         before = self.relaxed
-        tree = PowToIpow(self, cache(facts_of)).visit(tree)
+        tree = PowToIpow().visit(tree)
         return astutils.unparse(tree) if self.relaxed > before else None
 
     def relax_code(self, code: CodeBlock | None, facts_of: FactsOf) -> None:
@@ -151,28 +164,20 @@ class PowerRelaxer:
                     assignments[var] = relaxed
 
     def relax_symbol_mapping(self, nsdfg: nodes.NestedSDFG, facts_of: FactsOf) -> None:
-        for name, value in list(nsdfg.symbol_mapping.items()):
-            core = value.expr if isinstance(value, symbolic.SymExpr) else value
-            if not isinstance(core, sympy.Basic) or not core.has(sympy.Pow):
-                continue
-            relaxed = self.relax(core, facts_of)
-            if relaxed is not core:
-                nsdfg.symbol_mapping[name] = relaxed
+        for name, value in nsdfg.symbol_mapping.items():
+            nsdfg.symbol_mapping[name] = self.relax(value, facts_of)
 
     def visit_sdfg(self, sdfg: SDFG) -> None:
         relaxed_arrays: set[str] = set()
         self.visit_region(sdfg, relaxed_arrays)
-        # Relaxes every descriptor, including those without access nodes
+        # A nested SDFG's argument may have no access node of its own; left as ``R**e`` it would no longer match
+        # the parent's relaxed descriptor, which validation compares it with.
         for name, desc in sdfg.arrays.items():
             if name not in relaxed_arrays and isinstance(desc, data.Array):
-                relaxed_arrays.add(name)
                 self.relax_descriptor(desc, lambda: self.resolver.facts_at(sdfg))
 
     def visit_region(self, region: ControlFlowRegion, relaxed_arrays: set[str]) -> None:
-
-        def inside() -> symbolic.Facts:
-            return self.resolver.facts_at(region)
-
+        inside = functools.partial(self.resolver.facts_at, region)
         for iedge in region.edges():
             if iedge.data is None:
                 continue
@@ -184,7 +189,7 @@ class PowerRelaxer:
                 # ``i = end + step``; init runs before binding it), so they are relaxed under the enclosing facts.
                 self.relax_code(block.loop_condition, inside)
                 self.relax_code(block.init_statement, inside)
-                self.relax_code(block.update_statement, lambda loop=block: self.resolver.facts_at(loop))
+                self.relax_code(block.update_statement, functools.partial(self.resolver.facts_at, block))
                 self.visit_region(block, relaxed_arrays)
             elif isinstance(block, SDFGState):
                 self.visit_state(block, relaxed_arrays)
@@ -224,13 +229,14 @@ class PowerRelaxer:
             if edge.data is None:
                 continue
             for sub in (edge.data.subset, edge.data.other_subset):
-                if isinstance(sub, subsets.Subset):
+                if sub is not None:
                     self.relax_subset(sub, at(edge.dst))
 
 
 @transformation.explicit_cf_compatible
 class RelaxIntegerPowers(ppl.Pass):
-    """Lower non-negative-integer ``Pow`` to ``ipow`` across the SDFG's size, subscript and bound expressions."""
+    """Prepares size, subscript and bound expressions for code generation. Lowers a power with a nonnegative integer
+    exponent to ``ipow``, and Python's division and modulo to C's where both round alike."""
 
     CATEGORY: str = "Simplification"
 
@@ -240,11 +246,11 @@ class RelaxIntegerPowers(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
-        return []
+    def depends_on(self) -> set:
+        return set()
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:return: The number of powers relaxed, or None if none was."""
+        """:return: The number of rewritten powers, divisions and roundings, or None if there are none."""
         relaxer = PowerRelaxer(SymbolResolver())
         relaxer.visit_sdfg(sdfg)
         return relaxer.relaxed or None

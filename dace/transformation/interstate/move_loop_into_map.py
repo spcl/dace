@@ -1010,7 +1010,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             if str(itervar) in n.free_symbols:
                 return False
 
-        facts = SymbolResolver().facts_at(body)
+        facts = body.facts_at()
 
         def test_subset_dependency(subset: sbs.Subset, mparams: set[int], read: bool) -> tuple[bool, list[int]]:
             dims = []
@@ -1034,10 +1034,9 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
                                 return (False, [])
                             derivative = diff(r[0], symbol(itervar))
                             # Index function must be injective
-                            if not any(
-                                symbolic.ask(symbolic.Relation(symbolic.RelationKind.LT, lhs, rhs), facts)
-                                is symbolic.Truth.TRUE
-                                for lhs, rhs in ((0, derivative), (derivative, 0))
+                            if not (
+                                symbolic.provably_positive(derivative, facts)
+                                or symbolic.provably_negative(derivative, facts)
                             ):
                                 return (False, [])
                         dims.append(i)
@@ -1176,6 +1175,8 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             graph.add_edge(body, oe.dst, oe.data)
         graph.remove_node(self.loop)
 
+        if itervar in nsdfg.sdfg.symbols:
+            nsdfg.sdfg.remove_symbol(itervar)
         if itervar in sdfg.symbols:
             sdfg.remove_symbol(itervar)
         # The replicated loop binds its iterator inside the nest now, which therefore neither declares nor maps it

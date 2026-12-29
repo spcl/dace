@@ -15,7 +15,7 @@ from dace.libraries.standard.nodes.fill import node as fill
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.symbol_repo import declare_parent_symbols
+from dace.sdfg.symbol_scopes import declare_parent_symbols
 from dace.symbolic import symstr
 from dace.utils import prod
 
@@ -700,11 +700,12 @@ def reject_overlapping_output(
     :param accumulators: The inputs the node updates in place, legal on exactly the output's subset.
     """
     write = sdutil.out_edge_with_name(node, state, output).data
+    facts = state.facts_at(node)
     for edge in state.in_edges(node):
         read = edge.data
         if read.data != write.data or (edge.dst_conn in accumulators and read.subset == write.subset):
             continue
-        if subsets.intersects(read.subset, write.subset, state.sdfg.facts()) is symbolic.Truth.TRUE:
+        if subsets.intersects(read.subset, write.subset, facts) is symbolic.Truth.TRUE:
             raise ValueError(f"{node.label}: {output} overlaps {edge.dst_conn} on {read.data}")
 
 

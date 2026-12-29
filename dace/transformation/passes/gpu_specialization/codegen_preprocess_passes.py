@@ -7,7 +7,7 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, Memlet, dtypes, nodes, properties, symbolic
+from dace import SDFG, Memlet, dtypes, nodes, properties
 from dace.codegen.tile_kernels import expand_outside_tile_kernels
 from dace.config import Config
 from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
@@ -117,8 +117,7 @@ def apply_thread_block_maps(sdfg: SDFG, xform: transformation.SingleStateTransfo
                             owner, cfg_ids.cfg_id(cfr), state_id, {type(xform).map_entry: node_id}, 0, options=None
                         )
                         xform._pipeline_results = {}
-                        with symbolic.serialization_symbol_dtypes(owner.symbols, inherit=True):
-                            found = xform.can_be_applied(state, 0, owner, permissive=False)
+                        found = xform.can_be_applied(state, 0, owner, permissive=False)
                     except Exception as e:
                         if Config.get_bool("optimizer", "match_exception"):
                             raise
@@ -139,8 +138,7 @@ def apply_thread_block_maps(sdfg: SDFG, xform: transformation.SingleStateTransfo
         owner, state = match
         xform._pipeline_results = {}
         xform.permissive = False
-        with symbolic.serialization_symbol_dtypes(owner.symbols, inherit=True):
-            xform.apply(state, owner)
+        xform.apply(state, owner)
         applied += 1
         last = xform
     if applied and validate:

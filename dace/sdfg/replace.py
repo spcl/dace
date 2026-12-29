@@ -122,15 +122,13 @@ def _replsym(symlist, symrepl):
 
 
 def symbolic_replacements(repl: dict[str, Any], symbols: dict[str, "dace.dtypes.typeclass"]) -> dict:
-    """``repl`` as symbolic expressions, each name taking its dtype from ``symbols`` (its declaring SDFG)."""
+    """``repl`` as symbolic expressions."""
     if not repl:
-        # Nothing to parse: callers re-ask per node for an empty mapping, and the authority below is not free.
         return {}
-    with symbolic.serialization_symbol_dtypes(symbols, inherit=True):
-        return {
-            symbolic.pystr_to_symbolic(k): symbolic.pystr_to_symbolic(v) if isinstance(v, str) else v
-            for k, v in repl.items()
-        }
+    return {
+        symbolic.pystr_to_symbolic(k): symbolic.pystr_to_symbolic(v) if isinstance(v, str) else v
+        for k, v in repl.items()
+    }
 
 
 class CastNarrowed(ast.NodeTransformer):
@@ -585,10 +583,7 @@ def replace_properties_dict(
         elif isinstance(propclass, properties.DictProperty) and pname == "symbol_mapping":
             # Symbol mappings for nested SDFGs
             for symname, sym_mapping in propval.items():
-                # A string round trip re-mints every symbol in the value with the default dtype and no assumptions.
-                if not isinstance(sym_mapping, sp.Basic):
-                    sym_mapping = symbolic.pystr_to_symbolic(str(sym_mapping))
-                propval[symname] = _internal_replace(sym_mapping, symrepl)
+                propval[symname] = _internal_replace(symbolic.pystr_to_symbolic(sym_mapping), symrepl)
         elif isinstance(propclass, properties.ListProperty):
             newval = [replace_list_property_item(item, propclass.element_type, repl, symrepl) for item in propval]
             if any(new is not old for new, old in zip(newval, propval)):

@@ -57,7 +57,7 @@ from dace.sdfg.state import (
     is_read,
     is_written,
 )
-from dace.sdfg.symbol_repo import interstate_bound_names
+from dace.sdfg.symbol_scopes import interstate_bound_names
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf

@@ -435,7 +435,6 @@ def test_pure_expansion_takes_the_parent_dtype_not_the_descriptor_default():
     assert instance.declaration.dtype != sdfg.symbols["N"]
     nsdfg = ExpandFindFirstPure.expansion(node, state, sdfg)
     assert nsdfg.symbols["N"] == dace.int64
-    assert dace.symbolic.Predicate.POSITIVE in nsdfg.symbol_repo.params.predicates.get("N", frozenset())
     assert INDEX_NAME not in nsdfg.symbols
     nsdfg.validate()
     a = np.zeros(3)

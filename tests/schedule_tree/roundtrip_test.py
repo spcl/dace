@@ -7,16 +7,15 @@ Tests conversion of schedule trees to SDFGs.
 import networkx as nx
 import numpy as np
 import pytest
-import sympy
 
 import dace
 from dace import library
+from dace.codegen.premises import program_premises
 from dace.properties import CodeBlock
 from dace.sdfg import dealias
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import BreakBlock, ConditionalBlock, LoopRegion, NamedRegion, ReturnBlock
-from dace.sdfg.symbol_repo import program_premises
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import ExpandTransformation
@@ -538,7 +537,6 @@ def _nested_return_sdfg(in_map: bool, in_loop: bool) -> dace.SDFG:
         # for j in range(3): if j >= N: return; X[0] += 1 (the loop binds ``j``; it is not also a symbol)
         loop = LoopRegion("loop", "j < 3", "j", "j = 0", "j = j + 1")
         inner.add_node(loop, is_start_block=True)
-        inner.symbol_repo.add("j", dace.int64, at=loop)
         loop.add_node(increment)
         _add_conditional_return(loop, "j >= N", increment)
     else:
@@ -1304,22 +1302,83 @@ def test_roundtrip_empty_memlet_boundaries(name: str):
 
 def test_roundtrip_keeps_what_the_program_checks_on_entry():
     """Declared facts remain checked after a schedule-tree round trip."""
-    sdfg = dace.SDFG("entry_checks")
-    sdfg.add_symbol("K", dace.int64, predicates=frozenset({dace.symbolic.Predicate.POSITIVE}))
-    sdfg.add_symbol("N", dace.int64)
-    sdfg.add_symbol("M", dace.int64)
-    sdfg.add_array("A", [1], dace.int64)
-    state = sdfg.add_state(is_start_block=True)
-    tasklet = state.add_tasklet("use", {}, {"o"}, "o = K + N + M")
-    state.add_edge(tasklet, "o", state.add_write("A"), None, dace.Memlet("A[0]"))
-    n, m = dace.symbolic.symbol("N"), dace.symbolic.symbol("M")
-    sdfg.add_symbol_relation(dace.symbolic.Relation(dace.symbolic.RelationKind.LE, n, m))
-    assert dace.symbolic.simplify(sympy.Min(n, m), sdfg.facts()) == n
+    K = dace.symbol("K", dace.int64, positive=True)
+    n, m = dace.symbol("N", dace.int64), dace.symbol("M", dace.int64)
+
+    @dace.program
+    def entry_checks(A: dace.int64[1]):
+        A[0] = K + n + m
+
+    sdfg = entry_checks.to_sdfg()
+    sdfg.add_symbol_relation(n <= m)
     checked = program_premises(sdfg)
     assert len(checked) == 2
 
     roundtripped = t2s.from_schedule_tree(sdfg.as_schedule_tree())
     assert set(program_premises(roundtripped)) == set(checked)
+
+
+def test_roundtrip_filters_only_descriptor_facts() -> None:
+    sdfg = dace.SDFG("descriptor_facts")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_state(is_start_block=True)
+    n, m = dace.symbolic.symbol("N"), dace.symbolic.symbol("M")
+    extent_fact = dace.symbolic.Relation(dace.symbolic.RelationKind.LE, 0, n)
+    declared = [
+        dace.symbolic.Relation(dace.symbolic.RelationKind.LE, n, m),
+        dace.symbolic.Relation(dace.symbolic.RelationKind.LE, m, n),
+        dace.symbolic.Relation(dace.symbolic.RelationKind.EQ, n, m),
+    ]
+    for relation in declared:
+        sdfg.add_symbol_relation(relation)
+
+    stree = sdfg.as_schedule_tree()
+    assert dace.symbolic.ask(extent_fact, stree.facts) is dace.symbolic.Truth.TRUE
+    roundtripped = t2s.from_schedule_tree(stree)
+    assert set(roundtripped.symbol_repo.relations) == set(declared)
+    assert dace.symbolic.ask(extent_fact, roundtripped.facts()) is dace.symbolic.Truth.TRUE
+
+
+# Reproducer: a premise of a nested SDFG became a premise of the whole program (sdfg_to_tree.py)
+def test_roundtrip_keeps_nested_facts_out_of_the_program() -> None:
+    inner = dace.SDFG("nested_facts_inner")
+    inner.add_array("B", [1], dace.int64)
+    inner.add_symbol(dace.symbol("k", dace.int64, positive=True))
+    state = inner.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("use", {}, {"o"}, "o = k")
+    state.add_edge(tasklet, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
+
+    # ``0 < N`` only holds inside the map
+    outer = dace.SDFG("nested_facts_outer")
+    outer.add_symbol("N", dace.int64)
+    outer.add_array("A", [1], dace.int64)
+    state = outer.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("m", {"i": "0:N"})
+    nested = state.add_nested_sdfg(inner, {}, {"B"}, {"k": "N"})
+    state.add_nedge(entry, nested, dace.Memlet())
+    state.add_memlet_path(nested, exit_node, state.add_write("A"), src_conn="B", memlet=dace.Memlet("A[0]"))
+    outer.validate()
+
+    roundtripped = t2s.from_schedule_tree(outer.as_schedule_tree())
+    assert not program_premises(roundtripped)
+
+
+# Reproducer (never remove): a round trip dropped ``N >= 0`` and turned predicates into relations (schedule tree) (#2673)
+def test_roundtrip_keeps_the_declarations():
+    sdfg = dace.SDFG("declarations")
+    sdfg.add_symbol(dace.symbol("K", dace.int64, positive=True))
+    sdfg.add_symbol(dace.symbol("N", dace.int64, nonnegative=True))
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol_relation("M >= 0")
+    sdfg.add_transient("T", ["K", "N", "M"], dace.float64)
+    sdfg.add_state(is_start_block=True)
+    roundtripped = t2s.from_schedule_tree(sdfg.as_schedule_tree())
+    assert roundtripped.symbol_repo == sdfg.symbol_repo
+
+    tree = tn.ScheduleTreeRoot(name="tree", children=[], symbols={"K": dace.symbol("K", dace.int64, positive=True)})
+    assert t2s.from_schedule_tree(tree).add_symbol(dace.symbol("K", dace.int64, positive=True)) == "K"
 
 
 if __name__ == "__main__":
@@ -1373,3 +1432,6 @@ if __name__ == "__main__":
     for name in _EMPTY_MEMLET_ROUNDTRIPS:
         test_roundtrip_empty_memlet_boundaries(name)
     test_roundtrip_keeps_what_the_program_checks_on_entry()
+    test_roundtrip_filters_only_descriptor_facts()
+    test_roundtrip_keeps_nested_facts_out_of_the_program()
+    test_roundtrip_keeps_the_declarations()

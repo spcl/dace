@@ -172,13 +172,6 @@ def test_undefined_symbol_serialization_uses_dollar_prefix():
     assert isinstance(restored, symbolic.UndefinedSymbol)
 
 
-def test_symbol_serializes_as_its_bare_name():
-    """Serialized symbols carry no dtype or assumptions."""
-    for sym in (symbolic.symbol("i"), symbolic.symbol("i", dtype=dace.int16), symbolic.symbol("i", positive=True)):
-        assert symbolic.serialize_symbolic(sym) == "$i"
-        assert symbolic.serialize_symbolic(sym + 1) == "1 + $i"
-
-
 def test_legacy_typed_symbol_loads_by_name():
     """Legacy symbol declarations load; output keeps declarations in the symbol repository only."""
     sdfg = dace.SDFG("legacy_typed_symbol")
@@ -191,8 +184,6 @@ def test_legacy_typed_symbol_loads_by_name():
     descriptor["shape"] = [legacy]
     descriptor["total_size"] = legacy
     del saved["attributes"]["symbol_repo"]
-    saved["attributes"]["symbols"] = {"N": "int16"}
-
     restored = dace.SDFG.from_json(saved)
 
     assert restored.symbols == {"N": dace.int16}
@@ -557,6 +548,29 @@ CEILING_AND_SIMILAR = {
 }
 
 
+@pytest.mark.parametrize("cast", ("int", "float", "double"))
+@pytest.mark.parametrize("argument", ("n", "0.5*n", "n + 1"))
+def test_casts_of_symbolic_expressions_are_kept(cast: str, argument: str):
+    """A cast of an expression with symbols is neither replaced by another function nor removed."""
+    expression = symbolic.pystr_to_symbolic(f"{cast}({argument}) + 1")
+    serialized = symbolic.serialize_symbolic(expression)
+    restored = symbolic.deserialize_symbolic(serialized)
+    assert restored == expression
+    assert symbolic.serialize_symbolic(restored) == serialized
+    assert symbolic.symstr(restored, cpp_mode=True) == symbolic.symstr(expression, cpp_mode=True)
+
+
+def test_cast_of_floating_point_symbol_is_kept():
+    """Without the cast, the expression would have another value."""
+    symbol = symbolic.symbol("x", dace.float64)
+    expression = symbolic.pystr_to_symbolic("int(x)", symbol_map={"x": symbol})
+    restored = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(expression))
+    assert restored.func.__name__ == "int"
+    (argument,) = restored.args
+    # The SDFG stores the type of the symbol
+    assert argument == symbol
+
+
 @pytest.mark.parametrize("build", CEILING_AND_SIMILAR.values(), ids=list(CEILING_AND_SIMILAR))
 def test_serialization_is_fixed_point(build):
     """serialize -> parse -> serialize must be byte-identical (and idempotent)."""
@@ -779,9 +793,9 @@ def test_typecast_roundtrip_preserves_class_identity(cast_name):
 
 def test_ceiling_of_roundtripped_floor_division_simplifies():
     """The symbolic expression: ``ceiling(py_floor(a, b) - c)`` must collapse
-    back to ``py_floor(a, b) - c`` after a serialize/deserialize round-trip,
-    because the round-tripped ``py_floor`` still carries ``is_integer=True``
-    and sympy's ``ceiling._eval`` returns a known-integer argument unchanged."""
+    back to ``py_floor(a, b) - c`` after a serialize/deserialize round-trip:
+    the round-tripped ``py_floor`` is still integer, and ``c`` is an integer
+    by the facts the expression is simplified under."""
     # ``symbol // 2`` is SymPy's ``floor`` (only ``SymExpr`` defines ``__floordiv__``), which is
     # integer on its own; the operator class only appears when the expression is parsed.
     expr = symbolic.pystr_to_symbolic("upper_i // 2 - lower_i")

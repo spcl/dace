@@ -17,7 +17,7 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import NodeNotFoundError
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import BreakBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.sdfg.symbol_repo import readable_on_entry
+from dace.sdfg.symbol_scopes import readable_on_entry
 from dace.subsets import as_range
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl

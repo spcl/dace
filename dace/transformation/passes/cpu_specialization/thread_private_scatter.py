@@ -370,12 +370,11 @@ def in_team(
     mapped = sorted(inner.free_symbols)
     for name in mapped:
         if name in inner.symbols:
-            scale = symbolic.Scale.SMALL if name in repo.small else symbolic.Scale.DEFAULT
-            predicates = repo.params.predicates.get(name, frozenset())
-            outer.add_symbol(name, inner.symbols[name], predicates=predicates, scale=scale)
-    for relation in repo.params.relations:
+            predicates = repo.predicates.get(name, frozenset())
+            outer.add_symbol(name, inner.symbols[name], predicates=predicates, scale=repo.scale(name))
+    for relation in repo.relations:
         if symbolic.relation_names(relation) <= set(outer.symbols):
-            outer.symbol_repo.add_relation(relation, source=repo.params.source(relation))
+            outer.add_symbol_relation(relation)
     shared = list(team_shared or ())
     for name in sorted(set(inputs) | set(outputs)):
         outer.add_datadesc(name, copy.deepcopy(inner.arrays[name]))

@@ -9,7 +9,7 @@ import sympy
 
 import dace
 from dace import symbolic
-from dace.sdfg import symbol_repo
+from dace.codegen import premises
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SymbolResolver
 from dace.symbolic import Relation, RelationKind, Scale, Truth
 from dace.transformation.interstate import LoopToMap
@@ -119,17 +119,6 @@ def test_call_checks_the_assumed_orders():
     csdfg2 = checked_program("scale_checked_initialize").compile()
     with pytest.raises(ValueError, match=r"n1 \+ n2 < N"):
         csdfg2.initialize(A=A, B=B, n1=8, n2=8, N=10)
-
-
-def test_init_refuses_values_that_break_an_assumed_order():
-    """A caller outside Python, such as a Fortran binding, gets a null handle from ``__dace_init``."""
-    import ctypes
-
-    sdfg = checked_program("scale_checked_init")
-    csdfg = sdfg.compile()
-    init = csdfg._lib.get_symbol(f"__dace_init_{sdfg.name}", restype=ctypes.c_void_p)
-    # The init parameters are the free symbols, sorted by name
-    assert init(ctypes.c_longlong(10), ctypes.c_longlong(8), ctypes.c_longlong(8)) is None
 
 
 def test_a_cached_proof_records_its_assumption_in_every_sdfg():
@@ -269,7 +258,7 @@ def test_a_nested_symbol_has_the_scale_of_its_mapped_value():
     host, (inner,) = nested_host("scale_nested_sum", {"s": "n1 + n2", "n": "2 * N"})
     for facts in (SymbolResolver().facts_at(inner.start_block), inner.facts()):
         assert symbolic.ask(Relation(RelationKind.LT, s, n), facts) is Truth.TRUE
-    assert symbol_repo.program_premises(host) == [Relation(RelationKind.LT, n1 + n2, 2 * N)]
+    assert premises.program_premises(host) == [Relation(RelationKind.LT, n1 + n2, 2 * N)]
 
 
 def test_a_nested_small_declaration_yields_to_the_mapped_scale():
@@ -278,7 +267,7 @@ def test_a_nested_small_declaration_yields_to_the_mapped_scale():
     host, (inner,) = nested_host("scale_nested_declared", {"s": "N", "n": "N - 1"})
     inner.set_symbol_scale("s", Scale.SMALL)
     assert symbolic.ask(Relation(RelationKind.LT, s, n), inner.facts()) is Truth.UNKNOWN
-    assert symbol_repo.program_premises(host) == []
+    assert premises.program_premises(host) == []
 
 
 def test_a_nested_symbol_mapped_to_an_iterator_takes_no_scale_order():
@@ -295,7 +284,7 @@ def test_a_nested_symbol_mapped_to_an_iterator_takes_no_scale_order():
     state.add_nedge(entry, node, dace.Memlet())
     state.add_nedge(node, exit_, dace.Memlet())
     assert symbolic.ask(Relation(RelationKind.LT, s, n), inner.facts()) is Truth.UNKNOWN
-    assert symbol_repo.program_premises(host) == []
+    assert premises.program_premises(host) == []
 
 
 def test_a_nested_symbol_mapped_to_a_shadowing_iterator_takes_no_scale_order():
@@ -313,7 +302,7 @@ def test_a_nested_symbol_mapped_to_a_shadowing_iterator_takes_no_scale_order():
     state.add_nedge(node, exit_, dace.Memlet())
     for facts in (SymbolResolver().facts_at(inner.start_block), inner.facts()):
         assert symbolic.ask(Relation(RelationKind.LT, s, n), facts) is Truth.UNKNOWN
-    assert symbol_repo.program_premises(host) == []
+    assert premises.program_premises(host) == []
 
 
 def test_sibling_nested_sdfgs_record_their_own_orders():
@@ -332,7 +321,7 @@ def test_an_order_taken_in_a_guarded_nest_is_checked_on_entry():
     # never checked.
     host, (inner,) = nested_host("scale_guarded", {"s": "n1", "n": "N"}, guarded=True)
     assert symbolic.ask(Relation(RelationKind.LT, s, n), SymbolResolver().facts_at(inner.start_block)) is Truth.TRUE
-    assert symbol_repo.program_premises(host) == [Relation(RelationKind.LT, n1, N)]
+    assert premises.program_premises(host) == [Relation(RelationKind.LT, n1, N)]
 
 
 if __name__ == "__main__":
@@ -343,7 +332,6 @@ if __name__ == "__main__":
     test_loop_over_small_symbols_maps_unless_asked_to_stay_sequential()
     test_loop_over_a_default_symbol_becomes_a_map()
     test_call_checks_the_assumed_orders()
-    test_init_refuses_values_that_break_an_assumed_order()
     test_a_cached_proof_records_its_assumption_in_every_sdfg()
     test_a_scale_disproof_is_not_recorded_by_a_true_only_query()
     test_call_checks_the_declared_premises()

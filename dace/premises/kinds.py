@@ -243,7 +243,7 @@ def distinct(values: np.ndarray) -> bool:
 
 def sign_of_symbol(predicate: Predicate) -> Callable[["SDFG", str, Args], None]:
     def record(sdfg: "SDFG", name: str, args: Args) -> None:
-        held = sdfg.symbol_repo.params.predicates.get(name, frozenset())
+        held = sdfg.symbol_repo.predicates.get(name, frozenset())
         # A positive symbol is nonnegative
         if predicate is Predicate.NONNEGATIVE and Predicate.POSITIVE in held:
             return

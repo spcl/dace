@@ -173,13 +173,13 @@ class ConfigPropagation(ppl.Pass):
         root.openmp_sections = sdfg.openmp_sections
         # Symbols first: a descriptor added before the symbols its shape uses declares them with the default type
         # with what the program assumes of them, which the variants rely on
-        assumed = sdfg.symbol_repo.params
+        assumed = sdfg.symbol_repo
         for name in sorted(str(s) for s in sdfg.free_symbols):
-            scale = symbolic.Scale.SMALL if name in sdfg.symbol_repo.small else symbolic.Scale.DEFAULT
-            root.add_symbol(name, sdfg.symbols[name], predicates=assumed.predicates.get(name, frozenset()), scale=scale)
+            predicates = assumed.predicates.get(name, frozenset())
+            root.add_symbol(name, sdfg.symbols[name], predicates=predicates, scale=assumed.scale(name))
         for relation in assumed.relations:
             if symbolic.relation_names(relation) <= root.symbols.keys():
-                root.symbol_repo.add_relation(relation, source=assumed.source(relation))
+                root.add_symbol_relation(relation)
         for name, desc in sdfg.arrays.items():
             if not desc.transient:
                 root.add_datadesc(name, copy.deepcopy(desc))

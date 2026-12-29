@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.libraries.blas import Gemm
+from dace.libraries.blas import Gemm, Gemv
 from dace.library import change_default
 
 M = dace.symbol("M")
@@ -324,6 +324,23 @@ def test_gemm_expansion_declares_operand_symbols():
     assert np.allclose(c, a @ b)
 
 
+# Reproducer (never remove): the PBLAS expansion ignored that a container has the name of its grid symbol (gemm.py, gemv.py) (#2673)
+@pytest.mark.parametrize("node, names", [(Gemm, "abc"), (Gemv, "Axy")])
+def test_pblas_grid_symbol_collides_with_a_container(node: type[Gemm] | type[Gemv], names: str):
+    left, right, result = (f"_{name}" for name in names)
+    sdfg = dace.SDFG("pblas_name_collision")
+    sdfg.add_array("Px", [8, 8], dace.float64)
+    for name in ("B", "C"):
+        sdfg.add_array(name, [8, 8] if node is Gemm else [8], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    library_node = node("multiply")
+    state.add_edge(state.add_read("Px"), None, library_node, left, sdfg.make_array_memlet("Px"))
+    state.add_edge(state.add_read("B"), None, library_node, right, sdfg.make_array_memlet("B"))
+    state.add_edge(library_node, result, state.add_write("C"), None, sdfg.make_array_memlet("C"))
+    with pytest.raises(FileExistsError, match='Cannot create symbol "Px"'):
+        library_node.expand(state, "PBLAS")
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         for params in _test_params:
@@ -336,3 +353,5 @@ if __name__ == "__main__":
         test_gemm_rowwise_preserves_value(params)
     test_gemm_rowwise_loop_structure()
     test_gemm_expansion_declares_operand_symbols()
+    test_pblas_grid_symbol_collides_with_a_container(Gemm, "abc")
+    test_pblas_grid_symbol_collides_with_a_container(Gemv, "Axy")

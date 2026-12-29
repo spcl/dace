@@ -950,7 +950,7 @@ def declared_conditions(loop: LoopRegion, traps: list[tuple[str, set[str]]]) -> 
         symbolic_facts.RelationKind.NE: sympy.Ne,
     }
     declared = [(symbolic.pystr_to_symbolic(held), True) for held, names in traps]
-    declared += [(relations[r.kind](r.lhs, r.rhs), True) for r in loop.sdfg.facts().known() if r.kind in relations]
+    declared += [(relations[r.kind](r.lhs, r.rhs), True) for r in loop.sdfg.facts().relations if r.kind in relations]
     return tuple(declared)
 
 

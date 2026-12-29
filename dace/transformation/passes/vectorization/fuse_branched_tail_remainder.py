@@ -285,7 +285,7 @@ class FuseBranchedTailRemainder(ppl.Pass):
         # the bodies' assumptions are not provable inside it.
         assumed: dict[str, frozenset[symbolic.Predicate]] = {}
         for nsdfg in (main_nsdfg, rem_nsdfg):
-            for name, predicates in nsdfg.sdfg.symbol_repo.params.predicates.items():
+            for name, predicates in nsdfg.sdfg.symbol_repo.predicates.items():
                 outer = str(nsdfg.symbol_mapping.get(name))
                 if outer in outer_syms:
                     assumed[outer] = assumed.get(outer, frozenset()) | predicates

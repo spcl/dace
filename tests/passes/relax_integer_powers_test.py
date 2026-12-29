@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the ``ipow`` symbolic Function and the ``RelaxIntegerPowers`` pass."""
 
 import numpy as np
@@ -8,7 +9,7 @@ import sympy
 import dace
 from dace import data, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.state import LoopRegion, SymbolResolver
+from dace.sdfg.state import LoopRegion
 from dace.symbolic import Predicate, ipow, pystr_to_symbolic, symstr
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers, relaxed_exponent
 
@@ -66,6 +67,8 @@ def test_relaxes_pow_inside_loop():
     K = dace.symbol("K", positive=True, integer=True)
 
     sdfg = dace.SDFG("loop")
+    sdfg.add_symbol(R)
+    sdfg.add_symbol(K)
     sdfg.add_array("x", [R**K], dace.float64)
     loop = LoopRegion(
         label="loop", condition_expr="i < K", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1"
@@ -232,27 +235,6 @@ def test_an_unsigned_exponent_is_relaxed_by_the_pass():
     sdfg.add_state().add_access("u")
     RelaxIntegerPowers().apply_pass(sdfg, {})
     assert ipow_count(sdfg) > 0
-
-
-def test_loop_range_direction_from_stride_sign():
-    """Loop iterator ranges are ordered by the stride sign and refused for an unknown sign."""
-
-    def proves(update, init, cond, low, high):
-        sdfg = dace.SDFG("stride_sign")
-        sdfg.add_symbol("K", dace.int64)
-        sdfg.add_symbol("sstep", dace.int64)
-        loop = LoopRegion("L", condition_expr=cond, loop_var="i", initialize_expr=init, update_expr=update)
-        sdfg.add_node(loop, is_start_block=True)
-        loop.add_state("body", is_start_block=True)
-        facts = SymbolResolver().facts_at(loop)
-        i = symbolic.symbol("i")
-        return symbolic.provably_le(pystr_to_symbolic(low), i, facts) and symbolic.provably_le(
-            i, pystr_to_symbolic(high), facts
-        )
-
-    assert proves("i = i + 1", "i = 0", "i < K", "0", "K - 1")  # ascending
-    assert proves("i = i - 1", "i = K", "i > 0", "1", "K")  # descending
-    assert not proves("i = i + sstep", "i = K", "i > 0", "1", "K")  # unknown-sign stride -> no trusted range
 
 
 def test_refuses_pow_under_unknown_sign_stride():
@@ -493,6 +475,33 @@ def test_a_rounding_of_a_float_keeps_rounding():
     assert relaxed_rounded_end(sdfg, state, sympy.Integer(2)).has(sympy.ceiling)
 
 
+# Reproducer (never remove): RelaxIntegerPowers crashed on ``//`` of a comparison and lowered ``N // 2.0`` to ``/`` (#2673)
+@pytest.mark.parametrize("value", ["(not N) // 2", "len(A) // 2", "N // 2.0"])
+def test_a_division_without_a_c_form_stays(value):
+    sdfg = dace.SDFG("kept_division")
+    sdfg.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.NONNEGATIVE}))
+    sdfg.add_array("A", [4], dace.float64)
+    assignments = {"v": value}
+    sdfg.add_edge(sdfg.add_state(is_start_block=True), sdfg.add_state(), dace.InterstateEdge(assignments=assignments))
+    assert RelaxIntegerPowers().apply_pass(sdfg, {}) is None
+    assert assignments == {"v": value}
+
+
+# Reproducer (never remove): RelaxIntegerPowers dropped the approximation and did not report a new rounding (#2673)
+def test_a_lowered_rounding_keeps_the_approximation_and_is_reported():
+    sdfg = dace.SDFG("approximated_rounding")
+    sdfg.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.NONNEGATIVE}))
+    sdfg.add_array("A", [64], dace.float64)
+    N = symbolic.symbol("N")
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_ = state.add_map("m", {"i": dace.subsets.Range([(0, symbolic.SymExpr(sympy.floor(N / 2), N), 1)])})
+    state.add_nedge(entry, exit_, dace.Memlet())
+
+    assert RelaxIntegerPowers().apply_pass(sdfg, {}) == 1
+    end = entry.map.range[0][1]
+    assert end.expr == symbolic.int_floor(N, 2) and end.approx == N
+
+
 if __name__ == "__main__":
     test_ipow_lowers_to_cpp_ipow()
     test_ipow_roundtrips_through_serialization()
@@ -508,7 +517,6 @@ if __name__ == "__main__":
     test_ipow_leaves_an_exponent_of_unknown_sign_to_the_caller()
     test_a_symbolic_exponent_of_unknown_sign_is_not_relaxed_by_the_pass()
     test_an_unsigned_exponent_is_relaxed_by_the_pass()
-    test_loop_range_direction_from_stride_sign()
     test_refuses_pow_under_unknown_sign_stride()
     test_descending_loop_still_relaxes()
     test_loop_condition_off_by_one_not_relaxed()
@@ -520,3 +528,6 @@ if __name__ == "__main__":
     test_a_relaxed_power_inside_a_rounding_loses_the_rounding()
     test_interstate_assignment_keeps_array_access_and_evaluation_order()
     test_a_rounding_of_a_float_keeps_rounding()
+    for value in ("(not N) // 2", "len(A) // 2", "N // 2.0"):
+        test_a_division_without_a_c_form_stays(value)
+    test_a_lowered_rounding_keeps_the_approximation_and_is_reported()

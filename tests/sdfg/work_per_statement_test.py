@@ -43,7 +43,7 @@ def test_a_broadcast_over_a_plain_symbol_needs_no_facts():
     assert extents_need_facts([n], [m], sdfg)
     assert extents_need_facts([n + 1], [1], sdfg)
     assert extents_need_facts([n], [1], sdfg, {n: m + 1})
-    sdfg.symbol_repo.params.relations.add(symbolic.Relation(symbolic.RelationKind.LE, m, n))
+    sdfg.symbol_repo.relations.add(symbolic.Relation(symbolic.RelationKind.LE, m, n))
     assert extents_need_facts([m], [1], sdfg)
 
 

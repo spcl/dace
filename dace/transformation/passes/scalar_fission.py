@@ -19,7 +19,7 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
 )
-from dace.sdfg.symbol_repo import interstate_bound_names
+from dace.sdfg.symbol_scopes import interstate_bound_names
 from dace.symbolic_facts import Relation, RelationKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation

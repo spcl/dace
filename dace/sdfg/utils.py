@@ -43,7 +43,6 @@ from dace.sdfg.state import (
     StateSubgraphView,
     SymbolResolver,
     UnstructuredControlFlow,
-    sdfg_scope_symbols,
 )
 
 
@@ -1177,7 +1176,7 @@ def consolidate_edges(
     # a scope and propagation rewrites memlet subsets, so neither adds a symbol, a descriptor or an
     # interstate edge. Rebuilding it per scope walked every descriptor again -- 93% of this
     # function's time on CloudSC.
-    resolver = SymbolResolver(sdfg, sdfg_scope_symbols(sdfg)) if propagate else SymbolResolver()
+    resolver = SymbolResolver()
 
     total_consolidated = 0
     for state in sdfg.states():

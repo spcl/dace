@@ -13,7 +13,7 @@ from dace import SDFG, dtypes, properties, symbolic
 from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
-from dace.sdfg.symbol_repo import interstate_bound_names
+from dace.sdfg.symbol_scopes import interstate_bound_names
 from dace.transformation import gpu_helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import to_3d_dims

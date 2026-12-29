@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A test for the ElementWiseArrayOperation transformation."""
 
 import numpy as np
@@ -86,6 +87,32 @@ def test_eao2d_nested_body_connectors_follow_the_block():
     sdfg.validate()
 
 
+# Reproducer (never remove): map distribution raised for process counts that the SDFG declares already (#2673)
+@pytest.mark.parametrize(
+    "distribution, params, counts",
+    [(ElementWiseArrayOperation, ["i"], ["commsize"]), (ElementWiseArrayOperation2D, ["i", "j"], ["Px", "Py"])],
+)
+def test_declared_process_counts_keep_their_declaration(distribution, params, counts):
+    sdfg = dace.SDFG("declared_process_counts")
+    for name in ("N", *counts):
+        sdfg.add_symbol(name, dace.int64)
+    for name in ("A", "B"):
+        sdfg.add_array(name, ["N"] * len(params), dace.float64)
+    index = ", ".join(params)
+    sdfg.add_state().add_mapped_tasklet(
+        "copy",
+        dict.fromkeys(params, "0:N"),
+        {"x": dace.Memlet(f"A[{index}]")},
+        "y = x",
+        {"y": dace.Memlet(f"B[{index}]")},
+        external_edges=True,
+    )
+    assert sdfg.apply_transformations(distribution) == 1
+    assert all(sdfg.symbols[name] == dace.int64 for name in counts)
+
+
 if __name__ == "__main__":
     test_eao_mpi()
     test_eao2d_nested_body_connectors_follow_the_block()
+    test_declared_process_counts_keep_their_declaration(ElementWiseArrayOperation, ["i"], ["commsize"])
+    test_declared_process_counts_keep_their_declaration(ElementWiseArrayOperation2D, ["i", "j"], ["Px", "Py"])

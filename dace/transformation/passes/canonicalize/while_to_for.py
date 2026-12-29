@@ -152,9 +152,9 @@ def convert(loop: LoopRegion) -> bool:
         if read_outside(loop, name, skip_body=True):
             last = exit_value(bounded, name, start, found[1])
             # The count holds for integers only: ``i < n / 2`` runs ceil(n / 2) times
-            if last is not None and not loop_analysis.integer_valued(
-                (start, bounded.rhs), loop.sdfg, loop.sdfg.symbols
-            ):
+            if last is not None and None in [
+                symbolic.provable_expression(value, reads=True) for value in (start, bounded.rhs)
+            ]:
                 last = None
             # The exit value is evaluated after the loop: the body must not change what it reads
             if last is not None and (

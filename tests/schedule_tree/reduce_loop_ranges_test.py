@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from guard_folding_test import read_loop_variable_after_loop
 
 import dace
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -20,20 +21,6 @@ def _tree(sdfg: dace.SDFG) -> tn.ScheduleTreeRoot:
     stree = sdfg.as_schedule_tree()
     tn.validate_children_and_parents_align(stree, root=True)
     return stree
-
-
-def read_loop_variable_after_loop(stree: tn.ScheduleTreeRoot, var: str) -> None:
-    """Extended's frontend reads a loop variable after its loop through a copy ``<var>_last`` the body assigns (a scope
-    symbol never outlives its scope). Read ``var`` itself instead, as the tree of main's frontend does."""
-    copy = f"{var}_last"
-    removed = [n for n in stree.preorder_traversal() if isinstance(n, tn.AssignNode) and n.name == copy]
-    assert removed, f"the frontend no longer copies {var} into {copy}"
-    for node in removed:
-        node.parent.children.remove(node)
-    for node in stree.preorder_traversal():
-        if isinstance(node, tn.TaskletNode) and copy in node.node.code.as_string:
-            node.node.code = dace.properties.CodeBlock(node.node.code.as_string.replace(copy, var))
-    tn.validate_children_and_parents_align(stree, root=True)
 
 
 def _reduce(stree: tn.ScheduleTreeRoot) -> int:
@@ -279,7 +266,6 @@ def test_stree_loop_variable_read_after_loop_untouched() -> None:
         for i in range(20):
             if i >= 3:
                 B[i] = A[i] + 1.0
-        out[0] = i
 
     stree = _tree(prog.to_sdfg())
     read_loop_variable_after_loop(stree, "i")

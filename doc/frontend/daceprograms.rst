@@ -202,7 +202,7 @@ Defining a :class:`~dace.symbolic.symbol` in the Python frontend is straightforw
 
 .. code-block:: python
 
-    # Declare N as positive so symbolic analysis can simplify bounds better
+    # A premise: N is positive. A call with another value raises an error.
     N = dace.symbol('N', positive=True)
 
 

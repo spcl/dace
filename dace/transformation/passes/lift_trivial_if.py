@@ -22,7 +22,7 @@ from dace.symbolic import (
     int_ceil,
     int_floor,
     int_sqrt,
-    integral_quotient,
+    is_integral,
     provably_nonnegative,
     pystr_to_symbolic,
 )
@@ -192,7 +192,7 @@ def guard_crossing(
         # ``(var + s)**2 + d``, increasing for ``var >= 0``: ``var + s`` crosses where ``var**2 + d`` would
         shift = coeffs[1] / 2
         square = shift**2 - coeffs[2]
-        if not integral_quotient(square):
+        if not is_integral(square):
             return None
         return (int_sqrt(square - 1) + 1 if strict else int_sqrt(square) + 1) - shift
     return None
@@ -303,7 +303,10 @@ class LiftTrivialIf(ppl.Pass):
             return symbolic.Truth.UNKNOWN
         negated = isinstance(condition, sympy.Not)
         relation = symbolic.comparison_relation(condition.args[0] if negated else condition)
-        if relation is None:
+        if relation is None or None in (
+            symbolic.provable_expression(relation.lhs),
+            symbolic.provable_expression(relation.rhs),
+        ):
             return symbolic.Truth.UNKNOWN
         truth = symbolic.ask(relation, self.facts_at(cfb))
         if negated and truth is not symbolic.Truth.UNKNOWN:
@@ -321,13 +324,13 @@ class LiftTrivialIf(ppl.Pass):
         while graph is not None and graph is not cfb.sdfg:
             if isinstance(graph, LoopRegion) and graph.loop_variable in names and graph.loop_variable not in ranges:
                 ranges[graph.loop_variable] = None
-                start = loop_analysis.get_init_assignment(graph)
-                end = loop_analysis.get_loop_end(graph)
-                step = loop_analysis.get_loop_stride(graph)
-                # The body of an inverted loop runs once before its condition holds.
-                if None not in (start, end, step) and not graph.inverted:
-                    if loop_analysis.range_holds(graph, (start, end, step), graph.sdfg):
-                        ranges[graph.loop_variable] = (start, end) if step.is_positive else (end, start)
+                resolver = SymbolResolver()
+                bounds = loop_analysis.iterator_range(
+                    graph, resolver.symbols_at_block(graph), resolver.facts_at(graph.parent_graph)
+                )
+                if bounds is not None:
+                    start, end, step = bounds
+                    ranges[graph.loop_variable] = (start, end) if step.is_positive else (end, start)
             graph = graph.parent_graph
         return ranges
 

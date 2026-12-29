@@ -838,10 +838,9 @@ def test_a_nest_reads_a_repeated_operand_once_per_term() -> None:
     assert np.allclose(triple, np.einsum("dkl,blq,dqp->bkp", B, I, B))
 
 
-def test_einsum_specialize_declares_only_used_symbols_with_assumptions():
+def test_einsum_specialize_declares_only_used_symbols():
     """Both einsum expansions reuse the parent's symbols through the gemv helper: an unused
-    ``EXTRA_UNUSED`` parent symbol stays out of the nested SDFG and a used positive ``N``
-    keeps the parent's predicates."""
+    ``EXTRA_UNUSED`` parent symbol stays out of the nested SDFG."""
     from dace.libraries.blas.nodes.einsum import Einsum, ExpandEinsumCUDABlock, SpecializeEinsum
 
     N = dace.symbol("N", dace.int64, positive=True)
@@ -864,11 +863,9 @@ def test_einsum_specialize_declares_only_used_symbols_with_assumptions():
     nested = SpecializeEinsum.expansion(enode, state, sdfg)
     assert "EXTRA_UNUSED" not in nested.symbols, f"unused leaked into {sorted(nested.symbols)}"
     assert "N" in nested.symbols, f"N missing from {sorted(nested.symbols)}"
-    assert nested.symbol_repo.params.predicates.get("N") == sdfg.symbol_repo.params.predicates.get("N")
     nested_block = ExpandEinsumCUDABlock.expansion(enode, state, sdfg)
     assert "EXTRA_UNUSED" not in nested_block.symbols, f"unused leaked into {sorted(nested_block.symbols)}"
     assert "N" in nested_block.symbols, f"N missing from {sorted(nested_block.symbols)}"
-    assert nested_block.symbol_repo.params.predicates.get("N") == sdfg.symbol_repo.params.predicates.get("N")
 
 
 if __name__ == "__main__":
@@ -915,4 +912,4 @@ if __name__ == "__main__":
     test_a_broadcast_product_under_a_shared_index_needs_no_transpose()
     test_a_three_operand_contraction_whose_path_step_is_not_a_pair()
     test_a_nest_reads_a_repeated_operand_once_per_term()
-    test_einsum_specialize_declares_only_used_symbols_with_assumptions()
+    test_einsum_specialize_declares_only_used_symbols()

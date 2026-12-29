@@ -20,7 +20,14 @@ from dace.sdfg import SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge, memoize_facts
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, is_written
+from dace.sdfg.state import (
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SymbolResolver,
+    is_written,
+)
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import value_edges
 from dace.symbolic import as_basic, as_expr
@@ -395,8 +402,8 @@ class TaskletIV(NamedTuple):
 
 def integer_bounds(loop: LoopRegion, sdfg: SDFG) -> tuple | None:
     """``(start, end, stride)`` when they are integers, which a trip count needs: ``i < n / 2`` has no last value."""
-    bounds = loop_analysis.loop_range(loop)
-    return bounds if bounds is not None and loop_analysis.integer_range(loop, bounds, sdfg) else None
+    resolver = SymbolResolver()
+    return loop_analysis.iterator_range(loop, resolver.symbols_at_block(loop), resolver.facts_at(loop.parent_graph))
 
 
 def symbol_bounds(loop: LoopRegion, sdfg: SDFG) -> tuple | None:

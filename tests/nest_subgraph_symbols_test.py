@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Map-bound `i` with an `i + 1` transient stays scope-bound through nesting."""
 
-import copy
 import warnings
 
 import dace
+from dace import symbolic
 from dace.transformation.helpers import nest_state_subgraph
 
 
@@ -38,7 +38,7 @@ def test_scope_bound_i_and_outer_extent_keep_contract():
     assert "i" not in nsdfg.symbols
     assert "i" not in node.symbol_mapping
     assert nsdfg.symbols["N"] == dace.int64
-    assert nsdfg.symbol_repo.params.predicates.get("N") == frozenset({dace.symbolic.Predicate.POSITIVE})
+    assert symbolic.provably_positive(symbolic.symbol("N"), nsdfg.start_block.facts_at())
     assert str(node.symbol_mapping.get("N")) == "N"
     assert tuple(map(str, nsdfg.arrays["__tmp"].shape)) == ("i + 1",)
     sdfg.validate()
@@ -59,33 +59,6 @@ def test_unused_outer_symbol_stays_outside():
     nsdfg.validate()
 
 
-def test_counterfactual_mutation_fails_contract_on_copy():
-    """The contract is non-vacuous: a copy with `i` declared or `N` unpredicated fails it."""
-    sdfg, state, me = make_nest_sdfg()
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
-        node = nest_state_subgraph(sdfg, state, state.scope_subgraph(me), name="probe_nest")
-    nsdfg = node.sdfg
-
-    def holds(symbols, mapping, predicates):
-        return (
-            "i" not in symbols
-            and "i" not in mapping
-            and symbols.get("N") == dace.int64
-            and predicates.get("N") == frozenset({dace.symbolic.Predicate.POSITIVE})
-        )
-
-    good_predicates = dict(nsdfg.symbol_repo.params.predicates)
-    assert holds(dict(nsdfg.symbols), dict(node.symbol_mapping), good_predicates)
-    bad_symbols = dict(nsdfg.symbols)
-    bad_symbols["i"] = dace.int32
-    assert not holds(bad_symbols, dict(node.symbol_mapping), good_predicates)
-    bad_predicates = copy.deepcopy(good_predicates)
-    bad_predicates["N"] = frozenset()
-    assert not holds(dict(nsdfg.symbols), dict(node.symbol_mapping), bad_predicates)
-
-
 if __name__ == "__main__":
     test_scope_bound_i_and_outer_extent_keep_contract()
     test_unused_outer_symbol_stays_outside()
-    test_counterfactual_mutation_fails_contract_on_copy()

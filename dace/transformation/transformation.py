@@ -41,6 +41,7 @@ from dace.sdfg import state as st
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
+from dace.sdfg.symbol_scopes import take_types_of_parent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import share_out_past_leading_small_axes
 
@@ -936,12 +937,13 @@ class ExpandTransformation(PatternTransformation):
         # at the dtypes they have at the node, scope symbols included.
         token = delegated_expansion.set(None)
         try:
-            with symbolic.serialization_symbol_dtypes(state.symbols_defined_at(node), inherit=True):
-                expansion = type(self).expansion(node, state, sdfg, *args, **kwargs)
+            expansion = type(self).expansion(node, state, sdfg, *args, **kwargs)
             builder = delegated_expansion.get() or type(self)
         finally:
             delegated_expansion.reset(token)
         if isinstance(expansion, SDFG):
+            types = state.symbols_defined_at(node)
+            take_types_of_parent(expansion, types)
             # Connector names only: a type inferred for the library node (a scalar for a one-element
             # memlet) no longer holds once the connector stands for the whole container it is connected to
             # The node's symbolic properties (a BLAS alpha) may reach the expansion only through C++ code, which
@@ -953,6 +955,7 @@ class ExpandTransformation(PatternTransformation):
                 symbol_mapping={s: s for s in sorted(node.free_symbols)},
                 name=node.name,
                 debuginfo=node.debuginfo,
+                defined_symbols=types,
             )
         elif isinstance(expansion, nd.CodeNode):
             expansion.debuginfo = node.debuginfo

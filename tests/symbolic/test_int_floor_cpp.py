@@ -19,6 +19,8 @@ from dace.transformation.passes import contract_facts
 
 N = dace.symbol("N")
 P = dace.symbol("P", positive=True)
+K = dace.symbol("K")
+K_NONNEGATIVE = symbolic.Facts([symbolic.predicate_relation(symbolic.Predicate.NONNEGATIVE, K)], frozenset({"K"}))
 
 
 def test_floor_division_in_an_sdfg_string_is_py_floor():
@@ -53,7 +55,7 @@ def halves_of(x_dtype: dace.dtypes.typeclass, scope: dict[str, dace.dtypes.typec
     sympy.core.cache.clear_cache()
     earlier = dace.symbol("x", x_dtype)
     assert (earlier / 2).free_symbols == {dace.symbol("x")}
-    with symbolic.serialization_symbol_dtypes(scope):
+    with symbolic.printing_symbol_types(scope):
         return symstr(rounding(dace.symbol("x") / 2 + dace.symbol("y") / 2), cpp_mode=True)
 
 
@@ -88,15 +90,13 @@ def test_generated_code_rounds_a_mixed_quotient_once() -> None:
 
 
 def test_floor_division_of_nonnegative_symbols_prints_division():
-    """A symbol carries no sign of its own on this branch: the facts at the code being printed prove it, where #2807
-    reads a SymPy assumption on the symbol and folds the node to ``int_floor`` at construction."""
-    nonnegative = symbolic.symbol("K", dace.int64)
-    expr = symbolic.pystr_to_symbolic(symstr(nonnegative // 2))
-    assert expr.func is symbolic.py_floor
+    """A symbol carries no sign: the facts at the printed code prove it."""
+    expr = symbolic.pystr_to_symbolic(symstr(K // 2))
     assert symstr(expr, cpp_mode=True) == "(py_floor(K, 2))"
-    with symbolic.printing_facts(lambda: contract_facts.contract_facts(nonnegative)):
+    assert symstr(symbolic.with_c_divisions(expr, K_NONNEGATIVE), cpp_mode=True) == "(((K) / (2)))"
+    assert symstr(symbolic.with_c_divisions(K % 2, K_NONNEGATIVE), cpp_mode=True) == "(((K) % (2)))"
+    with symbolic.printing_facts(lambda: contract_facts.contract_facts(K)):
         assert symstr(expr, cpp_mode=True) == "(((K) / (2)))"
-    assert symbolic.py_floor(-sympy.Symbol("S", nonnegative=True, integer=True), -2).func is symbolic.int_floor
 
 
 def test_int_floor_truncates_and_py_floor_floors():
@@ -153,6 +153,7 @@ def test_floor_division_of_a_sum_on_symbols_is_py_floor(numerator, divisor):
 
 
 def test_py_floor_simplifies_where_it_is_exact():
+    nonnegative = sympy.Symbol("S", integer=True, nonnegative=True)
     assert symbolic.py_floor(N, -1) == -N
     assert symbolic.py_floor(2 * N + 3, 2) == N + 1
     assert symbolic.py_floor(-sympy.Symbol("S", nonnegative=True, integer=True), -2).func is symbolic.int_floor
@@ -186,8 +187,7 @@ def test_ceiling_division_on_symbols_rounds_up_for_every_sign(numerator, divisor
 
 
 def test_ceiling_division_of_a_nonnegative_symbol_keeps_int_ceil():
-    nonnegative = symbolic.symbol("K", dace.int64)
-    assert symstr(sympy.ceiling((nonnegative + 3) / 4)) == "(int_ceil(K + 3, 4))"
+    assert symstr(symbolic.with_c_divisions(sympy.ceiling((K + 3) / 4), K_NONNEGATIVE)) == "(int_ceil(K + 3, 4))"
 
 
 def test_unit_divisor_does_not_drop_the_rounding_of_a_fraction():
@@ -215,6 +215,12 @@ def test_nested_ceiling_rounds_up_for_a_negative_divisor():
     assert "int_ceil(int_ceil" not in symstr(rewritten)
     for q in range(1, 20):
         assert rewritten.subs(positive, q) == -(-(-(-q // 3)) // -3)
+
+
+def test_a_division_that_leaves_no_rounding_prints_no_rounding():
+    """Reproducer: a quotient of integers that is an integer prints without rounding."""
+    for expr in ((2 * N) // 2, N // 1, (N * K) // K, sympy.ceiling(2 * N / 2)):
+        assert symstr(symbolic.drop_integer_rounding(expr, frozenset({"N", "K"})), cpp_mode=True) == "N"
 
 
 def test_division_by_zero_stays_unevaluated():
@@ -390,6 +396,7 @@ if __name__ == "__main__":
     test_unit_divisor_does_not_drop_the_rounding_of_a_fraction()
     test_floor_over_a_product_divisor_recombines()
     test_nested_ceiling_rounds_up_for_a_negative_divisor()
+    test_a_division_that_leaves_no_rounding_prints_no_rounding()
     test_division_by_zero_stays_unevaluated()
     test_simplification_rules_hold_for_negative_values()
     for n in (-7, -8, -9, 6):

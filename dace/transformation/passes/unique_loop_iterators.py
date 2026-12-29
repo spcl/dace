@@ -19,7 +19,15 @@ from dace import data, dtypes, nodes, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.sdfg import memoize_facts
-from dace.sdfg.state import BreakBlock, ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import (
+    BreakBlock,
+    ConditionalBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    SDFGState,
+    SymbolResolver,
+)
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import ControlFlowBlockReachability, loop_analysis
 from dace.transformation.passes.iteration_domain import executed_trip_count
@@ -352,8 +360,11 @@ def exit_value(loop: LoopRegion) -> symbolic.SymbolicType | None:
         return None
     step = loop_analysis.get_loop_stride(loop)
     init = loop_analysis.get_init_assignment(loop)
-    bounds = (end if init is None else init, end, 1 if step is None else step)
-    if not loop_analysis.integer_range(loop, bounds, loop.sdfg):
+    resolver = SymbolResolver()
+    if (
+        loop_analysis.iterator_range(loop, resolver.symbols_at_block(loop), resolver.facts_at(loop.parent_graph))
+        is None
+    ):
         return None
     if step is None:
         return end

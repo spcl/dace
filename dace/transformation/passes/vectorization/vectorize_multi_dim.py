@@ -78,7 +78,6 @@ from dace.transformation.passes.canonicalize.normalization.normalize_loops_and_m
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import disable_openmp_sections
 from dace.transformation.passes.complex_to_real_pairs import ComplexToRealPairs
-from dace.transformation.passes.equalize_symbol_dtypes import equalized
 from dace.transformation.passes.gpu_shared_memory import is_shared_container
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
@@ -1036,11 +1035,10 @@ class VectorizeMultiDim(ppl.Pipeline):
         :param pipeline_results: Carry-in from any enclosing pipeline.
         :returns: Whatever the inner pipeline returned.
         """
-        with equalized(sdfg):
-            return self.vectorize(sdfg, pipeline_results)
+        return self.vectorize(sdfg, pipeline_results)
 
     def vectorize(self, sdfg: dace.SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """The body of :meth:`apply_pass`, once the input is equalized."""
+        """The body of :meth:`apply_pass`."""
         # The tiler widens map bodies, so a copy or fill that is a loop nest of its own becomes one. On the GPU the
         # offload has done that, and a top-level node left over is a device memcpy or memset.
         if self._device == DeviceType.CPU:

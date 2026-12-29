@@ -1154,7 +1154,7 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
                 if x.src is y.src:
                     continue
                 x, y = x.data.subset, y.data.subset
-                if subsets.intersects(x, y, facts) is symbolic.Truth.TRUE:
+                if subsets.intersects(x, y, facts) is not symbolic.Truth.FALSE:
                     return dst
 
         # If this is a nested SDFG and the access leads outside

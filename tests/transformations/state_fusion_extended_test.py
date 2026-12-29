@@ -2783,6 +2783,24 @@ def test_an_ordered_write_waits_for_the_writer_of_a_container_it_may_alias():
     assert nx.has_path(state.nx, writer, entries["read_B_map"])
 
 
+# Reproducer (never remove): the first state's ``i == 0`` proved a map over ``i`` apart from its write (#2673)
+def test_facts_of_the_first_state_do_not_hold_for_a_map_that_hides_the_name():
+    sdfg = SDFG("hidden_name")
+    sdfg.add_array("A", [10], dtypes.float64)
+    start, first, second = sdfg.add_state(is_start_block=True), sdfg.add_state(), sdfg.add_state()
+    sdfg.add_edge(start, first, InterstateEdge(assignments={"i": "0"}))
+    sdfg.add_edge(first, second, InterstateEdge())
+    first.add_edge(first.add_tasklet("set", {}, {"o"}, "o = 5"), "o", first.add_write("A"), None, Memlet("A[1]"))
+    entry, exit_ = second.add_map("accumulate", {"i": "0:10"})
+    tasklet, write = second.add_tasklet("one", {}, {"o"}, "o = 1"), second.add_write("A")
+    second.add_nedge(entry, tasklet, Memlet())
+    second.add_edge(tasklet, "o", write, None, Memlet("A[i]", wcr="lambda x, y: x + y"))
+    second.add_nedge(write, exit_, Memlet())
+    sdfg.validate()
+
+    assert not StateFusionExtended.can_be_applied_to(sdfg, first_state=first, second_state=second)
+
+
 if __name__ == "__main__":
     for values in (("4", "0"), ("4", "5"), ("0", "0"), ("0", "4")):
         test_a_reassigned_symbol_keeps_no_fact_of_its_old_value(*values)
@@ -2847,3 +2865,4 @@ if __name__ == "__main__":
     test_a_read_inside_a_scope_is_ordered_after_the_first_state_write_or_not_fused()
     test_a_read_held_by_an_ordering_edge_in_its_own_state_reads_the_last_instance()
     test_a_copy_that_may_overwrite_the_first_state_runs_after_it()
+    test_facts_of_the_first_state_do_not_hold_for_a_map_that_hides_the_name()

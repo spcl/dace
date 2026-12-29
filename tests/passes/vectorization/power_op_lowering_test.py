@@ -136,9 +136,9 @@ def test_a_nonnegative_premise_of_a_symbol_is_a_fact():
     """A ``NONNEGATIVE`` premise registers a size symbol the caller declared nonnegative in the SDFG's
     facts, so a size-power proof can conclude ``>= 0``."""
     sdfg = symbolic_power.to_sdfg(simplify=True)
-    assert dace.symbolic.Predicate.NONNEGATIVE not in sdfg.symbol_repo.params.predicates.get("S", frozenset())
+    assert dace.symbolic.Predicate.NONNEGATIVE not in sdfg.symbol_repo.predicates.get("S", frozenset())
     nonnegative(sdfg, ["S"])
-    assert dace.symbolic.Predicate.NONNEGATIVE in sdfg.symbol_repo.params.predicates["S"]
+    assert dace.symbolic.Predicate.NONNEGATIVE in sdfg.symbol_repo.predicates["S"]
 
 
 if __name__ == "__main__":

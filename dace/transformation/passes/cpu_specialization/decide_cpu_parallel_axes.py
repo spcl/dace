@@ -64,7 +64,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes, propagation
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
-from dace.symbolic_facts import SMALL_CONSTANT_EXTENT, prove
+from dace.symbolic_facts import SMALL_CONSTANT_EXTENT
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, StripMining
@@ -551,9 +551,7 @@ def fills_team(trips: Any, team: int, facts: symbolic.Facts) -> bool:
     """Whether ``trips`` is provably at least ``team``, from the relations alone (no scale assumption)."""
     if not symbolic.issymbolic(trips):
         return trips >= team
-    return prove(symbolic.Relation(symbolic.RelationKind.LE, sympy.Integer(team), sympy.sympify(trips)), facts) is (
-        symbolic.Truth.TRUE
-    )
+    return symbolic.provably_le(sympy.Integer(team), sympy.sympify(trips), facts.recording(None))
 
 
 def scatters_unindexed(state: SDFGState, entry: nodes.MapEntry) -> bool:

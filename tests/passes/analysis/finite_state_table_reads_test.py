@@ -174,7 +174,7 @@ def table_loop(guard: str) -> tuple[dace.SDFG, LoopRegion]:
         body.add_mapped_tasklet(
             "read", {"j": "0:M"}, {"v": memlet}, "o = v", {"o": dace.Memlet("out[j]")}, external_edges=True
         )
-        (entry,) = body.entry_nodes()
+        (entry,) = body.scope_entries()
         (outer,) = body.in_edges(entry)
         outer.data = dace.Memlet("table[q]")
     else:

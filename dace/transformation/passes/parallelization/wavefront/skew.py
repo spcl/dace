@@ -110,12 +110,6 @@ def sym(name: str) -> sympy.Expr:
     return as_expr(name)
 
 
-def declare_iterators(*names: str) -> None:
-    """Mint the pass's new iterators at int64; loops bind them, so the SDFG does not declare them."""
-    for name in names:
-        symbolic.declare_symbol_dtype(name, dace.int64)
-
-
 def params_of(cons: list[sympy.Expr], dims: list[str]) -> list[str]:
     return sorted({n for c in cons for n in free_names(c)} - set(dims))
 
@@ -290,8 +284,7 @@ class WavefrontSkew(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Skew every eligible nest; the count, or ``None``. After :class:`ParallelizeLoops` in a pipeline, only the
         loops it refused on a carried dependence are candidates."""
-        with symbolic.serialization_symbol_dtypes({}, inherit=True):
-            return self.skew_all(sdfg, pipeline_results.get(REFUSALS), probes_of(pipeline_results))
+        return self.skew_all(sdfg, pipeline_results.get(REFUSALS), probes_of(pipeline_results))
 
     def skew_all(self, sdfg: SDFG, refusals: dict | None = None, session: ProbeSession | None = None) -> int | None:
         """:param refusals: ``{loop: LoopRefusal}`` of the loops :class:`ParallelizeLoops` kept, or ``None`` to try
@@ -489,7 +482,6 @@ class WavefrontSkew(ppl.Pass):
         nid = lowest_free_suffix(sdfg, (SKEW_T_PREFIX, SKEW_P_PREFIX))
         t_var = f"{SKEW_T_PREFIX}{nid}"
         p_vars = [f"{SKEW_P_PREFIX}{nid}" if i == 0 else f"{SKEW_P_PREFIX}{nid}_{i}" for i in range(count)]
-        declare_iterators(t_var, *p_vars)
         return t_var, p_vars
 
     def rewrite_diagonal(self, plan: Plan, sdfg: SDFG) -> None:
@@ -626,7 +618,6 @@ class WavefrontSkew(ppl.Pass):
         nid = lowest_free_suffix(sdfg, (SKEW_T_PREFIX, SKEW_P_PREFIX))
         d_var = f"{SKEW_T_PREFIX}{nid}"
         k_vars = [f"{SKEW_P_PREFIX}{nid}" if i == 0 else f"{SKEW_P_PREFIX}{nid}_{i}" for i in range(len(fronts))]
-        declare_iterators(d_var, *k_vars)
         set_header(i_loop, d_var, symbolic.symstr(d_lo), symbolic.symstr(d_hi))
         i_loop.pinned_by = WAVEFRONT_PIN
         i_loop.specialization_hint = WAVEFRONT_DIAGONAL.format(skew=skew_label(1, 1, d_var) + " within the tile")

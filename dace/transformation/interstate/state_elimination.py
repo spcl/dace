@@ -1,4 +1,5 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """State elimination transformations"""
 
 from dace import data as dt
@@ -446,6 +447,7 @@ class HoistState(transformation.SingleStateTransformation):
         # Get internal state and interstate edge
         source_state: SDFGState = nsdfg.sdfg.start_state
         nisedge = nsdfg.sdfg.out_edges(source_state)[0]
+        assigned_types = {**nisedge.data.new_symbols(nsdfg.sdfg, nsdfg.sdfg.symbols), **nsdfg.sdfg.symbols}
 
         # Add state contents (nodes)
         new_state.add_nodes_from(source_state.nodes())
@@ -481,10 +483,12 @@ class HoistState(transformation.SingleStateTransformation):
             isedge.data.assignments[newname] = aval
 
             # Add symbol to outer SDFG
-            sdfg.add_symbol(newname, nsdfg.sdfg.symbols[akey])
+            sdfg.add_symbol(newname, assigned_types[akey])
 
             # Add symbol mapping to nested SDFG
             nsdfg.symbol_mapping[akey] = newname
+            if akey not in nsdfg.sdfg.symbols:
+                nsdfg.sdfg.add_symbol(akey, assigned_types[akey])
 
         isedge.data.condition = nisedge.data.condition
 

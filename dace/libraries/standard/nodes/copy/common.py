@@ -30,7 +30,7 @@ from dace.libraries.standard.helper import (
 )
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.sdfg.scope import devicelevel_block_size, is_devicelevel_gpu, is_in_scope
-from dace.sdfg.symbol_repo import declare_parent_symbols
+from dace.sdfg.symbol_scopes import declare_parent_symbols
 
 if TYPE_CHECKING:
     from dace.libraries.standard.nodes.copy.node import CopyLibraryNode

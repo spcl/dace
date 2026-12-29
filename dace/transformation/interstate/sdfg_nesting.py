@@ -19,10 +19,11 @@ from dace.sdfg import SDFG, SDFGState, dealias, nodes, propagation, utils
 from dace.sdfg import utils as sdutil
 from dace.sdfg.facts_analysis import SymbolResolver
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
+from dace.sdfg.premise_repo import move_premises
 from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion, is_read, is_written
-from dace.sdfg.symbol_repo import move_scopes
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.transformation import helpers, transformation
 from dace.transformation.interstate.multistate_inline import (
     disambiguate_code_connectors,
@@ -866,6 +867,8 @@ class InlineSDFG(transformation.SingleStateTransformation):
         # One connector walk for every name minted below: until the nested nodes move out, this adds
         # descriptors and constants only, which the view reads live.
         used_names = sdutil.UsedNamesAndConnectors(sdfg)
+        # Shapes may name symbols the inlined scopes bind, which are not declared
+        bound = scope_bound_names(nsdfg)
         for node in nstate.nodes():
             if isinstance(node, nodes.AccessNode):
                 datadesc = nsdfg.arrays[node.data]
@@ -881,7 +884,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
                         datadesc.lifetime.is_region or datadesc.lifetime == dtypes.AllocationLifetime.State
                     ):
                         datadesc.lifetime = dtypes.AllocationLifetime.Automatic
-                    name = sdfg.add_datadesc(new_name, datadesc)
+                    name = sdfg.add_datadesc(new_name, datadesc, bound_names=bound)
                     transients[node.data] = name
 
         self.assign_ordered_copies(state, nsdfg_node)
@@ -1033,7 +1036,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
         for edge in subgraph.edges():
             state.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, Memlet.from_memlet(edge.data))
         order_inlined_body(state, nsdfg_node, subgraph.nodes(), boundary_accesses, ordering)
-        move_scopes(nsdfg, sdfg)
+        move_premises(nsdfg, sdfg)
 
         #######################################################
         # Reconnect inlined SDFG
@@ -1975,17 +1978,9 @@ class NestSDFG(transformation.MultiStateTransformation):
             if isinstance(blk, LoopRegion):
                 defined_syms |= set(blk.new_symbols({}).keys())
 
-        defined_syms |= set(nested_sdfg.constants.keys())
-
         for s in defined_syms:
-            type = outer_sdfg.symbols.get(s)
-            if type is not None:
+            if s in outer_sdfg.symbols:
                 outer_sdfg.remove_symbol(s)
-                # update or add the symbol in the nested sdfg
-                if s in nested_sdfg.symbols:
-                    nested_sdfg.set_symbol_type(s, type)
-                else:
-                    nested_sdfg.add_symbol(s, type)
 
         # Add the nested SDFG to the parent state and connect it
         nested_node = outer_state.add_nested_sdfg(

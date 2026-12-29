@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Lift every parallelizable loop of an SDFG to a Map, outermost-first."""
 
-import contextlib
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -324,26 +323,17 @@ class ParallelizeLoops(ppl.Pass):
 
         :returns: The number of loops lifted or versioned, or ``None`` if none were.
         """
-        # LoopToMap and propagation re-parse bounds from strings; parse every name at the dtype some
-        # SDFG of the tree declares, as canonicalize does, or a bound and a shape stop cancelling. An
-        # enclosing authority (canonicalize's) already does, and keeps what a lift declares.
-        scope = contextlib.nullcontext()
-        if not symbolic.symbol_dtype_authority_active():
-            scope = symbolic.serialization_symbol_dtypes(
-                {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}
-            )
-        with scope:
-            applied = self.lift_all(sdfg, pipeline_results)
-            refusals = pipeline_results[REFUSALS]
-            updating = [loop for loop, refusal in refusals.items() if refused_on_updates(loop, refusal)]
-            if updating:
-                session = ProbeSession(refusals)
-                versioned = self.version_updates(sdfg, session)
-                # Each sweep probes every loop left, so none runs for updates that no reduction rescues
-                if versioned or any(rescuing_reductions(loop, session, refusals[loop]) for loop in updating):
-                    applied += versioned + self.lift_all(sdfg, pipeline_results, reduce_updates=True)
-            if applied:
-                finish(sdfg, self.propagate)
+        applied = self.lift_all(sdfg, pipeline_results)
+        refusals = pipeline_results[REFUSALS]
+        updating = [loop for loop, refusal in refusals.items() if refused_on_updates(loop, refusal)]
+        if updating:
+            session = ProbeSession(refusals)
+            versioned = self.version_updates(sdfg, session)
+            # Each sweep probes every loop left, so none runs for updates that no reduction rescues
+            if versioned or any(rescuing_reductions(loop, session, refusals[loop]) for loop in updating):
+                applied += versioned + self.lift_all(sdfg, pipeline_results, reduce_updates=True)
+        if applied:
+            finish(sdfg, self.propagate)
         return applied or None
 
     @staticmethod

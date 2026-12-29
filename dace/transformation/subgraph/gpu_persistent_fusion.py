@@ -11,7 +11,7 @@ from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import AbstractControlFlowRegion
-from dace.sdfg.symbol_repo import scope_bound_names
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.transformation.transformation import SubgraphTransformation
 
 

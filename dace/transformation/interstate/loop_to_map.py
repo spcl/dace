@@ -46,7 +46,6 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
 )
-from dace.sdfg.symbol_repo import bound_names
 from dace.sdfg.type_inference import infer_expr_type
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.symbolic import Facts, as_basic, provably_nonnegative, simplify
@@ -1333,7 +1332,7 @@ def read_before_written(
         bound: OrderedSet[str] = OrderedSet()
         scope = state.entry_node(dn)
         while scope is not None:
-            bound |= bound_names(scope)
+            bound |= scope.bound_names()
             scope = state.entry_node(scope)
         whole = subsets.Range.from_array(state.sdfg.arrays[dn.data])
         if not bound or not subset.free_symbols & bound:
@@ -3297,7 +3296,7 @@ def lift_facts(ctx: LiftContext, sdfg: SDFG) -> symbolic.Facts:
 def declare_or_retype(sdfg: SDFG, name: str, dtype: dtypes.typeclass) -> None:
     """Declares ``name`` in ``sdfg`` at ``dtype``, retyping an existing declaration."""
     if name in sdfg.symbols:
-        sdfg.symbol_repo.set_type(name, dtype)
+        sdfg.set_symbol_type(name, dtype)
     else:
         sdfg.add_symbol(name, dtype)
 
@@ -3321,7 +3320,7 @@ def array_extent_types(sdfg: SDFG, ctx: LiftContext | None) -> dict[str, dtypes.
     if types is None:
         types = {}
         for desc in sdfg.arrays.values():
-            types.update({s.name: s.dtype for s in desc.free_symbols if s.dtype is not None})
+            types.update({s.name: sdfg.symbols.get(s.name) for s in desc.free_symbols})
         if ctx is not None:
             ctx.extent_types = types
     return types
@@ -3789,7 +3788,7 @@ class LoopLift:
                 )
             return True
 
-        if loop_analysis.loop_provably_at_most_one_iteration(self.loop, None if ctx is None else lift_facts(ctx, sdfg)):
+        if loop_analysis.loop_provably_at_most_one_iteration(self.loop, self.probe_resolver().facts_at(graph)):
             return leaves_nothing_live(
                 {k for e in self.loop.all_interstate_edges() for k in e.data.assignments} | {itervar}
             )
@@ -4603,16 +4602,13 @@ class LoopLift:
         declare_lifted_symbols(nsdfg, sdfg, self.loop, lift_ctx)
         read_set, write_set = dict.fromkeys(sorted(read_set)), dict.fromkeys(sorted(write_set))
         cnode = body.add_nested_sdfg(nsdfg, dict.fromkeys([*read_set, *outside_value.values()]), write_set)
-        passed_on: dict[str, dtypes.typeclass] = {}
         if sdfg.parent:
             # Only what the loop body uses: a mapped symbol it never reads is an unused mapping
             used = nsdfg.free_symbols
             for s in sdfg.parent_nsdfg_node.symbol_mapping.keys():
                 if s in used and s not in cnode.symbol_mapping:
                     cnode.symbol_mapping[s] = symbolic.pystr_to_symbolic(s)
-                    # Undeclared mapped symbols get the default type
-                    passed_on[s] = sdfg.symbols.get(s, symbolic.DEFAULT_SYMBOL_TYPE)
-                    nsdfg.add_symbol(s, passed_on[s])
+                    nsdfg.add_symbol(s, sdfg.symbols[s])
         for name in read_set:
             r = body.add_read(name)
             body.add_edge(r, None, cnode, name, memlet.Memlet.from_array(name, sdfg.arrays[name]))
@@ -4629,10 +4625,6 @@ class LoopLift:
             for sym in sdfg.free_symbols - fsymbols:
                 if sym in sdfg.symbols:
                     sdfg.remove_symbol(sym)
-        # Declares the symbols passed on from the parent
-        for sym, dtype in passed_on.items():
-            if sym not in sdfg.symbols:
-                sdfg.add_symbol(sym, dtype)
 
         # Keep nested-edge-assigned symbols off ``symbol_mapping`` so they stay internal.
         internally_defined = set()

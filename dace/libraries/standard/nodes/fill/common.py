@@ -12,7 +12,7 @@ import numpy as np
 import dace
 from dace import cpf_lowering
 from dace.libraries.standard.helper import collapse_to_elements
-from dace.sdfg.symbol_repo import declare_parent_symbols
+from dace.sdfg.symbol_scopes import declare_parent_symbols
 
 if TYPE_CHECKING:
     from dace.libraries.standard.nodes.fill.node import FillLibraryNode

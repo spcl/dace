@@ -19,7 +19,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis.injectivity import guarded_nonzero_symbols, write_subset_is_injective
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_state
-from dace.sdfg.state import LoopRegion, SymbolResolver, is_written, numeric_expression
+from dace.sdfg.state import LoopRegion, SymbolResolver, is_written
 from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation import transformation
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
@@ -501,7 +501,8 @@ def segment_start(sdfg: SDFG, name: str) -> tuple[SDFG, Any, str, Any] | None:
         if assigned:
             break
         node = owner.parent_nsdfg_node
-        outer = numeric_expression(node.symbol_mapping.get(name)) if node is not None else None
+        value = node.symbol_mapping.get(name) if node is not None else None
+        outer = None if value is None else symbolic.provable_expression(value)
         if outer is None or not outer.is_Symbol:
             return None
         owner, name = owner.parent_sdfg, str(outer)

@@ -55,7 +55,7 @@ def test_kept_names_spare_the_walk():
 
 def test_a_scope_bound_name_is_still_refused():
     sdfg = dace.SDFG("bound")
-    with pytest.raises(dace.sdfg.sdfg.NameCollisionError):
+    with pytest.raises(FileExistsError):
         sdfg.add_symbol("i", dace.int64, scope_bound={"i"})
 
 
