@@ -293,7 +293,9 @@ def test_reorder():
 
     with pytest.warns(match="Automatically creating callback"):
         sdfg = do_not_reorder.to_sdfg()
-    assert list(sdfg.arrays.keys()) == ["__pystate", "__exception"]
+    # The new frontend leaves the program explicitly after an exception in a callback
+    new_frontend = dace.Config.get_bool("frontend", "use_nextgen")
+    assert list(sdfg.arrays.keys()) == (["__pystate", "__exception"] if new_frontend else ["__pystate"])
 
     with pytest.warns(match="Automatically creating callback"):
         do_not_reorder()
@@ -333,7 +335,9 @@ def test_reorder_nested():
 
     with pytest.warns(match="Automatically creating callback"):
         sdfg = do_not_reorder_nested.to_sdfg()
-    assert list(sdfg.arrays.keys()) == ["__pystate", "__exception"]
+    # The new frontend leaves the program explicitly after an exception in a callback
+    new_frontend = dace.Config.get_bool("frontend", "use_nextgen")
+    assert list(sdfg.arrays.keys()) == (["__pystate", "__exception"] if new_frontend else ["__pystate"])
 
     with pytest.warns(match="Automatically creating callback"):
         do_not_reorder_nested()
@@ -384,7 +388,9 @@ def test_callback_samename():
 
     with pytest.warns(match="Automatically creating callback"):
         sdfg = same_name_nested.to_sdfg(simplify=False)
-    assert list(sdfg.arrays.keys()) == ["__pystate", "__exception"]
+    # The new frontend leaves the program explicitly after an exception in a callback
+    new_frontend = dace.Config.get_bool("frontend", "use_nextgen")
+    assert list(sdfg.arrays.keys()) == (["__pystate", "__exception"] if new_frontend else ["__pystate"])
 
     with pytest.warns(match="Automatically creating callback"):
         same_name_nested()
