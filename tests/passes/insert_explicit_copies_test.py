@@ -832,9 +832,12 @@ def test_a_reduction_onto_the_same_container_is_kept():
     sdfg = dace.SDFG("same_container_reduction")
     sdfg.add_array("A", [_N_STAGE], dace.float64, storage=_CPU)
     state = sdfg.add_state("s")
-    memlet = Memlet(f"A[0:{_N_STAGE}]", wcr="lambda a, b: a + b")
-    edge = state.add_nedge(state.add_access("A"), state.add_access("A"), memlet)
-    assert not hands_on_unchanged(state, edge)
+    me, mx = state.add_map("each", {"i": f"0:{_N_STAGE}"})
+    inside = state.add_access("A")
+    state.add_nedge(me, inside, Memlet())
+    memlet = Memlet("A[i]", wcr="lambda a, b: a + b")
+    state.add_memlet_path(inside, mx, state.add_access("A"), memlet=memlet)
+    assert not hands_on_unchanged(state, state.in_edges(mx)[0])
 
 
 def _view_an_names(sdfg, state):

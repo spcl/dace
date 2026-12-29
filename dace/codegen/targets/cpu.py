@@ -784,8 +784,6 @@ class CPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
-        if isinstance(src_node, nodes.AccessNode) and sdutils.hands_on_unchanged(dfg, edge):
-            return
         if isinstance(src_node, nodes.Tasklet):
             src_storage = dtypes.StorageType.Register
             try:

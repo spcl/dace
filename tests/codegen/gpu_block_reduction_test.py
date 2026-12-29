@@ -282,14 +282,29 @@ def test_global_memory_written_by_one_thread():
 
     rows = 64
     A = np.random.default_rng(0).integers(-5, 5, (rows, WIDTH)).astype(np.int32)
-    out = cp.zeros((rows, THREADS), dtype=cp.int32)
-    sdfg(A=cp.asarray(A), counts=cp.zeros(rows, dtype=cp.int32), out=out, N=rows)
-    assert np.array_equal(cp.asnumpy(out), np.repeat((A > 0).sum(axis=1, keepdims=True), THREADS, axis=1))
+    counts, out = cp.zeros(rows, dtype=cp.int32), cp.zeros((rows, THREADS), dtype=cp.int32)
+    sdfg(A=cp.asarray(A), counts=counts, out=out, N=rows)
+    expected = (A > 0).sum(axis=1)
+    assert np.array_equal(cp.asnumpy(counts), expected)
+    assert np.array_equal(cp.asnumpy(out), np.repeat(expected[:, None], THREADS, axis=1))
+
+
+# Reproducer (never remove): each block copied all of "counts" onto its own element
+def test_global_memory_written_by_a_block_is_not_copied_onto_itself():
+    sdfg = broadcast_count.to_sdfg(simplify=True)
+    for name in ("A", "counts", "out"):
+        sdfg.arrays[name].storage = dace.StorageType.GPU_Global
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry) and node.map.params == ["i"]:
+            node.map.schedule = dace.ScheduleType.GPU_Device
+    code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    assert "copy_counts_to_counts" not in code and "GlobalToGlobal" not in code
 
 
 if __name__ == "__main__":
     test_block_reduction_across_states()
     test_global_memory_written_by_one_thread()
+    test_global_memory_written_by_a_block_is_not_copied_onto_itself()
     test_states_order_global_memory()
     test_transitions_read_after_thread_block_maps()
     test_warp_aggregated_shared_atomics()

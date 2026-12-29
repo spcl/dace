@@ -171,9 +171,6 @@ class InsertExplicitCopies(ppl.Pass):
             if edge.dst_conn == "set":
                 continue
 
-            if sdutils.hands_on_unchanged(state, edge):
-                continue
-
             src_desc = sdfg.arrays[src_node.data]
             dst_desc = sdfg.arrays[dst_node.data]
 

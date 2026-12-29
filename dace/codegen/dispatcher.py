@@ -787,6 +787,8 @@ class TargetDispatcher:
         if edge.data.is_empty():
             return
         state = cfg.state(state_id)
+        if sdutil.hands_on_unchanged(state, edge):
+            return
         target = self.get_copy_dispatcher(src_node, dst_node, edge, sdfg, state)
         if target is None:
             return
