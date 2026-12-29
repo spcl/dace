@@ -119,7 +119,6 @@ def _recursive_in_check(node, state, gpu_scalars):
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class GPUTransformSDFG(transformation.MultiStateTransformation):
     """Implements the GPUTransformSDFG transformation.
 
