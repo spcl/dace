@@ -453,7 +453,7 @@ class DaceProgram(pycommon.SDFGConvertible):
 
     def return_hint(self) -> return_hints.ReturnHint | None:
         """The type hint of the result, or None if there is none that defines a type that DaCe knows."""
-        if self.ignore_type_hints:
+        if self.ignore_type_hints or not Config.get_bool("frontend", "use_nextgen"):
             return None
         hint = self._evaluate_annotation(self.signature.return_annotation)
         return None if _is_empty(hint) else return_hints.ReturnHint.create(hint, self.name)
