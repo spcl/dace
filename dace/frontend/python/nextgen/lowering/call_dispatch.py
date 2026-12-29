@@ -27,6 +27,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
 )
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics.inferred import Inferred
+from dace.frontend.python.nextgen.semantics.replacement_results import MissingLibraryError
 from dace.frontend.python.nextgen.semantics.values import value_expression
 
 
@@ -74,6 +75,9 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
         # There is no Python function to call instead
         message = error.message if isinstance(error, DaceSyntaxError) else str(error)
         raise DaceUsageError(None, statement, f'Invalid call to "{qualname}": {message}') from error
+    if isinstance(error, MissingLibraryError) and error.descriptor is not None:
+        if isinstance(target, ast.Name) and getattr(statement, "annotation", None) is None:
+            statement.annotation = ast.Constant(value=error.descriptor)
     if category == "detected-callback":
         message = f'call to Python callback "{qualname}"'
     else:
