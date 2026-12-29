@@ -894,6 +894,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 from dace.frontend.python import parser  # Avoid import loops
 
                 parent_object = None
+                creates_object = inspect.isclass(value)
                 if hasattr(value, "__self__"):
                     parent_object = value.__self__
 
@@ -928,7 +929,6 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 cbname = self._qualname_to_array_name(cbqualname, prefix="")
 
                 # Make a version of the callback without keyword arguments or Python literal objects (list, tuple, ...)
-                creates_object = inspect.isclass(parent_object)
                 cb_func = flatten_callback(value, parent_node, self.globals, self.evaluate, self.run_coroutines)
                 if creates_object:
                     cb_func = _constructor(cb_func, parent_object)
@@ -945,8 +945,8 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 if isinstance(parent_node, ast.Call):
                     newnode.oldnode = parent_node.func
 
-                if creates_object or inspect.iscoroutinefunction(value):
-                    return newnode
+                if inspect.isclass(parent_object) or inspect.iscoroutinefunction(value):
+                    return newnode  # Creates an object, or is a class method
                 if is_forced_callback([cbqualname, f"{value.__module__}.{value.__qualname__}"], is_undecorated=True):
                     return newnode
 

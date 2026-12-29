@@ -125,6 +125,8 @@ class _BodyTransformer:
 
     def _recurse(self, statement: ast.stmt) -> ast.stmt:
         """Transform nested statement bodies of a compound statement."""
+        if isinstance(statement, ast.ClassDef):
+            return statement  # The interpreter creates the class, and every name in its body is an attribute
         for field in ("body", "orelse"):
             child_body = getattr(statement, field, None)
             if child_body:
@@ -421,16 +423,18 @@ class InlineLambdas(_BodyTransformer):
         return _located(_assign(statement.name, ast.Lambda(statement.args, body[0].value), statement), statement)
 
     def _collect(self, tree: ast.FunctionDef) -> dict[str, ast.Lambda]:
-        """Finds the names that are bound exactly once in all scopes, to a lambda that can be inlined."""
+        """Finds the names outside of classes that are bound exactly once in all scopes, to a lambda that can be inlined."""
         counts: dict[str, int] = {}
         for node in cpa.walk(tree):
             for name in _bound_names(node):
                 counts[name] = counts.get(name, 0) + 1
 
+        attributes = {id(node) for each in cpa.walk(tree) if isinstance(each, ast.ClassDef) for node in ast.walk(each)}
         definitions: dict[str, ast.Lambda] = {}
         for node in ast.walk(tree):
             if not (
                 isinstance(node, ast.Assign)
+                and id(node) not in attributes
                 and len(node.targets) == 1
                 and isinstance(node.targets[0], ast.Name)
                 and isinstance(node.value, ast.Lambda)
