@@ -3,7 +3,7 @@
 """Decide accelerator placement, propagate wanted CPU/GPU locations, then insert copies where they change."""
 
 from collections import deque
-from collections.abc import MutableSet
+from collections.abc import Iterator, MutableSet
 from collections.abc import Set as AbstractSet
 from copy import deepcopy
 from typing import Any
@@ -904,6 +904,11 @@ class OffloadToAccelerator(ppl.Pass):
                     ).apply_pass(sdfg, {})
                     or OrderedSet()
                 )
+                # The scalars of a body that launches kernels too: its host work can then run where its arrays are. Not
+                # those in a kernel, which each thread has for itself.
+                self.cache_scopes(sdfg)
+                for body in self.host_bodies(sdfg):
+                    rewritten |= ConvertScalarsToLengthOneArrays(recursive=False).apply_pass(body, {}) or OrderedSet()
                 # Kernel-written scalars must be placed by location, not left pinned as a Register handed by value.
                 for name in to_len1_arrays & rewritten:
                     if sdfg.arrays[name].storage == dtypes.StorageType.Register:
@@ -1163,6 +1168,13 @@ class OffloadToAccelerator(ppl.Pass):
                 node in self._taskloops or node in self._host_map_entries or node in self._host_pinned
             ):
                 yield from self.host_level_nested_sdfgs(state, node)
+
+    def host_bodies(self, sdfg: SDFG) -> Iterator[SDFG]:
+        """The nested SDFGs of ``sdfg`` that are host code, at any depth."""
+        for state in sdfg.states():
+            for node in self.host_level_nested_sdfgs(state, None):
+                yield node.sdfg
+                yield from self.host_bodies(node.sdfg)
 
     def inherit_binding_storage(self, sdfg: SDFG, state: SDFGState, nsdfg_node: nodes.NestedSDFG) -> None:
         """Bind inner descriptors to their outer storage: the body reads these as starting locations."""
