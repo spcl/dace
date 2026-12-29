@@ -6,7 +6,6 @@ import dace
 from dace import SDFG
 from dace.sdfg.nodes import CodeBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 class ASTSplitter:
@@ -91,7 +90,6 @@ def _get_vars(ssa_line: str):
     return [lhs_var], list(collector.vars)
 
 
-@transformation.explicit_cf_compatible
 class SplitTasklets(ppl.Pass):
     CATEGORY: str = "Optimization Preparation"
 
