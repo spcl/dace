@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Python checks whether the result of a callback has its declared type, if this is a DaCe type. A value that does not fit is
-an error, instead of an undefined value in the program. Other hints, such as ``int``, do not change the value.
+A DaCe type in an annotation, or any return type hint of a function, defines the type of a callback result. Python checks
+the value: if it does not fit, this is an error instead of an undefined value in the program.
 """
 
 import numpy as np
@@ -9,6 +9,7 @@ import pytest
 
 import dace
 from dace import dtypes
+from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 VALUE = []
 
@@ -117,31 +118,171 @@ def test_array():
         assert np.array_equal(A, [7, 7, 7])
 
 
+# Python hints
+
+
 @in_python
-def hinted_as_int(x) -> int:
-    return x / 2
+def int_hint() -> int:
+    return VALUE[0]
 
 
-def test_python_hints_are_ignored():
+@in_python
+def float_hint() -> float:
+    return VALUE[0]
+
+
+@in_python
+def bool_hint() -> bool:
+    return VALUE[0]
+
+
+@in_python
+def numpy_hint() -> np.float64:
+    return VALUE[0]
+
+
+@in_python
+def complex_hint() -> complex:
+    return VALUE[0]
+
+
+@in_python
+def pair_hint() -> float:
+    return VALUE[1]
+
+
+@dace.program
+def hinted_int():
+    x = int_hint()
+    return x + 1
+
+
+@dace.program
+def hinted_float():
+    x = float_hint()
+    return x + 1
+
+
+@dace.program
+def hinted_bool():
+    x = bool_hint()
+    return x
+
+
+@dace.program
+def hinted_numpy():
+    x = numpy_hint()
+    return x + 1
+
+
+@dace.program
+def hinted_complex():
+    x = complex_hint()
+    return x + 1
+
+
+@dace.program
+def two_results():
+    """One callback runs both functions."""
+    x = int_hint()
+    y = pair_hint()
+    return x + y
+
+
+def _callbacks(program) -> list[tn.PythonCallbackNode]:
+    tree = program.to_schedule_tree()
+    return [node for node in tree.preorder_traversal() if isinstance(node, tn.PythonCallbackNode)]
+
+
+@pytest.mark.parametrize("program", [hinted_int, hinted_float, hinted_numpy, hinted_complex, two_results])
+def test_hinted_result_is_used_natively(program):
+    """Only the call runs in Python, not the arithmetic that follows."""
+    (callback,) = _callbacks(program)
+    assert all("+" not in line for line in callback.code.as_string.splitlines())
+
+
+@pytest.mark.parametrize(
+    "program, result",
+    [
+        (hinted_int, 3),
+        (hinted_int, np.int32(-4)),
+        (hinted_int, np.uint8(4)),
+        (hinted_float, 2.5),
+        (hinted_float, np.float64(2.5)),
+        (hinted_float, np.float32(1.5)),
+        (hinted_float, 3),  # Integers are converted without a loss
+        (hinted_float, np.int64(-7)),
+        (hinted_float, 2**60),
+        (hinted_numpy, 2.5),
+        (hinted_numpy, 3),
+        (hinted_bool, True),
+        (hinted_bool, np.bool_(False)),
+        (hinted_complex, 1j),
+        (hinted_complex, 2.5),
+    ],
+)
+def test_result_fits_hint(program, result):
+    VALUE[:] = [result]
+    assert program() == program.f()
+
+
+@pytest.mark.parametrize(
+    "program, hint, result",
+    [
+        (hinted_int, "int", 2.5),
+        (hinted_int, "int", 2.0),
+        (hinted_int, "int", "3"),
+        (hinted_int, "int", None),
+        (hinted_int, "int", np.array([3])),
+        (hinted_int, "int", 2**70),
+        (hinted_float, "float", "2.5"),
+        (hinted_float, "float", None),
+        (hinted_float, "float", np.array([1.5])),
+        (hinted_float, "float", np.ones(3)),
+        (hinted_float, "float", 1j),
+        (hinted_float, "float", 2**60 + 1),
+        (hinted_float, "float", 10**400),
+        (hinted_numpy, "float64", None),
+        (hinted_bool, "bool", None),
+        (hinted_bool, "bool", 2),
+        (hinted_complex, "complex", "1j"),
+        (hinted_complex, "complex", np.ones(3)),
+    ],
+)
+def test_result_does_not_fit_hint(program, hint, result):
+    VALUE[:] = [result]
+    name = f"{'numpy' if program is hinted_numpy else hint}_hint"
+    message = rf'{name}" has the return type hint "{hint}", but returned a value of type {type(result).__name__}:'
+    with pytest.raises(TypeError, match=message):
+        program()
+
+
+def test_several_results():
+    VALUE[:] = [2, 1.5]
+    assert two_results() == 3.5
+    VALUE[:] = [2.0, 1.5]
+    with pytest.raises(TypeError, match='int_hint" has the return type hint "int", but returned a value of type float'):
+        two_results()
+    VALUE[:] = [2, None]
+    with pytest.raises(TypeError, match='pair_hint" has the return type hint "float"'):
+        two_results()
+
+
+def test_hint_of_local_variable_is_ignored():
     @dace.program
-    def return_hint(a: dace.float64):
-        y = hinted_as_int(a)
+    def annotation():
+        y: int = value()
         return y + 0.0
 
     @dace.program
-    def annotation(a: dace.float64):
-        y: int = hinted_as_int(a)
-        return y + 0.0
-
-    @dace.program
-    def declaration(a: dace.float64):
+    def declaration():
         y: int
-        y = hinted_as_int(a)
+        y = value()
         return y + 0.0
 
-    for program in (return_hint, annotation, declaration):
-        assert program(5.0) == program.f(5.0) == 2.5
-        assert program(6.0) == program.f(6.0) == 3.0
+    VALUE[:] = [2.5]
+    assert annotation() == 2.5
+    assert declaration() == 2.5
 
 
 def test_array_of_objects():

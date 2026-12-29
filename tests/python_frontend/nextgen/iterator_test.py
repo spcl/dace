@@ -377,22 +377,8 @@ def test_iteration_in_python(function: Callable[..., Any], callbacks: int) -> No
 
 
 def test_body_with_typed_iterator_is_compiled() -> None:
-    """If a type hint declares the items with a DaCe type, only obtaining an item runs in the interpreter."""
-
-    class DeclaredCountdown(Countdown):
-        def __iter__(self) -> "DeclaredCountdown":
-            return self
-
-        def __next__(self) -> dace.int64:
-            return super().__next__()
-
-    DeclaredCountdown.__iter__.__annotations__["return"] = DeclaredCountdown  # The class is not a global name
-
-    def program(a: dace.float64[8]):
-        for i in DeclaredCountdown(6):
-            a[i] += 1
-
-    tree = dace.program(program).to_schedule_tree()
+    """If a type hint defines the type of the items, only obtaining an item runs in the interpreter."""
+    tree = dace.program(typed_iterator).to_schedule_tree()
     loop = next(node for node in tree.preorder_traversal() if isinstance(node, tn.WhileScope))
     assert sum(isinstance(node, tn.PythonCallbackNode) for node in loop.preorder_traversal()) == 1
     assert any(isinstance(node, tn.TaskletNode) for node in loop.preorder_traversal())

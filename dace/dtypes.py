@@ -1,11 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A module that contains various DaCe type definitions."""
 
+import ast
 import builtins
 import copy
 import ctypes
 import inspect
 import json
+import numbers
 import re
 import threading
 import warnings
@@ -1167,37 +1169,53 @@ class _PyObjectOutParameter:
         self._slot[0] = value
 
 
-def _result_error(value: object, dtype: object) -> TypeError:
+def _result_error(value: object, dtype: object, hint: tuple[str, str] | None = None) -> TypeError:
+    if hint is not None:
+        return TypeError(
+            f'The Python function "{hint[0]}" has the return type hint "{hint[1]}", but returned a value of type '
+            f"{type(value).__name__}: {value!r}. The program was compiled for the type in the hint. Change the hint, or "
+            "remove it to use the result as a Python object."
+        )
     return TypeError(
         f"A Python callback returned {value!r} ({type(value).__name__}), but the program declares the type of the result "
         f"as {dtype}. Change the type annotation of the variable, or the return type hint of the function."
     )
 
 
-def _checked_result(value: object, dtype: typeclass) -> bool | int | float:
+def _checked_result(
+    value: object, dtype: typeclass, hint: tuple[str, str] | None = None
+) -> bool | int | float | complex:
     """
     Converts the result of a callback to a declared type. Numbers of other types are only converted if this keeps their
     value, except that floating-point numbers can lose precision.
 
     :param value: The result.
     :param dtype: The declared type, one of ``_CHECKED_RESULT_TYPES``.
+    :param hint: The function and its return type hint, if the hint is not a DaCe type. In this case, arrays with one
+                 element are not numbers.
     :return: A value that ``ctypes`` can convert without loss.
     :raises TypeError: If the value does not fit.
     """
-    if isinstance(value, numpy.ndarray) and value.size == 1:
+    result = value
+    if hint is None and isinstance(value, numpy.ndarray) and value.size == 1:
         value = value.item()
     if issubclass(dtype.type, numpy.floating):
         if hasattr(type(value), "__float__") or hasattr(type(value), "__index__"):
             if not isinstance(value, (numpy.complexfloating, numpy.ndarray)):
-                return float(value)
-    elif isinstance(value, (builtins.bool, numpy.bool_)) or hasattr(type(value), "__index__"):
+                is_integer = isinstance(value, builtins.int)
+                if not is_integer or (abs(value) < 2**1023 and int(float(value)) == value):
+                    return float(value)
+    elif issubclass(dtype.type, numpy.complexfloating):
+        if isinstance(value, numbers.Number):  # NumPy registers its types as well
+            return complex(value)
+    elif isinstance(value, numpy.bool_) or (hasattr(type(value), "__index__") and not isinstance(value, numpy.ndarray)):
         number = int(value)
         if dtype == bool_:
             if number in (0, 1):
                 return builtins.bool(number)
         elif numpy.iinfo(dtype.type).min <= number <= numpy.iinfo(dtype.type).max:
             return number
-    raise _result_error(value, dtype)
+    raise _result_error(result, dtype, hint)
 
 
 def _checked_elements(value: object, target: numpy.ndarray) -> object:
@@ -1230,6 +1248,10 @@ class callback(typeclass):
     """
     Looks like ``dace.callback([None, <some_native_type>], *types)``
     """
+
+    #: A function with a documentation that starts with this text defines the function and type hint of each result, as a
+    #: list of tuples or None
+    RESULT_HINTS = "Type hints of the results: "
 
     def __init__(self, return_types, *variadic_args, size_symbols: Sequence[str] = (), deferred: bool = False):
         """
@@ -1444,6 +1466,10 @@ class callback(typeclass):
         converts_value = returns_value and ret_converters and ret_converters[0] is not _identity
         returns_object = returns_value and ret_converters and isinstance(self.cfunc_return_type(), pyobject)
         returned_type = self.cfunc_return_type() if returns_value else None
+        hints: list[tuple[str, str] | None] = [None] * len(self.return_types)
+        documentation = getattr(pyfunc, "__doc__", None)
+        if isinstance(documentation, str) and documentation.startswith(self.RESULT_HINTS):
+            hints = ast.literal_eval(documentation.removeprefix(self.RESULT_HINTS))
 
         def trampoline(*arguments):
             symbols = {**other_arguments, **dict(zip(self.size_symbols, arguments[first_size:first_output]))}
@@ -1453,12 +1479,15 @@ class callback(typeclass):
                 if refs is not None and (converts_value or returns_object):
                     refs.append(result)  # Keep reference so that garbage collection does not free object
                 if returned_type in _CHECKED_RESULT_TYPES:
-                    return _checked_result(result, returned_type)
+                    return _checked_result(result, returned_type, hints[0])
                 return ret_converters[0](result, symbols) if converts_value else result
 
             outputs = [convert(a, symbols) for convert, a in zip(ret_converters, arguments[first_output:])]
             result = pyfunc(*inputs)
-            for output, value in zip(outputs, [result] if len(outputs) == 1 else result):
+            values = [result] if len(outputs) == 1 else result
+            for output, value, arg, hint in zip(outputs, values, self.return_types, hints):
+                if isinstance(arg, data.Scalar) and (arg.dtype in _CHECKED_RESULT_TYPES or arg.dtype.is_complex()):
+                    value = _checked_result(value, arg.dtype, hint)
                 if isinstance(output, numpy.ndarray) and output.size != numpy.size(value):
                     # NumPy would repeat values if the shape permits it
                     raise ValueError(

@@ -3,13 +3,33 @@
 Differences between the Python Frontends
 ========================================
 
-DaCe programs have the results that Python and NumPy give them. The default Python frontend follows this rule. The
-classic frontend, which is used if the :ref:`configuration entry <config>` ``frontend.use_nextgen`` is ``False``, does
+DaCe programs have the results that Python and NumPy give them. The default Python frontend follows this rule, apart
+from the exception for return type hints below. The classic frontend, which is used if the :ref:`configuration entry <config>` ``frontend.use_nextgen`` is ``False``, does
 not in the cases on this page. If the results of a program change when you move from the classic frontend to the default
 one, look for the reason here.
 
 Each of the cases is a program in ``tests/python_frontend/nextgen/classic_differences_test.py``. Run this file to print
 what both frontends do with the programs.
+
+
+Return type hints of functions that run in Python
+-------------------------------------------------
+
+Python ignores type hints. If a program calls a function that runs in the interpreter, the default frontend uses the
+return type hint of the function to compile the code that uses the result, and checks the value:
+
+.. code-block:: python
+
+    def halve(x) -> int:  # Runs in Python
+        return x / 2
+
+    @dace.program
+    def program(a: dace.float64):
+        return halve(a) + 1
+
+For ``a = 5``, Python returns 3.5. The program raises a ``TypeError``, because 2.5 is not an integer. An integer is
+converted for the hint ``float``, but all other values must have the type in the hint. To avoid the error, correct the
+hint or remove it. Type hints of local variables (``x: int = halve(a)``) do not have an effect on the result of the call.
 
 
 Programs with other results

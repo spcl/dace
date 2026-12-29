@@ -81,9 +81,9 @@ The arrays that a function receives share the memory of the program. A function 
 local array only when no Python object uses it anymore (except on GPUs). If a function raises an exception, the program
 ends at this point.
 
-A DaCe type in an annotation or return type hint, such as ``dace.float64``, declares the type of a result. If the result
-does not have this type, the program raises a ``TypeError``. Other hints, such as ``int``, are ignored as in Python, so
-that the result is a Python object.
+The return type hint of the function (``-> float``) or an annotation with a DaCe type (``x: dace.float64 = f()``) defines
+the type of a result, so that computations with it are compiled. If the value does not fit, the program raises a
+``TypeError``. Annotations of variables with other types, such as ``int``, are ignored as in Python.
 
 To ensure that a program never uses the Python interpreter, create it with ``no_callbacks=True``. Everything that would
 become a callback then raises a ``CallbackNotAllowedError`` during parsing, which lists the code and the reasons:

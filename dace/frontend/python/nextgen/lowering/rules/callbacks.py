@@ -19,6 +19,8 @@ import ast
 import builtins
 import inspect
 import types
+import typing
+from collections.abc import Iterable
 from typing import Any
 
 import numpy
@@ -32,7 +34,7 @@ from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.lowering.mechanisms import iteration
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.provenance import describe_statement
-from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint, return_hint
+from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, is_declaration, item_hint, return_hint
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -126,6 +128,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         inputs=list(inputs.containers),
         outputs=sorted(flow.bound),
         symbols=list(inputs.symbols),
+        result_hints=_result_hints(flow.bound, statement, state),
         modifies_arrays=not all(_is_readonly_call(call, state) for call in _calls(statements)) or bool(flow.modified),
     )
 
@@ -281,6 +284,7 @@ def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode) -> bool
     previous.inputs += [name for name in node.inputs if name not in previous.outputs and name not in previous.inputs]
     previous.outputs += [name for name in node.outputs if name not in previous.outputs]
     previous.symbols += [name for name in node.symbols if name not in previous.symbols]
+    previous.result_hints |= node.result_hints
     previous.modifies_arrays |= node.modifies_arrays
     previous.code = CodeBlock(previous.code.code + node.code.code)
     previous.reason = "; ".join(dict.fromkeys([previous.reason, node.reason]))
@@ -450,8 +454,8 @@ class _CallbackInputs:
 def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState) -> data.Data | None:
     """
     Returns the descriptor that the program declares for a result of the statement, or None. It can be declared by an
-    annotation (``a: dace.float64[20] = f(b)``) or by the return type hint of the called function. Only DaCe types are
-    declarations, as Python ignores hints such as ``int``.
+    annotation with a DaCe type (``a: dace.float64[20] = f(b)``) or by the return type hint of the called function, which
+    can be any type.
     """
     from dace.frontend.python.nextgen.lowering.rules.assign import annotation_descriptor
 
@@ -475,6 +479,11 @@ def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState)
 
 def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data | None:
     """Returns the descriptor from the return type hint of the function that a value calls, or None if there is none."""
+    return hint_descriptor(_hint_of_call(value, state))
+
+
+def _hint_of_call(value: ast.expr, state: LoweringState) -> Any | None:
+    """Returns the return type hint of the function that a value calls, or None if there is none."""
     if not isinstance(value, ast.Call):
         return None
     try:
@@ -484,8 +493,34 @@ def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data 
     if hasattr(value.func, "rebound_value"):
         callee = _global_value(value.func.id, state)
     if callee is next and value.args:
-        return hint_descriptor(item_hint(iteration.object_hint(value.args[0], state)))
-    return hint_descriptor(return_hint(callee))
+        return item_hint(iteration.object_hint(value.args[0], state))
+    return return_hint(callee)
+
+
+def _result_hints(names: Iterable[str], statement: OpaqueStmt, state: LoweringState) -> dict[str, tuple[str, str]]:
+    """
+    Finds the results whose type is defined by a return type hint that is not a DaCe type.
+
+    :param names: The names that the statement binds.
+    :param statement: The statement that runs in the callback.
+    :param state: The active lowering state.
+    :return: The function and the hint of each of these results, for error messages.
+    """
+    result: dict[str, tuple[str, str]] = {}
+    for assignment in (node for original in statement.originals for node in ast.walk(original)):
+        if not isinstance(assignment, ast.Assign) or len(assignment.targets) != 1:
+            continue
+        hint, target = _hint_of_call(assignment.value, state), assignment.targets[0]
+        pairs = [(target, hint)]
+        if isinstance(target, ast.Tuple) and typing.get_origin(hint) is tuple:
+            pairs = list(zip(target.elts, typing.get_args(hint)))
+        for each, element_hint in pairs:
+            if not isinstance(each, ast.Name) or each.id not in names or is_declaration(element_hint):
+                continue
+            if hint_descriptor(element_hint) is not None:
+                function = getattr(assignment.value.func, "qualname", None) or astutils.rname(assignment.value.func)
+                result[each.id] = function, getattr(element_hint, "__name__", str(element_hint))
+    return result
 
 
 def _record_object_type(container: str, statement: OpaqueStmt, state: LoweringState) -> None:
@@ -562,7 +597,7 @@ def _report_callback(statement: OpaqueStmt, state: LoweringState) -> None:
     elif statement.reason.startswith("[pyobject-propagation]"):
         advice = (
             "To compile it, declare the type of the object, for example with an annotation (a: dace.float64[20] = f(b)) "
-            "or a DaCe type as the return type hint of the function that creates it."
+            "or a return type hint of the function that creates it."
         )
     elif statement.reason.startswith("[rebound-value]"):
         subject = "for a value that a called function may have assigned"
