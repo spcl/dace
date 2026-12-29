@@ -2233,6 +2233,28 @@ def test_host_level_cross_boundary_cast_stages_through_a_pooled_device_buffer():
     assert any("dace.float32(" in c for c in tasklet_codes(sdfg))
 
 
+# Reproducer (never remove): a failed copy between GPU arrays went unnoticed (#2259)
+@pytest.mark.parametrize(
+    "implementation,call,subset",
+    [("MemcpyCUDA1D", "MemcpyAsync", "0:8, 0:8"), ("MemcpyCUDA2D", "Memcpy2DAsync", "0:8, 0:4")],
+)
+def test_the_gpu_copy_reports_its_status(implementation, call, subset):
+    sdfg = dace.SDFG(f"checked_{implementation}")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [8, 8], dace.float64, dace.dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state("s")
+    libnode = CopyLibraryNode(name="copy")
+    libnode.implementation = implementation
+    state.add_edge(
+        state.add_read("A"), None, libnode, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet(f"A[{subset}]")
+    )
+    state.add_edge(
+        libnode, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("B"), None, dace.Memlet(f"B[{subset}]")
+    )
+    lines = [line for line in _generated_code(sdfg).splitlines() if f"{call}(" in line]
+    assert lines and all("DACE_GPU_CHECK(" in line for line in lines), lines
+
+
 if __name__ == "__main__":
     test_copy_pure_cpu()
     test_copy_cpu_memcpy()
