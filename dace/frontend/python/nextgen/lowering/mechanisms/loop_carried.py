@@ -148,7 +148,7 @@ def lower_loop(
     if (
         known is not None
         and _still_needed(known, types)
-        and _can_define_early(known, state)
+        and _can_define_early(known, flow.reads | flow.modified, state)
     ):
         containers = {name: known.containers[name] for name in known.containers if name in flow.bound}
         values = {name: known.values[name] for name in containers}
@@ -253,13 +253,17 @@ def _still_needed(known: LoopTypes, types: dict[str, tuple[Any, ...]]) -> bool:
     return True
 
 
-def _can_define_early(known: LoopTypes, state: LoweringState) -> bool:
-    """Whether the containers of a loop are also valid for the arrays that its names refer to now."""
+def _can_define_early(known: LoopTypes, used: set[str], state: LoweringState) -> bool:
+    """
+    Whether the containers of a loop are also valid for the arrays that its names refer to now.
+
+    :param used: The names that the loop uses.
+    """
     if known.exchanges:
         return False
     # Copies of arrays that something else refers to need a check, for which the loop must be lowered without them
     return not any(
-        type(descriptor) is data.Array and name in state.context.bindings and state.context.is_captured(name)
+        type(descriptor) is data.Array and name in state.context.bindings and state.context.is_captured(name, used)
         for name, descriptor in known.containers.items()
     )
 
@@ -597,7 +601,8 @@ def _check_initial_copy(
     """
     context, aliases = state.context, state.context.aliases
     container = context.bindings[name].container
-    if container is None or not context.is_captured(name):
+    flow = name_flow(statement)
+    if container is None or not context.is_captured(name, flow.reads | flow.modified):
         return
     assigned = {point.names.bindings[name].container for point in exits}
     roots = aliases.roots(container)
