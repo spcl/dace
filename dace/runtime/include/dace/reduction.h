@@ -27,16 +27,6 @@
 #endif
 #endif
 
-#ifdef __HIPCC__
-// hipCUB is a package of its own, needed only by programs with a ``CUDA (device)`` reduction
-#if __has_include(<hipcub/hipcub.hpp>)
-#include <hipcub/hipcub.hpp>
-#endif
-#include <thrust/iterator/counting_iterator.h>
-#include <thrust/iterator/transform_iterator.h>
-#define DACE_THRUST_ITERATORS
-#endif
-
 #if defined(__CUDACC__) && !defined(__HIPCC__)
 #include <cuda/atomic>  // Acquire-release updates (wcr_acq_rel)
 #endif
@@ -759,7 +749,7 @@ namespace dace {
 #endif
     };
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
+#ifdef __CUDACC__
     struct StridedIteratorHelper {
         explicit StridedIteratorHelper(size_t stride) : stride(stride) {}
         size_t stride;
