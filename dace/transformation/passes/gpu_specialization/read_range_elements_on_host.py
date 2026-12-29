@@ -4,19 +4,12 @@
 from typing import Any
 
 from dace import SDFG, Memlet, data, dtypes, properties, symbolic
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
-
-
-def is_passed_by_value(desc: data.Data) -> bool:
-    """Whether a kernel takes ``desc`` as a value: a scalar in host memory, or a stream handle."""
-    return desc.dtype == dtypes.gpuStream_t or (
-        isinstance(desc, data.Scalar) and desc.storage not in GPU_RESIDENT_STORAGES
-    )
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import Side, operand_users
 
 
 def rename_range_connector(kernel: nodes.MapEntry, edge: MultiConnectorEdge[Memlet], name: str) -> None:
@@ -53,7 +46,10 @@ class ReadRangeElementsOnHost(ppl.Pass):
         read = 0
         for owner, state, kernel in gpu_helpers.gpu_kernels(sdfg):
             for edge in sdutil.dynamic_map_inputs(state, kernel):
-                if not is_passed_by_value(owner.arrays[edge.data.data]):
+                desc = owner.arrays[edge.data.data]
+                if desc.dtype == dtypes.gpuStream_t:
+                    continue
+                if not isinstance(desc, data.Scalar) or Side.HOST not in operand_users(kernel, desc, None):
                     self.read_before_launch(state, kernel, edge)
                     read += 1
         return read or None

@@ -5,6 +5,7 @@ from collections.abc import Iterable
 
 import dace
 from dace import dtypes, nodes
+from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock
@@ -113,11 +114,16 @@ class HostWaitChecker:
                     continue
                 desc = state.sdfg.arrays[edge.data.data]
                 if desc.dtype != dtypes.gpuStream_t:
+                    # The host evaluates the subset
+                    host["r"] |= {names[symbol] for symbol in edge.data.free_symbols if symbol in names}
                     connectors, name = (
                         (node.in_connectors, edge.dst_conn) if kind == "r" else (node.out_connectors, edge.src_conn)
                     )
-                    waits = on_gpu and not self.by_value(node, desc, connectors.get(name), kind)
-                    (gpu if waits else host)[kind].add(names[edge.data.data])
+                    by_host, by_gpu = self.users(node, desc, connectors.get(name), kind) if on_gpu else (True, False)
+                    if by_host:
+                        host[kind].add(names[edge.data.data])
+                    if by_gpu:
+                        gpu[kind].add(names[edge.data.data])
         if isinstance(node, nodes.AccessNode):
             sources = [n for n in state.predecessors(node) if isinstance(n, nodes.AccessNode)]
             host["r"] = {names[source.data] for source in sources}
@@ -127,10 +133,13 @@ class HostWaitChecker:
         return {queued | {(kind, x) for kind in "rw" for x in gpu[kind]} | ({("r", (0, "work"))} if on_gpu else set())}
 
     @staticmethod
-    def by_value(node: nodes.Node, desc: dace.data.Data, connector, kind: str) -> bool:
-        """Whether the host passes the operand itself when it launches ``node``."""
+    def users(node: nodes.Node, desc: dace.data.Data, connector, kind: str) -> tuple[bool, bool]:
+        """Whether the host accesses the operand itself to launch ``node``, and whether the queued work does."""
         if desc.storage == dace.StorageType.GPU_Global or isinstance(node, CopyLibraryNode):
-            return False
+            return False, True
         if isinstance(node, nodes.Tasklet):
-            return not isinstance(connector, dace.pointer)
-        return kind == "r" and (isinstance(desc, dace.data.Scalar) or desc.storage != dace.StorageType.CPU_Pinned)
+            if CUDA.full_class_path() in node.environments:
+                return False, True
+            return True, isinstance(connector, dace.pointer)
+        by_value = isinstance(desc, dace.data.Scalar) or desc.storage != dace.StorageType.CPU_Pinned
+        return kind == "r" and by_value, kind == "w" or not by_value

@@ -56,6 +56,60 @@ def on_host(state: dace.SDFGState, source, target: str) -> dace.nodes.AccessNode
     return run(state, dtypes.ScheduleType.Sequential, source, target)
 
 
+def aware_call(state: dace.SDFGState, source, target: str) -> dace.nodes.AccessNode:
+    """A host call that takes pointers and the stream: it may use the pointers itself, and queue work with them."""
+    code = "o[0] = call(a, __dace_current_stream);"
+    call = state.add_tasklet("call", {"a"}, {"o"}, code, language=dtypes.Language.CPP, side_effects=True)
+    call.in_connectors["a"] = call.out_connectors["o"] = dace.pointer(dace.float64)
+    source = state.add_access(source) if isinstance(source, str) else source
+    written = state.add_access(target)
+    state.add_edge(source, None, call, "a", dace.Memlet(f"{source.data}[0:8]"))
+    state.add_edge(call, "o", written, None, dace.Memlet(f"{target}[0:8]"))
+    return written
+
+
+# Reproducer (never remove): a host call that takes the stream read an array that a queued copy still wrote (third #2259 review, 1)
+@pytest.mark.parametrize("writes", (False, True))
+def test_a_host_call_that_takes_the_stream_waits_for_its_operands(writes):
+    sdfg = program("aware_call", pinned="PQR")
+    first, second = sdfg.add_state("first"), sdfg.add_state("second")
+    sdfg.add_edge(first, second, dace.InterstateEdge())
+    if writes:
+        kernel(first, "P", "Q")
+        aware_call(second, "R", "P")
+    else:
+        kernel(first, "Q", "P")
+        aware_call(second, "P", "R")
+    place_waits(sdfg)
+    assert stream_syncs(next(iter(sdfg.successors(first))))
+
+
+# Reproducer (never remove): the host evaluated an offset that a queued copy still wrote (third #2259 review, 2)
+@pytest.mark.parametrize("launch", (on_host, kernel))
+def test_the_host_waits_for_an_offset(launch):
+    sdfg = program("offset", pinned="QR")
+    sdfg.add_scalar("offset", dace.int64, storage=PINNED)
+    sdfg.add_array("G", [16], dace.float64, storage=GLOBAL if launch is kernel else PINNED)
+    first, second = sdfg.add_state("first"), sdfg.add_state("second")
+    sdfg.add_edge(first, second, dace.InterstateEdge())
+    first.add_mapped_tasklet(
+        "to_offset",
+        {"i": "0:1"},
+        {},
+        "o = 3",
+        {"o": dace.Memlet("offset[0]")},
+        schedule=dtypes.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    written = launch(second, "G", "R")
+    (entry,) = (node for node in second.nodes() if isinstance(node, dace.nodes.MapEntry))
+    for edge in (*second.in_edges(entry), *second.out_edges(entry)):
+        edge.data.subset.offset(dace.subsets.Range([(-dace.symbolic.symbol("offset"),) * 2 + (1,)]), True)
+    assert written.data == "R"
+    place_waits(sdfg)
+    assert stream_syncs(next(iter(sdfg.successors(first))))
+
+
 def test_the_checker_finds_a_missing_wait():
     sdfg = program("missing_wait", pinned="PQR")
     state = sdfg.add_state()
@@ -230,7 +284,7 @@ def random_region(rng: random.Random, sdfg: dace.SDFG, region: ControlFlowRegion
             else:
                 last = rng.choice("PQR")
                 for _ in range(rng.randint(1, 3)):
-                    last = rng.choice((kernel, on_host))(block, last, rng.choice("PQR"))
+                    last = rng.choice((kernel, on_host, aware_call))(block, last, rng.choice("PQR"))
         if previous is not None:
             names = rng.choice(({}, {}, {"n": f"{rng.choice('PQR')}[1]"}))
             region.add_edge(previous, block, dace.InterstateEdge(assignments=names))
@@ -246,6 +300,10 @@ def test_random_programs_have_no_conflict(seed):
 
 
 if __name__ == "__main__":
+    for written in (False, True):
+        test_a_host_call_that_takes_the_stream_waits_for_its_operands(written)
+    for run_offset in (on_host, kernel):
+        test_the_host_waits_for_an_offset(run_offset)
     test_the_checker_finds_a_missing_wait()
     test_a_state_waits_between_its_kernel_and_its_host_work()
     test_kernels_in_host_maps_wait_once_at_the_end()

@@ -1,10 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Shared utilities of the GPU-specialization passes."""
 
+from enum import Flag, auto
+
 from ordered_set import OrderedSet
 
 from dace import data, dtypes
-from dace.libraries.standard.helper import CURRENT_STREAM_NAME
+from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
@@ -112,6 +115,33 @@ def is_gpu_array_libnode(node, sdfg: SDFG, state: SDFGState) -> bool:
             f"GPU arrays {on_gpu}; insert explicit copies first"
         )
     return bool(on_gpu)
+
+
+class Side(Flag):
+    HOST = auto()
+    GPU = auto()
+
+
+def operand_users(node: nodes.Node, desc: data.Data, connector: dtypes.typeclass | None, writes: bool = False) -> Side:
+    """Who accesses the operand ``desc`` of a node that issues GPU work: the host when it launches the node, the queued
+    work, or either.
+
+    :param connector: The type of the connector that takes the operand.
+    :param writes: Whether the node writes the operand.
+    """
+    if desc.storage in GPU_RESIDENT_STORAGES or isinstance(node, (CopyLibraryNode, FillLibraryNode)):
+        return Side.GPU
+    if isinstance(node, nodes.Tasklet):
+        if CUDA.full_class_path() in node.environments:
+            return Side.GPU  # An expanded copy or fill passes its operands on to the GPU runtime
+        # The code of any other tasklet may use the pointer itself, or pass it on
+        return Side.HOST | Side.GPU if isinstance(connector, dtypes.pointer) else Side.HOST
+    # A kernel takes a host scalar, and an element of an array it cannot reach, as a value
+    if desc.storage == dtypes.StorageType.CPU_Pinned and not isinstance(desc, data.Scalar):
+        return Side.GPU
+    if not writes:
+        return Side.HOST
+    return Side.GPU if isinstance(node, nodes.EntryNode) else Side.HOST | Side.GPU
 
 
 def is_already_lowered_gpu_runtime_call(node) -> bool:
