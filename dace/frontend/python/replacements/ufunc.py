@@ -25,7 +25,6 @@ import itertools
 from numbers import Integral, Number
 from typing import Any
 from collections.abc import Callable, Sequence
-import warnings
 
 import numpy as np
 import sympy as sp
@@ -1555,7 +1554,7 @@ def implement_ufunc(
 
     :return: List of output datanames
     """
-    from dace.frontend.python.replacements.operators import result_type
+    from dace.frontend.python.replacements.operators import _computation_type, _is_op_boolean, result_type
 
     # Flatten arguments
     args = _flatten_args(args)
@@ -1589,10 +1588,11 @@ def implement_ufunc(
         [sdfg.arrays[arg] if isinstance(arg, str) and arg in sdfg.arrays else arg for arg in inputs],
         ufunc_impl["operator"],
     )
-    if "dtype" in kwargs.keys():
-        dtype = kwargs["dtype"]
-        if dtype in dtypes.dtype_to_typeclass().keys():
-            result_type = dtype
+    if kwargs.get("dtype") is not None:  # The operands are converted before the operation
+        if _is_op_boolean(ufunc_impl["operator"]):
+            raise NotImplementedError("The type of a comparison cannot be changed")
+        result_type = _requested_type(kwargs, result_type)
+        casting = [_computation_type(result_type)] * len(inputs)
 
     # Create output data (if needed)
     outputs = _create_output(sdfg, inputs, outputs, out_shape, result_type, name_hint=visitor.get_target_name())
@@ -1617,6 +1617,22 @@ def implement_ufunc(
     )
 
     return outputs
+
+
+def _requested_type(kwargs: dict[str, Any], default: dtypes.typeclass) -> dtypes.typeclass:
+    """
+    The type in which a ufunc computes: the ``dtype`` argument of the call, or a default if there is none.
+
+    :raises NotImplementedError: If the argument is not a type that DaCe supports.
+    """
+    requested = kwargs.get("dtype")
+    if requested is None:
+        return default
+    try:
+        requested = np.dtype(requested.type if isinstance(requested, dtypes.typeclass) else requested).type
+        return dtypes.dtype_to_typeclass(requested)
+    except (KeyError, TypeError):
+        raise NotImplementedError(f"Unsupported type {requested} of a NumPy ufunc")
 
 
 def _validate_keepdims_kword(
@@ -1782,12 +1798,8 @@ def implement_ufunc_reduce(
         visitor, ast_node, sdfg, inputs, kwargs, keepdims
     )
 
-    # Validate 'where' keyword
-    # Throw a warning that it is currently unsupported.
-    if "where" in kwargs.keys():
-        warnings.warn(
-            "Keyword argument 'where' in 'reduce' method of NumPy ufunc calls is unsupported. It will be ignored."
-        )
+    if kwargs.get("where", True) is not True:
+        raise NotImplementedError("Keyword argument 'where' in the 'reduce' method of NumPy ufuncs is not supported")
 
     # Validate data shapes and apply NumPy broadcasting rules
     # In the case of reduce we may only validate the broadcasting of the
@@ -1829,6 +1841,7 @@ def implement_ufunc_reduce(
         result_type = dtypes.dtype_to_typeclass(type(arg))
     elif isinstance(arg, sp.Basic):
         result_type = sym_type(arg)
+    result_type = _requested_type(kwargs, result_type)
 
     # Create output data (if needed)
     outputs = _create_output(
@@ -1970,7 +1983,7 @@ def implement_ufunc_accumulate(
                 visitor, ast_node, "Cannot accumulate on a dace.data.Scalar or dace.data.Stream."
             )
         out_shape = datadesc.shape
-        result_type = reduction_type(ufunc_name, datadesc.dtype)
+        result_type = _requested_type(kwargs, reduction_type(ufunc_name, datadesc.dtype))
     else:
         raise mem_parser.DaceSyntaxError(visitor, ast_node, "Can accumulate only on a dace.data.Array.")
 
@@ -2043,9 +2056,10 @@ def implement_ufunc_accumulate(
     r = state.add_read(inputs[0])
     w = state.add_write(outputs[0])
     codenode = state.add_nested_sdfg(nested_sdfg, {inpconn}, {outconn})
-    me, mx = state.add_map(state.label + "_map", map_range)
-    state.add_memlet_path(r, me, codenode, memlet=Memlet(f"{inputs[0]}[{input_idx}]"), dst_conn=inpconn)
-    state.add_memlet_path(codenode, mx, w, memlet=Memlet(f"{outputs[0]}[{output_idx}]"), src_conn=outconn)
+    scope = state.add_map(state.label + "_map", map_range) if map_range else None
+    read, write = Memlet(f"{inputs[0]}[{input_idx}]"), Memlet(f"{outputs[0]}[{output_idx}]")
+    state.add_memlet_path(r, *([scope[0]] if scope else []), codenode, memlet=read, dst_conn=inpconn)
+    state.add_memlet_path(codenode, *([scope[1]] if scope else []), w, memlet=write, src_conn=outconn)
 
     dealias.integrate_nested_sdfg(nested_sdfg)
     return outputs
@@ -2075,7 +2089,7 @@ def implement_ufunc_outer(
 
     :return: List of output datanames
     """
-    from dace.frontend.python.replacements.operators import result_type
+    from dace.frontend.python.replacements.operators import _computation_type, _is_op_boolean, result_type
 
     # Flatten arguments
     args = _flatten_args(args)
@@ -2157,10 +2171,11 @@ def implement_ufunc_outer(
         [sdfg.arrays[arg] if isinstance(arg, str) and arg in sdfg.arrays else arg for arg in inputs],
         ufunc_impl["operator"],
     )
-    if "dtype" in kwargs.keys():
-        dtype = kwargs["dtype"]
-        if dtype in dtypes.dtype_to_typeclass().keys():
-            result_type = dtype
+    if kwargs.get("dtype") is not None:  # The operands are converted before the operation
+        if _is_op_boolean(ufunc_impl["operator"]):
+            raise NotImplementedError("The type of a comparison cannot be changed")
+        result_type = _requested_type(kwargs, result_type)
+        casting = [_computation_type(result_type)] * len(inputs)
 
     # Create output data (if needed)
     outputs = _create_output(sdfg, inputs, outputs, out_shape, result_type, name_hint=visitor.get_target_name())

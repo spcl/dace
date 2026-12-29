@@ -18,6 +18,7 @@ from dace import data
 from dace.frontend.python import astutils, nested_call
 from dace.frontend.python.common import InvalidProgram
 from dace.memlet import Memlet
+from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import frontend_nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.sdfg import SDFG
@@ -157,6 +158,23 @@ def _add_callback_graphs(call: tn.ReplacementCallNode, result: ReplacementResult
     call.data_arguments = call.data_arguments.union(*(captures.values() for _, captures in result.callback_graphs))
 
 
+def _check_library_nodes(sdfg: SDFG) -> None:
+    """
+    Checks the operands of library nodes, and that this machine has the libraries they need, such as LAPACK.
+
+    :raises Exception: If a node cannot be compiled.
+    """
+    for node, parent in sdfg.all_nodes_recursive():
+        if not isinstance(node, nodes.LibraryNode):
+            continue
+        node.validate(parent.sdfg, parent)
+        name = node.selected_implementation()
+        for environment in getattr(node.implementations.get(name), "environments", ()):
+            is_installed = getattr(environment, "is_installed", None)
+            if is_installed is not None and not is_installed():
+                raise ValueError(f"{environment.__name__}, which {type(node).__name__} nodes use, is not installed")
+
+
 def _run(
     call: tn.ReplacementCallNode,
     producers: Mapping[str, tn.ReplacementCallNode],
@@ -194,6 +212,7 @@ def _run(
 
     shim.parse_function = parse
     value = frontend_nodes.call_replacement(call, shim, sdfg, state)
+    _check_library_nodes(sdfg)
 
     if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], nested_call.NestedCall):
         value = value[1]
