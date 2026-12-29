@@ -121,7 +121,7 @@ def test_index_stays_a_symbol(form, value, computed):
 @pytest.mark.parametrize(
     "form, value",
     [
-        ("expression", "0.3 + (1.0 - 0.3) * ((A[0] - 0.8) / 0.2) ** 2 - A[1]"),
+        ("expression", "A[0] * A[1] - 0.5"),
         ("array_element", "A[k]"),
         ("indirect", "A[B[k]]"),
         ("symbol", "k"),
@@ -357,7 +357,7 @@ if __name__ == "__main__":
     test_index_stays_a_symbol("indirect_offset", "B[B[k] - k + 1]", True)
     test_index_stays_a_symbol("array_element", "B[k + 1]", False)
     test_index_stays_a_symbol("array_end", "B[-1]", False)
-    test_data_becomes_a_scalar("expression", "0.3 + (1.0 - 0.3) * ((A[0] - 0.8) / 0.2) ** 2 - A[1]")
+    test_data_becomes_a_scalar("expression", "A[0] * A[1] - 0.5")
     test_data_becomes_a_scalar("array_element", "A[k]")
     test_data_becomes_a_scalar("indirect", "A[B[k]]")
     test_data_becomes_a_scalar("symbol", "k")
