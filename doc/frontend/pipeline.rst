@@ -227,8 +227,9 @@ prints all differences between two such files:
     python tests/callback_report.py classic.jsonl nextgen.jsonl
 
 It lists the tests that only pass with one frontend, and the programs for which the new frontend generates more or fewer
-callbacks, with the reasons. With ``--fail-on-more``, the exit code is 1 if there are more. The script also compares two
-result files of ``tests/python_frontend/nextgen/differential/run_probes.py``, with and without ``--classic``. The job
+callbacks, with the reasons. Tests that pass with both frontends are listed first, as the others can have fewer callbacks
+because their result is wrong. With ``--fail-on-more``, the exit code is 1 if a test that passes with both frontends has
+more callbacks. The script also compares two result files of ``tests/python_frontend/nextgen/differential/run_probes.py``, with and without ``--classic``. The job
 ``callback-report`` of the General Tests workflow prints both reports and adds them to its summary.
 
 The report counts the tasklets that call Python in the SDFG before simplification. A callback in a loop counts once. The

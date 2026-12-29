@@ -258,27 +258,27 @@ def test_report(run: Callable[..., tuple[int, str]]):
         "rejected",
         "    p: rejected by the classic frontend",
     ]
-    assert sections["Programs with MORE callbacks in the new frontend"] == [
+    assert sections["Programs with MORE callbacks in the new frontend, both frontends pass"] == [
         "fallback",
-        "    p: classic 5, new entire program in Python",
+        "    p: classic 5 (passed), new entire program in Python (passed)",
         "        classic: 5 x call of f",
         "        new: runs in the Python interpreter: SyntaxError: x",
         "more",
-        "    p: classic 1, new 3",
+        "    p: classic 1 (passed), new 3 (passed)",
         "        classic: call of f",
         "        new: [a] f",
         "        new: 2 x [b] g",
         "both",
-        "    q: classic 0, new 1",
+        "    q: classic 0 (passed), new 1 (passed)",
         "        new: [c] h",
     ]
-    fewer = sections["Programs with FEWER callbacks in the new frontend"]
+    fewer = sections["Programs with FEWER callbacks in the new frontend, both frontends pass"]
     assert [line for line in fewer if not line.startswith(" ")] == ["fewer", "both"]
     totals = _totals(output)
     assert totals["Tests compared"] == 6
     assert totals["Tests with equal numbers of callbacks"] == 2
-    assert totals["Tests with more callbacks in the new frontend"] == 3
-    assert totals["Tests with fewer callbacks in the new frontend"] == 2
+    assert totals["Tests with MORE callbacks in the new frontend, both frontends pass"] == 3
+    assert totals["Tests with FEWER callbacks in the new frontend, both frontends pass"] == 2
     assert totals["Tests that only one frontend can run (not compared)"] == 2
     assert totals["Callbacks of the classic frontend"] == 10
     assert totals["Callbacks of the new frontend"] == 6
@@ -302,7 +302,10 @@ def test_options(run: Callable[..., tuple[int, str]], tmp_path: pathlib.Path):
     assert sum(line == "... and 2 more" for line in output.splitlines()) == 1
     text = summary.read_text()
     assert text.startswith("Existing\n## Python callbacks")
-    assert r"| fallback | p | 5 | entire program in Python | runs in the Python interpreter: SyntaxError: x |" in text
+    assert (
+        r"| fallback | p | 5 (passed) | entire program in Python (passed) | runs in the Python interpreter: SyntaxError: x |"
+        in text
+    )
     assert "... and 2 more" in text
 
     assert run(CLASSIC, CLASSIC, "--fail-on-more")[0] == 0
@@ -319,8 +322,20 @@ def test_probes(run: Callable[..., tuple[int, str]]):
     sections = _sections(output)
     assert sections["Tests that pass with one frontend and fail with the other"] == ["b", "    classic wrong, new ok"]
     assert sections["Tests with other differences between the outcomes"] == ["c", "    classic rejected, new crash"]
-    assert sections["Programs with MORE callbacks in the new frontend"][0] == "b"
-    assert "        classic: (no reason)" in sections["Programs with FEWER callbacks in the new frontend"]
+    assert sections["Programs with MORE callbacks in the new frontend, both frontends pass"] == []
+    assert sections["Programs with MORE callbacks in the new frontend, at least one does not pass"][:2] == [
+        "b",
+        "    b: classic 0 (wrong), new 1 (ok)",
+    ]
+    totals = _totals(output)
+    assert totals["Tests with MORE callbacks in the new frontend, both frontends pass"] == 0
+    assert totals["Tests with MORE callbacks in the new frontend, at least one does not pass"] == 1
+    # The classic frontend can have fewer callbacks because its result is wrong
+    assert run(classic, nextgen, "--fail-on-more")[0] == 0
+    assert (
+        "        classic: (no reason)"
+        in sections["Programs with FEWER callbacks in the new frontend, both frontends pass"]
+    )
 
 
 @pytest.mark.parametrize(

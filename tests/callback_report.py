@@ -10,8 +10,11 @@ Record the same tests with each frontend, then print the report::
 
 The report also accepts two result files of ``tests/python_frontend/nextgen/differential/run_probes.py``.
 
+The programs with more and with fewer callbacks are listed separately for tests that pass with both frontends, and for all
+others, where a frontend can have fewer callbacks because its result is wrong.
+
 The exit code is 2 if a file is missing or contains nothing to compare. Differences do not change it, unless
-``--fail-on-more`` is given.
+``--fail-on-more`` is given: it is then 1 if a program has more callbacks in a test that passes with both frontends.
 """
 
 import argparse
@@ -263,6 +266,11 @@ class Difference:
     program: str
     classic: Program
     nextgen: Program
+    outcomes: tuple[str, str]  #: Of the test, with the classic and the new frontend
+
+    @property
+    def both_pass(self) -> bool:
+        return _CORRECT.issuperset(self.outcomes)
 
     @property
     def amount(self) -> tuple[int, int]:
@@ -353,19 +361,26 @@ class Report:
             for index, program in enumerate(programs):
                 self.callbacks[index] += len(program.callbacks)
                 self.interpreted[index] += program.interpreted is not None
-            difference = Difference(test, name, *programs)
+            difference = Difference(test, name, *programs, (classic.outcome, nextgen.outcome))
             if difference.amount != (0, 0):
                 equal = False
                 (self.more if difference.amount > (0, 0) else self.fewer).append(difference)
         self.equal += equal
+
+    def differences(self) -> list[tuple[str, list[Difference]]]:
+        """The programs with different numbers of callbacks, as lists with titles."""
+        return [
+            (f"{amount} callbacks in the new frontend, {outcome}", [each for each in found if each.both_pass is passes])
+            for amount, found in (("MORE", self.more), ("FEWER", self.fewer))
+            for outcome, passes in (("both frontends pass", True), ("at least one does not pass", False))
+        ]
 
     def totals(self) -> list[tuple[str, Any]]:
         return [
             ("Tests compared", self.compared),
             ("... of which use a program", self.with_programs),
             ("Tests with equal numbers of callbacks", self.equal),
-            ("Tests with more callbacks in the new frontend", _tests(self.more)),
-            ("Tests with fewer callbacks in the new frontend", _tests(self.fewer)),
+            *((f"Tests with {title}", _tests(found)) for title, found in self.differences()),
             ("Tests that pass with one frontend and fail with the other", len(self.correctness)),
             ("Tests that only one frontend can run (not compared)", self.one_frontend),
             ("Programs that only one frontend compiles (not compared)", len(self.rejected)),
@@ -388,7 +403,8 @@ class Report:
 
         def show_difference(difference: Difference) -> None:
             write(f"{difference.test}")
-            write(f"    {difference.program}: classic {difference.classic}, new {difference.nextgen}")
+            old, new = difference.outcomes
+            write(f"    {difference.program}: classic {difference.classic} ({old}), new {difference.nextgen} ({new})")
             for label, program in (("classic", difference.classic), ("new", difference.nextgen)):
                 for detail in program.details:
                     write(f"        {label}: {detail}")
@@ -405,11 +421,11 @@ class Report:
             self.rejected,
             lambda entry: write(f"{entry[0]}\n    {entry[1]}: rejected by the {entry[2]} frontend"),
         )
-        section("Programs with MORE callbacks in the new frontend", self.more, show_difference)
-        section("Programs with FEWER callbacks in the new frontend", self.fewer, show_difference)
+        for title, differences in self.differences():
+            section(f"Programs with {title}", differences, show_difference)
         write("\n=== Totals ===")
         for label, value in self.totals():
-            write(f"{label + ':':<60}{value:>8}")
+            write(f"{label + ':':<82}{value:>8}")
 
     def markdown(self, limit: int | None = None) -> str:
         """The report as tables for the summary of a GitHub job."""
@@ -428,12 +444,18 @@ class Report:
         table("Tests that pass with one frontend and fail with the other", header, self.correctness)
         table("Tests with other differences between the outcomes", header, self.outcomes)
         table("Programs that only one frontend compiles", ["Test", "Program", "Rejected by"], self.rejected)
-        for title, differences in (("More callbacks", self.more), ("Fewer callbacks", self.fewer)):
+        for title, differences in self.differences():
             rows = [
-                [each.test, each.program, each.classic, each.nextgen, "; ".join(each.nextgen.details)]
+                [
+                    each.test,
+                    each.program,
+                    f"{each.classic} ({each.outcomes[0]})",
+                    f"{each.nextgen} ({each.outcomes[1]})",
+                    "; ".join(each.nextgen.details),
+                ]
                 for each in differences
             ]
-            table(f"{title} in the new frontend", ["Test", "Program", "Classic", "New", "Reasons"], rows)
+            table(f"Programs with {title}", ["Test", "Program", "Classic", "New", "Reasons"], rows)
         return "\n".join(lines) + "\n"
 
 
@@ -457,7 +479,9 @@ def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("classic", help="results of the classic frontend")
     parser.add_argument("nextgen", help="results of the new frontend")
-    parser.add_argument("--fail-on-more", action="store_true", help="exit with 1 if a test has more callbacks")
+    parser.add_argument(
+        "--fail-on-more", action="store_true", help="exit with 1 if a test that passes with both has more"
+    )
     parser.add_argument("--markdown", metavar="PATH", help="append the report to a file as Markdown")
     parser.add_argument("--limit", type=int, help="the maximum length of each list (default: no limit)")
     options = parser.parse_args(arguments)
@@ -470,7 +494,7 @@ def main(arguments: list[str] | None = None) -> int:
     if options.markdown:
         with open(options.markdown, "a", encoding="utf-8") as file:
             file.write(report.markdown(options.limit))
-    return 1 if options.fail_on_more and report.more else 0
+    return 1 if options.fail_on_more and any(each.both_pass for each in report.more) else 0
 
 
 if __name__ == "__main__":
