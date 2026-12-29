@@ -14,6 +14,7 @@ Started from `16242854f` (`fix/base`).
 - `9a198d581` Adapt tests to the exits after callbacks and to advisory hints
 - `983639414` Arrays that callbacks receive exist until the program and all views are done with them
 - `27f1d2bfe` A return type hint defines the type of a callback result again, and Python checks the value
+- `05f40ad32` Tests of folded conditions ignore the exit after a callback
 - This report (no code)
 
 ## Rework after maintainer review
@@ -36,6 +37,21 @@ Started from `16242854f` (`fix/base`).
    Lower precision is accepted within floating-point types (`-> np.float32`). Hints of local variables do not apply to
    callback results, unless they are DaCe types. The frontend passes the function and hint on in the documentation of the
    generated callback function (`PythonCodeNode.result_hints`), which `callback.get_trampoline` reads.
+
+**Failures of the first rework.** The explicit exit (item 1) broke 17 tests in `constant_attributes_test.py` and
+`call_analysis_test.py`, which I had not rerun. They count the `ConditionalBlock`s of the simplified SDFG to show that a
+condition was folded, and each callback adds one now. All 17 are structural:
+
+- I compared the SDFGs of these programs with those of `dae6f003e`, the version without explicit exits. The tasklets, maps,
+  loops, states, callbacks and all other conditions are the same. The only additions are the condition on `__exception`
+  with its `ReturnBlock`, and this scalar.
+- `_conditions` ignores conditions that test `__exception` and only return, and checks that there is at most one per
+  callback. `test_halo_exchange` requires that these are the only conditions. A value that is not folded still fails.
+
+The exit does not defeat constant folding in these programs. Two programs with computations around a callback, one of them
+in a loop, also had the same maps, loops and tasklets after `auto_optimize`. This is a small sample. One difference
+remains: if a nested SDFG with a callback is inlined (`function_call_regions` disabled), the return becomes a condition
+around the rest of its body, and the caller has a second check. Its loops stay loops.
 
 ## Target design
 
@@ -81,7 +97,7 @@ Now `ok`: `callback_exception_stops_loop`, `callback_exception_stops_later_write
 `rejected`: a `TypeError` instead of garbage or truncated values. WP7 owns the type of the result container.
 
 No baseline-`ok` probe regressed or has another number of callbacks. `integer_array_assign_duplicates_last_wins` is the
-known data race. `scatter_duplicates_last_wins` (WP10) was `ok` in the last full run, but `wrong` in three repetitions; it
+known data race. `scatter_duplicates_last_wins` (WP10) was `ok` in one of the full runs, but `wrong` in all others; it
 seems to be the same race, and its line did not change. `lowering_core_f4_slice_clamp` (WP10) reads outside of an array and flips between runs, so it is marked
 `flaky`. `r6d.py` no longer crashes (NumPy released uninitialized elements of an array of objects).
 
@@ -99,10 +115,15 @@ seems to be the same race, and its line did not change. `lowering_core_f4_slice_
 
 ## Verification
 
-On `27f1d2bfe`, the last commit with code:
+On `05f40ad32`, the last commit with code or tests:
 
-- Full probe suite, `--compare baseline.jsonl -j 2 --timeout 150`: 497 probes, 10 changed, 0 regressed, all callback
+- Full `nextgen` directory (without `differential`): 1358 passed, 2 xfailed, 13 failed. The 13 are exactly those of the
+  base branch (BLAS and mpi4py are missing).
+- Full probe suite, `--compare baseline.jsonl -j 2 --timeout 150`: 497 probes, 9 changed, 0 regressed, all callback
   counts as in the baseline.
+
+On `27f1d2bfe`, which has the same frontend and runtime code:
+
 - The `nextgen` files `wp5_*`, `callback_*`, `iterator`, `rebound_values` and `declared_type`: 295 passed, 2 xfailed, 8
   failed (`test_force_callbacks`, which needs BLAS and also fails on the base commit).
 
@@ -114,7 +135,7 @@ On `983639414`, before the hints changed, and not repeated:
   `test_force_callbacks` cases that need BLAS and also fail on the base commit, so they say nothing about this change.
 - 200 calls with arrays of 8 MB did not increase the peak memory, with views that were dropped and without.
 
-Not run: the complete `nextgen` directory, the complete `tests/numpy`, and GPU or MPI tests.
+Not run: the complete `tests/numpy`, and GPU or MPI tests.
 
 ## Tests
 
@@ -122,6 +143,7 @@ New: `wp5_exceptions_test.py`, `wp5_escaped_arrays_test.py`, `wp5_callback_resul
 
 Changed assertions:
 
+- `constant_attributes_test.py` and `call_analysis_test.py::test_halo_exchange`: see "Failures of the first rework".
 - `callback_autodetect_test.py`: three tests list the new scalar `__exception`; `test_inhibit_state_fusion` counts states
   instead of blocks.
 - `rebound_values_test.py::test_contents_of_arrays` and `callback_settings_test.py::test_exact_callbacks` (renamed from
