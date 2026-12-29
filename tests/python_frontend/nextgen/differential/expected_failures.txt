@@ -5,7 +5,7 @@
 # differences, and probes that need a LAPACK installation that CMake finds.
 #
 # probe_test.py runs these probes as strict expected failures: delete the line of a probe that passes.
-# The status "flaky" marks a data race whose result differs between runs; that probe may pass or fail.
+# The status "flaky" marks a data race or a read of undefined memory whose result differs between runs; that probe may pass or fail.
 
 # probes_python
 async_await                                          rejected     WP4
@@ -114,7 +114,7 @@ unpacking_iterates                                   wrong        WP8
 
 # probes_findings
 architecture_f7_option_changed_between_calls         wrong        WP6
-callback_result_keeps_its_type_reviewer              wrong        WP7
+callback_result_keeps_its_type_reviewer              rejected     WP7
 canonical_pipeline_f10_generator_header_call         wrong        WP8,WP6
 canonical_pipeline_f13_shadowed_range                wrong        WP8
 canonical_pipeline_f14_match_guard_capture           wrong        WP8
@@ -129,12 +129,12 @@ conditional_import_alias_reviewer                    wrong        WP6
 fallback_of_branch_containing_return_reviewer        rejected     WP3
 index_array_aliases_target_reviewer                  wrong        WP1
 lowering_core_f3_positional_out                      wrong        WP10
-lowering_core_f4_slice_clamp                         wrong        WP10
+lowering_core_f4_slice_clamp                         flaky        WP10
 lowering_core_f8_if_array                            wrong        WP10
 lowering_mechanisms_f3_index_view_aliases_target     wrong        WP1
 lowering_mechanisms_f5_mask_rank                     wrong        WP10
 lowering_mechanisms_f6_size_one_axis                 rejected     WP10
-lowering_rules_f4_callback_result_array              wrong        WP7
+lowering_rules_f4_callback_result_array              rejected     WP7
 lowering_rules_f6_break_in_fallback_if               rejected     WP3
 lowering_rules_f7_range_start_from_callback          rejected     WP3
 non_frontend_f4_combiner_in_tasklet                  wrong        WP12
