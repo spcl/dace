@@ -82,7 +82,8 @@ The ``:=`` operator (Named Expression) is parsed as an assignment statement.
 The DaCe Python-Frontend supports all Python delimiters. Sets and dictionaries, and lists that change, are callbacks.
 A list changes if the program assigns or deletes its items, calls one of its methods (except ``index``, ``count`` and
 ``copy``), or passes it to a function that may do so. All names of such a list refer to one Python object, as in Python.
-This includes lists that are arguments: The caller sees their changes, whereas other list arguments become arrays.
+This includes lists that are arguments: The caller sees their changes, whereas other list arguments become arrays if all
+of their elements are numbers of one type. Arguments that are other lists or tuples are Python objects.
 
 6 Expressions
 -------------
@@ -113,7 +114,8 @@ Some binary operations are handled differently, as described in the sections bel
 
 - Attribute references: Supported for a subset of the DaCe and NumPy modules
 - Subscripts: Supported on DaCe/NumPy arrays, lists, and tuples
-- Slicing: Supported on DaCe/NumPy arrays, lists, and tuples. An object that a callback returns needs a type annotation
+- Slicing: Supported on DaCe/NumPy arrays, lists, and tuples. Slices of an object that a callback returns are callbacks as well,
+  unless the object has a type annotation
 - Calls: Supported for other DaCe programs, Python functions whose source code is available, and a subset of the
   functions and methods from the DaCe and NumPy modules. Other calls are callbacks
 

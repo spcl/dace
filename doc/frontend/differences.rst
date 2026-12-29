@@ -153,8 +153,11 @@ What still differs from Python
 
 - A result that is a number is returned as an array with one element. If a program does not return the same type and
   shape on every path, for example because one path returns None or the size is only known while the program runs
-  (``return b[b > 0]``), it returns a Python object, which needs a callback. A number is then a Python number. In a
+  (``return b[b > 0]``), it returns a Python object, which needs a callback. A number is then not an array. In a
   tuple, this applies to each element separately.
+- Callbacks receive NumPy scalars where Python has them, such as elements of arrays. They receive Python numbers if the
+  frontend does not know the type: for arguments of the program, results of other DaCe programs, and variables that had
+  both kinds of values (``s = 0.0``, and ``s += a[i]`` in a loop).
 - If the program has a type hint for its return value, every value must fit it. Numbers are only converted if they keep
   their value, except for the precision of floating-point numbers. Otherwise, there is a ``DaceUsageError`` when the
   program is parsed, or a ``TypeError`` when it runs. Python ignores such hints.
