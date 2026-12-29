@@ -336,11 +336,6 @@ class ProgramContext(Observed):
         #: becomes ``LOG_append``). Callbacks need them to run statements that contain these names.
         self.callback_callables: dict[str, Any] = {}
 
-        #: Containers with the result of a call whose type is unknown. The user can declare the type, so some uses raise
-        #: an error instead of creating a callback (see
-        #: :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.opaque_values`).
-        self.untyped_call_results: set[str] = set()
-
         #: The types of containers with Python objects, as far as they are known: a class, or a type hint.
         self.object_types: dict[str, Any] = {}
 

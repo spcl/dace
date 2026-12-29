@@ -574,9 +574,6 @@ def _replace_container(
         context.bind(name, inferred_container)
     else:
         _add_result(name, result, statement, state)
-        if descriptor is not None:
-            # The program did not depend on the type of the result, so that other callbacks can use it like any object
-            context.untyped_call_results.discard(context.container_of(name))
 
 
 def _create_modified_lists(
@@ -630,11 +627,7 @@ def _add_result(
         descriptor = data.Scalar(dtypes.pyobject())
     container = state.context.add_container(name, descriptor)
     state.context.bind(name, container)
-    # Only the result of a call can be typed by the user, through an annotation or a return type hint
     if not is_typed and _callee_name(statement) is not None:
-        # The elements of an unpacked result (``a, b = f()``) are objects as well, and lists cannot have a declared type
-        if not name.startswith("__unpack") and not state.context.sequences.is_list(name):
-            state.context.untyped_call_results.add(container)
         _record_object_type(container, statement, state)
 
 

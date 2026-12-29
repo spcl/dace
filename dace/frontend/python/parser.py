@@ -5,6 +5,7 @@ import ast
 import copy
 import functools
 import inspect
+import numbers
 import os
 import sys
 import threading
@@ -13,6 +14,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, ForwardRef, Union, get_args, get_origin
 
+import numpy
 import sympy
 
 from dace import data, dtypes, hooks, symbolic
@@ -108,6 +110,18 @@ def _is_compiletime_callable(val: Any) -> bool:
     program may well mean to take one as data.
     """
     return inspect.isfunction(val) or inspect.ismethod(val)
+
+
+def _is_list_of_numbers(value: Any) -> bool:
+    """Whether an argument is a (nested) list whose elements have one type of number, which an array can store."""
+    types, pending = set(), [value]
+    while pending:
+        each = pending.pop()
+        if isinstance(each, list):
+            pending.extend(each)
+        else:
+            types.add(type(each))
+    return len(types) <= 1 and all(issubclass(each, (numbers.Number, numpy.bool_)) for each in types)
 
 
 def _get_cell_contents_or_none(cell):
@@ -866,7 +880,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             """
             try:
                 return create_datadescriptor(val)
-            except TypeError:
+            except (TypeError, ValueError, KeyError):  # NumPy cannot store the elements of the last two kinds
                 if key in annotated_argtypes:
                     return annotated_argtypes[key]
                 if Config.get_bool("frontend", "use_nextgen"):
@@ -1184,26 +1198,28 @@ class DaceProgram(pycommon.SDFGConvertible):
             self._modified_parameters = OwnershipAnalysis().modified_parameters(self.f)
         return self._modified_parameters
 
-    def _describe_argument(self, name: str, value: Any) -> Data:
+    def _describe_argument(self, name: str, value: Any, is_given: bool = True) -> Data:
         """
         Creates a data descriptor for an argument. If its type is unknown to DaCe, the argument becomes a Python object
         that only callbacks can use, with a warning.
 
         :param name: The name of the parameter.
         :param value: The argument, or the type hint of the parameter.
+        :param is_given: False if the value is the default of the parameter, which is part of the program.
         :return: The data descriptor.
         """
         try:
-            if isinstance(value, list) and name in self._modified_lists():
-                raise TypeError("A list that the program modifies cannot be an array")
+            if Config.get_bool("frontend", "use_nextgen") and isinstance(value, (list, tuple)):
+                if not _is_list_of_numbers(value) or name in self._modified_lists():
+                    raise TypeError("Tuples and lists of objects, or that the program modifies, cannot be arrays")
             descriptor = create_datadescriptor(value)
             is_declared = isinstance(value, (Data, dtypes.typeclass))
             if is_declared or descriptor is None or not isinstance(descriptor.dtype, dtypes.pyobject):
                 return descriptor
-        except TypeError:
+        except (TypeError, ValueError, OverflowError, KeyError):
             if not Config.get_bool("frontend", "use_nextgen"):
                 raise
-        if name not in self._object_arguments:
+        if is_given and name not in self._object_arguments:
             self._object_arguments.add(name)
             type_name = value.__name__ if isinstance(value, type) else type(value).__name__
             warnings.warn(
@@ -1384,7 +1400,7 @@ class DaceProgram(pycommon.SDFGConvertible):
                     continue  # Skip argument
 
                 # Set type
-                types[aname] = self._describe_argument(aname, curarg)
+                types[aname] = self._describe_argument(aname, curarg, curarg is not sig_arg.default)
                 if is_optional is True and isinstance(types[aname], data.Array):
                     types[aname].optional = True
 
