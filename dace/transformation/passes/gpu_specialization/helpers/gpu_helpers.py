@@ -1,11 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Shared utilities of the GPU-specialization passes."""
 
-from enum import Flag
-from functools import reduce
-from operator import or_
-
-import networkx as nx
 from ordered_set import OrderedSet
 
 from dace import data, dtypes
@@ -59,21 +54,6 @@ def is_inside_gpu_device_kernel(sub_sdfg: SDFG) -> bool:
     return is_in_scope(
         sub_sdfg.parent_sdfg, sub_sdfg.parent, sub_sdfg.parent_nsdfg_node, [dtypes.ScheduleType.GPU_Device]
     )
-
-
-def in_scope_of(state: SDFGState, node: nodes.Node, schedules) -> bool:
-    """Whether ``node`` is, or is enclosed by, a map with one of ``schedules``, across nested SDFGs."""
-    if isinstance(node, nodes.MapEntry) and node.map.schedule in schedules:
-        return True
-    return is_in_scope(state.sdfg, state, node, schedules)
-
-
-def weakly_connected_node_sets(graph) -> list[OrderedSet]:
-    """Weakly connected components of ``graph``, in node order."""
-
-    order = {node: index for index, node in enumerate(graph.nodes())}
-    components = [sorted(c, key=order.__getitem__) for c in nx.weakly_connected_components(graph.nx)]
-    return [OrderedSet(c) for c in sorted(components, key=lambda c: order[c[0]])]
 
 
 def is_gpu_copy_or_fill_libnode(node, sdfg: SDFG, state: SDFGState) -> bool:
@@ -171,66 +151,6 @@ def persisted_stream_assignments(sdfg: SDFG) -> dict[nodes.Node, int]:
         for n, _ in sdfg.all_nodes_recursive()
         if isinstance(n, nodes.Node) and n.gpu_stream_id is not None
     }
-
-
-class NodeKind(Flag):
-    """Where a node, state or control-flow block computes.
-
-    :class:`AutoGPUStreamScheduler` needs a sync only where host work follows GPU work, so it classifies every root
-    block. :func:`fold_kinds` combines the kinds of a block's parts: ``NEUTRAL`` parts are ignored, ``GPU`` with
-    ``CPU`` gives ``MIXED``.
-    """
-
-    #: Computes nothing itself (an access node, a scope exit, break / continue / return): it takes the kind of what
-    #: surrounds it, so it never forces a sync
-    NEUTRAL = 0
-    #: Issues GPU work: a kernel, a GPU copy or fill, or a library node on GPU arrays. Host work after it must wait for
-    #: its stream
-    GPU = 1
-    #: Runs on the host only
-    CPU = 2
-    #: Holds both GPU and host work. :class:`SplitStateByGPUClass` splits such states into single-kind ones; a root
-    #: block still ``MIXED`` after it waits inside itself, by the per-state rule
-    MIXED = GPU | CPU
-
-
-def fold_kinds(kinds) -> NodeKind:
-    """The one non-neutral kind of ``kinds``, ``MIXED`` if there are two, else ``NEUTRAL``."""
-    return reduce(or_, kinds, NodeKind.NEUTRAL)
-
-
-def classify_node(node, sdfg: SDFG, state: SDFGState) -> NodeKind:
-    """Where a top-level node computes; host scopes and nested SDFGs fold over their contents."""
-    if isinstance(node, (nodes.AccessNode, nodes.MapExit, nodes.ConsumeExit)):
-        return NodeKind.NEUTRAL
-    if isinstance(node, (nodes.Tasklet, nodes.LibraryNode)):
-        on_gpu = is_devicelevel_gpu(sdfg, state, node) or is_gpu_stream_consumer(node, sdfg, state)
-        return NodeKind.GPU if on_gpu else NodeKind.CPU
-    if isinstance(node, (nodes.MapEntry, nodes.ConsumeEntry)):
-        scope_descriptor = node.map if isinstance(node, nodes.MapEntry) else node.consume
-        if scope_descriptor.schedule in dtypes.GPU_KERNEL_SCHEDULES:
-            return NodeKind.GPU
-        # Direct children only: a nested scope folds over its own body
-        return fold_kinds(classify_node(child, sdfg, state) for child in state.scope_children()[node])
-    if isinstance(node, nodes.NestedSDFG):
-        if is_inside_gpu_device_kernel(node.sdfg):
-            return NodeKind.GPU
-        return classify_sdfg(node.sdfg)
-    raise NotImplementedError(
-        f"Cannot schedule GPU kernels and streams: unknown node type {type(node).__name__} ({node})"
-    )
-
-
-def classify_state_top_level(state: SDFGState) -> NodeKind:
-    """Where ``state`` computes, folded over its top-level nodes (each scope folds over its own body)."""
-    sdfg = state.sdfg
-    return fold_kinds(classify_node(n, sdfg, state) for n in state.nodes())
-
-
-def classify_sdfg(sdfg: SDFG) -> NodeKind:
-    """Where ``sdfg`` computes, folded over all its states."""
-    # Control-flow code (loop and branch conditions) runs on the host but counts as neutral
-    return fold_kinds(classify_state_top_level(state) for state in sdfg.states())
 
 
 #: What the C++ code of a tasklet calls to make the blocks of a grid, or the threads of a block, wait for each other
