@@ -588,8 +588,16 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
                     gcode.label + "_gmap", {gcode.label + "__gmapi": "0:1"}, schedule=dtypes.ScheduleType.GPU_Device
                 )
                 # Store in/out edges in lists so that they don't get corrupted when they are removed from the graph.
-                in_edges = list(state.in_edges(gcode))
-                out_edges = list(state.out_edges(gcode))
+                in_edges = [e for e in state.in_edges(gcode) if not e.data.is_empty()]
+                out_edges = [e for e in state.out_edges(gcode) if not e.data.is_empty()]
+                # Edges without data only order the tasklet, and then its map
+                for e in [e for e in state.all_edges(gcode) if e.data.is_empty()]:
+                    state.remove_edge(e)
+                    if e.dst is gcode:
+                        state.add_nedge(e.src, me, e.data)
+                    else:
+                        state.add_nedge(gcode, mx, dc(e.data))
+                        state.add_nedge(mx, e.dst, e.data)
                 me.in_connectors = {("IN_" + e.dst_conn): None for e in in_edges}
                 me.out_connectors = {("OUT_" + e.dst_conn): None for e in in_edges}
                 mx.in_connectors = {("IN_" + e.src_conn): None for e in out_edges}
