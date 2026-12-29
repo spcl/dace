@@ -10,11 +10,9 @@ from dace.sdfg.state import ControlFlowRegion
 from dace.symbolic import pystr_to_symbolic
 from dace.transformation.interstate.loop_unroll import LoopUnroll
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 @make_properties
-@explicit_cf_compatible
 class LoopPeeling(LoopUnroll):
     """
     Splits the first `count` iterations of loop into multiple, separate control flow regions (one per iteration).
