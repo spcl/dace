@@ -4,13 +4,12 @@ Finds out which scalars of a program are NumPy scalars in Python, and not Python
 
 A container has the same type for both, but the interpreter sees the difference: ``A[0]`` has methods such as ``item``,
 and ``float(A[0])`` does not. Callbacks convert the scalars that this module finds. All others stay Python numbers. This
-includes those that are not known, such as arguments, and variables with both kinds of values.
+includes those that are not known, such as arguments, and variables that had both kinds of values (``x = 0``, and
+``x += A[i]`` in a loop that may not run).
 """
 
 import ast
 import builtins
-from collections.abc import Iterable
-from typing import Any
 
 import numpy
 
@@ -22,101 +21,81 @@ _PYTHON_RESULTS = frozenset(
     "allclose array2string array_equal array_equiv array_repr array_str can_cast isscalar iscomplexobj isrealobj "
     "may_share_memory ndim shape shares_memory size".split()
 )
-#: Built-in functions that return one of their arguments, or apply an operator to them
-_OPERATOR_FUNCTIONS = (abs, max, min, pow, sum)
+#: Built-in functions that apply an operator to their arguments
+_OPERATOR_FUNCTIONS = (abs, pow, sum)
 
 
-def scalar_type(name: str, state: LoweringState) -> str | None:
+def record_assignment(name: str, is_numpy: bool, state: LoweringState) -> None:
     """
-    Returns the name of the type in ``numpy`` that the value of a name has in Python, or None if the name does not refer
-    to a scalar, or if it may be a Python number.
+    Records that the program assigned a value to a name.
+
+    :param is_numpy: The result of :func:`is_numpy_scalar` for the value, before the assignment.
     """
-    binding = state.context.resolve(name)
-    descriptor = state.context.containers[binding.container] if binding is not None and binding.container else None
-    if not isinstance(descriptor, data.Scalar) or type(descriptor.dtype) is not dtypes.typeclass:
+    binding, scalars = state.context.bindings.get(name), state.context.numpy_scalars
+    if binding is not None and binding.kind == "container":
+        # Arguments already have a value
+        is_new = state.context.containers[binding.container].transient
+        scalars[binding.container] = is_numpy and scalars.get(binding.container, is_new)
+
+
+def scalar_type(container: str, state: LoweringState) -> str | None:
+    """
+    Returns the name of the type in ``numpy`` that the value of a container has in Python, or None if it is not a scalar,
+    or may be a Python number.
+    """
+    descriptor = state.context.containers[container]
+    if not isinstance(descriptor, data.Scalar) or not state.context.numpy_scalars.get(container):
         return None
-    if not isinstance(descriptor.dtype.type, type) or not issubclass(descriptor.dtype.type, numpy.generic):
-        return None
-    if descriptor.dtype.type.__module__ != "numpy" or _name(name, state, ()) is not True:
-        return None
+    if type(descriptor.dtype) is not dtypes.typeclass or getattr(descriptor.dtype.type, "__module__", "") != "numpy":
+        return None  # For example, vectors
     return "bool_" if descriptor.dtype == dtypes.bool_ else descriptor.dtype.type.__name__
 
 
-def containers_in(containers: Iterable[str], state: LoweringState) -> set[str]:
-    """The containers that the names of the current function refer to if their values are NumPy scalars."""
-    bindings = state.context.bindings.items()
-    given = {name for name, binding in bindings if binding.kind == "container" and binding.container in containers}
-    return {state.context.bindings[name].container for name in given if scalar_type(name, state) is not None}
-
-
-# The following functions return True for NumPy scalars, False for Python numbers and unknown values, and None for names
-# whose definition depends on themselves (``x = x * 2``), which have the type that the other definitions define
-
-
-def _name(name: str, state: LoweringState, active: tuple[str, ...]) -> bool | None:
-    if name in active:
-        return None
-    context = state.context
-    definitions = context.name_facts.definitions.get(name)
-    if not definitions:  # For example, a parameter of an inlined function
-        binding = context.resolve(name)
+def is_numpy_scalar(value: ast.expr, state: LoweringState) -> bool:
+    """Whether a flat expression with the type of a scalar is known to be a NumPy scalar in Python."""
+    if isinstance(value, ast.Constant):
+        return isinstance(value.value, numpy.generic)
+    if isinstance(value, ast.Name):
+        binding = state.context.resolve(value.id)
         if binding is None:
-            return isinstance(context.globals.get(name), numpy.generic)
-        return binding.container in context.numpy_scalars
-    kinds = {
-        False if each.value is None else _expression(each.value, state, (*active, name)) for each in definitions
-    }
-    return False if False in kinds else True if True in kinds else None
-
-
-def _expression(node: ast.expr, state: LoweringState, active: tuple[str, ...]) -> bool | None:
-    if isinstance(node, ast.Constant):
-        return isinstance(node.value, numpy.generic)
-    if isinstance(node, ast.Name):
-        return _name(node.id, state, active)
-    if isinstance(node, ast.UnaryOp):
-        return False if isinstance(node.op, ast.Not) else _expression(node.operand, state, active)
-    if isinstance(node, ast.BinOp):
-        return _operation((node.left, node.right), state, active)
-    if isinstance(node, ast.Compare):
-        if any(isinstance(each, (ast.Is, ast.IsNot, ast.In, ast.NotIn)) for each in node.ops):
+            return isinstance(state.context.globals.get(value.id), numpy.generic)
+        if binding.kind == "constant":
+            return isinstance(state.context.constant_values[value.id], numpy.generic)
+        return state.context.numpy_scalars.get(binding.container, False)
+    if isinstance(value, ast.UnaryOp):
+        return not isinstance(value.op, ast.Not) and is_numpy_scalar(value.operand, state)
+    if isinstance(value, ast.BinOp):  # The result of an operation on a NumPy scalar and a number is a NumPy scalar
+        return is_numpy_scalar(value.left, state) or is_numpy_scalar(value.right, state)
+    if isinstance(value, ast.Compare):
+        if any(isinstance(each, (ast.Is, ast.IsNot, ast.In, ast.NotIn)) for each in value.ops):
             return False
-        return _operation((node.left, *node.comparators), state, active)
-    if isinstance(node, ast.Subscript):
-        return _is_array(node.value, state)
-    if isinstance(node, ast.Call):
-        return _call(node, state, active)
-    return False
+        return any(is_numpy_scalar(each, state) for each in (value.left, *value.comparators))
+    if isinstance(value, ast.Subscript):
+        return _is_array(value.value, state)
+    return isinstance(value, ast.Call) and _returns_numpy_scalar(value, state)
 
 
-def _operation(operands: tuple[ast.expr, ...], state: LoweringState, active: tuple[str, ...]) -> bool | None:
-    """An operation on a NumPy scalar and any other number returns a NumPy scalar."""
-    kinds = {_expression(each, state, active) for each in operands}
-    return True if True in kinds else None if None in kinds else False
-
-
-def _call(node: ast.Call, state: LoweringState, active: tuple[str, ...]) -> bool | None:
-    function = node.func
+def _returns_numpy_scalar(call: ast.Call, state: LoweringState) -> bool:
+    function = call.func
     if isinstance(function, ast.Attribute) and function.attr not in ("item", "tolist"):
-        if _is_array(function.value, state) or _expression(function.value, state, active):
+        if _is_array(function.value, state) or is_numpy_scalar(function.value, state):
             return True
     name, callee = state.inference.calls.resolve_callee(function)
     if callee is None and isinstance(function, ast.Name) and state.context.resolve(function.id) is None:
         callee = vars(builtins).get(function.id)
-    return _result(name, callee, node, state, active)
-
-
-def _result(name: str, callee: Any, node: ast.Call, state: LoweringState, active: tuple[str, ...]) -> bool | None:
     if isinstance(callee, (numpy.ufunc, dtypes.typeclass)):
         return True
     if isinstance(callee, type):
         return issubclass(callee, numpy.generic)
     if any(callee is each for each in _OPERATOR_FUNCTIONS):
-        return any(_is_array(each, state) for each in node.args) or _operation(tuple(node.args), state, active)
+        return any(_is_array(each, state) or is_numpy_scalar(each, state) for each in call.args)
+    if callee is min or callee is max:
+        operands = [_is_array(each, state) or is_numpy_scalar(each, state) for each in call.args]
+        return bool(operands) and all(operands)
     if callee is round:  # Without a number of digits, the result is an ``int``
-        return len(node.args) == 2 and _expression(node.args[0], state, active)
-    module, _, function = name.partition(".")
-    return module == "numpy" and function not in _PYTHON_RESULTS
+        return len(call.args) == 2 and is_numpy_scalar(call.args[0], state)
+    module, _, attribute = name.partition(".")
+    return module == "numpy" and attribute not in _PYTHON_RESULTS
 
 
 def _is_array(node: ast.expr, state: LoweringState) -> bool:

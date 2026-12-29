@@ -183,6 +183,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         previous = node
     for name in node.outputs:
         state.context.record_value(node.names[name])
+        state.context.numpy_scalars[node.names[name]] = False
     if accesses:
         state.context.callback_accesses.append((previous, accesses))
     for container, receiver in received.items():
@@ -818,7 +819,7 @@ class _CallbackInputs:
                 self.values[name] = ast.Name(id=existing, ctx=ast.Load())
                 return
         self.containers[name] = container
-        scalar_type = numpy_scalars.scalar_type(name, self.state)
+        scalar_type = numpy_scalars.scalar_type(container, self.state)
         if scalar_type is not None:
             self.numpy_scalars[name] = scalar_type
 
@@ -875,6 +876,8 @@ class _CallbackInputs:
         value = _global_value(name, self.state)
         if isinstance(value, symbolic.symbol):
             self.symbols[name] = str(value)
+        elif isinstance(value, slice):
+            self._add_value(name, value)
         elif value is not None:
             constant = _constant_reference(value, self.state, name)
             if constant != name:
@@ -890,11 +893,14 @@ class _CallbackInputs:
 
     def _add_value(self, name: str, value: Any) -> None:
         """Adds a name that refers to a compile-time value, which can be an expression."""
-        from dace.frontend.python.nextgen.semantics.inferred import is_literal_constant  # Avoid import loop
+        from dace.frontend.python.nextgen.semantics.inferred import (  # Avoid import loop
+            is_literal_constant,
+            is_symbolic_slice,
+        )
 
         if symbolic.issymbolic(value):
             value = astutils.symbolic_ast(value)  # The callback receives the values of the symbols
-        elif isinstance(value, slice) and any(map(symbolic.issymbolic, (value.start, value.stop, value.step))):
+        elif is_symbolic_slice(value):
             function = ast.Name(id=_constant_reference(slice, self.state), ctx=ast.Load())
             parts = [astutils.symbolic_ast(each) for each in (value.start, value.stop, value.step)]
             value = ast.Call(func=function, args=parts, keywords=[])

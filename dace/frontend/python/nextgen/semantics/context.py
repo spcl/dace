@@ -22,7 +22,7 @@ from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import SDFGClosure
 from dace.frontend.python.nextgen import provenance
-from dace.frontend.python.nextgen.canonical.name_flow import Definition, DefinitionSummary, name_flow, summarize_definitions
+from dace.frontend.python.nextgen.canonical.name_flow import DefinitionSummary, name_flow, summarize_definitions
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
@@ -152,7 +152,6 @@ class NameFacts:
     :param reassigned: Names that several statements assign, or one whose value the frontend cannot see.
     :param annotations: The annotations of names (``x: float = 0``). A name with several annotations has the first one.
     :param reads: The blocks in which the function reads each name that it assigns.
-    :param definitions: The definitions of each name, in the order of the program.
     :param foldable: Names whose compile-time value may be used in place of their scalar container (see
         :func:`_foldable_names`).
     """
@@ -164,7 +163,6 @@ class NameFacts:
     foldable: frozenset[str] = frozenset()
     annotations: Mapping[str, ast.expr] = field(default_factory=dict)
     reads: Mapping[str, list[tuple[int, ...]]] = field(default_factory=dict)
-    definitions: Mapping[str, list[Definition]] = field(default_factory=dict)
 
     def is_read_outside(self, name: str, statement: ast.stmt) -> bool:
         """
@@ -198,7 +196,6 @@ def name_facts(body: list[ast.stmt] | None) -> NameFacts:
         frozenset(_foldable_names(summary)),
         {name: annotations[0] for name, annotations in summary.annotations.items()},
         {name: summary.reads.get(name, []) for name in summary.definitions},
-        summary.definitions,
     )
 
 
@@ -345,9 +342,9 @@ class ProgramContext(Observed):
         #: Arrays with the contents of Python lists, whose elements are Python numbers.
         self.number_lists: set[str] = set()
 
-        #: The arguments of inlined functions that are NumPy scalars (see
+        #: Whether all values that the program assigned to a scalar so far are NumPy scalars in Python (see
         #: :mod:`~dace.frontend.python.nextgen.lowering.mechanisms.numpy_scalars`).
-        self.numpy_scalars: set[str] = set()
+        self.numpy_scalars: dict[str, bool] = {}
 
         #: The meaning of each name in the program.
         self.bindings: dict[str, Binding] = {}

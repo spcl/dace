@@ -45,7 +45,7 @@ from dace.frontend.python.nextgen.common import (
 )
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
-from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, kept_arrays, numpy_scalars, overlap, streams
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, kept_arrays, overlap, streams
 from dace.frontend.python.nextgen.lowering.registry import (
     LoweringState,
     RecordedCall,
@@ -61,6 +61,7 @@ from dace.frontend.python.nextgen.lowering.rules.returns import (
     returns_in,
 )
 from dace.frontend.python.nextgen.provenance import EXPRESSION_SOURCE_ATTRIBUTE
+from dace.frontend.python.nextgen.semantics.inferred import is_symbolic_slice
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.frontend.python.return_hints import ReturnHint
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -337,7 +338,6 @@ def _inline_body(
     scope = tn.FunctionCallScope(
         call=tn.FrontendFunctionCall(callee_name=callee.name, arguments=argument_labels), children=[]
     )
-    state.context.numpy_scalars |= numpy_scalars.containers_in(parameter_bindings.values(), state)
     with state.context.inline_scope(
         callee.f,
         parameter_bindings,
@@ -659,6 +659,10 @@ def _map_arguments(
             specialization.append((parameter, type(inferred.value).__name__, repr(inferred.value)))
         elif inferred.kind == "static":
             constants = state.inference.sequence_constants(inferred.value)
+            if any(map(is_symbolic_slice, constants)):
+                raise state.context.unsupported(
+                    f'Slice object in an argument of "{callee.name}"', argument, "inline-fallback:arguments"
+                )
             callee_globals[parameter] = tuple(constants) if inferred.value.kind == "tuple" else constants
             specialization.append((parameter, "static", repr(callee_globals[parameter])))
         else:
