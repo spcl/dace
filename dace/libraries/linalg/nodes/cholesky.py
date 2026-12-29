@@ -139,20 +139,6 @@ class Cholesky(dace.sdfg.nodes.LibraryNode):
         )
         self.lower = lower
 
-    def expand(self, state_or_sdfg, state_or_impl=None, **kwargs) -> str:
-        # Picks cuSolverDn for a GPU-resident matrix
-        state = state_or_impl if isinstance(state_or_sdfg, dace.SDFG) else state_or_sdfg
-        if self.implementation is None:
-            in_edges = list(state.in_edges_by_connector(self, "_a"))
-            if in_edges:
-                outer = state.memlet_path(in_edges[0])[0].src
-                if (
-                    isinstance(outer, dace.sdfg.nodes.AccessNode)
-                    and state.sdfg.arrays[outer.data].storage == dtypes.StorageType.GPU_Global
-                ):
-                    self.implementation = "cuSolverDn"
-        return super().expand(state_or_sdfg, state_or_impl, **kwargs)
-
     def validate(self, sdfg, state):
         """
         :return: A two-tuple of the input and output descriptors

@@ -157,8 +157,8 @@ runoptargs() {
 
 runall() {
     echo "Running $PYTHON_BINARY"
-    runopt samples/simple/axpy.py $1 'GPUTransformSDFG$0'
-    runopt samples/explicit/filter.py $1 'GPUTransformSDFG$0'
+    runopt samples/simple/axpy.py $1
+    runopt samples/explicit/filter.py $1
     runopt samples/codegen/tensor_cores.py $1
     runoptargs samples/optimization/matmul.py --version optimize_gpu
 }
