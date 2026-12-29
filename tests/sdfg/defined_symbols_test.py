@@ -51,12 +51,12 @@ def test_defined_symbols_types_every_assignment_as_before():
 
 
 def test_defined_symbols_builds_no_type_environment_per_edge():
-    """``new_symbols(sdfg, ...)`` copies the symbols and every array's dtype per assigning edge:
+    """``inferred_symbols(sdfg, ...)`` copies the symbols and every array's dtype per assigning edge:
     2.4 s per call on warpx_field_gather, once per LoopToMap lift that nests a body."""
     sdfg = assigning_sdfg()
     state = next(s for s in sdfg.states() if s.label == "last")
     with mock.patch.object(
-        InterstateEdge, "new_symbols", autospec=True, side_effect=InterstateEdge.new_symbols
+        InterstateEdge, "inferred_symbols", autospec=True, side_effect=InterstateEdge.inferred_symbols
     ) as new_symbols:
         state.defined_symbols()
     assert new_symbols.called

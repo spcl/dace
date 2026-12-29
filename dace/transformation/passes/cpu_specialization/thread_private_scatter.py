@@ -132,7 +132,7 @@ def retype_nested(node: nodes.NestedSDFG, conn: str, private, desc, rows: tuple[
     inner.arrays[conn] = inner_desc
     for symbol in rows:
         if symbol not in inner.symbols:
-            inner.add_symbol(symbol, private.shape[0].dtype if symbolic.issymbolic(private.shape[0]) else dtypes.int64)
+            inner.add_symbol(symbol, inner.parent_sdfg.symbols[symbol])
         node.symbol_mapping[symbol] = symbol
     lo, count = (symbolic.pystr_to_symbolic(r) for r in rows)
     for state in inner.states():

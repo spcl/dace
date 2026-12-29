@@ -91,13 +91,13 @@ def test_symbolic_array_strides_with_int_floor_infer_shape():
 
     callee = dace.SDFG("callee")
     for sym in (batch, heads, span):
-        callee.add_symbol(str(sym), sym.dtype)
+        callee.add_symbol(sym)
     callee.add_array("x", [batch, heads, span], dace.float64)
     callee.add_array("out", [batch, heads, span, span], dace.float64)
 
     caller = dace.SDFG("caller")
     for sym in (batch, heads, seq_len, blk_len):
-        caller.add_symbol(str(sym), sym.dtype)
+        caller.add_symbol(sym)
     chunks = dace.symbolic.py_floor(seq_len, blk_len) + 1
     caller.add_array("x_in", [batch, heads, chunks], dace.float64)
     caller.add_array("out_in", [batch, heads, chunks, chunks], dace.float64)

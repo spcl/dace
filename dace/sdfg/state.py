@@ -21,7 +21,6 @@ from typing import (
     Literal,
     Optional,
     Union,
-    cast,
     overload,
 )
 
@@ -867,7 +866,7 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
         environment = {**defined_syms, **array_types}
         for edge in sdfg.all_interstate_edges():
             if edge.data.assignments:
-                defined = {k: v for k, v in edge.data.new_symbols(None, environment).items() if v is not None}
+                defined = {k: v for k, v in edge.data.inferred_symbols(None, environment).items() if v is not None}
                 defined_syms.update(defined)
                 environment.update((k, array_types.get(k, v)) for k, v in defined.items())
             if isinstance(edge.dst, AbstractControlFlowRegion):
@@ -3209,7 +3208,7 @@ def apply_edges_leading_to(
         edges = graph.edges()
     edges = list(edges)
     for e in edges:
-        update = e.data.new_symbols(sdfg, symbols)
+        update = e.data.inferred_symbols(sdfg, symbols)
         symbols.update(update)
         updates.append(update)
     # The walk runs from the block backwards, so an assignment that reads a symbol an earlier edge
@@ -3218,7 +3217,9 @@ def apply_edges_leading_to(
     if any(v is None for update in updates for v in update.values()):
         for e in reversed(edges):
             retyped = {
-                k: v for k, v in e.data.new_symbols(sdfg, symbols).items() if v is not None and symbols.get(k) is None
+                k: v
+                for k, v in e.data.inferred_symbols(sdfg, symbols).items()
+                if v is not None and symbols.get(k) is None
             }
             symbols.update(retyped)
             updates.append(retyped)
@@ -3260,7 +3261,7 @@ def apply_shared_walk(
             resolved.update(update)
     symbols.update(resolved)
     for edge in reversed(chain):
-        for name, dtype in edge.data.new_symbols(graph.sdfg, symbols).items():
+        for name, dtype in edge.data.inferred_symbols(graph.sdfg, symbols).items():
             if resolved.get(name) is None:
                 resolved[name] = symbols[name] = dtype
     region_updates[(graph, block)] = [resolved]
@@ -3309,6 +3310,9 @@ def symbols_entering(
         else:
             apply_shared_walk(graph, block, symbols, region_updates)
 
+    for name, dtype in symbols.items():
+        if dtype is None:
+            symbols[name] = symbolic.DEFAULT_SYMBOL_TYPE
     return symbols
 
 
@@ -3421,7 +3425,7 @@ class SymbolResolver:
             return self.facts_in_scope(block, None)
         if not isinstance(block, SDFGState):
             raise TypeError(f"Facts at a node need a state, got {type(block).__name__}")
-        return self.facts_in_scope(block, cast(nd.EntryNode | None, block.scope_dict()[node]))
+        return self.facts_in_scope(block, block.entry_node(node))
 
     def facts_in_scope(self, block: "ControlFlowBlock", entry: nd.EntryNode | None) -> symbolic.Facts:
         """Facts inside the scope of ``entry`` in the state ``block``, or inside ``block`` if ``entry`` is None."""

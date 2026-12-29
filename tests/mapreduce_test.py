@@ -670,6 +670,8 @@ def blocked_row_sums(stride: int, flag: bool = False, tail: bool = False) -> dac
     With ``flag``, every block also stores ``1`` into ``out[stride*N]``, past the tiles; with ``tail``, a tasklet
     beside the block map does (gem's leftover points)."""
     sdfg = dace.SDFG(f"blocked_row_sums_{stride}_{flag}_{tail}")
+    sdfg.add_symbol(N)
+    sdfg.add_symbol(M)
     sdfg.add_array("a", (4 * N, M), dace.float64)
     sdfg.add_array("out", (stride * N + int(flag or tail),), dace.float64)
     sdfg.add_transient("sq", (4, M), dace.float64)

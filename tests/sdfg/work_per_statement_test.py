@@ -26,8 +26,8 @@ def four_vector_statements(a: dace.float64[3], b: dace.float64[3], out: dace.flo
 
 
 def test_statements_over_constant_extents_derive_no_facts():
-    derive = FactsAnalysis.derive_facts
-    with mock.patch.object(FactsAnalysis, "derive_facts", autospec=True, side_effect=derive) as derived:
+    derive = FactsAnalysis.facts_in_scope
+    with mock.patch.object(FactsAnalysis, "facts_in_scope", autospec=True, side_effect=derive) as derived:
         four_vector_statements.to_sdfg(simplify=False)
     assert derived.call_count == 0
 

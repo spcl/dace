@@ -1,4 +1,5 @@
 # Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the PBLAS GEMV library node."""
 
 import numpy as np
@@ -292,7 +293,7 @@ def _make_named_block_sizes_sdfg():
     # signature - the @dace.program frontend normally does this automatically the
     # moment it visits a bare symbol name in an expression.
     for sym in (Px, Py, GK):
-        sdfg.add_symbol(str(sym), sym.dtype)
+        sdfg.add_symbol(sym)
 
     # A's block sizes: one block per process, i.e. the local shape itself.
     sdfg.add_array("a_bsizes", (2,), dace.int32, transient=True)
@@ -419,7 +420,7 @@ def _make_comm_grid_sdfg():
     # The global sizes only ever appear inside the Pgemm node's symbolic m/n/k properties, never in
     # a memlet or an array shape, so they need registering by hand to reach the program signature.
     for sym in (GM, GN, GK):
-        sdfg.add_symbol(str(sym), sym.dtype)
+        sdfg.add_symbol(sym)
 
     f2c = CommF2c("_commf2c_")
     state.add_edge(state.add_read("fcomm"), None, f2c, "_fcomm", Memlet(data="fcomm", subset="0"))

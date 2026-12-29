@@ -9,7 +9,6 @@ import pytest
 import dace
 from dace import subsets as dace_sbs
 from dace.sdfg import nodes as dace_nodes
-from dace.sdfg.state import SymbolResolver
 from dace.sdfg.utils import consolidate_edges
 
 from .transformations import utility
@@ -654,32 +653,6 @@ def test_consolidate_edges_does_not_move_sdfg_scope_symbols():
     assert consolidate_edges(sdfg) > 0, "test setup: expected something to consolidate"
 
     assert sdfg.start_block.sdfg_symbols() == before
-
-
-def test_propagated_memlets_ignore_who_built_the_symbol_table():
-    """A precomputed scope-symbol table propagates to the same subsets as a per-scope rebuild."""
-    from dace.sdfg.propagation import propagate_memlets_scope
-
-    rebuilt = _make_symbolic_two_scope_sdfg()
-    precomputed = _make_symbolic_two_scope_sdfg()
-    table = precomputed.start_block.sdfg_symbols()
-
-    for state in rebuilt.states():
-        propagate_memlets_scope(rebuilt, state, state.scope_leaves())
-    for state in precomputed.states():
-        propagate_memlets_scope(precomputed, state, state.scope_leaves(), symbols=SymbolResolver(precomputed, table))
-
-    def outer_subsets(sdfg: dace.SDFG) -> list:
-        return [
-            (state.label, edge.data.data, str(edge.data.subset))
-            for state in sdfg.states()
-            for node in state.nodes()
-            if isinstance(node, (dace_nodes.MapEntry, dace_nodes.MapExit))
-            for edge in state.in_edges(node) + state.out_edges(node)
-            if edge.data.data is not None
-        ]
-
-    assert outer_subsets(rebuilt) == outer_subsets(precomputed)
 
 
 def test_consolidate_edges_refuses_writes_to_two_access_nodes_when_one_is_read():

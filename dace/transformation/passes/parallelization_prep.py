@@ -859,7 +859,7 @@ class LoopPeelingPass(ppl.Pass):
     def _probe_segment(self, loop: LoopRegion, init: str | None, condition: str | None) -> bool:
         """Whether ``loop`` as this header's segment maps after split cleanup; single-iteration segments score False."""
         with self._as_segment(loop, init, condition) as clean:
-            if loop_analysis.loop_provably_at_most_one_iteration(loop):
+            if loop_analysis.loop_provably_at_most_one_iteration(loop, loop.sdfg.facts()):
                 return False
             clean()
             return loop_parallelizes(loop)

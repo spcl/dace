@@ -1873,6 +1873,7 @@ def test_a_view_of_a_scratch_sized_by_a_count_runs_on_the_device(layout):
 def test_a_slice_a_tasklet_walks_by_pointer_stays_consecutive():
     """A C++ tasklet below a nest spells the strides it walks ``buf`` by, so the lift keeps them."""
     inner = dace.SDFG("walker")
+    inner.add_symbol("i", dace.int64)
     inner.add_array("b", [NZ], dace.float64, storage=GLOBAL)
     inner.add_array("o", [NX], dace.float64, storage=GLOBAL)
     walk = inner.add_state("walk", is_start_block=True)

@@ -4596,9 +4596,11 @@ class LoopLift:
                 if problem_sized(sdfg, name) and sdfg.arrays[name].storage is dtypes.StorageType.Default:
                     sdfg.arrays[name].storage = dtypes.StorageType.CPU_Heap
 
-        # Add NestedSDFG node. The declared types go first: where the parent has none, the types are inferred
+        # Add NestedSDFG node. A symbol that the body reads on entry has the type of its value outside
+        read_on_entry = nsdfg.free_symbols
         for sym, dtype in nsymbols.items():
-            nsdfg.add_symbol(sym, dtype)
+            if sym not in read_on_entry:
+                nsdfg.add_symbol(sym, dtype)
         declare_lifted_symbols(nsdfg, sdfg, self.loop, lift_ctx)
         read_set, write_set = dict.fromkeys(sorted(read_set)), dict.fromkeys(sorted(write_set))
         cnode = body.add_nested_sdfg(nsdfg, dict.fromkeys([*read_set, *outside_value.values()]), write_set)

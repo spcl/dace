@@ -94,6 +94,8 @@ def test_a_parallel_work_guard_relaxes_like_its_map_range():
     K = dace.symbol("K", positive=True, integer=True)
 
     sdfg = dace.SDFG("guard")
+    sdfg.add_symbol(R)
+    sdfg.add_symbol(K)
     sdfg.add_array("x", [R**K], dace.float64)
     loop = LoopRegion(
         label="loop", condition_expr="i < K", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1"
@@ -313,6 +315,8 @@ def test_relaxes_pow_inside_a_packed_product():
     i = dace.symbol("i", positive=True, integer=True)
 
     sdfg = dace.SDFG("packed")
+    sdfg.add_symbol(R)
+    sdfg.add_symbol(K)
     sdfg.add_array("x", [R, R**i, R ** (K - i - 1)], dace.float64)  # the stockham stride-permutation shape
     loop = LoopRegion("L", condition_expr="i < K", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1")
     sdfg.add_node(loop, is_start_block=True)

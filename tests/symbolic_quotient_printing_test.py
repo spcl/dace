@@ -36,8 +36,9 @@ def test_an_integer_power_in_a_denominator_stays_one_operand(power, cpp_mode):
     ],
 )
 def test_a_rational_prints_as_a_floating_quotient(expr, python, cpp):
-    assert symstr(expr) == python
-    assert symstr(expr, cpp_mode=True) == cpp
+    with symbolic.printing_symbol_types({"x": dace.float64, "N": dace.int64}):
+        assert symstr(expr) == python
+        assert symstr(expr, cpp_mode=True) == cpp
 
 
 @pytest.mark.parametrize(

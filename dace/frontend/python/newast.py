@@ -1848,10 +1848,13 @@ class ProgramVisitor(ExtNodeVisitor):
         # TODO: Keep the value of the previous outer iteration if this loop does not run in the last one
         name = loop.loop_variable
         last = self.sdfg.find_new_symbol(f"{name}_last")
+        dtype = iterator.declaration.dtype.to_string()
+        if start.lstrip("-").isdigit():  # A bare literal would have 64 bits
+            start = f"dace.{dtype}({start})"
         if name not in self.ended_iterators and self.cfg_target is not self.sdfg:
             # The loop may not run, and a later loop over the same name reads the iterator
             self.sdfg.add_state_before(
-                self.sdfg.start_block, f"init_{name}", is_start_block=True, assignments={name: "0"}
+                self.sdfg.start_block, f"init_{name}", is_start_block=True, assignments={name: f"dace.{dtype}(0)"}
             )
         before = self.cfg_target.add_state_before(loop, f"before_{loop.label}")
         [entry] = self.cfg_target.out_edges(before)
