@@ -9,7 +9,6 @@ from dace import SDFG
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.trivial_tasklet_elimination import TrivialTaskletElimination
 from dace.transformation.passes.canonicalize.collapse_noop_cast import collapse_noop_casts
 from dace.transformation.passes.canonicalize.normalization.revert_nonreduction_wcr import Binding, apply_at_candidates
@@ -54,7 +53,6 @@ def trivial_tasklet_candidates(state: SDFGState) -> Iterator[tuple[int, Binding]
             )
 
 
-@transformation.explicit_cf_compatible
 class EliminateTrivialTasklets(ppl.Pass):
     """Collapse no-op cast tasklets to copies, then apply ``TrivialTaskletElimination`` at every copy tasklet it
     accepts, to a fixpoint."""

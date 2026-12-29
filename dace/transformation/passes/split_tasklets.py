@@ -21,7 +21,6 @@ from dace.sdfg.state import SymbolResolver
 from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.sdfg.type_inference import infer_types
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 class ASTSplitter:
@@ -809,7 +808,6 @@ def emit_output_split(tasklet: dace.nodes.Tasklet, state: dace.SDFGState, plans:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SplitTasklets(ppl.Pass):
     """
     Splits tasklets into one tasklet per output, then into one tasklet per primitive operation.

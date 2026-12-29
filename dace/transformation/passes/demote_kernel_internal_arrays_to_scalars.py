@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Inverse of the GPU scalar promotion: a value living inside a kernel stays a ``Scalar``, not a ``double*``."""
 
 from typing import Any
@@ -8,7 +9,6 @@ from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, infer_types
 from dace.sdfg.scope import is_in_scope
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import is_inside_gpu_device_kernel
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.scalar_promotion import written_by_gpu_map_exit
@@ -67,7 +67,6 @@ def reset_parent_connectors(sub: SDFG, names: set[str]) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DemoteKernelInternalArraysToScalars(ppl.Pass):
     """Scalarize kernel-internal length-1 ``Array``s (inverse of the GPU scalar promotion)."""
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loop detection transformation"""
 
 from collections.abc import Iterable
@@ -17,7 +18,6 @@ from dace.transformation import transformation
 
 
 # NOTE: This class extends PatternTransformation directly in order to not show up in the matches
-@transformation.explicit_cf_compatible
 class DetectLoop(transformation.PatternTransformation):
     """Detects a for-loop construct from an SDFG."""
 

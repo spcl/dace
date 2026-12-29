@@ -75,7 +75,6 @@ from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.subsets import Range
 from dace.symbolic import as_basic, as_expr, pystr_to_symbolic, symstr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_interchange import MapInterchange
 from dace.transformation.passes import contract_facts
@@ -656,7 +655,6 @@ def reverse_descending_maps(sdfg: SDFG) -> int | None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MinimizeAccessStrides(ppl.Pass):
     """Flip map axes whose accesses all descend, then reorder perfect map nests so the innermost parameter has minimal stride, and perfect loop nests so a unit-stride
     DOALL loop is innermost.

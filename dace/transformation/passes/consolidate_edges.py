@@ -1,14 +1,13 @@
 # Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 from dace import SDFG, properties
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import memoize_facts
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class ConsolidateEdges(ppl.Pass):
     """
     Removes extraneous edges with memlets that refer to the same data containers within the same scope.

@@ -37,7 +37,6 @@ from dace.symbolic import (
     symbol_replacements,
 )
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.constant_table_reads import read_constant_tables
 
 
@@ -444,7 +443,6 @@ def resolve_bindings(
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SymbolPropagation(ppl.Pass):
     """
     Propagates symbols that were assigned to one value forward through the SDFG, reducing the number of overall symbols.

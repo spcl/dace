@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pass that shrinks a loop's iteration range from a conditional that guards its whole body."""
 
 import ast
@@ -21,7 +22,6 @@ from dace.sdfg.propagation import connector_offset_shift
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.utils import point_nested_sdfgs_at_their_parents
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import is_symbol_unused, move_branch_cfg_up_discard_conditions, replicate_scope
 from dace.transformation.passes.analysis.iteration_space import (
     IterationSpace,
@@ -488,7 +488,6 @@ _MAX_REPETITIONS = 64
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class LoopRangeReduction(ppl.Pass):
     """Turn a conditional that guards an entire loop or map body into a reduced iteration range.
 

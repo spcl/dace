@@ -42,7 +42,6 @@ from dace.sdfg.state import (
 )
 from dace.symbolic import Subscript
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, sole_access
 from dace.transformation.interstate.loop_to_map import (
     exact_accesses,
@@ -1383,7 +1382,6 @@ def staged_elsewhere(sdfg: SDFG, loop: LoopRegion, staged: list[nodes.AccessNode
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class LoopToReduce(ppl.Pass):
     """Lift scalar-accumulator loops to Reduction library nodes (main's name for :func:`lift_scalar_reductions`)."""
 

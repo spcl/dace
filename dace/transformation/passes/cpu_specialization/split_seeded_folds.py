@@ -30,7 +30,7 @@ from dace import SDFG, Memlet, dtypes, properties
 from dace.sdfg import nodes, propagation
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.symbolic import is_small_extent
-from dace.transformation import helpers, transformation
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapDimShuffle
 from dace.transformation.passes.analysis.scatter_reductions import data_dependent_index
@@ -104,7 +104,6 @@ def separate_the_fill(state: SDFGState, fold: nodes.MapEntry) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SplitSeededFolds(ppl.Pass):
     """Split each map around a seed and a fold whose contiguous axis is the map's own (module docstring)."""
 

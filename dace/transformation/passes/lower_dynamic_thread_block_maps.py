@@ -26,7 +26,7 @@ from dace.sdfg.state import (
     StateSubgraphView,
 )
 from dace.sdfg.utils import data_out_edges
-from dace.transformation import gpu_helpers, helpers, transformation
+from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
 
@@ -123,7 +123,6 @@ def forward_symbols(state: SDFGState, node: nodes.NestedSDFG, names: list[str]) 
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LowerDynamicThreadBlockMaps(ppl.Pass):
     """Lower ``GPU_ThreadBlock_Dynamic`` maps into thread-block maps that share their iterations through a work queue.
 

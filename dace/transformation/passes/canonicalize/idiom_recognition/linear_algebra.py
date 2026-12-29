@@ -42,7 +42,6 @@ from dace.transformation.passes.canonicalize.loop_iteration_value import (
     summarize,
     transients_dead_outside,
 )
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 class Substitution(NamedTuple):
@@ -218,7 +217,6 @@ def replace_getrf_nopivot(parent: ControlFlowRegion, loop: LoopRegion, array: st
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class LiftLinearAlgebra(ppl.Pass):
     """Lift linear-algebra nests to library nodes, one row at a time (the module docstring)."""
 

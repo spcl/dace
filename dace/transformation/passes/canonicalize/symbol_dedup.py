@@ -11,13 +11,11 @@ from dace import SDFG, properties
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes import parse_or_none
 
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SymbolDedup(ppl.Pass):
     """Merge interstate-edge symbols that provably hold the same value everywhere."""
 

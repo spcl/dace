@@ -12,7 +12,6 @@ from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import LoopRegion
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 #: Storages a Persistent allocation can live in; the rest (registers, pinned, thread-local, shared) are scoped.
 PERSISTENT_STORAGES = (dtypes.StorageType.CPU_Heap, dtypes.StorageType.GPU_Global, dtypes.StorageType.Default)
@@ -125,7 +124,6 @@ def only_sequential_maps_around(state, node) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MakeTransientsPersistent(ppl.Pass):
     """
     Promotes every transient array whose allocation size is fixed for the whole run to

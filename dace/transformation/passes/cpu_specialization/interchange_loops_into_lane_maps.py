@@ -33,7 +33,7 @@ from typing import Any
 from dace import SDFG, dtypes, nodes, properties, symbolic
 from dace.sdfg import propagation
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.transformation import helpers, transformation
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import move_loop_into_map as mlim
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import inside_map
@@ -190,7 +190,6 @@ def iterator_indexes(loop: LoopRegion) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class InterchangeLoopsIntoLaneMaps(ppl.Pass):
     """Move each sequential loop over maps sharing a lane axis into one map over that axis (module docstring)."""
 

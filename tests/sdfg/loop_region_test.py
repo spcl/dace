@@ -12,7 +12,6 @@ from dace.transformation.dataflow import PruneConnectors
 
 def _make_regular_for_loop() -> SDFG:
     sdfg = dace.SDFG("regular_for")
-    sdfg.using_explicit_control_flow = True
     state0 = sdfg.add_state("state0", is_start_block=True)
     loop1 = LoopRegion(
         label="loop1",
@@ -36,7 +35,6 @@ def _make_regular_for_loop() -> SDFG:
 
 def _make_regular_while_loop() -> SDFG:
     sdfg = dace.SDFG("regular_while")
-    sdfg.using_explicit_control_flow = True
     state0 = sdfg.add_state("state0", is_start_block=True)
     loop1 = LoopRegion(label="loop1", condition_expr="i < 10")
     sdfg.add_array("A", [10], dace.float32)
@@ -56,7 +54,6 @@ def _make_regular_while_loop() -> SDFG:
 
 def _make_do_while_loop() -> SDFG:
     sdfg = dace.SDFG("do_while")
-    sdfg.using_explicit_control_flow = True
     sdfg.add_symbol("i", dace.int32)
     state0 = sdfg.add_state("state0", is_start_block=True)
     loop1 = LoopRegion(label="loop1", condition_expr="i < 10", inverted=True)
@@ -76,7 +73,6 @@ def _make_do_while_loop() -> SDFG:
 
 def _make_do_for_loop() -> SDFG:
     sdfg = dace.SDFG("do_for")
-    sdfg.using_explicit_control_flow = True
     sdfg.add_array("A", [10], dace.float32)
     state0 = sdfg.add_state("state0", is_start_block=True)
     loop1 = LoopRegion(
@@ -102,7 +98,6 @@ def _make_do_for_loop() -> SDFG:
 
 def _make_do_for_inverted_cond_loop() -> SDFG:
     sdfg = dace.SDFG("do_for_inverted_cond")
-    sdfg.using_explicit_control_flow = True
     sdfg.add_array("A", [10], dace.float32)
     state0 = sdfg.add_state("state0", is_start_block=True)
     loop1 = LoopRegion(
@@ -129,7 +124,6 @@ def _make_do_for_inverted_cond_loop() -> SDFG:
 
 def _make_triple_nested_for_loop() -> SDFG:
     sdfg = dace.SDFG("gemm")
-    sdfg.using_explicit_control_flow = True
     N = dace.symbol("N")
     M = dace.symbol("M")
     K = dace.symbol("K")
@@ -369,7 +363,6 @@ def test_loop_region_read_and_write_sets_bound_scalar():
 
 def test_nested_loop_iterators_are_defined_for_a_nested_sdfg():
     sdfg = dace.SDFG("nested_loop_iterators")
-    sdfg.using_explicit_control_flow = True
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("A", ["N"], dace.float64)
     outer = LoopRegion(
@@ -399,7 +392,6 @@ def test_nested_loop_iterators_are_defined_for_a_nested_sdfg():
 def test_symbols_defined_at_includes_loop_variables():
     """Loop variables of enclosing loop regions must be visible to nodes inside them."""
     sdfg = SDFG("defined_at")
-    sdfg.using_explicit_control_flow = True
     sdfg.add_array("A", [10, 10], dace.float64)
     outer = LoopRegion(
         label="outer", condition_expr="i < 10", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1"

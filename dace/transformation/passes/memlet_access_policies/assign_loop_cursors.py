@@ -44,7 +44,7 @@ from dace.sdfg.memlet_access_policies import LoopCursor
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion
 from dace.subsets import Range
-from dace.transformation import gpu_helpers, transformation
+from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -212,7 +212,6 @@ def decompose_on_path(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AssignLoopCursors(ppl.Pass):
     """Attach :class:`~dace.sdfg.memlet_access_policies.loop_cursor.LoopCursor` policies to leaf memlets whose
     address is affine in an enclosing loop's induction variable (descriptive only; see module docstring). Memlets

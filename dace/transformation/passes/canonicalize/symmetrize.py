@@ -37,7 +37,6 @@ from dace.transformation.passes.canonicalize.idiom_recognition.contraction impor
 from dace.transformation.passes.canonicalize.loop_iteration_value import perfect_nest, unit_stride
 from dace.transformation.passes.canonicalize.violation_count import count_violations
 from dace.transformation.passes.loop_specialization import specialize_loop_under_condition
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def const_nonneg_int(value: object) -> int | None:
@@ -64,7 +63,6 @@ def _point_indices(subset: Subset | None, outer: str, inner: str) -> list[str] |
     return order if dict.fromkeys(order) == dict.fromkeys([outer, inner]) else None
 
 
-@explicit_cf_compatible
 class LiftSymmetrize(ppl.Pass):
     """Lift a triangular in-place symmetrization loop nest to a ``Symmetrize`` node."""
 

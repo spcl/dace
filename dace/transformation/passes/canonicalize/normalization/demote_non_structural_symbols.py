@@ -19,7 +19,6 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.interstate import StateFusionExtended
 
 
@@ -290,7 +289,6 @@ def fuse_with_neighbour(states: Iterable[SDFGState]) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DemoteNonStructuralSymbols(ppl.Pass):
     """Demote every assigned symbol that no data access, shape or iteration domain is written in to a scalar: counts,
     sums and flags are data. A symbol stays one exactly when :func:`structural_symbols` names it."""

@@ -21,7 +21,6 @@ from dace.sdfg.propagation import connector_offset_shift
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph
 from dace.utils import find_new_name
 
@@ -72,7 +71,6 @@ def last_store(state: SDFGState, node: nodes.NestedSDFG, name: str) -> nodes.Acc
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LowerSymbolMappingReads(ppl.Pass):
     """Replace every array element read in a symbol mapping by an input of the nested SDFG (module docstring)."""
 
@@ -195,7 +193,6 @@ class LowerSymbolMappingReads(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LowerSymbolMappingScalarReads(LowerSymbolMappingReads):
     """Give every Scalar that a symbol mapping names and its SDFG writes an edge, for simplification.
 

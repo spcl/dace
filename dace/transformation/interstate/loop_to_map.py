@@ -4603,7 +4603,14 @@ class LoopLift:
                 nsdfg.add_symbol(sym, dtype)
         declare_lifted_symbols(nsdfg, sdfg, self.loop, lift_ctx)
         read_set, write_set = dict.fromkeys(sorted(read_set)), dict.fromkeys(sorted(write_set))
-        cnode = body.add_nested_sdfg(nsdfg, dict.fromkeys([*read_set, *outside_value.values()]), write_set)
+        visible = None
+        if self.loop.loop_variable in nsdfg.free_symbols and self.loop.loop_variable not in nsdfg.symbols:
+            # Several loops bind the iterator, so its type is the one inside this loop
+            visible = body.defined_symbols()
+            visible.update(self.loop.new_symbols(visible))
+        cnode = body.add_nested_sdfg(
+            nsdfg, dict.fromkeys([*read_set, *outside_value.values()]), write_set, defined_symbols=visible
+        )
         if sdfg.parent:
             # Only what the loop body uses: a mapped symbol it never reads is an unused mapping
             used = nsdfg.free_symbols
@@ -4924,7 +4931,6 @@ class LoopLift:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class LoopToMap(LoopLift, xf.MultiStateTransformation):
     """Loop-to-map transformation."""
 

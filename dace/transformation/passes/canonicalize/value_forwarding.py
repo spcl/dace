@@ -38,7 +38,6 @@ from dace.sdfg.state import (
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.array_elimination import ArrayElimination
@@ -1942,7 +1941,6 @@ def cleanup_copy_transient(owner: SDFG, transient_name: str, states: list[SDFGSt
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ForwardValues(ppl.Pass):
     """Forward every read with one reaching write to that write's source; drop dead copies and transients."""
 

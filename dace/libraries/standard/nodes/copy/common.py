@@ -198,6 +198,11 @@ def pitched_axes(src_strides, dst_strides) -> int:
     return 2
 
 
+def _copy_codegen_label(node: "CopyLibraryNode") -> str:
+    """A copy of an array member can have a label like ``copy_S.f_to_B``. Generated C++ names cannot contain dots."""
+    return node.label.replace(".", "_")
+
+
 def _make_expansion_sdfg(
     node: "CopyLibraryNode", parent_state: dace.SDFGState, allow_cross_storage: bool = False
 ) -> CopyExpansion:
@@ -215,9 +220,7 @@ def _make_expansion_sdfg(
     in_shape_collapsed, in_strides_collapsed = collapse_to_elements(in_subset, inp.strides)
     out_shape_collapsed, out_strides_collapsed = collapse_to_elements(out_subset, out.strides)
 
-    # The label is built from data names, and a struct member carries a '.' -- the SDFG name reaches
-    # C++ as an identifier (``dace/sdfg/sdfg.py`` sanitizes data names the same way).
-    label = node.label.replace(".", "_")
+    label = _copy_codegen_label(node)
     sdfg = dace.SDFG(f"{label}_sdfg")
     declare_parent_symbols(
         sdfg,

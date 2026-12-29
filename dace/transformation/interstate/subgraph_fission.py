@@ -59,7 +59,6 @@ def halves_export_a_symbol(body: sd.SDFG, index: int) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SubgraphFission(transformation.SingleStateTransformation):
     """``map i: {A; B}`` -> ``map i: A; map i: B``, cutting the map's nested-SDFG body after the block ``cut``.
 

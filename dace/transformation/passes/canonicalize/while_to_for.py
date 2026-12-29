@@ -10,7 +10,6 @@ from dace import SDFG, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 
 
@@ -238,7 +237,6 @@ def rewrite(loop: LoopRegion, cond, cond_symbol: str | None, name: str, edge, st
         loop.sdfg.remove_symbol(name)
 
 
-@xf.explicit_cf_compatible
 class WhileToFor(ppl.Pass):
     """Give every while loop whose condition rests on a constant-step counter that counter as its loop variable."""
 

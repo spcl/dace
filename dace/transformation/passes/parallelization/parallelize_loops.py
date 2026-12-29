@@ -19,7 +19,6 @@ from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_stat
 from dace.sdfg.sdfg import forget_facts, memoize_facts
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, WCRToAugAssign
 from dace.transformation.interstate.loop_to_map import (
     UNCOMPUTED,
@@ -279,7 +278,6 @@ def loop_order_key(loop: LoopRegion) -> tuple[int, int]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ParallelizeLoops(ppl.Pass):
     """Lift every loop ``LoopToMap`` accepts into a Map, top-down, once per level; one refused on a scratch buffer lifts
     with the buffer expanded by one iteration-indexed dimension.

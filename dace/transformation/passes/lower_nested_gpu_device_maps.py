@@ -25,7 +25,7 @@ from dace.sdfg.state import (
     StateSubgraphView,
     is_written,
 )
-from dace.transformation import helpers, transformation
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.passes.lower_dynamic_thread_block_maps import guard_block
@@ -228,7 +228,6 @@ def bound_check(map_entry: nodes.MapEntry) -> str:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class NestedGPUDeviceMapLowering(ppl.Pass):
     """Lower nested ``GPU_Device`` maps, directly or behind NestedSDFGs, into one bound-checked kernel.
 

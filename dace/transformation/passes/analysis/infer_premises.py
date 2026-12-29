@@ -34,7 +34,6 @@ from dace.sdfg.state import (
 from dace.sdfg.symbol_repo import UNSIGNED_TYPES
 from dace.subsets import as_range
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 
 
@@ -277,7 +276,6 @@ def infer_sign_facts(sdfg: SDFG) -> int:
     return added
 
 
-@transformation.explicit_cf_compatible
 class InferInBoundsExtents(ppl.Pass):  # type: ignore[type-var]  # decorator is typed for instances
     """:func:`infer_in_bounds_extents` as a recipe unit, for the accesses lifting and parallelization surface."""
 
@@ -293,7 +291,6 @@ class InferInBoundsExtents(ppl.Pass):  # type: ignore[type-var]  # decorator is 
         return infer_in_bounds_extents(sdfg) or None
 
 
-@transformation.explicit_cf_compatible
 class InferDtypeBounds(ppl.Pass):  # type: ignore[type-var]  # decorator is typed for instances
     """:func:`infer_dtype_bounds` as a recipe unit: the value range a dtype fixes."""
 
@@ -309,7 +306,6 @@ class InferDtypeBounds(ppl.Pass):  # type: ignore[type-var]  # decorator is type
         return infer_dtype_bounds(sdfg) or None
 
 
-@transformation.explicit_cf_compatible
 class InferSignFacts(ppl.Pass):  # type: ignore[type-var]  # decorator is typed for instances
     """:func:`infer_sign_facts` as a recipe unit: the signs the program computes (clips at zero, squares)."""
 

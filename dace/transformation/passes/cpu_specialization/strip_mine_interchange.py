@@ -116,7 +116,6 @@ from dace.sdfg.sdfg import memlets_in_ast
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic import as_basic
 from dace.symbolic_facts import is_small_extent
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.owner_axes import (
     injective_scatter_params,
@@ -1396,7 +1395,6 @@ def reach(sdfg: SDFG, symbol: symbolic.symbol) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class StripMineInterchange(HoistParallelRegion):
     """Strip-mine the parallel axis of a carried loop nest and share the tiles out around the carry: one
     barrier for the nest, not one per trip.

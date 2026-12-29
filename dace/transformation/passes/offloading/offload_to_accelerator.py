@@ -106,7 +106,6 @@ from dace.transformation.passes.offloading.taskloop import (
     taskloop_maps,
 )
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def holds_fallback_loop(region: ControlFlowRegion) -> bool:
@@ -204,7 +203,6 @@ SCOPE_LOCAL_STORAGE = (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Registe
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class OffloadToAccelerator(ppl.Pass):
     """Move accelerator-capable work to it and insert the copies the placement implies; what
     ``SDFG.apply_gpu_transformations`` runs."""

@@ -22,7 +22,6 @@ from dace.sdfg.state import (
 from dace.sdfg.symbol_scopes import interstate_bound_names
 from dace.symbolic_facts import Relation, RelationKind
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes.analysis.loop_analysis import control_reads, innermost_loop
 
@@ -845,7 +844,6 @@ def adjoined(before: subsets.Subset, after: subsets.Range) -> subsets.Range | No
     return subsets.Range(ranges)
 
 
-@transformation.explicit_cf_compatible
 class ScalarFission(ppl.Pass):
     """
     Fission transient scalars or arrays of size 1 that are dominated by a write into separate data containers.
@@ -1167,7 +1165,6 @@ class ScalarFission(ppl.Pass):
         return not any(must_def.exposed(loop) for loop in loops)
 
 
-@transformation.explicit_cf_compatible
 class PrivatizeScalarsAndArrays(ppl.Pass):
     """:class:`ScalarFission` then :class:`ArrayFission` as one pipeline, which recomputes the analyses both
     depend on only when the scalars' renames touched them.
@@ -1200,7 +1197,6 @@ class PrivatizeScalarsAndArrays(ppl.Pass):
         return renames or None
 
 
-@transformation.explicit_cf_compatible
 class ArrayFission(ScalarFission):
     """
     Fission transient ARRAYS that every write provably overwrites in full, into separate data

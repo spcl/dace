@@ -19,7 +19,6 @@ from dace.transformation.passes.unique_names import (
     rename_tasklet,
     sdfg_names,
 )
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def binds_reserved(node: nodes.Node) -> bool:
@@ -80,7 +79,6 @@ def reserved_names(sdfg: SDFG) -> dict[str, str]:
     return {name: fresh_name(name, taken) for name in reserved}
 
 
-@explicit_cf_compatible
 class RenameReservedNames(ppl.Pass):
     """Rename what the generated C++ code could not declare, such as an array named ``new``. An SDFG without such a name
     stays as it is. Program arguments, free symbols included, are never renamed, since callers pass them by name: one

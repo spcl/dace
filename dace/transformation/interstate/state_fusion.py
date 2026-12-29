@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """State fusion transformation"""
 
 import itertools
@@ -204,7 +205,6 @@ def assignments_move_before(block: ControlFlowBlock, edge: Edge, in_edges: list[
         return False
 
 
-@transformation.explicit_cf_compatible
 class StateFusion(transformation.MultiStateTransformation):
     """Implements the state-fusion transformation.
 

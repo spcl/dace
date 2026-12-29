@@ -20,7 +20,6 @@ from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion
 from dace.sdfg.type_inference import truncated_code
 from dace.symbolic import integral_index_expression, pystr_to_symbolic, symstr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis, map_scope
 from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import (
     NormalizeNegativeStride,
@@ -487,7 +486,6 @@ def split_iterator(sdfg: SDFG, owner: Any, it: str, shape: tuple, names: list[st
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class NormalizeIterationDomains(ppl.Pass):
     """Negative strides positive, flat iterators split, lanes re-rolled, tiling collapsed, begins at 0."""
 

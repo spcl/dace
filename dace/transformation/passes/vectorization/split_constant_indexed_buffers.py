@@ -21,7 +21,6 @@ from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState, nodes, propagation
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 #: The largest buffer split: one scalar per element.
 MAX_ELEMENTS = 32
@@ -174,7 +173,6 @@ def _side(memlet: Memlet, name: str) -> tuple[subsets.Range | None, subsets.Rang
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SplitConstantIndexedBuffers(ppl.Pass):
     """Split each small transient buffer accessed only at constant elements into one scalar per element."""
 

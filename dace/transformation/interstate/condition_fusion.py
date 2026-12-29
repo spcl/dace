@@ -104,7 +104,6 @@ def unsatisfiable(expr: sympy.Basic) -> bool:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class ConditionFusion(xf.MultiStateTransformation):
     """
     Fuses conditional blocks that are either nested or consecutive.

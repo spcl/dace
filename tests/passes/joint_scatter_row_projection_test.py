@@ -132,6 +132,8 @@ def test_marker_memory_is_one_row_domain_not_the_whole_table():
 
 def row_check_sdfg(implementation: str) -> dace.SDFG:
     sdfg = dace.SDFG(f"row_check_{implementation}")
+    for size in (K, N):
+        sdfg.add_symbol(size.name, dace.int64)
     sdfg.add_array("idx", [K * N], dace.int64)
     sdfg.add_array("count", [1], dace.int64)
     sdfg.add_array("owner", [M], dace.int64, transient=True)

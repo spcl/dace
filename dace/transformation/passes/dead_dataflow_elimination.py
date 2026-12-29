@@ -17,7 +17,6 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.sdfg import interstate_bound_names, memoize_facts
 from dace.sdfg.state import ControlFlowBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.reachability import ReachSet
@@ -183,7 +182,6 @@ def block_reads(block: ControlFlowBlock, name: str, bound: set[str]) -> list[sub
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DeadDataflowElimination(ppl.ControlFlowRegionPass):
     """
     Removes unused computations from SDFG states.

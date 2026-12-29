@@ -301,7 +301,6 @@ def holds_constant(sdfg: SDFG, name: str, dtype: data.Data, value: Any) -> bool:
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class InlineMultistateSDFG(transformation.SingleStateTransformation):
     """
     Inlines a multi-state nested SDFG into a top-level SDFG. This only happens

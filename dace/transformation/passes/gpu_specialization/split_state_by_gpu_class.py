@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Splits mixed-class states into class-pure CPU / GPU / CPU states for the single-stream schedule.
 
 Independent CPU components and the CPU prefixes of mixed ``[CPU?, GPU, CPU?]`` components lift into a new
@@ -14,7 +15,6 @@ from dace import SDFG, SDFGState
 from dace.sdfg import nodes
 from dace.sdfg.graph import SubgraphView
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import state_fission
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     NodeKind,
@@ -86,7 +86,6 @@ def lift(state: SDFGState, to_lift: OrderedSet, label: str) -> None:
         state_fission(SubgraphView(state, list(to_lift)), label=label, allow_isolated_nodes=False)
 
 
-@transformation.explicit_cf_compatible
 class SplitStateByGPUClass(ppl.Pass):
     """Lift CPU work out of mixed-class root states to before and after the GPU work, with up to two fissions.
 

@@ -13,7 +13,6 @@ from dace import SDFG, nodes, properties
 from dace.libraries.fft.hermitian import MarkHermitianInputs
 from dace.sdfg.state import ControlFlowRegion, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop, proven_beyond_loops
@@ -146,7 +145,6 @@ def disable_openmp_sections(sdfg: SDFG) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PropagateSymbols(ppl.Pass):
     """``SymbolPropagation`` then ``ConstantPropagation``, the order the recipe always wants them in, as one unit."""
 
@@ -173,7 +171,6 @@ def symbol_phase() -> list[ppl.Pass]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PropagateAndPrune(ppl.Pass):
     """Fold symbols and constants, then drop the dataflow that folding made dead -- TWICE."""
 
@@ -206,7 +203,6 @@ class PropagateAndPrune(ppl.Pass):
 
 # Kept because DeadStateElimination does not recurse into nested SDFGs.
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DeadStateEliminationEverywhere(ppl.Pass):
     """``DeadStateElimination`` in every nested SDFG: the symbol phase folds their guards too."""
 
@@ -227,7 +223,6 @@ class DeadStateEliminationEverywhere(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LowerMaps(PatternApplyOnceEverywhere):
     """Turns every map whose parallelism can be proven again on a loop into that loop."""
 
@@ -250,7 +245,6 @@ class LowerMaps(PatternApplyOnceEverywhere):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ExpandLoweredMaps(ppl.Pass):
     """One map per dimension for every map the lowering takes, so each dimension lowers to its own loop; a map whose
     proof no loop redoes (:func:`proven_beyond_loops`) stays whole."""
@@ -375,7 +369,6 @@ def prepared(units: list[ppl.Pass]) -> list[ppl.Pass]:
     return units
 
 
-@transformation.explicit_cf_compatible
 class PhaseFixpoint(ppl.Pass):
     """Run fresh units in order until a round changes nothing, at most ``max_rounds``."""
 
@@ -895,7 +888,6 @@ class Settled:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class CanonicalizationPipeline(ppl.Pass):
     """Rewrite an SDFG into its canonical form."""
 

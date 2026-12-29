@@ -12,7 +12,6 @@ from dace.sdfg import ControlFlowRegion, nodes
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, LoopRegion, ReturnBlock
 from dace.symbolic import as_basic
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import (
     demote_symbol_to_scalar,
     structural_symbols,
@@ -23,7 +22,6 @@ from dace.transformation.passes.vectorization.utils.tasklets import is_python_ta
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LowerInterstateConditionalAssignmentsToTasklets(ppl.Pass):
     """Demote to scalars the symbols a conditional binds, so branch lowering can predicate them.
 

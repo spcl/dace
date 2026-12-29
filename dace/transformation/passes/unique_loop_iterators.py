@@ -31,7 +31,6 @@ from dace.sdfg.state import (
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import ControlFlowBlockReachability, loop_analysis
 from dace.transformation.passes.iteration_domain import executed_trip_count
-from dace.transformation.transformation import explicit_cf_compatible
 
 #: Prefix of a wavefront skew's diagonal iterator, which stays: it tells the skew the loop is its own.
 SKEW_T_PREFIX = "_skew_t_"
@@ -397,7 +396,6 @@ def has_post_value(loop: LoopRegion, old: str, value: str) -> bool:
 
 
 @dace.properties.make_properties
-@explicit_cf_compatible
 class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for instances, applied to classes
     """Keep a loop iterator's source name when it is unique, else rename it to a readable suffixed name.
 

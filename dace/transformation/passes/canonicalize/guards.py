@@ -49,7 +49,6 @@ from dace.sdfg.state import (
 from dace.sdfg.tasklet_utils import integer_division
 from dace.symbolic_facts import DistinctGroup, FactKind
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph, state_fission
 from dace.transformation.interstate import move_loop_invariant_if_up
 from dace.transformation.interstate.condition_fusion import ConditionFusion
@@ -2503,7 +2502,6 @@ class GuardFactCache:
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class NormalizeGuards(ppl.Pass):
     """Apply conditionals-family guard rows to a fixpoint: fold, hoist, sink, merge, if-convert, bind axis."""
 

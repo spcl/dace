@@ -3401,8 +3401,29 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         return _construct_function_uncached(CMod, a, b)
 
     @staticmethod
+    def is_logical(operand) -> bool:
+        return isinstance(operand, (sympy.core.relational.Relational, sympy.logic.boolalg.BooleanFunction))
+
+    @staticmethod
+    def binop_and(a, b):
+        if _SerializedSymbolicParser.is_logical(a) or _SerializedSymbolicParser.is_logical(b):
+            return sympy.And(a, b)
+        return BITWISE_OPERATOR_FUNCTIONS["BitAnd"](a, b)
+
+    @staticmethod
+    def binop_or(a, b):
+        if _SerializedSymbolicParser.is_logical(a) or _SerializedSymbolicParser.is_logical(b):
+            return sympy.Or(a, b)
+        return BITWISE_OPERATOR_FUNCTIONS["BitOr"](a, b)
+
+    @staticmethod
     def _unary_minus(a):
         return _SerializedSymbolicParser._negate(a)
+
+    @staticmethod
+    def _piecewise(*branches):
+        # Each branch is an ``(expression, condition)`` tuple, which SymPy converts to its own pair type
+        return sympy.Piecewise(*branches, evaluate=False)
 
     _binops = {
         ast.Add: _binop_add,
@@ -3412,9 +3433,9 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         ast.Pow: _binop_pow,
         ast.Mod: _binop_mod,
         ast.FloorDiv: lambda a, b: _construct_function_uncached(py_floor, a, b),
-        # Accept bitwise/shift operator spellings in hand-written SDFG strings.
-        ast.BitAnd: BITWISE_OPERATOR_FUNCTIONS["BitAnd"],
-        ast.BitOr: BITWISE_OPERATOR_FUNCTIONS["BitOr"],
+        # SymPy prints logical And/Or as ``&`` and ``|``, and hand-written SDFG strings use them bitwise
+        ast.BitAnd: binop_and,
+        ast.BitOr: binop_or,
         ast.BitXor: BITWISE_OPERATOR_FUNCTIONS["BitXor"],
         ast.LShift: BITWISE_OPERATOR_FUNCTIONS["LShift"],
         ast.RShift: BITWISE_OPERATOR_FUNCTIONS["RShift"],
@@ -3447,7 +3468,6 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         "ceil": sympy.ceiling,
         "ceiling": sympy.ceiling,
         "sqrt": sympy.sqrt,
-        "Sum": sympy.Sum,
         "round": ROUND,
         "And": AND,
         "Or": OR,
@@ -3464,6 +3484,9 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         "int_sqrt": int_sqrt,
         "ipow": ipow,
         "IfExpr": IfExpr,
+        "Sum": sympy.Sum,
+        "Product": sympy.Product,
+        "Piecewise": _piecewise,
         **MODULO_FUNCTIONS,
         "Attr": Attr,
         "BitwiseAnd": bitwise_and,
@@ -3528,6 +3551,10 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         if isinstance(node.value, complex):
             return TypedConstant(node.value, dtypes.complex128)
         raise TypeError(f"Unsupported literal {node.value!r}")
+
+    def visit_Tuple(self, node):
+        # Limits of a Sum/Product or a branch of a Piecewise
+        return sympy.Tuple(*(self.visit(element) for element in node.elts))
 
     def visit_UnaryOp(self, node):
         return self._unaryops[type(node.op)](self.visit(node.operand))
@@ -3620,10 +3647,6 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
             except AttributeError as ex:
                 raise TypeError(f'Unknown DaCe dtype "{node.attr}"') from ex
         return _construct_function_uncached(Attr, self.visit(node.value), symbol(node.attr))
-
-    def visit_Tuple(self, node: ast.Tuple) -> sympy.Tuple:
-        # The ``(var, lo, hi)`` limits sympy prints for a ``Sum`` a propagated execution count can hold.
-        return sympy.Tuple(*[self.visit(element) for element in node.elts])
 
     def generic_visit(self, node):
         raise TypeError(f"Unsupported node in symbolic deserialization: {type(node).__name__}")

@@ -902,7 +902,6 @@ def move_loop_into_lane_maps(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MoveLoopIntoMap(transformation.MultiStateTransformation):
     """
     Moves a loop around a map into the map.

@@ -71,7 +71,6 @@ from dace.transformation.passes.parallelization.parallelize_loops import loop_pa
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LoopFusion(transformation.MultiStateTransformation):
     """Fuse one consecutive same-range sequential sibling loop pair into a single loop.
 

@@ -17,7 +17,6 @@ from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis.analysis import StateReachability
 
 #: The scopes of one state mapped to the symbols visible there; ``None`` keys the state's own top level.
@@ -86,7 +85,6 @@ def state_scope_symbol_tables(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AllocationScopes(ppl.Pass):
     """Lookup tables for :meth:`DaCeCodeGenerator.determine_allocation_lifetime`, replacing its per-descriptor scans."""
 
@@ -147,7 +145,6 @@ def map_parameters_around(scope: dict[nodes.Node, nodes.EntryNode | None], node:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AccessInstances(ppl.Pass):
     """Per container, the states using it in block-topological order, plus each SDFG's shared transients."""
 

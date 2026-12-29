@@ -13,7 +13,6 @@ from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.normalization.normalize_negative_stride import read_after_loop
 from dace.transformation.passes.offset_loop_and_maps import (
@@ -24,7 +23,6 @@ from dace.transformation.passes.offset_loop_and_maps import (
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class NormalizeLoopsAndMaps(ppl.Pass):
     """Rewrite map ranges and loop counters to ``0:trip:1`` (zero-based, unit-stride)."""
 
@@ -138,7 +136,6 @@ class NormalizeLoopsAndMaps(ppl.Pass):
         return count or None
 
 
-@transformation.explicit_cf_compatible
 class NormalizeStridedMaps(NormalizeLoopsAndMaps):
     """Normalize only maps that carry a NON-UNIT step to ``0:trip:1``, folding the step into the index (``a[i]`` under ``0:N:2`` -> ``a[2*k]`` under ``0:py_floor(N-1,2)+1:1``)."""
 

@@ -31,7 +31,6 @@ from dace.sdfg.state import (
 )
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import names_in
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.analysis import names_read_by_text
@@ -650,7 +649,6 @@ def independent_block_groups(loop: LoopRegion) -> list[list] | None:
     return groups if len(groups) >= 2 else None
 
 
-@transformation.explicit_cf_compatible
 class LoopFission(ppl.Pass):
     """Distribute a loop into one loop per independent group.
 

@@ -11,11 +11,9 @@ from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import SDFGState, is_read, is_written
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DetachDisjointReads(ppl.Pass):
     """Slices of one array computed in sequence chain their maps through its access nodes, though none needs another::
 

@@ -21,7 +21,6 @@ from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.interstate import InlineMultistateSDFG, StateFusionExtended
 from dace.transformation.passes.analysis import analysis
@@ -285,7 +284,6 @@ def move_epilogue_after(state: SDFGState, target: Target) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class GatherKernelStates(ppl.Pass):
     """Lowers host maps over kernels to loop regions, promotes the host scalars they compute to symbols, renames
     symbols into single-assignment form and sifts assignments up, then fuses runs of consecutive kernel states into as

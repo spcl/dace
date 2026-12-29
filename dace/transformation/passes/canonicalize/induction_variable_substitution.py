@@ -32,7 +32,6 @@ from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import value_edges
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_peeling import LoopPeeling, peeled_sizes
 from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
@@ -92,7 +91,6 @@ class FreeSymbolNames(Container[str]):
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class ClosedFormSubstitution(ppl.Pass):
     """Replace data recurrences with closed forms; interstate symbols use sibling helpers, rotations stay in LoopCarriedRotationSubstitution."""
 
@@ -1863,7 +1861,6 @@ def try_substitute_rotation(parent: ControlFlowRegion, loop: LoopRegion, sdfg: S
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class LoopCarriedRotationSubstitution(ppl.Pass):
     """Replace loop-carried delay-line scalars by their one-back closed form."""
 

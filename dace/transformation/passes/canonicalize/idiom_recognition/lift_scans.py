@@ -71,7 +71,6 @@ from dace.sdfg.state import (
 from dace.sdfg.utils import data_out_edges
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR
 from dace.transformation.interstate.loop_to_map import LoopLift, Refusal
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, scopes
@@ -2985,7 +2984,6 @@ def emit_reversed_store(state: SDFGState, sdfg: SDFG, node: Scan, info: _AffineS
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LiftScans(ppl.Pass):
     """Lift loop-carried values to scans: finite/general rounds around a residual round exposing further scans."""
 

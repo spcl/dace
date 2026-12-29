@@ -28,7 +28,6 @@ def binds_elsewhere(sdfg: sd.SDFG, name: str) -> bool:
     )
 
 
-@transformation.explicit_cf_compatible
 class TrivialLoopElimination(transformation.MultiStateTransformation):  # type: ignore[type-var]  # typed for instances, applied to classes
     """
     Eliminates loops that provably run at most once: a single-iteration loop is spliced into its

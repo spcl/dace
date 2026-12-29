@@ -221,8 +221,6 @@ def expand_nested_sdfg_inputs_to_fixpoint(sdfg: dace.SDFG) -> int:
     :returns: The number of applications.
     """
     xform = ExpandNestedSDFGInputs()
-    if sdfg.root_sdfg.using_explicit_control_flow and not xform.__explicit_cf_compatible__:
-        return sdfg.apply_transformations_repeated(ExpandNestedSDFGInputs, permissive=False, validate=False)
     refused: OrderedSet[dace.nodes.NestedSDFG] = OrderedSet()
     applied = 0
     resume = 0
@@ -311,8 +309,6 @@ def state_fusion_extended_to_fixpoint(sdfg: dace.SDFG) -> int:
     :returns: The number of fusions.
     """
     xform = StateFusionExtended()
-    if sdfg.root_sdfg.using_explicit_control_flow and not xform.__explicit_cf_compatible__:
-        return sdfg.apply_transformations_repeated(StateFusionExtended, permissive=False, validate=False)
     refused: dict[dace.SDFGState, OrderedSet[tuple[dace.SDFGState, dace.SDFGState]]] = {}
     xform.side_effect_cache = {}
     body_cache: dict[dace.SDFG, bool] = {}

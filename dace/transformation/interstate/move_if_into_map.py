@@ -286,7 +286,6 @@ def apply_guard_move(match: GuardMatch, cond_block: ConditionalBlock) -> None:
         enclosing.remove_symbol(name)
 
 
-@transformation.explicit_cf_compatible
 class MoveIfIntoMap(transformation.MultiStateTransformation):
     """Pushes a single-branch conditional block and its guard chain into each map of its branch."""
 

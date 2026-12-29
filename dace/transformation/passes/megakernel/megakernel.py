@@ -26,7 +26,6 @@ from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.interstate import InlineSDFG
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
@@ -279,7 +278,6 @@ def order_in_state_work(body: SDFG) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MegaKernelOptimization(ppl.Pass):
     """Fuses the kernels of every maximal hierarchical linear chain in ``region`` (default: the whole SDFG) into one
     persistent kernel: on the GPU, a cooperative grid-stride kernel; on the CPU, one OpenMP team whose stages are
@@ -467,7 +465,6 @@ def guard_with_fallback(host: SDFGState, fallback: ControlFlowBlock, fits: str) 
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MegakernelLoops(ppl.Pass):
     """Runs every sequential loop of kernels as one persistent kernel (module docstring); or, given ``blocks``, the one
     run of consecutive blocks they name."""

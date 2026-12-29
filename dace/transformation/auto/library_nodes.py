@@ -16,7 +16,6 @@ from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu_kernel
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.libnode_parallelism import apply_cpu_library_parallelism
 
 
@@ -94,7 +93,6 @@ def find_fast_library(device: dtypes.DeviceType) -> list[str]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SetFastImplementations(ppl.Pass):
     """Sets the implementation of every library node to the fastest one that is available on a device."""
 
@@ -238,7 +236,6 @@ class SetFastImplementations(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ExpandLibraryNodes(ppl.Pass):
     """Infers types, schedules, and storage locations, and expands all library nodes with their implementations."""
 

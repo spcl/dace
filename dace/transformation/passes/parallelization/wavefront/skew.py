@@ -41,7 +41,6 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.symbolic import as_expr, simplified
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.helpers import nest_state_subgraph
 from dace.transformation.interstate.loop_to_map import Refusal, control_flow_reads, symbols_assigned_before_use
 from dace.transformation.passes.analysis import canon_stats, loop_analysis
@@ -257,7 +256,6 @@ def label_enclosing_recurrences(outer: LoopRegion) -> None:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class WavefrontSkew(ppl.Pass):
     """Skew genuine wavefront nests so every statement of the outer body runs as a parallel map per diagonal."""
 

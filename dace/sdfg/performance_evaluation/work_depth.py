@@ -1621,10 +1621,9 @@ def analyze_sdfg(
     static_symbol_mapping = get_static_symbols(sdfg)
     facts = known_facts(sdfg, [as_relation(assumption) for assumption in assumptions or []])
 
-    # Run state propagation for all SDFGs recursively. This is necessary to determine the number of times each state
-    # will be executed, or to determine upper bounds for that number (such as in the case of branching)
-    for sd in sdfg.all_sdfgs_recursive():
-        propagation.propagate_states(sd, concretize_dynamic_unbounded=True)
+    # Run state propagation (which recurses into nested SDFGs). This is necessary to determine the number of times
+    # each state will be executed, or to determine upper bounds for that number (such as in the case of branching)
+    propagation.propagate_states(sdfg)
 
     # Analyze the work and depth of the SDFG.
     symbols = {}

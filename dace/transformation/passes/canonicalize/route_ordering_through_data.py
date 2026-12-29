@@ -10,7 +10,7 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.node_order import StateFacts, conflict
 from dace.sdfg.state import SDFGState
-from dace.transformation import helpers, transformation
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 
 
@@ -142,7 +142,6 @@ def route_through_data(state: SDFGState, node: nodes.NestedSDFG, facts: StateFac
     return True
 
 
-@transformation.explicit_cf_compatible
 class RouteOrderingThroughData(ppl.Pass):
     """Drop or reroute the ordering edges that keep nested SDFGs from being inlined; see the module docstring."""
 

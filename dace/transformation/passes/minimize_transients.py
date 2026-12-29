@@ -15,7 +15,6 @@ from dace.sdfg.state import is_written
 from dace.sdfg.utils import data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.transient_reuse import BufferSharing, StateOrder, sharing_storages
-from dace.transformation.transformation import explicit_cf_compatible
 
 #: Storages a coalesced pair may mix: all of them are plain host memory the other side's code can address.
 HOST_STORAGES = (dtypes.StorageType.Default, dtypes.StorageType.CPU_Heap, dtypes.StorageType.Register)
@@ -425,7 +424,6 @@ def walk(state: SDFGState, start: nodes.Node, forward: bool) -> set:
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class MinimizeTransients(ppl.Pass):
     """Fewer, smaller and longer-lived transients.
 

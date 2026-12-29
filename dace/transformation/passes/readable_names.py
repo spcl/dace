@@ -33,7 +33,6 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import TILE_PARAM
 from dace.transformation.passes.unique_names import rename_connector, rename_strings, sdfg_names
-from dace.transformation.transformation import explicit_cf_compatible
 
 #: Iteration variable names, outermost first.
 LETTERS = ("i", "j", "k", "l", "m", "n", "p", "q", "r", "s", "t", "u", "v", "w")
@@ -512,7 +511,6 @@ def unique_iterators(sdfg: SDFG) -> None:
                 rename_scope(nested, scope, repl)
 
 
-@explicit_cf_compatible
 class ReadableNames(ppl.Pass):
     """Rename generated names to short readable ones, function by function. Requires the code generator's
     ``compiler.unique_functions`` set to ``unique_name`` for the function names to take effect."""

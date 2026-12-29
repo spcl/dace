@@ -27,7 +27,6 @@ from dace.symbolic import (
     pystr_to_symbolic,
 )
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import move_branch_cfg_up_discard_conditions
 
 
@@ -203,7 +202,6 @@ def int_ceil_number(numerator: sympy.Integer, denominator: sympy.Integer) -> int
     return -((-int(numerator)) // int(denominator))
 
 
-@transformation.explicit_cf_compatible
 class LiftTrivialIf(ppl.Pass):
     """Remove ``ConditionalBlock`` nodes whose condition is provably constant.
 

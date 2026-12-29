@@ -6,7 +6,6 @@ from typing import Any
 
 from dace import SDFG, dtypes, properties, symbolic
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 #: One name, one dtype.
 DTYPE = symbolic.NUM_THREADS_TYPE
@@ -18,7 +17,6 @@ def symbol_dtype(sdfg: SDFG) -> dtypes.typeclass:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SupplyNumThreads(ppl.Pass):
     """Declare ``__dace_num_threads`` on the top-level SDFG."""
 

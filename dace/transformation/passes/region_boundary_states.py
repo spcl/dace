@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 from typing import Any
 
@@ -6,11 +7,9 @@ from dace import properties
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class RegionBoundaryStates(ppl.Pass):
     """
     Brackets a control flow region with an empty state in its parent region when its size symbols demand it.

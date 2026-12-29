@@ -15,7 +15,6 @@ from dace.sdfg.state import ControlFlowRegion, SDFGState, SymbolResolver, is_rea
 from dace.sdfg.utils import data_in_edges
 from dace.sdfg.validation import InvalidSDFGEdgeError
 from dace.symbolic import Truth
-from dace.transformation import transformation
 from dace.transformation.interstate.state_fusion import (
     MATCH_ERRORS,
     StateFusion,
@@ -128,7 +127,6 @@ def mismatched_data_edges(state: SDFGState, owner_sdfg):
             yield eid, e, src_an, dst_an, name
 
 
-@transformation.explicit_cf_compatible
 @properties.make_properties
 class StateFusionExtended(StateFusion):
     """State fusion extended to RAW and WAW dependencies with empty-memlet happens-before edges.

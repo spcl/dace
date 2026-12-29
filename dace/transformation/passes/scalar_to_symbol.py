@@ -28,7 +28,6 @@ from dace.sdfg.type_inference import truncate_integer_divisions
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
 from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import structural_scalars
-from dace.transformation.transformation import explicit_cf_compatible
 
 # Every ``aname[subexpr]`` occurrence in C++ tasklet code.
 CPP_SUBSCRIPT_RE = re.compile(r"([a-zA-Z_][a-zA-Z_0-9]*?)\[(.*?)\]")
@@ -929,7 +928,6 @@ def translate_cpp_tasklet_to_python(code: str):
 
 @dataclass(unsafe_hash=True)
 @props.make_properties
-@explicit_cf_compatible
 class ScalarToSymbolPromotion(passes.Pass):
     CATEGORY: str = "Simplification"
 

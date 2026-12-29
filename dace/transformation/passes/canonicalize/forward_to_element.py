@@ -30,7 +30,6 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import as_outer
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import is_copy_tasklet, tasklet_expr
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def is_scalar_transient(sdfg: SDFG, name: str) -> bool:
@@ -875,7 +874,6 @@ def join_all_reduction_terms(sdfg: SDFG) -> int:
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class JoinReductionTerms(ppl.Pass):
     """Add the terms one map iteration reduces into one element before reducing: one update of memory per iteration
     instead of one per term. A reduction promises no order, so the terms may be combined first. Fused stencil
@@ -900,7 +898,6 @@ class JoinReductionTerms(ppl.Pass):
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class ForwardToElement(ppl.Pass):
     """Forward every staged scalar into the element it reaches, in the three cases of the module docstring."""
 
