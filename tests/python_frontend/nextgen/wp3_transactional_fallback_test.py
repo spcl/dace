@@ -133,6 +133,8 @@ def _content(state):
         "B = A + 1\nif A[0] > 1:\n    k = 2\nelse:\n    k = 3\nB = print(B)\nC = B is None\nA[k] = 1",
         "if A[0] > 1:\n    return A, 1\nelif A[1] > 1:\n    return A[1:3], idx[0]\nreturn print(A), (1, A[0])",
         "if A[0] > 1:\n    return A\nif A[1] > 1:\n    return 1, 2",
+        "B, C = A + 1, A + 2\nT = (C, B)\nB, C = T\nx, y = idx[:2]\nz, w = print(A)",
+        "B = D = A + 1\nB[0] += print(A)\nB[idx[0]] += print(B)",
     ],
 )
 def test_rollback_restores_everything(code):

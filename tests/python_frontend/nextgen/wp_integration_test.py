@@ -551,6 +551,123 @@ def inlined_list(A, stored=dace.program(_stored)):
     return values, a, pair
 
 
+# WP8 with the other packages: unpacking and temporaries that keep the order of evaluation
+
+
+def _add_one(x):
+    x[0] += 1
+    return 2.0
+
+
+def _append_index(values):
+    values.append(1)
+    return len(values)
+
+
+@returns
+def chained_arrays_rebound_in_loop(A):
+    previous = current = np.zeros(6)
+    for i in range(3):
+        previous = current
+        current = previous + A
+    return previous, current
+
+
+@returns
+def unpacking_in_branches(A):
+    if A[0] < 3:
+        a, b = A[:2]
+    else:
+        a, b = 1.0, 2.0
+    return a - b
+
+
+@returns
+def unpacked_arrays_are_the_same_objects(A):
+    a, b = A + 1, A + 2
+    pair = (b, a)
+    a, b = pair
+    a[1] = -1.0
+    b = b * 3
+    return a, b, pair[0], pair[1]
+
+
+@returns
+def unpacked_views_keep_the_array(A):
+    a = A.reshape(2, 3) + 1
+    x, y = a
+    a = a * 2
+    x[0] = 50.0
+    return x, y, a
+
+
+@returns
+def unpacking_exchanges_arrays_in_loop(A):
+    a, b = A + 1, A + 2
+    for i in range(3):
+        pair = (b, a)
+        a, b = pair
+        a[i] = -1.0
+    return a, b
+
+
+@returns
+def unpacked_elements_of_modified_list(A):
+    values = [[1.0], [2.0]]
+    a, b = values
+    a.append(A[0])
+    return len(values[0]), values[0][1] + b[0]
+
+
+@returns
+def chained_names_of_modified_list(A):
+    a = b = []
+    a.append(A[0])
+    b.append(A[1])
+    return len(a), a[1] + b[0]
+
+
+@returns
+def unpacking_error_in_try(A):
+    try:
+        a, b = A[:3]
+        result = a + b
+    except ValueError:
+        result = 5.0
+    return result
+
+
+@returns
+def shape_and_method_in_tuple(A):
+    C = A.reshape(2, 3) + 0
+    return C.shape, C.sum()
+
+
+@returns
+def elements_before_call_in_nested_tuple(A):
+    a = A + 0
+    return a[0], (a[1], _add_one(a)), a[0], a
+
+
+@returns
+def update_reads_target_before_call(A):
+    a, indices = A + 0, []
+    view = a[1:3]
+    a[0] += _add_one(a)
+    view += _add_one(view)
+    a[_append_index(indices)] *= _add_one(a)
+    return a, view, len(indices)
+
+
+@returns
+def loop_variable_after_named_region(A):
+    total = 0.0
+    with dace.named("region"):
+        for i in range(4):
+            total += A[i]
+    return i, total + i
+
+
 def _assert_same(result, expected):
     if isinstance(expected, list) and isinstance(result, np.ndarray):  # Lists of constants
         assert result.tolist() == expected
