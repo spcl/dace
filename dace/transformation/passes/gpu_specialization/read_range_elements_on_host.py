@@ -8,7 +8,7 @@ from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.transformation import gpu_helpers, transformation
+from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 
 
@@ -32,7 +32,6 @@ def rename_range_connector(kernel: nodes.MapEntry, edge: MultiConnectorEdge[Meml
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ReadRangeElementsOnHost(ppl.Pass):
     """Copies every array element that a range connector of a kernel reads into a host scalar before the kernel.
 

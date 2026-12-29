@@ -10,7 +10,7 @@ from dace import SDFG, dtypes, nodes, properties
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import SDFGState, infer_types
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.transformation import gpu_helpers, transformation
+from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap, to_3d_dims, validate_block_size_limits
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import insert_sync_after
@@ -18,7 +18,6 @@ from dace.transformation.passes.scalar_promotion import invalidate_array_connect
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class InferDefaultSchedulesAndStorages(ppl.Pass):
     """:func:`~dace.sdfg.infer_types.set_default_schedule_and_storage_types`: the GPU passes read final schedules."""
 
@@ -34,7 +33,6 @@ class InferDefaultSchedulesAndStorages(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ExpandLibraryNodes(ppl.Pass):
     """Recursive :meth:`SDFG.expand_library_nodes`."""
 
@@ -90,7 +88,6 @@ def check_block_size(state: SDFGState, kernel: nodes.MapEntry) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AddThreadBlockMaps(ppl.Pass):
     """Tiles every kernel without a thread-block map, so that every kernel has one, and checks the size of the others.
 
@@ -133,7 +130,6 @@ class AddThreadBlockMaps(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ReinferConnectorTypes(ppl.Pass):
     """Re-derive NestedSDFG connector types from their inner descriptors.
 
@@ -200,7 +196,6 @@ def stream_unaware_gpu_callbacks(top_sdfg: SDFG) -> list[tuple[SDFGState, nodes.
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
     """Fence host callbacks that touch GPU memory without being stream-aware.
 

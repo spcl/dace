@@ -13,7 +13,7 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, LoopRegion
-from dace.transformation import gpu_helpers, transformation
+from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import StateReachability
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import insert_sync_after
@@ -88,7 +88,6 @@ def written_in(state: SDFGState) -> OrderedSet:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class InsertBlockBarriers(ppl.Pass):
     """Places a block :class:`Sync` wherever the threads of a block must wait for each other.
 

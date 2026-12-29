@@ -92,7 +92,9 @@ def allocate_data_stream(
         capacity = max(32, 1 << (int(capacity) - 1).bit_length())
         ctype = nodedesc.dtype.ctype
         ctypedef = f"dace::GPUQueue<{ctype}, true>"
-        codegen._dispatcher.defined_vars.add(allocname, DefinedType.Stream, ctypedef, allow_shadowing=True)
+        codegen._dispatcher.defined_vars.add(
+            allocname, DefinedType.Stream, dtypes.opaque(ctypedef), allow_shadowing=True
+        )
         declaration_stream.write(
             f"__shared__ {ctype} {allocname}_data[{capacity}];\n"
             f"__shared__ uint32_t {allocname}_seq[{capacity}];\n"
@@ -119,7 +121,7 @@ def allocate_data_stream(
         }
 
         ctypedef = "dace::GPUStream<{type}, {is_pow2}>".format(**fmtargs)
-        codegen._dispatcher.defined_vars.add(allocname, DefinedType.Stream, ctypedef)
+        codegen._dispatcher.defined_vars.add(allocname, DefinedType.Stream, dtypes.opaque(ctypedef))
 
         if is_array_stream_view(sdfg, dfg, node):
             edges = dfg.out_edges(node)
@@ -169,7 +171,9 @@ void __dace_alloc_{location}({type} *ptr, uint32_t size, dace::GPUStream<{type},
             # Popped on the device while tasks push: a queue whose every push is visible on its own
             fmtargs["size"] = sym2cpp(nodedesc.buffer_size)
             ctypedef = "dace::GPUQueue<{type}>".format(**fmtargs)
-            codegen._dispatcher.defined_vars.add(allocname, DefinedType.Stream, ctypedef, allow_shadowing=True)
+            codegen._dispatcher.defined_vars.add(
+                allocname, DefinedType.Stream, dtypes.opaque(ctypedef), allow_shadowing=True
+            )
             function_stream.write(
                 "DACE_EXPORTED void __dace_alloc_{location}(uint32_t size, dace::GPUQueue<{type}>& result);".format(
                     **fmtargs

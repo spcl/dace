@@ -29,7 +29,6 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
@@ -400,7 +399,6 @@ def host_queued_access_nodes(sdfg: SDFG) -> list[nodes.AccessNode]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AutoGPUStreamScheduler(ppl.Pass):
     """Stream 0 everywhere, with sync states where the host waits for GPU work.
 

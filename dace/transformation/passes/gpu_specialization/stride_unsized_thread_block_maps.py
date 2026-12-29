@@ -7,7 +7,7 @@ from typing import Any
 from dace import SDFG, dtypes, properties, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation import gpu_helpers, transformation
+from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 
 
@@ -18,7 +18,6 @@ def names_in(expr: symbolic.SymbolicType) -> set[str]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class StrideUnsizedThreadBlockMaps(ppl.Pass):
     """Sets ``gpu_grid_strided`` on each ``GPU_ThreadBlock`` map whose size the launch of its kernel cannot evaluate, so
     that :class:`~dace.transformation.passes.gpu_strided_maps.LowerStridedGPUMaps` lowers it.

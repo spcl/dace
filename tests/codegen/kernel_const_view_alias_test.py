@@ -38,7 +38,7 @@ def test_the_alias_of_a_read_only_view_is_const():
     assert all(line.startswith("const ") for line in aliases), aliases
     signature = [line for line in code.splitlines() if "__global__" in line]
     assert len(signature) == 1, code[:400]
-    assert "const int * __restrict__ grid" in signature[0], signature[0]
+    assert "const int* __restrict__ grid" in signature[0], signature[0]
 
 
 if __name__ == "__main__":

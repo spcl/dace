@@ -10,7 +10,6 @@ from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import nodes
 from dace.sdfg.state import ReturnBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
     block_states,
     pending_gpu_before,
@@ -24,7 +23,6 @@ def is_stream_wait(state: SDFGState) -> bool:
     return bool(work) and all(isinstance(node, Sync) and node.scope == SyncScope.STREAM for node in work)
 
 
-@transformation.explicit_cf_compatible
 class DropExitStreamSync(ppl.Pass):
     """Empties the states that wait for the GPU stream right before the program returns, except after GPU work that writes
     a host array of the caller.
