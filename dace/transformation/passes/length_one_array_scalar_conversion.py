@@ -360,7 +360,8 @@ STAGING_STATE_PREFIXES = ("stage_copyin", "stage_copyout")
 
 
 def restaging_skips(sdfg: SDFG, read: set[str], written: set[str]) -> OrderedSet[str]:
-    """Signature names staging leaves alone: unreferenced ones, and ones only earlier staging states reference.
+    """Signature names staging leaves alone: optional ones, which may be absent where the copies stand, unreferenced ones,
+    and ones only earlier staging states reference.
 
     Staging keeps the signature array, so without the second group a re-run finds it eligible again and
     chains another copy hop onto the first.
@@ -374,7 +375,12 @@ def restaging_skips(sdfg: SDFG, read: set[str], written: set[str]) -> OrderedSet
     return OrderedSet(
         name
         for name, desc in sdfg.arrays.items()
-        if not desc.transient and (name in staged_only or (name not in read and name not in written))
+        if not desc.transient
+        and (
+            (isinstance(desc, dace.data.Array) and desc.optional)
+            or name in staged_only
+            or (name not in read and name not in written)
+        )
     )
 
 

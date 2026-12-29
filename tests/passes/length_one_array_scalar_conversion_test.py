@@ -999,9 +999,18 @@ def test_a_return_hands_back_a_staged_argument(c: int, expected: float):
     assert out[0] == expected
 
 
+# Reproducer (never remove): an optional length-1 argument was read at the start, ahead of the branch that asks whether it is
+# there: None crashed the program (review of #2553, M2)
+def test_an_optional_argument_is_not_staged():
+    sdfg = program_that_returns_early(optional=True)
+    ConvertLengthOneArraysToScalars(preserve_abi=True).apply_pass(sdfg, {})
+    assert [block.label for block in sdfg.nodes()] == ["first", "branch"]
+
+
 if __name__ == "__main__":
     test_a_return_hands_back_a_staged_argument(0, 2.0)
     test_a_return_hands_back_a_staged_argument(1, 1.0)
+    test_an_optional_argument_is_not_staged()
     test_default_scalarizes_transient_length_one_array()
     test_default_skips_signature_arrays()
     test_interstate_accessor_is_stripped()
