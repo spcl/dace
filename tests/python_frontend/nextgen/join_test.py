@@ -259,19 +259,16 @@ def test_elif_chain_merges():
 
 
 def test_constant_written_into_an_existing_container_merges():
-    """``b = dace.ndarray(...)`` then ``b = 0`` in one branch: a compile-time
-    scalar written into a name that already holds a container converts INTO it
-    (what the classic frontend does), so the branches still agree on the
-    container and the chain merges instead of falling back."""
+    """``b[:] = 0`` in one branch and ``b = a`` in another one: the branches are merged without a callback."""
     import numpy as np
 
     @dace.program
     def choose(a: dace.float32[1]):
         b = dace.ndarray((1,), dtype=dace.float32)
         if a[0] < 0:
-            b = 0
+            b[:] = 0
         elif a[0] < 1:
-            b = 1
+            b[:] = 1
         else:
             b = a
         return b

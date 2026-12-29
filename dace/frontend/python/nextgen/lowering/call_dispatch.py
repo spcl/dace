@@ -7,7 +7,6 @@ on each element, the creation of arrays, or the replacement itself. All other ca
 """
 
 import ast
-import dataclasses
 from typing import Any
 
 import numpy
@@ -291,8 +290,6 @@ def _lower_registry_call(
             return False
         target_access = replacement_calls.target_access(target, inferred, statement, state)
         creation.lower_creation(qualname, target_access, call, statement, state)
-        if isinstance(target, ast.Name) and qualname in ("dace.ndarray", "dace.define_local"):
-            state.context.bindings[target.id] = dataclasses.replace(state.context.bindings[target.id], defined=True)
         return True
 
     if streams.lower_stream_push(call, statement, state):

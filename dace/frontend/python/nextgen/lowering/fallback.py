@@ -14,6 +14,7 @@ category in brackets, so that reports can group callbacks by their cause:
   missing-replacements worklist),
 - ``opaque-syntax:<stmt-type>`` — statement outside the CPA subset (marked
   during canonicalization),
+- ``array-identity`` — whether ``a is b`` for arrays that can be the same at run time,
 - ``pyobject-propagation`` — a consumed operand/callee is an opaque Python
   object produced by an earlier callback,
 - ``inline-fallback:<subreason>`` — a nested ``@dace.program`` call that

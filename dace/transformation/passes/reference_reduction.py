@@ -108,13 +108,6 @@ class ReferenceToView(ppl.Pass):
         if not result:  # Early return
             return result
 
-        # Views only exist in states, so the pointer of a reference that control flow compares (``A is B``) must remain
-        for edge in sdfg.all_interstate_edges():
-            result -= edge.data.free_symbols
-        for region in sdfg.all_control_flow_regions():
-            for code in region.get_meta_codeblocks():
-                result -= code.get_free_symbols()
-
         # A reference whose source is itself a Reference captures the source's
         # current target at set time; a view would dereference the source at
         # use time instead, observing later reference sets (e.g. in a
@@ -239,11 +232,6 @@ class ReferenceToView(ppl.Pass):
 
                 # Replace node's data container with the reference source
                 node.data = refsource.data
-
-            # The source of a reference set that only another candidate used
-            for node in state.data_nodes():
-                if state.degree(node) == 0:
-                    state.remove_node(node)
 
     def _create_view(self, refsource: Memlet, state: SDFGState, node: nodes.AccessNode, predecessor: bool):
         """

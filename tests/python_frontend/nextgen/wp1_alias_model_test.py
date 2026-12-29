@@ -303,7 +303,7 @@ def ident(X):
     return X
 
 
-@program(a10, a10)
+@program(a10, a10, callbacks=1)
 def identity_args(A, B):
     if A is B:
         return 1
@@ -459,7 +459,7 @@ def same2(X, Y):
     return 2
 
 
-@program(a10, a10, lambda: 1)
+@program(a10, a10, lambda: 1, callbacks=4)
 def id_ref(A, B, c):
     if c > 0:
         x = A
@@ -478,7 +478,7 @@ def id_ref(A, B, c):
     return r
 
 
-@program(a10, a10)
+@program(a10, a10, callbacks=1)
 def id_while(A, B):
     u, v = A, B
     n = 0
@@ -549,7 +549,7 @@ def loop_reference_with_other_strides(A):
     return w + 0.0, v + 0.0
 
 
-@program(a10)
+@program(a10, callbacks=1)
 def identity_of_known_branch(A):
     x = A + 1.0
     y = A * 2.0
@@ -571,6 +571,31 @@ def object_refers_to_array(A):
     x[1] = x[2] + 7.0
     z[0] = 5.0
     return z + x
+
+
+@program(a10)
+def constant_for_defined_array(A):
+    b = dace.ndarray([10], dtype=dace.float64)
+    b[:] = 1.0
+    c = b
+    b = 0
+    return b + 2, c + A
+
+
+@program(a10)
+def constant_for_array_with_one_element(A):
+    x = np.zeros(1)
+    y = x
+    x = 3.0
+    return x + A[1], y
+
+
+@program(a10)
+def constant_for_declared_array(A):
+    b: dace.float64[10] = A + 1.0
+    v = b[2:4]
+    b = 5
+    return b, v + 0.0
 
 
 def _equal(expected, actual):

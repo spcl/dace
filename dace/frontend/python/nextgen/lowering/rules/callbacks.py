@@ -30,6 +30,7 @@ from dace.frontend.python.nextgen.lowering.access import DataAccess
 from dace.frontend.python.nextgen.lowering.mechanisms import iteration
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.provenance import describe_statement
+from dace.frontend.python.nextgen.semantics import none_tests
 from dace.frontend.python.nextgen.semantics.indexing import NEWAXIS, AxisKind
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint, return_hint
 from dace.memlet import Memlet
@@ -91,6 +92,9 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
             _replace_array_by_object(name, name in flow.reads | unassigned, name in shared, inputs, statement, state)
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
+    for each in statements:
+        for node in ast.walk(each):
+            inputs.unify_compared_arrays(node)
     for name in sorted(flow.bound & inputs.symbols.keys()):  # The result has another type than the symbol
         previous = state.context.fresh_name(f"__previous_{name}")
         inputs.symbols[previous] = inputs.symbols.pop(name)
@@ -441,6 +445,27 @@ class _CallbackInputs:
                 self.values[name] = ast.Name(id=existing, ctx=ast.Load())
                 return
         self.containers[name] = container
+
+    def unify_compared_arrays(self, node: ast.AST) -> None:
+        """
+        Makes the operands of ``a is b`` the same object if they are the same array. A callback receives a new object
+        for each container, although references and arguments can refer to the same array.
+        """
+        operands = none_tests.identity_operands(node)
+        if operands is None or not all(isinstance(operand, ast.Name) for operand in operands):
+            return
+        names = [operand.id for operand in operands]
+        parameters = [self.values.get(name, ast.Name(id=name)) for name in names]
+        if not all(isinstance(each, ast.Name) and each.id in self.containers for each in parameters):
+            return
+        first, second = (each.id for each in parameters)
+        descriptors = [self.state.context.containers[self.containers[each]] for each in (first, second)]
+        if first == second or not any(isinstance(each, data.Array) for each in descriptors):
+            return
+        layouts = [f"getattr({each}, '__array_interface__', None)" for each in (first, second)]
+        code = f"{first} if {layouts[0]} == {layouts[1]} else {second}"
+        self.values.pop(names[1], None)  # Follows the values that it uses
+        self.values[names[1]] = ast.parse(code, mode="eval").body
 
     def _add_reversed_view(self, name: str, view: DataAccess) -> None:
         """Adds a name that refers to an array in the opposite direction, which is a view in Python as well."""

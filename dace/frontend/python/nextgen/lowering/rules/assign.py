@@ -284,6 +284,12 @@ def _lower_name_assign(
 
     if isinstance(value, (ast.Name, ast.Attribute)):
         source_access = resolve_access(value, state)
+        # The callee does not assign another object to the name after it returned
+        if source_access is not None and getattr(statement, "is_result", False):
+            source = source_access.descriptor
+            if isinstance(source.dtype, dtypes.pyobject) or isinstance(source, data.Reference):
+                state.context.bind(target.id, source_access.container)
+                return
         # The source reference may be set again later, so copy the pointer instead of binding the name to its container
         if source_access is not None and state.context.can_be_set(source_access.container):
             reference_descriptor = copy.deepcopy(source_access.descriptor)
@@ -302,11 +308,6 @@ def _lower_name_assign(
         if source_access is not None and structure_support.supports_member_access(source_access.descriptor):
             state.context.bind(target.id, source_access.container)
             return
-        # The callee does not assign another object to the name after it returned
-        if source_access is not None and getattr(statement, "is_result", False):
-            if isinstance(source_access.descriptor.dtype, dtypes.pyobject):
-                state.context.bind(target.id, source_access.container)
-                return
         # Arrays are mutable, so both names must refer to the same container
         if source_access is not None and isinstance(source_access.descriptor, data.Array):
             state.context.bind(target.id, source_access.container)
@@ -827,7 +828,7 @@ def prepare_name_target(
     # A declared type takes precedence over the types of assigned values: ``total: float32 = 0`` is not an integer
     if binding is not None and binding.kind == "container" and binding.declared:
         declared = state.context.containers[binding.container]
-        if _writable_as(declared, result_descriptor):
+        if _writable_as(declared, result_descriptor) and not _is_scalar_for_array(declared, inferred, statement):
             if _can_overwrite(target.id, statement, state):
                 return DataAccess.whole(binding.container, declared)
             container = state.context.add_container(target.id, copy.deepcopy(declared))
@@ -838,25 +839,19 @@ def prepare_name_target(
     # loop needs otherwise, but it is only correct if nothing else can use this memory.
     if binding is not None and binding.kind == "container":
         existing = state.context.containers[binding.container]
-        if _compatible(existing, result_descriptor) and _can_overwrite(target.id, statement, state):
-            if (binding.literal and inferred.kind != "constant") or binding.defined:
-                state.context.bindings[target.id] = dataclasses.replace(
-                    binding, literal=binding.literal and inferred.kind == "constant", defined=False
-                )
+        if (
+            _compatible(existing, result_descriptor)
+            and not _is_scalar_for_array(existing, inferred, statement)
+            and _can_overwrite(target.id, statement, state)
+        ):
+            if binding.literal and inferred.kind != "constant":
+                state.context.bindings[target.id] = dataclasses.replace(binding, literal=False)
             return DataAccess.whole(binding.container, existing)
         if isinstance(existing, data.Scalar) and isinstance(result_descriptor, data.Scalar):
             literals = [binding.literal, _is_literal(inferred)]
             if binding.loop_carried:
                 if existing.dtype == promoted_scalar_type([existing, result_descriptor], literals):
                     return DataAccess.whole(binding.container, existing)
-
-        elif (
-            binding.defined and inferred.kind in ("constant", "symbolic") and _writable_as(existing, result_descriptor)
-        ):
-            # A scalar fills an array that has no contents yet. The branches of an ``if`` statement can then agree on a
-            # container (``b = dace.ndarray(...)``, and ``b = 0`` or ``b = A`` in the branches).
-            if _can_overwrite(target.id, statement, state):
-                return DataAccess.whole(binding.container, existing)
 
     if binding is not None and binding.kind == "container" and _updates_in_place(statement):
         existing = state.context.containers[binding.container]
@@ -902,6 +897,18 @@ def _check_type_of_update(existing: data.Data, inferred: Inferred, statement: as
             f'Cannot store the result of "{astutils.unparse(statement.value)}" ({result}) in an array of type {target}. '
             "Use an array of another type, or convert the result."
         )
+
+
+def _is_scalar_for_array(existing: data.Data, inferred: Inferred, statement: ast.Assign) -> bool:
+    """
+    Whether a statement assigns a scalar to the name of an array (``b = 0``). The name then refers to the scalar, and only
+    ``b[:] = 0`` fills the array. Computed scalars can still use an array with one element, see :func:`_compatible`.
+    """
+    if not isinstance(existing, data.Array) or _updates_in_place(statement):
+        return False
+    if inferred.kind in ("constant", "symbolic"):
+        return True
+    return inferred.is_data and isinstance(inferred.descriptor, data.Scalar) and _element_count(existing) != 1
 
 
 def _can_overwrite(name: str, statement: ast.Assign, state: LoweringState) -> bool:
