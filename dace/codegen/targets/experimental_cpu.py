@@ -60,6 +60,7 @@ from dace.transformation.passes.analysis.loop_analysis import counter_used_outsi
 from dace.transformation.passes.analysis.scatter_reductions import one_element
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import MAP_DIMENSIONS, PARALLEL
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import NESTED_REASON
+from dace.transformation.passes.inline_tasklet_connectors import share_memory_through_view
 from dace.transformation.passes.mark_simd_maps import lanes_fold_apart
 from dace.utils import find_new_name
 
@@ -341,7 +342,9 @@ def hands_on_unchanged(
         and isinstance(dst_node, nodes.AccessNode)
         and src_node.data == dst_node.data
         and all(
-            e.data.data == src_node.data and (e.data.other_subset is None or e.data.other_subset == e.data.subset)
+            e.data.data == src_node.data
+            and e.data.wcr is None
+            and (e.data.other_subset is None or e.data.other_subset == e.data.subset)
             for e in dfg.memlet_path(edge)
         )
     )
@@ -1129,6 +1132,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             else:
                 inline[name] = in_map.get(name, out_map.get(name))
 
+        self._drop_late_accesses(state_dfg, node, inline)
         self._drop_captured_inlines(node, inline)
 
         # Skipping the copy dispatch also skips registering its target (e.g. the CUDA setup a host-side
@@ -1139,6 +1143,26 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             if name in out_edges:
                 self._register_inlined_copy_target(sdfg, state_dfg, node, out_edges[name], is_output=True)
         return inline
+
+    def _drop_late_accesses(self, state_dfg, node, inline: dict[str, str]) -> None:
+        # A value is read before the body and stored after it. Spliced into the body, an input named after an output
+        # that stores to its container would read the new value.
+        statements = [set(IDENTIFIER_TOKENS.findall(text)) for text in node.code.as_string.split(";")]
+        loops = any(not names.isdisjoint(("for", "while", "do", "goto")) for names in statements)
+        for read in state_dfg.in_edges(node):
+            for write in state_dfg.out_edges(node):
+                if read.data.is_empty() or write.data.is_empty():
+                    continue
+                if read.data.data != write.data.data and not share_memory_through_view(state_dfg, read, write):
+                    continue
+                reads = [index for index, names in enumerate(statements) if read.dst_conn in names]
+                stores = [index for index, names in enumerate(statements) if write.src_conn in names]
+                if not reads or not stores or not (loops or reads[-1] > stores[0]):
+                    continue
+                if not isinstance(node.in_connectors[read.dst_conn], dtypes.pointer):
+                    inline.pop(read.dst_conn, None)
+                elif not isinstance(node.out_connectors[write.src_conn], dtypes.pointer):
+                    inline.pop(write.src_conn, None)
 
     def _drop_captured_inlines(self, node, inline: dict[str, str]) -> None:
         # Drop every connector whose access text names an identifier the body declares (``tblis_tensor A``

@@ -4,7 +4,7 @@ name: NASA/NOAA pyFV3 repository build test
 
 on:
   push:
-    branches: [ main, ci-fix, romanc/stree-v2 ]
+    branches: [ main, ci-fix, extended, romanc/stree-v2 ]
   pull_request:
     branches: [ main, ci-fix, romanc/stree-v2 ]
   merge_group:

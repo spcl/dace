@@ -16,7 +16,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, dealias, nodes
 from dace.sdfg import state as dstate
 from dace.sdfg import utils as dace_utils
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ControlFlowBlock, LoopRegion
 
 try:
     from dace.libraries.onnx.forward_implementation_abc import ONNXForward
@@ -38,6 +38,7 @@ from dace.autodiff.base_abc import (
     find_backward_implementation,
 )
 from dace.autodiff.data_forwarding.manager import DataForwardingManager
+from dace.autodiff.data_forwarding.store import enclosing_loop_dimensions
 from dace.autodiff.implementations.dace_nodes import DaceNodeBackwardImplementations
 
 
@@ -156,6 +157,12 @@ class BackwardPassGenerator:
             for assign_symbol, assignment in edge.data.assignments.items():
                 self.interstate_symbols[assign_symbol] = assignment
 
+        #: Names whose value in the backward pass can differ from the one a forward condition read
+        self.changing_names: OrderedSet[str] = self.find_changing_names()
+
+        #: Conditions to store in the forward pass: (block that evaluates it, condition, stored element)
+        self.conditions_to_store: list[tuple[ControlFlowBlock, str, Memlet]] = []
+
         # Validate parameters and setup SDFG configuration
         self._validate_gradients()
         self._setup_sdfg_configuration(sdfg, backward_sdfg, given_gradients)
@@ -269,6 +276,9 @@ class BackwardPassGenerator:
 
         # Forward required data by the backward pass according to a user defined strategy
         self.data_forwarding_manager.forward_data_to_backward_pass()
+
+        # Store the branch conditions that the backward pass can not evaluate again
+        self.store_conditions()
 
         # The reversed nested SDFG's connectors describe the forward node's narrowed descriptors; restate them
         self._integrate_reversed_nested_sdfgs()
@@ -438,6 +448,54 @@ class BackwardPassGenerator:
 
                 bwd_parent_graph.add_edge(src=reversed_loop, dst=bwd_src, data=dace.InterstateEdge())
 
+    def find_changing_names(self) -> OrderedSet[str]:
+        """Find the data and symbols that the backward pass can not read again to evaluate a forward condition."""
+        assignments: dict[str, OrderedSet[str]] = {}
+        for edge in self.sdfg.all_interstate_edges():
+            for symbol, value in edge.data.assignments.items():
+                assignments.setdefault(symbol, OrderedSet()).add(str(value))
+        loops = [region for region in self.sdfg.all_control_flow_regions() if isinstance(region, LoopRegion)]
+        loop_variables = OrderedSet(loop.loop_variable for loop in loops)
+
+        # The backward pass repeats each assignment once, at its start. This gives the same value only if
+        # there is one assignment, which reads nothing that changes.
+        changing = OrderedSet(name for name in self.sdfg.arrays if name not in self.read_only_arrays)
+        size = -1
+        while size != len(changing):
+            size = len(changing)
+            for symbol, values in assignments.items():
+                reads = {name for value in values for name in CodeBlock(value).get_free_symbols()}
+                if len(values) > 1 or any(name in changing or name in loop_variables for name in reads):
+                    changing.add(symbol)
+        return changing
+
+    def backward_condition(self, edge: dstate.Edge[dace.InterstateEdge]) -> str:
+        """Get the expression that gives the value of a forward edge condition in the backward pass."""
+        condition = edge.data.condition
+        if not any(name in self.changing_names for name in condition.get_free_symbols()):
+            return condition.as_string
+
+        # Keep one value per iteration of the enclosing loops
+        sizes, loop_variables = enclosing_loop_dimensions(self, edge.src)
+        name, desc = self.sdfg.add_transient("stored_condition", sizes or [1], dtypes.bool_, find_new_name=True)
+        if self.separate_sdfgs:
+            self.backward_input_arrays[name] = desc
+            backward_desc = copy.deepcopy(desc)
+            backward_desc.transient = False
+            self.backward_sdfg.add_datadesc(name, backward_desc)
+        element = f"{name}[{', '.join(loop_variables) or '0'}]"
+        self.conditions_to_store.append((edge.src, condition.as_string, Memlet(element)))
+        return element
+
+    def store_conditions(self) -> None:
+        """Evaluate and store the recorded conditions in the forward pass, right before they are used."""
+        for block, condition, memlet in self.conditions_to_store:
+            symbol = self.sdfg.find_new_symbol("condition")
+            self.sdfg.add_symbol(symbol, dtypes.bool_)
+            state = block.parent_graph.add_state_after(block, "store_condition", assignments={symbol: condition})
+            tasklet = state.add_tasklet("store_condition", {}, {"stored"}, f"stored = {symbol}")
+            state.add_edge(tasklet, "stored", state.add_write(memlet.data), None, memlet)
+
     def _fill_interstate_edge_conditions_in_scope(self, graph: SDFG | LoopRegion) -> None:
         """
         Get all the nodes within this graph in topological order,
@@ -482,7 +540,7 @@ class BackwardPassGenerator:
                     src_state_condition = conditions_map[src_state]
 
                     # Add the condition in the current edge
-                    current_edge_condition = edge.data.condition.as_string
+                    current_edge_condition = self.backward_condition(edge)
 
                     # New backward edge condition
                     # Handle "1" (unconditional) to avoid creating expressions like "1 and condition"
@@ -758,7 +816,8 @@ class BackwardPassGenerator:
             # Create a copy of new memlet that will keep its other subset
             # We want to copy the elements to their same indices in the new tmp array
             # Create a new memlet that copies what memlet is writing to to the tmp
-            new_memlet_subset = memlet.subset if memlet.data == forward_node.data else memlet.other_subset
+            # In a copy within one container, only the direction of the memlet tells which region is written
+            new_memlet_subset = memlet.dst_subset
             original_to_tmp_memlet = dace.Memlet(
                 data=backward_node.data,
                 subset=copy.deepcopy(new_memlet_subset),
@@ -1805,7 +1864,7 @@ class BackwardPassGenerator:
                         zero_in_dege = backward_state.in_edges(node)
                         assert len(zero_in_dege) == 1
                         zeroed_memlet = zero_in_dege[0].data
-                        if zeroed_memlet.subset == edge.data.subset:
+                        if zeroed_memlet.subset == edge.data.get_dst_subset(edge, forward_state):
                             backward_dst_node = node
                             break
 
@@ -1829,24 +1888,11 @@ class BackwardPassGenerator:
 
                 # If this is a connection between two access nodes we need to flip the memlet subsets
                 if isinstance(forward_node, nodes.AccessNode):
-                    # Special case for when the two access nodes are the same
-                    if forward_node.data == dest_node.data and fwd_memlet.other_subset is not None:
-                        new_memlet = dace.Memlet(
-                            data=self.reverse_map[forward_node].data,
-                            subset=copy.deepcopy(fwd_memlet.other_subset),
-                            other_subset=copy.deepcopy(fwd_memlet.subset),
-                        )
-                    else:
-                        new_memlet = dace.Memlet(
-                            data=self.reverse_map[forward_node].data,
-                            subset=copy.deepcopy(
-                                fwd_memlet.subset if fwd_memlet.data == forward_node.data else fwd_memlet.other_subset
-                            ),
-                            other_subset=copy.deepcopy(
-                                fwd_memlet.other_subset if fwd_memlet.data == forward_node.data else fwd_memlet.subset
-                            ),
-                        )
-                    memlet = new_memlet
+                    memlet = dace.Memlet(
+                        data=self.reverse_map[forward_node].data,
+                        subset=copy.deepcopy(fwd_memlet.get_src_subset(edge, forward_state)),
+                        other_subset=copy.deepcopy(fwd_memlet.get_dst_subset(edge, forward_state)),
+                    )
             if input_conn not in self.result_map[dest_node].required_grad_names:
                 continue
             new_edge = backward_state.add_edge(

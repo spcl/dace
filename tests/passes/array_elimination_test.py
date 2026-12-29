@@ -656,6 +656,63 @@ def test_a_copy_read_behind_a_write_folds_when_its_readers_precede_the_later_one
     assert np.array_equal(c, [1, 2, 2, 3]) and out[0] == 2
 
 
+def copy_before_overwrite(name: str, overwrites: str, read_first: bool) -> dace.SDFG:
+    """``A = x; t = A; A[overwrites] = 0; y = t[0:4]`` in one state. The copy precedes the overwrite, its reader only with
+    ``read_first``."""
+    sdfg = dace.SDFG(name)
+    for array in ("x", "A", "y"):
+        sdfg.add_array(array, [8], dace.float64)
+    sdfg.add_transient("t", [4], dace.float64)
+    state = sdfg.add_state()
+    old, new, copied, y = (state.add_access(array) for array in ("A", "A", "t", "y"))
+    state.add_mapped_tasklet(
+        "fill",
+        dict(i="0:8"),
+        dict(v=dace.Memlet("x[i]")),
+        "o = v",
+        dict(o=dace.Memlet("A[i]")),
+        external_edges=True,
+        output_nodes=dict(A=old),
+    )
+    state.add_nedge(old, copied, dace.Memlet("A[0:4] -> [0:4]"))
+    _, clear, _ = state.add_mapped_tasklet(
+        "clear",
+        dict(i=overwrites),
+        {},
+        "o = 0",
+        dict(o=dace.Memlet("A[i]")),
+        external_edges=True,
+        output_nodes=dict(A=new),
+    )
+    state.add_nedge(old, clear, dace.Memlet())
+    state.add_mapped_tasklet(
+        "use",
+        dict(i="0:4"),
+        dict(v=dace.Memlet("t[i]")),
+        "o = v",
+        dict(o=dace.Memlet("y[i]")),
+        external_edges=True,
+        input_nodes=dict(t=copied),
+        output_nodes=dict(y=y),
+    )
+    if read_first:
+        state.add_nedge(y, clear, dace.Memlet())
+    return sdfg
+
+
+# Reproducer (never remove): a copy of a container written before was folded past its overwrite, y was 0 (ArrayElimination)
+@pytest.mark.parametrize(
+    "overwrites, read_first, folds", [("0:8", False, False), ("0:8", True, True), ("4:8", False, True)]
+)
+def test_a_copy_folds_only_if_its_readers_end_before_the_source_is_overwritten(overwrites, read_first, folds):
+    sdfg = copy_before_overwrite(f"copy_before_overwrite_{folds}_{read_first}", overwrites, read_first)
+    Pipeline([ArrayElimination()]).apply_pass(sdfg, {})
+    assert ("t" not in sdfg.arrays) == folds
+    x, A, y = np.arange(1.0, 9.0), np.zeros(8), np.zeros(8)
+    sdfg(x=x, A=A, y=y)
+    assert np.array_equal(y[:4], x[:4])
+
+
 if __name__ == "__main__":
     test_redundant_simple()
     test_merge_simple()
@@ -675,3 +732,6 @@ if __name__ == "__main__":
     test_a_buffer_flushed_into_an_array_read_again_folds_when_the_old_value_is_read_first(True)
     test_a_copy_read_behind_a_write_folds_when_its_readers_precede_the_later_ones(False)
     test_a_copy_read_behind_a_write_folds_when_its_readers_precede_the_later_ones(True)
+    test_a_copy_folds_only_if_its_readers_end_before_the_source_is_overwritten("0:8", False, False)
+    test_a_copy_folds_only_if_its_readers_end_before_the_source_is_overwritten("0:8", True, True)
+    test_a_copy_folds_only_if_its_readers_end_before_the_source_is_overwritten("4:8", False, True)

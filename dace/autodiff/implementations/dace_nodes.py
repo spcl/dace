@@ -405,7 +405,11 @@ class DaceNodeBackwardImplementations:
             Required gradient: dx (∂L/∂x)
             Generated code: ``dx_gradient = dy_gradient * (2*x + 2)``
         """
-        output_exprs, indexed_objects_map = ad_utils.code_to_exprs(code_str, tasklet, sdfg.symbols)
+        # The code may also read the variables of the loops around the state, which the backward loops define too
+        symbols = {
+            name: dtype for name, dtype in forward_state.symbols_defined_at_state().items() if name not in sdfg.arrays
+        }
+        output_exprs, indexed_objects_map = ad_utils.code_to_exprs(code_str, tasklet, symbols)
 
         # for each output that an input is used in, there will be an entry for the expression of the
         # grad in this list in the final code snippet. When we generate the final code for the
@@ -491,9 +495,8 @@ class DaceNodeBackwardImplementations:
 
                 string_symbols = {str(symb) for symb in input_symbols}
 
-                # If there are any symbols that are defined at the global SDFG scope
-                # We do not need to add these as inputs to the reverse tasklet
-                string_symbols = string_symbols.difference(set(sdfg.symbols.keys()))
+                # Symbols that the state sees are no inputs of the reverse tasklet
+                string_symbols = string_symbols.difference(symbols)
                 rev_inputs |= string_symbols | {rev_input_grad_name}
 
                 diff_code_str = f"{rev_input_grad_name} * ({str(diff_expr)})"

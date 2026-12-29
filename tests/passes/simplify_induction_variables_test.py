@@ -808,7 +808,7 @@ def test_a_kernel_in_a_loop_over_rows_at_offsets_computes_the_same_values():
 
 
 # Reproducer (never remove): the last value of a loop was dropped if only a nested SDFG after the loop read it, so the
-# program read the value before the loop (SimplifyInductionVariables, 122-symbol-repo)
+# program read the value before the loop (SimplifyInductionVariables, 4091ecca9e)
 def test_a_nested_sdfg_after_the_loop_reads_the_last_value():
     inner = dace.SDFG("reads_last")
     inner.add_symbol("k", dace.int64)
