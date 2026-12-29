@@ -28,7 +28,6 @@ from dace.codegen.targets.new_gpu_helpers.gpu_utils import (
 from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
     dynamic_map_input_args,
     dynamic_shared_memory_request,
-    gpu_runtime_code,
     location_condition,
     location_index_exprs,
     plan_shared_memory,
@@ -68,13 +67,8 @@ NEW_GPU_SCHEDULES = [
     dtypes.ScheduleType.GPU_Warp,
 ]
 
-#: Schedules a pass of ``lower_and_generate_code`` must lower before this code generator runs, with that pass
-LOWERED_BEFORE_CODEGEN = {dtypes.ScheduleType.GPU_ThreadBlock_Dynamic: "LowerDynamicThreadBlockMaps"}
-
 #: GPU schedules this code generator refuses
-UNSUPPORTED_GPU_SCHEDULES = [
-    s for s in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN + [dtypes.ScheduleType.GPU_Persistent] if s not in NEW_GPU_SCHEDULES
-]
+UNSUPPORTED_GPU_SCHEDULES = [schedule for schedule in dtypes.GPU_SCHEDULES if schedule not in NEW_GPU_SCHEDULES]
 
 #: The stream parameter of a kernel wrapper
 KERNEL_STREAM_ARG = "gpu_stream"
@@ -120,10 +114,8 @@ class NewGPUCodeGen(TargetCodeGenerator):
         self.extra_nsdfg_args: list[tuple[str, str, str]] = []
 
         self._cpu_codegen = self._dispatcher.get_generic_node_dispatcher()
-        # Unsupported and must-be-lowered schedules are dispatched here too, so they are refused by name
-        self._dispatcher.register_map_dispatcher(
-            NEW_GPU_SCHEDULES + UNSUPPORTED_GPU_SCHEDULES + list(LOWERED_BEFORE_CODEGEN), self
-        )
+        # Unsupported schedules are dispatched here too, so they are refused by name
+        self._dispatcher.register_map_dispatcher(NEW_GPU_SCHEDULES + UNSUPPORTED_GPU_SCHEDULES, self)
         self._dispatcher.register_node_dispatcher(self, self.node_dispatch_predicate)
         self._dispatcher.register_state_dispatcher(self, self.state_dispatch_predicate)
 
@@ -163,11 +155,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
             if not isinstance(node, nodes.MapEntry):
                 continue
             schedule = node.map.schedule
-            if schedule in LOWERED_BEFORE_CODEGEN:
-                raise NotImplementedError(
-                    f"Map {node.map.label} still has schedule {schedule.name}: {LOWERED_BEFORE_CODEGEN[schedule]} must "
-                    "lower it before GPU code generation"
-                )
             if schedule in UNSUPPORTED_GPU_SCHEDULES:
                 raise NotImplementedError(
                     f"The new GPU code generator does not implement {schedule.name} maps ({node.map.label}) yet"
@@ -272,11 +259,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
             if strategy.SCHEDULE == schedule:
                 strategy(codegen=self).generate(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
                 return
-        if schedule == dtypes.ScheduleType.GPU_Device:
-            raise NotImplementedError(
-                f"GPU_Device map {scope_entry.map.label} is nested in a kernel: LowerNestedGPUDeviceMaps must "
-                "lower it before GPU code generation"
-            )
         raise NotImplementedError(
             f"GPU code generation does not implement {schedule.name} maps nested in a kernel ({scope_entry.map.label})"
         )
@@ -1001,16 +983,9 @@ class NewGPUCodeGen(TargetCodeGenerator):
             raise NotImplementedError(f"Deallocation not implemented for storage type: {nodedesc.storage.name}")
 
     def get_generated_codeobjects(self):
-        self._codeobject.code = gpu_runtime_code(
-            self._frame,
-            self._global_sdfg,
-            self.backend,
-            any(pooled_transients(nested) for nested in self._global_sdfg.all_sdfgs_recursive()),
-            self._initcode,
-            self._exitcode,
-            self._globalcode.getvalue(),
-            self._localcode.getvalue(),
-            self._num_gpu_streams,
+        has_pool = any(pooled_transients(nested) for nested in self._global_sdfg.all_sdfgs_recursive())
+        self._codeobject.code = CUDACodeGen.runtime_code(
+            self, self.target_name, has_pool, self._num_gpu_streams, nevents=0
         )
         return [self._codeobject]
 
@@ -1141,8 +1116,3 @@ class KernelSpec:
         )
         #: Thread-block maps every thread of the block takes part in
         self.whole_warp_maps: set[nodes.MapEntry] = OrderedSet()
-
-        if cudaCodeGen.backend not in ["cuda", "hip"]:
-            raise ValueError(
-                f"Unsupported backend '{cudaCodeGen.backend}' in NewGPUCodeGen. Only 'cuda' and 'hip' are supported."
-            )

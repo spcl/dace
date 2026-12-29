@@ -56,6 +56,7 @@ from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 if TYPE_CHECKING:
     from dace.codegen.targets.cpu import CPUCodeGen
     from dace.codegen.targets.framecode import DaCeCodeGenerator
+    from dace.codegen.targets.new_gpu import NewGPUCodeGen
 
 #: Host flags a device compiler must not be handed: warnings that only fire inside the CUDA headers,
 #: and position-independent code, which CMake already adds itself for a shared library.
@@ -439,55 +440,67 @@ class CUDACodeGen(TargetCodeGenerator):
 
     # Generate final code
     def get_generated_codeobjects(self):
+        self._codeobject.code = self.runtime_code(
+            self, "cuda", self.has_pool, max(1, self._cuda_streams), max(1, self._cuda_events)
+        )
+        return [self._codeobject]
+
+    @staticmethod
+    def runtime_code(
+        codegen: "CUDACodeGen | NewGPUCodeGen", target: str, has_pool: bool, nstreams: int, nevents: int
+    ) -> str:
+        """The file with the kernels of ``codegen`` and what sets up and closes the GPU around them."""
         fileheader = CodeIOStream()
 
-        self._frame.generate_fileheader(self._global_sdfg, fileheader, "cuda")
+        codegen._frame.generate_fileheader(codegen._global_sdfg, fileheader, "cuda")
 
         initcode = CodeIOStream()
-        for sd in self._global_sdfg.all_sdfgs_recursive():
+        for sd in codegen._global_sdfg.all_sdfgs_recursive():
             if None in sd.init_code:
                 initcode.write(codeblock_to_cpp(sd.init_code[None]), sd)
             if "cuda" in sd.init_code:
                 initcode.write(codeblock_to_cpp(sd.init_code["cuda"]), sd)
-        initcode.write(self._initcode.getvalue())
+        initcode.write(codegen._initcode.getvalue())
 
         exitcode = CodeIOStream()
-        for sd in self._global_sdfg.all_sdfgs_recursive():
+        for sd in codegen._global_sdfg.all_sdfgs_recursive():
             if None in sd.exit_code:
                 exitcode.write(codeblock_to_cpp(sd.exit_code[None]), sd)
             if "cuda" in sd.exit_code:
                 exitcode.write(codeblock_to_cpp(sd.exit_code["cuda"]), sd)
-        exitcode.write(self._exitcode.getvalue())
+        exitcode.write(codegen._exitcode.getvalue())
 
-        if self.backend == "cuda":
+        if codegen.backend == "cuda":
             backend_header = "cuda_runtime.h"
-        elif self.backend == "hip":
+        elif codegen.backend == "hip":
             backend_header = "hip/hip_runtime.h"
         else:
-            raise NameError(f'GPU backend "{self.backend}" not recognized')
+            raise NameError(f'GPU backend "{codegen.backend}" not recognized')
 
-        params_comma = self._global_sdfg.init_signature(free_symbols=self._frame.free_symbols(self._global_sdfg))
+        params_comma = codegen._global_sdfg.init_signature(
+            free_symbols=codegen._frame.free_symbols(codegen._global_sdfg)
+        )
         if params_comma:
             params_comma = ", " + params_comma
 
         pool_header = ""
-        if self.has_pool:
+        if has_pool:
             poolcfg = int(Config.get("compiler", "cuda", "mempool_release_threshold"))
             pool_header = """
     {backend}MemPool_t mempool;
     DACE_GPU_CHECK({backend}DeviceGetDefaultMemPool(&mempool, __dace_device));
     uint64_t threshold = {poolcfg_threshold};
     DACE_GPU_CHECK({backend}MemPoolSetAttribute(mempool, {backend}MemPoolAttrReleaseThreshold, &threshold));
-""".format(backend=self.backend, poolcfg_threshold=("UINT64_MAX" if poolcfg == -1 else poolcfg))
+""".format(backend=codegen.backend, poolcfg_threshold=("UINT64_MAX" if poolcfg == -1 else poolcfg))
 
-        self._codeobject.code = """
+        return """
 #include <{backend_header}>
 #include <dace/dace.h>
 
 {file_header}
 
-DACE_EXPORTED int __dace_init_cuda({sdfg_state_name} *__state{params});
-DACE_EXPORTED int __dace_exit_cuda({sdfg_state_name} *__state);
+DACE_EXPORTED int __dace_init_{target}({sdfg_state_name} *__state{params});
+DACE_EXPORTED int __dace_exit_{target}({sdfg_state_name} *__state);
 DACE_EXPORTED int __dace_gpu_last_error({sdfg_state_name} *__state);
 DACE_EXPORTED void __dace_gpu_drain_error({sdfg_state_name} *__state);
 DACE_EXPORTED bool __dace_gpu_set_stream({sdfg_state_name} *__state, int streamid, gpuStream_t stream);
@@ -495,7 +508,7 @@ DACE_EXPORTED void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStr
 
 {other_globalcode}
 
-int __dace_init_cuda({sdfg_state_name} *__state{params}) {{
+int __dace_init_{target}({sdfg_state_name} *__state{params}) {{
     int count;
 
     // Check that we are able to run {backend} code
@@ -548,7 +561,7 @@ int __dace_init_cuda({sdfg_state_name} *__state{params}) {{
     return 0;
 }}
 
-int __dace_exit_cuda({sdfg_state_name} *__state) {{
+int __dace_exit_{target}({sdfg_state_name} *__state) {{
     {exitcode}
 
     // Synchronize and check for CUDA errors
@@ -607,20 +620,19 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
 {localcode}
 """.format(
             params=params_comma,
-            sdfg_state_name=mangle_dace_state_struct_name(self._global_sdfg),
+            sdfg_state_name=mangle_dace_state_struct_name(codegen._global_sdfg),
             initcode=initcode.getvalue(),
             exitcode=exitcode.getvalue(),
-            other_globalcode=self._globalcode.getvalue(),
-            localcode=self._localcode.getvalue(),
+            other_globalcode=codegen._globalcode.getvalue(),
+            localcode=codegen._localcode.getvalue(),
             file_header=fileheader.getvalue(),
-            nstreams=max(1, self._cuda_streams),
-            nevents=max(1, self._cuda_events),
-            backend=self.backend,
+            nstreams=nstreams,
+            nevents=nevents,
+            backend=codegen.backend,
             backend_header=backend_header,
             pool_header=pool_header,
+            target=target,
         )
-
-        return [self._codeobject]
 
     def node_dispatch_predicate(self, sdfg, state, node):
         # NOTE: Works on nodes and scopes

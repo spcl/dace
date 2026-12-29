@@ -156,7 +156,20 @@ def test_a_tasklet_of_one_block_counts_the_blocks_of_the_whole_grid():
     assert "if ((blockIdx.x + gridDim.x * blockIdx.y) == 0)" in device, device
 
 
+# Reproducer (never remove): a kernel without arguments got an empty list of arguments, which is no valid C++ (second #2259 review, 16)
+def test_a_kernel_without_arguments_has_a_valid_argument_list():
+    sdfg = dace.SDFG("no_arguments")
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("nothing", {"i": "0:32"}, schedule=dtypes.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet("use", {}, {}, "(void)i;", language=dtypes.Language.CPP, side_effects=True)
+    state.add_nedge(entry, tasklet, dace.Memlet())
+    state.add_nedge(tasklet, exit_node, dace.Memlet())
+    _, device = generated(sdfg, "new")
+    assert re.search(r"_args\[\] = \{ nullptr \};", device), device
+
+
 if __name__ == "__main__":
+    test_a_kernel_without_arguments_has_a_valid_argument_list()
     test_a_tasklet_of_one_block_counts_the_blocks_of_the_whole_grid()
     test_a_range_connector_is_defined_where_the_range_is_evaluated()
     for name in ("limit", "bounds"):
