@@ -892,7 +892,7 @@ def as_schedule_tree(sdfg: SDFG, *, in_place: bool = False) -> tn.ScheduleTreeRo
 
     _prepare_sdfg_for_conversion(sdfg, toplevel=True)
 
-    result = tn.ScheduleTreeRoot(name=sdfg.name, children=[], facts=sdfg.facts())
+    result = tn.ScheduleTreeRoot(name=sdfg.name, children=[])
     _create_unified_descriptor_repository(sdfg, result)
     result.add_children(_block_schedule_tree(sdfg, _find_allocations(sdfg)))
 

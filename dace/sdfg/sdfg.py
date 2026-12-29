@@ -637,7 +637,10 @@ class InterstateEdge:
         if sdfg is not None:
             # An expression inference cannot type (``sqrt`` of an untyped name) keeps the declared type
             declared = sdfg.symbols
-            inferred_lhs_symbols = {k: declared.get(k) if v is None else v for k, v in inferred_lhs_symbols.items()}
+            inferred_lhs_symbols = {
+                k: declared.get(k, symbolic.DEFAULT_SYMBOL_TYPE) if v is None else v
+                for k, v in inferred_lhs_symbols.items()
+            }
         lhs_symbols = self.new_symbol_names()
         return {k: v for k, v in inferred_lhs_symbols.items() if k in lhs_symbols}
 

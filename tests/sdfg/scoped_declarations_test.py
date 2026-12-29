@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests the types of names that loops, maps and interstate edges bind, through copies, renames, removals and files."""
 
+import re
+
 import dace
 from dace import symbolic
 from dace.properties import CodeBlock
@@ -100,7 +102,7 @@ def test_the_type_of_an_iterator_follows_its_range():
     sdfg, _ = loop_sdfg()
     inline_control_flow_regions(sdfg)
     sdfg.validate()
-    assert "int64_t i;" in sdfg.generate_code()[0].clean_code
+    assert re.search(r"int64_t i\b", sdfg.generate_code()[0].clean_code)
 
     sdfg, _ = loop_sdfg()
     assert sdfg.apply_transformations(LoopToMap) == 1

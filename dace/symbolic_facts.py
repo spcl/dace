@@ -343,7 +343,9 @@ def predicate_relation(predicate: Predicate, expr: sympy.Expr) -> Relation:
 
 def comparison_relation(condition: sympy.Basic) -> Relation | None:
     """The relation a comparison (``<``, ``<=``, ``>``, ``>=``, ``==``, ``!=``) states, or None for any other
-    expression."""
+    expression and for a comparison of truth values (``(a == b) == c``)."""
+    if not isinstance(condition, sympy.Rel) or not all(isinstance(side, sympy.Expr) for side in condition.args):
+        return None
     if isinstance(condition, (sympy.StrictLessThan, sympy.StrictGreaterThan)):
         return Relation(RelationKind.LT, condition.lts, condition.gts)
     if isinstance(condition, (sympy.LessThan, sympy.GreaterThan)):
@@ -398,9 +400,9 @@ class Facts:
     def __init__(
         self,
         relations: Iterable[Relation],
-        integers: frozenset[str],
-        small: frozenset[str] = frozenset(),
-        parameters: frozenset[str] = frozenset(),
+        integers: AbstractSet[str],
+        small: AbstractSet[str] = frozenset(),
+        parameters: AbstractSet[str] = frozenset(),
         assumed: OrderedSet[Relation] | None = None,
         *,
         check: bool = True,
@@ -416,9 +418,9 @@ class Facts:
         :raise InconsistentPremisesError: If ``check`` is set and the relations contradict each other.
         """
         self.relations = tuple(sorted(dict.fromkeys(relations), key=relation_order))
-        self.integers = integers
-        self.small = small
-        self.parameters = parameters
+        self.integers = frozenset(integers)
+        self.small = frozenset(small)
+        self.parameters = frozenset(parameters)
         self.assumed = assumed
         #: Caches ``about``
         self.connected: dict[frozenset[str], Facts] = {}

@@ -9,6 +9,7 @@ import sympy
 
 import dace
 from dace import dtypes, symbolic
+from dace.properties import CodeBlock
 from dace.sdfg import nodes as nd
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import (
@@ -23,6 +24,7 @@ from dace.sdfg.state import (
     is_written,
     written_containers,
 )
+from dace.sdfg.type_inference import infer_expr_type
 from dace.subsets import Range
 
 
@@ -226,6 +228,17 @@ class FactsAnalysis(SymbolResolver):
         return found
 
     @staticmethod
+    def exact_condition(condition: CodeBlock) -> sympy.Basic | None:
+        """``condition`` as an expression, or None if it is none or the program truncates a division in it."""
+        try:
+            if symbolic.has_true_division(condition.as_string):
+                return None
+            expression = symbolic.pystr_to_symbolic(condition.as_string)
+        except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
+            return None
+        return expression if isinstance(expression, sympy.Basic) else None
+
+    @staticmethod
     def guard_facts(conditional: "ConditionalBlock", branch: "ControlFlowRegion") -> tuple["AssignmentFact", ...]:
         """The relations that hold where ``branch`` of ``conditional`` starts: the order comparisons its condition
         conjoins and, for each earlier branch, those its negation conjoins when the condition reads only names whose
@@ -234,11 +247,8 @@ class FactsAnalysis(SymbolResolver):
         for condition, region in conditional.branches:
             if condition is None:
                 break
-            try:
-                expr = symbolic.pystr_to_symbolic(condition.as_string)
-            except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
-                expr = None
-            if isinstance(expr, sympy.Basic):
+            expr = FactsAnalysis.exact_condition(condition)
+            if expr is not None:
                 names = frozenset(symbolic.free_symbols_and_functions(expr))
                 reads = names | symbolic.arrays(expr)
                 negated = region is not branch
@@ -268,8 +278,9 @@ class FactsAnalysis(SymbolResolver):
             if isinstance(region, LoopRegion) and region.loop_variable == name:
                 return region.new_symbols(sdfg.symbols).get(name) in dtypes.INTEGER_TYPES
             region = region.parent_graph
+        known = {**sdfg.symbols, **{container: desc.dtype for container, desc in sdfg.arrays.items()}}
         types = [
-            edge.data.new_symbols(sdfg, sdfg.symbols).get(name)
+            infer_expr_type(edge.data.assignments[name], known)
             for edge in sdfg.all_interstate_edges()
             if name in edge.data.assignments
         ]
@@ -321,9 +332,8 @@ class FactsAnalysis(SymbolResolver):
     @staticmethod
     def loop_condition_relations(loop: "LoopRegion") -> list[symbolic.Relation]:
         """The order comparisons ``loop``'s condition conjoins, each a relation that holds where its body starts."""
-        try:
-            condition = symbolic.pystr_to_symbolic(loop.loop_condition.as_string)
-        except (TypeError, ValueError, SyntaxError, sympy.SympifyError):
+        condition = FactsAnalysis.exact_condition(loop.loop_condition)
+        if condition is None:
             return []
         conjuncts = condition.args if isinstance(condition, sympy.And) else (condition,)
         return [relation for relation in map(symbolic.comparison_relation, conjuncts) if relation is not None]

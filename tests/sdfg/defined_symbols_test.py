@@ -33,8 +33,7 @@ def reference_defined_symbols(state: dace.SDFGState) -> dict:
     defined = dict(sdfg.symbols)
     for desc in sdfg.arrays.values():
         for sym in desc.free_symbols:
-            if sym.dtype is not None:
-                defined.setdefault(str(sym), sym.dtype)
+            defined.setdefault(str(sym), sym.declaration.dtype)
     for edge in sdfg.all_interstate_edges():
         defined.update({k: v for k, v in edge.data.new_symbols(sdfg, defined).items() if v is not None})
         if isinstance(edge.dst, LoopRegion):
@@ -92,7 +91,7 @@ def test_supplied_defined_symbols_type_the_nested_sdfg_without_recomputing():
         state.add_nested_sdfg(nested, {}, {"a"}, symbol_mapping={"n": "N"}, defined_symbols=cached)
 
     assert not defined_symbols.called
-    assert nested.symbols["n"] == dace.int64
+    assert nested.symbols["n"] == dace.int16
 
 
 def test_empty_supplied_defined_symbols_fall_back_to_the_symbol_default():
@@ -120,7 +119,7 @@ def test_defined_symbols_are_recomputed_when_not_supplied():
         state.add_nested_sdfg(nested, {}, {"a"}, symbol_mapping={"n": "N"})
 
     assert defined_symbols.called
-    assert nested.symbols["n"] == dace.int64
+    assert nested.symbols["n"] == dace.int16
 
 
 if __name__ == "__main__":

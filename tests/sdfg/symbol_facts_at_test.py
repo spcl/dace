@@ -302,6 +302,7 @@ def test_an_assignment_is_a_fact_if_its_value_is_a_constant_integer():
     sdfg.add_symbol("x", dace.float64)
     sdfg.add_scalar("s", dace.int32, transient=True)
     second = sdfg.add_state_after(sdfg.add_state(is_start_block=True), assignments={"k": "s"})
+    second.add_edge(second.add_tasklet("t", {}, {"o"}, "o = 1"), "o", second.add_write("s"), None, dace.Memlet("s[0]"))
     assert SymbolResolver().facts_at(second).relations == ()
     loop = LoopRegion("loop", "i < M", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop)
@@ -688,10 +689,11 @@ def test_a_failed_comparison_of_a_function_value_is_no_fact():
     assert symbolic.ask(le("N", "f(k)"), SymbolResolver().facts_at(orelse.start_block)) is symbolic.Truth.UNKNOWN
 
 
-def test_a_branch_the_facts_prove_dead_knows_less_rather_than_a_contradiction():
-    """``M`` is positive, so the else of ``M > 0`` never runs: its ``M <= 0`` is dropped, not a contradiction."""
+def test_a_branch_the_facts_prove_dead_is_not_reachable():
+    """``M`` is positive, so no execution reaches the else of ``M > 0``, and a question there does not raise."""
     _, orelse = branches("M > 0", None)
-    assert symbolic.ask(le("1", "M"), SymbolResolver().facts_at(orelse.start_block)) is symbolic.Truth.TRUE
+    facts = SymbolResolver().facts_at(orelse.start_block)
+    assert not facts.reachable and symbolic.ask(le("1", "M"), facts) is symbolic.Truth.UNKNOWN
 
 
 def test_floor_of_a_quotient_is_exact_as_its_code_is():
@@ -702,7 +704,7 @@ def test_floor_of_a_quotient_is_exact_as_its_code_is():
 
 
 @pytest.mark.parametrize("scope", ["loop", "map"])
-@pytest.mark.parametrize("low, high, claim", [("N / 2", "N", ("N", "2 * i")), ("0", "N / 2", ("2 * i + 2", "N"))])
+@pytest.mark.parametrize("low, high, claim", [("N / 2", "N", ("N", "2 * i")), ("-4", "N / 2", ("2 * i + 2", "N"))])
 def test_a_truncated_range_bound_is_no_fact(scope: str, low: str, high: str, claim: tuple[str, str]):
     sdfg = dace.SDFG("truncated_bound")
     sdfg.add_symbol("N", dace.int64)
@@ -801,9 +803,9 @@ if __name__ == "__main__":
     test_an_undeclared_symbol_negates_only_when_its_assignment_types_it_integer("N + 1", True)
     test_an_undeclared_symbol_negates_only_when_its_assignment_types_it_integer("0.5 * N", False)
     test_a_failed_comparison_of_a_function_value_is_no_fact()
-    test_a_branch_the_facts_prove_dead_knows_less_rather_than_a_contradiction()
+    test_a_branch_the_facts_prove_dead_is_not_reachable()
     test_floor_of_a_quotient_is_exact_as_its_code_is()
     for scope_kind in ("loop", "map"):
         test_a_truncated_range_bound_is_no_fact(scope_kind, "N / 2", "N", ("N", "2 * i"))
-        test_a_truncated_range_bound_is_no_fact(scope_kind, "0", "N / 2", ("2 * i + 2", "N"))
+        test_a_truncated_range_bound_is_no_fact(scope_kind, "-4", "N / 2", ("2 * i + 2", "N"))
     test_the_facts_at_a_node_do_not_copy_the_scopes_of_its_state()

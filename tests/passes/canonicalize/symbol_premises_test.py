@@ -49,7 +49,7 @@ def test_a_broken_symbol_premise_raises_and_the_program_has_no_guard_state():
     compiled = sdfg.compile()
     compiled(a=2.0, x=x, y=y, N=16)
     assert np.allclose(y, ref)
-    with pytest.raises(ValueError, match="0 <= N .*does not hold for N=-1"):
+    with pytest.raises(ValueError, match="0 <= N.*does not hold for N=-1"):
         compiled(a=2.0, x=x, y=y, N=-1)
 
 
@@ -66,7 +66,7 @@ def test_a_broken_symbol_premise_raises_before_a_kernel_is_launched():
     compiled = sdfg.compile()
     compiled(a=2.0, x=x, y=y, N=16)
     assert np.array_equal(y.get(), 2.0 * np.arange(16.0) + 1.0)
-    with pytest.raises(ValueError, match="0 <= N .*does not hold for N=-1"):
+    with pytest.raises(ValueError, match="0 <= N.*does not hold for N=-1"):
         compiled(a=2.0, x=x, y=y, N=-1)
 
 

@@ -870,7 +870,7 @@ def move_loop_into_lane_maps(
     state = helpers.nest_sdfg_subgraph(sdfg, gr.SubgraphView(graph, [loop]), keep_outside=facts.lane_containers)
     nsdfg = next(n for n in state.nodes() if isinstance(n, nodes.NestedSDFG))
     for lane in lane_syms:
-        nsdfg.sdfg.add_symbol(lane.name, lane.dtype)
+        nsdfg.sdfg.add_symbol(lane)
         nsdfg.symbol_mapping[lane.name] = lane
     spans, ref = tiled_spans(lane_syms, ref, tile)
     for _, entry in facts.lanes:

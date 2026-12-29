@@ -4170,10 +4170,27 @@ def extremum_union(func: type[sympy.Min] | type[sympy.Max], a: sympy.Expr, b: sy
     return kept[0] if len(kept) == 1 else func(*kept, evaluate=False)
 
 
+def split_proven_divisions(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
+    """``expr`` with the multiples of the divisor taken out of each C division that the facts prove to round down:
+    ``int_floor(2*P - 1, 2)`` is ``P - 1`` for a positive ``P``."""
+
+    def split(division: sympy.Expr) -> sympy.Expr:
+        dividend, divisor = division.args
+        parts = split_divisible_terms(dividend, divisor)
+        if parts is None or not divides_like_c(dividend, divisor, facts):
+            return division
+        quotient, remainder = parts
+        if remainder.is_Integer and divisor.is_Integer:
+            return quotient + (remainder // divisor if isinstance(division, int_floor) else -(-remainder // divisor))
+        return quotient + division.func(remainder, divisor) if provably_nonnegative(remainder, facts) else division
+
+    return expr.replace(lambda node: isinstance(node, (int_floor, int_ceil)), split)
+
+
 @cached_proof
 def simplify_under(expr: sympy.Expr, facts: Facts) -> sympy.Expr:
     """``simplify`` without its fast paths."""
-    expr = fold_extrema(expr, facts)
+    expr = split_proven_divisions(fold_extrema(expr, facts), facts)
     original = {free.name: free for free in expr.free_symbols if isinstance(free, sympy.Symbol)}
     substituted = with_integers(expr, frozenset()).xreplace(equal_values(facts, original.keys()))
     # SymPy symbols that carry the assumptions the facts prove

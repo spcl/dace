@@ -153,6 +153,8 @@ class Translator:
             return self.power(expr)
         if isinstance(expr, sympy.log):
             return self.logarithm(expr)
+        if isinstance(expr, symbolic.int_sqrt):
+            return self.integer_root(expr)
         return self.function(expr)
 
     def name(self, name: sympy.Symbol) -> z3.ArithRef:
@@ -221,6 +223,16 @@ class Translator:
             self.axioms.append(z3.Implies(argument >= 1, logarithm >= 0))
             self.axioms.append(z3.Implies(argument > 1, logarithm > 0))
         return logarithm
+
+    def integer_root(self, expr: sympy.Expr) -> z3.ArithRef:
+        """Translates an integer square root to an unknown with the right sign. The root of a negative number is -1."""
+        argument = self.expression(expr.args[0])
+        is_new = expr not in self.unknowns
+        root = self.unknown(expr, is_integer=True)
+        if is_new:
+            self.axioms.append(root >= -1)
+            self.axioms.append(z3.Implies(argument >= 0, root >= 0))
+        return root
 
     def relation(self, relation: Relation) -> z3.BoolRef:
         """Translates a relation."""

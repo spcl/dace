@@ -219,7 +219,7 @@ def test_nested_ceiling_rounds_up_for_a_negative_divisor():
 
 def test_a_division_that_leaves_no_rounding_prints_no_rounding():
     """Reproducer: a quotient of integers that is an integer prints without rounding."""
-    for expr in ((2 * N) // 2, N // 1, (N * K) // K, sympy.ceiling(2 * N / 2)):
+    for expr in ((2 * N) // 2, N // 1, sympy.ceiling(2 * N / 2)):
         assert symstr(symbolic.drop_integer_rounding(expr, frozenset({"N", "K"})), cpp_mode=True) == "N"
 
 

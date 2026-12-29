@@ -281,8 +281,12 @@ class SymbolRepo:
 
         :raise ValueError: If dace-extended before 1.2.2 saved it, with declarations per scope.
         """
-        if "params" in obj:
-            raise ValueError("dace-extended before 1.2.2 saved this SDFG. Build it again from its source program")
+        unknown = sorted(obj.keys() - {"types", "predicates", "relations", "small", "runtime_premises"})
+        if unknown:
+            raise ValueError(
+                f"dace-extended before 1.2.2 saved the premises of this SDFG (under {unknown}). Build it again from its "
+                f"source program"
+            )
         return cls(
             {name: dtypes.json_to_typeclass(dtype, context) for name, dtype in obj["types"].items()},
             {name: frozenset(Predicate[p] for p in signs) for name, signs in obj.get("predicates", {}).items()},

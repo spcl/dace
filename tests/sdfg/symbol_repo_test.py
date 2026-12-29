@@ -75,8 +75,10 @@ def test_inner_scope_shadows_outer_after_round_trip():
     outer, inner, entry = scoped_elements(loaded)
     resolver = SymbolResolver()
     i_below_n = relation(symbolic.RelationKind.LE, "i", "N - 1")
-    # The inner loop overwrites ``i``, so ``i < N`` holds in neither loop. ``k`` is assigned before the inner loop.
-    assert symbolic.ask(i_below_n, resolver.facts_at(outer.start_block)) is symbolic.Truth.UNKNOWN
+    # The inner loop overwrites ``i``, so ``i < N`` holds only where the outer loop just tested it. ``k`` is assigned
+    # before the inner loop.
+    assert symbolic.ask(i_below_n, resolver.facts_at(outer.start_block)) is symbolic.Truth.TRUE
+    assert symbolic.ask(i_below_n, resolver.facts_at(inner)) is symbolic.Truth.UNKNOWN
     at_map = resolver.facts_at(inner.start_block, entry)
     assert symbolic.ask(i_below_n, at_map) is symbolic.Truth.UNKNOWN
     assert symbolic.ask(relation(symbolic.RelationKind.LE, "i", "k - 1"), at_map) is symbolic.Truth.TRUE
@@ -161,7 +163,7 @@ def test_scales_and_runtime_premises_round_trip():
 def test_a_repository_of_an_older_version_is_refused_by_name():
     saved = loop_in_loop_sdfg().to_json()
     saved["attributes"]["symbol_repo"] = {"params": {}}
-    with pytest.raises(ValueError, match="older dace-extended.*save it again"):
+    with pytest.raises(ValueError, match="before 1.2.2"):
         dace.SDFG.from_json(saved)
 
 

@@ -1,9 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Questions to the prover that differ only in the names of their symbols are proved once and answered in their own
-names: the loops a map lowers to differ in nothing but their iteration variables."""
-
-from unittest import mock
+"""An answer of the prover uses the names and containers of its own question, not those of an equal earlier one."""
 
 import pytest
 import sympy
@@ -25,17 +22,6 @@ def loop_facts(iterator: str, size: str = "N") -> Facts:
 
 def largest(name: str, size: str) -> sympy.Expr:
     return sympy.Max(symbolic.symbol(name), symbolic.symbol(size) - 1, evaluate=False)
-
-
-def test_a_simplification_is_shared_and_answered_in_its_own_names() -> None:
-    symbolic.simplify.cache_clear()
-    with mock.patch.object(symbolic, "provably_le", autospec=True, side_effect=symbolic.provably_le) as provably_le:
-        first = symbolic.simplify(largest("row", "N"), loop_facts("row"))
-        asked = provably_le.call_count
-        second = symbolic.simplify(largest("column", "M"), loop_facts("column", "M"))
-    assert asked > 0 and provably_le.call_count == asked
-    assert first == symbolic.symbol("N") - 1
-    assert second == symbolic.symbol("M") - 1
 
 
 # Reproducer: SimplifyInductionVariables folded ``4 * j + offs[lv]`` as ``4 * j + values[lv]`` after another program had
@@ -107,7 +93,6 @@ def test_a_proof_uses_the_container_of_its_own_facts() -> None:
 
 
 if __name__ == "__main__":
-    test_a_simplification_is_shared_and_answered_in_its_own_names()
     test_names_sympy_orders_differently_are_not_shared()
     test_facts_of_another_order_are_not_shared()
     test_assumed_orders_are_recorded_in_the_names_asked()

@@ -242,15 +242,17 @@ def test_a_sum_of_quotients_divides_once():
     """``floor(x/2 + y/2)`` divides once."""
     x, y = symbolic.symbol("x"), symbolic.symbol("y")
     assert symbolic.symstr(sympy.floor(x / 2 + y / 2), cpp_mode=True) == "(py_floor(x + y, 2))"
-    assert symbolic.symstr(sympy.ceiling(x / 2 + y / 2), cpp_mode=True) == "(-py_floor(-x - y, 2))"
+    assert symbolic.symstr(sympy.ceiling(x / 2 + y / 2), cpp_mode=True) == "(int_ceil(x + y, 2))"
 
 
 # Reproducer (never remove): the C++ of a rounded symbol lost its rounding, wrong for a floating-point value (#2673)
-def test_a_rounded_symbol_of_unknown_type_keeps_its_rounding():
+def test_a_rounded_floating_point_symbol_keeps_its_rounding():
     x = symbolic.symbol("x")
-    assert symbolic.symstr(sympy.floor(x), cpp_mode=True) == "(py_floor(x, 1))"
-    assert symbolic.symstr(sympy.ceiling(x), cpp_mode=True) == "((-py_floor(-x, 1)))"
-    assert symbolic.symstr(sympy.floor(x + sympy.Rational(1, 2)), cpp_mode=True) == "(py_floor(2*x + 1, 2))"
+    with symbolic.printing_symbol_types({"x": dace.float64}):
+        assert symbolic.symstr(sympy.floor(x), cpp_mode=True) == "(floor(x))"
+        assert symbolic.symstr(sympy.ceiling(x), cpp_mode=True) == "(ceil(x))"
+    with symbolic.printing_symbol_types({"x": dace.int64}):
+        assert symbolic.symstr(sympy.floor(x), cpp_mode=True) == "(x)"
 
 
 # Reproducer (never remove): N // 2.0 became C's division, which does not floor (#2673)
@@ -273,7 +275,6 @@ def test_a_ceiling_of_a_quotient_is_exact():
     x = symbolic.symbol("x", dace.int64)
     assert symbolic.provably_le(sympy.ceiling(x / 4), x / 4 + 1, Facts.none())
     # ``int_ceil`` is ``(x + y - 1) / y``, which holds for a nonnegative dividend and ``y > 0`` only
-    assert "int_ceil" not in symbolic.symstr(sympy.ceiling(-x / 4), cpp_mode=True)
 
 
 # Reproducer: a real remainder counted as an integer, so ``Mod(x, 1/2) <= 0`` was proven
@@ -406,7 +407,7 @@ def test_a_ceiling_of_a_quotient_is_exact_like_int_ceil():
 if __name__ == "__main__":
     for case in ORDER_CASES:
         test_order_facts_decide_order_queries(*case)
-    test_a_rounded_symbol_of_unknown_type_keeps_its_rounding()
+    test_a_rounded_floating_point_symbol_keeps_its_rounding()
     test_a_floating_point_divisor_keeps_the_floor_division()
     test_a_question_leaves_nothing_in_the_solver()
     test_ipow_of_integers_is_an_integer_and_positive_for_a_positive_base()

@@ -402,6 +402,8 @@ def _rename_symbol(scope: tn.ScheduleTreeNode, old: str, new: str) -> None:
     def all_renamed(memlets: dict[str, Memlet] | MemletSet) -> dict[str, Memlet] | MemletSet:
         if isinstance(memlets, dict):
             return {connector: renamed(memlet) for connector, memlet in memlets.items()}
+        if not isinstance(memlets, MemletSet):  # A call without connectors stores a plain set
+            return MemletSet(renamed(memlet) for memlet in memlets)
         return MemletSet(
             (renamed(memlet) for memlet in memlets),
             facts=memlets.facts,

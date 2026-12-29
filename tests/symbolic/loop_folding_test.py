@@ -25,7 +25,7 @@ def test_unit_step_range_size_is_its_extent():
 
 def test_strided_range_size_rounds_up():
     assert size(0, N - 1, 2) == sympy.ceiling(N / 2)
-    assert sym2cpp(size(0, N - 1, 2)) == "(- py_floor((- N), 2))"
+    assert sym2cpp(size(0, N - 1, 2)) == "int_ceil(N, 2)"
     positive = symbolic.Facts(
         [symbolic.predicate_relation(symbolic.Predicate.POSITIVE, s) for s in (N, K)], frozenset({"N", "K"})
     )
