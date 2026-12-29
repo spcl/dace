@@ -257,6 +257,131 @@ def write_to_result_in_tuple(A: dace.float64[6]):
     return t[0][0] + t[1][0] + d[1]
 
 
+# WP7 together with the alias registry, lists and transactions
+
+
+def _twice(x):
+    return eval("lambda y: y * 2")(x)
+
+
+def _to_list(x):
+    return eval("lambda y: list(y)")(x)
+
+
+def _increment_first(x):
+    eval("lambda y: y.__setitem__(0, y[0] + 100)")(x)
+    return x
+
+
+@program(callbacks=3)
+def callback_rebinds_viewed_array(A: dace.float64[6]):
+    """The result has its own container, and the view still refers to the previous array."""
+    a = A + 0.0
+    v = a[1:3]
+    a = _twice(a)
+    v[0] = 50.0
+    a[1] = 7.0
+    return v + a[1]
+
+
+@program(callbacks=1)
+def callback_returns_its_argument(A: dace.float64[6]):
+    """The object that replaces ``a`` is still the array of ``b``."""
+    a = A + 0.0
+    b = a
+    a = _increment_first(a)
+    b[1] = 9.0
+    a[2] = 3.0
+    return b
+
+
+@program(callbacks=1)
+def reversed_view_updated_in_callback(A: dace.float64[6]):
+    r = A[::-1]
+    try:
+        r += np.arange(6)
+        r = r * 2
+    except ValueError:
+        pass
+    return A
+
+
+@program(callbacks=3)
+def none_or_the_same_array(A: dace.float64[6]):
+    x = None
+    if A[0] > 0.5:
+        x = A
+    n = 0
+    if x is A:
+        n = 1
+    if x is None:
+        n = n + 10
+    return A * n
+
+
+@program(callbacks=6)
+def optional_list(A: dace.float64[6]):
+    xs = None
+    if A[1] > 100:
+        xs = [1.0]
+    if xs is None:
+        xs = []
+    xs.append(A[2])
+    return A * len(xs)
+
+
+@program(callbacks=11)
+def callback_rebinds_shared_list(A: dace.float64[6]):
+    xs = [1.0, 2.0]
+    ys = xs
+    xs = _to_list(xs)
+    xs.append(5.0)
+    ys.append(6.0)
+    ys.append(6.0)
+    return A * (10 * len(xs) + len(ys))
+
+
+@program()
+def constant_in_loop_with_exchange(A: dace.float64[6]):
+    """The loop is lowered again for the references, and the branches assign different numbers."""
+    u, v = A + 1.0, A * 2.0
+    k = 0
+    for i in range(3):
+        u, v = v, u
+        if A[i] > 1.5:
+            k = 1
+        else:
+            k = 2
+        u[k] = k + 0.5
+    return u - v + k
+
+
+@program(callbacks=3)
+def python_object_in_sequence_of_branch(A: dace.float64[6]):
+    """A sequence with a number and a Python object cannot be stored in an array."""
+    x = _twice(A[0])
+    pair = [1, 3]
+    n = A[1]
+    if A[2] > 0.5:
+        pair = [n, x]
+    return A * pair[1]
+
+
+@program(callbacks=1)
+def view_modified_in_loop_with_unseen_number(A: dace.float64[6]):
+    n = 0
+    a = A + 0.0
+    v = a[2:4]
+    for i in range(3):
+        try:
+            n = n + 1
+            a[n] = 100.0 * n
+        except ValueError:
+            n = 0
+        v[0] += 1
+    return a + n
+
+
 @pytest.mark.parametrize("function, callbacks", PROGRAMS)
 def test_program(function, callbacks):
     expected_argument, argument = np.arange(1.0, 7.0), np.arange(1.0, 7.0)

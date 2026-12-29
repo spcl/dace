@@ -177,7 +177,9 @@ class InferenceService:
                 for each in elements
             ]
             element_types = [self.dtype_of(each) for each in elements]
-            if None in element_types or any(shape != shapes[0] for shape in shapes):
+            is_object = [isinstance(each, dtypes.pyobject) for each in element_types]  # Not convertible to numbers
+            is_mixed = any(is_object) and not all(is_object)
+            if None in element_types or is_mixed or any(shape != shapes[0] for shape in shapes):
                 raise self.context.unsupported(
                     "The elements of a sequence have different shapes or unknown types", None, "static-sequence"
                 )
