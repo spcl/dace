@@ -394,6 +394,201 @@ def test_program(function, callbacks):
     assert sum("creating callback" in str(each.message) for each in caught) == callbacks
 
 
+# WP9 with the other packages: the Python type of results. Each entry is a function and an argument.
+
+RESULTS = []
+
+
+def returns(function):
+    RESULTS.append(pytest.param(function, id=function.__name__))
+    return function
+
+
+@returns
+def nested_tuple(A):
+    x, y = 1, A[1]
+    return A + 1, (x, y)
+
+
+@returns
+def nested_name(A):
+    pair = (1, 2.5)
+    return A + 1, pair, [1, 2]
+
+
+@returns
+def constant_tuple(A):
+    pair = (1, 2)
+    return pair
+
+
+@returns
+def constant_list(A):
+    """The array of the result must not be the constant itself, which the program never writes."""
+    values = [1, 2]
+    return values
+
+
+@returns
+def list_of_tuples(A):
+    values = [(1, 2), (3, 4)]
+    return values[0], values
+
+
+@returns
+def empty_tuple(A):
+    if A[0] > 3:
+        return ()
+    return (), A
+
+
+@returns
+def list_with_array(A):
+    a = A * 2
+    values = [a]
+    values.append(1)
+    a = a + 1
+    return a, values
+
+
+@returns
+def arrays_in_list(A):
+    values = []
+    for i in range(3):
+        t = A * i
+        values.append(t)
+    return values
+
+
+@returns
+def view_and_base(A):
+    a = A + 0.0
+    v = a[1:3]
+    a[2] = 9.0
+    return {"v": v, "a": a}
+
+
+@returns
+def reversed_view_or_none(A):
+    a = A + 0.0
+    if A[0] > 3:
+        return None
+    return a[::-1]
+
+
+@returns
+def optional_in_tuple(A):
+    x = None
+    if A[0] > 3:
+        x = 3
+    return x, A[0]
+
+
+@returns
+def number_in_loop_or_none(A):
+    for i in range(6):
+        if A[i] > 8:
+            return i, A[i]
+    return None
+
+
+@returns
+def try_in_loop(A):
+    for i in range(6):
+        try:
+            if A[i] > 8:
+                return A[i] * 2
+        except ValueError:
+            return None
+    return -1
+
+
+@returns
+def return_in_infinite_loop(A):
+    i = 0
+    while True:
+        i += 1
+        if _twice(i) > 5:
+            return {"i": i}
+
+
+@returns
+def return_in_region(A):
+    with dace.named("region"):
+        if A[0] > 3:
+            return A
+        else:
+            return None
+
+
+def _pick(a, b, c):
+    if c > 3:
+        return a
+    return b
+
+
+def _stored(a):
+    values = []
+    values.append(a)
+    return values, (a[0], 2)
+
+
+@returns
+def inlined_alias_or_number(A, pick=dace.program(_pick)):
+    a = A + 1.0
+    first = pick(a, a, A[0])
+    second = pick(a, 1, A[0])
+    first[0] = 100.0
+    return a, first, second
+
+
+@returns
+def inlined_list(A, stored=dace.program(_stored)):
+    a = A + 1.0
+    values, pair = stored(a)
+    a[0] = 55.0
+    a = a * 2
+    return values, a, pair
+
+
+def _assert_same(result, expected):
+    if isinstance(expected, list) and isinstance(result, np.ndarray):  # Lists of constants
+        assert result.tolist() == expected
+    elif isinstance(expected, (list, tuple)):
+        # Python objects with these types, or several results of a program
+        assert isinstance(result, (list, tuple)) and len(result) == len(expected)
+        for each, other in zip(result, expected):
+            _assert_same(each, other)
+    elif isinstance(expected, dict):
+        assert isinstance(result, dict) and list(result) == list(expected)
+        for key in expected:
+            _assert_same(result[key], expected[key])
+    elif isinstance(expected, np.ndarray):
+        assert isinstance(result, np.ndarray) and result.shape == expected.shape
+        np.testing.assert_array_equal(result, expected)
+    elif expected is None:
+        assert result is None
+    else:
+        assert np.size(result) == 1
+        assert np.reshape(result, -1)[0] == expected
+
+
+@pytest.mark.parametrize("function", RESULTS)
+def test_result(function):
+    program = dace.program(function)
+    callees = [callee.f for callee in function.__defaults__ or ()]
+    results = []
+    for start in (0.0, 5.0, 0.0):  # The program can only use different paths in different calls
+        argument = np.arange(6.0) + start
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            results.append((program(argument.copy()), function(argument, *callees)))
+    for result, expected in results:  # After the memory of the first call could be used again
+        _assert_same(result, expected)
+
+
 if __name__ == "__main__":
     for each in PROGRAMS:
         test_program(*each.values)
+    for each in RESULTS:
+        test_result(*each.values)

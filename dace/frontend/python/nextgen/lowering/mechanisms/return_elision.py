@@ -59,7 +59,7 @@ def _elidable_source(
 
     source_descriptor = root.containers[source]
     return_descriptor = root.containers[return_name]
-    if not source_descriptor.transient or source in root.arg_names:
+    if not source_descriptor.transient or source in root.arg_names or source in root.constants:
         return None
     if not _interchangeable(source_descriptor, return_descriptor):
         return None

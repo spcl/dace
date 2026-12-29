@@ -103,6 +103,8 @@ def _content(state):
     result["callback_mapping"] = dict(state.emitter.root.callback_mapping)
     result["sequences"] = [state.context.sequences]
     result["name_facts"] = [state.context.name_facts]
+    form = state.context.return_form
+    result["return_form"] = [form.whole, set(form.objects), form.kind, set(form.stored), form.changed]
     result["children"] = list(state.emitter.current_scope.children)
     return result
 
@@ -129,6 +131,8 @@ def _content(state):
         "x = A[0]\nT = (x, A[1:3])\nx = x + 1\nB = T[1]\nB[0] = T[0]",
         "k = 2\nn = k * 3\nC = np.zeros((n,))\nk2 = 1\nL = [k2, idx]\nk2 = print(A)\nA[n] = L[0]",
         "B = A + 1\nif A[0] > 1:\n    k = 2\nelse:\n    k = 3\nB = print(B)\nC = B is None\nA[k] = 1",
+        "if A[0] > 1:\n    return A, 1\nelif A[1] > 1:\n    return A[1:3], idx[0]\nreturn print(A), (1, A[0])",
+        "if A[0] > 1:\n    return A\nif A[1] > 1:\n    return 1, 2",
     ],
 )
 def test_rollback_restores_everything(code):
