@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.codegen.exceptions import CompilationError
 from dace.frontend.python.common import DaceUsageError
 
 N = dace.symbol("N")
@@ -287,13 +288,18 @@ def test_without_hint():
 
 
 @pytest.mark.parametrize("n", [2, 3])
-def test_entire_program_in_python(n):
+def test_entire_program_in_python(n, monkeypatch):
     """The result is also checked if the program cannot be compiled."""
 
     @dace.program
-    def program(double: dace.float64[4], n: dace.int64) -> dace.float64[2]:  # The name is invalid in C++
-        double[0] = double[1] * 2
-        return double[:n]
+    def program(A: dace.float64[4], n: dace.int64) -> dace.float64[2]:
+        A[0] = A[1] * 2
+        return A[:n]
+
+    def fail(*args, **kwargs):
+        raise CompilationError("Compiler failure")
+
+    monkeypatch.setattr(dace.SDFG, "compile", fail)
 
     with (
         dace.config.set_temporary("frontend", "strict_fallback", value=False),
