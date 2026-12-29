@@ -143,7 +143,6 @@ overlap_through_name_alias_reviewer                  wrong        WP1
 promoted_scalar_after_branches_reviewer              wrong        WP3
 semantics_f12_cmath_sqrt                             wrong        WP7
 semantics_f7_view_of_overwritten_local               wrong        WP1
-semantics_f8_callback_return_hint                    rejected     WP5
 semantics_f8_local_hint                              wrong        WP7
 tests_f1_array_shift                                 wrong        WP13
 tests_f1_stream_shift                                crash        WP13

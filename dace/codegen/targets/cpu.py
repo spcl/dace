@@ -655,6 +655,9 @@ class CPUCodeGen(TargetCodeGenerator):
             if _use_aligned_operator_new(nodedesc):
                 align_value = 64 if nodedesc.alignment == 0 else nodedesc.alignment
                 allocation = f"dace::aligned_new_array<{nodedesc.dtype.ctype}>({cpp.sym2cpp(arrsize)}, {align_value})"
+            if (sdfg, node.data) in self._frame.shared_arrays:
+                alignment = align_value if _use_aligned_operator_new(nodedesc) else 0
+                allocation = f"__state->shared_arrays.add({allocation}, {cpp.sym2cpp(arrsize)}, {alignment})"
             allocation_stream.write(f"{alloc_name} = {allocation};\n", cfg, state_id, node)
             define_var(name, DefinedType.Pointer, ctypedef)
 
@@ -764,7 +767,9 @@ class CPUCodeGen(TargetCodeGenerator):
             nodedesc.storage == dtypes.StorageType.Register
             and not register_array_on_stack(sdfg, nodedesc, arrsize, nodedesc.lifetime, declared)
         ):
-            if isinstance(nodedesc, data.Array):
+            if (sdfg, node.data) in self._frame.shared_arrays:
+                callsite_stream.write(f"__state->shared_arrays.release({alloc_name});\n", cfg, state_id, node)
+            elif isinstance(nodedesc, data.Array):
                 if _use_aligned_operator_new(nodedesc):
                     align_value = 64 if nodedesc.alignment == 0 else nodedesc.alignment
                     callsite_stream.write(

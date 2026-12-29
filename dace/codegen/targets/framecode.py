@@ -4,6 +4,7 @@ import copy
 import pathlib
 import re
 import warnings
+from collections.abc import Collection
 from typing import Any
 
 import networkx as nx
@@ -77,7 +78,13 @@ class DaCeCodeGenerator:
     state machines, and uses a dispatcher to generate code for
     individual states based on the target."""
 
-    def __init__(self, sdfg: SDFG):
+    def __init__(self, sdfg: SDFG, shared_arrays: Collection[tuple[SDFG, str]] = ()):
+        """
+        :param sdfg: The top-level SDFG to generate code for.
+        :param shared_arrays: The SDFGs and names of the arrays whose memory callbacks receive (see
+                              :mod:`dace.codegen.shared_arrays`).
+        """
+        self.shared_arrays = shared_arrays
         self._dispatcher = disp.TargetDispatcher(self)
         self._dispatcher.register_state_dispatcher(self)
         self._initcode = CodeIOStream()
@@ -322,6 +329,8 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
 
         if self._has_exceptions:
             self.statestruct.append("dace::ProgramException exception;")
+        if self.shared_arrays:
+            self.statestruct.append("dace::SharedArrays shared_arrays;")
 
         self.generate_fileheader(sdfg, global_stream, "frame")
 
@@ -382,6 +391,20 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
 DACE_EXPORTED const dace::ProgramException *__dace_get_exception({mangle_dace_state_struct_name(fname)} *__state)
 {{
     return &__state->exception;
+}}""",
+                sdfg,
+            )
+        if self.shared_arrays:
+            callsite_stream.write(
+                f"""
+DACE_EXPORTED int __dace_share_array({mangle_dace_state_struct_name(fname)} *__state, void *address, void (*release)(void *), void **begin, std::size_t *alignment)
+{{
+    return __state->shared_arrays.share(address, release, begin, alignment);
+}}
+
+DACE_EXPORTED void __dace_free_array(void *array, std::size_t alignment)
+{{
+    dace::SharedArrays::free(array, alignment);
 }}""",
                 sdfg,
             )

@@ -262,7 +262,7 @@ def view_as_container(desc: Data) -> Data:
 
 
 def make_reference_from_descriptor(
-    descriptor: Array, original_array: ctypes.c_void_p, symbols: dict[str, Any] | None = None
+    descriptor: Array, original_array: ctypes.c_void_p, symbols: dict[str, Any] | None = None, owner: Any = None
 ) -> ArrayLike:
     """
     Creates an array that matches the given data descriptor from the given pointer. Shares the memory
@@ -272,6 +272,7 @@ def make_reference_from_descriptor(
     :param original_array: The array whose memory the return value would be used in.
     :param symbols: An optional symbol mapping between symbol names and their values. Used for referencing arrays
                     with symbolic sizes.
+    :param owner: The object that the memory belongs to, which the result keeps alive. Not supported for GPU storage.
     :return: A NumPy-compatible array (CuPy for GPU storage) with the specified size and strides, sharing memory
              with the pointer specified in ``original_array``.
     """
@@ -312,7 +313,12 @@ def make_reference_from_descriptor(
             # instead makes this fail for every type whose C representation
             # NumPy cannot view, and a ctypes type need not have the same
             # width as the DaCe type it stands in for.
-            buffer = dtypes.ptrtonumpy(original_array, ctypes.c_uint8, (total_size * dtype.itemsize,))
+            size = total_size * dtype.itemsize
+            if owner is None:
+                buffer = dtypes.ptrtonumpy(original_array, ctypes.c_uint8, (size,))
+            else:  # The base of the view, which refers to the owner
+                buffer = (ctypes.c_uint8 * size).from_address(original_array)
+                buffer.owner = owner
             view = np.ndarray(shape, dtype, buffer=buffer, strides=[s * dtype.itemsize for s in strides])
             return view
 

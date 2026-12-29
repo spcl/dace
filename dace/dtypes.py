@@ -7,9 +7,10 @@ import ctypes
 import inspect
 import json
 import re
+import threading
 import warnings
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import wraps
@@ -1077,6 +1078,80 @@ def ptrtocupy(ptr, inner_ctype, shape):
     return cp.ndarray(shape=shape, dtype=inner_ctype, memptr=cp.cuda.MemoryPointer(umem, 0))
 
 
+class ArrayHandle:
+    """
+    Python's reference to an array that a program allocated. Every view of the array refers to the handle, and so does the
+    program until it is done with the array. The memory is freed when nothing refers to the handle anymore.
+    """
+
+    __slots__ = ("__weakref__", "_free", "address", "alignment")
+
+    def __init__(self, address: int, alignment: int, free: Callable[[int, int], None]) -> None:
+        """
+        :param address: The address of the array.
+        :param alignment: The alignment that the program requested.
+        :param free: The function that frees the memory. It must be usable after the program was deleted.
+        """
+        self.address, self.alignment, self._free = address, alignment, free
+
+    def __del__(self) -> None:
+        self._free(self.address, self.alignment)
+
+
+class ArgumentObjects(dict):
+    """
+    Maps pointers in the arguments of a program to the original Python objects and their descriptors, and creates the arrays
+    that callbacks receive. An array keeps its memory alive, which belongs to an argument or to the program.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        #: Finds the array of the program that contains an address (see ``CompiledSDFG``)
+        self.find_allocation: Callable[[int], tuple[int, int] | None] | None = None
+        #: Creates a function that frees an array of the program, given its address and alignment
+        self.create_deleter: Callable[[], Callable[[int, int], None]] | None = None
+        #: The handles that the program itself refers to, and the existing views of each
+        self._shared: dict[int, tuple[ArrayHandle, dict[tuple, numpy.ndarray]]] = {}
+        self._lock = threading.RLock()  # Several threads can call callbacks, but an array must only have one handle
+
+    def view(self, descriptor: "data.Data", address: int, symbols: dict[str, Any] | None) -> numpy.ndarray:
+        """
+        Returns an array that shares the memory at an address. Later callbacks receive the same object.
+
+        :param descriptor: The descriptor of the array.
+        :param address: The address of the array.
+        :param symbols: The values of the symbols in the descriptor.
+        """
+        from dace import data
+
+        allocation = self.find_allocation(address) if self.find_allocation is not None else None
+        if allocation is None:
+            return data.make_reference_from_descriptor(descriptor, address, symbols, self._argument_at(address))
+        begin, alignment = allocation
+        with self._lock:
+            if begin not in self._shared:
+                self._shared[begin] = ArrayHandle(begin, alignment, self.create_deleter()), {}
+            handle, views = self._shared[begin]
+            result = data.make_reference_from_descriptor(descriptor, address, symbols, handle)
+            return views.setdefault((address, result.dtype, result.shape, result.strides), result)
+
+    def release(self, begin: int) -> None:
+        """Drops the reference of the program to one of its arrays."""
+        with self._lock:
+            del self._shared[begin]
+
+    def _argument_at(self, address: int) -> numpy.ndarray | None:
+        """Returns the argument that contains an address, if it is an array."""
+        for array, _ in list(self.values()):  # A copy, as callbacks can run in several threads
+            if not isinstance(array, numpy.ndarray) or not array.size:
+                continue
+            extents = [(size - 1) * stride for size, stride in zip(array.shape, array.strides)]
+            offset = address - array.ctypes.data
+            if sum(min(0, e) for e in extents) <= offset < sum(max(0, e) for e in extents) + array.itemsize:
+                return array
+        return None
+
+
 class _PyObjectOutParameter:
     """
     A length-1 assignable view over a ``PyObject*`` callback out-parameter
@@ -1285,6 +1360,8 @@ class callback(typeclass):
         :param other_arguments: The values of the arguments and symbols of the calling program.
         :param refs: An optional list that keeps returned objects alive.
         :param argument_to_pyobject: An optional mapping from pointers to the original objects of the program arguments.
+                                     If it is an :class:`ArgumentObjects` mapping, the arrays that the function receives
+                                     keep their memory alive.
         :param errors: An optional list that receives an exception raised by the function. Exceptions cannot pass
                        through generated code, so that the caller has to raise it after the program returns. As long
                        as the list is not empty, the function is not called and default values are returned instead.
@@ -1308,7 +1385,10 @@ class callback(typeclass):
                         return argument_to_pyobject[a][0]
             except TypeError:  # Unhashable type
                 pass
-            return data.make_reference_from_descriptor(arg, a, *args)
+            symbols = args[0] if args else None
+            if isinstance(argument_to_pyobject, ArgumentObjects) and isinstance(a, builtins.int):
+                return argument_to_pyobject.view(arg, a, symbols)
+            return data.make_reference_from_descriptor(arg, a, symbols)
 
         def _object_array_converter(arg: data.Data, a: int, *args):
             """
@@ -1386,8 +1466,8 @@ class callback(typeclass):
                         f"in an array of shape {output.shape}. Assign the result to a new variable instead."
                     )
                 output[:] = _checked_elements(value, output) if isinstance(output, numpy.ndarray) else value
-                if refs is not None:
-                    refs.append(value)
+                if refs is not None and not (isinstance(output, numpy.ndarray) and output.dtype.kind in "biufc"):
+                    refs.append(value)  # The program has a copy of numbers, but only a pointer to objects
 
         if errors is None:
             return trampoline

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import warnings
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -70,6 +71,12 @@ class ReloadableDLL:
             raise KeyError(f"Function {name} not found in library {os.path.basename(self._library_filename)}")
 
         return ctypes.CFUNCTYPE(restype)(func)
+
+    def _encoded_filename(self) -> ctypes.c_char_p | ctypes.c_wchar_p:
+        """The path to the library as the operating system expects it."""
+        if os.name == "nt":  # UTF-16
+            return ctypes.c_wchar_p(self._library_filename)
+        return ctypes.c_char_p(self._library_filename.encode("utf-8"))
 
     def is_loaded(self) -> bool:
         """Checks if the library is already loaded."""
@@ -242,6 +249,10 @@ class ProgramException(ctypes.Structure):
     ARGUMENT_BYTES = 16
 
 
+#: The function with which a program gives up its reference to an array (see ``shared_arrays.h``)
+_RELEASE_FUNCTION = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+
 class _CallbackErrors(list):
     """
     The exceptions that callbacks raised during a call, after which no other callbacks run. This is also the case after
@@ -260,6 +271,41 @@ class _CallbackErrors(list):
 
     def __bool__(self) -> bool:
         return len(self) > 0 or (self.program_exception is not None and self.program_exception.name is not None)
+
+
+class _ArrayDeleter:
+    """
+    Frees an array of a program with the function ``__dace_free_array`` of its library. The library stays loaded as long as
+    the deleter exists, even if the program is deleted.
+    """
+
+    def __init__(self, library: ReloadableDLL) -> None:
+        self._stub = library._stub  # Every ``load`` creates a new one, which stays loaded
+        self._library = ctypes.c_void_p(self._stub.load_library(library._encoded_filename()))
+        self._free = library.get_symbol("__dace_free_array", restype=None)
+
+    def __call__(self, address: int, alignment: int) -> None:
+        self._free(ctypes.c_void_p(address), ctypes.c_size_t(alignment))
+
+    def __del__(self) -> None:
+        self._stub.unload_library(self._library)
+
+
+def _find_allocation(
+    share_array: Callable[..., int], state: ctypes.c_void_p, release: Callable[[int], None], address: int
+) -> tuple[int, int] | None:
+    """
+    Finds the array of a program that contains an address, and informs the program that Python has a view of it.
+
+    :param share_array: The function ``__dace_share_array`` of the program.
+    :param state: The state of the program.
+    :param release: The function that the program calls instead of freeing the array.
+    :param address: The address.
+    :return: The address and alignment of the array, or None if the memory does not belong to the program.
+    """
+    begin, alignment = ctypes.c_void_p(), ctypes.c_size_t()
+    found = share_array(state, ctypes.c_void_p(address), release, ctypes.byref(begin), ctypes.byref(alignment))
+    return (begin.value, alignment.value) if found else None
 
 
 class CompiledSDFG:
@@ -324,6 +370,9 @@ class CompiledSDFG:
             "__dace_get_exception", restype=ctypes.POINTER(ProgramException)
         )
 
+        # Only programs with arrays that callbacks receive export this function
+        self._share_array = self.get_exported_function("__dace_share_array", restype=ctypes.c_int)
+
         # Cache SDFG return values
         self._return_syms: dict[str, Any] = None
         # Contains the shape of the array or the name if the return array is passed as argument.
@@ -333,7 +382,8 @@ class CompiledSDFG:
         self._return_arrays: list[np.ndarray] = []
         self._callback_retval_references: list[Any] = []  # Avoids garbage-collecting callback return values
         self._callback_errors = _CallbackErrors()  # Raised by callbacks during the current call
-        self._argument_to_pyobject: dict[Any, Any] = {}  # Maps ctypes arguments back to original Python objects
+        self._argument_to_pyobject = dtypes.ArgumentObjects()  # Maps ctypes arguments back to original Python objects
+        self._release_array = _RELEASE_FUNCTION(self._argument_to_pyobject.release)  # Must outlive the calls
 
         # If there are return values, the following is set to ``True`` only if it is a single value. Note that
         #  ``False`` either means that a tuple is returned or there are no return values.
@@ -524,6 +574,11 @@ class CompiledSDFG:
 
             self._libhandle = res
             self._initialized = True
+            if self._share_array is not None:
+                self._argument_to_pyobject.find_allocation = partial(
+                    _find_allocation, self._share_array, self._libhandle, self._release_array
+                )
+                self._argument_to_pyobject.create_deleter = partial(_ArrayDeleter, self._lib)
             if self._get_exception is not None:
                 self._callback_errors.program_exception = self._get_exception(self._libhandle).contents
 
