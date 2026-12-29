@@ -13,7 +13,8 @@ import pytest
 import dace
 from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg import nodes
-from dace.sdfg.state import ConditionalBlock
+from dace.sdfg.analysis.schedule_tree.frontend_nodes import EXCEPTION_FLAG
+from dace.sdfg.state import ConditionalBlock, ReturnBlock
 
 LIMIT = 3
 CHANGING_LIMIT = 3
@@ -229,7 +230,18 @@ VARIABLE = ["with_counter", "with_changing_config", "with_changing_global"]
 
 def _conditions(program, *arguments) -> int:
     sdfg = program.to_sdfg(*arguments, simplify=True)
-    return sum(isinstance(block, ConditionalBlock) for block in sdfg.all_control_flow_blocks(recursive=True))
+    blocks = [each for each in sdfg.all_control_flow_blocks(recursive=True) if isinstance(each, ConditionalBlock)]
+    exits = [each for each in blocks if _is_exit_after_exception(each)]
+    assert len(exits) <= len(sdfg.callback_objects)
+    return len(blocks) - len(exits)
+
+
+def _is_exit_after_exception(block: ConditionalBlock) -> bool:
+    """Whether a condition only ends the program after an exception in a callback, which does not test a value."""
+    if len(block.branches) != 1:
+        return False
+    condition, body = block.branches[0]
+    return condition.as_string == EXCEPTION_FLAG and all(isinstance(each, ReturnBlock) for each in body.nodes())
 
 
 @pytest.mark.parametrize("name", CONSTANT)
