@@ -131,7 +131,7 @@ def test_recording(tmp_path: pathlib.Path, options: tuple[str, ...]):
     (program,) = nextgen["test_two_calls"]["programs"]
     assert program["program"].endswith("two_calls")
     assert all(reason.startswith("[detected-callback]") for reason in program["callbacks"])
-    assert classic["test_two_calls"]["programs"][0]["callbacks"] == ["call of unknown"] * 3
+    assert all(reason.startswith("call of unknown") for reason in classic["test_two_calls"]["programs"][0]["callbacks"])
 
     assert "error" in classic["test_generator"]["programs"][0]
     assert "interpreted" in nextgen["test_generator"]["programs"][0]

@@ -133,7 +133,12 @@ class CallbackRecorder:
 
         @functools.wraps(run)
         def recorded_run(program, compiled, *args, **kwargs):
-            if hasattr(compiled.sdfg, "_callback_report"):  # Possibly parsed in a previous test
+            # Programs from the cache count as well. Reading an SDFG from a file loses the attribute.
+            is_known = hasattr(compiled.sdfg, "_callback_report")
+            if not is_known and all(number != self._number(program) for number, _ in self._programs):
+                compiled.sdfg._callback_report = (next(self._numbers), generated_callbacks(compiled.sdfg))
+                is_known = True
+            if is_known:
                 self._add(program, *compiled.sdfg._callback_report)
             return run(program, compiled, *args, **kwargs)
 
