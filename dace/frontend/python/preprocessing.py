@@ -1411,6 +1411,16 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
         return self._add_exits(False) + [node]
 
 
+def _changes_items(loop: ast.For) -> bool:
+    """Whether a loop over a list or tuple (``for v in [x, y]:``) assigns a name that the list or tuple contains."""
+    displays = [node for node in ast.walk(loop.iter) if isinstance(node, (ast.List, ast.Tuple))]
+    items = {node.id for display in displays for node in ast.walk(display) if isinstance(node, ast.Name)}
+    if not items:
+        return False
+    nodes = [node for statement in (loop.target, *loop.body) for node in ast.walk(statement)]
+    return any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id in items for node in nodes)
+
+
 class LoopUnroller(ast.NodeTransformer):
     """
     Replaces loops by their unrolled bodies if generator can be evaluated at
@@ -1499,6 +1509,9 @@ class LoopUnroller(ast.NodeTransformer):
 
         if explicitly_requested and cannot_unroll:
             raise DaceSyntaxError(None, node, 'Cannot unroll loop due to "break", "continue", or "else" statements.')
+
+        if self.keep_ranges and not explicitly_requested and _changes_items(node):
+            return node  # Each iteration would read the new value, but the items were evaluated before the loop
 
         # Find out if unrolling should be done implicitly
         implicit = True

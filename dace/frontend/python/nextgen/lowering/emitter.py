@@ -192,6 +192,15 @@ class TreeEmitter(Observed):
                 for name in itertools.takewhile(lambda name: name != last_container, reversed(self.root.containers)):
                     self.created_in.setdefault(name, scope_node)
 
+    @contextmanager
+    def continued_scope(self, scope_node: tn.ScheduleTreeScope) -> Iterator[None]:
+        """Makes a scope that was emitted before the current scope again, to append nodes to it."""
+        self._scope_stack.append(scope_node)
+        try:
+            yield
+        finally:
+            self._scope_stack.pop()
+
     def emit_tasklet(
         self, label: str, code: str, in_memlets: dict[str, Memlet], out_memlets: dict[str, Memlet]
     ) -> tn.ScheduleTreeNode:

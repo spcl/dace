@@ -9,7 +9,6 @@
 
 # probes_python
 async_await                                          rejected     WP4
-augassign_side_effect_index                          rejected     WP2,WP4
 bool_arithmetic                                      wrong        WP10
 call_binding                                         rejected     WP4
 class_defined_inside                                 rejected     WP9
@@ -30,20 +29,13 @@ int_div_by_zero                                      crash        WP10
 int_factorial_overflow                               wrong        none
 int_pow_negative                                     wrong        WP10
 isinstance_dispatch                                  rejected     WP11
-list_aliasing                                        rejected     WP2
-list_of_varying_length                               crash        WP2
-list_ops                                             rejected     WP2
-mutate_container_arguments                           wrong        WP2
 mutate_object_argument                               rejected     WP9
 optional_argument                                    rejected     WP7
-raise_and_catch_custom                               wrong        WP2
 rebinding_types                                      wrong        WP7
 return_mixed_types                                   rejected     WP9
 return_none_paths                                    wrong        WP9
 slices_and_objects                                   rejected     WP11,WP9
-try_except_finally                                   wrong        WP2
 tuple_ops                                            rejected     WP9
-with_statement                                       wrong        WP2
 
 # probes_numpy
 arithmetic_broadcasting                              rejected     WP9
@@ -51,7 +43,6 @@ boolean_mask_2d_and_where                            rejected     WP9
 boolean_mask_read                                    rejected     WP9
 complex_arrays                                       rejected     WP9
 concatenate_stack_dynamic                            rejected     WP9
-data_dependent_sizes                                 wrong        WP2
 ellipsis_newaxis                                     rejected     WP9
 int8_wraparound                                      exc-mismatch WP10,WP9
 integer_array_assign_duplicates_last_wins            flaky        WP10
@@ -72,14 +63,11 @@ ufunc_out_where_kwargs                               rejected     WP9
 zero_dim_and_numpy_scalars                           rejected     WP9
 
 # probes_callbacks
-callback_returns_varying_types                       wrong        WP2
 global_function_rebound_between_calls                wrong        WP6
-python_objects_through_native_code                   wrong        WP2
 
 # probes_reviewers
 annotation_is_not_a_cast                             wrong        WP7
 attribute_set_by_callee                              wrong        WP6
-augassign_index_evaluated_once                       wrong        WP8
 boolean_mask_keeps_rank                              rejected     WP10,WP9
 callback_exception_stops_loop                        crash        WP5
 callback_keeps_program_array                         wrong        WP5
@@ -87,11 +75,6 @@ chained_assignment_value                             wrong        WP8
 folded_global_list_between_calls                     wrong        WP6
 for_else_break_in_handler                            wrong        WP8
 lambda_argument_evaluated_once                       wrong        WP8
-list_accumulator                                     wrong        WP2
-list_alias_append                                    wrong        WP2
-list_append_then_use                                 wrong        WP2
-list_item_assignment                                 rejected     WP2
-list_literal_in_loop                                 wrong        WP2
 none_test_joined_over_branches                       wrong        WP7
 optional_rebound_under_none_test                     rejected     WP7
 positional_ufunc_output                              wrong        WP10
@@ -101,7 +84,6 @@ runtime_slice_bounds_clamp                           wrong        WP10
 scalar_assigned_inside_try                           wrong        WP7
 scatter_duplicates_last_wins                         flaky        WP10
 symbolic_broadcast_size_one                          wrong        WP10
-tuple_captures_values_not_names                      wrong        WP2
 unpacking_iterates                                   wrong        WP8
 write_seen_by_later_callback                         wrong        WP5
 
@@ -139,9 +121,6 @@ toplevel_frontend_f7_rebound_array_attribute         rejected     WP6,WP4
 toplevel_frontend_f9_slice_object_classic            wrong        WP13
 
 # probes_split_python
-augassign_side_effect_index__0                       rejected     WP2,WP4
-augassign_side_effect_index__1                       rejected     WP2,WP4
-augassign_side_effect_index__2                       rejected     WP2,WP4
 bool_arithmetic__0                                   wrong        WP10
 call_binding__4                                      rejected     WP4
 call_binding__5                                      rejected     WP4
@@ -179,21 +158,8 @@ generators__3                                        rejected     WP4
 generators__4                                        rejected     WP4
 import_inside_function__0                            rejected     WP9
 import_inside_function__1                            rejected     WP9
-list_aliasing__0                                     rejected     WP2
-list_aliasing__1                                     rejected     WP2
-list_aliasing__2                                     rejected     WP2
-list_aliasing__3                                     rejected     WP2
-list_ops__0                                          rejected     WP2
-list_ops__1                                          rejected     WP2
-list_ops__2                                          rejected     WP2
-list_ops__3                                          rejected     WP2
-list_ops__4                                          rejected     WP2
-list_ops__5                                          rejected     WP2
-list_ops__6                                          rejected     WP2
-list_ops__7                                          rejected     WP2
 rebinding_types__1                                   wrong        WP7
 slices_and_objects__0                                rejected     WP11
-slices_and_objects__1                                rejected     WP11
 slices_and_objects__2                                rejected     WP11
 slices_and_objects__4                                rejected     WP9
 tuple_ops__0                                         rejected     WP9
@@ -205,7 +171,6 @@ boolean_mask_2d_and_where__3                         rejected     WP9
 boolean_mask_read__0                                 rejected     WP9
 complex_arrays__5                                    rejected     WP9
 concatenate_stack_dynamic__4                         rejected     WP9
-data_dependent_sizes__4                              wrong        WP2
 int8_wraparound__2                                   rejected     WP9
 int8_wraparound__3                                   exc-mismatch WP10,WP9
 integer_true_div_and_power__1                        rejected     WP9
@@ -238,6 +203,3 @@ zero_dim_and_numpy_scalars__3                        rejected     WP9
 zero_dim_and_numpy_scalars__6                        rejected     WP9
 
 # probes_split_callbacks
-callback_returns_varying_types__0                    wrong        WP2
-python_objects_through_native_code__0                wrong        WP2
-python_objects_through_native_code__1                wrong        WP2

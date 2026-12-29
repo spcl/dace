@@ -236,6 +236,8 @@ class DaceProgram(pycommon.SDFGConvertible):
         #: unless the program is being parsed (see :meth:`_retry_with_callbacks`).
         self._interpreted: dict[tuple[Any, ...], Exception] | None = None
         self._statement_locations: set[tuple[Any, ...]] = set()  #: The statements of the last parsed schedule tree
+        #: Parameters that the program modifies (see :meth:`_modified_lists`), or None if this is not known yet
+        self._modified_parameters: set[str] | None = None
         self.validate: bool = True  #: Whether to validate on code generation
         self.recreate_sdfg = recreate_sdfg
         self.regenerate_code = regenerate_code
@@ -875,6 +877,16 @@ class DaceProgram(pycommon.SDFGConvertible):
             )
         return non_none_args[0], len(non_none_args) < len(hint_args)
 
+    def _modified_lists(self) -> set[str]:
+        """The parameters whose value the program modifies as a list, which the caller has to see."""
+        if not Config.get_bool("frontend", "use_nextgen"):
+            return set()
+        if self._modified_parameters is None:
+            from dace.frontend.python.nextgen.semantics.list_ownership import OwnershipAnalysis  # Avoid import loop
+
+            self._modified_parameters = OwnershipAnalysis().modified_parameters(self.f)
+        return self._modified_parameters
+
     def _describe_argument(self, name: str, value: Any) -> Data:
         """
         Creates a data descriptor for an argument. If its type is unknown to DaCe, the argument becomes a Python object
@@ -885,6 +897,8 @@ class DaceProgram(pycommon.SDFGConvertible):
         :return: The data descriptor.
         """
         try:
+            if isinstance(value, list) and name in self._modified_lists():
+                raise TypeError("A list that the program modifies cannot be an array")
             descriptor = create_datadescriptor(value)
             is_declared = isinstance(value, (Data, dtypes.typeclass))
             if is_declared or descriptor is None or not isinstance(descriptor.dtype, dtypes.pyobject):

@@ -90,6 +90,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         }
         for name in sorted(flow.bound):
             _replace_array_by_object(name, name in flow.reads | unassigned, name in shared, inputs, statement, state)
+    _create_modified_lists(statements, flow, statement, state)
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
     for each in statements:
@@ -110,6 +111,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
             _add_result(name, statement, state)
         names[name] = state.context.container_of(name)
     _record_references(flow.bound, inputs, state)
+    _record_stored_arrays(statements, flow, inputs, state)
 
     node = tn.PythonCallbackNode(
         code=CodeBlock([ast.fix_missing_locations(each) for each in (*initialized, *statements)]),
@@ -161,6 +163,45 @@ def _record_references(results: set[str], inputs: "_CallbackInputs", state: Lowe
         if given and is_object(container):
             context.aliases.record_reference(container, *given)
             _keep_allocated(given, state)
+
+
+def _record_stored_arrays(
+    statements: list[ast.stmt], flow: NameFlow, inputs: "_CallbackInputs", state: LoweringState
+) -> None:
+    """
+    Records the arrays that a callback stores in Python lists (``values = [A]``, ``values.append(A)``). The lists refer to
+    the arrays, and other objects can refer to the lists, so that later assignments must not overwrite the arrays.
+    """
+    context = state.context
+
+    def containers_of(name: str) -> set[str]:
+        if name in inputs.containers:
+            return {inputs.containers[name]}
+        return context.containers_of(name)
+
+    def is_object(container: str) -> bool:
+        return isinstance(context.containers[container].dtype, dtypes.pyobject)
+
+    created = {name for name in flow.bound if context.sequences.is_owned(name)}
+    if created:
+        stored = flow.reads - created
+        lists = created
+    else:
+        given = [*inputs.containers.values()]
+        if not any(map(is_object, given)) or all(map(is_object, given)):
+            return
+        # The analysis includes the arguments of functions that may keep them
+        lists = stored = context.sequences.modified_lists(statements)
+    lists = {each for name in lists for each in containers_of(name) if is_object(each)}
+    stored = {each for name in stored for each in containers_of(name)}
+    arrays = sorted(each for each in stored if isinstance(context.containers[each], data.Array))
+    if not lists or not arrays:
+        return
+    for container in lists:
+        context.aliases.record_reference(container, *arrays)
+    for container in arrays:
+        context.aliases.record_escape(container)
+    _keep_allocated(arrays, state)
 
 
 def _arrays_of_objects(inputs: "_CallbackInputs", state: LoweringState) -> list[str]:
@@ -272,6 +313,40 @@ def _replace_array_by_object(
     _add_result(name, statement, state)
 
 
+def _create_modified_lists(
+    statements: list[ast.stmt], flow: NameFlow, statement: OpaqueStmt, state: LoweringState
+) -> None:
+    """
+    Creates the lists that a callback modifies in the interpreter, if they only exist at compile time. The frontend
+    usually knows about these lists before (see :mod:`~dace.frontend.python.nextgen.semantics.list_ownership`), so this
+    only happens for lists that lowering creates itself.
+
+    :param statements: The code of the callback.
+    :param flow: The names that the callback uses.
+    :param statement: The statement that runs in the callback.
+    :param state: The active lowering state.
+    """
+    context = state.context
+    lists = {name: context.static_value_of(name) for name in flow.reads}
+    lists = {name: value for name, value in lists.items() if value is not None and value.kind == "list"}
+    if not lists:
+        return
+    modified = context.sequences.modified_lists(statements)
+    for name in sorted(lists.keys() & modified):
+        value = lists[name]
+        if context.static_value_of(name) is not value or context.sequences.is_argument(name):
+            continue  # Another name of a list that was just created, or a list that only the callback uses
+        names = [each for each in context.static_values if context.static_value_of(each) is value]
+        display = ast.List([astutils.copy_tree(element) for element in value.elements], ast.Load())
+        creation = ast.Assign(targets=[ast.Name(name, ast.Store())], value=display)
+        ast.fix_missing_locations(ast.copy_location(creation, statement))
+        reads = name_flow(display).reads
+        lower_opaque(OpaqueStmt(creation, statement.reason, reads, {name}), state)
+        for other in names:
+            if other != name:
+                context.bind(other, context.container_of(name))
+
+
 def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
     """
     Adds a container for a name that a callback defines. Its type is a Python object if nothing declares another one.
@@ -289,7 +364,8 @@ def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
     state.context.bind(name, container)
     # Only the result of a call can be typed by the user, through an annotation or a return type hint
     if not is_typed and _callee_name(statement) is not None:
-        if not name.startswith("__unpack"):  # The elements of an unpacked result (``a, b = f()``) are objects as well
+        # The elements of an unpacked result (``a, b = f()``) are objects as well, and lists cannot have a declared type
+        if not name.startswith("__unpack") and not state.context.sequences.is_list(name):
             state.context.untyped_call_results.add(container)
         _record_object_type(container, statement, state)
 
@@ -432,8 +508,6 @@ class _CallbackInputs:
         elif binding.kind == "constant":
             self._add_value(name, context.constant_values[name])
         else:
-            if name in self.flow.modified:
-                self._fail(f'modifies the sequence "{name}", whose contents are only known at compile time')
             sequence = context.static_values[name]
             for element in sequence.elements:
                 self._add_names_of(element)
@@ -565,6 +639,8 @@ def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data 
         return None
     if hasattr(value.func, "rebound_value"):
         callee = _global_value(value.func.id, state)
+    if callee is len:
+        return data.Scalar(dtypes.int64)
     if callee is next and value.args:
         return hint_descriptor(item_hint(iteration.object_hint(value.args[0], state)))
     return hint_descriptor(return_hint(callee))

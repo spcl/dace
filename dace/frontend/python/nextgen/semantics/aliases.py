@@ -99,8 +99,8 @@ class AliasRegistry(Observed):
         self.distinct = {pair for pair in self.distinct if reference not in pair}
 
     def record_escape(self, container: str) -> None:
-        """Records that Python code may keep an object with the memory of a container."""
-        self.escaped |= self.roots(container)
+        """Records that Python code may keep an object with the memory of a container, for example in a list."""
+        self.escaped |= self.roots(container) - {UNKNOWN}
 
     def record_distinct(self, references: Iterable[str]) -> None:
         """Records that references refer to different memory until one of them is set."""

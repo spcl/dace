@@ -350,6 +350,23 @@ class InferenceService:
                 replacements[free_symbol] = registered
         return expr.subs(replacements) if replacements else expr
 
+    def _compare_sequences(self, node: ast.Compare, operands: list[Inferred]) -> Inferred:
+        """
+        Evaluates a comparison with tuples and lists, or a test whether they contain a value.
+
+        :raises UnsupportedFeatureError: If the values are only known at run time.
+        """
+        values_of_operands = []
+        for operand in operands:
+            if operand.kind == "symbolic":
+                raise self.context.unsupported("Only Python can compare this sequence", node, "static-sequence")
+            value = operand.value
+            if operand.kind == "static":
+                elements = self.sequence_constants(operand.value)
+                value = tuple(elements) if operand.value.kind == "tuple" else elements
+            values_of_operands.append(value)
+        return Inferred(kind="constant", value=values.evaluate_operator(node, values_of_operands))
+
     def _infer_operator(self, node: ast.expr) -> Inferred:
         if isinstance(node, ast.Compare):
             identity = none_tests.fold_none_test(node, self) or none_tests.fold_identity(node, self)
@@ -362,6 +379,10 @@ class InferenceService:
         else:  # BoolOp
             operands = [self.infer(v) for v in node.values]
         inferred_operands = operands
+
+        if isinstance(node, ast.Compare) and any(op.kind == "static" for op in operands):
+            if not any(op.is_data for op in operands):
+                return self._compare_sequences(node, operands)
 
         # Operators of tuples and lists are evaluated at compile time, unless they are arrays in an operation with data
         if isinstance(node, ast.BinOp) and any(op.kind == "static" for op in operands):

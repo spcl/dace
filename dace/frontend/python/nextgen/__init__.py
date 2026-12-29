@@ -123,6 +123,7 @@ def build_schedule_tree(
             descriptor = descriptors.get(id(descriptor), descriptor)
             container = context.register_closure_array(reference_name, qualified_name, descriptor, identity)
             context.bind(reference_name, container)
+        context.analyze_sequences(program.body)
         return context
 
     def create_state(context: ProgramContext) -> LoweringState:

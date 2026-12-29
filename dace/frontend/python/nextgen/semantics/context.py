@@ -6,6 +6,7 @@ The containers, symbols and constants become part of the resulting schedule tree
 """
 
 import ast
+import builtins
 import itertools
 import numbers
 from collections.abc import Collection, Iterable, Iterator
@@ -28,6 +29,7 @@ from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.aliases import AliasRegistry, Reuse
 from dace.frontend.python.nextgen.semantics.callback_graphs import parse_function_argument
+from dace.frontend.python.nextgen.semantics.list_ownership import OwnershipAnalysis, SequenceAnalysis
 from dace.frontend.python.nextgen.semantics.liveness import LiveNames, annotate_liveness
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResults
 from dace.frontend.python.nextgen.semantics.revisions import Observed, ObservedDict, Revision
@@ -348,6 +350,12 @@ class ProgramContext(Observed):
         #: Values of names with a 'static' binding.
         self.static_values: dict[str, StaticSequence] = {}
 
+        #: Finds out which lists must exist in the interpreter, and when sequences must copy their elements. See
+        #: :meth:`analyze_sequences`
+        self.sequences = SequenceAnalysis([], global_vars.get, (), (), OwnershipAnalysis())
+        #: The effects of called functions on lists
+        self.ownership_analysis = OwnershipAnalysis()
+
         #: Values of names with a 'constant' binding, which can be any Python object (e.g., an enumeration class).
         self.constant_values: dict[str, Any] = {}
 
@@ -571,10 +579,11 @@ class ProgramContext(Observed):
                 if source_name in values:
                     values[previous] = values[source_name]
             rename = astutils.ASTFindReplace({source_name: ast.Name(previous, ast.Load())})
-            value = StaticSequence([
+            elements = [
                 rename.visit(astutils.copy_tree(each)) if isinstance(each, ast.AST) else each
                 for each in value.elements
-            ], value.kind)
+            ]
+            value = StaticSequence(elements, value.kind)
         version = existing.version + 1 if existing is not None else 0
         self.bindings[source_name] = Binding(kind="static", version=version)
         self.static_values[source_name] = value
@@ -585,6 +594,26 @@ class ProgramContext(Observed):
         version = existing.version + 1 if existing is not None else 0
         self.bindings[source_name] = Binding(kind="constant", version=version)
         self.constant_values[source_name] = value
+
+    def analyze_sequences(self, body: list[ast.stmt]) -> None:
+        """
+        Prepares :attr:`sequences` for the current function. The bindings must be those at its start.
+
+        :param body: The canonical body of the function.
+        """
+        objects = {
+            name
+            for name, binding in self.bindings.items()
+            if binding.kind == "container" and isinstance(self.containers[binding.container].dtype, dtypes.pyobject)
+        }
+        scopes = (self.callback_callables, self.globals, vars(builtins))
+
+        def value_outside(name: str) -> Any:
+            return next((scope[name] for scope in scopes if name in scope), None)
+
+        self.sequences = SequenceAnalysis(
+            body, value_outside, self.bindings.keys() - objects, objects, self.ownership_analysis
+        )
 
     def is_visible_to_caller(self, source_name: str) -> bool:
         """Whether a name refers to an array that the caller of the program or of an inlined function can access."""
@@ -677,6 +706,10 @@ class ProgramContext(Observed):
             if any(self.aliases.may_alias(each, container) for each in self._containers_of(name, names)):
                 return True
         return False
+
+    def containers_of(self, name: str) -> set[str]:
+        """The containers that a name refers to at this point, including those of the elements of a sequence."""
+        return self._containers_of(name, self.current_names())
 
     def _containers_of(self, name: str, names: BindingSnapshot) -> set[str]:
         """The containers that a name refers to, including those of the elements of a sequence."""
@@ -823,6 +856,7 @@ class ProgramContext(Observed):
             self.python_number_names,
             self.assigned_source_names,
             self.data_sourced_scalar_names,
+            self.sequences,
             self.caller_containers,
             self.no_callbacks,
             self.live_names,
@@ -846,6 +880,7 @@ class ProgramContext(Observed):
         self.assigned_source_names = assigned_source_names(body) if body is not None else set()
         self.data_sourced_scalar_names = data_sourced_scalar_names(body) if body is not None else set()
         self.live_names = LiveNames(annotate_liveness(body) if body is not None else None, self.revision)
+        self.analyze_sequences(body or [])
         try:
             yield self.return_names
         finally:
@@ -863,6 +898,7 @@ class ProgramContext(Observed):
                 self.python_number_names,
                 self.assigned_source_names,
                 self.data_sourced_scalar_names,
+                self.sequences,
                 self.caller_containers,
                 self.no_callbacks,
                 self.live_names,

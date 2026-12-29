@@ -98,7 +98,10 @@ def _bind(target: ast.expr, value: ast.expr, statement: ast.For, state: Lowering
 
 
 def _unpack(value: ast.expr, count: int, state: LoweringState) -> list[ast.expr]:
-    """The elements of an item, if it is a row of an array with the given size."""
+    """The elements of an item, if it is a compile-time sequence, or a row of an array with the given size."""
+    sequence = state.context.static_value_of(value.id) if isinstance(value, ast.Name) else None
+    if sequence is not None:
+        return sequence.elements
     if isinstance(value, ast.Subscript) and isinstance(value.value, ast.Name):
         shape = state.context.containers[state.context.container_of(value.value.id)].shape
         if len(shape) > 1 and shape[1] == count:
@@ -125,6 +128,8 @@ def collect_items(comprehension: CollectedItems, state: LoweringState) -> bool:
     :param state: The lowering state.
     :return: False if only the interpreter can create the list. Nothing changes in that case.
     """
+    if state.context.sequences.is_owned(comprehension.name):
+        return False  # The program modifies the list
     before = state.context.snapshot()
     with state.speculate() as attempt:
         *setup, loop = comprehension.statements

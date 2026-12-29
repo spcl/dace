@@ -82,6 +82,7 @@ class LoopAliases:
     references: dict[str, set[str]] = field(default_factory=dict)  #: Further sources of existing references
     views: dict[str, Memlet] = field(default_factory=dict)  #: The views of the previous iteration among them
     pinned: set[str] = field(default_factory=set)  #: Arrays that a name must not overwrite
+    escaped: set[str] = field(default_factory=set)  #: Arrays that Python objects may keep
 
     def add_source(self, reference: str, source: str, existing: set[str], state: LoweringState) -> None:
         """
@@ -119,6 +120,8 @@ class LoopAliases:
             aliases.record_reference(name, *sorted(sources))
         for container in self.pinned:
             aliases.pinned.add(container)
+        for container in self.escaped:
+            aliases.record_escape(container)
 
 
 def lower_loop(
@@ -163,6 +166,7 @@ def lower_loop(
         with state.transaction() as transaction:
             known_references = dict(aliases.references)
             known_roots = {name: aliases.roots(name) for name in known_references}
+            known_escaped = frozenset(aliases.escaped)
             existing, first_reuse = set(state.context.containers), len(aliases.reuses)
             aliases.distinct = distinct
             for references in exchanged:
@@ -185,6 +189,7 @@ def lower_loop(
                     existing,
                     known_references,
                     known_roots,
+                    known_escaped,
                     first_reuse,
                     exits,
                     learned,
@@ -274,6 +279,7 @@ def _changed_aliases(
     existing: set[str],
     known_references: dict[str, frozenset[str]],
     known_roots: dict[str, frozenset[str]],
+    known_escaped: frozenset[str],
     first_reuse: int,
     exits: list[LoopExit],
     learned: LoopAliases,
@@ -288,6 +294,7 @@ def _changed_aliases(
     :param existing: The containers before the loop.
     :param known_references: The containers that each reference could be set to when the lowering of the loop started.
     :param known_roots: The arrays that each reference could refer to at that time.
+    :param known_escaped: The arrays that Python objects could refer to at that time.
     :param first_reuse: The position of the first entry of ``AliasRegistry.reuses`` that belongs to the loop.
     :param learned: Receives the relations.
     :return: True if there are new ones, so that the loop has to be lowered again.
@@ -305,6 +312,15 @@ def _changed_aliases(
             learned.references.setdefault(name, set()).add(UNKNOWN)
             aliases.record_reference(name, UNKNOWN)
         changed |= bool(added & existing) or (bool(added) and UNKNOWN not in roots)
+
+    escaped = aliases.escaped - known_escaped
+    if not escaped <= existing:
+        raise state.context.unsupported(
+            "Each iteration of a loop stores a new array in a Python object", statement, "loop-stability"
+        )
+    # Only assignments that ran before the array was stored are wrong, as later ones do not overwrite it
+    learned.escaped |= escaped & {reuse.container for reuse in aliases.reuses[first_reuse:]}
+    changed |= bool(learned.escaped)
 
     written = {name: before.bindings[name] for name in names}
     ends = [
@@ -329,7 +345,7 @@ def _changed_aliases(
         learned.pinned.add(reuse.container)
         changed = True
     is_new = any(sources - known_references.get(name, frozenset()) for name, sources in learned.references.items())
-    if changed and not learned.pinned and not is_new:  # The loop would be lowered again forever
+    if changed and not learned.pinned and not learned.escaped and not is_new:  # The loop would be lowered again forever
         raise state.context.unsupported("The arrays of a loop are not known", statement, "loop-stability")
     return changed
 

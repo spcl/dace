@@ -29,6 +29,8 @@ category in brackets, so that reports can group callbacks by their cause:
   configuration entry ``frontend.strict_fallback``, it is raised instead,
 - ``code-generation`` — generating code for the statement failed after lowering
   (see ``DaceProgram._retry_with_callbacks``),
+- ``interpreter-list`` — a list that the program modifies or shares, which is
+  a Python object (see :mod:`dace.frontend.python.nextgen.semantics.list_ownership`),
 - ``safety-net`` — an uncategorized error reaching the totality net in
   ``registry.lower_statement`` (high bug suspicion),
 - ``uncategorized`` — a fallback site with no assigned category yet.

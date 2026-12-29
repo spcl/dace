@@ -5,11 +5,13 @@ and of expressions with compile-time values to these values.
 """
 
 import ast
+import dataclasses
 
 import numpy
 
 from dace import data, dtypes
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics import values
@@ -50,6 +52,96 @@ def materialize(sequence: StaticSequence, state: LoweringState, name_hint: str =
     return DataAccess.whole(container_name, descriptor)
 
 
+def requires_interpreter(name: str, sequence: StaticSequence, state: LoweringState) -> bool:
+    """
+    Whether a sequence that is assigned to a name must be a Python object: a list that the program modifies, or that
+    contains such a list.
+    """
+    if sequence.kind != "list":
+        return False
+    return state.context.sequences.is_owned(name) or any(
+        isinstance(element, ast.Name)
+        and state.context.sequences.is_owned(element.id)
+        and state.inference.infer(element).is_pyobject
+        for element in sequence.elements
+    )
+
+
+def with_current_values(name: str, sequence: StaticSequence, state: LoweringState) -> StaticSequence:
+    """
+    Replaces the elements of a sequence that may refer to another value later on. As in Python, a sequence contains the
+    values that its elements have when it is created:
+
+    - Numbers are copied, because assignments write to the container of a number.
+    - Arrays and other objects receive another name, which keeps them from being overwritten.
+
+    :param name: The name that the sequence is assigned to.
+    :param sequence: The sequence.
+    :param state: The lowering state.
+    :return: The same sequence if all elements keep their value while it is in use.
+    """
+    rebound = state.context.sequences.names_rebound_during(name)
+    replacements: dict[str, str] = {}
+
+    def current(element: ast.expr) -> ast.expr:
+        if isinstance(element, ast.Attribute) and _is_scalar_member(element, state):
+            return ast.copy_location(ast.Name(_store_value(element, state), ast.Load()), element)
+        names = {node.id for node in ast.walk(element) if isinstance(node, ast.Name)}
+        for each in sorted(names - replacements.keys()):
+            binding = state.context.resolve(each)
+            if binding is None:
+                continue
+            if binding.kind == "static":
+                # The name itself refers to the new sequence after the assignment (``x = [x, x]``)
+                nested = state.context.static_values[each]
+                values = with_current_values(name, nested, state)
+                if values is not nested or each in rebound or each == name:
+                    replacements[each] = state.context.fresh_name(f"__element_{each}_")
+                    state.context.bind_static(replacements[each], values)
+            elif each in rebound:
+                if binding.kind == "constant":
+                    replacements[each] = state.context.fresh_name(f"__element_{each}_")
+                    state.context.bind_constant(replacements[each], state.context.constant_values[each])
+                else:
+                    replacements[each] = _store_value(ast.copy_location(ast.Name(each, ast.Load()), element), state)
+        if names.isdisjoint(replacements):
+            return element
+        return _Renamer(replacements).visit(astutils.copy_tree(element))
+
+    elements = [current(element) for element in sequence.elements]
+    if all(new is old for new, old in zip(elements, sequence.elements)):
+        return sequence
+    return dataclasses.replace(sequence, elements=elements)
+
+
+class _Renamer(ast.NodeTransformer):
+    def __init__(self, names: dict[str, str]) -> None:
+        self.names = names
+
+    def visit_Name(self, node: ast.Name) -> ast.Name:
+        return ast.copy_location(ast.Name(self.names.get(node.id, node.id), node.ctx), node)
+
+
+def _is_scalar_member(element: ast.Attribute, state: LoweringState) -> bool:
+    """Whether an element is a number in a structure, which the program can assign."""
+    try:
+        inferred = state.inference.infer(element)
+    except UnsupportedFeatureError:
+        return False
+    return inferred.is_data and isinstance(inferred.descriptor, data.Scalar)
+
+
+def _store_value(value: ast.expr, state: LoweringState) -> str:
+    """Binds a new name to the current value of an element, and returns the name."""
+    source = value.id if isinstance(value, ast.Name) else value.attr
+    name = state.context.fresh_name(f"__element_{source}_")
+    if source in state.context.python_number_names:
+        state.context.python_number_names.add(name)
+    assignment = ast.Assign(targets=[ast.Name(name, ast.Store())], value=value)
+    lower_statement(ast.fix_missing_locations(ast.copy_location(assignment, value)), state)
+    return name
+
+
 def materialize_call_arguments(call: ast.Call, state: LoweringState) -> ast.Call:
     """Stores lists of run-time values (``numpy.array([a[0], a[1]])``) in arrays if a function treats them as such."""
     qualname, _ = state.inference.calls.resolve_callee(call.func)
@@ -61,6 +153,23 @@ def materialize_call_arguments(call: ast.Call, state: LoweringState) -> ast.Call
     result = astutils.copy_tree(call)
     result.args[0].id = materialize(sequence, state, name_hint="__list").container
     return result
+
+
+def selected_element(value: ast.expr, state: LoweringState) -> ast.expr:
+    """
+    Returns the element of a compile-time sequence that an expression selects (``pair[0]``), so that a name to which it
+    is assigned refers to the same object. Other expressions do not change.
+    """
+    if not isinstance(value, ast.Subscript) or not isinstance(value.value, ast.Name):
+        return value
+    sequence = state.context.static_value_of(value.value.id)
+    if sequence is None:
+        return value
+    try:
+        element = values.fold_subscript(sequence, value, state.inference.constant_int)
+    except UnsupportedFeatureError:
+        return value
+    return ast.copy_location(astutils.copy_tree(element), value) if isinstance(element, ast.expr) else value
 
 
 def fold_static_subscripts(value: ast.expr, state: LoweringState) -> ast.expr:

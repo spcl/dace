@@ -329,6 +329,8 @@ class AccessInference:
             return self._infer_constant_element(base.value, node)
         if not base.is_data:
             raise self.context.unsupported("Subscript of a non-container value", node, "type-inference")
+        if base.is_pyobject and isinstance(base.descriptor, data.Scalar):
+            return Inferred(kind="data", descriptor=data.Scalar(dtypes.pyobject()))  # Any item, or a slice of a list
         if any(isinstance(each, ast.Name) and self.inference.infer(each).is_pyobject for each in ast.walk(node.slice)):
             # The index may be an array, so that the number of elements is unknown
             return Inferred(kind="data", descriptor=data.Scalar(dtypes.pyobject()))

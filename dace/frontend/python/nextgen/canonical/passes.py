@@ -682,6 +682,9 @@ class DesugarStatements(_BodyTransformer):
             if with_storage is not None:
                 return self._transform_body(with_storage)
         if isinstance(statement, ast.AugAssign):
+            calls = self._hoist_calls_in_index(statement)
+            if calls:
+                return self._transform_body([*calls, statement])
             read_target = astutils.as_load(statement.target)
             value = _located(ast.BinOp(left=read_target, op=statement.op, right=statement.value), statement)
             assign = _located(ast.Assign(targets=[statement.target], value=value), statement)
@@ -704,6 +707,29 @@ class DesugarStatements(_BodyTransformer):
             if statement.value.value is None:
                 statement.value = None
         return self._recurse(statement)
+
+    def _hoist_calls_in_index(self, statement: ast.AugAssign) -> list[ast.stmt]:
+        """
+        Moves calls in the index of ``A[f()] += 1`` to assignments, because the index occurs in both the read and the
+        write of the resulting assignment, but Python evaluates it once.
+        """
+        # TODO(WP8): Evaluate the complete target once
+        if not isinstance(statement.target, ast.Subscript):
+            return []
+        hoisted: list[ast.stmt] = []
+
+        class _Hoister(ast.NodeTransformer):
+            def visit_Call(_, node: ast.Call) -> ast.expr:
+                name = self.context.fresh_name("__index")
+                hoisted.append(_assign(name, node, node))
+                hoisted[-1].index_temporary = True
+                return _name_load(name, node)
+
+            def visit_Lambda(_, node: ast.Lambda) -> ast.expr:
+                return node
+
+        statement.target.slice = _Hoister().visit(statement.target.slice)
+        return hoisted
 
     def _separate_storage(self, statement: ast.Assign) -> list[ast.stmt] | None:
         """

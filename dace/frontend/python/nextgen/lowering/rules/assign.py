@@ -23,7 +23,7 @@ from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError, InvalidOperandTypes
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering import dispatch, normalize, replacement_calls
+from dace.frontend.python.nextgen.lowering import dispatch, fallback, normalize, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indirect_index_reads,
@@ -103,6 +103,8 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     if isinstance(target, ast.Attribute) and _reshape_in_place(target, value, statement, state):
         return
 
+    value = statement.value = static_values.selected_element(value, state)
+
     # Sequence literals and compile-time operations on them do not emit nodes
     try:
         value = statement.value = normalize.promote_slice_bounds(value, state)
@@ -131,7 +133,10 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
 
     if inferred.kind == "static":
         if isinstance(target, ast.Name) and _reference_binding(target.id, state) is None:
-            state.context.bind_static(target.id, inferred.value)
+            if static_values.requires_interpreter(target.id, inferred.value, state):
+                _create_list(target.id, statement, state)
+                return
+            state.context.bind_static(target.id, static_values.with_current_values(target.id, inferred.value, state))
             return
         # Static value written into a subset of a container
         access = static_values.materialize(inferred.value, state)
@@ -147,6 +152,19 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
         raise state.context.unsupported(
             f"Unsupported assignment target: {astutils.unparse(target)}", statement, "assign-target"
         )
+
+
+def _create_list(name: str, statement: ast.Assign, state: LoweringState) -> None:
+    """Creates a list in the interpreter, because the program modifies it or shares it with other code."""
+    binding = state.context.resolve(name)
+    if binding is not None and binding.kind == "container":
+        descriptor = state.context.containers[binding.container]
+        is_read = any(isinstance(node, ast.Name) and node.id == name for node in ast.walk(statement.value))
+        if not isinstance(descriptor.dtype, dtypes.pyobject) and not is_read:
+            del state.context.bindings[name]  # The previous container cannot store a list
+    fallback.fallback_to_callback(
+        statement, state, "the program modifies the list, which must be a Python object", "interpreter-list"
+    )
 
 
 def _replace_expression(value: ast.expr, original: str, replacement: ast.expr) -> ast.expr:
@@ -263,12 +281,6 @@ def _lower_name_assign(
     if reference is not None and not _updates_in_place(statement):
         _lower_reference_set(target.id, reference, value, inferred, statement, state)
         return
-
-    # Elements of sequences are objects, so ``b = arrays[0]`` is another name for the array
-    if isinstance(value, ast.Subscript) and isinstance(value.value, ast.Name):
-        if state.context.static_value_of(value.value.id) is not None:
-            element = static_values.fold_static_subscripts(value, state)
-            value = element if isinstance(element, ast.Name) else value
 
     # Attributes that contain data (``b = A.T``)
     if isinstance(value, ast.Attribute):
