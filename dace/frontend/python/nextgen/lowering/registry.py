@@ -205,9 +205,11 @@ class LoweringState:
             return
         # Statements that the fallback generates have the same location, but are not responsible for the earlier error
         interpreted, self.interpreted = self.interpreted, {}
+        reports = self.emitter.kept_reports
         try:
             fallback.fallback_to_callback(statement, self, transaction.reason, category, results)
         except UnsupportedFeatureError as error:  # A surrounding statement becomes a callback for the same reason
+            self.emitter.discard_kept_reports(reports)
             if error is not transaction.reason and error.__cause__ is None:
                 raise error from transaction.reason
             raise

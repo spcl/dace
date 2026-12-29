@@ -4,6 +4,7 @@ Arrays that functions in Python may keep: the results are the same as in Python,
 costs, and there are three ways to declare that a function does not keep its arguments.
 """
 
+import ast
 import gc
 import inspect
 import warnings
@@ -469,6 +470,44 @@ def test_one_warning_after_late_failure(monkeypatch):
         caught = call(program, np.arange(4.0))[4]
     assert len(parsed) == 2
     assert sum(each.category is KeptArrayWarning for each in caught) == 1
+
+
+@dace.program
+def _keeps_in_loop(A):
+    for i in range(3):
+        B = A + i
+        keep(B)
+
+
+def calls_loop(A):
+    _keeps_in_loop(A)
+
+
+@pytest.mark.parametrize("function", [new_array_in_loop, calls_loop])
+def test_callback_for_loop_is_impossible(function, function_call_regions, monkeypatch):
+    """The function that contains the loop runs in Python, or the entire program."""
+    from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+    from dace.frontend.python.nextgen.lowering.rules import callbacks
+
+    if function is calls_loop and not function_call_regions:
+        pytest.skip("Errors in nested SDFGs always lead to the last level")
+    lower_opaque = callbacks.lower_opaque
+
+    def fail(statement, state):
+        if isinstance(statement.original, ast.For):
+            raise UnsupportedFeatureError("not possible", node=statement)
+        lower_opaque(statement, state)
+
+    monkeypatch.setattr(callbacks, "lower_opaque", fail)
+    with dace.config.set_temporary("frontend", "strict_fallback", value=False):
+        result = call(dace.program(function), np.arange(4.0))
+    np.testing.assert_equal(result[2], [np.arange(4.0) + i for i in range(3)])
+    messages = [str(each.message) for each in result[4] if each.category is KeptArrayWarning]
+    consequence = "the whole program runs in the Python interpreter"
+    if function is calls_loop:
+        line = line_of(calls_loop, "_keeps_in_loop(A)")
+        consequence = f"the whole function that line {line} calls runs in the Python interpreter"
+    assert len(messages) == 1 and consequence in messages[0] and "the whole loop" not in messages[0]
 
 
 # Declarations

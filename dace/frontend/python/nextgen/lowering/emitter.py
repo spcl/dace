@@ -277,6 +277,15 @@ class TreeEmitter(Observed):
         """
         self._kept.append((kept, consequence))
 
+    @property
+    def kept_reports(self) -> int:
+        """The number of consequences that :meth:`report_kept` added."""
+        return len(self._kept)
+
+    def discard_kept_reports(self, count: int) -> None:
+        """Removes all but the first consequences, because the code that has them could not be created."""
+        del self._kept[count:]
+
     def show_warnings(self, reported: set[Any] | None = None) -> None:
         """
         Shows each warning once.
