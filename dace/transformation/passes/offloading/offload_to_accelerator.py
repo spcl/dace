@@ -1785,10 +1785,12 @@ class OffloadToAccelerator(ppl.Pass):
         """Give each host-kept library node its own state when its state has device work.
 
         Otherwise hybrid resolution moves the state's arrays to the device and the host call reads device memory;
-        a pinned host map gets its own state the same way. Returns whether any state was split.
+        a pinned host map gets its own state the same way, also beside a host map that launches kernels. Returns whether
+        any state was split.
         """
         changed = False
         pending = list(sdfg.states())
+        launchers = self._taskloops | self._host_map_entries
         while pending:
             state = pending.pop()
             scopes = state.scope_dict()
@@ -1797,7 +1799,7 @@ class OffloadToAccelerator(ppl.Pass):
                 pinned = node in self._host_pinned
                 if not (pinned or isinstance(node, nodes.LibraryNode)) or has_GPU_schedule(node):
                     continue
-                if not any(self.is_device_work(other) for other in top if other is not node):
+                if not any(self.is_device_work(other) or other in launchers for other in top if other is not node):
                     continue
                 if pinned:
                     isolated = isolate_map(state, node)
