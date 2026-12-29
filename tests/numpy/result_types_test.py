@@ -58,13 +58,18 @@ def test_integer_power(dtype):
 
 
 def test_negative_literal_power():
-    """NumPy raises an error in this case."""
+    """NumPy raises an error in this case, and so does the default frontend."""
 
     @dace.program
     def inverse(a: dace.int32[4]):
         return a**-1
 
-    assert np.allclose(inverse(np.array([1, 2, 4, 5], np.int32)), [1, 0.5, 0.25, 0.2])
+    values = np.array([1, 2, 4, 5], np.int32)
+    if dace.Config.get_bool("frontend", "use_nextgen"):
+        with pytest.raises(ValueError, match="negative integer powers"):
+            inverse(values)
+    else:
+        assert np.allclose(inverse(values), [1, 0.5, 0.25, 0.2])
 
 
 def test_negative_unsigned_integer():

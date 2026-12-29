@@ -13,6 +13,8 @@ import re
 import warnings
 from collections.abc import Iterator
 
+import sympy
+
 from dace import symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.semantics.indexing import index_slots
@@ -59,7 +61,10 @@ def _runtime_indices(node: tn.ScheduleTreeNode) -> Iterator[tuple[str, str]]:
             for dimension, components in enumerate(subset.ndrange() if subset is not None else ()):
                 for component in components:
                     for index in symbolic.pystr_to_symbolic(component).atoms(symbolic.pyindex):
-                        yield f"{memlet.data}.{dimension}", str(index.args[0])
+                        position, size = index.args
+                        if isinstance(position, sympy.Max):  # The bound of a slice, which is limited to the array
+                            position = position.func(*(each for each in position.args if each != -size))
+                        yield f"{memlet.data}.{dimension}", str(position)
 
     blocks, connectors = node.own_code_blocks, {}
     if isinstance(node, tn.TaskletNode):

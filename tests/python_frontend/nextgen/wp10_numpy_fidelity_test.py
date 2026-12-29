@@ -245,6 +245,21 @@ def test_sizes_of_slices(bounds):
     compare(program, VALUES, VALUES * 2, *bounds)
 
 
+def test_check_in_nested_map():
+    @dace.program
+    def program(A: dace.float64[N], indices: dace.int64[4], out: dace.float64[4, 4]):
+        for i in dace.map[0:4]:
+            start = indices[i]
+            for _ in dace.map[0:1]:
+                out[i, :] = A[start : start + 4]
+
+    A, out = np.arange(10.0), np.zeros((4, 4))
+    program(A, np.arange(4), out)
+    assert np.array_equal(out, np.arange(4)[:, None] + np.arange(4))
+    with pytest.raises(ValueError, match="could not be broadcast"):
+        program(A, np.arange(4) + 5, out)
+
+
 # Universal functions and library calls
 
 
