@@ -340,7 +340,8 @@ def _boolean_gather_container(node: ast.Subscript, statement: ast.stmt, state: L
         base = resolve_access(node.value, state)
         if base is None:
             return None
-        expr = state.inference.accesses.parse_access(materialize_array_indices(node, state))
+        node = materialize_array_indices(node, state)
+        expr = state.inference.accesses.parse_access(node)
         if not expr.arrdims or not advanced_indexing.has_boolean_index(expr, state.context):
             return None
         mask_container = advanced_indexing.resolve_single_boolean_mask(
@@ -349,7 +350,7 @@ def _boolean_gather_container(node: ast.Subscript, statement: ast.stmt, state: L
     except UnsupportedFeatureError:
         return None
     access = advanced_indexing.emit_boolean_gather(
-        "__maskread", base.container, base.descriptor, mask_container, statement, state, base_subset=expr.subset
+        "__maskread", node, expr, base, mask_container, state
     )
     state.context.bind(access.container, access.container)
     return access.container

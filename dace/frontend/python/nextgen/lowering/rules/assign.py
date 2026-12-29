@@ -523,9 +523,7 @@ def _lower_boolean_gather_assign(
     mask_container = advanced_indexing.resolve_single_boolean_mask(
         value, expr, base.container, state.context, state.inference
     )
-    access = advanced_indexing.emit_boolean_gather(
-        target.id, base.container, base.descriptor, mask_container, statement, state, base_subset=expr.subset
-    )
+    access = advanced_indexing.emit_boolean_gather(target.id, value, expr, base, mask_container, state)
     state.context.bind(target.id, access.container)
     return True
 
@@ -648,7 +646,7 @@ def _lower_subscript_assign(
     try:
         target_access = resolve_access(target, state)
     except UnsupportedFeatureError as reason:
-        # Possibly an indirect access. As in NumPy, any one of several writes to the same element may remain.
+        # Possibly an indirect access
         if lower_indirect_write(target, value, statement, state):
             return
         raise reason
@@ -693,8 +691,7 @@ def _lower_advanced_index_write(
     target: ast.Subscript, value: ast.expr, statement: ast.Assign, state: LoweringState
 ) -> bool:
     """
-    Lowers a write through NumPy advanced indexing (``A[indices] = B``). Accumulations always use conflict resolution,
-    because an index array may contain the same element twice (``A[[0, 0]] += 1``).
+    Lowers a write through NumPy advanced indexing (``A[indices] = B``).
 
     :return: False if the target does not use an array as an index.
     """
@@ -712,26 +709,40 @@ def _lower_advanced_index_write(
         return False
     if not expr.arrdims:
         return False
-    # An accumulation has the form ``t = t op v`` here. The functions below apply the operator to ``v`` themselves.
     operator = getattr(statement, "augmented_op", None)
     symbol = conflict.WCR_OPERATORS.get(type(operator)) if operator is not None else None
-    accumulated = value
-    if symbol is not None and isinstance(value, ast.BinOp):
-        accumulated = value.left if getattr(statement, "accumulator_side", "left") == "right" else value.right
-
-    # In ``A[i1] = A[i2]``, the map iterates over the target, so the value has to be read into a container first
-    accumulated = normalize.materialize_advanced_index_reads(accumulated, statement, state)
+    # An accumulation has the form ``t = t op v`` here
+    is_accumulation = symbol is not None and isinstance(value, ast.BinOp)
+    other = value
+    if is_accumulation:
+        other = value.left if getattr(statement, "accumulator_side", "left") == "right" else value.right
+    if is_accumulation and _updates_in_place(statement):
+        _check_type_of_update(base.descriptor, state.inference.infer(value), statement)
 
     if advanced_indexing.has_boolean_index(expr, state.context):
-        # Every element is written at most once, so this does not need conflict resolution
-        advanced_indexing.emit_masked_write(
-            target, expr, base.container, base.descriptor, accumulated, statement, state
-        )
+        # Every element is written at most once. The function applies the operator to ``v`` itself
+        other = normalize.materialize_advanced_index_reads(other, statement, state)
+        advanced_indexing.emit_masked_write(target, expr, base.container, base.descriptor, other, statement, state)
         return True
+    wcr = None
+    if is_accumulation and state.emitter.in_dataflow_scope:
+        # Other iterations of the map can write the same elements
+        value, wcr = other, f"lambda x, y: x {symbol} y"
+    # If an index array contains an element twice, all but the last value are lost, even in ``A[[0, 0]] += 1``. The order
+    # does not matter if they are the same.
+    is_ordered = wcr is None and _is_array(other, state)
+
+    # In ``A[i1] = A[i2]``, the map iterates over the target, so the value has to be read into a container first
+    value = normalize.materialize_advanced_index_reads(value, statement, state)
     access = advanced_indexing.analyze(target, base, state)
-    wcr = f"lambda x, y: x {symbol} y" if symbol is not None else None
-    advanced_indexing.emit_scatter(access, accumulated, statement, state, wcr=wcr)
+    advanced_indexing.emit_scatter(access, value, statement, state, wcr=wcr, is_ordered=is_ordered)
     return True
+
+
+def _is_array(value: ast.expr, state: LoweringState) -> bool:
+    """Whether a value has several elements, which can differ."""
+    inferred = state.inference.infer(value)
+    return inferred.kind == "static" or inferred.is_data and isinstance(inferred.descriptor, data.Array)
 
 
 @rule(ast.AnnAssign)

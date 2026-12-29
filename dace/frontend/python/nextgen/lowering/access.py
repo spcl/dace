@@ -835,8 +835,7 @@ def lower_indirect_write(
     Lowers a write to an element whose index depends on data (``hist[bin] = x``) to a tasklet that writes to a pointer
     (``__arr[__ind0] = ...``), with an input connector for each value that the index reads.
 
-    :param wcr: Conflict resolution function for accumulations (``hist[bin] += 1``). Other writes do not need one, since
-        NumPy does not specify which of several writes to the same element remains.
+    :param wcr: Conflict resolution function for accumulations (``hist[bin] += 1``) in a map.
     :return: False if the index does not depend on data.
     :raises UnsupportedFeatureError: If the array or an index is unknown or a Python object.
     """
