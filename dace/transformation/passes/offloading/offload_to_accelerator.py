@@ -970,7 +970,7 @@ class OffloadToAccelerator(ppl.Pass):
             if to_len1_arrays:
                 rewritten |= (
                     ConvertScalarsToLengthOneArrays(
-                        recursive=True,
+                        recursive=False,
                         preserve_abi=True,
                         filter=to_len1_arrays,
                     ).apply_pass(sdfg, {})
