@@ -2213,6 +2213,16 @@ def _unordered_access(
     return any(id(access) not in ordered_before for access in accesses.get(memlet, ()))
 
 
+def _has_independent_outputs(node: tn.ScheduleTreeNode) -> bool:
+    """
+    Returns whether reading one output of a node does not order the reader after everything else that the node does.
+
+    This is the case for a call of an SDFG with several outputs: once the nested SDFG is inlined, nothing connects the
+    computation of one output to the readers of another one.
+    """
+    return isinstance(node, tn.SDFGCallNode) and len({memlet.data for memlet in node.output_memlets()}) > 1
+
+
 def _references(memlets: Sequence[Memlet], containers: Mapping[str, data.Data]) -> set[str]:
     """Returns the names of the references among the containers of the given memlets."""
     names = {memlet.data for memlet in memlets}
@@ -2291,6 +2301,8 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
         node_parents: set[int] = set()
         for inp in connected_inputs:
             for parent in writes.get(inp, ()):
+                if _has_independent_outputs(parent):
+                    continue
                 node_parents.add(id(parent))
                 node_parents.update(parents[id(parent)])
 

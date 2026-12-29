@@ -297,6 +297,51 @@ def test_update_of_list_element():
     assert results[0] == results[1] == (True, [1, 2])
 
 
+def _store(x, y):
+    y[:] = x + 1
+
+
+def _pair(x):
+    return x + 1, x * 2
+
+
+def _pair_into(x, d, e):
+    d[:] = x + 1
+    e[:] = x * 2
+
+
+@pytest.mark.parametrize("simplify", [False, True])
+@pytest.mark.parametrize("representation", ["regions", "nested SDFGs", "not inlined"])
+@pytest.mark.parametrize("unpack", [False, True])
+def test_update_of_one_of_several_results(unpack, representation, simplify):
+    """
+    An update of one result that depends on another one runs after the call that computes both of them. Unpacking binds
+    names to the results of the call without copying them.
+    """
+    inline = representation != "not inlined"
+    store, pair, pair_into = (dace.program(inline=inline)(f) for f in (_store, _pair, _pair_into))
+
+    def unpacked(a):
+        d, e = pair(a)
+        store(d[1:3], e[2:4])
+        return d * e
+
+    def arguments(a):
+        d = np.zeros_like(a)
+        e = np.zeros_like(a)
+        pair_into(a, d, e)
+        e[2:4] = d[1:3] + 1
+        return d * e
+
+    a = np.arange(6.0)
+    with (
+        dace.config.set_temporary("frontend", "function_call_regions", value=representation == "regions"),
+        dace.config.set_temporary("optimizer", "automatic_simplification", value=simplify),
+    ):
+        result = dace.program(unpacked if unpack else arguments)(a)
+    assert np.array_equal(result, [0, 4, 9, 16, 40, 60])
+
+
 def test_updates_in_map_resolve_conflicts():
     """A call in the updated value must not hide the accumulation from conflict resolution."""
 

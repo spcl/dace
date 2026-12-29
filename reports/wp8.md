@@ -67,11 +67,12 @@ Full run of all 497 probes at `fc4e24850` (`-j 1 --timeout 200`; later commits o
   need `mpi4py`, which is not installed here.
 - Run on an earlier commit of the branch only: `iterator`, `descriptor_property`, `nextgen_pipeline`, `callback_budget`,
   `join`, `map_writes` tests (passed).
-- Not run: the full `tests/python_frontend/nextgen` directory (left to the lead, to reduce the load of the machine), the
-  rest of `tests/numpy` and `tests/python_frontend`, `tests/schedule_tree`, and `probe_test.py`.
+- Not run: the full `tests/python_frontend/nextgen` directory (run by the lead), the
+  rest of `tests/numpy` and `tests/python_frontend`, and `probe_test.py`.
 
 ## Files outside of `canonical/`
 
+- `dace/sdfg/analysis/schedule_tree/tree_to_sdfg.py`: see the follow-up below.
 - `lowering/rules/assign.py`: `_lower_unpacking` and its helpers, one line in `_updates_in_place`.
 - `lowering/rules/callbacks.py`: `_check_length` removed; `_Restorer.visit_Assign` handles `separate_update`.
 - `semantics/context.py`: `data_sourced_scalar_names` includes unpacked names.
@@ -85,6 +86,25 @@ Full run of all 497 probes at `fc4e24850` (`-j 1 --timeout 200`; later commits o
   and the order of calls with the original (fast, no compilation).
 - `wp8_evaluation_order_programs_test.py`: compiled programs against CPython.
 - `accumulation_wcr_test.py`: the helper that runs one pass alone now gives it a context. No assertion changed.
+
+## Follow-up: wrong result with nested SDFGs
+
+`function_call_region_test.py::test_representation_of_calls[False-True]` (`frontend.function_call_regions=False`, with
+simplification) returned a wrong result since `de266abd6`. F5 exposed it: `d, e = pair(c)` binds the names to the results
+of the call, where element reads made copies before. The defect is older, in
+`dace/sdfg/analysis/schedule_tree/tree_to_sdfg.py`: `_insert_memory_dependency_state_boundaries` assumed that a node that
+reads one output of an SDFG call runs after everything in the call. After inlining, nothing orders it after the
+computation of the *other* outputs, so that `store(d[1:3], e[2:4])` raced with the computation of `e`. The base branch
+gives the same wrong result for a function that writes to two arguments, without any unpacking.
+
+Fix: a call with several outputs does not order its readers (`_has_independent_outputs`), so conflicting writes start a new
+state. Affected were calls that become nested SDFGs: `function_call_regions=False`, or `inline=False`.
+
+- Test: `test_update_of_one_of_several_results` (12 configurations) in `wp8_evaluation_order_programs_test.py`.
+- Run after the fix: `wp8_*`, `function_call_region`, `calls`, `inlining`, `multi_output_call`, `nested_call_semantics`,
+  `nested_view_boundary`, `view_call`, `callback_execution`, `library_call`, `function_regions`, `named_region` tests and
+  `tests/schedule_tree`: 822 passed, 2 skipped, 1 failed (`test_input_is_copied_to_gpu`, needs `nvcc`). The acceptance
+  probes have the same statuses as before (all `ok` except f10). The full probe suite was not run again.
 
 ## Remaining, not caused by canonicalization
 
