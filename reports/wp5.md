@@ -10,9 +10,10 @@ Started from `16242854f` (`fix/base`).
 - `45cbe9f67` A new value for a name does not overwrite an array that a callback received
 - `8dec3abcb` Initialize arrays of objects before callbacks assign them; tests for the effects of callbacks
 - `dae6f003e` First version of this report
-- `85e186307` Rework after review: explicit exits, arrays stay in DaCe memory, Python hints are advisory
+- `85e186307` Rework after review: explicit exits, arrays stay in DaCe memory, hints advisory (`27f1d2bfe` revises the hints)
 - `9a198d581` Adapt tests to the exits after callbacks and to advisory hints
 - `983639414` Arrays that callbacks receive exist until the program and all views are done with them
+- `27f1d2bfe` A return type hint defines the type of a callback result again, and Python checks the value
 - This report (no code)
 
 ## Rework after maintainer review
@@ -28,12 +29,13 @@ Started from `16242854f` (`fix/base`).
    `side_effects` alone would not have been enough: `StateFusion` ignores it on tasklets outside of parallel components.
    `dont_fuse_callbacks` would be, but it also stops the frontend from merging consecutive callbacks.
 2. **Arrays stay allocated and managed by DaCe.** See "Lifetime of arrays".
-3. **Python hints are advisory.** Only DaCe types in annotations and return or item hints declare the type of a callback
-   result, and only these are checked. NumPy types such as `np.float64` count as advisory too (a literal reading of the
-   decision). Values read from attributes (`self.size: int`) keep their checked type, since the program is compiled for it
-   and the reader already raised a `TypeError` before.
-   The price: results of functions with hints such as `-> float` are Python objects, so computations with them need
-   callbacks. Use `-> dace.float64` to compile them.
+3. **Return type hints type and check the result of a callback** (revised ruling). Any hint (`-> float`, `-> np.float64`,
+   item hints such as `Iterator[int]`) defines the type, so that the following computations compile. The trampoline checks
+   the value and raises a `TypeError` with the function, the hint and the type of the value. Integers fit into `float` and
+   `complex` if this keeps their value; `2.0` does not fit into `int`, and arrays never fit into the hint of a number.
+   Lower precision is accepted within floating-point types (`-> np.float32`). Hints of local variables do not apply to
+   callback results, unless they are DaCe types. The frontend passes the function and hint on in the documentation of the
+   generated callback function (`PythonCodeNode.result_hints`), which `callback.get_trampoline` reads.
 
 ## Target design
 
@@ -44,8 +46,7 @@ Started from `16242854f` (`fix/base`).
    name whose array escaped creates a new container.
 3. **Conservative default: done.** `frontend.conservative_callbacks` is `true`; NumPy functions may modify their arguments
    unless they are in an allow-list.
-4. **Checked results: done** for DaCe types: `TypeError` if a value does not fit. Loss of floating-point precision is
-   accepted.
+4. **Checked results: done**, see item 3 above.
 
 ## Lifetime of arrays
 
@@ -71,14 +72,17 @@ Started from `16242854f` (`fix/base`).
 ## Probes
 
 Now `ok`: `callback_exception_stops_loop`, `callback_exception_stops_later_writes_reviewer`,
-`non_frontend_f6_exception_in_map`, `callback_keeps_program_array`, `write_seen_by_later_callback`,
-`semantics_f8_callback_return_hint` (callbacks 1 -> 2, because the hint no longer declares a type).
+`non_frontend_f6_exception_in_map`, `callback_keeps_program_array`, `write_seen_by_later_callback`.
+
+`semantics_f8_callback_return_hint` is `rejected` with a `TypeError`. This is a documented difference
+(`doc/frontend/differences.rst`), so its owner is `none`.
 
 `callback_result_keeps_its_type_reviewer` and `lowering_rules_f4_callback_result_array` changed from `wrong` to
 `rejected`: a `TypeError` instead of garbage or truncated values. WP7 owns the type of the result container.
 
 No baseline-`ok` probe regressed or has another number of callbacks. `integer_array_assign_duplicates_last_wins` is the
-known data race. `lowering_core_f4_slice_clamp` (WP10) reads outside of an array and flips between runs, so it is marked
+known data race. `scatter_duplicates_last_wins` (WP10) was `ok` in the last full run, but `wrong` in three repetitions; it
+seems to be the same race, and its line did not change. `lowering_core_f4_slice_clamp` (WP10) reads outside of an array and flips between runs, so it is marked
 `flaky`. `r6d.py` no longer crashes (NumPy released uninitialized elements of an array of objects).
 
 ## What remains
@@ -95,9 +99,15 @@ known data race. `lowering_core_f4_slice_clamp` (WP10) reads outside of an array
 
 ## Verification
 
-On `983639414`, the last commit with code:
+On `27f1d2bfe`, the last commit with code:
 
-- Full probe suite, `--compare baseline.jsonl -j 2 --timeout 150`: 497 probes, 9 changed, 0 regressed.
+- Full probe suite, `--compare baseline.jsonl -j 2 --timeout 150`: 497 probes, 10 changed, 0 regressed, all callback
+  counts as in the baseline.
+- The `nextgen` files `wp5_*`, `callback_*`, `iterator`, `rebound_values` and `declared_type`: 295 passed, 2 xfailed, 8
+  failed (`test_force_callbacks`, which needs BLAS and also fails on the base commit).
+
+On `983639414`, before the hints changed, and not repeated:
+
 - Exception probes, `callback_in_parallelizable_loop` and `callback_keeps_reference` with `OMP_NUM_THREADS=4`: all `ok`.
 - `tests/transformations/interstate`, the state fusion tests, and the callback, exception, allocation and schedule tree
   tests, with 20 or more related `nextgen` files: 1027 passed, 2 skipped, 2 xfailed, 8 failed. The 8 are
@@ -114,7 +124,6 @@ Changed assertions:
 
 - `callback_autodetect_test.py`: three tests list the new scalar `__exception`; `test_inhibit_state_fusion` counts states
   instead of blocks.
-- `iterator_test.py::test_body_with_typed_iterator_is_compiled` declares the items with `dace.int64` instead of `int`.
 - `rebound_values_test.py::test_contents_of_arrays` and `callback_settings_test.py::test_exact_callbacks` (renamed from
   `test_callbacks_are_exact_by_default`) switch the conservative option off.
 
@@ -128,8 +137,9 @@ Changed assertions:
 ## Found on the way, not fixed
 
 - An untyped callback result as the bound of a loop, followed by a map with the same variable name, fails to compile in C++
-  (`pyobject` to `int64_t`). This is so on the base commit too, but now also affects functions with a `-> int` hint.
+  (`pyobject` to `int64_t`). This is so on the base commit too.
 - `raise ValueError(f"{value} is too large")` in an inlined function prints the name of the caller's variable.
+- A function with the hint `-> str` fails with an `AttributeError` in the trampoline, also on the base commit.
 - `if f():` is folded at parse time if `f` returns an element of a global list, which can change later (WP6).
 - The build cache can link a stale `dacestub` object if `dacestub.cpp` changes and `.dacecache` exists: the first build
   after the change had the old symbols, the second one the new ones.

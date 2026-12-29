@@ -4,11 +4,11 @@ Differences between the Python Frontends
 ========================================
 
 DaCe programs have the results that Python and NumPy give them. The default Python frontend follows this rule, apart
-from the exception for return type hints below. The classic frontend, which is used if the :ref:`configuration entry <config>` ``frontend.use_nextgen`` is ``False``, does
-not in the cases on this page. If the results of a program change when you move from the classic frontend to the default
-one, look for the reason here.
+from the exception for return type hints below. The classic frontend, which is used if the :ref:`configuration entry
+<config>` ``frontend.use_nextgen`` is ``False``, does not in the cases on this page. If the results of a program change
+when you move from the classic frontend to the default one, look for the reason here.
 
-Each of the cases is a program in ``tests/python_frontend/nextgen/classic_differences_test.py``. Run this file to print
+Each of the other cases is a program in ``tests/python_frontend/nextgen/classic_differences_test.py``. Run this file to print
 what both frontends do with the programs.
 
 
