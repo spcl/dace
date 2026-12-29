@@ -5,7 +5,6 @@ value, as the same function in the Python interpreter.
 """
 
 import copy
-import re
 import warnings
 from collections.abc import Callable
 from typing import Any
@@ -222,8 +221,7 @@ def test_fstring():
         a[3] = _text_length(text)
 
     _check(program, _vector())
-    # The interpreter passes NumPy scalars, whose representation includes their type
-    assert re.sub(r"np\.float64\((.*?)\)", r"\1", texts[0]) == texts[1]
+    assert texts[0] == texts[1]
 
 
 def test_object_from_inlined_function():
