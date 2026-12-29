@@ -18,7 +18,6 @@ from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
-from dace.codegen.targets.cpu import hands_on_unchanged
 from dace.codegen.targets.cuda import _DYNAMIC_SHARED_MEMORY_SYMBOL, CUDACodeGen
 from dace.codegen.targets.gpu_data_streams import allocate_data_stream, deallocate_data_stream, mark_device_queues
 from dace.codegen.targets.new_gpu_helpers.gpu_utils import (
@@ -452,8 +451,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ):
-        if hands_on_unchanged(dfg, src_node, dst_node, edge):
-            return
         # Setting a reference assigns a pointer
         sets_reference = (
             isinstance(dst_node, nodes.AccessNode)
