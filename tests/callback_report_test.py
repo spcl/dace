@@ -9,6 +9,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -158,6 +159,28 @@ def test_processes_share_file(tmp_path: pathlib.Path):
         list(processes.map(_write_tests, [str(path)] * 4, range(4)))
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert len({each["test"] for each in records}) == len(records) == 400
+
+
+def test_xdist_processes(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    """The main process of pytest-xdist removes old results, and only its workers record new ones."""
+    monkeypatch.setattr(callback_report.CallbackRecorder, "install", lambda self: None)
+    path = tmp_path / "results.jsonl"
+    path.write_text("old")
+    registered = []
+    process = {
+        "option": SimpleNamespace(numprocesses=2),
+        "pluginmanager": SimpleNamespace(register=lambda plugin, name: registered.append(plugin)),
+    }
+    monkeypatch.setenv(callback_report.VARIABLE, str(path))
+    callback_report.configure(SimpleNamespace(**process))
+    assert not registered and not path.exists()
+    assert callback_report.VARIABLE in os.environ  # The workers inherit it
+
+    path.write_text("result of another worker")
+    callback_report.configure(SimpleNamespace(**process, workerinput={}))
+    assert [recorder.path for recorder in registered] == [str(path)]
+    assert path.exists()
+    assert callback_report.VARIABLE not in os.environ
 
 
 # The report
