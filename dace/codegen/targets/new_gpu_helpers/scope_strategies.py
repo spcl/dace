@@ -12,7 +12,7 @@ from dace.codegen.targets.cpp import sym2cpp
 from dace.codegen.targets.cuda import _named_idx
 from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
     flat_thread_id,
-    kernel_index_definitions,
+    index_definitions,
     kernel_launch_qualifiers,
 )
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
@@ -22,42 +22,6 @@ from dace.transformation.dataflow.add_threadblock_map import product
 
 if TYPE_CHECKING:
     from dace.codegen.targets.new_gpu import KernelSpec, NewGPUCodeGen
-
-
-def emit_dim_index_definitions(
-    scope_map,
-    axis: str,
-    index_types,
-    callsite_stream: CodeIOStream,
-    cfg: ControlFlowRegion,
-    state_id: int,
-    anchor_node,
-    dispatcher: TargetDispatcher,
-):
-    """Defines each parameter of ``scope_map`` from ``axis.{x,y,z}``; dimensions past the third delinearize
-    ``axis.z``. Returns the reversed map range and the symbolic index of each dimension."""
-    map_range = subsets.Range(scope_map.range[::-1])  # reversed for memory coalescing
-    dimensions = len(map_range)
-    dim_sizes = map_range.size()
-    sym_indices = [symbolic.symbol(f"__SYM_IDX{i}", nonnegative=True, integer=True) for i in range(dimensions)]
-    sym_coords = map_range.coord_at(sym_indices)
-
-    for dim in range(dimensions):
-        var_name = scope_map.params[-dim - 1]  # reversed
-        if dim < 3:
-            expr = f"{axis}.{_named_idx(dim)}"
-            if dim == 2 and dimensions > 3:
-                tail = product(dim_sizes[3:])
-                expr = f"({expr} / ({sym2cpp(tail)}))"
-        else:
-            tail = product(dim_sizes[dim + 1 :])
-            expr = f"(({axis}.z / ({sym2cpp(tail)})) % ({sym2cpp(dim_sizes[dim])}))"
-        var_def = sym2cpp(sym_coords[dim]).replace(f"__SYM_IDX{dim}", expr)
-        dtype = index_types[var_name]
-        callsite_stream.write(f"{dtype.ctype} {var_name} = {var_def};", cfg, state_id, anchor_node)
-        dispatcher.defined_vars.add(var_name, DefinedType.Scalar, dtype)
-
-    return map_range, sym_indices
 
 
 class ScopeGenerationStrategy(ABC):
@@ -81,6 +45,21 @@ class ScopeGenerationStrategy(ABC):
         callsite_stream: CodeIOStream,
     ):
         raise NotImplementedError("Abstract class")
+
+    def define_indices(
+        self,
+        entry: nodes.MapEntry,
+        axis: str,
+        index_types: dict[str, dtypes.typeclass],
+        stream: CodeIOStream,
+        cfg: ControlFlowRegion,
+        state_id: int,
+    ) -> None:
+        """Defines the parameters of the map of ``entry`` from the registers ``axis``."""
+        for param, expression in index_definitions(entry.map, axis, index_types):
+            dtype = index_types[param]
+            stream.write(f"{dtype.ctype} {param} = {expression};", cfg, state_id, entry)
+            self._dispatcher.defined_vars.add(param, DefinedType.Scalar, dtype)
 
     def dispatch_and_deallocate(
         self,
@@ -122,10 +101,7 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
             kernel_entry_node = kernel_spec.kernel_map_entry  # == dfg_scope.source_nodes()[0]
             self.codegen.define_range_inputs(sdfg, cfg, state_id, kernel_entry_node, callsite_stream)
 
-            for var_name, expr in kernel_index_definitions(kernel_spec.kernel_map, kernel_spec.index_types):
-                dtype = kernel_spec.index_types[var_name]
-                callsite_stream.write(f"{dtype.ctype} {var_name} = {expr};", cfg, state_id, kernel_entry_node)
-                self._dispatcher.defined_vars.add(var_name, DefinedType.Scalar, dtype)
+            self.define_indices(kernel_entry_node, "blockIdx", kernel_spec.index_types, callsite_stream, cfg, state_id)
 
             self.codegen._frame.allocate_arrays_in_scope(sdfg, cfg, kernel_entry_node, function_stream, callsite_stream)
 
@@ -165,9 +141,12 @@ class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
 
             state = cfg.state(state_id)
             index_types = common.gpu_map_index_types(sdfg, state, node)
-            map_range, symbolic_indices = emit_dim_index_definitions(
-                scope_map, "threadIdx", index_types, callsite_stream, cfg, state_id, node, self._dispatcher
-            )
+            self.define_indices(node, "threadIdx", index_types, callsite_stream, cfg, state_id)
+
+            map_range = subsets.Range(scope_map.range[::-1])
+            symbolic_indices = [
+                symbolic.symbol(f"__SYM_IDX{dim}", nonnegative=True, integer=True) for dim in range(len(map_range))
+            ]
 
             symbolic_index_bounds = [
                 idx + (block_dim * rng[2]) - 1

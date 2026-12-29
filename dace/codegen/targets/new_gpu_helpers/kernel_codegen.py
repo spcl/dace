@@ -1,9 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Kernel launch, index and runtime code of the new GPU code generator."""
 
-import functools
-
-import sympy
 from ordered_set import OrderedSet
 
 import dace
@@ -147,7 +144,7 @@ int __dace_init_new_gpu({sdfg_state_name} *__state{params}) {{
 int __dace_exit_new_gpu({sdfg_state_name} *__state) {{
     {exitcode}
 
-    // Synchronize and check for CUDA errors
+    // Synchronize and check for GPU errors
     int __err = static_cast<int>(__state->gpu_context->lasterror);
     if (__err == 0)
         __err = static_cast<int>({backend}DeviceSynchronize());
@@ -355,32 +352,27 @@ def dynamic_shared_memory_request(kernel_name: str, static_bytes: int, dynsmem_s
     return request
 
 
-def kernel_index_definitions(
-    kernel_map: nodes.Map,
-    index_types: dict[str, dtypes.typeclass],
-) -> list[tuple[str, str]]:
-    """``(parameter, expression)`` for every parameter of a kernel map, from the block indices."""
-    krange = subsets.Range(kernel_map.range[::-1])
-    kdims = krange.size()
-    dsym = [symbolic.symbol("__DAPB%d" % i, nonnegative=True, integer=True) for i in range(len(krange))]
-    bidx = krange.coord_at(dsym)
+def index_definitions(gpu_map: nodes.Map, axis: str, index_types: dict[str, dtypes.typeclass]) -> list[tuple[str, str]]:
+    """``(parameter, expression)`` for every parameter of a map over ``axis``, the registers ``blockIdx`` or ``threadIdx``.
+
+    The last parameter runs over ``x``. Those past the third share ``z``.
+    """
+    ranges = gpu_map.range.ranges[::-1]
+    sizes = gpu_map.range.size()[::-1]
     result = []
-    # First three dimensions are evaluated directly
-    for i in range(min(len(krange), 3)):
-        block_expr = _widen_register(f"blockIdx.{_named_idx(i)}", index_types[kernel_map.params[-i - 1]])
-        # Delinearize third dimension if necessary
-        if i == 2 and len(krange) > 3:
-            block_expr = f"({block_expr} / ({_topy(functools.reduce(sympy.Mul, kdims[3:], 1))}))"
-        result.append((kernel_map.params[-i - 1], _topy(bidx[i]).replace("__DAPB%d" % i, block_expr)))
-    # Delinearize beyond the third dimension: true dim i = z / ('*'.join(kdims[i+1:])) % kdims[i]
-    for i in range(3, len(krange)):
-        block_expr = _widen_register("blockIdx.z", index_types[kernel_map.params[-i - 1]])
-        block_expr = "((%s / (%s)) %% (%s))" % (
-            block_expr,
-            _topy(functools.reduce(sympy.Mul, kdims[i + 1 :], 1)),
-            _topy(kdims[i]),
-        )
-        result.append((kernel_map.params[-i - 1], _topy(bidx[i]).replace("__DAPB%d" % i, block_expr)))
+    for dim, (param, (begin, _, step)) in enumerate(zip(gpu_map.params[::-1], ranges)):
+        index = f"{axis}.{_named_idx(min(dim, 2))}"
+        if axis == "blockIdx":
+            index = _widen_register(index, index_types[param])
+        if dim >= 2 and len(ranges) > 3:
+            index = f"({index} / ({_topy(prod(sizes[dim + 1 :]))}))"
+        if dim > 2:
+            index = f"({index} % ({_topy(sizes[dim])}))"
+        if step != 1:
+            index = f"({_topy(step)} * {index})"
+        if begin != 0:
+            index = f"({index} + {_topy(begin)})"
+        result.append((param, index))
     return result
 
 
