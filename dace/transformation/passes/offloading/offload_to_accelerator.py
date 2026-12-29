@@ -1512,7 +1512,8 @@ class OffloadToAccelerator(ppl.Pass):
                 readers = self.readers_to_nest(state, entry, producers) if producers else []
                 if readers and not self.shares_outside(state, entry, readers):
                     nest_state_subgraph(state.sdfg, state, SubgraphView(state, readers))
-            parent, params = state.entry_node(entry), list(entry.map.params)
+            parent = state.entry_node(entry)
+            siblings = OrderedSet(state.scope_children()[parent])
             if body is not None:
                 MapFission.apply_to(state.sdfg, map_entry=entry, nested_sdfg=body, expr_index=1, annotate=False)
             else:
@@ -1523,7 +1524,7 @@ class OffloadToAccelerator(ppl.Pass):
             places = [(state, parent)] if body is None else [(part_state, None) for part_state in body.sdfg.states()]
             for part_state, scope in places:
                 for part in list(part_state.scope_children()[scope]):
-                    if not isinstance(part, nodes.MapEntry) or part.map.params != params:
+                    if not isinstance(part, nodes.MapEntry) or part in siblings:
                         continue
                     self.inline_part_body(part_state, part)
                     held = [node for node in part_state.scope_children()[part] if isinstance(node, nodes.MapEntry)]

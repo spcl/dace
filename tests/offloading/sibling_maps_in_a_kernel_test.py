@@ -396,7 +396,31 @@ def test_a_map_filling_an_array_a_loop_walks_stays_in_its_kernel():
     assert [m.params for m in kernels] == [["i"]], [m.params for m in kernels]
 
 
+# Reproducer (never remove): splitting a kernel also collapsed the kernels beside it that happen to name their parameter
+# alike, OffloadToAccelerator.fission_kernels_over_maps (4c93428a96)
+def test_splitting_a_kernel_leaves_the_kernels_beside_it_alone():
+    def offloaded(param: str) -> list[int]:
+        sdfg = sibling_maps_sdfg()
+        sdfg.add_array("E", [N, L], dace.float64)
+        state = next(sdfg.states())
+        entry, exit_ = state.add_map("beside", {param: "0:N"})
+        inner, inner_exit = state.add_map("in_order", {"k": "0:L"})
+        one = state.add_tasklet("one", {}, {"y"}, "y = 1.0")
+        state.add_nedge(entry, inner, dace.Memlet())
+        state.add_nedge(inner, one, dace.Memlet())
+        state.add_memlet_path(
+            one, inner_exit, exit_, state.add_write("E"), src_conn="y", memlet=dace.Memlet(f"E[{param}, k]")
+        )
+        sdfg.validate()
+        OffloadToAccelerator().apply_pass(sdfg, {})
+        return sorted(len(n.map.params) for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+
+    # ``j`` is the parameter of the kernel that is split
+    assert offloaded("j") == offloaded("other")
+
+
 if __name__ == "__main__":
+    test_splitting_a_kernel_leaves_the_kernels_beside_it_alone()
     test_sibling_maps_in_a_kernel_become_kernels_over_both_axes()
     test_sibling_maps_split_into_kernels_compute_what_the_fused_map_did()
     test_a_count_between_maps_in_a_kernel_splits_it_into_kernels_over_both_axes()
