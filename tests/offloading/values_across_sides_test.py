@@ -12,6 +12,7 @@ from device_emulation_test import offloaded_on_the_host
 
 import dace
 from dace import dtypes
+from dace.libraries.fft.nodes.fft import FFT
 from dace.properties import CodeBlock
 from dace.sdfg import infer_types
 from dace.sdfg.scope import is_devicelevel_gpu
@@ -387,7 +388,98 @@ def test_an_arm_that_returns_does_not_place_the_data_after_the_branch(kernel_fir
     assert not any("to_host" in label for label in copies["goes_on"]), copies
 
 
+def one_container_through_two_connectors(shift: int) -> dace.SDFG:
+    """A body takes ``A`` as ``old`` and, ``shift`` elements further, as ``new``. A loop on the host writes ``new``, then a
+    kernel reads ``old``. The transform, which only the host can issue, keeps the body out of a kernel."""
+    body = dace.SDFG("body")
+    sdfg = dace.SDFG("one_container_through_two_connectors")
+    for owner, names in ((body, ("old", "new", "B")), (sdfg, ("B",))):
+        for name in names:
+            owner.add_array(name, [N], dace.float64)
+        for name in ("X", "Y"):
+            owner.add_array(name, [N, N], dace.complex128)
+    sdfg.add_array("A", [N + shift], dace.float64)
+
+    sweep = LoopRegion("sweep", "i < N", "i", "i = 1", "i = i + 1")
+    body.add_node(sweep, is_start_block=True)
+    step = sweep.add_state("step", is_start_block=True)
+    add = step.add_tasklet("add", {"x"}, {"y"}, "y = x + 1.0")
+    step.add_edge(step.add_read("old"), None, add, "x", dace.Memlet("old[i]"))
+    step.add_edge(add, "y", step.add_write("new"), None, dace.Memlet("new[i]"))
+    kernel = body.add_state_after(sweep, "kernel")
+    double = {"x": dace.Memlet("old[i]")}, "y = 2.0 * x", {"y": dace.Memlet("B[i]")}
+    kernel.add_mapped_tasklet("double", {"i": "0:N"}, *double, external_edges=True)
+    transform = body.add_state_after(kernel, "transform")
+    plane = FFT("plane", axes=[0, 1])
+    transform.add_node(plane)
+    transform.add_edge(transform.add_read("X"), None, plane, "_inp", dace.Memlet("X[0:N, 0:N]"))
+    transform.add_edge(plane, "_out", transform.add_write("Y"), None, dace.Memlet("Y[0:N, 0:N]"))
+
+    state = sdfg.add_state()
+    call = state.add_nested_sdfg(body, {"old": None, "X": None}, {"new": None, "B": None, "Y": None})
+    old, new = state.add_read("A"), state.add_write("A")
+    if shift:  # A nested SDFG takes a part of an array as a view
+        first, last = (state.add_access(sdfg.add_view(name, [N], dace.float64)[0]) for name in ("first", "last"))
+        state.add_edge(old, None, first, "views", dace.Memlet("A[0:N]"))
+        state.add_edge(last, "views", new, None, dace.Memlet(f"A[{shift}:N + {shift}]"))
+        old, new = first, last
+    for node, connector in ((old, "old"), (state.add_read("X"), "X")):
+        state.add_edge(node, None, call, connector, sdfg.make_array_memlet(node.data))
+    for node, connector in ((new, "new"), (state.add_write("B"), "B"), (state.add_write("Y"), "Y")):
+        state.add_edge(call, connector, node, None, sdfg.make_array_memlet(node.data))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): the host wrote its copy of one connector and the kernel read the device copy of another one,
+# both bound to one container, OffloadToAccelerator (ba29b6d891)
+def test_a_container_bound_to_two_connectors_has_one_copy():
+    sdfg = one_container_through_two_connectors(0)
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+    body = next(nested for nested in sdfg.all_sdfgs_recursive() if nested.name == "body")
+    states = {state.label: state for state in body.states()}
+    (written,) = {node.data for node in states["step"].sink_nodes()}
+    (read,) = {node.data for node in states["kernel"].source_nodes()}
+    copied = {
+        (edge.src.data, edge.dst.data) for state in body.states() for edge in state.edges() if "copy" in state.label
+    }
+    assert (written, read) in copied, copied
+
+
+def test_overlapping_parts_of_one_container_on_both_sides_are_refused():
+    with pytest.raises(NotImplementedError, match="bind the container once"):
+        OffloadToAccelerator().apply_pass(one_container_through_two_connectors(1), {})
+
+
+# Reproducer (never remove): what the host wrote last into a persistent container of the device was gone in the next call,
+# OffloadToAccelerator (ba29b6d891)
+def test_a_persistent_container_ends_a_run_where_the_next_one_finds_it():
+    sdfg = dace.SDFG("persistent_total")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_transient("total", [N], dace.float64, lifetime=dtypes.AllocationLifetime.Persistent)
+    kernel = sdfg.add_state("kernel", is_start_block=True)
+    add = {"a": dace.Memlet("A[i]"), "t": dace.Memlet("total[i]")}, "y = a + t", {"y": dace.Memlet("total[i]")}
+    kernel.add_mapped_tasklet("add", {"i": "0:N"}, *add, external_edges=True)
+    sweep = LoopRegion("sweep", "i < N", "i", "i = 1", "i = i + 1")
+    sdfg.add_node(sweep)
+    sdfg.add_edge(kernel, sweep, dace.InterstateEdge())
+    step = sweep.add_state("step", is_start_block=True)
+    carry = step.add_tasklet("carry", {"x"}, {"y"}, "y = x")
+    step.add_edge(step.add_read("total"), None, carry, "x", dace.Memlet("total[i - 1]"))
+    step.add_edge(carry, "y", step.add_write("total"), None, dace.Memlet("total[i]"))
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+    (read,) = {node.data for node in kernel.source_nodes() if node.data.startswith("total")}
+    (written,) = {node.data for node in step.sink_nodes()}
+    after = sdfg.successors(sweep)
+    assert read != written and [(e.src.data, e.dst.data) for state in after for e in state.edges()] == [(written, read)]
+
+
 if __name__ == "__main__":
+    test_a_persistent_container_ends_a_run_where_the_next_one_finds_it()
+    test_a_container_bound_to_two_connectors_has_one_copy()
+    test_overlapping_parts_of_one_container_on_both_sides_are_refused()
     for kernel_first in (True, False):
         test_an_arm_that_returns_does_not_place_the_data_after_the_branch(kernel_first)
     test_an_early_return_hands_back_what_the_host_wrote()

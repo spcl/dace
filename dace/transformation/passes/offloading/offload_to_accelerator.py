@@ -22,7 +22,6 @@ from dace.sdfg.memlet_utils import can_memlet_be_turned_into_a_map, memlet_to_ma
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import (
-    AbstractControlFlowRegion,
     BreakBlock,
     ConditionalBlock,
     ContinueBlock,
@@ -39,7 +38,6 @@ from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination
 from dace.transformation.helpers import (
-    gpu_map_has_explicit_threadblocks,
     isolate_nested_sdfg,
     nest_sdfg_subgraph,
     nest_state_subgraph,
@@ -68,12 +66,11 @@ from dace.transformation.passes.length_one_array_scalar_conversion import (
 )
 from dace.transformation.passes.offloading.host_maps import (
     HostMapSpec,
+    holds_fallback_loop,
     host_maps,
-    is_fallback_loop,
     maps_pinned_by_host_loops,
 )
 from dace.transformation.passes.offloading.offloading_helpers import (
-    add_fallthrough_branches,
     callback_symbol_names,
     enclosing_kernel,
     get_data_used_by_access_nodes,
@@ -81,21 +78,21 @@ from dace.transformation.passes.offloading.offloading_helpers import (
     get_schedule,
     has_GPU_schedule,
     is_array,
-    is_array_stored_on_GPU,
     is_callback_tasklet,
     is_length1_array,
     is_scalar,
     is_stream,
     is_view,
-    link_early_returns,
-    outermost_kernel,
-    remove_empty_fallthrough_branches,
-    remove_empty_return_entries,
-    separate_early_returns,
-    traverse_IR,
-    traverse_same_level,
 )
-from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
+from dace.transformation.passes.offloading.placement import (
+    Placement,
+    Side,
+    declare_twin,
+    header_reads,
+    join_connectors,
+    rename_in_state,
+    twin_name,
+)
 from dace.transformation.passes.offloading.taskloop import (
     encloses_device_wide_libnode,
     is_device_wide_libnode,
@@ -105,11 +102,6 @@ from dace.transformation.passes.offloading.taskloop import (
 )
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import explicit_cf_compatible
-
-
-def holds_fallback_loop(region: ControlFlowRegion) -> bool:
-    """Whether a sequential fallback loop (:func:`is_fallback_loop`) sits at the top level of ``region``."""
-    return any(isinstance(block, LoopRegion) and is_fallback_loop(block) for block in region.nodes())
 
 
 def maps_within(sdfg: SDFG, outer: AbstractSet[nodes.MapEntry]) -> OrderedSet[nodes.MapEntry]:
@@ -142,14 +134,6 @@ def in_sequential_specialization_arm(block) -> bool:
             return True
         current = current.parent_graph
     return False
-
-
-def is_own_fallback_arm(conditional: ControlFlowBlock | None, block: ControlFlowBlock | None) -> bool:
-    """Whether ``block`` sits at the top level of a branch of ``conditional`` holding a pinned fallback loop
-    (not merely nested deeper inside that arm)."""
-    if not isinstance(conditional, ConditionalBlock) or block is None:
-        return False
-    return any(block.parent_graph is branch and holds_fallback_loop(branch) for _, branch in conditional.branches)
 
 
 def runs_on_every_path(block) -> bool:
@@ -197,10 +181,6 @@ def few_trips(loop: LoopRegion, facts: symbolic.Facts) -> bool:
     return len(names) == 2 and all(names) and all(data_derived(loop.sdfg, used) for used in names)
 
 
-#: Storage of a container that lives in the scope that allocates it, a register or a thread block's shared memory.
-SCOPE_LOCAL_STORAGE = (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register)
-
-
 @properties.make_properties
 @explicit_cf_compatible
 class OffloadToAccelerator(ppl.Pass):
@@ -214,24 +194,23 @@ class OffloadToAccelerator(ppl.Pass):
         self._host_map_entries: OrderedSet[nodes.MapEntry] = OrderedSet()
         self._host_pinned: OrderedSet[nodes.MapEntry] = OrderedSet()
         self._host_only_loops: dict = {}
-        #: Containers :meth:`place_single_sided_data` duplicated at entry: valid on both sides all run.
-        self._read_only_duplicates: OrderedSet = OrderedSet()
-        #: Host copies made at entry: they stay on the host in every state
+        #: Device arguments that host code reads from a copy made at entry (:meth:`read_arguments_from_host_copies`)
+        self._read_from_host_copy: OrderedSet[str] = OrderedSet()
+        #: Those copies that element loads name directly: they stay on the host in every state
         self._entry_host_copies: OrderedSet[str] = OrderedSet()
-        #: The state at entry holding those copies: later copies to the host at entry join it
+        #: The state at entry that loads those elements: the copies to the host made at entry join it
         self._entry_copy_state: SDFGState | None = None
-        #: Entry states of the empty arms :func:`add_fallthrough_branches` gave conditionals without an ``else``.
-        self._fallthrough_entries: OrderedSet[SDFGState] = OrderedSet()
         self._taskloops: OrderedSet[nodes.MapEntry] = OrderedSet()
         #: Tasklets that call back into Python: host code that no kernel can hold.
         self._callbacks: OrderedSet[nodes.Node] = OrderedSet()
         #: Signature arrays whose entry value nothing reads, so staging them down is dead work.
         self._no_copy_in_needed: OrderedSet[str] = OrderedSet()
+        #: Arguments of a nested SDFG that are overlapping parts of one container (:func:`~.placement.join_connectors`)
+        self._overlapping_arguments: OrderedSet[str] = OrderedSet()
         #: States the current analysis round found touching one container from both sides.
         self._hybrid_states: OrderedSet[SDFGState] = OrderedSet()
         self._cached_scopes: dict[SDFGState, dict] = {}
         self._cached_scope_children: dict[SDFGState, dict] = {}
-        self._loop_jump_entries: list[OffloadingIRNode] = []
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -281,7 +260,7 @@ class OffloadToAccelerator(ppl.Pass):
         # Read before copy placement: staging renames the accesses this inspects.
         self._no_copy_in_needed = self.overwritten_before_any_read(sdfg)
 
-        self.place_single_sided_data(sdfg)
+        self.read_arguments_from_host_copies(sdfg)
         self.place_and_copy(sdfg)
         self.offload_host_level_bodies(sdfg)
         self.scalarize_locals_of_removed_trivial_maps(sdfg)
@@ -697,85 +676,38 @@ class OffloadToAccelerator(ppl.Pass):
                 pending.extend(n for e in state.all_edges(current) for n in (e.src, e.dst) if n not in seen)
         return True
 
-    def stage_on_host(
-        self, sdfg: SDFG, moved: OrderedSet[str], written: AbstractSet[str], duplicated: OrderedSet[str]
-    ) -> None:
-        """Copy ``moved`` and ``duplicated`` to the host in one state at entry and retarget every use of ``moved`` to
-        its host copy; the ``written`` ones are copied back at every exit."""
-        returns = [block for block in sdfg.all_control_flow_blocks() if isinstance(block, ReturnBlock)]
-        sinks = [block for block in sdfg.sink_nodes() if block not in returns]
-        existing = OrderedSet(sdfg.all_control_flow_blocks())
-        self.create_interstate_copy(sdfg, None, sdfg.start_block, moved | duplicated, to_gpu=False)
-
-        rename = {name: twin_name(name, "host") for name in moved}
-        for block in existing:
-            if isinstance(block, SDFGState):
-                self._insert_copy_names_in_state(block, rename)
-            else:
-                block.replace_meta_accesses(rename)
-        for edge in sdfg.all_interstate_edges():
-            for name, host_name in rename.items():
-                edge.data.replace(name, host_name)
-
-        # Every way out needs the write-back: each last block, and each return, which ends the program where it stands
-        back = OrderedSet(name for name in moved if name in written)
-        if back:
-            for sink in sinks:
-                self.create_interstate_copy(sdfg, sink, None, back, to_gpu=True)
-            for block in returns:
-                self.create_interstate_copy(sdfg, None, block, back, to_gpu=True)
-
-    def place_single_sided_data(self, sdfg: SDFG) -> None:
-        """Give single-sided containers one host/device home before per-state placement.
-
-        Only containers touched from one side are decided here; both-sides-written stays to per-state copies,
-        and read-only-both-sides needs only one entry copy, as does an argument the host loads an element of
-        (:meth:`entry_loads`). A signature array put on the device wholesale would otherwise drag host-only
-        uses into per-state hybrid placement.
-        """
+    def read_arguments_from_host_copies(self, sdfg: SDFG) -> None:
+        """Choose the device arguments that host code reads from a copy made at entry: those no kernel touches, and those
+        nothing writes. Host work on them stays on the host. Element loads (:meth:`entry_loads`) read that copy too, or
+        run once at entry."""
         host, device, written = self.data_sides(sdfg)
-        self._entry_copy_state = None
-        loads = self.entry_loads(sdfg, written)
         # The level's own interstate edges run every time: what they index is host use as well
         host |= OrderedSet(name for edge in sdfg.edges() for name in edge.data.used_arrays(sdfg.arrays))
+        candidates = OrderedSet(
+            name
+            for name, desc in sdfg.arrays.items()
+            if desc.storage == dtypes.StorageType.GPU_Global
+            and not (desc.transient or isinstance(desc, data.Stream))
+            and not (name in device and name in written)
+        )
+        loads = {name: edges for name, edges in self.entry_loads(sdfg, written).items() if name in candidates}
         # Loads that each run exactly once transfer their own elements: a whole-container copy would move more
-        once = {
-            name: edges
+        once = OrderedSet(
+            name
             for name, edges in loads.items()
             if name not in host and not any(self.load_shares_a_copy(state, edge) for state, edge in edges)
-        }
-        loads = {name: edges for name, edges in loads.items() if name not in once}
-        moved: OrderedSet[str] = OrderedSet()
-        duplicated: OrderedSet[str] = OrderedSet()
-        for name, desc in sdfg.arrays.items():
-            if isinstance(desc, data.Stream) or desc.transient or desc.storage != dtypes.StorageType.GPU_Global:
-                continue
-            used_on_host = name in host or name in loads
-            if used_on_host and name not in device:
-                # A container written on the host needs an exit to copy it back at
-                if name not in written or sdfg.sink_nodes():
-                    moved.add(name)
-            elif used_on_host and name not in written:
-                duplicated.add(name)
-        if moved or duplicated:
-            self.stage_on_host(sdfg, moved, written, duplicated)
-            entry = sdfg.start_block
-        elif once:
-            entry = sdfg.add_state_before(sdfg.start_block, "copy_element_loads", is_start_block=True)
-        else:
+        )
+        self._read_from_host_copy = (host & candidates) | (OrderedSet(loads) - once)
+        if not loads:
             return
-
-        self._entry_copy_state = entry
-        self._entry_host_copies |= OrderedSet(twin_name(name, "host") for name in moved | duplicated)
-        # Read on both sides and written by neither: one entry copy serves all host reads (per-state renaming).
-        self._read_only_duplicates |= duplicated
+        self._entry_copy_state = sdfg.add_state_before(sdfg.start_block, "copy_element_loads", is_start_block=True)
         for name, edges in loads.items():
+            source = name if name in once else declare_twin(sdfg, name)
+            if source != name:
+                self._entry_host_copies.add(source)
             for state, edge in edges:
-                self.load_from_host(sdfg, entry, state, edge, twin_name(name, "host"))
-        for name, edges in once.items():
-            for state, edge in edges:
-                self.load_from_host(sdfg, entry, state, edge, name)
-        # Copy states are new blocks, so later steps use the refreshed scope cache.
+                self.load_from_host(sdfg, self._entry_copy_state, state, edge, source)
+        # The entry state is a new block, so later steps use the refreshed scope cache.
         self.cache_scopes(sdfg)
 
     def entry_loads(
@@ -874,7 +806,6 @@ class OffloadToAccelerator(ppl.Pass):
         tree = state.memlet_tree(edge)
         nested = [path_edge for path_edge in tree if isinstance(path_edge.dst, nodes.NestedSDFG)]
         source, target = edge.src, edge.dst
-        # Otherwise already renamed with every other use of the argument
         if source.data != host_name:
             for path_edge in tree:
                 if path_edge.data.data == source.data:
@@ -891,7 +822,7 @@ class OffloadToAccelerator(ppl.Pass):
         writers = [s for s in sdfg.states() for n in s.data_nodes() if n.data == target.data and s.in_degree(n)]
         if len(writers) != 1 or state.in_degree(target) != 1:
             return
-        copies = [node for node in entry.data_nodes() if node.data == host_name and entry.in_degree(node)]
+        copies = [node for node in entry.data_nodes() if node.data == host_name]
         copied = copies[0] if copies else entry.add_access(host_name)
         entry.add_edge(copied, None, entry.add_access(target.data), None, edge.data)
         state.remove_edge(edge)
@@ -902,7 +833,7 @@ class OffloadToAccelerator(ppl.Pass):
     @staticmethod
     def fuse_adjacent_maps(sdfg: SDFG) -> None:
         """Fuse the maps that host work, wrapped or moved out of the way, no longer separates."""
-        # No validation: host reads of device storage are renamed only by ``eval_IR`` (invalid until copies exist).
+        # No validation: host reads of device storage are renamed only by ``Placement`` (invalid until copies exist).
         fuse = FuseMaps(
             strict_dataflow=True,
             perform_vertical_map_fusion=True,
@@ -916,22 +847,17 @@ class OffloadToAccelerator(ppl.Pass):
         # Names already converted; signature descriptors are staged beside the ABI array and copied, so
         # track attempts or they are requested forever.
         attempted: OrderedSet[str] = OrderedSet()
-        entries = separate_early_returns(sdfg)
-        if entries:  # the cached scopes predate the new entry states
-            self.cache_scopes(sdfg)
-        # An empty conditional arm falls through with the locations the conditional was entered with.
-        fallthroughs = add_fallthrough_branches(sdfg)
-        self._fallthrough_entries = OrderedSet(required(arm.start_block) for _, arm in fallthroughs)
-        if fallthroughs:
-            self.cache_scopes(sdfg)
         self.initialize_device_tables_on_the_device(sdfg)
 
         # A round converts a name it has not tried (``attempted`` only grows) or wraps host work into kernels, which
         # exposes the containers they write: at most two changes per container, then a round that changes nothing.
         for _ in range(2 * len(sdfg.arrays) + 1):
-            # step 2: copy analysis -> IR stores analysis results
+            # step 2: on which side each state uses its containers
             self._hybrid_states: OrderedSet[SDFGState] = OrderedSet()
-            sdfgIR = self.sdfg_to_IR(sdfg)
+            wants: dict[SDFGState, dict[str, Side]] = {}
+            for state in sdfg.states():
+                on_device, on_host = self.get_data_locations_of_state(sdfg, state)
+                wants[state] = dict.fromkeys(on_device, Side.DEVICE) | dict.fromkeys(on_host, Side.HOST)
 
             # step 3: resolve hybrid states
             new_maps: OrderedSet[tuple[nodes.MapEntry, nodes.MapExit]] = OrderedSet()
@@ -940,7 +866,7 @@ class OffloadToAccelerator(ppl.Pass):
                     new_maps |= self.make_size1_map_wrappers(sdfg, state)
 
             if new_maps:
-                # No validation: host reads of device storage are renamed only by ``eval_IR``
+                # No validation: host reads of device storage are renamed only by ``Placement``
                 # (invalid until copies exist).
                 self.fuse_adjacent_maps(sdfg)
 
@@ -961,7 +887,7 @@ class OffloadToAccelerator(ppl.Pass):
                 name
                 for name in (all_len1arrays - gpu_written) - attempted
                 # An argument copied to the host is read there already: staging it as a scalar copies it twice
-                if not name.startswith("__return") and twin_name(name, "host") not in self._entry_host_copies
+                if not name.startswith("__return") and name not in self._read_from_host_copy
             }
             attempted |= to_len1_arrays | to_scalars
             # Track what conversions REWROTE, not requests: declined descriptors stay declined each round,
@@ -996,7 +922,7 @@ class OffloadToAccelerator(ppl.Pass):
                 self.cache_scopes(sdfg)
                 continue  # repeat phases 2 - 4
 
-            break  # else IR is correct for current sdfg, go on to next step
+            break  # else the sides are right for the current SDFG
 
         else:
             raise RuntimeError(
@@ -1004,11 +930,15 @@ class OffloadToAccelerator(ppl.Pass):
                 "the graph for more rounds than there are containers to move"
             )
 
-        # step 5: insert copies based on IR
-        self.eval_IR(sdfg, sdfgIR)
-        self.drop_copies_of_unchanged_data(sdfg)
-        remove_empty_return_entries(entries)
-        remove_empty_fallthrough_branches(fallthroughs)
+        # step 5: place the containers and insert the copies
+        Placement(
+            sdfg,
+            wants,
+            self._no_copy_in_needed,
+            self._read_from_host_copy,
+            self._entry_copy_state,
+            self._overlapping_arguments,
+        ).apply()
 
     def initialize_device_tables_on_the_device(self, sdfg: SDFG) -> None:
         """Fill host-initialized tables with one size-1 kernel per state when a later kernel reads them.
@@ -1106,7 +1036,7 @@ class OffloadToAccelerator(ppl.Pass):
         desc.storage = dtypes.StorageType.GPU_Global
         sdfg.add_datadesc(twin, desc)
         for other in twin_states:
-            self._insert_copy_names_in_state(other, {name: twin})
+            rename_in_state(other, {name: twin})
         target = state.add_access(twin)
         clones: dict[nodes.Node, nodes.Tasklet] = {tasklet: deepcopy(tasklet) for tasklet in tasklets}
         for tasklet, clone in clones.items():
@@ -1142,9 +1072,11 @@ class OffloadToAccelerator(ppl.Pass):
         self.cache_scopes(sdfg)
         for state in sdfg.states():
             for node in self.host_level_nested_sdfgs(state, None):
+                overlapping = join_connectors(state, node)
                 self.stage_device_scalar_bindings(sdfg, state, node)
                 self.inherit_binding_storage(sdfg, state, node)
                 body = type(self)()
+                body._overlapping_arguments = overlapping
                 # Found tree-wide by ``find_taskloops``: a host map or pinned map of the body is one of these.
                 body._taskloops = self._taskloops
                 body._host_map_entries = self._host_map_entries
@@ -2160,8 +2092,7 @@ class OffloadToAccelerator(ppl.Pass):
                 for name in free_tasklet_data
                 if name in sdfg.arrays
                 and sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global
-                # Host reads of a read-only duplicate go to its host copy
-                and name not in self._read_only_duplicates
+                and name not in self._read_from_host_copy
             )
         overlap = (gpu_set & cpu_set) | (resident - pinned)
         if overlap:
@@ -2250,775 +2181,6 @@ class OffloadToAccelerator(ppl.Pass):
         return gpu_set, cpu_set
 
     # STEP 3: Intermediate Representation
-    def written_arrays(self, sdfg: SDFG) -> OrderedSet[str]:
-        """Names this SDFG writes, without resolving descriptors: called between renaming and copy-descriptor
-        creation, when the graph still names not-yet-registered device arrays."""
-        written: OrderedSet[str] = OrderedSet()
-        for state in sdfg.states():
-            for node in state.data_nodes():
-                if is_written(state, node):
-                    written.add(node.data)
-        return written
-
-    def sdfg_to_IR(self, sdfg: SDFG):
-
-        # remember initial non-transient array locations
-        non_transients = {name for name in sdfg.arrays if not sdfg.arrays[name].transient and not is_scalar(name, sdfg)}
-        initially_on_gpu: OrderedSet[str] = OrderedSet()
-        initially_on_cpu: OrderedSet[str] = OrderedSet()
-
-        for array_name in non_transients:
-            if is_array_stored_on_GPU(sdfg, array_name):
-                initially_on_gpu.add(array_name)
-            else:
-                initially_on_cpu.add(array_name)
-
-        # create inital node (open node)
-        IR = OffloadingIRNode.new_open_node(sdfg)
-        IR.gpu_set = initially_on_gpu.copy()
-        IR.cpu_set = initially_on_cpu.copy()  # no copy -> may cause sideeffects
-
-        # parse entire graph
-        self._loop_jump_entries: list[OffloadingIRNode] = []
-        end = self._parse_to_IR(sdfg, sdfg, IR)
-
-        # finish graph: tie the final node together with the inital close node
-        end.append_node(required(IR.close))
-        link_early_returns(IR)
-        # Only written data is copied back: read-only inputs need no restore, and writing a nested SDFG's
-        # input connector is invalid.
-        written = self.written_arrays(sdfg)
-        required(IR.close).gpu_set = initially_on_gpu & written
-        required(IR.close).cpu_set = initially_on_cpu & written
-
-        self._propagate_arrays(IR)
-
-        return IR
-
-    def _parse_to_IR(self, sdfg: SDFG, cfr: ControlFlowRegion, curr_node: OffloadingIRNode) -> OffloadingIRNode:
-        # NOTE to self: ControlFlowRegion inherits from ControlFlowBlock
-        block: ControlFlowBlock
-        for block in cfr.bfs_nodes():
-            # iterate through all (incoming) interstate edges
-            in_edge_arrays: OrderedSet[str] = OrderedSet()
-            for edge in cfr.in_edges(block):
-                arrays = {data_name for data_name in edge.data.used_arrays(sdfg.arrays) if is_array(data_name, sdfg)}
-                in_edge_arrays |= arrays
-
-            if in_edge_arrays:
-                edge_node = OffloadingIRNode.new_edge_node(block, in_edge_arrays)
-                curr_node.append_node(edge_node)
-                curr_node = edge_node
-
-            # iterate through all nodes
-            # non-nested state
-            if isinstance(block, SDFGState):
-                state: SDFGState = block
-                gpu_set, cpu_set = self.get_data_locations_of_state(
-                    sdfg, state
-                )  # beating heart of this entire function
-                state_node = OffloadingIRNode.new_state_node(state, cpu_set, gpu_set)
-                curr_node.append_node(state_node)
-                curr_node = state_node
-                if any(isinstance(edge.dst, (BreakBlock, ContinueBlock)) for edge in cfr.out_edges(state)):
-                    self._loop_jump_entries.append(state_node)
-
-            # do nothing
-            elif isinstance(block, (ReturnBlock, ContinueBlock, BreakBlock)):
-                pass
-
-            # container node with outer wrapper
-            else:
-                # outer node
-                outer_node = OffloadingIRNode.new_open_node(block)
-                curr_node.append_node(outer_node)
-                curr_node = outer_node
-
-                meta_data = header_reads(block)
-                if meta_data:
-                    curr_node = OffloadingIRNode.new_state_node(block, cpu_set=meta_data, gpu_set=OrderedSet())
-                    outer_node.append_node(curr_node)
-
-                if isinstance(block, ConditionalBlock):
-                    ends = [(branch, self._parse_to_IR(sdfg, branch, curr_node)) for _, branch in block.branches]
-                    # An arm that ends in a jump has no say in where the others leave their data. If all do, nothing
-                    # reaches the blocks after the conditional, and they are placed as if every arm did.
-                    arriving = [end for branch, end in ends if not ends_in_jump(branch)]
-                    for branch_end in arriving or [end for _, end in ends]:
-                        branch_end.append_node(required(outer_node.close))
-
-                # loop
-                elif isinstance(block, LoopRegion):
-                    # parse body and connect to loop close node
-                    # TODO: FIND ALL TAILS
-                    jumps_before = len(self._loop_jump_entries)
-                    curr_node = self._parse_to_IR(sdfg, block, curr_node)
-                    curr_node.append_node(required(outer_node.close))
-                    # break/continue skips the body's tail copies; the entering state must reach the loop-end
-                    # locations itself. Inner loops handled their jumps already.
-                    for jump in self._loop_jump_entries[jumps_before:]:
-                        if outer_node.close not in jump.next:
-                            jump.append_node(required(outer_node.close))
-                    del self._loop_jump_entries[jumps_before:]
-
-                # nested region -> flatten
-                elif isinstance(block, ControlFlowRegion):
-                    curr_node = self._parse_to_IR(sdfg, block, curr_node)
-                    curr_node.append_node(required(outer_node.close))
-
-                else:
-                    raise RuntimeError(f"Unknown block type: {block} of type {block.__class__.__name__}")
-
-                # finish container
-                self.__populate_open_node_sets(outer_node)
-                self.__populate_close_node_sets(outer_node)
-                curr_node = required(outer_node.close)
-
-        # TODO: FIND ALL TAILS?
-        return curr_node
-
-    def traverse_IR_after_predecessors(self, IR: OffloadingIRNode, method) -> None:
-        """Apply ``method`` to each IR node once all predecessors have, holding joins until their last in-edge
-        arrives while taking arms in ``node.next`` order."""
-        waiting: dict[OffloadingIRNode, int] = {}
-
-        def count(node: OffloadingIRNode) -> None:
-            for next in node.next:
-                waiting[next] = waiting.get(next, 0) + 1
-
-        traverse_IR(IR, count)
-        stack = [IR]
-        while stack:
-            node = stack.pop()
-            method(node)
-            ready = []
-            for next in node.next:
-                waiting[next] -= 1
-                if waiting[next] == 0:
-                    ready.append(next)
-            stack.extend(reversed(ready))
-        stuck = [node.debug_name for node, pending in waiting.items() if pending]
-        if stuck:
-            raise RuntimeError(f"the offloading IR is not a DAG: {stuck} are never reached by all predecessors")
-
-    def __populate_open_node_sets(self, IR: OffloadingIRNode):
-        assert IR.is_open_node(), IR.debug_name
-
-        # No or multiple direct children: leave sets empty and propagate later. An added fall-through arm has
-        # no say in entry location; the conditional is placed for its one real arm.
-        children = [child for child in IR.next if child.block not in self._fallthrough_entries]
-        # A condition that reads arrays has a node of its own ahead of the arms, for the block itself
-        condition = children[0] if len(children) == 1 and children[0].block is IR.block else None
-        if condition is not None and IR.type == OffloadingIRNode.OPEN_COND:
-            arms = [arm for arm in condition.next if arm.block not in self._fallthrough_entries]
-            if len(arms) != 1 or is_own_fallback_arm(IR.block, arms[0].block):
-                # Only what the condition reads is wanted on every path
-                IR.cpu_set = OrderedSet(condition.cpu_set)
-                return
-        if len(children) != 1:
-            return
-        # Exception: a sole real arm that is a pinned sequential fallback copies inside itself, so its host use
-        # is not an entry location and must not wrap the conditional in copies for every execution.
-        if is_own_fallback_arm(IR.block, children[0].block):
-            return
-
-        # Single direct child: analyse the section using the first known location along each path; a later
-        # split may add copies on other paths.
-        location_on_gpu = {}
-
-        def gather_data(node: OffloadingIRNode):
-            for array_name in node.gpu_set:
-                if array_name not in location_on_gpu:
-                    location_on_gpu[array_name] = True
-
-            for array_name in node.cpu_set:
-                if array_name not in location_on_gpu:
-                    location_on_gpu[array_name] = False
-
-        # traverse graph
-        traverse_same_level(IR, gather_data, children)
-
-        if IR.type == OffloadingIRNode.OPEN_LOOP:
-            # An array used only under conditionals is wanted where every path first uses it; disagreement or a
-            # fallback arm leaves it to the predecessor.
-            order: list[OffloadingIRNode] = []
-            self.traverse_IR_after_predecessors(IR, order.append)
-            first: dict[OffloadingIRNode, dict[str, bool | None]] = {}
-            for node in reversed(order):
-                found: dict[str, bool | None] = {}
-                for next in node.next:
-                    for name, side in first[next].items():
-                        found[name] = side if found.get(name, side) == side else None
-                if (
-                    node is not IR
-                    and node.type != OffloadingIRNode.CLOSE
-                    and not in_sequential_specialization_arm(node.block)
-                ):
-                    found.update(dict.fromkeys(node.gpu_set, True))
-                    found.update(dict.fromkeys(node.cpu_set, False))
-                first[node] = found
-            for name, side in first[IR].items():
-                if side is not None:
-                    location_on_gpu.setdefault(name, side)
-
-        # populate IR sets
-        IR.gpu_set = OrderedSet(array_name for array_name in location_on_gpu if location_on_gpu[array_name])
-        IR.cpu_set = OrderedSet(array_name for array_name in location_on_gpu if not location_on_gpu[array_name])
-
-    def __populate_close_node_sets(self, IR: OffloadingIRNode):
-        assert IR.is_open_node(), IR.debug_name
-
-        tails = IR.get_all_tails()
-        assert tails, f"{IR.debug_name} has no tails"
-
-        # Single route to the section's close: use the last known location of each used array; a conditional
-        # inside counts as two routes even when its arms meet again.
-        if IR.has_one_route():
-            # define data gathering function
-            location_on_gpu = {}
-
-            def gather_data(node: OffloadingIRNode):
-                for array_name in node.gpu_set:
-                    location_on_gpu[array_name] = True
-
-                for array_name in node.cpu_set:
-                    location_on_gpu[array_name] = False
-
-            # traverse graph
-            traverse_same_level(IR, gather_data)
-
-            # populate IR sets
-            required(IR.close).gpu_set = OrderedSet(
-                array_name for array_name in location_on_gpu if location_on_gpu[array_name]
-            )
-            required(IR.close).cpu_set = OrderedSet(
-                array_name for array_name in location_on_gpu if not location_on_gpu[array_name]
-            )
-
-        # Multiple tails: defer to a second pass using the next successor's GPU/CPU sets, so each branch
-        # inserts its own copies.
-
-    @staticmethod
-    def exit_sets(node: OffloadingIRNode) -> tuple[OrderedSet[str], OrderedSet[str]]:
-        """``(cpu, gpu)``: where ``node`` leaves its data for what follows.
-
-        A loop CLOSE reports positions after the tail copies restore head-side locations (the tail rule in
-        :meth:`eval_IR`), so an enclosing loop does not add redundant copies for arrays the loop restores.
-        """
-        if node.type != OffloadingIRNode.CLOSE or node.open is None or node.open.type != OffloadingIRNode.OPEN_LOOP:
-            return node.cpu_set, node.gpu_set
-        head = node.open
-        to_gpu = node.cpu_set & head.gpu_set
-        to_cpu = node.gpu_set & head.cpu_set
-        return (node.cpu_set - to_gpu) | to_cpu, (node.gpu_set - to_cpu) | to_gpu
-
-    def _propagate_arrays(self, IR: OffloadingIRNode):
-        # Unused arrays retain prior status; within a state an array is either CPU or GPU.
-        def propagate(node):
-            # A fallback arm's tail does not decide its closing block's post-locations: it copies inside itself,
-            # so other arms' locations hold after the conditional.
-            block = node.open.block if node.type == OffloadingIRNode.CLOSE and node.open else node.block
-            arm_tail = isinstance(block, ControlFlowBlock) and in_sequential_specialization_arm(block)
-            if node.type == OffloadingIRNode.STATE and isinstance(node.block, SDFGState):
-                self.place_copy_destinations(node)
-            for next in node.next:
-                if (
-                    arm_tail
-                    and next.type == OffloadingIRNode.CLOSE
-                    and not in_sequential_specialization_arm(next.open.block)
-                ):
-                    continue
-                next_arrays = next.cpu_set | next.gpu_set
-                cpu_set, gpu_set = self.exit_sets(node)
-
-                for array in cpu_set:
-                    if array not in next_arrays:
-                        next.cpu_set.add(array)
-                for array in gpu_set:
-                    if array not in next_arrays:
-                        next.gpu_set.add(array)
-
-        # A node forwards what it holds when visited, so a join must first hear from every arm.
-        self.traverse_IR_after_predecessors(IR, propagate)
-
-    def place_copy_destinations(self, node: OffloadingIRNode) -> None:
-        """A top-level container-to-container copy places its destination on its source's side (else later
-        readers get no copy in)."""
-        state = node.block
-        sdfg = required(state).sdfg
-        top = self._cached_scope_children[state][None]
-        for edge in required(state).edges():
-            src, dst = edge.src, edge.dst
-            if not (isinstance(src, nodes.AccessNode) and isinstance(dst, nodes.AccessNode)) or edge.data.is_empty():
-                continue
-            if src not in top or dst not in top or dst.data in node.cpu_set or dst.data in node.gpu_set:
-                continue
-            # A copy between a container and its own twin is this pass's placement, not the program's.
-            if self.are_twins(src.data, dst.data):
-                continue
-            if isinstance(sdfg.arrays[dst.data], data.View) or not is_array(dst.data, sdfg):
-                continue
-            if src.data in node.gpu_set:
-                node.gpu_set.add(dst.data)
-            elif src.data in node.cpu_set:
-                node.cpu_set.add(dst.data)
-
-    def are_twins(self, a: str, b: str) -> bool:
-        return any(b == twin_name(a, side) or a == twin_name(b, side) for side in ("host", "gpu"))
-
-    def _insert_copy_names_in_block(
-        self, sdfg: SDFG, block: ControlFlowBlock, rename_dict: dict, interstate_only: bool = False
-    ):
-        if block is None:
-            return
-
-        cfr = block.parent_graph
-        if cfr and isinstance(cfr, AbstractControlFlowRegion):
-            for edge in cfr.in_edges(block):
-                relevant_edge_arrays = edge.data.used_arrays(rename_dict)
-                # Renaming follows where an array BEGINS, not where this edge reads it; copies are inserted later.
-                for name in relevant_edge_arrays:
-                    if sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global:
-                        edge.data.replace(name, twin_name(name, "host"))
-
-        # An EDGE node represents interstate edges reaching ``block`` (same block object as the state node);
-        # do not let it fall through and apply a second rename to dataflow the state node already decided.
-        if interstate_only:
-            return
-
-        if isinstance(block, SDFGState):
-            self._insert_copy_names_in_state(block, rename_dict)
-
-        elif isinstance(block, ControlFlowBlock):
-            # rename meta accesses (control-flow metadata like loop bounds or conditions)
-            block.replace_meta_accesses(rename_dict)
-            # Nested states/blocks have their own IRNodes and are not handled recursively here.
-        else:
-            raise NotImplementedError(
-                f"in _correct_names_in_block: IR.block unhandled type: {block} is {block.__class__.__name__}"
-            )
-
-    def _insert_copy_names_in_state(self, state: SDFGState, rename_dict: dict):
-        # rename access nodes
-        for access in state.data_nodes():
-            if access.data in rename_dict:
-                access.data = rename_dict[access.data]
-
-        # rename edge conditions
-        for edge in state.edges():
-            for e in state.memlet_tree(edge):
-                memlet = e.data
-                if memlet is not None and not memlet.is_empty() and memlet.data in rename_dict:
-                    memlet.data = rename_dict[memlet.data]
-
-    def _insert_copy_names(self, sdfg: SDFG, IR: OffloadingIRNode):
-        # make a rename dict for each IR node, then rename all such arrays in the IR.block
-        def _insert_copy_names_in_node(node: OffloadingIRNode):
-            rename_dict = {}
-            # Decide by descriptor side, not storage spelling (``Default`` and ``CPU_Heap`` are both host): a
-            # wrong identity keeps device accesses on the host name while copy-back overwrites the host array.
-            for name in node.gpu_set:
-                assert name in sdfg.arrays
-                # A scope-local container lives where its scope runs, so it has no twin
-                if sdfg.arrays[name].storage in SCOPE_LOCAL_STORAGE:
-                    continue
-                if not is_array_stored_on_GPU(sdfg, name):  # starts on CPU, but this access is on GPU
-                    rename_dict[name] = twin_name(name, "gpu")
-
-            for name in node.cpu_set:
-                assert name in sdfg.arrays
-                if is_array_stored_on_GPU(sdfg, name):  # starts on GPU, but this access is on CPU
-                    rename_dict[name] = twin_name(name, "host")
-
-            self._insert_copy_names_in_block(sdfg, node.block, rename_dict, node.type == OffloadingIRNode.EDGE)
-
-        traverse_IR(IR, _insert_copy_names_in_node)
-
-    def _correct_transient_storage_locations(self, sdfg: SDFG, IR: OffloadingIRNode):
-        # A container accessed only inside one kernel is thread-private, and so is a scalar in several kernels: one that
-        # carries a value out of its kernel is an array by now. Any other device use makes a buffer the analysis places.
-        touched_by: dict[str, OrderedSet[nodes.MapEntry | None]] = {}
-        with_thread_blocks: dict[nodes.MapEntry | None, bool] = {None: False}
-        for state in sdfg.states():
-            scopes = state.scope_dict()
-            for node in state.data_nodes():
-                kernel = outermost_kernel(scopes, node)
-                if kernel not in with_thread_blocks:
-                    with_thread_blocks[kernel] = gpu_map_has_explicit_threadblocks(state, kernel)
-                touched_by.setdefault(node.data, OrderedSet()).add(kernel)
-        one_kernel = OrderedSet(name for name, by in touched_by.items() if len(by) == 1 and None not in by)
-        on_device: OrderedSet[str] = OrderedSet()
-        traverse_IR(IR, lambda node: on_device.update(node.gpu_set))
-        # A register or shared-memory transient keeps the scope-local storage it was given
-        seen_transients: OrderedSet[str] = OrderedSet(
-            name
-            for name, desc in sdfg.arrays.items()
-            if desc.storage in SCOPE_LOCAL_STORAGE and (name in one_kernel or name not in on_device)
-        )
-        # ``Register`` is what a kernel scope resolves ``Default`` to. With thread-block maps in the kernel, the threads
-        # can share the container: code generation decides, and no side is wanted for it.
-        undecided: OrderedSet[str] = OrderedSet()
-        for name, kernels in touched_by.items():
-            desc = sdfg.arrays[name]
-            if None in kernels or (len(kernels) > 1 and not isinstance(desc, data.Scalar)):
-                continue
-            if desc.transient and desc.storage not in GPU_RESIDENT_STORAGES:
-                if any(with_thread_blocks[kernel] for kernel in kernels):
-                    undecided.add(name)
-                else:
-                    desc.storage = dtypes.StorageType.Register
-                    seen_transients.add(name)
-
-        def drop_undecided(node: OffloadingIRNode):
-            node.gpu_set -= undecided
-            node.cpu_set -= undecided
-
-        traverse_IR(IR, drop_undecided)
-
-        def _correct_transients(node: OffloadingIRNode):
-            for name in node.gpu_set:
-                assert name in sdfg.arrays
-                desc = sdfg.arrays[name]
-                if desc.transient and name not in seen_transients:
-                    desc.storage = dtypes.StorageType.GPU_Global
-                    seen_transients.add(name)
-
-            for name in node.cpu_set:
-                assert name in sdfg.arrays
-                desc = sdfg.arrays[name]
-                if desc.transient and name not in seen_transients:
-                    desc.storage = dtypes.StorageType.Default
-                    seen_transients.add(name)
-
-        traverse_IR(IR, _correct_transients)
-
-    def eval_IR(self, sdfg: SDFG, IR: OffloadingIRNode) -> None:
-        # Filled after renaming below, where a host-side write takes the host name.
-        written: OrderedSet[str] = OrderedSet()
-        # Copies already inserted per (block, side): loop tails and IR edges resolve to the same block,
-        # so deduplicate to avoid stacking identical copy states.
-        placed: dict[tuple[Any, str], dict[str, set[bool]]] = {}
-        # Fills of containers nothing writes, by direction: placed ONCE, at the program's entry.
-        entry_fills: dict[bool, OrderedSet[str]] = {True: OrderedSet(), False: OrderedSet()}
-        # Copies of a container no enclosing loop writes, by (outermost such loop, container): see ``place_copy``.
-        deferred: dict[tuple[LoopRegion, str], list[tuple[Any, Any, bool]]] = {}
-
-        def twin_of(name: str) -> str:
-            return twin_name(name, "host") if is_array_stored_on_GPU(sdfg, name) else twin_name(name, "gpu")
-
-        def place_copy(before, after, array_names, to_gpu: bool):
-            # Copies toward home only matter for a twin with writes: an unwritten twin still equals home,
-            # for block-to-block copies and loop-end copies alike.
-            array_names = OrderedSet(
-                name
-                for name in array_names
-                if (is_array_stored_on_GPU(sdfg, name) != to_gpu or twin_of(name) in written)
-                and name not in self._read_only_duplicates
-            )
-            # A twin fill for a container neither side writes carries identical bytes each time; its entry
-            # value is its value throughout, so one fill at entry serves every reader instead of per-iteration refills.
-            constant = OrderedSet(name for name in array_names if name not in written and twin_of(name) not in written)
-            # Except inside a fallback arm, whose copies exist so the parallel arm pays none.
-            if in_sequential_specialization_arm(after if after is not None else before):
-                constant = OrderedSet()
-            entry_fills[to_gpu] |= constant
-            array_names = OrderedSet(name for name in array_names if name not in constant)
-            # A copy inside loops writing neither side moves the same bytes each trip, so hoist ahead of the
-            # outermost such loop; only one-direction containers qualify.
-            if array_names and not in_sequential_specialization_arm(after if after is not None else before):
-                kept = OrderedSet()
-                for name in array_names:
-                    loop = invariant_loop(after if after is not None else before, name)
-                    if loop is None:
-                        kept.add(name)
-                    else:
-                        deferred.setdefault((loop, name), []).append((before, after, to_gpu))
-                array_names = kept
-            place_now(before, after, array_names, to_gpu)
-
-        def place_now(before, after, array_names, to_gpu: bool):
-            point = (after, "before") if after is not None else (before, "after")
-            directions = placed.setdefault(point, {})
-            fresh = OrderedSet(name for name in array_names if directions.get(name) != {to_gpu})
-            for name in fresh:
-                directions.setdefault(name, set()).add(to_gpu)
-            if fresh:
-                self.create_interstate_copy(sdfg, before, after, fresh, to_gpu=to_gpu)
-
-        def insert_copies(node, next, node_block, next_block):
-            # Copy back to device only for host-side writes: an unmodified host copy matches, and writing a
-            # nested SDFG's read-only input connector is invalid. An entry value nothing reads needs no copy IN,
-            # as long as the host writes nothing into it either: a host-side write is a value of its own.
-            cpu_set, gpu_set = self.exit_sets(node)
-            gpu_copies = {
-                name
-                for name in cpu_set & next.gpu_set
-                if name not in self._no_copy_in_needed or is_array_stored_on_GPU(sdfg, name) or name in written
-            }
-            if gpu_copies:
-                place_copy(node_block, next_block, gpu_copies, to_gpu=True)
-
-            cpu_copies = gpu_set & next.cpu_set
-            if cpu_copies:
-                place_copy(node_block, next_block, cpu_copies, to_gpu=False)
-
-        def eval(node: OffloadingIRNode):
-            for next in node.next:
-                if node.cpu_set & node.gpu_set:
-                    raise NotImplementedError(
-                        f"state {node.debug_name} uses {node.cpu_set & node.gpu_set} on both the CPU and "
-                        f"the GPU; this pass cannot place a copy inside a single state"
-                    )
-
-                # A CLOSE node has no block: copy after the region it closes; between CLOSEs or before an
-                # edge, after the node.
-                after = required(node.open).block if node.type == OffloadingIRNode.CLOSE else node.block
-                if next.type == OffloadingIRNode.EDGE or (
-                    node.type == OffloadingIRNode.CLOSE and next.type == OffloadingIRNode.CLOSE
-                ):
-                    insert_copies(node, next, after, None)
-
-                else:  # the usual: copies between node -> next
-                    insert_copies(node, next, node.block, next.block)
-
-            # loop copies if applicable
-            if node.type == OffloadingIRNode.OPEN_LOOP:
-                top = node  # INV: top.type == OffloadingIRNode.OPEN_LOOP
-                bottom = node.close  # INV: bottom.type == OffloadingIRNode.CLOSE
-                tails = OffloadingIRNode.get_all_tails(top)  # INV: all are STATE or CLOSE if there's a nested loop
-
-                for names, to_gpu in (
-                    (required(bottom).cpu_set & top.gpu_set, True),
-                    (required(bottom).gpu_set & top.cpu_set, False),
-                ):
-                    for tail in tails if names else []:
-                        block = required(tail.open).block if tail.type == OffloadingIRNode.CLOSE else tail.block
-                        place_copy(block, None, names, to_gpu=to_gpu)
-
-        self._correct_transient_storage_locations(sdfg, IR)
-        self._insert_copy_names(sdfg, IR)
-        written |= self.written_arrays(sdfg)
-        # Per loop, the containers written in it; taken before any copy state is added.
-        loop_writes = {
-            loop: {node.data for state in loop.states() for node in state.data_nodes() if is_written(state, node)}
-            for loop in sdfg.all_control_flow_regions()
-            if isinstance(loop, LoopRegion)
-        }
-
-        def invariant_loop(block, name: str) -> LoopRegion | None:
-            """The outermost loop around ``block`` inside which neither ``name`` nor its twin is written."""
-            outermost = None
-            region = block.parent_graph
-            while region is not None and not isinstance(region, SDFG):
-                if isinstance(region, LoopRegion):
-                    writes = loop_writes.get(region, ())
-                    if name in writes or twin_of(name) in writes:
-                        break
-                    outermost = region
-                region = region.parent_graph
-            return outermost
-
-        traverse_IR(IR, eval)
-        # A loop requesting both directions alternates sides: one copy ahead cannot serve both and two overwrite
-        # the current side, so leave those copies in place.
-        for (loop, name), requests in deferred.items():
-            directions = {to_gpu for _, _, to_gpu in requests}
-            if len(directions) == 1:
-                place_now(None, loop, OrderedSet([name]), directions.pop())
-            else:
-                for before, after, to_gpu in requests:
-                    place_now(before, after, OrderedSet([name]), to_gpu)
-        for to_gpu, names in entry_fills.items():
-            if names:
-                self.create_interstate_copy(sdfg, None, sdfg.start_block, names, to_gpu=to_gpu)
-
-    # Step 4: copy insertion; create one copy state for all arrays.
-
-    def create_interstate_copy(self, sdfg, state1, state2, array_names, to_gpu: bool):
-        assert state1 is not None or state2 is not None, "invalid: both states are None"
-
-        # An absent optional argument has nothing to copy, on whichever path the copy stands: one guard per argument
-        optional = OrderedSet(name for name in sorted(array_names) if sdfg.arrays[name].optional)
-        if optional and len(array_names) > 1:
-            required_names = OrderedSet(name for name in array_names if name not in optional)
-            for names in ([required_names] if required_names else []) + [OrderedSet([name]) for name in optional]:
-                self.create_interstate_copy(sdfg, state1, state2, names, to_gpu)
-            return
-
-        # 1) insert new state
-        copy_state: SDFGState
-        joined = "_".join(sorted(array_names))
-        direction = "to_gpu" if to_gpu else "to_host"
-        label = f"copy_{joined}_{direction}"
-
-        if state2 is not None and not to_gpu and not optional and self.joins_entry_copy(sdfg, state2, array_names):
-            copy_state = self._entry_copy_state
-
-        elif state2 is not None:
-            target_graph = state2.parent_graph
-            assert target_graph is not None, "copy insertion requires a parent control-flow graph (s2)"
-
-            copy_state = target_graph.add_state_before(state2, label=label)
-            if state2 is target_graph.start_block:
-                target_graph.start_block = target_graph.node_id(copy_state)  # copy state becomes new start block
-
-        elif state1 is not None:
-            target_graph = state1.parent_graph or state1
-            assert target_graph is not None, "copy insertion requires a parent control-flow graph (s1)"
-
-            copy_state = target_graph.add_state_after(state1, label=label)
-
-        for name in sorted(array_names):
-            on_gpu = is_array_stored_on_GPU(sdfg, name)
-            twin = twin_name(name, "host" if on_gpu else "gpu")
-            if twin not in sdfg.arrays:
-                self._register_new_copy_transient(sdfg, twin, name)
-            source, target = (name, twin) if on_gpu != to_gpu else (twin, name)
-
-            # A view needs the twin descriptor but no copy: it has no storage and re-derives from its container.
-            if isinstance(sdfg.arrays[name], data.View):
-                continue
-            whole = [subsets.Range.from_array(sdfg.arrays[side]) for side in (source, target)]
-            memlet = Memlet(data=source, subset=whole[0], other_subset=whole[1])
-            copy_state.add_edge(copy_state.add_access(source), None, copy_state.add_access(target), None, memlet)
-
-        for name in optional:
-            self.run_if_present(copy_state, name)
-
-    @staticmethod
-    def run_if_present(state: SDFGState, name: str) -> None:
-        """Put ``state`` behind the test that the optional argument ``name`` was passed."""
-        region = state.parent_graph
-        was_start = state is region.start_block
-        guard = ConditionalBlock(f"{state.label}_if_present", state.sdfg, region)
-        region.add_node(guard, ensure_unique_name=True)
-        for edge in region.in_edges(state):
-            region.add_edge(edge.src, guard, edge.data)
-        for edge in region.out_edges(state):
-            region.add_edge(guard, edge.dst, edge.data)
-        region.remove_node(state)
-        if was_start:
-            region.start_block = region.node_id(guard)
-        arm = ControlFlowRegion(f"{state.label}_present", state.sdfg)
-        guard.add_branch(properties.CodeBlock(f"{name} is not None"), arm)
-        arm.add_node(state, is_start_block=True)
-
-    def joins_entry_copy(self, sdfg: SDFG, before: ControlFlowBlock, array_names) -> bool:
-        """Whether a copy to the host wanted before ``before`` can join the entry copy state: ``before`` is that
-        state, or the start block right ahead of it (ABI staging) that reads none of the host copies."""
-        entry = self._entry_copy_state
-        if entry is None or entry not in sdfg.nodes():
-            return False
-        if before is entry:
-            return True
-        twins = OrderedSet(twin_name(name, "host") for name in array_names)
-        return (
-            before is sdfg.start_block
-            and isinstance(before, SDFGState)
-            and entry in sdfg.successors(before)
-            and not any(node.data in twins for node in before.data_nodes())
-        )
-
-    def _register_new_copy_transient(self, sdfg: SDFG, unknown_name: str, known_name: str):
-        assert known_name in sdfg.arrays
-        desc = sdfg.arrays[known_name]
-
-        new_storage = (
-            dtypes.StorageType.Default if is_array_stored_on_GPU(sdfg, known_name) else dtypes.StorageType.GPU_Global
-        )
-        shape, dtype = desc.shape, desc.dtype  # before the isinstance: ``View`` is a mixin that declares neither
-        # Keep twin layout as spelled so a renamed nested SDFG connector matches stride for stride.
-        layout = {"storage": new_storage, "strides": desc.strides, "offset": desc.offset, "total_size": desc.total_size}
-        if isinstance(desc, data.View):
-            sdfg.add_view(unknown_name, shape, dtype, **layout)
-        else:
-            sdfg.add_array(unknown_name, shape, dtype, transient=True, **layout)
-
-    def twin_copies(self, sdfg: SDFG, state: SDFGState) -> list | None:
-        """The edges of a state that only copies whole containers to or from their twins, each named once; else None."""
-        if state.number_of_nodes() == 0 or len({node.data for node in state.data_nodes()}) != state.number_of_nodes():
-            return None
-        copies = list(state.edges())
-        for edge in copies:
-            src, dst, memlet = edge.src, edge.dst, edge.data
-            if not (isinstance(src, nodes.AccessNode) and isinstance(dst, nodes.AccessNode)):
-                return None
-            if not self.are_twins(src.data, dst.data) or memlet.is_empty() or memlet.wcr is not None or memlet.dynamic:
-                return None
-            descs = (sdfg.arrays[src.data], sdfg.arrays[dst.data])
-            if any(type(desc) is not data.Array for desc in descs) or descs[0].shape != descs[1].shape:
-                return None
-            whole = [subsets.Range.from_array(desc) for desc in descs]
-            if memlet.get_src_subset(edge, state) != whole[0] or memlet.get_dst_subset(edge, state) != whole[1]:
-                return None
-        return copies if 2 * len(copies) == state.number_of_nodes() else None
-
-    def drop_copies_of_unchanged_data(self, sdfg: SDFG) -> None:
-        """Remove twin copies whose destination already holds the value.
-
-        The placement records wanted locations, not whether sides differ. Sides are equal and stay equal along
-        paths that copy whole containers with no intervening write; a loop starts with pairs equal on entry and
-        nothing in it writing them. In a nested SDFG any connector write ends every pair sharing that container.
-        """
-        aliased = (
-            OrderedSet(name for name, desc in sdfg.arrays.items() if not desc.transient)
-            if sdfg.parent_nsdfg_node is not None
-            else OrderedSet()
-        )
-        copies = {state: self.twin_copies(sdfg, state) for state in sdfg.states()}
-        redundant: list = []
-
-        def pair(edge) -> frozenset:
-            return frozenset((edge.src.data, edge.dst.data))
-
-        def after(state: SDFGState, equal: set, record: bool = False) -> set:
-            if copies[state] is None:
-                written = OrderedSet(node.data for node in state.data_nodes() if is_written(state, node))
-                if written & aliased:
-                    written |= aliased
-                return {both for both in equal if both.isdisjoint(written)}
-            for edge in copies[state]:
-                if record and pair(edge) in equal:
-                    redundant.append((state, edge))
-                written = aliased if edge.dst.data in aliased else {edge.dst.data}
-                equal = {both for both in equal if both.isdisjoint(written)} | {pair(edge)}
-            return equal
-
-        def flow(region: ControlFlowRegion, equal: set) -> set | None:
-            leaving: dict = {}
-            for block in sdutil.dfs_topological_sort(region, [region.start_block]):
-                arriving = [leaving.get(e.src, set()) for e in region.in_edges(block)]
-                reached = [found for found in arriving if found is not None]
-                if block is region.start_block:
-                    reached.append(equal)
-                if not reached or isinstance(block, (ReturnBlock, BreakBlock, ContinueBlock)):
-                    leaving[block] = None
-                    continue
-                entering = set.intersection(*reached)
-                if isinstance(block, SDFGState):
-                    leaving[block] = after(block, entering, record=True)
-                elif isinstance(block, ConditionalBlock):
-                    arms = [flow(arm, set(entering)) for _, arm in block.branches]
-                    if all(condition is not None for condition, _ in block.branches):
-                        arms.append(entering)
-                    arms = [found for found in arms if found is not None]
-                    leaving[block] = set.intersection(*arms) if arms else None
-                elif isinstance(block, LoopRegion):
-                    # A pair nothing in the body writes stays equal on every path.
-                    for state in block.states():
-                        entering = entering & after(state, set(entering))
-                    flow(block, set(entering))
-                    leaving[block] = entering
-                else:
-                    leaving[block] = flow(block, entering)
-            ends = [leaving[block] for block in region.sink_nodes() if leaving.get(block) is not None]
-            return set.intersection(*ends) if ends else None
-
-        flow(sdfg, set())
-        for state, edge in redundant:
-            state.remove_edge(edge)
-            state.remove_nodes_from([edge.src, edge.dst])
-
     # OPTIMIZATION: a size-1 map is cheaper than the copies around host work beside a kernel
 
     def _wrap_region_in_size1_map(
@@ -3475,23 +2637,6 @@ class OffloadToAccelerator(ppl.Pass):
                 self._insert_access_between_adjacent_maps(state, map_exit)
 
         return new_maps
-
-
-def twin_name(name: str, side: str) -> str:
-    """The copy of ``name`` on ``side``; ``__return`` gets a buffer twin, not another return value."""
-    if name.startswith("__return"):
-        return f"buffer__return{name[len('__return') :]}_{side}"
-    return f"{name}_{side}"
-
-
-def ends_in_jump(region: ControlFlowRegion) -> bool:
-    """Whether every way through ``region`` ends in a return, a break or a continue."""
-    return all(isinstance(block, (ReturnBlock, BreakBlock, ContinueBlock)) for block in region.sink_nodes())
-
-
-def header_reads(block: ControlFlowBlock) -> OrderedSet[str]:
-    """The containers that the condition or the loop header of ``block`` reads, on the host."""
-    return OrderedSet(memlet.data for memlet in block.get_meta_read_memlets() if memlet.data in block.sdfg.arrays)
 
 
 def host_connector_data(state: SDFGState) -> OrderedSet[str]:

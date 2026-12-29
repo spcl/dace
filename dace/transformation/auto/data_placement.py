@@ -43,7 +43,7 @@ class ApplyGPUStorage(ppl.Pass):
 
     Every non-transient array moves, including one that host code (an interstate edge, a loop condition) reads: a caller
     hands every array in as a device pointer, and a descriptor that disagrees with it reads device memory as host memory.
-    ``OffloadToAccelerator.stage_on_host`` gives such an array its host copy, and considers only arrays that are already
+    ``OffloadToAccelerator`` gives such an array its host copy, and considers only arrays that are already
     in ``GPU_Global``.
 
     Scalars stay on the host: they are passed by value, so there is no buffer to place, and a device map that writes one

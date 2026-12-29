@@ -241,6 +241,11 @@ def is_fallback_loop(loop: LoopRegion) -> bool:
     )
 
 
+def holds_fallback_loop(region: ControlFlowRegion) -> bool:
+    """Whether a sequential fallback loop (:func:`is_fallback_loop`) sits at the top level of ``region``."""
+    return any(isinstance(block, LoopRegion) and is_fallback_loop(block) for block in region.nodes())
+
+
 def in_fallback_loop(loop: LoopRegion) -> bool:
     """Whether ``loop`` is, or lies inside, a loop pinned sequential as a specialization's fallback."""
     region = loop

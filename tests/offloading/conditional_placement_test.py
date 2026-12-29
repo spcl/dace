@@ -15,7 +15,6 @@ import sys
 
 import numpy as np
 import pytest
-from ordered_set import OrderedSet
 
 import dace
 from dace import InterstateEdge, Memlet
@@ -23,7 +22,6 @@ from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
-from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
 
 N = dace.symbol("N")
 #: Below this extent the host arm of ``later_arm_writes_then_gap_then_host_read`` runs, which leaves ``T`` unwritten.
@@ -252,44 +250,6 @@ def conditionals_in_a_row_reference(A: np.ndarray, c: int) -> None:
         A += taken - (IN_A_ROW - taken)
 
 
-def ir_diamonds(count: int):
-    """``(open, tail)`` for one section of ``count`` two-armed conditionals in a row and a last state.
-
-    The shape the IR pass builds for them: each conditional is ``open_if -> arm -> close_if`` twice,
-    and the next conditional hangs off the close node.
-    """
-    sdfg = dace.SDFG("ir_diamonds")
-    section = OffloadingIRNode.new_open_node(sdfg.add_state("section"))
-    previous = section
-    for k in range(count):
-        cond = OffloadingIRNode.new_open_node(sdfg.add_state(f"if_{k}"))
-        previous.append_node(cond)
-        for arm in ("then", "else"):
-            state = OffloadingIRNode.new_state_node(sdfg.add_state(f"{arm}_{k}"), OrderedSet(), OrderedSet())
-            cond.append_node(state)
-            state.append_node(cond.close)
-        previous = cond.close
-    tail = OffloadingIRNode.new_state_node(sdfg.add_state("tail"), OrderedSet(), OrderedSet())
-    previous.append_node(tail)
-    tail.append_node(section.close)
-    return section, tail
-
-
-def test_a_tail_behind_conditionals_in_a_row_is_found_once():
-    """Twenty conditionals are a million routes to the one tail, and the walk listed it once per route."""
-    section, tail = ir_diamonds(20)
-    assert section.get_all_tails() == [tail]
-
-
-@pytest.mark.parametrize("count, one_route", [(0, True), (1, False), (IN_A_ROW, False)])
-def test_a_conditional_makes_a_section_more_than_one_route(count, one_route):
-    """Whether the close node's locations can be read off the section as a straight line: a section
-    with a conditional in it is not one, however its arms meet again, and that is answered without
-    walking every route."""
-    section = ir_diamonds(count)[0]
-    assert section.has_one_route() is one_route
-
-
 def test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device():
     """The offload finishes, every map is a kernel, and nothing crosses the bus inside the loop."""
     sdfg = offloaded(conditionals_in_a_row.to_sdfg(simplify=True))
@@ -315,9 +275,6 @@ if __name__ == "__main__":
     test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once()
     test_a_loop_that_only_reads_an_array_on_both_sides_does_not_copy_it()
     test_a_loop_before_a_host_reading_edge_is_followed_by_its_copy_back()
-    test_a_tail_behind_conditionals_in_a_row_is_found_once()
-    for cnt, single in ((0, True), (1, False), (IN_A_ROW, False)):
-        test_a_conditional_makes_a_section_more_than_one_route(cnt, single)
     test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         test_the_host_read_after_the_conditional_sees_the_device_result()

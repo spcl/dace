@@ -3,14 +3,12 @@
 
 import numpy as np
 import pytest
-from ordered_set import OrderedSet
 
 import dace
 from dace import data, dtypes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
-from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
 
 #: Extent of the ordering-edge graph.
 LENGTH = 16
@@ -38,26 +36,6 @@ def cpu_heap_sdfg() -> dace.SDFG:
         external_edges=True,
     )
     return sdfg
-
-
-#: Blocks in a chain, comfortably past CPython's 1000-frame default. CloudSC canonicalized for the
-#: GPU carries about twice this, which is the graph that produced the failure below.
-
-
-def test_a_tail_contributes_none_of_its_remaining_siblings():
-    """The recursive walk stopped at the FIRST child that was the close node and skipped the rest,
-    which is what makes a branching section report one tail per arm rather than per edge. The
-    iterative walk has to keep that, so a node with a close child and a further child contributes
-    itself and nothing below that child."""
-    sdfg = dace.SDFG("placement_ir_branch")
-    open_node = OffloadingIRNode.new_open_node(sdfg.add_state("section"))
-    head = OffloadingIRNode.new_state_node(sdfg.add_state("head"), OrderedSet(), OrderedSet())
-    skipped = OffloadingIRNode.new_state_node(sdfg.add_state("skipped"), OrderedSet(), OrderedSet())
-    open_node.append_node(head)
-    head.append_node(open_node.close)
-    head.append_node(skipped)
-    skipped.append_node(open_node.close)
-    assert open_node.get_all_tails() == [head]
 
 
 def ordering_edge_after_a_kernel() -> dace.SDFG:
@@ -378,7 +356,6 @@ def test_the_scalars_in_the_body_of_a_kernel_stay_scalars():
 
 if __name__ == "__main__":
     test_the_scalars_in_the_body_of_a_kernel_stay_scalars()
-    test_a_tail_contributes_none_of_its_remaining_siblings()
     test_an_ordering_edge_does_not_make_a_scalar_device_written()
     test_the_pass_reports_what_it_placed_on_the_device()
     test_a_graph_with_nothing_to_offload_reports_no_change()

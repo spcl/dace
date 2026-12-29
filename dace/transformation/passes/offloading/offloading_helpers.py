@@ -6,86 +6,8 @@ from ordered_set import OrderedSet
 
 from dace import data, dtypes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
-from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, ReturnBlock
 from dace.sdfg.utils import get_last_view_node
-from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
-
-
-def remove_empty_return_entries(entries: list[tuple[ControlFlowRegion, SDFGState]]) -> None:
-    """Remove each entry of ``separate_early_returns`` still empty, wiring its predecessors to its successor."""
-    for region, entry in entries:
-        successors = list(region.out_edges(entry))
-        # Copies follow the entry on a plain edge; any other shape stays as it is.
-        plain = len(successors) <= 1 and all(
-            edge.data.is_unconditional() and not edge.data.assignments for edge in successors
-        )
-        if entry.number_of_nodes() > 0 or not plain:
-            continue
-        for edge in list(region.in_edges(entry)):
-            for successor in successors:
-                region.add_edge(edge.src, successor.dst, edge.data)
-        region.remove_node(entry)
-
-
-def add_fallthrough_branches(sdfg: SDFG) -> list[tuple[ConditionalBlock, ControlFlowRegion]]:
-    """Give each conditional on ``sdfg``'s own level without an ``else`` an empty one, so the copy analysis sees the
-    path that takes no arm and places that path's copies in it.
-
-    :return: every conditional given such an arm, with that arm; ``remove_empty_fallthrough_branches`` takes them
-             out again.
-    """
-    added: list[tuple[ConditionalBlock, ControlFlowRegion]] = []
-    for region in list(sdfg.all_control_flow_regions()):
-        if not isinstance(region, ConditionalBlock) or any(condition is None for condition, _ in region.branches):
-            continue
-        fallthrough = ControlFlowRegion(f"{region.label}_fallthrough", sdfg=sdfg)
-        fallthrough.add_state(f"{region.label}_fallthrough_entry", is_start_block=True)
-        region.add_branch(None, fallthrough)
-        added.append((region, fallthrough))
-    return added
-
-
-def remove_empty_fallthrough_branches(added: list[tuple[ConditionalBlock, ControlFlowRegion]]) -> None:
-    """Remove each arm of ``add_fallthrough_branches`` that received no copy."""
-    for conditional, fallthrough in added:
-        if all(isinstance(block, SDFGState) and block.number_of_nodes() == 0 for block in fallthrough.nodes()):
-            conditional.remove_branch(fallthrough)
-
-
-def separate_early_returns(sdfg: SDFG) -> list[tuple[ControlFlowRegion, SDFGState]]:
-    """Put an empty state before each return, break and continue on ``sdfg``'s own level, so the copies that jump
-    needs run on its path alone: it skips the copies the rest of its level (or loop body) ends with.
-
-    :return: every region given such a state, with that state; ``remove_empty_return_entries`` takes them out again.
-    """
-    entries: list[tuple[ControlFlowRegion, SDFGState]] = []
-    for region in list(sdfg.all_control_flow_regions()):
-        for block in [block for block in region.nodes() if isinstance(block, (ReturnBlock, BreakBlock, ContinueBlock))]:
-            label = "return_entry" if isinstance(block, ReturnBlock) else "jump_entry"
-            entry = region.add_state_before(block, label, is_start_block=block is region.start_block)
-            entries.append((region, entry))
-    return entries
-
-
-def link_early_returns(IR: OffloadingIRNode) -> None:
-    """Tie each state leading into a return to the level's end, whose copy-backs the return must run first."""
-    entries: list[OffloadingIRNode] = []
-
-    def collect(node: OffloadingIRNode) -> None:
-        if (
-            node.type == OffloadingIRNode.STATE
-            and isinstance(node.block, SDFGState)
-            and any(isinstance(edge.dst, ReturnBlock) for edge in node.block.parent_graph.out_edges(node.block))
-        ):
-            entries.append(node)
-
-    traverse_IR(IR, collect)
-    for node in entries:
-        if IR.close not in node.next:
-            node.append_node(required(IR.close))
-
 
 #: Connectors the Python frontend wires to ``__pystate`` around a callback, to block reordering.
 PYSTATE_CONNECTORS = frozenset({"__istate", "__ostate"})
@@ -202,42 +124,6 @@ def is_length1_array(data_name: str, sdfg: SDFG):
     assert data_name in sdfg.arrays
     desc = sdfg.arrays[data_name]
     return isinstance(desc, data.Array) and len(desc.shape) == 1 and desc.shape[0] == 1
-
-
-def traverse_IR(IR: OffloadingIRNode, method):
-    # ITERATIVE for the same reason :meth:`OffloadingIRNode.get_all_tails` is: the IR chain is as
-    # long as the program has blocks, and a recursive pre-order walk overran Python's stack on the
-    # first application-sized graph. The explicit stack keeps the recursion's own order -- children
-    # pushed REVERSED so they pop in ``node.next`` order -- so ``method`` sees the same sequence.
-    visited_set = OrderedSet()
-    stack = [IR]
-    while stack:
-        node = stack.pop()
-        if node in visited_set:
-            continue
-        visited_set.add(node)
-        method(node)
-        stack.extend(reversed(node.next))
-
-
-def traverse_same_level(IR: OffloadingIRNode, method, start: list[OffloadingIRNode] | None = None):  # DFS
-    """Apply ``method`` to the nodes of ``IR``'s section, from ``start`` (default: all of ``IR``'s successors)."""
-    queue = list(IR.next if start is None else start)
-    while queue:
-        curr = queue.pop()
-        if curr.type == OffloadingIRNode.STATE or curr.type == OffloadingIRNode.EDGE:  # data node
-            method(curr)
-            queue += curr.next
-
-        elif curr.is_open_node():
-            method(curr)
-            queue += required(curr.close).next
-
-        elif curr.type == OffloadingIRNode.CLOSE:
-            break
-
-        else:
-            raise ValueError(f"unhandled IR node type {OffloadingIRNode.get_type_as_str(curr.type)}")
 
 
 def has_GPU_schedule(node):
