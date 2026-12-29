@@ -155,6 +155,11 @@ What still differs from Python
   shape on every path, for example because one path returns None or the size is only known while the program runs
   (``return b[b > 0]``), it returns a Python object, which needs a callback. A number is then a Python number. In a
   tuple, this applies to each element separately.
+- If the program has a type hint for its return value, every value must fit it. Numbers are only converted if they keep
+  their value, except for the precision of floating-point numbers. Otherwise, there is a ``DaceUsageError`` when the
+  program is parsed, or a ``TypeError`` when it runs. Python ignores such hints.
+- Functions that a program calls may keep the arrays that they receive. DaCe assumes this if it does not know better, which
+  can move entire loops to Python (see :ref:`kept-arrays`).
 - Arrays in a returned Python object are copies if they use memory of the program. Arrays in the attributes of an object
   are not copied, so that they must not be used after the program returned.
 - Indices in tasklets that are written in C++ are not changed: ``v[-1]`` is the element before the memory that ``v``

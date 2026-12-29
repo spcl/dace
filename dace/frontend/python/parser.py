@@ -17,8 +17,8 @@ import sympy
 
 from dace import data, dtypes, hooks, symbolic
 from dace.config import Config
-from dace.data import Data, create_datadescriptor
-from dace.frontend.python import astutils, cached_program, newast, parse_session, preprocessing
+from dace.data import Array, Data, create_datadescriptor
+from dace.frontend.python import astutils, cached_program, newast, parse_session, preprocessing, return_hints
 from dace.frontend.python import common as pycommon
 from dace.frontend.python.call_analysis import ReboundValue
 from dace.sdfg import SDFG
@@ -278,6 +278,8 @@ class DaceProgram(pycommon.SDFGConvertible):
         #: The locations of statements that became callbacks because of an error after lowering, with the error. None
         #: unless the program is being parsed (see :meth:`_retry_with_callbacks`).
         self._interpreted: dict[tuple[Any, ...], Exception] | None = None
+        #: The calls that may keep an array for which there was already a warning, while :attr:`_interpreted` is not None
+        self._reported_kept_arrays: set[Any] | None = None
         self._statement_locations: set[tuple[Any, ...]] = set()  #: The statements of the last parsed schedule tree
         #: Parameters that the program modifies (see :meth:`_modified_lists`), or None if this is not known yet
         self._modified_parameters: set[str] | None = None
@@ -439,8 +441,34 @@ class DaceProgram(pycommon.SDFGConvertible):
         return True
 
     def _call_in_python(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
-        """Runs the original function in the Python interpreter."""
-        return preprocessing.python_function(self)(*args, **kwargs)
+        """
+        Runs the original function in the Python interpreter.
+
+        :raises TypeError: If the result does not fit the return type hint.
+        """
+        hint, function = self.return_hint(), preprocessing.python_function(self)
+        if hint is None or not isinstance(function, return_hints.CheckedFunction):
+            return function(*args, **kwargs)
+        return function.with_sizes(self._sizes_of_arguments(args, kwargs))(*args, **kwargs)
+
+    def return_hint(self) -> return_hints.ReturnHint | None:
+        """The type hint of the result, or None if there is none that defines a type that DaCe knows."""
+        if self.ignore_type_hints or not Config.get_bool("frontend", "use_nextgen"):
+            return None
+        hint = self._evaluate_annotation(self.signature.return_annotation)
+        return None if _is_empty(hint) else return_hints.ReturnHint.create(hint, self.name)
+
+    def _sizes_of_arguments(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, int]:
+        """The values of the symbols that are the size of an argument in its type hint."""
+        result: dict[str, int] = {}
+        for name, argument in (*zip(self.argnames, args), *kwargs.items()):
+            parameter = self.signature.parameters.get(name)
+            hint = self._evaluate_annotation(parameter.annotation) if parameter is not None else None
+            if isinstance(hint, Array) and len(getattr(argument, "shape", ())) == len(hint.shape):
+                for size, value in zip(hint.shape, argument.shape):
+                    if isinstance(size, symbolic.symbol):
+                        result.setdefault(size.name, value)
+        return result
 
     def _failure_key(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> cached_program.ProgramCacheKey | None:
         """Identifies calls for which compiling the program fails in the same way, or None if this is not known."""
@@ -454,6 +482,12 @@ class DaceProgram(pycommon.SDFGConvertible):
         if self._has_warned_about_fallback:
             return
         self._has_warned_about_fallback = True
+        from dace.frontend.python.nextgen.lowering.mechanisms.kept_arrays import responsible_error  # Avoid import loop
+
+        kept = responsible_error(reason)
+        for each in kept.kept if kept is not None else ():
+            consequence = f"the whole program runs in the Python interpreter, because {kept.detail}"
+            warnings.warn(each.message([consequence]), pycommon.KeptArrayWarning, stacklevel=3)
         code = self.f.__code__
         warnings.warn(
             f'Performance warning: The program "{self.name}" cannot be compiled, so the Python interpreter runs the '
@@ -890,8 +924,8 @@ class DaceProgram(pycommon.SDFGConvertible):
         if failure_key is None or failure_key not in self._failures:
             try:
                 return self._call_compiled(args, dict(kwargs), attempt)
-            except pycommon.DaceUsageError:
-                raise  # The user has to correct the program
+            except (pycommon.DaceUsageError, Warning):
+                raise  # The user has to correct the program, or turned a warning into an error
             except Exception as reason:
                 if not attempt.is_repeatable:
                     raise
@@ -974,11 +1008,14 @@ class DaceProgram(pycommon.SDFGConvertible):
         from dace.frontend.python.nextgen import late_failures  # Imports this module
 
         self._interpreted = {}
+        self._reported_kept_arrays = set()
         try:
             while True:
                 try:
                     return function()
                 except Exception as error:
+                    if isinstance(error, Warning):  # The user turned a warning into an error
+                        raise
                     if has_started() or len(self._interpreted) >= late_failures.MAXIMUM_RETRIES:
                         raise
                     location = late_failures.responsible_statement(error, self._statement_locations)
@@ -986,7 +1023,7 @@ class DaceProgram(pycommon.SDFGConvertible):
                         raise
                     self._interpreted[location] = error
         finally:
-            self._interpreted = None
+            self._interpreted = self._reported_kept_arrays = None
 
     def _parse_and_run(
         self,
@@ -1354,8 +1391,12 @@ class DaceProgram(pycommon.SDFGConvertible):
         # Set __return* arrays from return type annotations
         rettype = self._evaluate_annotation(self.signature.return_annotation)
         if not self.ignore_type_hints and not _is_empty(rettype):
-            if isinstance(rettype, tuple):
-                for i, subrettype in enumerate(rettype):
+            is_nextgen = Config.get_bool("frontend", "use_nextgen")
+            elements = return_hints.tuple_elements(rettype) if is_nextgen else rettype
+            if is_nextgen and (rettype is None or rettype is type(None)):
+                pass
+            elif isinstance(elements, tuple):
+                for i, subrettype in enumerate(elements):
                     types[f"__return_{i}"] = create_datadescriptor(subrettype)
             else:
                 types["__return"] = create_datadescriptor(rettype)
@@ -1618,6 +1659,8 @@ class DaceProgram(pycommon.SDFGConvertible):
             debug=debug,
             no_callbacks=self.no_callbacks,
             interpreted=self._interpreted,
+            reported=self._reported_kept_arrays,
+            return_hint=self.return_hint(),
         )
 
     def _generate_pdp(

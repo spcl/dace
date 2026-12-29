@@ -607,7 +607,7 @@ class _ListFlow:
         from dace.frontend.python.interface import is_readonly  # Avoid import loop
 
         everything = _Value(everything.everything(), everything.everything())
-        if is_readonly(callee):
+        if is_readonly(callee) or hasattr(node, "is_readonly"):
             return everything
         function, is_bound = _python_function(callee)
         effect = self.analysis.effect_of(function)

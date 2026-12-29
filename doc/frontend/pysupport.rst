@@ -261,6 +261,12 @@ Supported for names
 Supported. Arrays and numbers with the same type and shape on every path are returned without a callback. Any other
 value, including None on some paths, is returned as a Python object, which needs a callback.
 
+If the function has a return type hint, such as ``-> dace.float64[20]`` or ``-> float``, a ``return`` statement whose value
+has another shape or type is an error, also in functions that other programs call. Integers are converted to
+floating-point numbers, but not the other way around. If the shape or type is only known while the program runs, a
+callback checks the value and raises a ``TypeError``. Reaching the end of the function without a ``return`` statement is
+an error as well.
+
 7.7 The yield statement
 ^^^^^^^^^^^^^^^^^^^^^^^
 

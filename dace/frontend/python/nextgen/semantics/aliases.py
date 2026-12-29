@@ -62,8 +62,10 @@ class AliasRegistry(Observed):
         #: Containers whose memory Python code keeps. A loop cannot create such an array in each iteration
         self.escaped: set[str] = set()
         #: Containers that callbacks received, whose memory the called functions may keep without the frontend knowing. A
-        #: name must not overwrite them, but this is no reason to run a loop in Python
+        #: name must not overwrite them, and a loop cannot create such an array in each iteration either
         self.received: set[str] = set()
+        #: The calls that may keep the memory of each of these containers (``mechanisms.kept_arrays.KeptArray``)
+        self.receivers: dict[str, tuple[Any, ...]] = {}
         #: Containers that a name must not overwrite, since an iteration of a loop needs their previous value
         self.pinned: set[str] = set()
         #: The assignments that overwrote an array, in the order of lowering
@@ -102,13 +104,29 @@ class AliasRegistry(Observed):
         self._sources.update(sources)
         self.distinct = {pair for pair in self.distinct if reference not in pair}
 
-    def record_escape(self, container: str) -> None:
-        """Records that Python code may keep an object with the memory of a container, for example in a list."""
-        self.escaped |= self.roots(container) - {UNKNOWN}
+    def record_escape(self, container: str, receiver: Any = None) -> None:
+        """
+        Records that Python code may keep an object with the memory of a container, for example in a list.
 
-    def record_received(self, container: str) -> None:
-        """Records that a function in Python received the memory of a container and may keep it."""
+        :param receiver: Describes the code, for warnings.
+        """
+        self.escaped |= self.roots(container) - {UNKNOWN}
+        self._record_receiver(container, receiver)
+
+    def record_received(self, container: str, receiver: Any = None) -> None:
+        """
+        Records that a function in Python received the memory of a container and may keep it.
+
+        :param receiver: Describes the call, for warnings.
+        """
         self.received |= self.roots(container) - {UNKNOWN}
+        self._record_receiver(container, receiver)
+
+    def _record_receiver(self, container: str, receiver: Any) -> None:
+        for root in self.roots(container) - {UNKNOWN} if receiver is not None else ():
+            known = self.receivers.get(root, ())
+            if receiver not in known:
+                self.receivers[root] = (*known, receiver)
 
     def record_distinct(self, references: Iterable[str]) -> None:
         """Records that references refer to different memory until one of them is set."""

@@ -16,7 +16,8 @@ remembered, and created before the first try if a surrounding loop is lowered ag
 
 An iteration can also use memory of the previous one through other names (``b = a[1:3]`` after ``a = a + 1``). The loop
 is lowered again if this shows that an assignment must not overwrite an array, or that a reference can refer to another
-one. It becomes a callback if every iteration would have to create a new array.
+one. It becomes a callback if every iteration would have to create a new array, also because a function in Python may keep
+the one of the previous iteration (see :mod:`.kept_arrays`).
 """
 
 import ast
@@ -30,6 +31,7 @@ from typing import Any
 from dace import data, dtypes
 from dace.config import Config
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
+from dace.frontend.python.nextgen.lowering.mechanisms.kept_arrays import KeptArrayError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics.aliases import UNKNOWN, AliasRegistry
 from dace.frontend.python.nextgen.semantics.context import Binding, BindingSnapshot, ProgramContext
@@ -204,14 +206,19 @@ def lower_loop(
                     _check_references(transaction.emitted, before, statement, state)
                     _write_back(names, before, exits, statement, state)
                     _check_views(existing, owned_names, statement, state)
+                    _check_kept_arrays(existing, first_reuse, transaction.emitted, statement, state)
                     aliases.distinct = at_start  # Zero or more exchanges lead to different arrays again
                     return
                 distinct = distinct - changed_references
             only_exchanges = _only_exchanges(missing, before, exits, state)
             # Callbacks in the loop will receive the copies, and only those before it could keep the original arrays
             aliases.received = set(known_received)
-            _check_initial_copies(missing, before, transaction.emitted, exits, statement, state)
+            copied = _check_initial_copies(missing, before, transaction.emitted, exits, statement, state)
             transaction.rollback()
+        for receiver in copied:
+            state.emitter.report_kept(
+                receiver, f'"{receiver.array}" is copied before the loop at line {getattr(original, "lineno", 0)}'
+            )
         learned.record(aliases)
         containers.update(missing)
         for name in missing:
@@ -319,8 +326,13 @@ def _changed_aliases(
 
     escaped = aliases.escaped - known_escaped
     if not escaped <= existing:
-        raise state.context.unsupported(
-            "Each iteration of a loop stores a new array in a Python object", statement, "loop-stability"
+        raise KeptArrayError(
+            "Each iteration of a loop stores a new array in a Python object",
+            state.context.filename,
+            statement,
+            "loop-stability",
+            [each for name in sorted(escaped - existing) for each in aliases.receivers.get(name, ())],
+            "each iteration stores a new array in a Python object",
         )
     # Only assignments that ran before the array was stored are wrong, as later ones do not overwrite it
     learned.escaped |= escaped & {reuse.container for reuse in aliases.reuses[first_reuse:]}
@@ -600,6 +612,42 @@ def _check_views(existing: set[str], owned_names: set[str], statement: ast.stmt,
             container = view.data
 
 
+def _check_kept_arrays(
+    existing: set[str], first_reuse: int, loop: list[tn.ScheduleTreeNode], statement: ast.stmt, state: LoweringState
+) -> None:
+    """
+    Checks that no function in Python may keep an array whose memory the next iteration uses for another value.
+
+    :param existing: The containers before the loop.
+    :param first_reuse: The position of the first entry of ``AliasRegistry.reuses`` that belongs to the loop.
+    :param loop: The nodes of the loop.
+    :raises KeptArrayError: If a function may keep such an array.
+    """
+    aliases, containers = state.context.aliases, state.context.containers
+    if not any(isinstance(node, tn.LoopScope) for node in loop):  # Each iteration of a map has its own arrays
+        return
+    overwritten = {reuse.container for reuse in aliases.reuses[first_reuse:]}
+    variables = {
+        node.loop.loop_variable for root in loop for node in root.preorder_traversal() if isinstance(node, tn.LoopScope)
+    }
+    for name in sorted(aliases.received):
+        if name in state.emitter.created_in or (name in existing and name not in overwritten):
+            continue
+        # The program allocates an array in each iteration if its size depends on the variable of the loop
+        if name in containers and variables & {str(symbol) for symbol in containers[name].free_symbols}:
+            continue
+        receivers = aliases.receivers.get(name, ())
+        array = receivers[0].array if receivers else name
+        raise KeptArrayError(
+            f'Python may keep the array "{array}", for which each iteration of a loop needs new memory',
+            state.context.filename,
+            statement,
+            "loop-stability",
+            receivers,
+            f'each iteration creates a new array for "{array}", and Python may still use the previous one',
+        )
+
+
 def _check_initial_copies(
     missing: dict[str, data.Data],
     before: BindingSnapshot,
@@ -607,16 +655,23 @@ def _check_initial_copies(
     exits: list[LoopExit],
     statement: ast.stmt,
     state: LoweringState,
-) -> None:
+) -> list[Any]:
     """
     Runs :func:`_check_initial_copy` for all names that get a new array before a loop. This needs the relations between
     the containers of the loop, so the loop has to be discarded afterwards.
+
+    :return: The calls that may keep an array, if this is the only reason why the loop needs a copy of it.
     """
     state.context.restore(before)
+    receivers: list[Any] = []
+    flow = name_flow(statement)
     for name, descriptor in missing.items():
         if type(descriptor) is data.Array and name in before.bindings:
             _check_initial_copy(name, loop, exits, statement, state)
+            if state.context.bindings[name].container is not None:
+                receivers += state.context.receivers_capturing(name, flow.reads | flow.modified)
             del state.context.bindings[name]  # The name will refer to a copy, so the next ones can ignore it
+    return receivers
 
 
 def _check_initial_copy(
@@ -642,10 +697,10 @@ def _check_initial_copy(
     live = live_in_next_iteration(statement)
     is_read = live is None or name in live
 
-    def written(node: tn.ScheduleTreeNode) -> set[str]:
+    def written(node: tn.ScheduleTreeNode, include_kept: bool = True) -> set[str]:
         nodes = [each for each in node.preorder_traversal() if not isinstance(each, tn.ScheduleTreeScope)]
         result = {memlet.data for each in nodes for memlet in each.output_memlets(state.emitter.root)}
-        if is_read and any(isinstance(each, tn.PythonCallbackNode) and each.modifies_arrays for each in nodes):
+        if include_kept and is_read and any(isinstance(each, tn.PythonCallbackNode) and each.modifies_arrays for each in nodes):
             result |= kept
         return result
 
@@ -653,9 +708,22 @@ def _check_initial_copy(
         for node in scope.children:
             names = written(node)
             if any(not roots.isdisjoint(aliases.roots(each)) for each in names):
-                raise context.unsupported(
-                    f'A loop modifies the array of "{name}" and assigns another one to it', statement, "loop-stability"
-                )
+                if not any(not roots.isdisjoint(aliases.roots(each)) for each in written(node, False)):
+                    receivers = [each for root in sorted(roots) for each in aliases.receivers.get(root, ())]
+                    raise KeptArrayError(
+                        f'A function may keep the array of "{name}" and modify it in a loop',
+                        context.filename,
+                        statement,
+                        "loop-stability",
+                        receivers,
+                        f'a function in it may modify the kept array while the loop assigns new values to "{name}"',
+                    )
+                message = f'A loop modifies the array of "{name}" and assigns another one to it'
+                receivers = context.receivers_capturing(name, flow.reads | flow.modified)
+                if receivers:  # Otherwise, nothing would notice that the loop uses a copy
+                    detail = f'Python may still use "{name}", which the loop modifies before it assigns a new array to it'
+                    raise KeptArrayError(message, context.filename, statement, "loop-stability", receivers, detail)
+                raise context.unsupported(message, statement, "loop-stability")
             if not assigned.isdisjoint(names) and not isinstance(
                 node, tn.LoopScope | tn.IfScope | tn.ElifScope | tn.ElseScope
             ):

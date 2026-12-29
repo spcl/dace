@@ -304,8 +304,9 @@ def test_changing_size_in_loop():
     compare(program, np.arange(1000.0), 3)
 
 
-@pytest.mark.xfail(strict=True, reason="The program uses the same memory in each iteration (not decided yet)")
 def test_same_size_in_loop():
+    """The loop runs in Python, as the program would use the same memory in each iteration (see wp14_kept_arrays_test)."""
+
     @dace.program
     def program(A: dace.float64[1000]):
         for i in range(3):

@@ -1,6 +1,7 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 """Python interface for DaCe functions."""
 
+import functools
 import inspect
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator
@@ -552,18 +553,52 @@ def is_always_inline(value: Any) -> bool:
 READONLY_ATTRIBUTE = "__dace_readonly__"
 
 
+class _ReadonlyFunction:
+    """A callable that :func:`readonly` returns for functions that cannot be marked, such as built-in functions."""
+
+    def __init__(self, func: Callable[..., Any]) -> None:
+        functools.update_wrapper(self, func, updated=())
+        setattr(self, READONLY_ATTRIBUTE, True)
+
+    def __call__(self, *args, **kwargs):
+        return self.__wrapped__(*args, **kwargs)
+
+    def __repr__(self) -> str:
+        return f"dace.readonly({self.__wrapped__!r})"
+
+
 def readonly(func: F) -> F:
     """
-    Marks a callable as not modifying its arguments.
+    Declares that a callable only uses its arguments while it runs: it neither modifies them, nor keeps a reference to
+    them after it returned.
 
-    A ``@dace.program`` runs functions that it cannot parse in the Python interpreter, and assumes that they modify the
-    contents of every array they receive. The computations before and after such a call can only be optimized together if
-    the function is known not to do that.
+    A ``@dace.program`` runs functions that it cannot parse in the Python interpreter. If nothing is known about such a
+    function, the program assumes that
+
+    - it modifies every array that it receives, so that the computations before and after the call cannot be optimized
+      together, and
+    - it keeps every array that it receives, for example in a global list. The program must then not use the memory of the
+      array for anything else, so a loop that creates the array again in each iteration runs in the interpreter.
+
+    There are three ways to use this function:
+
+    - As a decorator (``@dace.readonly``), or as a function (``dace.readonly(log)``), it marks the callable itself.
+    - ``log = dace.readonly(library.log)`` also supports callables without attributes, such as built-in functions and
+      functions in C. It returns an object that calls them.
+    - ``dace.readonly(log)(x)`` in a ``@dace.program`` only applies to this call. The compiled program does not mark
+      ``log``. If Python runs the program instead, it calls this function, which does.
+
+    The result of the function may refer to an argument (``return array[1:]``), as the program knows where the result is
+    used. DaCe does not check the declaration: if the function does modify an array, the program may use the previous
+    values, and if it does keep one, the contents of the kept array may change later.
 
     :param func: The callable to mark.
-    :return: The same callable.
+    :return: The same callable, or an object that calls it if it does not support attributes.
     """
-    setattr(func, READONLY_ATTRIBUTE, True)
+    try:
+        setattr(func, READONLY_ATTRIBUTE, True)
+    except (AttributeError, TypeError):
+        return _ReadonlyFunction(func)
     return func
 
 

@@ -10,12 +10,14 @@ import ast
 import builtins
 import contextlib
 import copy
+import dataclasses
 import dis
 import functools
 import inspect
 import textwrap
 import types
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 import sympy
@@ -43,7 +45,7 @@ from dace.frontend.python.nextgen.common import (
 )
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
-from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, overlap, streams
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, kept_arrays, overlap, streams
 from dace.frontend.python.nextgen.lowering.registry import (
     LoweringState,
     RecordedCall,
@@ -51,8 +53,16 @@ from dace.frontend.python.nextgen.lowering.registry import (
     lower_statement,
     rule,
 )
-from dace.frontend.python.nextgen.lowering.rules.returns import always_returns, is_none_constant
+from dace.frontend.python.nextgen.lowering.rules.returns import (
+    always_returns,
+    check_return_statements,
+    check_returned,
+    is_none_constant,
+    returns_in,
+)
+from dace.frontend.python.nextgen.provenance import EXPRESSION_SOURCE_ATTRIBUTE
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
+from dace.frontend.python.return_hints import ReturnHint
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.copying import copy_sdfg
 from dace.utils import find_new_name, prod
@@ -222,7 +232,12 @@ def _inline_nested_call(
         )
         return
     callee_body, *arguments = prepared
+    hint = _return_hint(callee, arguments[1], state)
+    with _return_hint_of(callee, hint, state):
+        check_return_statements(callee_body, state)
     unsupported = _unsupported_return_shape(callee_body)
+    if unsupported is None and hint is not None and not hint.is_none and not always_returns(callee_body):
+        unsupported = "missing return statement"
     if unsupported is not None:
         fallback.fallback_to_callback(
             statement,
@@ -243,10 +258,10 @@ def _inline_nested_call(
             category="inline-fallback:early-return",
         )
         return
-    callee_body = _merge_returns(callee_body, _annotated_return_dtype(callee), state)
+    callee_body = _merge_returns(callee_body, _annotated_return_dtype(callee), state, hint)
 
     try:
-        _inline_body(target, callee, callee_body, arguments, statement, state)
+        _inline_body(target, callee, callee_body, arguments, hint, statement, state)
     except DaceUsageError:
         raise
     except (UnsupportedFeatureError, DaceSyntaxError, InvalidProgram) as error:
@@ -286,6 +301,7 @@ def _inline_body(
     callee: Any,
     callee_body: list[ast.stmt],
     arguments: Sequence[Any],
+    hint: ReturnHint | None,
     statement: ast.stmt,
     state: LoweringState,
 ) -> None:
@@ -296,6 +312,7 @@ def _inline_body(
     :param callee: The program.
     :param callee_body: Its canonical body.
     :param arguments: The other results of :func:`_prepare_callee`.
+    :param hint: The type hint of its result.
     :param statement: The statement that contains the call.
     :param state: The active lowering state.
     """
@@ -326,11 +343,15 @@ def _inline_body(
         callee_globals,
         return_prefix,
         _annotated_return_dtype(callee),
+        hint,
         callee_body,
         no_callbacks=callee.name if callee.no_callbacks else None,
     ) as return_names:
         with state.emitter.scope(scope):
             state.lower_body(callee_body)
+        returns = returns_in(callee_body)
+        if hint is not None and returns:
+            check_returned(list(return_names), returns[-1], state)
         _strip_tail_returns(scope)  # The end of the scope has the same effect
         disagree = state.context.return_form.changed
         returned = list(return_names)
@@ -342,6 +363,39 @@ def _inline_body(
             "inline-fallback:return-shape",
         )
     _bind_call_results(target, returned, statement, state)
+
+
+def _return_hint(callee: Any, callee_globals: dict[str, Any], state: LoweringState) -> ReturnHint | None:
+    """
+    The return type hint of an inlined program, which applies in the same way as if the program were called on its own.
+
+    :param callee_globals: The global names of the program, which contain the sizes of the arguments.
+    """
+    hint = callee.return_hint()
+    if hint is None:
+        return None
+    names = {each.name: name for name, each in callee.global_vars.items() if isinstance(each, symbolic.symbol)}
+
+    def size_of(symbol: str) -> Any | None:
+        value = callee_globals.get(names.get(symbol, symbol))
+        if value is None or isinstance(value, symbolic.symbol) and value.name not in state.context.symbols:
+            return None
+        return value
+
+    return hint.with_symbols(size_of)
+
+
+@contextmanager
+def _return_hint_of(callee: Any, hint: ReturnHint | None, state: LoweringState) -> Iterator[None]:
+    """Reports errors about ``return`` statements as in the given program."""
+    context = state.context
+    outer, context.return_hint = context.return_hint, hint
+    context.inline_stack.append(callee.f)
+    try:
+        yield
+    finally:
+        context.inline_stack.pop()
+        context.return_hint = outer
 
 
 def _annotated_return_dtype(callee: Any) -> dtypes.typeclass | None:
@@ -897,6 +951,8 @@ def _replace_returns_in_loops(body: list[ast.stmt], state: LoweringState) -> lis
         stop = ast.If(test=ast.Name(found, ast.Load()), body=[ast.Return(value)], orelse=[])
         for node in (start, stop):
             ast.fix_missing_locations(ast.copy_location(node, statement))
+        if len(returns) == 1:
+            ast.copy_location(stop.body[0], returns[0])
         result += [start, statement, stop]
     return result
 
@@ -926,6 +982,8 @@ class _LoopReturnReplacer(ast.NodeTransformer):
             ast.Assign(targets=[ast.Name(name, ast.Store())], value=element)
             for name, element in zip(self.names, elements)
         ]
+        for assignment in assignments:  # For error messages
+            setattr(assignment.targets[0], EXPRESSION_SOURCE_ATTRIBUTE, assignment.value)
         found = ast.Assign(targets=[ast.Name(self.found, ast.Store())], value=ast.Constant(True))
         return [
             ast.fix_missing_locations(ast.copy_location(statement, node))
@@ -991,7 +1049,9 @@ def _has_non_tail_return(body: list[ast.stmt]) -> bool:
     return False
 
 
-def _merge_returns(body: list[ast.stmt], dtype: dtypes.typeclass | None, state: LoweringState) -> list[ast.stmt]:
+def _merge_returns(
+    body: list[ast.stmt], dtype: dtypes.typeclass | None, state: LoweringState, hint: ReturnHint | None = None
+) -> list[ast.stmt]:
     """
     Replaces several ``return`` statements by assignments to the same names, and one ``return`` statement for them. The
     result is then merged like any other name that branches assign, so that it can be the same array as in Python.
@@ -1000,6 +1060,7 @@ def _merge_returns(body: list[ast.stmt], dtype: dtypes.typeclass | None, state: 
         changed in place.
     :param dtype: The element type in the return type annotation, if any.
     :param state: The lowering state.
+    :param hint: The return type annotation. The assignments check that the values fit, also of a single ``return``.
     :return: The new body.
     """
     returns: list[tuple[list[ast.stmt], ast.Return]] = []
@@ -1012,18 +1073,23 @@ def _merge_returns(body: list[ast.stmt], dtype: dtypes.typeclass | None, state: 
             find(getattr(statement, "orelse", []))
 
     find(body)
-    if len(returns) < 2:
-        return body
     values = [statement.value for _, statement in returns]
+    is_checked = hint is not None and not hint.is_none
+    if is_checked and hint.is_tuple:  # The number of other values is checked afterwards
+        is_checked = all(isinstance(value, ast.Tuple) for value in values)
+    if len(returns) < (1 if is_checked else 2):
+        return body
     is_tuple = all(isinstance(value, (ast.Tuple, ast.List)) for value in values)
     is_tuple = is_tuple and len({len(value.elts) for value in values}) == 1
     names = [state.context.fresh_name("__result") for _ in (values[0].elts if is_tuple else values[:1])]
     for statements, statement in returns:
         assignments = []
-        for name, value in zip(names, statement.value.elts if is_tuple else [statement.value]):
+        for i, (name, value) in enumerate(zip(names, statement.value.elts if is_tuple else [statement.value])):
             assignment = ast.Assign(targets=[ast.Name(name, ast.Store())], value=value)
             assignment.is_result = True
-            if dtype is not None and not isinstance(value, (ast.Name, ast.Subscript, ast.Attribute)):
+            if is_checked:
+                assignment.declared_result, assignment.returned = i, statement
+            elif dtype is not None and not isinstance(value, (ast.Name, ast.Subscript, ast.Attribute)):
                 assignment.annotation = ast.Constant(dtype)
             assignments.append(ast.fix_missing_locations(ast.copy_location(assignment, statement)))
         statements[-1:] = assignments
@@ -1277,6 +1343,32 @@ def _reject_callbacks_of_sdfg(sdfg: Any, statement: ast.stmt, state: LoweringSta
         )
 
 
+def _record_kept_arrays(
+    call: ast.Call, sdfg: Any, arguments: dict[str, str], statement: ast.stmt, state: LoweringState
+) -> None:
+    """Records the arrays that functions in the callbacks of a called SDFG may keep."""
+    from dace.frontend.python.nextgen.lowering.rules.callbacks import record_received  # Avoid import loop
+
+    if not Config.get_bool("frontend", "callbacks_may_keep_arrays"):
+        return
+    received, internal = kept_arrays.kept_by_nested_sdfg(sdfg)
+    context = state.context
+    for argument, function in received.items():
+        container = arguments.get(argument)
+        if not isinstance(context.containers.get(container), data.Array):
+            continue
+        name = next((name for name, each in context.bindings.items() if each.container == container), container)
+        receiver = kept_arrays.describe(name, [call], statement, state)
+        receiver = dataclasses.replace(receiver, function=function, caller=receiver.function)
+        record_received(container, receiver, state)
+    if internal is not None:  # Calls in different iterations of a loop use the same memory
+        receiver = kept_arrays.describe("a local array", [call], statement, state)
+        receiver = dataclasses.replace(receiver, function=internal, caller=receiver.function)
+        key = context.fresh_name(f"__kept_in_{sdfg.name}")
+        state.emitter.nested_kept.append(key)
+        context.aliases.record_received(key, receiver)
+
+
 def _lower_sdfg_call(
     target: ast.expr | None,
     call: ast.Call,
@@ -1327,4 +1419,5 @@ def _lower_sdfg_call(
             owns_sdfg=owns_sdfg,
         )
     )
+    _record_kept_arrays(call, sdfg, arguments, statement, state)
     _bind_call_results(target, return_targets, statement, state)

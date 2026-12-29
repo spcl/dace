@@ -58,6 +58,13 @@ class CallbackNotAllowedError(DaceUsageError):
         super().__init__(None, None, message)
 
 
+class KeptArrayWarning(UserWarning):
+    """
+    Reports what it costs that Python functions may keep a reference to an array that DaCe manages, for example that an
+    entire loop runs in the Python interpreter. The message contains the ways to avoid it.
+    """
+
+
 class InvalidProgram(Exception):
     """
     Marker base for failures no other lowering path could avoid: the program is

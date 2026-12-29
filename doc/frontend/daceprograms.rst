@@ -70,20 +70,62 @@ the code that runs in Python, the reason, and what you can do to compile it. The
 * ``frontend.conservative_callbacks``: Assumes that every callback may read and write all arguments and global arrays,
   and all arrays that any callback received or returned (enabled by default). If it is disabled, a callback only accesses
   the arrays that it uses, which allows more optimizations. Only disable this if your functions do not keep references to
-  arrays, and if you do not use the arrays after an exception. Note that a program reuses the memory of a local array if
-  a loop assigns its variable again.
+  arrays, and if you do not use the arrays after an exception.
+* ``frontend.callbacks_may_keep_arrays``: Assumes that functions keep references to the arrays that they receive (enabled
+  by default), see :ref:`kept-arrays`.
 
-A function that does not modify its arguments can be marked with ``@dace.readonly``, which allows more optimizations
-around the callback. Without this decorator, only built-in functions, functions of ``math``, and most functions of NumPy
-are known not to modify their arguments.
+A function that neither modifies nor keeps its arguments can be marked with ``@dace.readonly``, which allows more
+optimizations around the callback. Without this decorator, this is only known of built-in functions, functions of
+``math``, and most functions of NumPy.
 
-The arrays that a function receives share the memory of the program. A function can keep them: the program then frees a
-local array only when no Python object uses it anymore (except on GPUs). If a function raises an exception, the program
-ends at this point.
+If a function raises an exception, the program ends at this point.
 
 The return type hint of the function (``-> float``) or an annotation with a DaCe type (``x: dace.float64 = f()``) defines
 the type of a result, so that computations with it are compiled. If the value does not fit, the program raises a
 ``TypeError``. Annotations of variables with other types, such as ``int``, are ignored as in Python.
+
+.. _kept-arrays:
+
+Arrays that Python keeps
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+The arrays that a function in a callback receives share the memory of the program. The function can keep them, for example
+in a global list, and use them later. DaCe assumes this of every function about which it knows nothing, so that kept
+arrays have the same contents as in Python:
+
+- The program frees a local array only when no Python object uses it anymore (except on GPUs).
+- A new value of the same variable uses other memory, and changes of the array in place are always computed, even if the
+  program does not use them.
+- **A loop that creates the array again in each iteration runs entirely in the Python interpreter**, because the compiled
+  loop would use the same memory every time.
+
+This can be slow, so each of these cases causes a ``KeptArrayWarning`` (in ``dace.frontend.python.common``), which names
+the function, the array, and the consequences:
+
+.. code-block:: python
+
+    @dace.program
+    def simulate(x: dace.float64[20], steps: dace.int64):
+        for i in range(steps):
+            y = x * i
+            log(y)  # The function may keep ``y``, so the loop runs in Python
+
+If the function neither modifies nor keeps its arguments, there are three ways to declare this, in this order of
+preference:
+
+1. Place the decorator ``@dace.readonly`` on the function.
+2. If you cannot change the function, declare it where the program calls it: ``dace.readonly(log)(y)``. This only applies
+   to this call. ``log = dace.readonly(library.log)`` outside of the program applies to all calls, and supports built-in
+   functions as well.
+3. Set the configuration entry ``frontend.callbacks_may_keep_arrays`` to ``False``, which applies to all functions.
+
+DaCe does not check these declarations. If a function does keep an array, its contents may change later. Arrays that the
+program itself stores in Python lists or other objects are not affected by them.
+
+.. _no-callbacks:
+
+Programs without callbacks
+^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 To ensure that a program never uses the Python interpreter, create it with ``no_callbacks=True``. Everything that would
 become a callback then raises a ``CallbackNotAllowedError`` during parsing, which lists the code and the reasons:

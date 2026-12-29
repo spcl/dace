@@ -47,11 +47,6 @@ def missing_return(a, n: dace.int64):
         return a * 2
 
 
-def missing_return_with_hint(a, n: dace.int64) -> dace.float64:
-    if n > 3:
-        return a[0]
-
-
 def missing_return_after_loop(a, n: dace.int64):
     for i in range(5):
         if a[i] > n:
@@ -180,14 +175,6 @@ def return_in_try_with_hint(a, n: dace.int64) -> dace.float64:
     return 0.0
 
 
-def return_only_in_try_with_hint(a, n: dace.int64) -> dace.float64:
-    try:
-        if n > 3:
-            return a[0] * 2.0
-    finally:
-        pass
-
-
 def return_in_every_part_of_try(a, n: dace.int64):
     try:
         return int(a[0]) // int(n - 7), n
@@ -292,7 +279,6 @@ FUNCTIONS = [
     none_or_array,
     bare_return,
     missing_return,
-    missing_return_with_hint,
     missing_return_after_loop,
     none_variable,
     always_none,
@@ -314,7 +300,6 @@ FUNCTIONS = [
     slice_of_local_array,
     return_in_try,
     return_in_try_with_hint,
-    return_only_in_try_with_hint,
     return_in_every_part_of_try,
     break_or_return_in_try,
     return_in_with,

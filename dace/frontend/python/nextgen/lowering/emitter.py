@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from dace import dtypes, subsets, symbolic
-from dace.frontend.python.common import CallbackNotAllowedError
+from dace.frontend.python.common import CallbackNotAllowedError, KeptArrayWarning
 from dace.frontend.python.nextgen.common import TreeVerificationError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.semantics.aliases import AliasRegistry
 from dace.frontend.python.nextgen.semantics.revisions import Observed, Revision, observed
@@ -108,6 +108,10 @@ class TreeEmitter(Observed):
         #: The location of the current statement, which nodes and messages refer to
         self.location: dtypes.DebugInfo | None = None
         self._warnings: list[str] = []
+        #: Calls that may keep an array of the program, and one consequence each (see :meth:`report_kept`)
+        self._kept: list[tuple[Any, str]] = []
+        #: Keys of ``AliasRegistry.received`` that stand for arrays of called SDFGs
+        self.nested_kept: list[str] = []
         self._rejected_callbacks: list[str] = []
 
     @property
@@ -191,6 +195,8 @@ class TreeEmitter(Observed):
             if isinstance(scope_node, tn.DataflowScope):
                 for name in itertools.takewhile(lambda name: name != last_container, reversed(self.root.containers)):
                     self.created_in.setdefault(name, scope_node)
+                for name in self.nested_kept:
+                    self.created_in.setdefault(name, scope_node)
 
     @contextmanager
     def continued_scope(self, scope_node: tn.ScheduleTreeScope) -> Iterator[None]:
@@ -261,10 +267,42 @@ class TreeEmitter(Observed):
         """Adds a warning about the emitted code, which is shown at the end unless the code is discarded."""
         self._warnings.append(message)
 
-    def show_warnings(self) -> None:
-        """Shows each warning once."""
+    def report_kept(self, kept: Any, consequence: str) -> None:
+        """
+        Adds a consequence of a call that may keep an array of the program, which is reported at the end unless the code
+        is discarded. There is one warning for each call and array, with all consequences.
+
+        :param kept: The call and the array (``mechanisms.kept_arrays.KeptArray``).
+        :param consequence: What the program does differently.
+        """
+        self._kept.append((kept, consequence))
+
+    @property
+    def kept_reports(self) -> int:
+        """The number of consequences that :meth:`report_kept` added."""
+        return len(self._kept)
+
+    def discard_kept_reports(self, count: int) -> None:
+        """Removes all but the first consequences, because the code that has them could not be created."""
+        del self._kept[count:]
+
+    def show_warnings(self, reported: set[Any] | None = None) -> None:
+        """
+        Shows each warning once.
+
+        :param reported: The calls (``KeptArray``) that were already reported when the program was converted before, if
+            it is converted again after a late failure. New ones are added.
+        """
         for message in dict.fromkeys(self._warnings):
             warnings.warn(message)
+        consequences: dict[Any, list[str]] = {}
+        for kept, consequence in self._kept:
+            consequences.setdefault(kept, []).append(consequence)
+        for kept, each in consequences.items():
+            if reported is None or kept not in reported:
+                warnings.warn(kept.message(each), KeptArrayWarning)
+                if reported is not None:  # Not if the user turned the warning into an error
+                    reported.add(kept)
 
     def reject_callback(self, program: str, description: str) -> None:
         """

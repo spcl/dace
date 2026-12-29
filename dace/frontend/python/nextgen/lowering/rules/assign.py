@@ -59,6 +59,11 @@ def _aliasing_required(statement: ast.stmt) -> bool:
 
 @rule(ast.Assign)
 def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
+    if hasattr(statement, "declared_result"):
+        from dace.frontend.python.nextgen.lowering.rules.returns import lower_declared_result  # Avoid import loop
+
+        lower_declared_result(statement, state)
+        return
     if cpa.is_unpacking(statement):
         _lower_unpacking(statement, state)
         return
@@ -1051,6 +1056,9 @@ def _can_overwrite(name: str, statement: ast.Assign, state: LoweringState) -> bo
     if _updates_in_place(statement):
         return True
     if state.context.is_captured(name):
+        from dace.frontend.python.nextgen.lowering.rules.callbacks import report_new_array  # Avoid import loop
+
+        report_new_array(name, statement, set(), state)
         return False
     binding = state.context.bindings[name]
     if isinstance(state.context.containers[binding.container], data.Array):
