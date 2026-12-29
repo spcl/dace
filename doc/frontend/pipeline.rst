@@ -80,7 +80,11 @@ The statements that remain are defined by the grammar in ``canonical/cpa.py``, t
 lambda expressions, convert ``match`` statements to branches, and give each intermediate result a name.
 
 Canonicalization accepts every program. A statement that does not fit the grammar becomes an ``OpaqueStmt``, which
-contains the original code. Passes only know the syntax of a program, and must not make assumptions about types.
+contains the original code. Passes only know the syntax of a program, and must not make assumptions about types. For
+example, ``a, b = x`` is canonical, and lowering reads two elements if ``x`` is an array or a tuple.
+
+A pass must not repeat, drop, or reorder expressions that may have effects, such as function calls. ``canonical/effects.py``
+decides which expressions these are, and which ones read values that such an expression could change.
 
 Semantics
 ---------

@@ -10,9 +10,10 @@ of the program are resolved: names that the generator defines, and global names 
 import ast
 import inspect
 import types
+from collections.abc import Collection
 from typing import Any
 
-from dace.frontend.python import astutils
+from dace.frontend.python import astutils, iterators
 from dace.frontend.python.nextgen.canonical.cpa import exits_loop
 
 #: Statements that an inlined generator can contain
@@ -40,21 +41,25 @@ _MAX_YIELDS = 4
 class GeneratorInliner(ast.NodeTransformer):
     """Replaces loops over generators by the code of the generator."""
 
-    def __init__(self, global_vars: dict[str, Any], modules: dict[str, str]):
+    def __init__(self, global_vars: dict[str, Any], modules: dict[str, str], argument_names: Collection[str] = ()):
         """
         :param global_vars: The global names of the program. Names that generators use are added to it.
         :param modules: A mapping from the names of modules in the program to their real names, which is extended too.
+        :param argument_names: The parameters of the program whose value is only known when it runs. Others, such as
+                               ``self``, are among the global names.
         """
+        self.argument_names = argument_names
         self.global_vars = global_vars
         self.modules = modules
         self.count = 0
         self.active: list[Any] = []  #: The functions that are currently inlined, which may call themselves
         self.local_names: set[str] = set()
+        self.assigned_names: set[str] = set()
 
     def visit_Module(self, node: ast.Module) -> ast.Module:
         names = [child for child in ast.walk(node) if isinstance(child, ast.Name)]
-        self.local_names = {name.id for name in names if not isinstance(name.ctx, ast.Load)}
-        self.local_names |= {child.arg for child in ast.walk(node) if isinstance(child, ast.arg)}
+        self.assigned_names = {name.id for name in names if not isinstance(name.ctx, ast.Load)}
+        self.local_names = self.assigned_names | {child.arg for child in ast.walk(node) if isinstance(child, ast.arg)}
         return self.generic_visit(node)
 
     def visit_For(self, node: ast.For) -> ast.For | list[ast.stmt]:
@@ -82,7 +87,9 @@ class GeneratorInliner(ast.NodeTransformer):
         names = {name: ast.Name(prefix + name) for name in function.__code__.co_varnames}
         names.update({name: ast.Name(new_name) for name, new_name in global_names.items()})
         body: list[ast.stmt] = []
-        for name, value in bound.arguments.items():
+        # Python evaluates the arguments in the order of the call
+        order = {id(value): index for index, value in enumerate((*arguments[0], *arguments[1].values()))}
+        for name, value in sorted(bound.arguments.items(), key=lambda item: order.get(id(item[1]), -1)):
             if value is not None and value is instance:
                 names[name] = node.iter.func.value if isinstance(node.iter, ast.Call) else node.iter
             else:
@@ -105,10 +112,10 @@ class GeneratorInliner(ast.NodeTransformer):
         keywords: dict[str, Any] = {}
         try:
             if isinstance(node, ast.Call):
-                function = astutils.evalnode(node.func, self.global_vars)
+                function = self._closure_value(node.func)
                 positional, keywords = list(node.args), {keyword.arg: keyword.value for keyword in node.keywords}
             else:
-                value = astutils.evalnode(node, self.global_vars)
+                value = self._closure_value(node)
                 function = types.MethodType(type(value).__iter__, value)
         except Exception:  # Not known before the program runs, or not an iterable object
             return None, None, ([], {})
@@ -117,6 +124,22 @@ class GeneratorInliner(ast.NodeTransformer):
         if isinstance(function, types.MethodType):
             return function.__func__, function.__self__, ([function.__self__, *positional], keywords)
         return function, None, (positional, keywords)
+
+    def _closure_value(self, node: ast.expr) -> Any:
+        """
+        The object that a name or an attribute refers to. Other expressions, such as the call in ``f().items()``, must
+        not be evaluated here, as the program evaluates them when it runs.
+
+        :raises NameError: If the object is only known when the program runs.
+        """
+        root = node
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        value = iterators.closure_value(node, self.global_vars)
+        is_variable = isinstance(root, ast.Name) and root.id in self.assigned_names.union(self.argument_names)
+        if value is iterators.UNRESOLVED or is_variable:
+            raise NameError(ast.unparse(node))
+        return value
 
     def _can_inline(self, function: Any, tree: ast.FunctionDef, loop: ast.For) -> bool:
         """Whether the code of a generator can be lowered, and has the same meaning if it is inlined."""

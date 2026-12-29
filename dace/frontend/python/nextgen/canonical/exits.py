@@ -118,8 +118,6 @@ def _value_types(return_type: ast.expr | None, returns: list[ast.Return], is_tup
 def _statements_of(node: ast.stmt) -> list[ast.stmt]:
     """All statements in a statement, except for the contents of nested functions and classes."""
     result = [node]
-    if isinstance(node, cpa.NamedRegionStmt):
-        return result + [each for child in node.body for each in _statements_of(child)]
     if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.stmt, ast.ExceptHandler, ast.match_case)):
@@ -190,5 +188,5 @@ class _ExitReplacer(ast.NodeTransformer):
     visit_For = visit_While = visit_AsyncFor = _visit_loop
 
     def visit_NamedRegionStmt(self, node: cpa.NamedRegionStmt) -> ast.stmt:
-        node.body = self.replace(node.body)  # Not visible to traversals
+        node.body = self.replace(node.body)
         return node

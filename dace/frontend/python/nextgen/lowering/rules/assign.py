@@ -14,6 +14,7 @@ import builtins
 import copy
 import dataclasses
 import numbers
+from collections.abc import Sequence
 from typing import Any
 
 import numpy
@@ -22,6 +23,8 @@ import sympy
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError, InvalidOperandTypes
+from dace.frontend.python.nextgen.canonical import cpa
+from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import dispatch, fallback, normalize, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import (
@@ -39,11 +42,12 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
     overlap,
     static_values,
 )
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.context import Binding
 from dace.frontend.python.nextgen.semantics.inferred import Inferred, is_none_literal
 from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
+from dace.frontend.python.nextgen.semantics.liveness import live_after
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -55,6 +59,9 @@ def _aliasing_required(statement: ast.stmt) -> bool:
 
 @rule(ast.Assign)
 def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
+    if cpa.is_unpacking(statement):
+        _lower_unpacking(statement, state)
+        return
     statement = copy.copy(statement)  # The body of a loop may be lowered repeatedly
     target = statement.targets[0]
     value = statement.value
@@ -165,6 +172,105 @@ def _create_list(name: str, statement: ast.Assign, state: LoweringState) -> None
     fallback.fallback_to_callback(
         statement, state, "the program modifies the list, which must be a Python object", "interpreter-list"
     )
+
+
+def _lower_unpacking(statement: ast.Assign, state: LoweringState) -> None:
+    """
+    Lowers ``a, b = value``. Arrays and compile-time sequences are read element by element, and the interpreter unpacks
+    all other objects, since iterating over them can differ from reading elements (dictionaries, generators).
+    """
+    targets, value = statement.targets[0].elts, statement.value
+    try:
+        inferred = state.inference.infer(value)
+    except UnsupportedFeatureError as reason:
+        fallback.fallback_to_callback(statement, state, reason)
+        return
+
+    live = live_after(statement)
+
+    def assign(name: str, element: ast.expr, remaining: Sequence[ast.expr] = ()) -> None:
+        assignment = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=element)
+        if live is not None:
+            assignment.live_after = live | name_flow(remaining).reads
+        lower_statement(ast.fix_missing_locations(ast.copy_location(assignment, statement)), state)
+
+    length: Any = None
+    if inferred.kind == "static":
+        elements = [astutils.copy_tree(element) for element in inferred.value.elements]
+        length = len(elements)
+    elif inferred.kind == "constant" and isinstance(inferred.value, (tuple, list)):
+        elements = [ast.Constant(value=element) for element in inferred.value]
+        length = len(elements)
+    elif inferred.is_data and isinstance(inferred.descriptor, data.Array) and not inferred.is_pyobject:
+        length = inferred.descriptor.shape[0]
+        if not cpa.is_dataref(value):
+            name = state.context.fresh_name("__unpack")
+            value = ast.Name(id=name, ctx=ast.Load())
+            assign(name, statement.value, [value])
+        elements = [
+            ast.Subscript(value=astutils.copy_tree(value), slice=ast.Constant(value=index), ctx=ast.Load())
+            for index in range(len(targets))
+        ]
+    if length is None:
+        described = state.context.describe_expression(value)
+        reason = f'only the interpreter can unpack "{described}", which is neither an array nor a tuple'
+        fallback.fallback_to_callback(statement, state, reason, category="pyobject-propagation")
+        return
+
+    if symbolic.issymbolic(length):
+        _check_unpacked_length(length, len(targets), statement, state)
+    elif length != len(targets):
+        if state.emitter.in_dataflow_scope or state.context.return_prefix:
+            # The statements after this one are still lowered and need the names, which only the callback defines
+            fallback.fallback_to_callback(statement, state, "wrong number of values to unpack", category="unpacking")
+        else:
+            _raise_unpacking_error(int(length), len(targets), statement, state)
+        return
+
+    names = [target.id for target in targets]
+    if any(not name_flow(element).reads.isdisjoint(names) for element in elements):
+        # Python reads all elements before it assigns the first name
+        temporaries = [state.context.fresh_name("__unpack") for _ in names]
+        loads = [ast.Name(id=name, ctx=ast.Load()) for name in temporaries]
+        for i, (name, element) in enumerate(zip(temporaries, elements)):
+            assign(name, element, [*elements[i + 1 :], *loads])
+        elements = loads
+    else:
+        temporaries = []
+    for i, (name, element) in enumerate(zip(names, elements)):
+        assign(name, element, elements[i + 1 :])
+    for name in temporaries:  # Otherwise, they would count as other names of the same arrays
+        binding = state.context.bindings.get(name)
+        if binding is not None and binding.kind == "container":
+            del state.context.bindings[name]
+
+
+def _check_unpacked_length(length: Any, count: int, statement: ast.Assign, state: LoweringState) -> None:
+    """Raises an exception at run time if an array with a symbolic size does not have the right number of elements."""
+    size = astutils.symbolic_ast(length)
+    for operator, message in (
+        (ast.Gt(), f"too many values to unpack (expected {count})"),
+        (ast.Lt(), f"not enough values to unpack (expected {count})"),
+    ):
+        test = ast.Compare(left=astutils.copy_tree(size), ops=[operator], comparators=[ast.Constant(value=count)])
+        check = ast.If(test=test, body=[_raise_value_error(message, statement)], orelse=[])
+        lower_statement(ast.fix_missing_locations(ast.copy_location(check, statement)), state)
+
+
+def _raise_unpacking_error(length: int, count: int, statement: ast.Assign, state: LoweringState) -> None:
+    """Raises the exception of Python for unpacking a sequence with another number of elements."""
+    if length > count:
+        message = f"too many values to unpack (expected {count})"
+    else:
+        message = f"not enough values to unpack (expected {count}, got {length})"
+    lower_statement(_raise_value_error(message, statement), state)
+
+
+def _raise_value_error(message: str, statement: ast.Assign) -> cpa.OpaqueStmt:
+    code = ast.parse(f"raise ValueError({message!r})").body[0]
+    for node in ast.walk(code):
+        ast.copy_location(node, statement)
+    return cpa.OpaqueStmt(code, "[unpacking] wrong number of values to unpack", {"ValueError"}, set())
 
 
 def _replace_expression(value: ast.expr, original: str, replacement: ast.expr) -> ast.expr:
@@ -901,6 +1007,8 @@ def prepare_name_target(
 
 def _updates_in_place(statement: ast.Assign) -> bool:
     """Whether an assignment to a name was an augmented assignment, as opposed to ``x = x + 1``."""
+    if getattr(statement, "separate_update", None) is not None:  # Read the previous value in a separate statement
+        return True
     return getattr(statement, "augmented_op", None) is not None and not hasattr(statement, "accumulator_side")
 
 

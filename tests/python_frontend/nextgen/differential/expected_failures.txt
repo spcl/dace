@@ -13,7 +13,6 @@ bool_arithmetic                                      wrong        WP10
 call_binding                                         rejected     WP4
 class_instances                                      rejected     WP11
 closures_and_nonlocal                                rejected     WP4
-comprehensions                                       rejected     WP11
 dunder_protocols                                     rejected     WP11
 float_div_by_zero                                    wrong        WP10
 generator_laziness                                   rejected     WP4
@@ -47,30 +46,17 @@ attribute_set_by_callee                              wrong        WP6
 boolean_mask_keeps_rank                              wrong        WP10
 callback_exception_stops_loop                        crash        WP5
 callback_keeps_program_array                         wrong        WP5
-chained_assignment_value                             wrong        WP8
 folded_global_list_between_calls                     wrong        WP6
-for_else_break_in_handler                            wrong        WP8
-lambda_argument_evaluated_once                       wrong        WP8
 positional_ufunc_output                              wrong        WP10
-read_before_call_order                               wrong        WP8
 runtime_slice_bounds_clamp                           wrong        WP10
 scatter_duplicates_last_wins                         flaky        WP10
 symbolic_broadcast_size_one                          wrong        WP10
-unpacking_iterates                                   wrong        WP8
 write_seen_by_later_callback                         wrong        WP5
 
 # probes_findings
 architecture_f7_option_changed_between_calls         wrong        WP6
 callback_exception_stops_later_writes_reviewer       wrong        WP5
-canonical_pipeline_f10_generator_header_call         wrong        WP8,WP6
-canonical_pipeline_f13_shadowed_range                wrong        WP8
-canonical_pipeline_f14_match_guard_capture           wrong        WP8
-canonical_pipeline_f15_dict_display_order            wrong        WP8
-canonical_pipeline_f4_break_in_match_case            wrong        WP8
-canonical_pipeline_f5_unpack_generator               rejected     WP8
-canonical_pipeline_f6_loop_variable_in_region        wrong        WP8
-canonical_pipeline_f7_user_prange                    wrong        WP8
-canonical_pipeline_f9_chain_in_generator             rejected     WP8
+canonical_pipeline_f10_generator_header_call         wrong        WP6
 conditional_import_alias_reviewer                    wrong        WP6
 lowering_core_f3_positional_out                      wrong        WP10
 lowering_core_f4_slice_clamp                         wrong        WP10
@@ -101,9 +87,6 @@ class_instances__6                                   rejected     WP11
 closures_and_nonlocal__0                             rejected     WP4
 closures_and_nonlocal__1                             rejected     WP4
 closures_and_nonlocal__2                             rejected     WP4
-comprehensions__5                                    rejected     WP11
-comprehensions__6                                    rejected     WP11
-comprehensions__7                                    rejected     WP11
 dunder_protocols__0                                  rejected     WP11
 dunder_protocols__1                                  rejected     WP11
 dunder_protocols__2                                  rejected     WP11

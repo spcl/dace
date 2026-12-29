@@ -2213,9 +2213,14 @@ def _unordered_access(
     return any(id(access) not in ordered_before for access in accesses.get(memlet, ()))
 
 
-def _accessed_by_call(accesses: mmu.MemletDict[list[tn.ScheduleTreeNode]], memlet: Memlet) -> bool:
-    """Returns whether a call to an SDFG with several results accessed the data in ``memlet`` in the current state."""
-    return any(isinstance(node, tn.SDFGCallNode) and len(node.return_targets) > 1 for node in accesses.get(memlet, ()))
+def _has_independent_outputs(node: tn.ScheduleTreeNode) -> bool:
+    """
+    Returns whether reading one output of a node does not order the reader after everything else that the node does.
+
+    This is the case for a call of an SDFG with several outputs: once the nested SDFG is inlined, nothing connects the
+    computation of one output to the readers of another one.
+    """
+    return isinstance(node, tn.SDFGCallNode) and len({memlet.data for memlet in node.output_memlets()}) > 1
 
 
 def _references(memlets: Sequence[Memlet], containers: Mapping[str, data.Data]) -> set[str]:
@@ -2296,6 +2301,8 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
         node_parents: set[int] = set()
         for inp in connected_inputs:
             for parent in writes.get(inp, ()):
+                if _has_independent_outputs(parent):
+                    continue
                 node_parents.add(id(parent))
                 node_parents.update(parents[id(parent)])
 
@@ -2305,13 +2312,8 @@ def _insert_memory_dependency_state_boundaries(scope: tn.ScheduleTreeScope, view
         else:
             # Potential write/write or read/write data race: a previous write or read of the written data that is
             # not ordered before this node (i.e., this node does not depend on it through the dataflow)
-            input_containers = {inp.data for inp in inputs}
             hazard = any(
-                _unordered_access(accesses_so_far, output, node_parents)
-                # Inlining a nested SDFG separates its results, so that reading one does not order accesses to others
-                or (output.data not in input_containers and _accessed_by_call(accesses_so_far, output))
-                for output in outputs
-                for accesses_so_far in (writes, reads)
+                _unordered_access(writes, o, node_parents) or _unordered_access(reads, o, node_parents) for o in outputs
             )
             # References access the memory of containers with other names
             references |= _references(inputs + outputs, containers)

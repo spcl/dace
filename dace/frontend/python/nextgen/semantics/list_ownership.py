@@ -236,8 +236,6 @@ class _ListFlow:
             for node in ast.walk(statement):
                 if isinstance(node, cpa.OpaqueStmt):
                     self._collect_bindings(node.originals)
-                elif isinstance(node, cpa.NamedRegionStmt):
-                    self._collect_bindings(node.body)
                 elif isinstance(node, cpa.ExplicitConsume) and node.scope_body:
                     self._collect_bindings(node.statements)
                 elif isinstance(node, ast.Assign):
@@ -718,8 +716,6 @@ def _marker_outputs(body: Iterable[ast.AST]) -> set[str]:
     for node in (node for statement in body for node in ast.walk(statement)):
         if isinstance(node, cpa.OpaqueStmt):
             result |= name_flow(node.originals).bound
-        elif isinstance(node, cpa.NamedRegionStmt):
-            result |= _marker_outputs(node.body)
     return result
 
 
