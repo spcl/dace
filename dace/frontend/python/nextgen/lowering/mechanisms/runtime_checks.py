@@ -32,9 +32,7 @@ def raise_if(condition: str, exception: str, message: str, statement: ast.stmt, 
     _raise_if(condition, exception, message, statement, state)
 
 
-def _raise_if(
-    condition: str | None, exception: str, message: str, statement: ast.stmt, state: LoweringState
-) -> None:
+def _raise_if(condition: str | None, exception: str, message: str, statement: ast.stmt, state: LoweringState) -> None:
     code = ast.parse(f"raise {exception}({message!r})").body[0]
     result = cpa.OpaqueStmt(code, f"[runtime-check] {message}", {exception}, set())
     if condition is not None:

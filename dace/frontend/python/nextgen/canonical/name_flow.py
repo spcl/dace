@@ -103,9 +103,7 @@ def summarize_definitions(body: list[ast.stmt]) -> DefinitionSummary:
     summary = DefinitionSummary()
     loops = summary.loops
 
-    def record(
-        flow: NameFlow, block: tuple[int, ...], value: ast.expr | None = None, is_counter: bool = False
-    ) -> None:
+    def record(flow: NameFlow, block: tuple[int, ...], value: ast.expr | None = None, is_counter: bool = False) -> None:
         for name in flow.reads:
             summary.reads.setdefault(name, []).append(block)
         for name in flow.writes:

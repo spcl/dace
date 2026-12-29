@@ -126,7 +126,13 @@ class AccessInference:
             defined = self.context.defined_view(names | {name.split(".")[0] for name in names})
             node, index_types = self._name_array_index_expressions(node, defined)
             node = ModuloConverter().visit(astutils.copy_tree(node))
-            defined = {**defined, **symbolic.MODULO_FUNCTIONS, "pyindex": symbolic.pyindex, "Min": sympy.Min, "Max": sympy.Max}
+            defined = {
+                **defined,
+                **symbolic.MODULO_FUNCTIONS,
+                "pyindex": symbolic.pyindex,
+                "Min": sympy.Min,
+                "Max": sympy.Max,
+            }
             shim = LocationShim(self.context.filename)
             is_nonnegative = self.context.is_nonnegative
             access = ParseMemlet(shim, defined, node, partial_boolean_index=True, is_nonnegative=is_nonnegative)

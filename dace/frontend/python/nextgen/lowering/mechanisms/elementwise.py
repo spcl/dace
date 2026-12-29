@@ -19,8 +19,8 @@ from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indexed_subset,
     resolve_access,
-    translate,
     substitute_data_operands,
+    translate,
 )
 from dace.frontend.python.nextgen.lowering.mechanisms import overlap, runtime_checks
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
@@ -55,7 +55,9 @@ def iteration_shape(
             statement,
             "broadcast",
         )
-    check_operands([access.numpy_shape for _, access in operands if not access.indirect], target_shape, statement, state)
+    check_operands(
+        [access.numpy_shape for _, access in operands if not access.indirect], target_shape, statement, state
+    )
     return target_shape
 
 
@@ -78,13 +80,9 @@ def check_operands(
         runtime_checks.check_broadcast(size, target, statement, state)
 
 
-def emit_computation(
-    target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState, wcr: str | None = None
-) -> None:
+def emit_computation(target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState) -> None:
     """
     Emits a tasklet or a map with a tasklet that computes a canonical flat expression.
-
-    :param wcr: Conflict resolution function for accumulations in a dataflow scope.
     """
     for node in ast.walk(value):
         operands = [node.left, node.right] if isinstance(node, ast.BinOp) else []
@@ -96,7 +94,7 @@ def emit_computation(
     value = replace_boolean_inversion(value, state)
     code, operands = substitute_data_operands(value, state)
     code = _cast_operands(code, value, state)
-    emit_elementwise(target, code, operands, statement, state, wcr=wcr)
+    emit_elementwise(target, code, operands, statement, state)
 
 
 def _check_operands_of_operator(value: ast.BinOp, statement: ast.stmt, state: LoweringState) -> None:
@@ -157,9 +155,7 @@ def _check_operands_of_operator(value: ast.BinOp, statement: ast.stmt, state: Lo
         runtime_checks.raise_if(condition, "ValueError", message, statement, state)
 
 
-def _check_python_integers(
-    value: ast.BinOp, operand_values: list, statement: ast.stmt, state: LoweringState
-) -> None:
+def _check_python_integers(value: ast.BinOp, operand_values: list, statement: ast.stmt, state: LoweringState) -> None:
     """
     Emits a check for the value of a Python integer in an operation with an array of narrower integers, which NumPy
     converts to the type of the array. There is no check for scalars, as it could prevent loops from being parallelized.
@@ -491,7 +487,6 @@ def emit_elementwise(
     operands: list[tuple[str, DataAccess]],
     statement: ast.stmt,
     state: LoweringState,
-    wcr: str | None = None,
 ) -> None:
     """
     Emits a tasklet for a scalar result, or a map with a tasklet for an array result.
@@ -499,7 +494,6 @@ def emit_elementwise(
     :param expression: The tasklet code, which can use the connectors of the operands and the map parameters ``__i0`` to
         ``__iN``.
     :param operands: Pairs of connector and access.
-    :param wcr: Conflict resolution function for accumulations in a dataflow scope.
     """
     target = translate(target, state)
     operands = [(connector, translate(access, state)) for connector, access in operands]
@@ -515,7 +509,7 @@ def emit_elementwise(
     if not iterating:
         # Scalar result
         in_memlets = {connector: Memlet(data=access.container, subset=access.subset) for connector, access in operands}
-        out_memlets = {"__out": Memlet(data=target.container, subset=target.subset, wcr=wcr)}
+        out_memlets = {"__out": Memlet(data=target.container, subset=target.subset)}
         state.emitter.emit_tasklet(f"assign_{line}", f"__out = {code}", in_memlets, out_memlets)
         return
 
@@ -525,8 +519,7 @@ def emit_elementwise(
         (connector, access if access.container in arrays else _staged_scalar(access, state))
         for connector, access in operands
     ]
-    if wcr is None:
-        operands = [(connector, overlap.read_before_write(access, target, state)) for connector, access in operands]
+    operands = [(connector, overlap.read_before_write(access, target, state)) for connector, access in operands]
     ranges = {param: (0, size - 1, 1) for param, size in iterating}
     in_memlets = {}
     for connector, access in operands:
@@ -534,7 +527,7 @@ def emit_elementwise(
             in_memlets[connector] = Memlet(data=access.container, subset=access.subset)
         else:
             in_memlets[connector] = Memlet(data=access.container, subset=indexed_subset(access, params, result_shape))
-    out_memlets = {"__out": Memlet(data=target.container, subset=indexed_subset(target, params), wcr=wcr)}
+    out_memlets = {"__out": Memlet(data=target.container, subset=indexed_subset(target, params))}
     state.emitter.emit_mapped_tasklet(
         f"assign_{line}",
         ranges,

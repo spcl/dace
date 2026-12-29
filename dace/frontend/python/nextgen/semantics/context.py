@@ -37,7 +37,6 @@ from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.intervals import Bounds, Ranges, SignFacts, proven_nonnegative
 from dace.sdfg.sdfg import NestedDict
 
-
 #: Names that Python programs can use, but variables in generated code cannot
 _CPP_KEYWORDS = frozenset(
     "alignas alignof and_eq asm auto bitand bitor bool case catch char compl const const_cast constexpr decltype "

@@ -45,6 +45,7 @@ DESCRIPTOR_PROPERTIES: dict[str, Any] = {
     "ndim": lambda descriptor: len(descriptor.shape) if isinstance(descriptor, data.Array) else None,
 }
 
+
 def _is_numpy_integer(dtype: Any) -> bool:
     """Whether a value is an integer type, as opposed to the value of a Python number."""
     return isinstance(dtype, dtypes.typeclass) and dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_

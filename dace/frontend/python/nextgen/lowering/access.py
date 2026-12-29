@@ -15,7 +15,6 @@ import sympy
 from dace import data, dtypes, subsets, symbolic
 from dace.config import Config
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.memlet_parser import wrap_scalar_index
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
 from dace.frontend.python.nextgen.lowering.mechanisms import branch_facts

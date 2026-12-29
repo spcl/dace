@@ -349,9 +349,7 @@ def _boolean_gather_container(node: ast.Subscript, statement: ast.stmt, state: L
         )
     except UnsupportedFeatureError:
         return None
-    access = advanced_indexing.emit_boolean_gather(
-        "__maskread", node, expr, base, mask_container, state
-    )
+    access = advanced_indexing.emit_boolean_gather("__maskread", node, expr, base, mask_container, state)
     state.context.bind(access.container, access.container)
     return access.container
 

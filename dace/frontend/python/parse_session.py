@@ -20,8 +20,8 @@ import numpy
 from dace import data
 from dace.config import Config
 from dace.frontend.python import parse_workers
-from dace.frontend.python.call_analysis import CallAnalysis
 from dace.frontend.python.cached_program import is_python_number
+from dace.frontend.python.call_analysis import CallAnalysis
 from dace.frontend.python.common import SDFGClosure, closure_array_identities, interpreter_callable
 from dace.sdfg.copying import StoredSDFG, paused_garbage_collection
 
@@ -240,11 +240,15 @@ def arguments_key(args: tuple[Any, ...], kwargs: dict[str, Any]) -> Hashable:
 def _argument_key(value: Any) -> Hashable:
     if isinstance(value, data.Data):
         properties = [(name.attr_name, each) for name, each in value.properties() if name.attr_name != "debuginfo"]
-        return type(value), tuple(
-            # The members of a structure
-            (name, arguments_key((), each) if isinstance(each, dict) else repr(each))
-            for name, each in properties
-        ), is_python_number(value)
+        return (
+            type(value),
+            tuple(
+                # The members of a structure
+                (name, arguments_key((), each) if isinstance(each, dict) else repr(each))
+                for name, each in properties
+            ),
+            is_python_number(value),
+        )
     return value_key(value)
 
 

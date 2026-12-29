@@ -1043,7 +1043,8 @@ with open(r"{temp_path}", "wb") as f:
             else:
                 shape = tuple(symbolic.evaluate(s, syms) for s in arr.shape)
                 dtype = arr.dtype.as_numpy_dtype()
-                total_size = max(int(symbolic.evaluate(arr.total_size, syms)), 0)  # Negative for an empty slice with a step
+                # The formula is negative for an empty slice with a step
+                total_size = max(int(symbolic.evaluate(arr.total_size, syms)), 0)
                 strides = tuple(symbolic.evaluate(s, syms) * arr.dtype.bytes for s in arr.strides)
                 shape_desc = (arrname, dtype, arr.storage, shape, strides, total_size)
                 self._retarray_shapes.append(shape_desc)

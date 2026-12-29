@@ -2,52 +2,28 @@
 #
 # The owner is the work package of doc/frontend/fix-plan.md that fixes the probe. If a probe needs more than one
 # package, the first one is its main owner; delete the line when the last of them is merged. "none" marks documented
-# differences, and probes that need a LAPACK installation that CMake finds.
+# differences.
 #
 # probe_test.py runs these probes as strict expected failures: delete the line of a probe that passes.
 # The status "flaky" marks a data race or a read of undefined memory whose result differs between runs; that probe may pass or fail.
 
 # probes_python
-bool_arithmetic                                      wrong        WP10
 class_instances                                      rejected     WP11
 dunder_protocols                                     rejected     WP11
-float_div_by_zero                                    wrong        WP10
 index_error_out_of_bounds                            wrong        none
 int_big_arithmetic                                   wrong        none
-int_div_by_zero                                      crash        WP10
 int_factorial_overflow                               wrong        none
-int_pow_negative                                     wrong        WP10
 isinstance_dispatch                                  rejected     WP11
 slices_and_objects                                   rejected     WP11
 
 # probes_numpy
-int8_wraparound                                      wrong        WP10
-integer_array_assign_duplicates_last_wins            flaky        WP10
-integer_array_augassign_duplicates                   wrong        WP10
-linalg_solvers                                       rejected     none
-matmul_dot_einsum                                    rejected     none  # fails after lowering; ok with run_probes.py --fallback, where the statement becomes a callback (needs OpenBLAS)
-out_of_bounds_read                                   exc-mismatch WP10
-out_of_bounds_slice_clamps                           rejected     WP10
-out_of_bounds_write                                  exc-mismatch WP10
-reduction_result_dtypes                              wrong        WP10
 scalar_extraction_types                              rejected     WP11
-ufunc_out_where_kwargs                               rejected     WP10  # fails after lowering; ok with run_probes.py --fallback, where the statement becomes a callback
-zero_dim_and_numpy_scalars                           wrong        WP10
 
 # probes_callbacks
 
 # probes_reviewers
-boolean_mask_keeps_rank                              wrong        WP10
-positional_ufunc_output                              wrong        WP10
-runtime_slice_bounds_clamp                           wrong        WP10
-scatter_duplicates_last_wins                         flaky        WP10
-symbolic_broadcast_size_one                          wrong        WP10
 
 # probes_findings
-lowering_core_f3_positional_out                      wrong        WP10
-lowering_core_f4_slice_clamp                         flaky        WP10
-lowering_mechanisms_f5_mask_rank                     wrong        WP10
-lowering_mechanisms_f6_size_one_axis                 rejected     WP10  # fails after lowering; ok with run_probes.py --fallback, where the statement becomes a callback
 non_frontend_f4_combiner_in_tasklet                  wrong        WP12
 non_frontend_f5_schedule_tree_roundtrip              wrong        WP12
 semantics_f8_callback_return_hint                    rejected     none  # documented difference: a callback's return hint is checked
@@ -56,7 +32,6 @@ tests_f1_stream_shift                                crash        WP13
 toplevel_frontend_f9_slice_object_classic            wrong        WP13
 
 # probes_split_python
-bool_arithmetic__0                                   wrong        WP10
 class_instances__0                                   rejected     WP11
 class_instances__1                                   rejected     WP11
 class_instances__2                                   rejected     WP11
@@ -74,17 +49,7 @@ slices_and_objects__2                                rejected     WP11
 slices_and_objects__4                                wrong        WP11
 
 # probes_split_numpy
-int8_wraparound__3                                   wrong        WP10
-linalg_solvers__0                                    rejected     none  # fails after lowering; ok with run_probes.py --fallback, where the statement becomes a callback (needs LAPACK)
-linalg_solvers__1                                    rejected     none
-linalg_solvers__3                                    rejected     none
-matmul_dot_einsum__9                                 rejected     none  # fails after lowering; ok with run_probes.py --fallback, where the statement becomes a callback (needs OpenBLAS)
-out_of_bounds_slice_clamps__0                        rejected     WP10
-out_of_bounds_slice_clamps__1                        rejected     WP10
-reduction_result_dtypes__4                           wrong        WP10
 scalar_extraction_types__0                           wrong        WP11
 scalar_extraction_types__1                           rejected     WP11
-ufunc_out_where_kwargs__3                            rejected     WP10  # fails after lowering; ok with run_probes.py --fallback, where the statement becomes a callback
-zero_dim_and_numpy_scalars__6                        wrong        WP10
 
 # probes_split_callbacks
