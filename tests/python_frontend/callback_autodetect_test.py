@@ -290,7 +290,7 @@ def test_reorder():
 
     with pytest.warns(match="Automatically creating callback"):
         sdfg = do_not_reorder.to_sdfg()
-    assert list(sdfg.arrays.keys()) == ["__pystate"]
+    assert list(sdfg.arrays.keys()) == ["__pystate", "__exception"]
 
     with pytest.warns(match="Automatically creating callback"):
         do_not_reorder()
@@ -330,7 +330,7 @@ def test_reorder_nested():
 
     with pytest.warns(match="Automatically creating callback"):
         sdfg = do_not_reorder_nested.to_sdfg()
-    assert list(sdfg.arrays.keys()) == ["__pystate"]
+    assert list(sdfg.arrays.keys()) == ["__pystate", "__exception"]
 
     with pytest.warns(match="Automatically creating callback"):
         do_not_reorder_nested()
@@ -381,7 +381,7 @@ def test_callback_samename():
 
     with pytest.warns(match="Automatically creating callback"):
         sdfg = same_name_nested.to_sdfg(simplify=False)
-    assert list(sdfg.arrays.keys()) == ["__pystate"]
+    assert list(sdfg.arrays.keys()) == ["__pystate", "__exception"]
 
     with pytest.warns(match="Automatically creating callback"):
         same_name_nested()
@@ -535,7 +535,7 @@ def test_inhibit_state_fusion():
     with config.set_temporary("frontend", "dont_fuse_callbacks", value=False):
         with pytest.warns(match="Automatically creating callback"):
             sdfg = calladd.to_sdfg(simplify=True)
-        assert sdfg.number_of_nodes() == 1
+        assert len(list(sdfg.states())) == 1  # The other block leaves the program after an exception in the callback
 
 
 def test_two_callbacks():
