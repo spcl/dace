@@ -1413,7 +1413,8 @@ class _NewContextManager:
 
     def __init__(self, expression: ast.expr, closure: SDFGClosure) -> None:
         """
-        :raises SyntaxError: If the expression uses variables of the program.
+        :raises SyntaxError: If the expression uses variables of the program, or if compiled code would not follow the
+            settings of the context manager.
         """
         self._namespace = closure.namespace
         self._source = folding.original_source(expression, {name: a[0] for name, a in closure.closure_arrays.items()})
@@ -1422,6 +1423,9 @@ class _NewContextManager:
         known = self._namespace.parameters | self._namespace.kept.keys() | self._namespace.imported.keys()
         if used & {*code.co_varnames, *code.co_cellvars} - known:
             raise SyntaxError("The context manager depends on variables of the program")
+        function = folding.original_source(expression.func, {})
+        if function.replace(".", "").isidentifier() and self._namespace.evaluate(function) is numpy.errstate:
+            raise SyntaxError("The body raises errors or shows warnings, depending on the context manager")
         self._active: list[Any] = []
 
     def enter(self) -> Any:

@@ -359,7 +359,7 @@ def test_context_manager_class_with_call() -> None:
         with np.errstate(divide="ignore"):
             a[0] = a[1] / 2
 
-    _check(manager, _array(), callbacks=2)
+    _check(manager, _array(), callbacks=1)
 
 
 # Calls

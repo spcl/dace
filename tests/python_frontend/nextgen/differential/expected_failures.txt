@@ -48,6 +48,7 @@ lowering_core_f3_positional_out                      wrong        WP10
 lowering_core_f4_slice_clamp                         flaky        WP10
 lowering_mechanisms_f5_mask_rank                     wrong        WP10
 lowering_mechanisms_f6_size_one_axis                 rejected     WP10  # fails after lowering; ok with run_probes.py --fallback, where the statement becomes a callback
+non_frontend_f6_exception_in_map                     flaky        none  # documented difference: other threads complete their iterations; found since the harness compares arguments after exceptions
 non_frontend_f4_combiner_in_tasklet                  wrong        WP12
 non_frontend_f5_schedule_tree_roundtrip              wrong        WP12
 semantics_f8_callback_return_hint                    rejected     none  # documented difference: a callback's return hint is checked
@@ -57,6 +58,7 @@ toplevel_frontend_f9_slice_object_classic            wrong        WP13
 
 # probes_split_python
 bool_arithmetic__0                                   wrong        WP10
+bool_arithmetic__2                                   wrong        WP10  # -True is True; found since the harness distinguishes -1 and True
 class_instances__0                                   rejected     WP11
 class_instances__1                                   rejected     WP11
 class_instances__2                                   rejected     WP11
