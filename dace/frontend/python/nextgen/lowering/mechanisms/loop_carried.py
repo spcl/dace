@@ -295,10 +295,11 @@ def _changed_aliases(
         that is still in use.
     """
     aliases, changed = state.context.aliases, False
-    for name, roots in known_roots.items():
+    for name in [name for name in aliases.references if name in existing]:
+        roots = known_roots.get(name, frozenset((name,)))  # A reference that had no value before the loop
         added = aliases.roots(name) - roots
         if added:
-            for source in sorted(aliases.references[name] - known_references[name]):
+            for source in sorted(aliases.references[name] - known_references.get(name, frozenset())):
                 learned.add_source(name, source, existing, state)
         if added - existing:  # Each iteration creates a new array for the reference
             learned.references.setdefault(name, set()).add(UNKNOWN)
@@ -327,6 +328,9 @@ def _changed_aliases(
             )
         learned.pinned.add(reuse.container)
         changed = True
+    is_new = any(sources - known_references.get(name, frozenset()) for name, sources in learned.references.items())
+    if changed and not learned.pinned and not is_new:  # The loop would be lowered again forever
+        raise state.context.unsupported("The arrays of a loop are not known", statement, "loop-stability")
     return changed
 
 

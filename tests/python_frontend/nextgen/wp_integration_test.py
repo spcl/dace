@@ -85,6 +85,21 @@ def view_of_previous_iteration(A: dace.float64[6]):
 
 
 @program()
+def reference_without_value(A: dace.float64[6]):
+    """The reference ``tmp`` only gets a source in the loop, which the next iteration has to know."""
+    B = A + 1.0
+    ref1: dace.data.ArrayReference(dace.float64, [6]) = A
+    ref2: dace.data.ArrayReference(dace.float64, [6]) = B
+    tmp: dace.data.ArrayReference(dace.float64, [6])
+    for i in range(3):
+        ref2[1:] = ref1[:-1] + i
+        tmp = ref1
+        ref1 = ref2
+        ref2 = tmp
+    return ref1 + 0.0
+
+
+@program()
 def gather_from_reversed_view(A: dace.float64[6]):
     r = A[::-1]
     indices = np.array([1, 2, 0])
