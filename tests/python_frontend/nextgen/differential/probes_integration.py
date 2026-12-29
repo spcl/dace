@@ -164,7 +164,7 @@ def shape_then_element(A):
 @probe('integ.numbers', lambda: (np.arange(8.0), ))
 def integer_then_maximum(A):
     n = 3
-    n = max(n, A[5])
+    n = max(n, A[1])
     return n
 
 
@@ -326,7 +326,7 @@ def callback_assigns_variable_of_empty_loop(A):
         i = int(note_and_add(A)[0])
     except ValueError:
         pass
-    return i
+    return A + 1
 
 
 @probe('integ.loops', A4, reset=_reset, state=_seen)

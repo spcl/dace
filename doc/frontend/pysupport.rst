@@ -363,7 +363,8 @@ Callback
 (see :ref:`explicit-dataflow-mode`). General ``with`` statements are supported through
 the preprocessing-time :class:`~dace.frontend.python.preprocessing.ContextManagerInliner`,
 which inlines the ``__enter__`` / ``__exit__`` calls of the context manager
-at the appropriate program points. Context managers whose code is not available are callbacks. ``with`` blocks
+at the appropriate program points. A context manager that the statement creates
+(``with Timer(3.0):``) is created and entered by a callback whenever the program reaches the statement. ``with`` blocks
 that depend on raised exceptions for control flow are not supported.
 
 8.6 Function definitions
