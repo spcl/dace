@@ -48,11 +48,12 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
         fallback.fallback_to_callback(statement, state, reason, category="rebound-value")
         return
     if _is_forced_callback(call, qualname, callee):
-        if isinstance(target, ast.Name) and getattr(statement, "annotation", None) is None:
-            # The compiled function has a known type, which the program can continue to use
-            result = state.inference.calls.infer_call(call)
-            if result is not None and result.is_data:
-                statement.annotation = ast.Constant(value=result.descriptor)
+        # The compiled function has a known type, which the program can continue to use
+        result = state.inference.calls.infer_call(call)
+        if result is None:
+            _declare_result_of_missing_library(target, qualname, statement, state)
+        elif result.is_data:
+            _declare_result(target, result.descriptor, statement)
         reason = f'"frontend.force_callbacks" contains "{state.context.describe_expression(call.func)}"'
         fallback.fallback_to_callback(statement, state, reason, category="forced-callback")
         return
@@ -75,14 +76,27 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
         # There is no Python function to call instead
         message = error.message if isinstance(error, DaceSyntaxError) else str(error)
         raise DaceUsageError(None, statement, f'Invalid call to "{qualname}": {message}') from error
-    if isinstance(error, MissingLibraryError) and error.descriptor is not None:
-        if isinstance(target, ast.Name) and getattr(statement, "annotation", None) is None:
-            statement.annotation = ast.Constant(value=error.descriptor)
+    _declare_result_of_missing_library(target, qualname, statement, state)
     if category == "detected-callback":
         message = f'call to Python callback "{qualname}"'
     else:
         message = f'no lowering for call "{qualname}"' + (f": {error}" if error is not None else "")
     fallback.fallback_to_callback(statement, state, message, category=category)
+
+
+def _declare_result(target: ast.expr | None, descriptor: data.Data, statement: ast.stmt) -> None:
+    """Declares the type of the variable that a callback assigns, unless the program does."""
+    if isinstance(target, ast.Name) and getattr(statement, "annotation", None) is None:
+        statement.annotation = ast.Constant(value=descriptor)
+
+
+def _declare_result_of_missing_library(
+    target: ast.expr | None, qualname: str, statement: ast.stmt, state: LoweringState
+) -> None:
+    """Declares the result of a function that only runs in Python because a library such as LAPACK is not installed."""
+    error = state.context.replacement_results.errors.get(qualname)
+    if isinstance(error, MissingLibraryError) and error.descriptor is not None:
+        _declare_result(target, error.descriptor, statement)
 
 
 def _is_forced_callback(call: ast.Call, qualname: str, callee: Any | None) -> bool:
