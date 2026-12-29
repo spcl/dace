@@ -565,6 +565,7 @@ def test_a_buffer_a_nested_sdfg_reads_is_not_expanded(nested):
     else:
         body = dace.SDFG("body")
         body.add_symbol("i", dace.int64)
+        body.add_symbol("M", dace.int64)
         body.add_array("buf", [M], dace.float64)
         body.add_array("out", [N, M], dace.float64)
         body.add_state().add_mapped_tasklet("use", {"k": "0:M"}, source, "y = x", target, external_edges=True)

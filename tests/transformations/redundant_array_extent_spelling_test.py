@@ -24,6 +24,7 @@ SIZE = 21
 def copy_sdfg(name: str, transient_first: bool, transient_extent=EXTENT) -> tuple[dace.SDFG, dace.SDFGState]:
     """``A -> map(2x) -> t -> B`` when ``transient_first``, else ``A -> t -> map(2x) -> B``."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", [EXTENT], dace.float64)
     sdfg.add_array("B", [EXTENT], dace.float64)
     sdfg.add_transient("t", [transient_extent], dace.float64)

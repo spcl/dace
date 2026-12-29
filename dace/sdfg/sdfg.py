@@ -614,7 +614,8 @@ class InterstateEdge:
     def new_symbols(self, sdfg, symbols) -> dict[str, dtypes.typeclass]:
         """
         Returns a mapping between symbols defined by this edge (i.e.,
-        assignments) to their type. A type that cannot be inferred is the declared or the default one.
+        assignments) to their type. A symbol that the SDFG declares keeps its type. A type that cannot be inferred is
+        the default one.
         """
         inferred = self.inferred_symbols(sdfg, symbols)
         return {name: dtype or symbolic.DEFAULT_SYMBOL_TYPE for name, dtype in inferred.items()}
@@ -640,9 +641,9 @@ class InterstateEdge:
 
         inferred_lhs_symbols = {k: infer_expr_type(v, alltypes) for k, v in self.assignments.items()}
         if sdfg is not None:
-            # An expression inference cannot type (``sqrt`` of an untyped name) keeps the declared type
+            # The generated code stores the value in the variable of the declared type
             declared = sdfg.symbols
-            inferred_lhs_symbols = {k: declared.get(k) if v is None else v for k, v in inferred_lhs_symbols.items()}
+            inferred_lhs_symbols = {k: declared.get(k, v) for k, v in inferred_lhs_symbols.items()}
         lhs_symbols = self.new_symbol_names()
         return {k: v for k, v in inferred_lhs_symbols.items() if k in lhs_symbols}
 

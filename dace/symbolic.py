@@ -4124,12 +4124,14 @@ def equal_values(facts: Facts, names: AbstractSet[str]) -> dict[sympy.Symbol, sy
                 values = {known: sympy.expand(old.xreplace({name: value})) for known, old in values.items()}
                 values[name] = value
                 break
-    # A fraction such as ``(d + 1) / 3`` is an integer as a whole only: its terms would round one by one
+    # A fraction such as ``(d + 1) / 3`` is an integer as a whole only: its terms would round one by one. A name for a
+    # container read (``K = lengths[i]``) stays itself
     return {
         name: value
         for name, value in values.items()
         if {str(free) for free in value.free_symbols} <= names
         and all(number.is_Integer for number in value.atoms(sympy.Rational))
+        and not value.has(Subscript)
     }
 
 

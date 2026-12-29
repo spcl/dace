@@ -866,7 +866,8 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
         environment = {**defined_syms, **array_types}
         for edge in sdfg.all_interstate_edges():
             if edge.data.assignments:
-                defined = {k: v for k, v in edge.data.inferred_symbols(None, environment).items() if v is not None}
+                inferred = edge.data.inferred_symbols(None, environment)
+                defined = {k: v for k, v in inferred.items() if v is not None and k not in sdfg.symbols}
                 defined_syms.update(defined)
                 environment.update((k, array_types.get(k, v)) for k, v in defined.items())
             if isinstance(edge.dst, AbstractControlFlowRegion):
