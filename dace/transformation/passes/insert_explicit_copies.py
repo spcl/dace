@@ -290,6 +290,8 @@ class InsertExplicitCopies(ppl.Pass):
             outer = find_outer(state, edge)
         except RuntimeError:
             return False
+        if sdutils.hands_on_unchanged(state, edge):
+            return False
         outer_desc = sdfg.arrays[outer.data]
         if (
             outer_desc.storage not in self._STANDARD_STORAGES
