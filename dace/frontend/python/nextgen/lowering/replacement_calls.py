@@ -420,16 +420,63 @@ def _lower_multiple_results(
     """
     if not isinstance(target, ast.Name):
         return False
-    containers = []
-    for descriptor in inferred.descriptors:
-        container = state.context.add_container(f"{target.id}_out", copy.deepcopy(descriptor))
+    if call.node.qualname in _SPLIT_AXES:
+        containers = _create_split_views(target.id, call, inferred.descriptors, statement, state)
+        if containers is None:
+            return False
+    else:
+        containers = [
+            state.context.add_container(f"{target.id}_out", copy.deepcopy(descriptor))
+            for descriptor in inferred.descriptors
+        ]
+        call.node.target, *call.node.extra_targets = containers
+        state.emitter.emit(call.node)
+    for container in containers:
         state.context.bind(container, container)
-        containers.append(container)
-    call.node.target, *call.node.extra_targets = containers
-    state.emitter.emit(call.node)
     elements = [ast.copy_location(ast.Name(id=container, ctx=ast.Load()), statement) for container in containers]
-    state.context.bind_static(target.id, StaticSequence(elements=elements, kind="tuple"))
+    kind = "list" if call.node.qualname in _SPLIT_AXES else "tuple"
+    state.context.bind_static(target.id, StaticSequence(elements=elements, kind=kind))
     return True
+
+
+#: Functions that divide an array into views, and the axis that they divide if it is not an argument
+_SPLIT_AXES = {"numpy.split": None, "numpy.array_split": None, "numpy.vsplit": 0, "numpy.hsplit": 1, "numpy.dsplit": 2}
+
+
+def _create_split_views(
+    name: str, call: ResolvedCall, parts: Sequence[data.Data], statement: ast.stmt, state: LoweringState
+) -> list[str] | None:
+    """
+    Creates the views that ``numpy.split`` and similar functions return.
+
+    :param name: A prefix for the names of the views.
+    :param call: The call.
+    :param parts: The descriptors of the results.
+    :param statement: The statement that contains the call.
+    :param state: The lowering state.
+    :return: The containers of the views, or None if DaCe has no view of the array.
+    """
+    array, *arguments = call.node.arguments
+    expression = call.expressions.get(array, ast.Name(id=array, ctx=ast.Load()))
+    source = _resolve_operand(expression, state)
+    if source is None:
+        source = _compute_operand(expression, call.descriptors[array], statement, state)
+    if source.reversed_axes or source.container in state.context.aliases.reversed:
+        return None
+    source = create_view(f"__{name}_source", source, state)
+    axis = _SPLIT_AXES[call.node.qualname]
+    if axis is None:
+        axis = call.node.keyword_arguments.get("axis", arguments[1] if len(arguments) > 1 else 0)
+    axis %= len(source.descriptor.shape)  # ``numpy.hsplit`` divides the only axis of a vector
+
+    containers, start = [], 0
+    for part in parts:
+        subset = subsets.Range.from_array(source.descriptor)
+        subset[axis] = (start, start + part.shape[axis] - 1, 1)
+        start += part.shape[axis]
+        view = create_view(f"{name}_out", DataAccess(source.container, subset, source.descriptor), state)
+        containers.append(view.container)
+    return containers
 
 
 def _emit(node: tn.ReplacementCallNode, result: ReplacementResult, state: LoweringState) -> None:
