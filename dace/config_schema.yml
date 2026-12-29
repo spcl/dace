@@ -972,6 +972,20 @@ required:
                     contents after an exception in a callback. It prevents optimizations around callbacks. Functions
                     that are marked with ``dace.readonly`` are assumed to only read the arrays.
 
+            callbacks_may_keep_arrays:
+                type: bool
+                title: Callbacks may keep references to arrays
+                default: true
+                description: >
+                    If enabled, the new Python frontend assumes that a function that runs in the Python interpreter may
+                    keep a reference to every array that it receives, for example in a global list, unless it is known
+                    not to or marked with ``dace.readonly``. The program then does not use the memory of such an array
+                    for another value, and runs a loop that assigns a new array to the same variable in each iteration
+                    in the interpreter. A ``KeptArrayWarning`` reports each consequence. If disabled, the frontend
+                    assumes that no function uses an array of the program after it returned. If a function does keep one
+                    regardless, its contents can change, or miss later changes of the program, without an error. What a
+                    function may read and write while it runs is defined by ``frontend.conservative_callbacks``.
+
             typed_callbacks_only:
                 type: bool
                 title: Only allow typed callbacks

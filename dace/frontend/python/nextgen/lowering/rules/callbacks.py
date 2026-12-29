@@ -12,8 +12,8 @@ The statements become the body of a function, with every name that they read as 
 - Names of compile-time values and sequences are assigned at the start of the function.
 - Other objects of the calling program, such as functions and modules, become constants of the program as well.
 
-Arrays are passed by reference and the called functions may modify them, unless all of them are marked with
-``dace.readonly`` or known not to.
+Arrays are passed by reference and the called functions may modify them and keep a reference to them, unless all of them
+are marked with ``dace.readonly`` or known not to (see :mod:`~..mechanisms.kept_arrays`).
 """
 
 import ast
@@ -35,7 +35,7 @@ from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
-from dace.frontend.python.nextgen.lowering.mechanisms import iteration
+from dace.frontend.python.nextgen.lowering.mechanisms import iteration, kept_arrays
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.provenance import describe_statement
 from dace.frontend.python.nextgen.semantics import none_tests
@@ -131,7 +131,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         and state.context.is_captured(name, flow.reads)
     }
     for name in sorted(kept - flow.modified):
-        _separate_array(name, name in flow.reads | unassigned, flow.reads, state)
+        _separate_array(name, name in flow.reads | unassigned, flow.reads, statement, state)
     # The inputs must be known before the names refer to the results
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
@@ -166,11 +166,14 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     # Extend a callback that runs directly before this one, instead of calling the interpreter twice
     children = state.emitter.current_scope.children
     previous = children[-1] if children else None
+    received = _kept_by_callback(statements, flow, inputs, statement, state)
+    is_separate = isinstance(previous, tn.PythonCallbackNode) and _receives_result(previous, node, received, state)
     accesses = [call.closure_arrays for each in statement.originals for call in _calls([each]) if _has_accesses(call)]
     if (
         not isinstance(previous, tn.PythonCallbackNode)
         or Config.get_bool("frontend", "dont_fuse_callbacks")
         and not _is_check_of_call(previous, node, state)
+        or is_separate
         or not _merge(previous, node, state)
     ):
         node.outlined_function_name = state.context.fresh_callback_name()
@@ -181,13 +184,78 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         state.context.record_value(node.names[name])
     if accesses:
         state.context.callback_accesses.append((previous, accesses))
-    if node.modifies_arrays or not all(_is_readonly_call(call, state, may_keep=False) for call in _calls(statements)):
-        for container in inputs.containers.values():
-            if isinstance(state.context.containers[container], data.Array):
-                state.context.aliases.record_received(container)
+    for container, receiver in received.items():
+        record_received(container, receiver, state)
 
     if statement.always_raises:
         _leave_program(state)
+
+
+def _kept_by_callback(
+    statements: list[ast.stmt], flow: NameFlow, inputs: "_CallbackInputs", statement: OpaqueStmt, state: LoweringState
+) -> dict[str, kept_arrays.KeptArray]:
+    """The arrays that a callback receives and that Python may still refer to afterwards, and who may keep them."""
+    context = state.context
+
+    def is_native(name: str) -> bool:
+        binding = context.resolve(name)
+        container = inputs.containers.get(name) or (binding.container if binding is not None else None)
+        return container is not None and not isinstance(context.containers[container].dtype, dtypes.pyobject)
+
+    calls = []
+    if Config.get_bool("frontend", "callbacks_may_keep_arrays"):
+        calls = [call for call in _calls(statements) if not _is_readonly_call(call, state)]
+    if not calls:  # ``values["a"] = A`` stores the array, but ``A[0] = 1`` and ``A += 1`` only change numbers
+        objects = [name for name in (*inputs.containers, *flow.modified) if not is_native(name)]
+        if not flow.modified or not objects:
+            return {}
+    copied = {
+        value.func.value.id
+        for value in inputs.values.values()
+        if isinstance(value, ast.Call) and getattr(value.func, "attr", None) == "copy"
+        if isinstance(value.func.value, ast.Name)
+    }
+    # The previous value of a name that the callback assigns has a generated name
+    names = {value.id: name for name, value in inputs.values.items() if isinstance(value, ast.Name)}
+    result = {}
+    for name, container in inputs.containers.items():
+        if name not in copied and isinstance(context.containers[container], data.Array):
+            name = names.get(name, name) if name.startswith("__previous") else name
+            result[container] = kept_arrays.describe(name, calls, statement.originals[0], state)
+    return result
+
+
+def record_received(container: str, receiver: kept_arrays.KeptArray, state: LoweringState) -> None:
+    """Records that Python may refer to an array from now on, and reports the arrays that DaCe allocates."""
+    context = state.context
+    context.aliases.record_received(container, receiver)
+    roots = [root for root in context.aliases.roots(container) if root in context.containers]
+    if any(context.containers[root].transient for root in roots):
+        state.emitter.report_kept(
+            receiver, f'the memory of "{receiver.array}" stays allocated for as long as Python refers to it'
+        )
+
+
+def _receives_result(
+    previous: tn.PythonCallbackNode,
+    node: tn.PythonCallbackNode,
+    received: dict[str, kept_arrays.KeptArray],
+    state: LoweringState,
+) -> bool:
+    """
+    Whether a callback may keep an array that the one before it computes. In one callback, it would receive the object
+    that the interpreter assigned, instead of the array of the program, which contains a copy of it.
+    """
+    results = set(previous.output_names) & received.keys()
+    for container in results:
+        if not Config.get_bool("frontend", "dont_fuse_callbacks"):
+            receiver = received[container]
+            state.emitter.report_kept(
+                receiver,
+                f'the call is not combined with the one that computes "{receiver.array}", which needs one more call of '
+                "the Python interpreter",
+            )
+    return bool(results)
 
 
 def _record_references(results: set[str], inputs: "_CallbackInputs", state: LoweringState) -> None:
@@ -234,6 +302,7 @@ def _record_stored_arrays(
         modified = context.sequences.modified_lists(statements)
         lists, stored = lists | modified, stored | modified
     lists = {each for name in lists for each in containers_of(name) if is_object(each)}
+    names = {container: name for name in sorted(stored) for container in containers_of(name)}
     stored = {each for name in stored for each in containers_of(name)}
     arrays = sorted(each for each in stored if isinstance(context.containers[each], data.Array))
     if not lists or not arrays:
@@ -241,7 +310,8 @@ def _record_stored_arrays(
     for container in lists:
         context.aliases.record_reference(container, *arrays)
     for container in arrays:
-        context.aliases.record_escape(container)
+        receiver = kept_arrays.describe(names[container], [], statements[0], state)
+        context.aliases.record_escape(container, receiver)
 
 
 def _arrays_of_objects(inputs: "_CallbackInputs", state: LoweringState) -> list[str]:
@@ -268,7 +338,7 @@ def _leave_program(state: LoweringState) -> None:
         state.emitter.emit(tn.ReturnNode())
 
 
-def _separate_array(name: str, is_read: bool, used: set[str], state: LoweringState) -> None:
+def _separate_array(name: str, is_read: bool, used: set[str], statement: OpaqueStmt, state: LoweringState) -> None:
     """
     Gives a name that a callback assigns its own array, if it refers to an array that must not change, such as an
     argument or a part of another array.
@@ -276,6 +346,7 @@ def _separate_array(name: str, is_read: bool, used: set[str], state: LoweringSta
     :param name: The name.
     :param is_read: Whether the callback uses the previous value as well.
     :param used: All names that the callback reads.
+    :param statement: The statement that runs in the callback.
     :param state: The active lowering state.
     """
     binding = state.context.resolve(name)
@@ -286,11 +357,25 @@ def _separate_array(name: str, is_read: bool, used: set[str], state: LoweringSta
         name, used
     ):
         return
+    report_new_array(name, statement, used, state)
     container = state.context.add_container(name, data.Array(descriptor.dtype, descriptor.shape))
     if is_read:
         memlet = Memlet.from_array(binding.container, descriptor)
         state.emitter.emit(tn.CopyNode(target=container, memlet=memlet))
     state.context.bind(name, container)
+
+
+def report_new_array(name: str, statement: ast.stmt, used: set[str], state: LoweringState) -> None:
+    """
+    Reports that an assignment to a name does not use the memory of its previous array, if this is only because Python may
+    keep the array.
+    """
+    for receiver in state.context.receivers_capturing(name, used):
+        state.emitter.report_kept(
+            receiver,
+            f'the new value of "{receiver.array}" at line {getattr(statement, "lineno", 0)} needs another array, instead '
+            "of the memory of the previous value",
+        )
 
 
 #: Functions with a number as the result, and its type
@@ -581,17 +666,18 @@ def _has_accesses(call: ast.Call) -> bool:
     return hasattr(call, "closure_arrays")
 
 
-def _is_readonly_call(call: ast.Call, state: LoweringState, may_keep: bool = True) -> bool:
+def _is_readonly_call(call: ast.Call, state: LoweringState) -> bool:
     """
-    Checks whether a call is known not to modify its arguments.
+    Checks whether a call is known neither to modify its arguments, nor to keep a reference to them after it returned,
+    except in its result.
 
     :param call: The call.
     :param state: The active lowering state.
-    :param may_keep: Whether to include functions that are marked with ``dace.readonly``, which may still keep a reference
-                     to an argument.
     """
     from dace.frontend.python.interface import is_readonly  # Avoid import loop
 
+    if hasattr(call, "is_readonly"):  # ``dace.readonly(f)(x)``
+        return True
     keywords = {keyword.arg for keyword in call.keywords}
     if "out" in keywords or None in keywords:  # ``**arguments`` can contain any argument
         return False
@@ -603,7 +689,7 @@ def _is_readonly_call(call: ast.Call, state: LoweringState, may_keep: bool = Tru
     else:
         name, callee = state.inference.calls.resolve_callee(call.func)
     if is_readonly(callee):
-        return may_keep
+        return True
     try:
         if callee in READONLY_FUNCTIONS:
             return "key" not in keywords and "default" not in keywords

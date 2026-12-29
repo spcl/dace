@@ -49,6 +49,7 @@ from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.exits import extract_exits, leaves_statement
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
+from dace.frontend.python.nextgen.lowering.mechanisms.kept_arrays import report_fallback
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 
 
@@ -77,6 +78,7 @@ def fallback_to_callback(
             raise reason
         raise UnsupportedFeatureError(reason, state.context.filename, statement, category)
 
+    report_fallback(statement, reason, state)
     resolved = getattr(reason, "category", None) or category or "uncategorized"
     reason_text = f"[{resolved}] {reason}"
     results = {name: known for name, known in (results or {}).items() if _is_result(name, known, state)}

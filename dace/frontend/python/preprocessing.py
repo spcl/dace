@@ -2426,6 +2426,37 @@ class MPIResolver(ast.NodeTransformer):
         return node
 
 
+class ReadonlyCallConverter(ast.NodeTransformer):
+    """
+    Replaces ``dace.readonly(f)(x)`` by ``f(x)``, with the attribute ``is_readonly`` on the call. The declaration only
+    applies to this call, so ``f`` itself is not marked.
+    """
+
+    def __init__(self, global_vars: dict[str, Any]) -> None:
+        self.global_vars = global_vars
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        node = self.generic_visit(node)
+        declaration = node.func
+        if not isinstance(declaration, ast.Call) or len(declaration.args) != 1 or declaration.keywords:
+            return node
+        if isinstance(declaration.args[0], ast.Starred) or not self._is_readonly(declaration.func):
+            return node
+        node.func = declaration.args[0]
+        node.is_readonly = True
+        return node
+
+    def _is_readonly(self, function: ast.expr) -> bool:
+        from dace.frontend.python.interface import readonly  # Avoid import loop
+
+        if isinstance(function, ast.Name):
+            return self.global_vars.get(function.id) is readonly
+        if not isinstance(function, ast.Attribute) or not isinstance(function.value, ast.Name):
+            return False
+        module = self.global_vars.get(function.value.id)
+        return isinstance(module, types.ModuleType) and vars(module).get(function.attr) is readonly
+
+
 class ConsumeLoopConverter(ast.NodeTransformer):
     """Rewrites a consume loop into the consume scope it stands for.
 
@@ -2743,6 +2774,9 @@ def preprocess_dace_program(
         isinstance(node, (ast.Global, ast.Nonlocal)) for each in src_ast.body[0].body for node in ast.walk(each)
     ):
         raise TypeError(f'"{f.__name__}" ({src_file}:{src_line}) assigns variables of another scope')
+
+    if native_callbacks:
+        src_ast = ReadonlyCallConverter(global_vars).visit(src_ast)
 
     # Resolve data structures
     src_ast = StructTransformer(global_vars).visit(src_ast)

@@ -28,6 +28,7 @@ from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
 from dace.frontend.python.nextgen.lowering.mechanisms.allocations import insert_allocations
 from dace.frontend.python.nextgen.lowering.mechanisms.dead_temporaries import drop_unread_symbolic_temporaries
 from dace.frontend.python.nextgen.lowering.mechanisms.iteration_symbols import unify_iteration_symbols
+from dace.frontend.python.nextgen.lowering.mechanisms.kept_arrays import connect_kept_arrays
 from dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays import (
     connect_accessed_arrays,
     connect_reachable_arrays,
@@ -74,6 +75,7 @@ def build_schedule_tree(
     no_callbacks: bool = False,
     interpreted: dict[tuple[Any, ...], Exception] | None = None,
     return_form: ReturnForm | None = None,
+    reported: set[Any] | None = None,
 ) -> tn.ScheduleTreeRoot:
     """
     Builds a verified schedule tree from a preprocessed Python program.
@@ -97,6 +99,7 @@ def build_schedule_tree(
         failed (see :attr:`.LoweringState.interpreted`).
     :param return_form: Which results are Python objects. The function calls itself again with this parameter if it finds
         a ``return`` statement that disagrees with a previous one.
+    :param reported: Warnings about kept arrays that were already shown (see :meth:`.TreeEmitter.show_warnings`).
     :return: A verified :class:`ScheduleTreeRoot`.
     :raises CallbackNotAllowedError: If the program, or a function that it calls, needs a callback that is not allowed.
     """
@@ -171,6 +174,7 @@ def build_schedule_tree(
             no_callbacks=no_callbacks,
             interpreted=interpreted,
             return_form=context.return_form,
+            reported=reported,
         )
 
     # Lowering finds the results in the session of the outermost program
@@ -187,14 +191,13 @@ def build_schedule_tree(
     except RuntimeSizeError as error:
         return restart(error.symbolic_arguments)
     except Exception:
-        state.emitter.show_warnings()  # They can explain the error
+        state.emitter.show_warnings(reported)  # They can explain the error
         state.emitter.raise_rejected_callbacks()  # The error can be a result of the callback
         raise
     finally:
         state.progress.done()
     if context.return_form.changed:
         return restart(symbolic_arguments)
-    state.emitter.show_warnings()
     state.emitter.raise_rejected_callbacks()
 
     convert_return_values(root, context.untyped_returns)
@@ -205,6 +208,9 @@ def build_schedule_tree(
     elide_return_copies(root)
 
     drop_unread_symbolic_temporaries(root, context.symbolic_scalar_values)
+
+    connect_kept_arrays(root, state)
+    state.emitter.show_warnings(reported)
 
     serialize_thread_local_scopes(root)
 

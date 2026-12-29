@@ -171,7 +171,8 @@ class LoweringState:
             except PROGRAM_ERRORS:
                 raise
             except Exception as error:
-                if getattr(error, "__noskipcall__", False):  # Raised by the code of a user (``__sdfg__``)
+                # Raised by the code of a user (``__sdfg__``), or a warning that the user turned into an error
+                if getattr(error, "__noskipcall__", False) or isinstance(error, Warning):
                     raise
                 reason = internal_error(error)
             transaction.failed, transaction.reason = True, reason
@@ -206,6 +207,10 @@ class LoweringState:
         interpreted, self.interpreted = self.interpreted, {}
         try:
             fallback.fallback_to_callback(statement, self, transaction.reason, category, results)
+        except UnsupportedFeatureError as error:  # A surrounding statement becomes a callback for the same reason
+            if error is not transaction.reason and error.__cause__ is None:
+                raise error from transaction.reason
+            raise
         finally:
             self.interpreted = interpreted
 

@@ -10,6 +10,7 @@ import ast
 import builtins
 import contextlib
 import copy
+import dataclasses
 import dis
 import functools
 import inspect
@@ -43,7 +44,7 @@ from dace.frontend.python.nextgen.common import (
 )
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
-from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, overlap, streams
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, kept_arrays, overlap, streams
 from dace.frontend.python.nextgen.lowering.registry import (
     LoweringState,
     RecordedCall,
@@ -1277,6 +1278,32 @@ def _reject_callbacks_of_sdfg(sdfg: Any, statement: ast.stmt, state: LoweringSta
         )
 
 
+def _record_kept_arrays(
+    call: ast.Call, sdfg: Any, arguments: dict[str, str], statement: ast.stmt, state: LoweringState
+) -> None:
+    """Records the arrays that functions in the callbacks of a called SDFG may keep."""
+    from dace.frontend.python.nextgen.lowering.rules.callbacks import record_received  # Avoid import loop
+
+    if not Config.get_bool("frontend", "callbacks_may_keep_arrays"):
+        return
+    received, internal = kept_arrays.kept_by_nested_sdfg(sdfg)
+    context = state.context
+    for argument, function in received.items():
+        container = arguments.get(argument)
+        if not isinstance(context.containers.get(container), data.Array):
+            continue
+        name = next((name for name, each in context.bindings.items() if each.container == container), container)
+        receiver = kept_arrays.describe(name, [call], statement, state)
+        receiver = dataclasses.replace(receiver, function=function, caller=receiver.function)
+        record_received(container, receiver, state)
+    if internal is not None:  # Calls in different iterations of a loop use the same memory
+        receiver = kept_arrays.describe("a local array", [call], statement, state)
+        receiver = dataclasses.replace(receiver, function=internal, caller=receiver.function)
+        key = context.fresh_name(f"__kept_in_{sdfg.name}")
+        state.emitter.nested_kept.append(key)
+        context.aliases.record_received(key, receiver)
+
+
 def _lower_sdfg_call(
     target: ast.expr | None,
     call: ast.Call,
@@ -1327,4 +1354,5 @@ def _lower_sdfg_call(
             owns_sdfg=owns_sdfg,
         )
     )
+    _record_kept_arrays(call, sdfg, arguments, statement, state)
     _bind_call_results(target, return_targets, statement, state)

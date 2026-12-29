@@ -1051,6 +1051,9 @@ def _can_overwrite(name: str, statement: ast.Assign, state: LoweringState) -> bo
     if _updates_in_place(statement):
         return True
     if state.context.is_captured(name):
+        from dace.frontend.python.nextgen.lowering.rules.callbacks import report_new_array  # Avoid import loop
+
+        report_new_array(name, statement, set(), state)
         return False
     binding = state.context.bindings[name]
     if isinstance(state.context.containers[binding.container], data.Array):

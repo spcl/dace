@@ -676,7 +676,7 @@ class ProgramContext(Observed):
             return True
         return any(name != source_name and binding.container == container for name, binding in self.bindings.items())
 
-    def is_captured(self, source_name: str, used: Collection[str] = ()) -> bool:
+    def is_captured(self, source_name: str, used: Collection[str] = (), ignore_received: bool = False) -> bool:
         """
         Whether anything other than a name can reach the memory of its array: the caller, a name that is used later (also
         through a view, a reference, or a sequence), or an object in Python. Assigning a new value to the name must not
@@ -684,11 +684,14 @@ class ProgramContext(Observed):
 
         :param source_name: The name.
         :param used: Names that the current statement uses after or while it assigns the name.
+        :param ignore_received: Whether to assume that no function in Python keeps the array that it received.
         """
         container = self.bindings[source_name].container
         if isinstance(self.containers[container], data.Scalar):
             return False
-        if not self.owns_private_memory(container) or container in self.aliases.pinned | self.aliases.received:
+        if not self.owns_private_memory(container) or container in self.aliases.pinned:
+            return True
+        if container in self.aliases.received and not ignore_received:
             return True
         # The name of the same container has always counted as a use, even if nothing reads it
         if any(name != source_name and binding.container == container for name, binding in self.bindings.items()):
@@ -697,6 +700,17 @@ class ProgramContext(Observed):
         return self.is_reachable(
             container, source_name, self.current_names(), live.union(used) if live is not None else None
         )
+
+    def receivers_capturing(self, source_name: str, used: Collection[str] = ()) -> tuple[Any, ...]:
+        """
+        The calls that may keep the array of a name, if they are the only reason why :meth:`is_captured` returns True.
+        """
+        container = self.bindings[source_name].container
+        if container not in self.aliases.received:
+            return ()
+        if self.is_captured(source_name, used, ignore_received=True):
+            return ()
+        return self.aliases.receivers.get(container, ())
 
     def can_be_set(self, container: str) -> bool:
         """
