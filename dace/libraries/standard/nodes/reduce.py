@@ -1394,7 +1394,9 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 )
             else:
                 ime, imx = real_state.add_map(
-                    "reduce_values", {"_i": f"_b0:{schedule.sequential[0]}:16"}, schedule=dtypes.ScheduleType.Sequential
+                    "reduce_values",
+                    {"_i": f"_b0:{schedule.sequential[0]}:{schedule.block[0]}"},
+                    schedule=dtypes.ScheduleType.Sequential,
                 )
 
             id = real_state.add_tasklet("identity", {"a": None, "b": None}, {"o": None}, "o = b")
