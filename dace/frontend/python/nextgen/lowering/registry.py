@@ -7,21 +7,87 @@ programs, so a missing rule is a bug in the frontend and not a user error.
 """
 
 import ast
-from collections.abc import Callable, Iterable
+import copy
+import os
+import traceback
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
+from dace import data, dtypes
+from dace.config import Config
+from dace.frontend.python.common import CallbackNotAllowedError, DaceSyntaxError, InvalidProgram
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.common import CanonicalViolationError, UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.emitter import Checkpoint, TreeEmitter
+from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
 from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.inference import InferenceService
+from dace.frontend.python.nextgen.semantics.revisions import ObservedDict
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: A lowering rule takes (statement, state) and emits schedule tree nodes.
 LoweringRule = Callable[[ast.stmt, "LoweringState"], None]
 
 _RULES: dict[type[ast.stmt], LoweringRule] = {}
+
+
+#: Errors in the program itself, which a callback to the interpreter must not hide
+PROGRAM_ERRORS = (DaceSyntaxError, CallbackNotAllowedError, InvalidProgram)
+
+#: The directory of the frontend, whose stack frames are named in the messages of internal errors
+_FRONTEND_DIRECTORY = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + os.sep
+
+
+def internal_error(error: Exception) -> UnsupportedFeatureError:
+    """
+    Converts an exception that is a bug in the frontend to the reason of a callback.
+
+    :raises Exception: The exception itself, if ``frontend.strict_fallback`` is set.
+    """
+    if Config.get_bool("frontend", "strict_fallback"):
+        raise error
+    location = ""
+    for frame in reversed(traceback.extract_tb(error.__traceback__)):
+        if frame.filename.startswith(_FRONTEND_DIRECTORY):
+            location = f" (in {frame.filename[len(_FRONTEND_DIRECTORY):]}, line {frame.lineno}, {frame.name})"
+            break
+    return UnsupportedFeatureError(f"{type(error).__name__}: {error}{location}", category="internal-error")
+
+
+class Transaction:
+    """
+    Lowering that can be discarded, which restores the entire state: the tree, the context, and the tables of the
+    emitter. Only generated names are not used again. Created by :meth:`LoweringState.transaction`.
+    """
+
+    def __init__(self, state: "LoweringState"):
+        self._state = state
+        self._mark = state.context.revision.begin()
+        self._scope = state.emitter.current_scope
+        self._position = state.emitter.position
+        self._loop_exits = [len(points) for points in state.loop_exits]
+        self._index_arrays = dict(state.index_arrays)
+        self._promoted_scalars = list(state.promoted_scalars)
+        self.failed = False  #: Whether an error discarded the transaction (see :meth:`LoweringState.speculate`)
+        self.reason: UnsupportedFeatureError | None = None  #: The error
+
+    @property
+    def emitted(self) -> list[tn.ScheduleTreeNode]:
+        """The nodes that were added to the scope in which the transaction started."""
+        return self._scope.children[self._position :]
+
+    def rollback(self) -> None:
+        """Discards everything since the start of the transaction, which can then be used for another try."""
+        state = self._state
+        if state.emitter.current_scope is not self._scope:
+            raise CanonicalViolationError("A transaction must be discarded in the scope in which it started")
+        state.emitter.discard_nodes(self._position)
+        state.context.revision.revert(self._mark)
+        for points, count in zip(state.loop_exits, self._loop_exits):
+            del points[count:]
+        state.index_arrays = dict(self._index_arrays)
+        state.promoted_scalars = list(self._promoted_scalars)
 
 
 @dataclass
@@ -45,20 +111,95 @@ class LoweringState:
         self.progress = None
         #: The symbol that was defined from each scalar expression in a range. Reusing it gives both sides of
         #: ``O[0:n] = A[0:n] + 1.0`` the same size (see :meth:`reusable_index_symbol`).
-        self.index_symbols: dict[str, str] = {}
+        self.index_symbols: dict[str, str] = ObservedDict(context.revision)
         #: For each :attr:`index_symbols` entry, the scope, the position after the definition, and the names that it
         #: reads
-        self.index_symbol_sites: dict[str, tuple[Any, int, frozenset[str]]] = {}
-        #: The containers that store index expressions of the current statement, so that each is only computed once
+        self.index_symbol_sites: dict[str, tuple[Any, int, frozenset[str]]] = ObservedDict(context.revision)
+        #: The containers that store index expressions of the current statement, so that each is only computed once.
+        #: Statements in the current one have their own (see :func:`lower_statement`).
         self.index_arrays: dict[str, str] = {}
-        #: Names that refer to a symbol instead of a scalar in the current statement, and their previous meaning. Later
-        #: statements must read the scalar, as a called function can change it.
-        self.promoted_scalars: list[tuple[str, Any]] = []
+        #: Names that refer to a symbol instead of a scalar in the current statement, with their previous and their
+        #: temporary meaning. Later statements must read the scalar, as a called function can change it.
+        self.promoted_scalars: list[tuple[str, Any, Any]] = []
         #: For each loop around the current statement, the points at which an iteration ends
         #: (``mechanisms.loop_carried.LoopExit``).
         self.loop_exits: list[list[Any]] = []
-        #: If not None, calls that result in an SDFG are added to this list instead of creating the SDFG
+        #: The containers that loops needed when they were lowered before (see ``mechanisms.loop_carried.LoopTypes``)
+        self.loop_types: dict[int, Any] = {}
+        #: Statements that must run in the interpreter, because generating code for them failed before, as a mapping from
+        #: their location (see :func:`location_key`) to the error
+        self.interpreted: dict[tuple[Any, ...], Exception] = {}
+        #: If not None, calls that result in an SDFG are added to this list instead of creating the SDFG. This includes
+        #: calls in discarded code.
         self.recorded_calls: list[RecordedCall] | None = None
+
+    @contextmanager
+    def transaction(self) -> Iterator[Transaction]:
+        """
+        Starts a transaction, whose ``rollback`` method discards what was lowered since then. This is the only way to
+        discard code. Errors do not discard anything by themselves, see :meth:`speculate` and :meth:`attempt`.
+        """
+        transaction = Transaction(self)
+        try:
+            yield transaction
+        finally:
+            self.context.revision.end()
+
+    @contextmanager
+    def speculate(self, *errors: type[Exception]) -> Iterator[Transaction]:
+        """
+        Lowers something that may not be supported. If it is not, the state does not change, and ``failed`` is set.
+
+        This also applies to unexpected exceptions, which are bugs in the frontend, unless ``frontend.strict_fallback``
+        is set. Errors in the program itself are still raised.
+
+        :param errors: Other exceptions that mean that something is not supported.
+        """
+        with self.transaction() as transaction:
+            try:
+                yield transaction
+                return
+            except (UnsupportedFeatureError, *errors) as error:
+                reason = error
+            except PROGRAM_ERRORS:
+                raise
+            except Exception as error:
+                if getattr(error, "__noskipcall__", False):  # Raised by the code of a user (``__sdfg__``)
+                    raise
+                reason = internal_error(error)
+            transaction.failed, transaction.reason = True, reason
+            transaction.rollback()
+
+    @contextmanager
+    def attempt(
+        self, statement: ast.stmt, category: str | None = None, keep_type: bool = False
+    ) -> Iterator[Transaction]:
+        """
+        Tries to lower a statement natively, and discards the result and creates a callback if that is not possible
+        (see :meth:`speculate`).
+
+        :param statement: The statement that runs in the callback.
+        :param category: The category of the reason, unless the error has one (see :mod:`.fallback`).
+        :param keep_type: Whether the callback assigns a variable of the type that the attempt chose for its name.
+        """
+        from dace.frontend.python.nextgen.lowering import fallback  # Avoid import loop
+
+        results, before = {}, self.context.bindings.get(_target_name(statement))
+        returned = len(self.context.return_names)
+        with self.speculate() as transaction:
+            try:
+                yield transaction
+            except Exception:
+                results = _descriptors_of_results(statement, returned, before if keep_type else _ANY, self)
+                raise
+        if not transaction.failed:
+            return
+        # Statements that the fallback generates have the same location, but are not responsible for the earlier error
+        interpreted, self.interpreted = self.interpreted, {}
+        try:
+            fallback.fallback_to_callback(statement, self, transaction.reason, category, results)
+        finally:
+            self.interpreted = interpreted
 
     def lower_body(self, body) -> None:
         """Lower a list of canonical statements into the current scope."""
@@ -107,19 +248,10 @@ class LoweringState:
             return None
         return symbol_name
 
-    def forget_index_symbol(self, expression: str) -> None:
-        """Removes an entry of :attr:`index_symbols`."""
-        self.index_symbols.pop(expression, None)
-        self.index_symbol_sites.pop(expression, None)
 
-    def forget_index_symbols_after(self, mark: Checkpoint) -> None:
-        """
-        Removes the :attr:`index_symbols` entries whose definition was discarded by ``TreeEmitter.rollback(mark)``.
-        """
-        scope = self.emitter.current_scope
-        for expression, (site_scope, position, _) in list(self.index_symbol_sites.items()):
-            if site_scope is scope and position > mark.position:
-                self.forget_index_symbol(expression)
+def location_key(location: dtypes.DebugInfo) -> tuple[Any, ...]:
+    """Identifies the statements that were generated from one expression of a program."""
+    return location.filename, location.start_line, location.start_column, location.end_line, location.end_column
 
 
 def rule(*statement_types: type[ast.stmt]) -> Callable[[LoweringRule], LoweringRule]:
@@ -135,12 +267,53 @@ def rule(*statement_types: type[ast.stmt]) -> Callable[[LoweringRule], LoweringR
     return decorator
 
 
+#: Stands for any binding in :func:`_descriptors_of_results`
+_ANY = object()
+
+
+def _target_name(statement: ast.stmt) -> str | None:
+    """The name that a statement assigns, if it does nothing else."""
+    if isinstance(statement, ast.Assign) and isinstance(statement.targets[0], ast.Name):
+        return statement.targets[0].id
+    return None
+
+
+def _descriptors_of_results(
+    statement: ast.stmt, returned: int, previous: Any, state: LoweringState
+) -> dict[str, data.Data]:
+    """
+    The types of what a statement returns and assigns, as far as they are known when lowering it fails.
+
+    :param statement: The statement.
+    :param returned: The number of return values before the statement.
+    :param previous: The meaning of the assigned name before the statement, or ``_ANY`` to ignore the name.
+    :param state: The lowering state, before anything is discarded.
+    :return: The descriptors by the name of the return value (without the prefix of the function) or assigned name.
+    """
+    context, result = state.context, {}
+    # Another ``return`` in the statement can have another type, so all of them must be lowered already
+    returns = [node for node in ast.walk(statement) if isinstance(node, ast.Return) and node.value is not None]
+    count = sum(len(node.value.elts) if isinstance(node.value, ast.Tuple) else 1 for node in returns)
+    if isinstance(statement, ast.Return) or (returns and len(context.return_names) - returned == count):
+        start = f"{context.return_prefix}__return"
+        for name, descriptor in context.containers.items():
+            if name.startswith(start) and not isinstance(descriptor, data.View):
+                result[name[len(context.return_prefix) :]] = copy.deepcopy(descriptor)
+    name = _target_name(statement)
+    binding = context.bindings.get(name)
+    if previous is not _ANY and binding is not None and binding is not previous and binding.kind == "container":
+        descriptor = context.containers.get(binding.container)
+        if type(descriptor) in (data.Array, data.Scalar):
+            result[name] = copy.deepcopy(descriptor)
+    return result
+
+
 def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
     """
     Applies the lowering rule of a canonical statement.
 
-    If the rule raises an :class:`UnsupportedFeatureError`, its nodes are discarded and the statement becomes a
-    callback. Rules can catch the error themselves to use a smaller callback.
+    If the rule raises an :class:`UnsupportedFeatureError`, or fails because of a bug, everything that it did is
+    discarded and the statement becomes a callback (see :meth:`LoweringState.attempt`). Rules can use smaller attempts.
 
     :raises CanonicalViolationError: If no rule exists for the type of statement, which is a bug in the frontend.
     """
@@ -153,25 +326,35 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
         )
     if state.progress is not None:
         state.progress.next()
+    outer = state.index_arrays, state.promoted_scalars
+    state.index_arrays, state.promoted_scalars = {}, []
+    outer_location = state.emitter.location
+    if hasattr(statement, "lineno"):
+        functions = state.context.inline_stack
+        filename = functions[-1].__code__.co_filename if functions else state.context.filename
+        start, end = (statement.lineno, statement.col_offset), (statement.end_lineno, statement.end_col_offset)
+        if end[0] is None:
+            end = start
+        state.emitter.location = dtypes.DebugInfo(*start, *end, filename=filename)
+    earlier_error = state.interpreted.get(location_key(state.emitter.location)) if state.interpreted else None
     # Must precede the rule, which may need the source expression for an error message
     provenance.adopt_statement_source(statement, state.context.expression_sources)
-    statement = state.inference.accesses.replace_index_objects(statement)
-    mark = state.emitter.checkpoint()
-    saved_bindings = state.context.snapshot()
-    state.index_arrays = {}
-    state.promoted_scalars = []
     try:
-        handler(statement, state)
-        for source_name, previous in state.promoted_scalars:
-            if previous is None:
-                state.context.bindings.pop(source_name, None)
-            else:
-                state.context.bindings[source_name] = previous
-    except UnsupportedFeatureError as reason:
-        from dace.frontend.python.nextgen.lowering import fallback  # Avoid import loop
-
-        state.emitter.rollback(mark)
-        state.forget_index_symbols_after(mark)
-        state.context.restore(saved_bindings)
-        # The category shows that no rule expected this error, which makes a bug more likely
-        fallback.fallback_to_callback(statement, state, reason, category="safety-net")
+        # The category shows that no rule expected the error, which makes a bug more likely
+        with state.attempt(statement, category="safety-net", keep_type=earlier_error is not None):
+            handler(state.inference.accesses.replace_index_objects(statement), state)
+            for source_name, previous, promoted in reversed(state.promoted_scalars):
+                if state.context.bindings.get(source_name) is not promoted:
+                    continue  # The statement assigns the name (``n = numpy.ones(n).sum()``)
+                if previous is None:
+                    state.context.bindings.pop(source_name, None)
+                else:
+                    state.context.bindings[source_name] = previous
+            if earlier_error is not None:  # After the rule, so that the types of the results are known
+                message = str(earlier_error).splitlines()[:1]
+                raise UnsupportedFeatureError(
+                    f"{type(earlier_error).__name__}: {''.join(message)}", category="code-generation"
+                )
+    finally:
+        state.emitter.location = outer_location
+        state.index_arrays, state.promoted_scalars = outer

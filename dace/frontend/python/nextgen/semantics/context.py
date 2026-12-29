@@ -18,26 +18,37 @@ import numpy
 import sympy
 
 from dace import data, dtypes, symbolic
+from dace.frontend.python import astutils
 from dace.frontend.python.common import SDFGClosure
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow, tasklet_connections
-from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.parse_cache import CalleeParseCache
 from dace.frontend.python.nextgen.semantics import structures as structure_support
 from dace.frontend.python.nextgen.semantics.callback_graphs import parse_function_argument
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResults
-from dace.frontend.python.nextgen.semantics.revisions import ObservedDict, ObservedNestedDict, Revision
+from dace.frontend.python.nextgen.semantics.revisions import Observed, ObservedDict, Revision
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.sdfg.analysis.intervals import Bounds, Ranges, SignFacts, proven_nonnegative
 from dace.sdfg.sdfg import NestedDict
 
 
+#: Names that Python programs can use, but variables in generated code cannot
+_CPP_KEYWORDS = frozenset(
+    "alignas alignof and_eq asm auto bitand bitor bool case catch char compl const const_cast constexpr decltype "
+    "default delete do double dynamic_cast enum explicit export extern float friend goto inline int long mutable "
+    "namespace new noexcept not_eq nullptr operator or_eq private protected public register reinterpret_cast "
+    "restrict short signed sizeof static static_assert static_cast struct switch template this thread_local throw "
+    "typedef typeid typename union unsigned using virtual void volatile wchar_t xor xor_eq".split()
+)
+
+
 @dataclass
 class BindingSnapshot:
     """
-    The meaning of all names at one point of the program, which can be restored. Containers are not included, so those
-    that were created on a discarded path stay in the repository, which is harmless.
+    The meaning of all names at one point of the program, which can be restored for another path that starts there. To
+    discard what was lowered, use a :class:`~dace.frontend.python.nextgen.lowering.registry.Transaction` instead.
     """
 
     bindings: dict[str, "Binding"]
@@ -253,11 +264,20 @@ def index_sign(
     return None
 
 
-class ProgramContext:
+def _reads_name(sequence: StaticSequence, name: str) -> bool:
+    """Whether an element of a compile-time sequence refers to a name."""
+    return any(isinstance(element, ast.AST) and name in name_flow(element).reads for element in sequence.elements)
+
+
+class ProgramContext(Observed):
     """
     State that all lowering rules share. The schedule tree receives the containers, symbols and constants of this
     object.
     """
+
+    #: Generated names stay unique if the code that uses them is discarded, as caches can contain them
+    _unrecorded = frozenset({"parse_cache", "_name_counter"})
+    _shared = frozenset({"globals"})  # Functions share their globals
 
     def __init__(
         self,
@@ -268,7 +288,7 @@ class ProgramContext:
         constants: dict[str, tuple[data.Data, Any]],
         symbolic_arguments: Collection[str] = (),
     ):
-        #: Increases when an attribute is set or one of the dictionaries changes. Results of analyses are valid until then
+        #: Records when an attribute is set or a container in one changes. Results of analyses are valid until then
         self.revision = Revision()
         self.name = name
         self.filename = filename
@@ -378,6 +398,7 @@ class ProgramContext:
 
         #: Results of library functions
         self.replacement_results = ReplacementResults(self.containers, partial(parse_function_argument, self))
+        self.replacement_results.handles = ObservedDict(self.revision)
 
         #: The closure of the outermost program
         self.closure = SDFGClosure()
@@ -476,7 +497,8 @@ class ProgramContext:
         descriptor.transient = transient
         _settle_optional(descriptor)
         actual_name = name
-        if actual_name in self.containers or actual_name in self.symbols:
+        is_reserved = transient and actual_name in _CPP_KEYWORDS  # Arguments keep the name that the caller uses
+        if actual_name in self.containers or actual_name in self.symbols or is_reserved:
             actual_name = self.fresh_name(f"{name}_")
         self.containers[actual_name] = descriptor
         for free_symbol in descriptor.free_symbols:
@@ -531,6 +553,18 @@ class ProgramContext:
     def bind_static(self, source_name: str, value: StaticSequence) -> None:
         """Bind a source-level name to a compile-time Python sequence value."""
         existing = self.bindings.get(source_name)
+        if existing is not None and _reads_name(value, source_name):
+            # The elements refer to the previous value of the name (``x = [x, x]``)
+            previous = self.fresh_name(f"__previous_{source_name}")
+            self.bindings[previous] = existing
+            for values in (self.static_values, self.constant_values):
+                if source_name in values:
+                    values[previous] = values[source_name]
+            rename = astutils.ASTFindReplace({source_name: ast.Name(previous, ast.Load())})
+            value = StaticSequence([
+                rename.visit(astutils.copy_tree(each)) if isinstance(each, ast.AST) else each
+                for each in value.elements
+            ], value.kind)
         version = existing.version + 1 if existing is not None else 0
         self.bindings[source_name] = Binding(kind="static", version=version)
         self.static_values[source_name] = value
@@ -773,21 +807,12 @@ class ProgramContext:
         """
         Returns the name of the container that a name refers to.
 
-        :raises FrontendError: If the name does not refer to a container.
+        :raises UnsupportedFeatureError: If the name does not refer to a container.
         """
         binding = self.bindings.get(source_name)
         if binding is None or binding.kind != "container" or binding.container not in self.containers:
-            raise FrontendError(f'Name "{source_name}" is not bound to a data container', self.filename, node)
+            raise self.unsupported(f'Name "{source_name}" is not bound to a data container', node, "undefined-name")
         return binding.container
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name != "revision":
-            self.revision.number += 1
-            if type(value) is dict and name != "globals":  # Functions share their globals
-                value = ObservedDict(self.revision, value)
-            elif type(value) is NestedDict:
-                value = ObservedNestedDict(self.revision, value)
-        super().__setattr__(name, value)
 
     def is_nonnegative(self, index: symbolic.SymbolicType, extent: symbolic.SymbolicType) -> bool | None:
         """

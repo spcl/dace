@@ -22,7 +22,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def run_one(mod, name, classic, timeout):
     cmd = [sys.executable, os.path.join(HERE, 'harness.py'), mod, name] + (['classic'] if classic else [])
-    env = dict(os.environ, PYTHONPATH=HERE + os.pathsep + os.environ.get('PYTHONPATH', ''), OMP_NUM_THREADS='2')
+    # As for users: bugs in the frontend create a callback, which is a warning. The tests of the repository are strict.
+    env = dict(os.environ, PYTHONPATH=HERE + os.pathsep + os.environ.get('PYTHONPATH', ''), OMP_NUM_THREADS='2',
+               DACE_frontend_strict_fallback='0')
     try:
         cp = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:

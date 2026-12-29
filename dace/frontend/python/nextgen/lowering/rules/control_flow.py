@@ -6,12 +6,12 @@ Lowering rules for canonical control flow: ``if``, ``while`` and ``for`` stateme
 
 import ast
 import numbers
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 
 import numpy
 
-from dace import dtypes, subsets, symbolic
+from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical import cpa
@@ -52,8 +52,7 @@ _EXITS = (tn.BreakNode, tn.ContinueNode, tn.ReturnNode)
 def lower_if(statement: ast.If, state: LoweringState) -> None:
     """
     Lowers a chain of ``if``/``elif``/``else`` branches. Each branch starts with the meaning of names before the chain,
-    and the results are merged afterwards (see :mod:`~dace.frontend.python.nextgen.semantics.joins`). If this is not
-    possible, the whole chain becomes a callback.
+    and the results are merged afterwards (see :mod:`~dace.frontend.python.nextgen.semantics.joins`).
     """
 
     condition = _lower_condition(statement, state)
@@ -61,23 +60,14 @@ def lower_if(statement: ast.If, state: LoweringState) -> None:
         state.lower_body(statement.body if condition.value else statement.orelse)
         return
 
-    mark = state.emitter.checkpoint()
     before = state.context.snapshot()
-    exits = [len(points) for points in state.loop_exits]
-    try:
-        branch_scopes, branch_ends = _lower_if_chain(statement, condition, before, state)
-        state.context.restore(before)
-        merge_branches(before, branch_ends, branch_scopes, statement, state)
-        last = statement.body[-1] if statement.body else None  # Ignored statements leave an empty body
-        raises = isinstance(last, cpa.OpaqueStmt) and last.always_raises  # For example, an ``assert`` statement
-        if raises or (branch_scopes[0].children and isinstance(branch_scopes[0].children[-1], _EXITS)):
-            branch_facts.assume_false_from_here(condition, state)
-    except UnsupportedFeatureError as reason:
-        state.emitter.rollback(mark)
-        state.context.restore(before)
-        for points, count in zip(state.loop_exits, exits):
-            del points[count:]
-        fallback.fallback_to_callback(statement, state, reason)
+    branch_scopes, branch_ends = _lower_if_chain(statement, condition, before, state)
+    state.context.restore(before)
+    merge_branches(before, branch_ends, branch_scopes, statement, state)
+    last = statement.body[-1] if statement.body else None  # Ignored statements leave an empty body
+    raises = isinstance(last, cpa.OpaqueStmt) and last.always_raises  # For example, an ``assert`` statement
+    if raises or (branch_scopes[0].children and isinstance(branch_scopes[0].children[-1], _EXITS)):
+        branch_facts.assume_false_from_here(condition, state)
 
 
 def _lower_if_chain(
@@ -125,14 +115,50 @@ def _lower_if_chain(
 
 def _python_object_in(test: ast.expr, state: LoweringState) -> str | None:
     """
-    The first name in a condition that refers to a Python object, which only the interpreter can evaluate, or None.
+    The first name in a condition that refers to a Python object, which only the interpreter can evaluate, or None. This
+    includes the truth value of an array, which is an error in Python unless it has one element.
     """
+    elements = {id(node.value) for node in ast.walk(test) if isinstance(node, (ast.Subscript, ast.Attribute))}
+    elements.update(id(each) for node in ast.walk(test) if isinstance(node, ast.Call) for each in node.args)
+    for node in ast.walk(test):  # ``array is None`` is a null test in generated code
+        if isinstance(node, ast.Compare) and all(isinstance(each, (ast.Is, ast.IsNot)) for each in node.ops):
+            elements.update(id(each) for each in (node.left, *node.comparators))
     for node in ast.walk(test):
         binding = state.context.resolve(node.id) if isinstance(node, ast.Name) else None
         descriptor = state.context.containers.get(binding.container) if binding is not None else None
-        if descriptor is not None and isinstance(descriptor.dtype, dtypes.pyobject):
+        if descriptor is None:
+            continue
+        is_array = isinstance(descriptor, data.Array) and any(size != 1 for size in descriptor.shape)
+        if isinstance(descriptor.dtype, dtypes.pyobject) or (is_array and id(node) not in elements):
             return node.id
     return None
+
+
+class _ArrayIdentity(ast.NodeTransformer):
+    """Evaluates ``a is b`` for arrays at compile time, since generated code and callbacks do not know the objects."""
+
+    def __init__(self, state: LoweringState):
+        self.state = state
+
+    def visit_Compare(self, node: ast.Compare) -> ast.expr:
+        self.generic_visit(node)
+        if len(node.ops) != 1 or not isinstance(node.ops[0], (ast.Is, ast.IsNot)):
+            return node
+        context, containers = self.state.context, []
+        for operand in (node.left, node.comparators[0]):
+            binding = context.resolve(operand.id) if isinstance(operand, ast.Name) else None
+            container = binding.container if binding is not None else None
+            if not isinstance(context.containers.get(container), data.Array):
+                return node
+            containers.append(container)
+        descriptors = [context.containers[container] for container in containers]
+        is_same = containers[0] == containers[1]
+        # The caller can pass one array twice, and references can refer to any array
+        unknown = all(not each.transient for each in descriptors)
+        unknown = unknown or any(isinstance(each, data.Reference) for each in descriptors)
+        if not is_same and unknown:
+            raise DaceSyntaxError(None, node, f'"{astutils.unparse(node)}" is only known while the program runs')
+        return ast.copy_location(ast.Constant(is_same == isinstance(node.ops[0], ast.Is)), node)
 
 
 def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
@@ -141,7 +167,8 @@ def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
     callback that returns its truth value precedes the branch.
     """
 
-    return _resolve_condition(_convert_python_object(statement.test, "bool", dtypes.bool, state), state)
+    test = _ArrayIdentity(state).visit(astutils.copy_tree(statement.test))
+    return _resolve_condition(_convert_python_object(test, "bool", dtypes.bool, state), state)
 
 
 def _convert_python_object(value: ast.expr, function: str, dtype: dtypes.typeclass, state: LoweringState) -> ast.expr:
@@ -157,7 +184,9 @@ def _convert_python_object(value: ast.expr, function: str, dtype: dtypes.typecla
     evaluation = ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=call)
     evaluation.annotation = ast.Constant(value=dtype)
     ast.fix_missing_locations(ast.copy_location(evaluation, value))
-    reason = f'the type of "{state.context.describe_expression(python_object)}" is not known'
+    description = state.context.describe_expression(python_object)
+    is_array = isinstance(state.context.containers[state.context.container_of(python_object)], data.Array)
+    reason = f'"{description}" is an array' if is_array else f'the type of "{description}" is not known'
     fallback.fallback_to_callback(evaluation, state, reason, "pyobject-propagation")
     return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), value)
 
@@ -189,55 +218,34 @@ def _check_names(expression: ast.expr, state: LoweringState) -> None:
 
 @rule(ast.While)
 def lower_while(statement: ast.While, state: LoweringState) -> None:
-    _lower_loop(statement, lambda s: _lower_while_loop(statement, s), state, set())
+    loop_carried.lower_loop(statement, lambda s: _lower_while_loop(statement, s), state, set())
 
 
 @rule(ast.For)
 def lower_for(statement: ast.For, state: LoweringState) -> None:
     if cpa.is_range_iterator(statement.iter, state.context.globals):
-        statement.iter.args = [
-            _convert_python_object(argument, "int", dtypes.int64, state) for argument in statement.iter.args
-        ]
+        arguments = [_convert_python_object(argument, "int", dtypes.int64, state) for argument in statement.iter.args]
+        # Surrounding loops can lower the statement again, so it must not change
+        header = ast.copy_location(ast.Call(statement.iter.func, arguments, []), statement.iter)
+        loop = ast.copy_location(ast.For(statement.target, header, statement.body, statement.orelse), statement)
         # The loop variable keeps its value after a loop, and is assigned in every iteration
-        _lower_loop(statement, lambda s: _lower_range_loop(statement, s), state, {statement.target.id})
+        loop_carried.lower_loop(statement, lambda s: _lower_range_loop(loop, s), state, {statement.target.id})
     elif cpa.is_dace_map_iterator(statement.iter, state.context.globals):
         parameters = name_flow(statement.target).bound
-        _lower_loop(statement, lambda s: _lower_map_loop(statement, s), state, parameters)
+        loop_carried.lower_loop(statement, lambda s: _lower_map_loop(statement, s), state, parameters)
     else:
         _lower_iteration(statement, state)
 
 
 def _lower_iteration(statement: ast.For, state: LoweringState) -> None:
-    """Lowers a loop over an iterable object, or runs it in Python (see :mod:`~...mechanisms.iteration`)."""
+    """Lowers a loop over an iterable object (see :mod:`~...mechanisms.iteration`)."""
 
-    mark = state.emitter.checkpoint()
-    before = state.context.snapshot()
-    try:
-        setup, loop = iteration.simplify_loop(statement, state)
-        state.lower_body(setup)
-        if isinstance(loop, ast.For):
-            loop_carried.lower_loop(loop, lambda s: _lower_range_loop(loop, s), state, {loop.target.id})
-        elif loop is not None:
-            loop_carried.lower_loop(loop, lambda s: _lower_while_loop(loop, s), state, set())
-    except UnsupportedFeatureError as reason:
-        state.emitter.rollback(mark)
-        state.context.restore(before)
-        fallback.fallback_to_callback(statement, state, reason)
-
-
-def _lower_loop(
-    statement: ast.stmt, emit_loop: Callable[[LoweringState], None], state: LoweringState, owned_names: set[str]
-) -> None:
-    """Lowers a loop, or runs it in Python if that is not possible (see :mod:`~...mechanisms.loop_carried`)."""
-
-    mark = state.emitter.checkpoint()
-    before = state.context.snapshot()
-    try:
-        loop_carried.lower_loop(statement, emit_loop, state, owned_names)
-    except UnsupportedFeatureError as reason:
-        state.emitter.rollback(mark)
-        state.context.restore(before)
-        fallback.fallback_to_callback(statement, state, reason)
+    setup, loop = iteration.simplify_loop(statement, state)
+    state.lower_body(setup)
+    if isinstance(loop, ast.For):
+        loop_carried.lower_loop(loop, lambda s: _lower_range_loop(loop, s), state, {loop.target.id}, statement)
+    elif loop is not None:
+        loop_carried.lower_loop(loop, lambda s: _lower_while_loop(loop, s), state, set(), statement)
 
 
 def _lower_while_loop(statement: ast.While, state: LoweringState) -> None:

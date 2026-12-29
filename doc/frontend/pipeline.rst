@@ -116,8 +116,21 @@ Callbacks
 ---------
 
 If a mechanism does not support an expression, it raises an ``UnsupportedFeatureError``. ``fallback.py`` then runs the
-statement in the Python interpreter, and warns about it. The nodes that were created for the statement until then are
-removed. Consequently, a missing feature makes a program slower, but does not change its result. Two rules follow:
+statement in the Python interpreter, and warns about it. Consequently, a missing feature makes a program slower, but does
+not change its result.
+
+Each statement is lowered in a *transaction* (``LoweringState.attempt``). ``ProgramContext`` and ``TreeEmitter`` record
+every change of their attributes and containers (see ``semantics/revisions.py``), so that a failed attempt leaves nothing
+behind: no nodes, containers, symbols, or entries in other tables. ``LoweringState.speculate`` does the same without a
+callback. Other objects that exist already, such as descriptors, must be registered with ``Revision.record_attributes``
+before they change, and rules must not change the canonical statements, which may be lowered again.
+
+Any other exception in a rule is a bug in the frontend. It also creates a callback, with the category
+``internal-error``, unless the configuration entry ``frontend.strict_fallback`` is set, as in the tests of DaCe. Errors in
+the program itself (``DaceSyntaxError``) are always raised. If an SDFG cannot be converted, validated or compiled because
+of a statement, ``DaceProgram`` lowers the program again and creates a callback for it (``late_failures.py``).
+
+Two rules follow:
 
 - Raise ``UnsupportedFeatureError``, with a category, for a valid program that the frontend cannot compile. Raise
   ``DaceSyntaxError`` only if Python or NumPy would report an error as well, or if a callback would give a wrong result.

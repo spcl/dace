@@ -2928,7 +2928,7 @@ class SDFG(ControlFlowRegion):
             except Exception:
                 fpath = os.path.join("_dacegraphs", "failing.sdfgz")
                 self.save(fpath, compress=True)
-                print(f"Failing SDFG saved for inspection in {os.path.abspath(fpath)}")
+                print(f"Failing SDFG saved for inspection in {os.path.abspath(fpath)}", file=sys.stderr)
                 raise
 
             # Generate the program folder and write the source files
@@ -3390,7 +3390,13 @@ class SDFG(ControlFlowRegion):
                 if isinstance(node, nd.NestedSDFG):
                     node.sdfg.expand_library_nodes(recursive=recursive)  # Call recursively
                 elif isinstance(node, nd.LibraryNode):
-                    impl_name = node.expand(state)
+                    try:
+                        impl_name = node.expand(state)
+                    except Exception as error:
+                        # Python frontends can create a callback for the statement instead
+                        if not hasattr(error, "program_location"):
+                            error.program_location = node.debuginfo
+                        raise
                     if Config.get_bool("debugprint"):
                         print(f'Automatically expanded library node "{str(node)}" with implementation "{impl_name}".')
                     # We made a copy of the original list of nodes, so we keep

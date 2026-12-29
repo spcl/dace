@@ -133,6 +133,7 @@ def _set_common_type(
             f'Return value "{state.context.describe_expression(value)}" has type {dtype}, but an earlier return in the '
             f"same program has type {descriptor.dtype}. Convert the values, for example with ``astype``.",
         )
+    state.context.revision.record_attributes(descriptor, "dtype")
     descriptor.dtype = promoted
 
 

@@ -37,7 +37,7 @@ mutate_container_arguments                           wrong        WP2
 mutate_object_argument                               rejected     WP9
 optional_argument                                    rejected     WP7
 raise_and_catch_custom                               wrong        WP2
-rebinding_types                                      rejected     WP7,WP3
+rebinding_types                                      wrong        WP7
 return_mixed_types                                   rejected     WP9
 return_none_paths                                    wrong        WP9
 slices_and_objects                                   rejected     WP11,WP9
@@ -47,9 +47,8 @@ with_statement                                       wrong        WP2
 
 # probes_numpy
 arithmetic_broadcasting                              rejected     WP9
-array_truthiness_error                               exc-mismatch WP10
 boolean_mask_2d_and_where                            rejected     WP9
-boolean_mask_read                                    rejected     WP9,WP3
+boolean_mask_read                                    rejected     WP9
 complex_arrays                                       rejected     WP9
 concatenate_stack_dynamic                            rejected     WP9
 data_dependent_sizes                                 wrong        WP2
@@ -59,7 +58,6 @@ integer_array_assign_duplicates_last_wins            flaky        WP10
 integer_array_augassign_duplicates                   wrong        WP10
 integer_true_div_and_power                           rejected     WP9
 linalg_solvers                                       rejected     none
-matmul_dot_einsum                                    rejected     WP3
 name_alias_is_same_array                             wrong        WP1
 out_of_bounds_read                                   exc-mismatch WP10
 out_of_bounds_slice_clamps                           rejected     WP10
@@ -70,8 +68,8 @@ reduction_result_dtypes                              rejected     WP9,WP10
 reshape_transpose_views                              rejected     WP9
 runtime_sized_creation                               rejected     WP9
 scalar_extraction_types                              rejected     WP11,WP9
-shape_attributes                                     rejected     WP9,WP10
-ufunc_out_where_kwargs                               rejected     WP3,WP9
+shape_attributes                                     rejected     WP9
+ufunc_out_where_kwargs                               rejected     WP9
 zero_dim_and_numpy_scalars                           rejected     WP9
 
 # probes_callbacks
@@ -81,7 +79,6 @@ python_objects_through_native_code                   wrong        WP2
 
 # probes_reviewers
 annotation_is_not_a_cast                             wrong        WP7
-array_identity_test                                  rejected     WP1
 asarray_is_not_a_copy                                wrong        WP1
 attribute_set_by_callee                              wrong        WP6
 augassign_index_evaluated_once                       wrong        WP8
@@ -98,7 +95,6 @@ list_alias_append                                    wrong        WP2
 list_append_then_use                                 wrong        WP2
 list_item_assignment                                 rejected     WP2
 list_literal_in_loop                                 wrong        WP2
-loop_bound_from_callback_nested                      rejected     WP3
 none_test_joined_over_branches                       wrong        WP7
 optional_rebound_under_none_test                     rejected     WP7
 positional_ufunc_output                              wrong        WP10
@@ -130,22 +126,16 @@ canonical_pipeline_f7_user_prange                    wrong        WP8
 canonical_pipeline_f8_return_in_try                  rejected     WP9
 canonical_pipeline_f9_chain_in_generator             rejected     WP8
 conditional_import_alias_reviewer                    wrong        WP6
-fallback_of_branch_containing_return_reviewer        rejected     WP3
 index_array_aliases_target_reviewer                  wrong        WP1
 lowering_core_f3_positional_out                      wrong        WP10
 lowering_core_f4_slice_clamp                         wrong        WP10
-lowering_core_f8_if_array                            wrong        WP10
 lowering_mechanisms_f3_index_view_aliases_target     wrong        WP1
 lowering_mechanisms_f5_mask_rank                     wrong        WP10
-lowering_mechanisms_f6_size_one_axis                 rejected     WP10
 lowering_rules_f4_callback_result_array              wrong        WP7
-lowering_rules_f6_break_in_fallback_if               rejected     WP3
-lowering_rules_f7_range_start_from_callback          rejected     WP3
 non_frontend_f4_combiner_in_tasklet                  wrong        WP12
 non_frontend_f5_schedule_tree_roundtrip              wrong        WP12
 non_frontend_f6_exception_in_map                     wrong        WP5
 overlap_through_name_alias_reviewer                  wrong        WP1
-promoted_scalar_after_branches_reviewer              wrong        WP3
 semantics_f12_cmath_sqrt                             wrong        WP7
 semantics_f7_view_of_overwritten_local               wrong        WP1
 semantics_f8_callback_return_hint                    wrong        WP5
@@ -212,8 +202,7 @@ list_ops__4                                          rejected     WP2
 list_ops__5                                          rejected     WP2
 list_ops__6                                          rejected     WP2
 list_ops__7                                          rejected     WP2
-rebinding_types__0                                   rejected     WP7,WP3
-rebinding_types__1                                   rejected     WP7,WP3
+rebinding_types__1                                   wrong        WP7
 slices_and_objects__0                                rejected     WP11
 slices_and_objects__1                                rejected     WP11
 slices_and_objects__2                                rejected     WP11
@@ -225,7 +214,6 @@ tuple_ops__1                                         rejected     WP9
 boolean_mask_2d_and_where__0                         rejected     WP9
 boolean_mask_2d_and_where__3                         rejected     WP9
 boolean_mask_read__0                                 rejected     WP9
-boolean_mask_read__2                                 rejected     WP3
 complex_arrays__5                                    rejected     WP9
 concatenate_stack_dynamic__4                         rejected     WP9
 data_dependent_sizes__4                              wrong        WP2
@@ -233,10 +221,8 @@ int8_wraparound__2                                   rejected     WP9
 int8_wraparound__3                                   exc-mismatch WP10,WP9
 integer_true_div_and_power__1                        rejected     WP9
 integer_true_div_and_power__2                        rejected     WP9
-linalg_solvers__0                                    rejected     WP3
 linalg_solvers__1                                    rejected     none
 linalg_solvers__3                                    rejected     none
-matmul_dot_einsum__9                                 rejected     WP3
 name_alias_is_same_array__2                          wrong        WP1
 out_of_bounds_slice_clamps__0                        rejected     WP10
 out_of_bounds_slice_clamps__1                        rejected     WP10
@@ -256,11 +242,9 @@ runtime_sized_creation__7                            rejected     WP9
 scalar_extraction_types__0                           rejected     WP9
 scalar_extraction_types__1                           rejected     WP11
 scalar_extraction_types__5                           rejected     WP9
-shape_attributes__10                                 rejected     WP10
 shape_attributes__5                                  rejected     WP9
 shape_attributes__6                                  rejected     WP9
 shape_attributes__7                                  rejected     WP9
-ufunc_out_where_kwargs__3                            rejected     WP3
 zero_dim_and_numpy_scalars__2                        rejected     WP9
 zero_dim_and_numpy_scalars__3                        rejected     WP9
 zero_dim_and_numpy_scalars__6                        rejected     WP9

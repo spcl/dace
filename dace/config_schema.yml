@@ -824,6 +824,18 @@ required:
                     Raise all errors out of nested function parsing contexts
                     instead of trying to create a callback implicitly.
 
+            strict_fallback:
+                type: bool
+                title: Raise internal errors of the new frontend
+                default: false
+                description: >
+                    If a statement cannot be lowered because of a bug in the new
+                    Python frontend, it runs in the Python interpreter, and a
+                    performance warning contains the error (with the category
+                    ``internal-error``). If enabled, the error is raised
+                    instead. The tests of DaCe enable it, so that bugs are
+                    visible. Only applies to the new Python frontend.
+
             raise_statements:
                 type: str
                 title: Schedule-tree raise handling
