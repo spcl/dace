@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the access-node sourcing of :class:`~dace.transformation.passes.canonicalize.normalization.normalize_wcr.NormalizeWCR`.
 
 Every WCR edge a Tasklet writes into a map exit, or a NestedSDFG writes anywhere, is sourced

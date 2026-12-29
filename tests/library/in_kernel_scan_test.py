@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A ``Scan`` inside a GPU kernel lowers to the thread-block collective in every shape it has one for.
 
 One kernel iteration per row, each row long enough (``N`` = 1000, four chunks of 256 lanes) that the carry
