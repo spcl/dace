@@ -300,16 +300,16 @@ def test_descriptor_inference_numpy_split_structured_result():
     stree = prog.to_schedule_tree()
 
     # Only `left` is returned, so only its container is elided into `__return`
-    # (see test_operator_inference_add_broadcast); `right` keeps its own name.
+    # (see test_operator_inference_add_broadcast). `right` refers to the container of the result.
     assert "__return" in stree.containers
     left_desc = stree.containers["__return"]
     assert isinstance(left_desc, dace.data.Array)
     assert tuple(left_desc.shape) == (3,)
 
-    assert "right" in stree.containers
-    right_desc = stree.containers["right"]
-    assert isinstance(right_desc, dace.data.Array)
-    assert tuple(right_desc.shape) == (3,)
+    others = [desc for name, desc in stree.containers.items() if name not in ("A", "__return")]
+    assert len(others) == 1
+    assert isinstance(others[0], dace.data.Array)
+    assert tuple(others[0].shape) == (3,)
 
     def test_attribute_inference_size_scalar():
 

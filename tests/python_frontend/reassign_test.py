@@ -63,8 +63,13 @@ def test_reassign_retval():
             tmp2[:] = B
             return tmp2
 
-    with pytest.raises(DaceSyntaxError, match="Return"):
-        shouldfail_retval.to_sdfg()
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # Returns a Python object
+        A, B = np.random.rand(20), np.random.rand(30)
+        assert np.array_equal(shouldfail_retval(A, B, 0), A)
+        assert np.array_equal(shouldfail_retval(A, B, 1), B)
+    else:
+        with pytest.raises(DaceSyntaxError, match="Return"):
+            shouldfail_retval.to_sdfg()
 
 
 if __name__ == "__main__":

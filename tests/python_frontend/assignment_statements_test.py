@@ -116,8 +116,12 @@ def test_multiple_targets_unpacking_invalid():
         b, c, d = np.square(a)
         return b, c, d
 
-    with pytest.raises(DaceSyntaxError):
-        tester.to_sdfg()
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # The same exception as in Python, when the program runs
+        with pytest.raises(ValueError, match="not enough values to unpack"):
+            tester(np.ones((2, 3, 4)))
+    else:
+        with pytest.raises(DaceSyntaxError):
+            tester.to_sdfg()
 
 
 @dace.program
