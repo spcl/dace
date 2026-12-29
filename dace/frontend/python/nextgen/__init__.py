@@ -28,7 +28,7 @@ from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
 from dace.frontend.python.nextgen.lowering.mechanisms.allocations import insert_allocations
 from dace.frontend.python.nextgen.lowering.mechanisms.dead_temporaries import drop_unread_symbolic_temporaries
 from dace.frontend.python.nextgen.lowering.mechanisms.iteration_symbols import unify_iteration_symbols
-from dace.frontend.python.nextgen.lowering.mechanisms.kept_arrays import connect_kept_arrays
+from dace.frontend.python.nextgen.lowering.mechanisms.kept_arrays import allocate_kept_arrays, connect_kept_arrays
 from dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays import (
     connect_accessed_arrays,
     connect_reachable_arrays,
@@ -216,6 +216,7 @@ def build_schedule_tree(
 
     drop_unread_symbolic_temporaries(root, context.symbolic_scalar_values)
 
+    allocate_kept_arrays(root, state)
     connect_kept_arrays(root, state)
     state.emitter.show_warnings(reported)
 

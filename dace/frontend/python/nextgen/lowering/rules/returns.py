@@ -867,6 +867,7 @@ def own_returned_arrays(root: tn.ScheduleTreeRoot, state: LoweringState) -> None
                 continue
             source = copy.memlet.data
             result = state.context.add_container("__owned_object", data.Scalar(dtypes.pyobject()))
+            state.context.aliases.record_reference(result, source)
             code = ast.parse(f"{result} = {tn.OWN_ARRAYS}(__value)").body
             names = {"__value": source, result: result}
             node = tn.PythonCallbackNode(

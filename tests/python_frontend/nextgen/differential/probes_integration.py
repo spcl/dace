@@ -238,7 +238,64 @@ def generator_context_manager_in_loop(A):
     return A
 
 
-# --------------------------------------------------------------------------- A5: persistent arrays in objects
+# ----------------------------------------------------------------------------------- A5: persistent arrays
+
+PERSISTENT = dace.AllocationLifetime.Persistent
+
+
+class Box:
+    def __init__(self, value):
+        self.value = value
+
+
+def _persistent_in_object(A: dace.float64[4]):
+    B = dace.define_local([4], dace.float64, lifetime=PERSISTENT)
+    B[:] = A * 2
+    return Box(B)
+
+
+def _persistent_in_dictionary(A: dace.float64[4]):
+    B = dace.define_local([4], dace.float64, lifetime=PERSISTENT)
+    B[:] = A * 2
+    return {'whole': B, 'parts': [B[1:3]]}
+
+
+def _persistent_kept(A: dace.float64[4]):
+    B = dace.define_local([4], dace.float64, lifetime=PERSISTENT)
+    B[:] = A * 2
+    keep(B)
+    return A + 1
+
+
+# The harness compares the results after the last call
+
+
+@probe('integ.persistent', lambda i: (np.arange(4.0) + i, ), calls=3, program=lambda: dace.program(_persistent_in_object))
+def persistent_array_in_object(A):
+    return Box(A * 2)
+
+
+@probe('integ.persistent',
+       lambda i: (np.arange(4.0) + i, ),
+       calls=3,
+       program=lambda: dace.program(_persistent_in_dictionary))
+def persistent_array_in_dictionary(A):
+    B = A * 2
+    return {'whole': B, 'parts': [B[1:3]]}
+
+
+@probe('integ.persistent',
+       lambda i: (np.arange(4.0) + i, ),
+       calls=3,
+       reset=_reset,
+       state=_kept,
+       program=lambda: dace.program(_persistent_kept))
+def persistent_array_kept(A):
+    keep(A * 2)
+    return A + 1
+
+
+# --------------------------------------------------------------------------- A6: arguments that a loop rebinds
 
 
 @probe('integ.numbers', lambda i: (np.arange(6.0) + 1, 2 + i % 2), calls=1)

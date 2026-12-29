@@ -289,6 +289,36 @@ def connect_kept_arrays(root: tn.ScheduleTreeRoot, state: Any) -> None:
         scope.children.insert(position, node)
 
 
+def allocate_kept_arrays(root: tn.ScheduleTreeRoot, state: Any) -> None:
+    """
+    Allocates persistent arrays in each call if Python may still refer to them after the program returned. The next call
+    would otherwise overwrite them.
+
+    :param root: The complete schedule tree, which is modified in place.
+    :param state: The lowering state.
+    """
+    aliases = state.context.aliases
+    returned = [name for name in aliases.references if name in root.containers and _is_returned_object(name, root)]
+    kept = aliases.received.union(aliases.escaped, *(aliases.roots(name) for name in returned))
+    for name in sorted(kept & root.containers.keys()):
+        descriptor = root.containers[name]
+        if not descriptor.transient or descriptor.lifetime != dtypes.AllocationLifetime.Persistent:
+            continue
+        descriptor.lifetime = dtypes.AllocationLifetime.Automatic
+        for receiver in aliases.receivers.get(name, ()):
+            state.emitter.report_kept(
+                receiver, f'"{receiver.array}" is allocated in each call of the program, although it is persistent'
+            )
+
+
+def _is_returned_object(name: str, root: tn.ScheduleTreeRoot) -> bool:
+    """Whether a container with a Python object is copied to a result of the program."""
+    return isinstance(root.containers[name].dtype, dtypes.pyobject) and any(
+        isinstance(node, tn.CopyNode) and node.memlet.data == name and node.target.startswith("__return")
+        for node in root.preorder_traversal()
+    )
+
+
 def _access(names: list[str], root: tn.ScheduleTreeRoot) -> tn.TaskletNode:
     """A node without code that reads arrays, which transformations do not remove."""
     connectors = {f"__in_{name}": dtypes.pointer(root.containers[name].dtype) for name in names}
