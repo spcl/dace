@@ -354,6 +354,7 @@ def _bind_index_symbol(name: str, value: ast.expr, inferred: Inferred, state: Lo
     if read is None:
         return False
     symbol_name = state.context.fresh_name(f"__idx_{name.lstrip('_')}_")
+    state.context.deferred_symbols[symbol_name] = f'the value of "{state.context.describe_expression(value)}"'
     state.emitter.define_symbol(symbol_name, read, access.descriptor.dtype)
     state.context.bind_symbol(name, access.descriptor.dtype, symbol_name=symbol_name)
     return True

@@ -252,11 +252,11 @@ def _reject_out_of_range(node: ast.Subscript, subset: subsets.Range, descriptor:
         start, end = _constant_bound(bounds[0]), _constant_bound(bounds[1])
         # Ranges include their end
         if (start is not None and start < 0) or (end is not None and end >= extent):
-            raise DaceSyntaxError(
-                None,
-                node,
+            raise UnsupportedFeatureError(
                 f'Index out of range in "{astutils.unparse(node)}": axis {axis} of this access spans '
-                f"[{start}, {end}], but the container has {extent} element(s) along it.",
+                f"[{start}, {end}], but the container has {extent} element(s) along it",
+                node=node,
+                category="index-out-of-range",
             )
 
 
@@ -409,6 +409,8 @@ def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
         )
     # The names of structure members contain dots, which are not valid in symbols
     symbol_name = state.context.fresh_name(f"__idx_{access.container.lstrip('_').replace('.', '_')}_")
+    # Containers with this size cannot be returned. The description is part of the error message
+    state.context.deferred_symbols[symbol_name] = f'the value of "{astutils.unparse(read)}"'
     state.emitter.define_symbol(symbol_name, expression, dtype)
     state.record_index_symbol(expression, symbol_name, (access.container,))
     if expression == access.container:
