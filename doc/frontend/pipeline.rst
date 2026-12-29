@@ -212,3 +212,25 @@ Extending the frontend
 
 Tests are in ``tests/python_frontend/nextgen``. A test should run the program and compare its result to Python, and check
 that the schedule tree does not contain more callbacks than necessary.
+
+Comparing the callbacks of both frontends
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+If the environment variable ``DACE_TESTING_CALLBACK_REPORT`` contains the path of a file, every run of ``pytest`` writes
+the outcome of each test to it, and the callbacks of each program that the test parsed. ``tests/callback_report.py``
+prints all differences between two such files:
+
+.. code-block:: sh
+
+    DACE_TESTING_CALLBACK_REPORT=classic.jsonl DACE_frontend_use_nextgen=0 pytest tests/numpy
+    DACE_TESTING_CALLBACK_REPORT=nextgen.jsonl DACE_frontend_use_nextgen=1 pytest tests/numpy
+    python tests/callback_report.py classic.jsonl nextgen.jsonl
+
+It lists the tests that only pass with one frontend, and the programs for which the new frontend generates more or fewer
+callbacks, with the reasons. With ``--fail-on-more``, the exit code is 1 if there are more. The script also compares two
+result files of ``tests/python_frontend/nextgen/differential/run_probes.py``, with and without ``--classic``. The job
+``callback-report`` of the General Tests workflow prints both reports and adds them to its summary.
+
+The report counts the tasklets that call Python in the SDFG before simplification. A callback in a loop counts once. The
+new frontend combines adjacent statements into one callback, so that fewer callbacks do not always mean less work in
+Python.
