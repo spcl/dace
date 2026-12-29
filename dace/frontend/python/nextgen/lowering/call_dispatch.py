@@ -25,7 +25,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
     elementwise,
     streams,
 )
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics.inferred import Inferred
 from dace.frontend.python.nextgen.semantics.values import value_expression
 
@@ -239,7 +239,7 @@ def _lower_registry_call(
         return True
     if inferred.is_none_output and target is not None:
         return False  # Assigns ``None``
-    out_access = _out_keyword_access(call, state) if target is None and inferred.is_data else None
+    output = _output_argument(call, state) if inferred.is_data else None
 
     # Operations on scalars that also have to work in dataflow scopes, where replacements cannot be used
     if target is not None and not call.keywords:
@@ -270,15 +270,21 @@ def _lower_registry_call(
     ufunc_form = state.inference.calls.resolve_ufunc_call(call)
     if ufunc_form is not None:
         ufunc, ufunc_method = ufunc_form
+        keywords = [keyword.arg for keyword in call.keywords]
+        out_access = resolve_access(output, state) if output is not None else None
         if (
             ufunc_method is None
-            and (not call.keywords or (out_access is not None and [k.arg for k in call.keywords] == ["out"]))
+            and keywords == (["out"] if out_access is not None and len(call.args) <= ufunc.nin else [])
             and not inferred.is_data_tuple
             and (target is not None or out_access is not None)
         ):
-            # Arguments after the first ``nin`` are outputs
+            if out_access is not None:
+                _check_output_type(call, ufunc.nin, out_access, statement, state)
             target_access = out_access or replacement_calls.target_access(target, inferred, statement, state)
             elementwise.emit_ufunc(target_access, ufunc.__name__, call.args[: ufunc.nin], statement, state)
+            if out_access is not None and target is not None:  # The call returns its output argument
+                result = ast.Assign(targets=[target], value=output)
+                lower_statement(ast.fix_missing_locations(ast.copy_location(result, statement)), state)
             return True
 
     if target is not None and qualname in creation.CREATION_CALLS:
@@ -326,17 +332,33 @@ def _converter_dtype(qualname: str) -> dtypes.typeclass | None:
         return None
 
 
-def _out_keyword_access(call: ast.Call, state: LoweringState) -> DataAccess | None:
+def _output_argument(call: ast.Call, state: LoweringState) -> ast.expr | None:
     """
     The output argument of a call, which is either ``out=`` or follows the inputs of a NumPy universal function
     (``numpy.add(A, B, C)``). Returns None if there is none.
     """
     for keyword in call.keywords:
         if keyword.arg == "out":
-            return resolve_access(keyword.value, state)
+            return keyword.value
     ufunc_form = state.inference.calls.resolve_ufunc_call(call)
     if ufunc_form is not None:
         ufunc, ufunc_method = ufunc_form
         if ufunc_method is None and len(call.args) > ufunc.nin:
-            return resolve_access(call.args[ufunc.nin], state)
+            return call.args[ufunc.nin]
     return None
+
+
+def _check_output_type(
+    call: ast.Call, inputs: int, output: DataAccess, statement: ast.stmt, state: LoweringState
+) -> None:
+    """
+    Checks that a NumPy universal function can store its result in an output argument.
+
+    :param inputs: The number of inputs of the function, which are its first arguments.
+    :raises UnsupportedFeatureError: If it cannot, so that NumPy raises its own error.
+    """
+    result = state.inference.calls.infer_call(ast.Call(func=call.func, args=call.args[:inputs], keywords=[]))
+    dtype = result.descriptor.dtype if result is not None and result.is_data else output.descriptor.dtype
+    if not numpy.can_cast(dtype.type, output.descriptor.dtype.type, casting="same_kind"):
+        message = f"Cannot store {dtype} values in an array of {output.descriptor.dtype}"
+        raise state.context.unsupported(message, statement, "ufunc")

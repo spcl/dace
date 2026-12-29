@@ -1409,7 +1409,7 @@ def _create_subgraph(
                 nested_sdfg_outputs = dict()
 
                 for idx, arg in enumerate(inputs + [where]):
-                    if not (isinstance(arg, str) and arg in sdfg.arrays.keys()):
+                    if not (isinstance(arg, str) and arg in sdfg.arrays.keys()) or arg in nested_sdfg_inputs:
                         continue
                     arg_data = sdfg.arrays[arg]
                     conn_name = nested_sdfg._find_new_name(arg)
@@ -1482,7 +1482,7 @@ def _create_subgraph(
                     {n for n, _ in nested_sdfg_outputs.values()},
                 )
                 me, mx = state.add_map(state.label + "_map", map_indices)
-                for arg in inputs + [where]:
+                for arg in dict.fromkeys([*inputs, where]):
                     if not (isinstance(arg, str) and arg in sdfg.arrays.keys()):
                         continue
                     n = state.add_read(arg)
