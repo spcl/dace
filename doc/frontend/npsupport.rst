@@ -78,12 +78,14 @@ The following operations have changed:
 
 A Python number adopts the type of the other operand: if ``a`` contains ``float32`` values, so does ``a * 0.5``. In the
 new Python frontend, the same applies to operators with variables that only refer to Python numbers, such as
-``factor = 0.5; a * factor``. Arguments of a program have the type of their annotation, or of the value that is passed.
+``factor = 0.5; a * factor``, the variable of a loop, or ``a.shape[0]``. An argument without a type hint, or with the
+hint ``int`` or ``float``, is a Python number if the program is called with one. Other arguments have the type of their
+annotation or of the NumPy scalar that is passed.
 
-There are two differences to NumPy:
+In the classic frontend, there are two differences to NumPy, for which the new Python frontend raises the errors of NumPy:
 
 - An integer literal that does not fit the type of the other operand, e.g., ``a + 300`` for 8-bit integers, is a 64-bit
-  integer. NumPy raises an error.
-- A negative power of an integer is a ``float64`` value if the exponent is a literal, e.g., ``a ** -1``. NumPy raises an
-  error. DaCe does not check whether the exponent is negative if it is only known when the program runs, in which case
-  the result is undefined.
+  integer.
+- A negative power of an integer is a ``float64`` value if the exponent is a literal, e.g., ``a ** -1``. The classic
+  frontend does not check whether the exponent is negative if it is only known when the program runs, in which case the
+  result is undefined.
