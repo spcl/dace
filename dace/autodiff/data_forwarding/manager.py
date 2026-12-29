@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ from dace.autodiff.base_abc import AutoDiffException
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import graph as dgraph
 from dace.sdfg import utils as sdfg_utils
+from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.state import LoopRegion, SymbolResolver
 from dace.subsets import Range
 
@@ -360,38 +362,24 @@ class DataForwardingManager:
 
         if not overwritten:
             # There is no overwrite so far
-            # Check if this state is within a loop
+            # Any enclosing loop repeats this state, so a write anywhere in the outermost one may overwrite the value
+            outermost_loop = None
             is_in_loop, loop = ad_utils.state_within_loop(forward_state)
-            if is_in_loop:
-                # Check if there is any write to this access node within the loop
-                loop_matches = [
+            while is_in_loop:
+                outermost_loop = loop
+                is_in_loop, loop = ad_utils.state_within_loop(loop)
+            if outermost_loop is not None:
+                writes = [
                     (nd, parent)
-                    for nd, parent in loop.all_nodes_recursive()
-                    if isinstance(nd, nodes.AccessNode) and nd.data == node.data
+                    for nd, parent in outermost_loop.all_nodes_recursive()
+                    if isinstance(nd, nodes.AccessNode) and nd.data == node.data and len(parent.in_edges(nd)) > 0
                 ]
-                for match, match_parent in loop_matches:
-                    # Check if this node has an incoming edge
-                    if len(match_parent.in_edges(match)) > 0:
-                        overwritten = True
-
-                if overwritten and len(matches) == 1:
-                    # Check if the overwrite is from constant arrays
-                    # This means that the same value will be assigned at each iteration of the loop
-                    # And no storing is necessary
-                    match, match_parent = loop_matches[0]
-                    all_read_only = True
-                    for edge in match_parent.edge_bfs(match, reverse=True):
-                        if edge.data.subset is not None and len(edge.data.subset.free_symbols) != 0:
-                            all_read_only = False
-                            break
-                        if isinstance(edge.src, nodes.AccessNode):
-                            # The memlet needs to be constant
-                            if edge.src.data not in self.bwd_generator.read_only_arrays:
-                                all_read_only = False
-                                break
-                            # Check if the data is read only
-                    if all_read_only:
-                        overwritten = False
+                # A single write that stores the same value in each iteration does not require storing
+                overwritten = len(writes) > 0 and not (
+                    len(matches) == 1
+                    and len(writes) == 1
+                    and self.is_repeated_constant_write(*writes[0], read_state=forward_state)
+                )
 
         # Iterate through all the predecessor occurrences
         for nd, parent in matches[: index + 1]:
@@ -399,6 +387,27 @@ class DataForwardingManager:
             if len(parent.in_edges(nd)) > 0:
                 recomputable = True
         return overwritten, recomputable
+
+    def is_repeated_constant_write(
+        self, write: nodes.AccessNode, write_state: SDFGState, read_state: SDFGState
+    ) -> bool:
+        """Check if a write always stores the same value, and always runs before ``read_state``."""
+        # Find the block of the write's region that contains the read
+        region = write_state.parent_graph
+        block = read_state
+        while block is not None and block.parent_graph is not region:
+            block = block.parent_graph
+        if block is None:
+            return False
+        if block is not write_state and write_state not in cfg_analysis.all_dominators(region)[block]:
+            return False
+
+        for edge in write_state.edge_bfs(write, reverse=True):
+            if edge.data.wcr is not None or edge.data.free_symbols or edge.src.free_symbols:
+                return False
+            if isinstance(edge.src, nodes.AccessNode) and edge.src.data not in self.bwd_generator.read_only_arrays:
+                return False
+        return True
 
     def _connect_forward_accessnode_not_overwritten(
         self,
