@@ -234,3 +234,6 @@ result files of ``tests/python_frontend/nextgen/differential/run_probes.py``, wi
 The report counts the tasklets that call Python in the SDFG before simplification. A callback in a loop counts once. The
 new frontend combines adjacent statements into one callback, so that fewer callbacks do not always mean less work in
 Python.
+
+For probes, the counts are the numbers of warnings about callbacks, which are one per statement even if several statements
+become one callback.
