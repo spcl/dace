@@ -827,6 +827,14 @@ class ArgReductionLift:
             return False, None, 0
         return True, idx_name, offset
 
+    def subscript_guard(self, text: str, loop: LoopRegion, sdfg: SDFG) -> tuple | None:
+        """The parts of :meth:`_guard_comparison` for a comparison that names the array element itself."""
+        parsed = self.parse_scalar_comparison(text, loop, sdfg)
+        if parsed is None:
+            return None
+        op_ast, carrier_name, transform, input_array, gather_base, gather_coeff = parsed
+        return op_ast, GUARDED_FOLDS[op_ast], None, carrier_name, transform, input_array, gather_base, gather_coeff
+
     def _guard_comparison(
         self,
         loop: LoopRegion,
@@ -842,29 +850,19 @@ class ArgReductionLift:
             return None
         if prep:
             text = substitute_scalar_names(self.condition_expression(loop, cond_block, cond_codeblock), prep)
-            parsed = None if text is None else self.parse_scalar_comparison(text, loop, sdfg)
-            if parsed is None:
-                return None
-            op_ast, carrier_name, transform, input_array, gather_base, gather_coeff = parsed
-            return op_ast, GUARDED_FOLDS[op_ast], None, carrier_name, transform, input_array, gather_base, gather_coeff
+            return None if text is None else self.subscript_guard(text, loop, sdfg)
         # Guard comparison may be bound by a symbol or inline.
-        inline_gather = None
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", cond_expr_str):
             op_ast, gather_sym_name, carrier_name, transform = self._resolve_tmp_iedge(loop, cond_block, cond_expr_str)
         else:
             op_ast, gather_sym_name, carrier_name, transform = self._parse_comparison(cond_expr_str)
             if op_ast is None:
-                # Inline array subscript comparison.
-                parsed = self._parse_inline_subscript_comparison(cond_expr_str, loop.loop_variable, loop)
-                if parsed is not None:
-                    op_ast, inline_gather, carrier_name, transform = parsed
-                    gather_sym_name = None
+                return self.subscript_guard(cond_expr_str, loop, sdfg)
         if op_ast is None or carrier_name is None:
             return None
         # Normalize reversed ``x < a[i]`` to ``a[i] > x``.
         if (
-            inline_gather is None
-            and transform is None
+            transform is None
             and (
                 gather_sym_name in sdfg.arrays
                 or any(gather_sym_name in e.data.assignments for e in true_branch.all_interstate_edges())
@@ -874,18 +872,12 @@ class ArgReductionLift:
             gather_sym_name, carrier_name, op_ast = carrier_name, gather_sym_name, MIRRORED_CMP[op_ast]
         op = GUARDED_FOLDS[op_ast]
 
-        # Resolve gather array and affine index from inline subscript or one-level binding.
-        if inline_gather is not None:
-            input_array, gather_base, gather_coeff = inline_gather
-            if input_array not in sdfg.arrays:
-                return None
-        else:
-            if gather_sym_name is None:
-                return None
-            gather = self._resolve_gather_iedge(loop, gather_sym_name, loop.loop_variable, sdfg)
-            if gather is None:
-                return None
-            input_array, gather_base, gather_coeff = gather
+        if gather_sym_name is None:
+            return None
+        gather = self._resolve_gather_iedge(loop, gather_sym_name, loop.loop_variable, sdfg)
+        if gather is None:
+            return None
+        input_array, gather_base, gather_coeff = gather
         return op_ast, op, gather_sym_name, carrier_name, transform, input_array, gather_base, gather_coeff
 
     def _single_child_region(self, region: ControlFlowRegion, want_type: type[BlockT]) -> BlockT | None:
@@ -1239,44 +1231,6 @@ class ArgReductionLift:
         if lhs_name is None or rhs_name is None:
             return None, None, None, None
         return op_cls, lhs_name, rhs_name, transform
-
-    def _parse_inline_subscript_comparison(
-        self, expr_str: str, loop_var: str, loop: LoopRegion
-    ) -> tuple[CompareOp, tuple[str, symbolic.SymbolicType, symbolic.SymbolicType], str, str | None] | None:
-        """Parse a comparison whose gather is an INLINE array subscript: ``[f](array[b + c*i]) OP carrier``."""
-        try:
-            tree = ast.parse(expr_str, mode="eval").body
-        except SyntaxError:
-            return None
-        if not (isinstance(tree, ast.Compare) and len(tree.ops) == 1 and len(tree.comparators) == 1):
-            return None
-        op_cls = type(tree.ops[0])
-        if op_cls not in GUARDED_FOLDS:
-            return None
-        carrier = self._extract_name(tree.comparators[0])
-        if carrier is None:
-            return None
-        left, transform = tree.left, None
-        if (
-            isinstance(left, ast.Call)
-            and isinstance(left.func, ast.Name)
-            and left.func.id in self.SUPPORTED_TRANSFORMS
-            and len(left.args) == 1
-            and not left.keywords
-        ):
-            transform, left = left.func.id, left.args[0]
-        if not (isinstance(left, ast.Subscript) and isinstance(left.value, ast.Name)):
-            return None
-        array = left.value.id
-        idx = left.slice
-        if isinstance(idx, (ast.Tuple, ast.Slice, ast.List)):
-            return None
-        idx_str = ast.unparse(idx)
-        aff = self._affine_index_in_loop_var(idx_str, loop_var, loop)
-        if aff is None:
-            return None
-        base, coeff = aff
-        return op_cls, (array, base, coeff), carrier, transform
 
     def _resolve_tmp_iedge(
         self, loop: LoopRegion, cond_block: ConditionalBlock, tmp_sym: str

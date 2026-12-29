@@ -666,6 +666,17 @@ def test_scan_store_moves_after_the_loop_and_values_hold():
     assert np.allclose(out, [(a * a).sum(), (a * b).sum()])
 
 
+# Reproducer (never remove): the search reported a scan store that the rewrite then refused, because its loop may be
+# empty and leaves over a conditional edge (review finding dead-stores-4)
+def test_a_scan_store_behind_a_conditional_exit_is_not_reported_as_sinkable():
+    sdfg = two_scans_last.to_sdfg(simplify=True)
+    (loop,) = [region for region in sdfg.all_control_flow_regions() if isinstance(region, LoopRegion)]
+    assert len(scan_sink_stores(sdfg)) == 2
+    (leaving,) = loop.parent_graph.out_edges(loop)
+    leaving.data.condition = dace.properties.CodeBlock("N > 3")
+    assert scan_sink_stores(sdfg) == {}
+
+
 @dace.program
 def peel_transient(b: dace.float64[N], c: dace.float64[N], d: dace.float64[N], out: dace.float64[N]):
     tmp = np.zeros(N)
@@ -700,6 +711,33 @@ def test_loop_carried_argument_store_peels_and_transient_stays():
     got_a, got_b, got_c, got_d = a0.copy(), b0.copy(), c0.copy(), d0.copy()
     sdfg(a=got_a, b=got_b, c=got_c, d=got_d, N=n)
     assert np.allclose(got_a, want_a) and np.allclose(got_b, want_b)
+
+
+def overwritten_copies(count: int) -> dace.SDFG:
+    """``t = a; t = b; out = t`` for ``count`` transients in one state: every first copy is dead."""
+    sdfg = dace.SDFG("overwritten_copies")
+    for name in ("a", "b", "out"):
+        sdfg.add_array(name, [count, 4], dace.float64)
+    state = sdfg.add_state()
+    for row in range(count):
+        name, _ = sdfg.add_transient(f"t{row}", [4], dace.float64)
+        first, second = state.add_access(name), state.add_access(name)
+        state.add_nedge(state.add_read("a"), first, dace.Memlet(f"a[{row}, 0:4] -> [0:4]"))
+        state.add_nedge(first, second, dace.Memlet())
+        state.add_nedge(state.add_read("b"), second, dace.Memlet(f"b[{row}, 0:4] -> [0:4]"))
+        state.add_nedge(second, state.add_write("out"), dace.Memlet(f"{name}[0:4] -> [{row}, 0:4]"))
+    return sdfg
+
+
+def test_the_dead_writes_of_one_analysis_go_together():
+    sdfg = overwritten_copies(5)
+    assert len([found for found in element_liveness(sdfg) if not found.live]) == 5
+    with mock.patch.object(dead_stores, "element_liveness", autospec=True, side_effect=element_liveness) as analyses:
+        assert EliminateDeadStores().apply_pass(sdfg, {}) == 5
+    assert analyses.call_count == 2
+    a, b, out = np.zeros((5, 4)), np.random.rand(5, 4), np.zeros((5, 4))
+    sdfg(a=a, b=b, out=out)
+    assert np.array_equal(out, b)
 
 
 def unread_copy_chain() -> dace.SDFG:
@@ -1008,7 +1046,9 @@ if __name__ == "__main__":
     test_dump_row_fill_is_removed_and_store_is_guarded()
     test_affine_row_map_shrinks_and_values_hold()
     test_scan_store_moves_after_the_loop_and_values_hold()
+    test_a_scan_store_behind_a_conditional_exit_is_not_reported_as_sinkable()
     test_loop_carried_argument_store_peels_and_transient_stays()
+    test_the_dead_writes_of_one_analysis_go_together()
     test_scan_sink_stores_analyses_the_parent_once_for_many_outputs()
     test_the_liveness_reads_the_control_flow_of_each_sdfg_once()
     test_one_analysis_derives_the_facts_of_each_sdfg_once()

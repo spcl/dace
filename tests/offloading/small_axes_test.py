@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A kernel never puts a SMALL axis on its grid.
 
 ``nblks`` is declared ``SMALL``: a handful of blocks, much smaller than ``nproma`` and ``nlev``. A map over both kinds

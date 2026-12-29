@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The device scans that batch many independent scans into one call: the residue classes of a strided scan
 and the rows of a segmented one.
 

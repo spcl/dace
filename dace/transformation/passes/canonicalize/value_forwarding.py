@@ -10,6 +10,7 @@ else reads them.
 import ast
 import copy as copy_module
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -516,12 +517,13 @@ def copy_ordered(state: SDFGState, found: CopyMap, roots: list[MultiConnectorEdg
     return True
 
 
-def access_nodes_by_state(sdfg: SDFG) -> dict[str, dict[SDFGState, list[nodes.AccessNode]]]:
-    """Every access node of ``sdfg``'s own states, by data name and then by state (in state order)."""
-    held: dict[str, dict[SDFGState, list[nodes.AccessNode]]] = {}
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            held.setdefault(node.data, {}).setdefault(state, []).append(node)
+def nodes_by_state(
+    accesses: list[tuple[SDFGState, nodes.AccessNode]],
+) -> dict[SDFGState, list[nodes.AccessNode]]:
+    """The access nodes of one container (an entry of :func:`accesses_of`) by state, in state order."""
+    held: dict[SDFGState, list[nodes.AccessNode]] = {}
+    for state, node in accesses:
+        held.setdefault(state, []).append(node)
     return held
 
 
@@ -976,14 +978,14 @@ def foldable_scalar_read(
     sdfg: SDFG,
     state: SDFGState,
     copy_edge: MultiConnectorEdge[Memlet],
-    counts: dict[str, int],
+    uses: Counter[str],
     scopes: bool = False,
     resolver: SymbolResolver | None = None,
 ) -> Memlet | None:
     """The direct read of the source element if the scalar copy ``copy_edge`` may fold, else ``None``."""
     scalar = copy_edge.dst
     desc = sdfg.arrays[scalar.data]
-    if not (isinstance(desc, data.Scalar) and desc.transient and counts.get(scalar.data) == 1):
+    if not (isinstance(desc, data.Scalar) and desc.transient and uses[scalar.data] == 1):
         return None
     if state.in_degree(scalar) != 1 or wcr_writer(copy_edge) or copy_edge.data.is_empty():
         return None
@@ -1061,13 +1063,13 @@ def foldable_scalar_write(
     sdfg: SDFG,
     state: SDFGState,
     produce: MultiConnectorEdge[Memlet],
-    counts: dict[str, int],
+    uses: Counter[str],
     resolver: SymbolResolver | None = None,
 ) -> MultiConnectorEdge[Memlet] | None:
     """The copy edge out of the result scalar ``produce`` fills, if the scalar may fold away."""
     scalar = produce.dst
     desc = sdfg.arrays[scalar.data]
-    if not (isinstance(desc, data.Scalar) and desc.transient and counts.get(scalar.data) == 1):
+    if not (isinstance(desc, data.Scalar) and desc.transient and uses[scalar.data] == 1):
         return None
     if not isinstance(produce.src, nodes.Tasklet) or state.in_degree(scalar) != 1 or wcr_writer(produce):
         return None
@@ -1137,12 +1139,12 @@ def next_state(state: SDFGState) -> SDFGState | None:
 
 
 def foldable_call_result(
-    sdfg: SDFG, state: SDFGState, produce: MultiConnectorEdge[Memlet], counts: dict[str, int]
+    sdfg: SDFG, state: SDFGState, produce: MultiConnectorEdge[Memlet], uses: Counter[str]
 ) -> tuple[SDFGState, MultiConnectorEdge[Memlet]] | None:
     """The next state and its copy of the result scalar a library node fills, if the node may write in place."""
     scalar = produce.dst
     desc = sdfg.arrays[scalar.data]
-    if not (isinstance(desc, data.Scalar) and desc.transient and counts.get(scalar.data) == 2):
+    if not (isinstance(desc, data.Scalar) and desc.transient and uses[scalar.data] == 2):
         return None
     call = produce.src
     if not isinstance(call, nodes.LibraryNode) or wcr_writer(produce):
@@ -1169,15 +1171,10 @@ def foldable_call_result(
     return following, target
 
 
-def scalar_counts(sdfg: SDFG) -> dict[str, int]:
-    """Access-node uses per container, plus one for every name control flow reads (it hides a use)."""
-    counts: dict[str, int] = {}
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            counts[node.data] = counts.get(node.data, 0) + 1
-    for name in loop_analysis.control_reads(sdfg) & counts.keys():
-        counts[name] += 1
-    return counts
+def uses_of(accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]], named: OrderedSet[str]) -> Counter[str]:
+    """Access-node uses per container of :func:`accesses_of`, plus one for every name in ``named``, the control reads
+    of the SDFG (they hide a use)."""
+    return Counter({name: len(held) + (name in named) for name, held in accesses.items()})
 
 
 def range_read(state: SDFGState, read: MultiConnectorEdge[Memlet]) -> subsets.Range | None:
@@ -1196,221 +1193,226 @@ def range_read(state: SDFGState, read: MultiConnectorEdge[Memlet]) -> subsets.Ra
     return taken if isinstance(taken, subsets.Range) else None
 
 
+def shifted_reads(
+    state: SDFGState, node: nodes.AccessNode, source: str, offset: Any
+) -> Iterator[tuple[MultiConnectorEdge[Memlet], Source]]:
+    """The reads of the copy ``node``, each of ``source`` at its own range moved by ``offset``."""
+    for out in state.out_edges(node):
+        if out.data.is_empty() or nested_symbol_mapping_differs(state, out):
+            continue
+        base = range_read(state, out)
+        if base is None:
+            continue
+        shifted = copy_module.deepcopy(base)
+        shifted.offset(offset, False)
+        yield out, Copy(src=source, subset=shifted)
+
+
+def offset_copies(
+    owner: SDFG, accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]], named: OrderedSet[str]
+) -> Iterator[tuple[MultiConnectorEdge[Memlet], Source]]:
+    """Each read of an offset copy reads the source at the shifted index."""
+    for state in owner.states():
+        for edge in list(state.edges()):
+            offset = offset_forwardable(owner, state, edge, accesses, named)
+            if offset is None or wcr_writer(edge) or view_source(owner, edge.src.data):
+                continue
+            if source_written_between(edge.src.data, state, accesses):
+                continue
+            for reader_state, reader_node in accesses.get(edge.dst.data, []):
+                if reader_node is not edge.dst:
+                    yield from shifted_reads(reader_state, reader_node, edge.src.data, offset)
+            # Readers in the copy's own state hang off the source node after the rewrite.
+            yield from shifted_reads(state, edge.dst, edge.src.data, offset)
+
+
+def mapped_reads(
+    state: SDFGState, cmap: CopyMap, roots: list[MultiConnectorEdge[Memlet]]
+) -> Iterator[tuple[MultiConnectorEdge[Memlet], Source]]:
+    """Every read under ``roots`` of what ``cmap`` copied, each of the source at the mapped index."""
+    for root in roots:
+        if nested_symbol_mapping_differs(state, root):
+            continue
+        for tree_edge in state.memlet_tree(root):
+            element = isinstance(tree_edge.dst, nodes.Tasklet)
+            subset = restated_read(cmap, tree_edge.data.subset, element, state, tree_edge.dst)
+            yield tree_edge, Copy(src=cmap.source.data, subset=subset)
+
+
+def forwardable_copy_map(owner: SDFG, state: SDFGState, node: nodes.AccessNode) -> CopyMap | None:
+    """The copy map filling ``node``, if it only copies and its source is no view."""
+    cmap = copy_map(owner, state, node)
+    if cmap is None or wcr_writer(cmap.read) or wcr_writer(cmap.write) or view_source(owner, cmap.source.data):
+        return None
+    return cmap
+
+
+def copy_maps(
+    owner: SDFG, accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]], named: OrderedSet[str]
+) -> Iterator[tuple[MultiConnectorEdge[Memlet], Source]]:
+    """Each one-element reader of a transient a copy map fills reads the source at the mapped index."""
+    for name, desc in owner.arrays.items():
+        if not desc.transient or type(desc) is not data.Array or name in named:
+            continue
+        by_state = nodes_by_state(accesses.get(name, []))
+        if state_local(owner, name, by_state):
+            for state, (node,) in by_state.items():
+                cmap = forwardable_copy_map(owner, state, node)
+                if cmap is None:
+                    continue
+                roots = element_readers(state, node, cmap.source.data)
+                if roots is None or not copy_ordered(state, cmap, roots):
+                    continue
+                if not source_written_between(cmap.source.data, state, accesses):
+                    yield from mapped_reads(state, cmap, roots)
+            continue
+        writers = [(state, node) for state, held in by_state.items() for node in held if is_written(state, node)]
+        if len(writers) != 1 or len(by_state[writers[0][0]]) != 1 or not desc.lifetime.is_automatic:
+            continue
+        state, node = writers[0]
+        cmap = forwardable_copy_map(owner, state, node)
+        if cmap is None or index_rebound(owner, cmap):
+            continue
+        roots = element_readers(state, node, cmap.source.data)
+        if roots is None or not copy_ordered(state, cmap, roots):
+            continue
+        found = [
+            (other, element_readers(other, item, cmap.source.data))
+            for other, held in by_state.items()
+            if other is not state
+            for item in held
+        ]
+        others = [(other, reads) for other, reads in found if reads is not None]
+        if len(others) != len(found) or not copy_holds(owner, state, cmap, others):
+            continue
+        yield from mapped_reads(state, cmap, roots)
+        for other, reads in others:
+            yield from mapped_reads(other, cmap, reads)
+
+
+def constant_fills(owner: SDFG) -> Iterator[tuple[MultiConnectorEdge[Memlet], Source]]:
+    """Each copy out of an array filled with a constant reads the constant."""
+    for state in owner.states():
+        for access in state.data_nodes():
+            for copy_edge, fill in fill_match(owner, state, access):
+                if not wcr_writer(copy_edge) and not nested_symbol_mapping_differs(state, copy_edge):
+                    yield copy_edge, Fill(value=str(fill.value))
+
+
+def iteration_stores(
+    owner: SDFG, accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]], resolver: SymbolResolver
+) -> Iterator[tuple[MultiConnectorEdge[Memlet], Source]]:
+    """Each read of an element the same iteration stored reads the tasklet output, or the source of the stored copy."""
+    for state, loop_variables in loop_body_states(owner).items():
+        for node in list(state.data_nodes()):
+            match = forwardable_store(state, node, loop_variables)
+            if match is None:
+                continue
+            write, reads = match[:2]
+            if isinstance(write.src, nodes.Tasklet):
+                for read in reads:
+                    if not nested_symbol_mapping_differs(state, read):
+                        yield read, Store(tasklet=write.src, connector=write.src_conn)
+                continue
+            if source_written_between(node.data, state, accesses):
+                continue
+            source = owner.arrays[write.src.data]
+            if source.dtype != owner.arrays[node.data].dtype:
+                continue  # the store converts
+            # The read sees the element the store took from its source, not where the store put it
+            source_subset = write.data.get_src_subset(write, state)
+            if not isinstance(source_subset, subsets.Range):
+                continue
+            if not source_stable_for_consumers(state, write, write.src, source, reads, source_subset, resolver):
+                continue
+            for read in reads:
+                if not nested_symbol_mapping_differs(state, read):
+                    yield read, Copy(src=write.src.data, subset=copy_module.deepcopy(source_subset))
+
+
+def copy_back_subset(owner: SDFG, state: SDFGState, back: CopyBack) -> subsets.Range | None:
+    """Where the copy-back ``back`` writes its target, if the map may write the target there itself."""
+    if wcr_writer(back.copy_edge) or nested_symbol_mapping_differs(state, back.copy_edge):
+        return None
+    if view_source(owner, back.copy_edge.dst.data):
+        return None
+    if not copy_in_place(state, back) or not restatable(state, back) or not ordering_moves(state, back):
+        return None
+    subset = back.copy_edge.data.get_dst_subset(back.copy_edge, state)
+    return subset if isinstance(subset, subsets.Range) else None
+
+
+def copy_backs(owner: SDFG, uses: Counter[str]) -> Iterator[tuple[MultiConnectorEdge[Memlet], Source]]:
+    """The copy into the original array reads the transient the map filled."""
+    for state in owner.states():
+        for transient in list(state.data_nodes()):
+            back = copy_back_match(state, owner, transient, uses)
+            subset = None if back is None else copy_back_subset(owner, state, back)
+            if back is not None and subset is not None:
+                yield back.copy_edge, Copy(src=back.copy_edge.dst.data, subset=copy_module.deepcopy(subset))
+
+
+def scalar_copies(
+    owner: SDFG,
+    accesses: dict[str, list[tuple[SDFGState, nodes.AccessNode]]],
+    named: OrderedSet[str],
+    uses: Counter[str],
+    scopes: bool,
+    resolver: SymbolResolver,
+) -> Iterator[tuple[MultiConnectorEdge[Memlet], Source]]:
+    """Reads of a scalar fold to the element it copies, its results to the node producing them."""
+    for state in owner.states():
+        for copy_edge in [edge for edge in state.edges() if isinstance(edge.dst, nodes.AccessNode)]:
+            if not isinstance(owner.arrays.get(copy_edge.dst.data), data.Scalar):
+                continue
+            read = foldable_scalar_read(owner, state, copy_edge, uses, scopes, resolver)
+            if read is not None:
+                root = state.memlet_path(copy_edge)[0].src
+                if isinstance(root, nodes.AccessNode) and not view_source(owner, root.data):
+                    for consumer in [edge for edge in state.out_edges(copy_edge.dst) if not edge.data.is_empty()]:
+                        if not nested_symbol_mapping_differs(state, consumer):
+                            yield consumer, Copy(src=read.data, subset=copy_module.deepcopy(read.subset))
+                continue
+            if copy_edge.dst.data not in named:
+                across = reads_in_a_later_state(owner, state, copy_edge, accesses)
+                if across is not None:
+                    yield from ((later_read, across[0]) for later_read in across[1])
+                    continue
+            target = foldable_scalar_write(owner, state, copy_edge, uses, resolver)
+            if target is not None and isinstance(copy_edge.src, nodes.Tasklet):
+                yield target, Store(tasklet=copy_edge.src, connector=copy_edge.src_conn)
+                continue
+            call = foldable_call_result(owner, state, copy_edge, uses)
+            if call is not None and isinstance(copy_edge.src, nodes.LibraryNode):
+                yield call[1], Store(tasklet=copy_edge.src, connector=copy_edge.src_conn)
+
+
 def reaching_writes(
     sdfg: SDFG, scopes: bool = True, fill_only: bool = False
 ) -> dict[MultiConnectorEdge[Memlet], Source]:
     """Return every read with ONE reaching write that is a copy, a constant fill or a same-iteration store.
 
-    Reads without a unique source are absent. Reads only; never rewrites.
+    Reads without a unique source are absent. A read that several matchers know keeps the source of the last one.
+    Reads only; never rewrites.
 
     :param scopes: also fold a read copy into the scopes it feeds.
     :param fill_only: forward copies of constant fills only.
     """
     found: dict[MultiConnectorEdge[Memlet], Source] = {}
     for owner in sdfg.all_sdfgs_recursive():
+        if fill_only:
+            found.update(constant_fills(owner))
+            continue
         named = loop_analysis.control_reads(owner)
         accesses = accesses_of(owner)
-        # Offset copies: each read of the copy at the shifted index reads the source.
-        if not fill_only:
-            for state in owner.states():
-                for edge in list(state.edges()):
-                    offset = offset_forwardable(owner, state, edge, accesses, named)
-                    if offset is None:
-                        continue
-                    if wcr_writer(edge) or view_source(owner, edge.src.data):
-                        continue
-                    if source_written_between(edge.src.data, state, accesses):
-                        continue
-                    uses = accesses.get(edge.dst.data, [])
-                    for reader_state, reader_node in uses:
-                        if reader_node is edge.dst:
-                            continue
-                        for out in reader_state.out_edges(reader_node):
-                            if out.data.is_empty() or nested_symbol_mapping_differs(reader_state, out):
-                                continue
-                            base = range_read(reader_state, out)
-                            if base is None:
-                                continue
-                            shifted = copy_module.deepcopy(base)
-                            shifted.offset(offset, False)
-                            found[out] = Copy(src=edge.src.data, subset=shifted)
-                    # Readers in the copy's own state hang off the source node after the rewrite.
-                    for out in state.out_edges(edge.dst):
-                        if out.data.is_empty() or nested_symbol_mapping_differs(state, out):
-                            continue
-                        base = range_read(state, out)
-                        if base is None:
-                            continue
-                        shifted = copy_module.deepcopy(base)
-                        shifted.offset(offset, False)
-                        found[out] = Copy(src=edge.src.data, subset=shifted)
-        # Copy maps: each one-element reader of the transient reads the source at the mapped index.
-        held = access_nodes_by_state(owner)
-        candidates = [
-            name
-            for name, desc in owner.arrays.items()
-            if desc.transient and type(desc) is data.Array and name not in named
-        ]
-        if fill_only:
-            candidates = []
-        for name in candidates:
-            by_state = held.get(name, {})
-            if state_local(owner, name, by_state):
-                states = list(by_state)
-                for state in states:
-                    node = next((item for item in state.data_nodes() if item.data == name), None)
-                    if node is None:
-                        continue
-                    cmap = copy_map(owner, state, node)
-                    if cmap is None:
-                        continue
-                    if wcr_writer(cmap.read) or wcr_writer(cmap.write):
-                        continue
-                    if view_source(owner, cmap.source.data):
-                        continue
-                    roots = element_readers(state, node, cmap.source.data)
-                    if roots is None or not copy_ordered(state, cmap, roots):
-                        continue
-                    if source_written_between(cmap.source.data, state, accesses):
-                        continue
-                    for root in roots:
-                        if nested_symbol_mapping_differs(state, root):
-                            continue
-                        for tree_edge in state.memlet_tree(root):
-                            element = isinstance(tree_edge.dst, nodes.Tasklet)
-                            found[tree_edge] = Copy(
-                                src=cmap.source.data,
-                                subset=restated_read(cmap, tree_edge.data.subset, element, state, tree_edge.dst),
-                            )
-            else:
-                writers = [
-                    (st, node) for st, held_nodes in by_state.items() for node in held_nodes if is_written(st, node)
-                ]
-                if len(writers) != 1 or len(by_state[writers[0][0]]) != 1:
-                    continue
-                state, node = writers[0]
-                if not owner.arrays[name].lifetime.is_automatic:
-                    continue
-                cmap = copy_map(owner, state, node)
-                if cmap is None or index_rebound(owner, cmap):
-                    continue
-                if wcr_writer(cmap.read) or wcr_writer(cmap.write):
-                    continue
-                if view_source(owner, cmap.source.data):
-                    continue
-                roots = element_readers(state, node, cmap.source.data)
-                others = [
-                    (st, item, element_readers(st, item, cmap.source.data))
-                    for st, items in by_state.items()
-                    for item in items
-                ]
-                others = [other for other in others if other[0] is not state]
-                if roots is None or any(entry[2] is None for entry in others) or not copy_ordered(state, cmap, roots):
-                    continue
-                if not copy_holds(owner, state, cmap, [(st, reads) for st, item, reads in others]):
-                    continue
-                for root in roots:
-                    if nested_symbol_mapping_differs(state, root):
-                        continue
-                    for tree_edge in state.memlet_tree(root):
-                        element = isinstance(tree_edge.dst, nodes.Tasklet)
-                        found[tree_edge] = Copy(
-                            src=cmap.source.data,
-                            subset=restated_read(cmap, tree_edge.data.subset, element, state, tree_edge.dst),
-                        )
-                for other_state, other_node, other_roots in others:
-                    for root in other_roots:
-                        if nested_symbol_mapping_differs(other_state, root):
-                            continue
-                        for tree_edge in other_state.memlet_tree(root):
-                            element = isinstance(tree_edge.dst, nodes.Tasklet)
-                            found[tree_edge] = Copy(
-                                src=cmap.source.data,
-                                subset=restated_read(cmap, tree_edge.data.subset, element, other_state, tree_edge.dst),
-                            )
-        # Constant fills: each copy out of the filled array reads the constant.
-        for state in owner.states():
-            for access in state.data_nodes():
-                for copy_edge, fill in fill_match(owner, state, access):
-                    if wcr_writer(copy_edge) or nested_symbol_mapping_differs(state, copy_edge):
-                        continue
-                    found[copy_edge] = Fill(value=str(fill.value))
+        uses = uses_of(accesses, named)
         resolver = SymbolResolver()
-        # Same-iteration stores: each read of the stored element reads the tasklet output.
-        for state, loop_variables in ({} if fill_only else loop_body_states(owner)).items():
-            for node in list(state.data_nodes()):
-                match = forwardable_store(state, node, loop_variables)
-                if match is None:
-                    continue
-                write, reads, write_subset = match
-                if isinstance(write.src, nodes.Tasklet):
-                    for read in reads:
-                        if nested_symbol_mapping_differs(state, read):
-                            continue
-                        found[read] = Store(tasklet=write.src, connector=write.src_conn)
-                    continue
-                if source_written_between(node.data, state, accesses):
-                    continue
-                if owner.arrays[write.src.data].dtype != owner.arrays[node.data].dtype:
-                    continue  # the store converts
-                # The read sees the element the store took from its source, not where the store put it
-                source_subset = write.data.get_src_subset(write, state)
-                if not isinstance(source_subset, subsets.Range):
-                    continue
-                source = owner.arrays[write.src.data]
-                if not source_stable_for_consumers(state, write, write.src, source, reads, source_subset, resolver):
-                    continue
-                for read in reads:
-                    if nested_symbol_mapping_differs(state, read):
-                        continue
-                    found[read] = Copy(src=write.src.data, subset=copy_module.deepcopy(source_subset))
-        # Copy-backs: the copy into the original array reads the transient the map filled.
-        back_uses = Counter() if fill_only else uses_of(owner)
-        for state in [] if fill_only else owner.states():
-            for transient in list(state.data_nodes()):
-                if transient not in state.nodes():
-                    continue
-                back = copy_back_match(state, owner, transient, back_uses)
-                if back is None:
-                    continue
-                if wcr_writer(back.copy_edge) or nested_symbol_mapping_differs(state, back.copy_edge):
-                    continue
-                if view_source(owner, back.copy_edge.dst.data):
-                    continue
-                if not copy_in_place(state, back) or not restatable(state, back) or not ordering_moves(state, back):
-                    continue
-                subset = back.copy_edge.data.get_dst_subset(back.copy_edge, state)
-                if not isinstance(subset, subsets.Range):
-                    continue
-                found[back.copy_edge] = Copy(src=back.copy_edge.dst.data, subset=copy_module.deepcopy(subset))
-        # Scalar copies: reads fold to the source element, results to the producing tasklet.
-        counts = scalar_counts(owner)
-        for state in [] if fill_only else owner.states():
-            for copy_edge in [edge for edge in state.edges() if isinstance(edge.dst, nodes.AccessNode)]:
-                if not isinstance(owner.arrays.get(copy_edge.dst.data), data.Scalar):
-                    continue
-                read = foldable_scalar_read(owner, state, copy_edge, counts, scopes, resolver)
-                if read is not None:
-                    root = state.memlet_path(copy_edge)[0].src
-                    if isinstance(root, nodes.AccessNode) and not view_source(owner, root.data):
-                        for consumer in [edge for edge in state.out_edges(copy_edge.dst) if not edge.data.is_empty()]:
-                            if nested_symbol_mapping_differs(state, consumer):
-                                continue
-                            found[consumer] = Copy(src=read.data, subset=copy_module.deepcopy(read.subset))
-                    continue
-                if copy_edge.dst.data not in named:
-                    across = reads_in_a_later_state(owner, state, copy_edge, accesses)
-                    if across is not None:
-                        found |= dict.fromkeys(across[1], across[0])
-                        continue
-                target = foldable_scalar_write(owner, state, copy_edge, counts, resolver)
-                if target is not None and isinstance(copy_edge.src, nodes.Tasklet):
-                    found[target] = Store(tasklet=copy_edge.src, connector=copy_edge.src_conn)
-                    continue
-                call = foldable_call_result(owner, state, copy_edge, counts)
-                if call is not None and isinstance(copy_edge.src, nodes.LibraryNode):
-                    call_target = call[1]
-                    found[call_target] = Store(tasklet=copy_edge.src, connector=copy_edge.src_conn)
+        found.update(offset_copies(owner, accesses, named))
+        found.update(copy_maps(owner, accesses, named))
+        found.update(constant_fills(owner))
+        found.update(iteration_stores(owner, accesses, resolver))
+        found.update(copy_backs(owner, uses))
+        found.update(scalar_copies(owner, accesses, named, uses, scopes, resolver))
     return found
 
 
@@ -1526,16 +1528,6 @@ def rewrite_copy_back(state: SDFGState, owner: SDFG, found: CopyBack) -> None:
     inner.data.try_initialize(owner, state, inner)
     if found.transient in state.nodes():
         state.remove_node(found.transient)
-
-
-def uses_of(owner: SDFG) -> Counter[str]:
-    """Access-node uses per container, plus one for every name control flow reads (it hides a use)."""
-    counts: Counter[str] = Counter(node.data for inner in owner.states() for node in inner.data_nodes())
-    for region in owner.all_control_flow_regions():
-        counts.update(region.used_symbols(all_symbols=True, with_contents=False))
-    for edge in owner.all_interstate_edges():
-        counts.update(edge.data.free_symbols)
-    return counts
 
 
 def forward_fill(state: SDFGState, read: MultiConnectorEdge[Memlet]) -> bool:
@@ -1760,17 +1752,9 @@ def forward_copy(
         transient = read.src
         if not isinstance(transient, nodes.AccessNode):
             return False
-        back = copy_back_match(state, owner, transient, uses_of(owner))
-        if back is None:
-            return False
-        if wcr_writer(back.copy_edge) or nested_symbol_mapping_differs(state, back.copy_edge):
-            return False
-        if view_source(owner, back.copy_edge.dst.data):
-            return False
-        if not copy_in_place(state, back) or not restatable(state, back) or not ordering_moves(state, back):
-            return False
-        subset = back.copy_edge.data.get_dst_subset(back.copy_edge, state)
-        if not isinstance(subset, subsets.Range):
+        uses = uses_of(accesses_of(owner), loop_analysis.control_reads(owner))
+        back = copy_back_match(state, owner, transient, uses)
+        if back is None or copy_back_subset(owner, state, back) is None:
             return False
         rewrite_copy_back(state, owner, back)
         if back.transient.data in owner.arrays:

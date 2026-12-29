@@ -148,8 +148,7 @@ class ScatterToGuardedMaps(ppl.Pass):
             scatter_loops = [
                 loop
                 for loop in scatter_loops
-                if not writes_own_index(loop, owning_sdfg(sdfg, loop))
-                and needs_contract(sdfg, loop, joint_writes, session)
+                if not writes_own_index(loop, loop.sdfg) and needs_contract(sdfg, loop, joint_writes, session)
             ]
         if self.target == "gpu":
             keyed = {id(write[0]) for write in joint_writes}
@@ -160,7 +159,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         idx_arrays = {
             name
             for loop in scatter_loops
-            for name, (_targets, window) in _scatter_idx_targets_for_loop(loop, owning_sdfg(sdfg, loop)).items()
+            for name, (_targets, window) in _scatter_idx_targets_for_loop(loop, loop.sdfg).items()
             if window is None
         } & idx_arrays
 
@@ -177,8 +176,8 @@ class ScatterToGuardedMaps(ppl.Pass):
             # map wrapper. Putting them anywhere else leaves the fill state naming a descriptor its
             # own sdfg does not have ("Data descriptor _scatter_joint_key_... not defined in SDFG"
             # -- npbench mandelbrot2 under the canonicalize+vectorize pipeline).
-            plan = joint_guard_plan(sdfg, loop, write)
-            trap_sym = guard_joint_scatter_write(sdfg, loop, write)
+            plan = joint_guard_plan(loop, write)
+            trap_sym = guard_joint_scatter_write(loop, write)
             if trap_sym is not None:
                 joint_dup_syms.setdefault(id(loop), []).append(trap_sym)
                 guarded_joint_writes.setdefault(id(loop), []).append((loop, write))
@@ -193,7 +192,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         row_lowest: dict[str, list[symbolic.SymbolicType]] = {}
         row_reach: dict[str, list[symbolic.SymbolicType]] = {}
         for loop in scatter_loops:
-            if owning_sdfg(sdfg, loop) is not sdfg:
+            if loop.sdfg is not sdfg:
                 continue
             for idx_name in sorted(_scatter_idx_arrays_for_loop(loop, sdfg) & idx_arrays):
                 source = row_guard_source(sdfg, loop, idx_name)
@@ -213,7 +212,7 @@ class ScatterToGuardedMaps(ppl.Pass):
         # A loop with an index array that is written on every path to no such place stays sequential.
         placed: list[tuple[LoopRegion, str, IndexSite | None]] = []
         for loop in scatter_loops:
-            owner_sdfg = owning_sdfg(sdfg, loop)
+            owner_sdfg = loop.sdfg
             for idx_name, (targets, window) in _scatter_idx_targets_for_loop(loop, owner_sdfg, window_1d=True).items():
                 if idx_name in idx_arrays and (id(loop), idx_name) not in row_guarded:
                     placed.append((loop, idx_name, index_site(sdfg, loop, idx_name, window, targets)))
@@ -298,8 +297,8 @@ class ScatterToGuardedMaps(ppl.Pass):
             parent = loop.parent_graph
             if parent is None or loop not in parent.nodes():
                 continue  # already removed by a sibling lift
-            owner_sdfg = owning_sdfg(sdfg, loop)
-            targets = frozenset(scatter_targets(sdfg, loop, joint_writes))
+            owner_sdfg = loop.sdfg
+            targets = frozenset(scatter_targets(loop, joint_writes))
 
             if joint_dup_syms.get(id(loop)):
                 # A joint key already answers for every dimension of this loop's writes, so its
@@ -307,7 +306,7 @@ class ScatterToGuardedMaps(ppl.Pass):
                 cond = " + ".join(joint_dup_syms[id(loop)]) + " > 0"
                 anchor = joint_anchors.get(id(loop), loop)
                 meaning = guard_meaning(joint_dup_syms[id(loop)], "two iterations write the same element")
-                premises = joint_guard_premises(sdfg, owner_sdfg, loop, guarded_joint_writes.get(id(loop), ()))
+                premises = joint_guard_premises(owner_sdfg, loop, guarded_joint_writes.get(id(loop), ()))
                 _wrap_loop_in_dispatcher(
                     required(anchor).parent_graph, loop, cond, targets, anchor, meaning, premises=premises
                 )
@@ -353,11 +352,11 @@ def needs_contract(
     parallel needs no runtime check), and lifted once only its scatter targets' conflicts are waived (any other
     carried dependence, such as a compaction counter, keeps it sequential). A refusal for another reason than a
     scatter conflict ends the question, wherever the ``session`` got the verdict."""
-    owner = owning_sdfg(root, loop)
+    owner = loop.sdfg
     verdict = session.verdict(loop)
     if verdict.accepted or (verdict.refusal is not None and verdict.refusal.kind not in SCATTER_REFUSALS):
         return False
-    targets = scatter_targets(root, loop, joint_writes)
+    targets = scatter_targets(loop, joint_writes)
     # The check proves one store's index one-to-one; the waiver below is of every conflict on its target
     bindings = _collect_indirect_bindings(loop, owner)
 
@@ -379,13 +378,13 @@ def updates_only(loop: LoopRegion, targets: Iterable[str]) -> bool:
     return bool(targets) and all(only_read_modify_written(loop, name) for name in targets)
 
 
-def scatter_targets(root: SDFG, loop: LoopRegion, joint_writes: list) -> set[str]:
+def scatter_targets(loop: LoopRegion, joint_writes: list) -> set[str]:
     """The containers whose slots the check of ``loop`` keeps distinct: those of its joint writes, whose key says
     nothing of a store through another index beside them, else those its index arrays pick the slots of."""
     targets = {w.target for joint_loop, w in joint_writes if joint_loop is loop}
     if targets:
         return targets
-    for scattered, _window in _scatter_idx_targets_for_loop(loop, owning_sdfg(root, loop)).values():
+    for scattered, _window in _scatter_idx_targets_for_loop(loop, loop.sdfg).values():
         targets |= scattered
     return targets
 
@@ -456,7 +455,7 @@ def detect_scatter_loops_and_idx_arrays(sdfg: SDFG):
             if joint is None:
                 continue  # an indirect write this cannot key -- leave the loop sequential
             if joint:
-                plans = [joint_guard_plan(sdfg, region, w) for w in joint]
+                plans = [joint_guard_plan(region, w) for w in joint]
                 if all(p is not None for p in plans):
                     scatter_loops.append(region)
                     joint_writes += [(region, w) for w in joint]
@@ -1079,7 +1078,7 @@ def map_scope_chain(state: SDFGState, node: nodes.Node) -> list[nodes.MapEntry] 
     return chain
 
 
-def joint_guard_plan(root: SDFG, loop: LoopRegion, write: JointScatterWrite) -> JointGuardPlan | None:
+def joint_guard_plan(loop: LoopRegion, write: JointScatterWrite) -> JointGuardPlan | None:
     """Where to put the guard for ``loop``, climbing out of any trivial map wrapper on the way.
 
     Placing the states beside the loop is the normal answer and needs no climb. When the loop's
@@ -1101,7 +1100,7 @@ def joint_guard_plan(root: SDFG, loop: LoopRegion, write: JointScatterWrite) -> 
 
     :returns: the plan, or ``None`` when the guard cannot be placed without changing its meaning.
     """
-    owner = owning_sdfg(root, loop)
+    owner = loop.sdfg
     plan = JointGuardPlan(owner, loop.parent_graph, loop, ())
     if not owner_is_trivial_map_wrapper(owner):
         return plan
@@ -1528,7 +1527,7 @@ def joint_scatter_key(
     return key_name, (domain if write.mask_expr is None else symbolic.simplify(domain + entries)), rows
 
 
-def guard_joint_scatter_write(root: SDFG, loop: LoopRegion, write: JointScatterWrite) -> str | None:
+def guard_joint_scatter_write(loop: LoopRegion, write: JointScatterWrite) -> str | None:
     """Key ``write`` across all of its dimensions and splice a conflict check in before it runs.
 
     The guard sits between the key fill and the guarded block rather than at the earliest point the
@@ -1536,10 +1535,9 @@ def guard_joint_scatter_write(root: SDFG, loop: LoopRegion, write: JointScatterW
     recomputes it each round of its ``while``), so a guard hoisted to the definition would check a
     stale key. How far out "before it runs" is comes from :func:`joint_guard_plan`.
 
-    :param root: the top-level SDFG the loop is somewhere inside; the plan resolves the rest.
     :returns: The duplicate-count symbol, or ``None`` when the write has no plan or no key.
     """
-    plan = joint_guard_plan(root, loop, write)
+    plan = joint_guard_plan(loop, write)
     if plan is None:
         return None
     built = joint_scatter_key(plan, loop, write)
@@ -1840,17 +1838,6 @@ def chained_bindings(
     return chained
 
 
-def owning_sdfg(root: SDFG, loop: LoopRegion) -> SDFG:
-    """Walk the SDFG tree to find the SDFG that owns ``loop``. Used so
-    ``LoopToMap.apply`` reads / writes the correct arrays table on nested
-    SDFGs.
-    """
-    for sd in root.all_sdfgs_recursive():
-        if loop in list(sd.all_control_flow_regions()):
-            return sd
-    return root  # defensive fallback
-
-
 def pass_symbol_down_to(inner: SDFG, name: str) -> None:
     """Forward the symbol ``name`` unrenamed to ``inner`` from the innermost SDFG around it, or ``inner`` itself, whose
     interstate edges bind it.
@@ -1872,7 +1859,7 @@ def pass_symbol_down_to(inner: SDFG, name: str) -> None:
 def slice_region(root: SDFG, loop: LoopRegion, idx_name: str, index_slice: ScatterIndexSlice) -> ControlFlowRegion:
     """The region a hoisted guard of a window of ``idx_name`` goes into: the outermost one with its symbols, unless the
     SDFG there does not have the array."""
-    owner = owning_sdfg(root, loop)
+    owner = loop.sdfg
     region = _hoist_slice_region(root, owner, index_slice)
     return region if idx_name in region.sdfg.arrays else owner
 
@@ -2189,7 +2176,7 @@ def guard_meaning(symbols: list[str], fact: str) -> str:
 
 
 def joint_guard_premises(
-    root: SDFG, owner: SDFG, loop: LoopRegion, guarded: Iterable[tuple[LoopRegion, JointScatterWrite]]
+    owner: SDFG, loop: LoopRegion, guarded: Iterable[tuple[LoopRegion, JointScatterWrite]]
 ) -> list[tuple[str, symbolic.Premise]]:
     """The data facts the joint checks of ``guarded`` establish for ``loop`` inside the parallel arm."""
     init = loop_analysis.get_init_assignment(loop)
@@ -2201,7 +2188,7 @@ def joint_guard_premises(
     for other, write in guarded:
         if other is not loop or write.mask_expr is not None or len(write.dim_exprs) != 2:
             continue
-        plan = joint_guard_plan(root, loop, write)
+        plan = joint_guard_plan(loop, write)
         if plan is None or plan.map_dims:
             continue
         arrays = []

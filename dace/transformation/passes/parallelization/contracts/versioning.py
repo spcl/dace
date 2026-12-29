@@ -233,18 +233,20 @@ def segment_case(loop: LoopRegion, context: ContractContext) -> SegmentCase | No
         if parallel and not any(
             wcr is not None
             for state, edge in array_facts.write_edges(loop, name)
-            for _, _, wcr, _ in array_facts.stored_accesses(state, edge)
+            for _, _, wcr, _ in array_facts.stored_accesses(state, edge, context.session.resolver)
         ):
             continue
         contract = frozenset({name})
         if not context.session.verdict(loop, contract, contract).accepted:
             continue
-        hypotheses = array_facts.segment_hypotheses(sdfg, loop, name)
+        hypotheses = array_facts.segment_hypotheses(sdfg, loop, name, context.session.resolver)
         tabled = next(
             (
                 (table, fact)
                 for table, fact in hypotheses
-                if array_facts.conflict_free_under_facts(sdfg, loop, name, assumed=[(table, fact)])
+                if array_facts.conflict_free_under_facts(
+                    sdfg, loop, name, assumed=[(table, fact)], symbols=context.session.resolver
+                )
             ),
             None,
         )
@@ -2861,7 +2863,7 @@ def carried_case(loop: LoopRegion, context: ContractContext) -> CarriedDistance 
         Refusal.NON_UNIQUE_WRITE,
     ):
         return None
-    distance = carried_distance(loop)
+    distance = carried_distance(loop, context.session.resolver)
     if distance is None or (loop.pinned_by and guarded_by(loop, distance.condition)):
         return None
     # The write is one-to-one and the check rules out the read meeting another iteration's write
@@ -3367,7 +3369,8 @@ class PremisePass(ppl.Pass):
         return set()
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """:returns: how many loops were versioned or lifted, or ``None`` if none were."""
+        """:returns: how many loops were versioned or lifted (or else only brought to another form), or ``None`` if
+        nothing changed."""
         # avoid an import cycle (parallelize_loops reaches versioning through the pipeline)
         from dace.transformation.passes.parallelization.parallelize_loops import probes_of
 
@@ -3375,7 +3378,7 @@ class PremisePass(ppl.Pass):
 
     def version(self, sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool] | None = None) -> int:
         """Version or lift the loops of ``sdfg`` (those ``among`` admits, when given) that are parallel under the
-        premise; return how many."""
+        premise; return how many, or how many loops changed otherwise when there is none."""
         context = ContractContext(session)
         # Declared nests need no check: the row's declared lift runs first, and the session forgets what it changed.
         lifted = [] if self.contract.declared is None else lift_declared(sdfg, self.contract.declared, among)
@@ -3453,7 +3456,8 @@ class VersionUnderConstraintPremises(PremisePass):
         owner = constraint_owner(sdfg)
         known = OrderedSet(node for node, unused in owner.all_nodes_recursive())
         lifted = 0
-        for loop in prepare(sdfg, session, among or (lambda loop: True)):
+        prepared = prepare(sdfg, session, among or (lambda loop: True))
+        for loop in prepared:
             # The exact form can be all the proof missed
             if session.verdict(loop).accepted:
                 lifted += parallelize_loop(constraint_owner(loop.sdfg), loop, propagate=False)
@@ -3470,4 +3474,5 @@ class VersionUnderConstraintPremises(PremisePass):
                 ):
                     propagate_memlets_state(owner, state)
             session.forget(sdfg)
-        return versioned
+        # A loop that stays refused keeps the form ``prepare`` gave it: a change too
+        return versioned or len(prepared)

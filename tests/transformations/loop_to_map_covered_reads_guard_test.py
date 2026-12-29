@@ -140,6 +140,20 @@ def range_by_block(a: dace.float64[B, N], out: dace.float64[B, N], block: dace.i
             out[b, j] = row[j] + 1.0
 
 
+@dace.program
+def refused_after_folding(a: dace.float64[B, N], out: dace.float64[B, N], block: dace.int64[4], index: dace.int64[4]):
+    """The stored range starts at a bound that branches assign and follows a table over the blocks."""
+    row = np.empty(N)
+    first, start = block[0], index[0]
+    for b in range(B):
+        low = start if b == first else 0
+        high = block[b % 4]
+        for i in range(low, high):
+            row[i] = 2.0 * a[b, i]
+        for j in range(index[3]):
+            out[b, j] = row[j] + 1.0
+
+
 def lifted_then_versioned(sdfg: dace.SDFG) -> None:
     """The flow of dace-fortran."""
     sdfg.apply_transformations_repeated(LoopToMap)
@@ -234,6 +248,18 @@ def test_a_loop_after_folded_branches_is_judged_on_the_folded_graph():
     assert changed is first and not any(isinstance(b, ConditionalBlock) for b in first.all_control_flow_blocks())
     assert session.verdict(after).accepted
     run(branches_ahead_of_a_loop, sdfg, *MESHES[0][:2])
+
+
+# Reproducer (never remove): a loop whose branches were folded before it was refused left a changed graph that the pass
+# reported as unchanged (review finding guards-4)
+def test_a_refused_loop_that_was_folded_counts_as_a_change():
+    sdfg = refused_after_folding.to_sdfg(simplify=True)
+    sdfg.apply_transformations_repeated(LoopToMap)
+    before = sdfg.to_json()
+    changes = VersionUnderConstraintPremises().apply_pass(sdfg, {})
+    assert not versions(sdfg) and len(block_loops(sdfg)) == 1
+    assert sdfg.to_json() != before and changes
+    assert VersionUnderConstraintPremises().apply_pass(sdfg, {}) is None
 
 
 @pytest.mark.parametrize("flow", [lifted_then_versioned, canonicalize])

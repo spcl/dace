@@ -73,6 +73,15 @@ def covered_reads(loop: LoopRegion, session: "ProbeSession") -> tuple[str, froze
     return f"({symbolic.symstr(last)}) < ({symbolic.symstr(start)}) or ({every})", buffers
 
 
+def memlet_ranges(loop: LoopRegion) -> list[tuple[Any, ...]]:
+    """What the memlets of ``loop`` name, edge by edge."""
+    return [
+        (edge.data.data, edge.data.subset, edge.data.other_subset, edge.data.volume, edge.data.dynamic)
+        for state in loop.states()
+        for edge in state.edges()
+    ]
+
+
 def prepare(sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], bool]) -> list[LoopRegion]:
     """Bring the loops of ``sdfg`` that ``among`` admits and a scratch buffer keeps in order to the form
     :func:`covered_reads` reads: a bound that branches assign is one conditional expression, and the maps in the loop
@@ -82,8 +91,9 @@ def prepare(sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], b
     from dace.transformation.passes.parallelization.parallelize_loops import candidate_loops
 
     changed: list[LoopRegion] = []
+    visited: list[LoopRegion] = []
     for loop in candidate_loops(sdfg):
-        if loop.pinned_by or not among(loop) or any(o in changed for o in loop_analysis.enclosing_loops(loop)):
+        if loop.pinned_by or not among(loop) or any(o in visited for o in loop_analysis.enclosing_loops(loop)):
             continue
         refusal = session.verdict(loop).refusal
         if refusal is None or refusal.kind is not Refusal.NON_UNIQUE_WRITE:
@@ -98,11 +108,14 @@ def prepare(sdfg: SDFG, session: "ProbeSession", among: Callable[[LoopRegion], b
             for state in loop.states()
             for edge in state.edges()
         )
-        if wide:
-            for state in loop.states():
-                propagate_memlets_state(loop.sdfg, state)
         if folded or wide:
-            changed.append(loop)
+            before = memlet_ranges(loop)
+            if wide:
+                for state in loop.states():
+                    propagate_memlets_state(loop.sdfg, state)
+            visited.append(loop)
+            if folded or memlet_ranges(loop) != before:
+                changed.append(loop)
             # Before the verdict of the next loop: the session still holds the blocks a fold removed
             session.forget(loop.sdfg)
     return changed

@@ -1990,14 +1990,16 @@ def bindings_at(
     return {**bindings, **copied}, assigned + Counter(dict.fromkeys(copied, 1))
 
 
-def stored_accesses(state: SDFGState, edge: Any) -> list[tuple[subsets.Subset | None, Any, str | None, bool]]:
+def stored_accesses(
+    state: SDFGState, edge: Any, symbols: SymbolResolver | None = None
+) -> list[tuple[subsets.Subset | None, Any, str | None, bool]]:
     """What the store ``edge`` really writes, each with the branch conditions inside the nested SDFG it runs under (or
     ``None``), its write-conflict resolution and whether it is a read-modify-write: the accesses of the nested SDFG
     behind a map exit (one box each), else the subset ``edge`` has on the stored container, ``None`` if unknown."""
     from dace.transformation.interstate.loop_to_map import exact_accesses  # avoid an import loop
 
     point = tasklet_point_store(state, edge)
-    return [(a.subset, a.guard, a.wcr, a.update) for a in exact_accesses(state, edge) or []] or [
+    return [(a.subset, a.guard, a.wcr, a.update) for a in exact_accesses(state, edge, symbols) or []] or [
         (edge.data.get_dst_subset(edge, state) if point is None else point, None, edge.data.wcr, False)
     ]
 
@@ -2301,7 +2303,12 @@ def runs_at_most_once(loop: LoopRegion, bounds: tuple[Any, Any, Any]) -> bool:
 
 
 def conflict_free_under_facts(
-    sdfg: SDFG, loop: LoopRegion, name: str, accumulating: bool = False, assumed: Iterable[Fact] = ()
+    sdfg: SDFG,
+    loop: LoopRegion,
+    name: str,
+    accumulating: bool = False,
+    assumed: Iterable[Fact] = (),
+    symbols: SymbolResolver | None = None,
 ) -> list[Fact] | None:
     """The facts under which the solver proves that no two iterations of ``loop`` store into one element of
     ``name``, whose reads of other iterations' stores the solver also excludes (:func:`read_bounds`); ``None`` if there are
@@ -2333,7 +2340,7 @@ def conflict_free_under_facts(
         # An index or a branch on a scalar reads the value it was given, when that runs before the store in every
         # iteration
         names, counts = bindings_at(loop, state, bindings, assigned, copies)
-        for subset, inner, wcr, update in stored_accesses(state, edge):
+        for subset, inner, wcr, update in stored_accesses(state, edge, symbols):
             wcr = wcr or ("update" if accumulating and update else None)
             store = None if subset is None else write_bounds(loop, state, edge, names, counts, subset, inner)
             if store is None or len(store[0]) != len(sdfg.arrays[name].shape):
@@ -2459,7 +2466,7 @@ def map_writes_conflict_free(
     return True
 
 
-def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
+def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str, symbols: SymbolResolver | None = None) -> list[Fact]:
     """The disjoint-segments ``ORDER`` facts that would make the stores of ``loop`` into ``name`` own a segment each, each
     with the table it holds of: for a store box ``[T[e] + a, T[e] + b]`` of an iteration, with ``T`` a one-dimensional
     container the loop does not write, segments of width ``b + 1`` over all of ``T``
@@ -2471,7 +2478,7 @@ def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str) -> list[Fact]:
     found: list[Fact] = []
     for state, edge in write_edges(loop, name):
         known, counts = bindings_at(loop, state, bindings, assigned, copies)
-        for subset, inner, *unused in stored_accesses(state, edge):
+        for subset, inner, *unused in stored_accesses(state, edge, symbols):
             store = None if subset is None else write_bounds(loop, state, edge, known, counts, subset, inner)
             for lo, hi in store[0] if store is not None else ():
                 for load in sorted(lo.atoms(symbolic.Subscript), key=str):

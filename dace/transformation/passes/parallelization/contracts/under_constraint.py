@@ -43,7 +43,7 @@ from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlet
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState, is_written
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, SDFGState, SymbolResolver, is_written
 from dace.subsets import as_range
 from dace.symbolic import as_expr
 from dace.transformation.interstate.loop_to_map import loop_varying_symbols
@@ -286,14 +286,16 @@ def guarded_by(loop: LoopRegion, condition: str) -> bool:
 
 
 def non_transient_accesses(
-    loop: LoopRegion, per_access: bool = False
+    loop: LoopRegion, per_access: bool = False, symbols: SymbolResolver | None = None
 ) -> tuple[dict[str, dict[str, subsets.Range]], dict[str, dict[str, subsets.Range]]]:
     """``(writes, reads)``: per non-transient array, its subsets in ``loop`` keyed by spelling.
 
     :param per_access: Take the accesses inside a map one by one, each propagated out of the map on its own, instead
                        of the hull the map's edge holds: two writes ``i - 1`` and ``lda + i - 1`` in a map over ``j``
                        stay two subsets, not one ``i - 1:lda + i``.
+    :param symbols: The resolver of the caller's analysis; one of its own by default.
     """
+    symbols = symbols or SymbolResolver()
     writes: dict[str, dict[str, subsets.Range]] = {}
     reads: dict[str, dict[str, subsets.Range]] = {}
     for state in loop.states():
@@ -310,14 +312,14 @@ def non_transient_accesses(
                         continue
                     found = [subset]
                     if per_access and isinstance(scope, (nodes.MapEntry, nodes.MapExit)):
-                        found = access_subsets(state, e, desc, table is writes)
+                        found = access_subsets(state, e, desc, table is writes, symbols)
                     for each in found:
                         table.setdefault(node.data, {})[str(each)] = each
     return writes, reads
 
 
 def access_subsets(
-    state: SDFGState, edge: MultiConnectorEdge[Memlet], desc: data.Data, write: bool
+    state: SDFGState, edge: MultiConnectorEdge[Memlet], desc: data.Data, write: bool, symbols: SymbolResolver
 ) -> list[subsets.Range]:
     """The subsets of the accesses inside the map scope ``edge`` leaves or enters, each propagated out on its own."""
     found: list[subsets.Range] = []
@@ -330,7 +332,7 @@ def access_subsets(
         memlet = Memlet(data=name, subset=dcpy(subset))
         scope = state.entry_node(leaf.src if write else leaf.dst)
         while scope is not None:
-            memlet = propagate_memlet(state, memlet, scope, False, arr=desc)
+            memlet = propagate_memlet(state, memlet, scope, False, arr=desc, symbols=symbols)
             scope = state.entry_node(scope)
         found.append(as_range(memlet.subset))
     return found
@@ -349,7 +351,7 @@ def read_in_control_flow(loop: LoopRegion, array: str) -> bool:
     )
 
 
-def carried_distance(loop: LoopRegion) -> CarriedDistance | None:
+def carried_distance(loop: LoopRegion, symbols: SymbolResolver | None = None) -> CarriedDistance | None:
     """The :class:`CarriedDistance` of a loop writing one array at one point ``a[c*i + d1]`` and reading it at one
     other point ``a[c*i + d2]``, or writing it at both and reading it nowhere else (QE ``h_psi``'s two spin halves
     ``hpsi(i, j)`` and ``hpsi(lda + i, j)``), with ``c`` a nonzero number and ``d2 - d1`` symbolic and fixed before
@@ -359,7 +361,7 @@ def carried_distance(loop: LoopRegion) -> CarriedDistance | None:
     stride = loop_analysis.get_loop_stride(loop)
     if first is None or last is None or stride is None or not (stride.is_number and stride > 0):  # type: ignore[union-attr]  # a loop stride is a sympy expression
         return None
-    writes, reads = non_transient_accesses(loop, per_access=True)
+    writes, reads = non_transient_accesses(loop, per_access=True, symbols=symbols)
     pairs: list[tuple[str, subsets.Range, subsets.Range, str]] = []
     for array, written in writes.items():
         other = [subset for key, subset in reads.get(array, {}).items() if key not in written]

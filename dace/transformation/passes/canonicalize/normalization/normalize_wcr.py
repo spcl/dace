@@ -94,13 +94,32 @@ def accumulates_into(sd: SDFG, targets: set[str]) -> bool:
     return False
 
 
-@transformation.explicit_cf_compatible
 def seed_of(op: str, dtype: dtypes.typeclass) -> Any:
     """:func:`~dace.transformation.passes.analysis.recurrence.fold_identity`, refusing a fold it has no seed for."""
     val = fold_identity(op, dtype)
     if val is None:
         raise ValueError(f"no identity for {op!r} at {dtype}")
     return val
+
+
+def emit_seed(
+    state: SDFGState, name: str, value: str, label: str, param: str, window: subsets.Range | None = None
+) -> None:
+    """Fill ``window`` of ``name`` (all of it by default) with the literal ``value`` in ``state``: one tasklet
+    ``label``, in a map over ``param``0, ``param``1, ... for an array."""
+    desc = state.sdfg.arrays[name]
+    write = state.add_write(name)
+    if isinstance(desc, data.Scalar) or tuple(desc.shape) == (1,):
+        tasklet = state.add_tasklet(label, {}, {"__out"}, f"__out = {value}")
+        state.add_edge(tasklet, "__out", write, None, Memlet(data=name, subset="0"))
+        return
+    entry, exit_node = state.add_map(label, {f"{param}{d}": f"0:{s}" for d, s in enumerate(desc.shape)})
+    if window is not None:
+        entry.map.range = window
+    tasklet = state.add_tasklet(label, {}, {"__out"}, f"__out = {value}")
+    index = ", ".join(entry.map.params)
+    state.add_edge(entry, None, tasklet, None, Memlet())
+    state.add_memlet_path(tasklet, exit_node, write, src_conn="__out", memlet=Memlet(data=name, subset=index))
 
 
 def stores_whole(body: SDFG, name: str) -> bool:
@@ -151,6 +170,7 @@ def resolve_nested_output_wcr(sdfg: SDFG) -> None:
             )
 
 
+@transformation.explicit_cf_compatible
 class NormalizeWCR(ppl.Pass):
     """Normalize WCR into the codegen-supported shapes."""
 
@@ -183,19 +203,9 @@ class NormalizeWCR(ppl.Pass):
 
     def _seed_state(self, nsdfg: SDFG, priv: str, desc: data.Data, op: str) -> None:
         """Seed ``priv`` to ``op``'s identity in a fresh start state of ``nsdfg``."""
-        val = seed_of(op, desc.dtype)
+        val = self.identity_literal(seed_of(op, desc.dtype), desc.dtype)
         st = nsdfg.add_state_before(nsdfg.start_block, label="_nnr_seed", is_start_block=True)
-        w = st.add_write(priv)
-        if isinstance(desc, data.Scalar) or tuple(desc.shape) == (1,):
-            t = st.add_tasklet("_nnr_seed", {}, {"__out"}, f"__out = {val}")
-            st.add_edge(t, "__out", w, None, Memlet(data=priv, subset="0"))
-            return
-        # Array accumulator (scatter reduction): fill every element with the identity.
-        me, mx = st.add_map("_nnr_seed", {f"_nnr_i{d}": f"0:{s}" for d, s in enumerate(desc.shape)})
-        t = st.add_tasklet("_nnr_seed", {}, {"__out"}, f"__out = {val}")
-        idx = ", ".join(f"_nnr_i{d}" for d in range(len(desc.shape)))
-        st.add_edge(me, None, t, None, Memlet())
-        st.add_memlet_path(t, mx, w, src_conn="__out", memlet=Memlet(data=priv, subset=idx))
+        emit_seed(st, priv, val, "_nnr_seed", "_nnr_i")
 
     def _copyback_state(self, nsdfg: SDFG, priv: str, oc: str, desc: data.Data) -> None:
         """Copy ``priv -> oc`` (plain) in a fresh state after every current sink block."""
@@ -383,18 +393,9 @@ class NormalizeWCR(ppl.Pass):
                     and e.dst.data == acc
                 ):
                     return
-        val = seed_of(op, desc.dtype)
+        val = self.identity_literal(seed_of(op, desc.dtype), desc.dtype)
         seed = sdfg.add_state_before(sdfg.start_block, label="_nnr_outer_seed", is_start_block=True)
-        w = seed.add_write(acc)
-        if isinstance(desc, data.Scalar) or tuple(desc.shape) == (1,):
-            t = seed.add_tasklet("_nnr_outer_seed", {}, {"__out"}, f"__out = {val}")
-            seed.add_edge(t, "__out", w, None, Memlet(data=acc, subset="0"))
-        else:
-            me, mx = seed.add_map("_nnr_outer_seed", {f"_nnr_i{d}": f"0:{s}" for d, s in enumerate(desc.shape)})
-            t = seed.add_tasklet("_nnr_outer_seed", {}, {"__out"}, f"__out = {val}")
-            idx = ", ".join(f"_nnr_i{d}" for d in range(len(desc.shape)))
-            seed.add_edge(me, None, t, None, Memlet())
-            seed.add_memlet_path(t, mx, w, src_conn="__out", memlet=Memlet(data=acc, subset=idx))
+        emit_seed(seed, acc, val, "_nnr_outer_seed", "_nnr_i")
 
     def _rewrite_readwrite_output(self, state: SDFGState, nsdfg: nodes.NestedSDFG, oc: str) -> bool:
         """Rewrite a read-write output connector whose in-body scalar WCR is redundant with a WCR on the ``NestedSDFG -> MapExit`` edge."""
@@ -784,8 +785,10 @@ class NormalizeWCR(ppl.Pass):
         red = detect_reduction_type(wcr)
         if red is None:
             return False
+        # A minimum starts at infinity: the largest finite value would win against an input that is infinite
+        extreme = {dtypes.ReductionType.Min: "min", dtypes.ReductionType.Max: "max"}.get(red)
         try:
-            val = dtypes.reduction_identity(desc.dtype, red)
+            val = fold_identity(extreme, desc.dtype) if extreme else dtypes.reduction_identity(desc.dtype, red)
         except (TypeError, ValueError):
             return False
         if val is None:
@@ -804,18 +807,7 @@ class NormalizeWCR(ppl.Pass):
                 window = subsets.Range([(0, extent - 1, 1) for extent in desc.shape])
         parent: ControlFlowRegion = before.parent_graph
         seed = parent.add_state_before(before, label=name + "_wcr_seed", is_start_block=parent.start_block is before)
-        lit = self.identity_literal(val, desc.dtype)
-        w = seed.add_write(name)
-        if isinstance(desc, data.Scalar) or tuple(desc.shape) == (1,):
-            t = seed.add_tasklet(name + "_wcr_seed", {}, {"__out"}, f"__out = {lit}")
-            seed.add_edge(t, "__out", w, None, Memlet(data=name, subset="0"))
-        else:
-            me, mx = seed.add_map(name + "_wcr_seed", {f"_wcrseed_i{d}": f"0:{s}" for d, s in enumerate(desc.shape)})
-            me.map.range = window
-            t = seed.add_tasklet(name + "_wcr_seed", {}, {"__out"}, f"__out = {lit}")
-            idx = ", ".join(f"_wcrseed_i{d}" for d in range(len(desc.shape)))
-            seed.add_edge(me, None, t, None, Memlet())
-            seed.add_memlet_path(t, mx, w, src_conn="__out", memlet=Memlet(data=name, subset=idx))
+        emit_seed(seed, name, self.identity_literal(val, desc.dtype), name + "_wcr_seed", "_wcrseed_i", window)
         return True
 
     def source_from_access_nodes(self, sdfg: SDFG, sdfgs: list[SDFG] | None = None) -> int:

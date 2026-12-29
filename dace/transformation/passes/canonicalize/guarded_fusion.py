@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Fusion of sibling loops over adjacent ranges (identical bodies, or guarded differing ones), and the symbolic and
-value-key helpers they share."""
+"""Fusion of sibling loops with identical bodies over adjacent ranges, and the symbolic and value-key helpers it uses."""
 
 import re
 from collections.abc import Callable, Container
@@ -543,105 +542,7 @@ def adjacent_identical(first: LoopRegion, second: LoopRegion, symbols: SymbolRes
 
 
 __all__ = [
-    "GuardedFusionPlan",
-    "plan_guarded_fusion",
     "adjacent_identical",
     "merge_adjacent",
     "fold_split_accumulator",
 ]
-
-# # Guarded fusion: the same adjacent-range rewrite for loops whose bodies DIFFER.
-
-
-class GuardedFusionPlan:
-    """Sibling loops that fuse into one guarded loop over the union of their ranges."""
-
-    __slots__ = ("loops", "var", "lo", "hi", "bounds", "guards")
-
-    def __init__(
-        self,
-        loops: list[LoopRegion],
-        var: str,
-        lo: symbolic.SymbolicType,
-        hi: symbolic.SymbolicType,
-        bounds: list[tuple[symbolic.SymbolicType, symbolic.SymbolicType]],
-        guards: list[list[symbolic.SymbolicType]],
-    ) -> None:
-        self.loops = loops
-        self.var = var
-        self.lo = lo
-        self.hi = hi
-        self.bounds = bounds
-        self.guards = guards
-
-
-def sequenced_chain(region: ControlFlowRegion, loops: list[LoopRegion]) -> list[LoopRegion] | None:
-    """``loops`` in the order their sequencing edges run them, from the one no loop points at; ``None`` if an edge
-    between two of them assigns or decides anything."""
-    heads = [l for l in loops if not any(isinstance(e.src, LoopRegion) for e in region.in_edges(l))]
-    if len(heads) != 1:
-        return None
-    chain: list[LoopRegion] = [heads[0]]
-    while True:
-        out = region.out_edges(chain[-1])
-        if len(out) != 1:
-            return chain
-        link, nxt = out[0], out[0].dst
-        if not isinstance(nxt, LoopRegion) or nxt in chain or len(region.in_edges(nxt)) != 1:
-            return chain
-        if link.data.assignments:
-            return None
-        if link.data.condition is not None and link.data.condition.as_string not in ("1", "True"):
-            return None
-        chain.append(nxt)
-
-
-def unit_stride_bounds(
-    loops: list[LoopRegion],
-) -> list[tuple[symbolic.SymbolicType, symbolic.SymbolicType]] | None:
-    """The inclusive ``(start, end)`` of every loop, or ``None`` if one is not a stride-1 loop with known bounds."""
-    bounds: list[tuple[symbolic.SymbolicType, symbolic.SymbolicType]] = []
-    for loop in loops:
-        stride = loop_analysis.get_loop_stride(loop)
-        if stride is None or symbolic.simplify(stride) != 1:
-            return None
-        start = loop_analysis.get_init_assignment(loop)
-        end = loop_analysis.get_loop_end(loop)
-        if start is None or end is None:
-            return None
-        bounds.append((symbolic.pystr_to_symbolic(start), symbolic.pystr_to_symbolic(end)))
-    return bounds
-
-
-def plan_guarded_fusion(region: ControlFlowRegion) -> GuardedFusionPlan | None:
-    """The maximal chain of adjacent-range sibling loops in ``region``, or ``None``."""
-    loops = [b for b in region.nodes() if isinstance(b, LoopRegion)]
-    if len(loops) < 2:
-        return None
-    for b in region.nodes():
-        if b not in loops and isinstance(b, SDFGState) and len(list(b.nodes())) > 0:
-            return None
-
-    chain = sequenced_chain(region, loops)
-    if chain is None or len(chain) != len(loops):
-        return None
-
-    var = chain[0].loop_variable
-    # Renaming a later sibling onto ``var`` must not capture: refuse if ``var`` already means
-    # something inside that sibling.
-    if any(var in l.free_symbols for l in chain[1:]):
-        return None
-    bounds = unit_stride_bounds(chain)
-    if bounds is None:
-        return None
-    for prev, nxt in zip(bounds, bounds[1:]):
-        if not symbolically_equal(symbolic.simplify(prev[1] + 1), nxt[0]):
-            return None
-    # The guards partition the union only when no sibling's range is inverted.
-    facts = SymbolResolver().facts_at(region)
-    if not all(provably_ordered(lo, hi + 1, facts) for lo, hi in bounds):
-        return None
-
-    v = symbolic.pystr_to_symbolic(var)
-    guards = [[symbolic.simplify(v - lo), symbolic.simplify(hi - v)] for (lo, hi) in bounds]
-    return GuardedFusionPlan(chain, var, bounds[0][0], bounds[-1][1], bounds, guards)

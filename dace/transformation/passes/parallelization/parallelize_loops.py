@@ -248,6 +248,7 @@ def patch_context(
     ctx.sdfg_free_symbols = set(sd.free_symbols) if fresh is None else fresh
     ctx.post_lift_free_symbols = None
     ctx.internalized_data = None
+    ctx.facts = None
     if ctx.edge_assignments is not None:
         after = Counter(k for e in region.edges() for k in e.data.assignments)
         ctx.edge_assignments = ctx.edge_assignments - (site.region_edges + site.loop_edges) + after
@@ -349,7 +350,7 @@ class ParallelizeLoops(ppl.Pass):
     def version_updates(sdfg: SDFG, session: ProbeSession) -> int:
         """Version the nests that hold a loop refused on updates under the premises that make them maps with no
         reduction: segments that do not overlap, distinct columns, a nonzero stride or a carried distance. The outermost
-        loop a premise covers is versioned, whatever it was refused on itself. :returns: how many were versioned."""
+        loop a premise covers is versioned, whatever it was refused on itself. :returns: how many loops changed."""
         # avoid an import cycle (the versioning passes lift through this module)
         from dace.transformation.passes.parallelization.contracts.versioning import (
             VersionUnderColumnPremises,
@@ -599,6 +600,7 @@ def lift(
         if xform.lift_context is not None:
             xform.lift_context.loop_facts.pop(loop, None)
             xform.lift_context.extent_types = None
+            xform.lift_context.facts = None
         if xform.symbol_resolver is not None:
             xform.symbol_resolver.forget_within(sd)
     # A proof of independence replaces the dependence test, not the scale rule: a SMALL loop stays sequential.
@@ -916,7 +918,9 @@ def probe(
             name = xform.last_refusal.container
             if name is None or name in xform.contract_arrays:
                 return False
-            proof = array_facts.conflict_free_under_facts(sd, loop, name, name in xform.assume_wcr)
+            proof = array_facts.conflict_free_under_facts(
+                sd, loop, name, name in xform.assume_wcr, symbols=xform.symbol_resolver
+            )
             if proof is None:
                 return False
             used += [f for f in proof if f not in used]
