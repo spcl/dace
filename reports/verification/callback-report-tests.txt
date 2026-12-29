@@ -1,0 +1,311 @@
+Python callbacks: classic frontend compared with the new frontend
+
+=== Tests that pass with one frontend and fail with the other: 12 ===
+tests/numpy/einsum_test.py::test_opteinsum
+    classic failed, new passed
+tests/python_frontend/callback_autodetect_test.py::test_bad_closure
+    classic failed, new passed
+tests/python_frontend/conditional_assignment_test.py::test_none_or_field_assignment_globalarr
+    classic failed, new passed
+tests/python_frontend/conditional_assignment_test.py::test_none_or_field_assignment_arr
+    classic failed, new passed
+tests/python_frontend/constant_and_keyword_args_test.py::test_optional_argument_null_check_bound_to_name
+    classic failed, new passed
+tests/python_frontend/constant_and_keyword_args_test.py::test_optional_argument_negated_null_check_bound_to_name
+    classic failed, new passed
+tests/python_frontend/constant_and_keyword_args_test.py::test_constant_runtime_value
+    classic failed, new passed
+tests/python_frontend/fstring_test.py::test_values_in_fstring
+    classic failed, new passed
+tests/python_frontend/identifiers_and_keywords_test.py::test_keyword_lambda
+    classic failed, new passed
+tests/python_frontend/parallel_schedule_tree_test.py::test_parallel_path_object_argument
+    classic failed, new passed
+tests/python_frontend/reassign_test.py::test_reassign
+    classic failed, new passed
+tests/python_frontend/scope_test.py::test_reassignment_view
+    classic failed, new passed
+
+=== Tests with other differences between the outcomes: 45 ===
+tests/numpy/advanced_indexing_test.py::test_index_boolarr_rhs
+    classic skipped, new passed
+tests/numpy/advanced_indexing_test.py::test_index_multiboolarr
+    classic skipped, new passed
+tests/numpy/advanced_indexing_test.py::test_multidim_tuple_multidim_index_write
+    classic skipped, new passed
+tests/numpy/advanced_indexing_test.py::test_combining_basic_and_advanced_indexing_write
+    classic skipped, new passed
+tests/numpy/copies_and_views_test.py::test_negative_step_slice_bounds[_negative_start]
+    classic skipped, new passed
+tests/numpy/copies_and_views_test.py::test_negative_step_slice_bounds[_negative_start_open_stop]
+    classic skipped, new passed
+tests/numpy/copies_and_views_test.py::test_negative_step_slice_bounds[_negative_stop]
+    classic skipped, new passed
+tests/numpy/copies_and_views_test.py::test_negative_step_slice_bounds[_reversed_whole]
+    classic skipped, new passed
+tests/numpy/copies_and_views_test.py::test_negative_step_slice_bounds[_reversed_range]
+    classic skipped, new passed
+tests/numpy/einsum_test.py::test_opteinsum_sym
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_runtime_negative_index
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_runtime_nested_negative_range
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_runtime_scalar_index
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_runtime_index_from_data
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_runtime_index_in_condition
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_runtime_index_in_tasklet
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_runtime_slice_bounds
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_runtime_index_loop_variable
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_nonnegative_indices_are_unchanged
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_possibly_negative_indices
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_indices_known_from_conditions
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_conditions_that_say_too_little
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_indices_known_from_assertions
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_runtime_index_in_explicit_tasklet
+    classic skipped, new passed
+tests/numpy/negative_indices_test.py::test_warning_about_runtime_indices
+    classic skipped, new passed
+tests/numpy/result_types_test.py::test_number_in_variable
+    classic skipped, new passed
+tests/numpy/ufunc_support_test.py::test_ufunc_add_where_list
+    classic skipped, new passed
+tests/python_frontend/assignment_statements_test.py::test_starred_target_unpacking
+    classic skipped, new passed
+tests/python_frontend/assignment_statements_test.py::test_attribute_reference
+    classic skipped, new passed
+tests/python_frontend/callback_autodetect_test.py::test_callback_tasklet
+    classic skipped, new passed
+tests/python_frontend/callback_autodetect_test.py::test_gpu_callback
+    classic skipped, new failed
+tests/python_frontend/callback_autodetect_test.py::test_pyobject_return_reference
+    classic skipped, new passed
+tests/python_frontend/callback_autodetect_test.py::test_callback_return_hint_in_condition
+    classic skipped, new passed
+tests/python_frontend/lambda_test.py::test_inline_lambda_scalar
+    classic skipped, new passed
+tests/python_frontend/lambda_test.py::test_inline_lambda_array
+    classic skipped, new passed
+tests/python_frontend/lambda_test.py::test_lambda_nested_call
+    classic skipped, new passed
+tests/python_frontend/python_object_test.py::test_assign_attributes
+    classic skipped, new passed
+tests/python_frontend/python_object_test.py::test_assign_literal
+    classic skipped, new passed
+tests/python_frontend/python_object_test.py::test_array_attribute
+    classic skipped, new passed
+tests/python_frontend/python_object_test.py::test_nested_array_attribute
+    classic skipped, new passed
+tests/python_frontend/python_object_test.py::test_assign_array_attribute
+    classic skipped, new passed
+tests/python_frontend/python_object_test.py::test_read_attribute_and_call_method
+    classic skipped, new passed
+tests/python_frontend/python_object_test.py::test_dictionary_argument
+    classic skipped, new passed
+tests/python_frontend/unroll_test.py::test_dace_unroll_generator
+    classic skipped, new passed
+tests/python_frontend/unroll_test.py::test_ndarray_generator
+    classic skipped, new passed
+
+=== Programs that only one frontend compiles: 23 ===
+tests/numpy/array_creation_test.py::test_full
+    array_creation_test_test_full: rejected by the classic frontend
+tests/numpy/copies_and_views_test.py::test_strided_copy_symbolic_1
+    copies_and_views_test_strided_copy_symbolic_1: rejected by the classic frontend
+tests/numpy/copies_and_views_test.py::test_negative_step_empty_slice
+    copies_and_views_test_empty_slice: rejected by the classic frontend
+tests/numpy/roll_test.py::test_an_axis_less_roll_over_a_matrix
+    roll_test_prog_an_axis_less_roll_over_a_matrix: rejected by the classic frontend
+tests/numpy/roll_test.py::test_mismatched_shift_and_axis_counts_are_refused
+    roll_test_prog_mismatched_shift_and_axis_counts_are_refused: rejected by the classic frontend
+tests/numpy/split_test.py::test_uneven_split_fail
+    split_test_tester: rejected by the classic frontend
+tests/numpy/split_test.py::test_symbolic_split_fail
+    split_test_tester: rejected by the classic frontend
+tests/numpy/split_test.py::test_array_split_fail
+    split_test_tester: rejected by the classic frontend
+tests/numpy/ufunc_nested_call_test.py::test_ufunc_outer_nested_call
+    ufunc_nested_call_test_test_ufunc_outer_nested_call: rejected by the classic frontend
+tests/numpy/ufunc_test.py::test_ufunc_modf_f
+    ufunc_test_test_ufunc_modf_f: rejected by the classic frontend
+tests/python_frontend/assignment_statements_test.py::test_multiple_targets_unpacking_invalid
+    assignment_statements_test_tester: rejected by the classic frontend
+tests/python_frontend/assignment_statements_test.py::test_assign_to_compiletime_scalar
+    assignment_statements_test_MyScalar_method: rejected by the classic frontend
+tests/python_frontend/assignment_statements_test.py::test_augassign_to_compiletime_scalar
+    assignment_statements_test_MyScalar_method: rejected by the classic frontend
+tests/python_frontend/callback_autodetect_test.py::test_disallowed_callback_in_condition
+    callback_autodetect_test_callback_in_condition: rejected by the classic frontend
+tests/python_frontend/identifiers_and_keywords_test.py::test_keyword_assert
+    identifiers_and_keywords_test_keyword_assert: rejected by the classic frontend
+tests/python_frontend/preparse_test.py::test_generic_type_alias_is_rejected_in_dace_program
+    dace_preparse_typealias_3dfed52b69e84765b745417e1bd4612d_prog: rejected by the classic frontend
+tests/python_frontend/preparse_test.py::test_generic_type_alias_is_rejected_in_dace_program
+    dace_preparse_typealias_39a301158ae94c73a3fe8b1f125f0acd_prog: rejected by the new frontend
+tests/python_frontend/preparse_test.py::test_type_var_tuple_alias_is_rejected_in_dace_program
+    dace_preparse_typealias_6a6718ea6376480b9064693a99cfa304_prog: rejected by the classic frontend
+tests/python_frontend/preparse_test.py::test_type_var_tuple_alias_is_rejected_in_dace_program
+    dace_preparse_typealias_cf3c43d35c974b50bb765747eadedb0f_prog: rejected by the new frontend
+tests/python_frontend/reassign_test.py::test_reassign_retval
+    reassign_test_shouldfail_retval: rejected by the classic frontend
+tests/python_frontend/sdfg_callback_replacement_test.py::test_reject_non_callable
+    sdfg_callback_replacement_test_apply_program: rejected by the classic frontend
+tests/python_frontend/sdfg_callback_replacement_test.py::test_reject_python_interpreter_callback
+    sdfg_callback_replacement_test_apply_program: rejected by the classic frontend
+tests/python_frontend/sdfg_callback_replacement_test.py::test_reject_dynamic_function_binding
+    sdfg_callback_replacement_test_choose: rejected by the classic frontend
+
+=== Programs with MORE callbacks in the new frontend, both frontends pass: 4 ===
+tests/python_frontend/unroll_test.py::test_objects
+    unroll_test_program: classic 0 (passed), new 3 (passed)
+        new: 3 x [rebound-value] checks that a function call does not replace values that the program uses
+tests/python_frontend/callback_autodetect_test.py::test_custom_generator_with_break
+    callback_autodetect_test_tester: classic 2 (passed), new 3 (passed)
+        classic: call of reverse_range
+        classic: call of my_next
+        new: [detected-callback] call to Python callback "callback_autodetect_test.reverse_range"
+        new: [opaque-syntax:Assign] Unsupported value to unpack: my_next(gen); [pyobject-propagation] the type of "stop" is not known
+        new: [pyobject-propagation] the type of "val" is not known
+tests/python_frontend/parallel_schedule_tree_test.py::test_parallel_path_object_attribute_assignment
+    parallel_schedule_tree_test_prog: classic 0 (passed), new 1 (passed)
+        new: [structure-member] Assignment to unsupported attribute "attr_holder.arr" (in File "tests/python_frontend/parallel_schedule_tree_test.py", line 23); [rebound-value] "attr_holde...
+tests/python_frontend/sdfg_callback_replacement_test.py::test_inline_lambda_invokes_captured_program
+    sdfg_callback_replacement_test_parent: classic 0 (passed), new 1 (passed)
+        new: [rebound-value] checks that a function call does not replace values that the program uses
+
+=== Programs with MORE callbacks in the new frontend, at least one does not pass: none ===
+
+=== Programs with FEWER callbacks in the new frontend, both frontends pass: 18 ===
+tests/python_frontend/callback_autodetect_test.py::test_unknown_pyobject
+    callback_autodetect_test_tester: classic 40 (passed), new 1 (passed)
+        classic: 10 x call of dict
+        classic: 10 x call of MyCustomObject
+        classic: 20 x call of checkit
+        new: [detected-callback] call to Python callback "dict"; [detected-callback] call to Python callback "callback_autodetect_test.MyCustomObject"; [detected-callback] call to Python callback "callback_auto...
+tests/python_frontend/context_manager_test.py::test_ctxmgr_name_clash
+    context_manager_test_ctxmgr_name_clashing_0: classic 14 (passed), new 6 (passed)
+        classic: 2 x call of randint
+        classic: 2 x call of __with_ctx___enter__
+        classic: 2 x call of print
+        classic: 2 x call of __with_ctx___exit__
+        classic: 2 x call of __with_ctx___enter___0
+        classic: 2 x call of print_0
+        classic: 2 x call of __with_ctx___exit___0
+        new: 2 x [detected-callback] call to Python callback "context_manager_test.randint"
+        new: 2 x [detected-callback] call to Python callback "__with_ctx___enter__"; [detected-callback] call to Python callback "print"; [detected-callback] call to Python callback "__with_ctx___exit__"
+        new: 2 x [detected-callback] call to Python callback "__with_ctx___enter___0"; [detected-callback] call to Python callback "print"; [detected-callback] call to Python callback "__with_ctx___exit___0"
+tests/python_frontend/context_manager_test.py::test_ctxmgr_name_clash
+    context_manager_test_ctxmgr_name_clashing_1: classic 7 (passed), new 3 (passed)
+        classic: call of randint
+        classic: call of __with_ctx___enter__
+        classic: 2 x call of print_0
+        classic: call of __with_ctx___exit__
+        classic: call of __with_ctx___enter___0
+        classic: call of __with_ctx___exit___0
+        new: call of __nextgen_callback_context_manager_test_ctxmgr_name_clashing_0_0
+        new: call of __nextgen_callback_context_manager_test_ctxmgr_name_clashing_0_2
+        new: call of __nextgen_callback_context_manager_test_ctxmgr_name_clashing_0_5
+tests/python_frontend/callback_autodetect_test.py::test_reorder
+    callback_autodetect_test_do_not_reorder: classic 4 (passed), new 2 (passed)
+        classic: 2 x call of b
+        classic: 2 x call of a
+        new: 2 x [detected-callback] call to Python callback "callback_autodetect_test.b"; [detected-callback] call to Python callback "callback_autodetect_test.a"
+tests/python_frontend/callback_autodetect_test.py::test_callback_kwargs
+    callback_autodetect_test_myprogram: classic 3 (passed), new 1 (passed)
+        classic: call of mycb
+        classic: call of mycb2
+        classic: call of mycb3
+        new: [detected-callback] call to Python callback "callback_autodetect_test.mycb"; [detected-callback] call to Python callback "callback_autodetect_test.mycb2"; [detected-callback] call to Python callbac...
+tests/python_frontend/callback_autodetect_test.py::test_pyobject_return_tuple
+    callback_autodetect_test_tester: classic 3 (passed), new 1 (passed)
+        classic: call of MyCustomObject
+        classic: call of MyCustomObject_0
+        classic: call of MyCustomObject_1
+        new: [detected-callback] call to Python callback "callback_autodetect_test.MyCustomObject"; [detected-callback] call to Python callback "MyCustomObject_0"; [detected-callback] call to Python callback "M...
+tests/python_frontend/callback_autodetect_test.py::test_automatic_callback
+    callback_autodetect_test_autocallback: classic 2 (passed), new 1 (passed)
+        classic: call of almost_gemm
+        classic: call of scale
+        new: [detected-callback] call to Python callback "callback_autodetect_test.almost_gemm"; [detected-callback] call to Python callback "callback_autodetect_test.scale"
+tests/python_frontend/callback_autodetect_test.py::test_automatic_callback_2
+    callback_autodetect_test_autocallback: classic 2 (passed), new 1 (passed)
+        classic: call of almost_gemm_2
+        classic: call of scale
+        new: [opaque-syntax:Assign] Unsupported value to unpack: almost_gemm_2(A, 0.5, B); [detected-callback] call to Python callback "callback_autodetect_test.scale"
+tests/python_frontend/callback_autodetect_test.py::test_automatic_callback_inference
+    callback_autodetect_test_autocallback_ret: classic 2 (passed), new 1 (passed)
+        classic: call of almost_gemm
+        classic: call of scale
+        new: [detected-callback] call to Python callback "callback_autodetect_test.almost_gemm"; [detected-callback] call to Python callback "callback_autodetect_test.scale"
+tests/python_frontend/callback_autodetect_test.py::test_automatic_callback_inference_2
+    callback_autodetect_test_autocallback_ret: classic 2 (passed), new 1 (passed)
+        classic: call of almost_gemm_2
+        classic: call of scale
+        new: [opaque-syntax:Assign] Unsupported value to unpack: almost_gemm_2(A, 0.5, B); [pyobject-propagation] the type of "__unpack0" is not known; [pyobject-propagation] the type of "__unpack1" is not know...
+tests/python_frontend/callback_autodetect_test.py::test_view_callback
+    callback_autodetect_test_autocallback: classic 2 (passed), new 1 (passed)
+        classic: call of almost_gemm
+        classic: call of scale
+        new: [detected-callback] call to Python callback "callback_autodetect_test.almost_gemm"; [detected-callback] call to Python callback "callback_autodetect_test.scale"
+tests/python_frontend/callback_autodetect_test.py::test_inhibit_state_fusion
+    callback_autodetect_test_calladd: classic 4 (passed), new 3 (passed)
+        classic: 4 x call of add
+        new: 3 x [detected-callback] call to Python callback "callback_autodetect_test.add"
+tests/python_frontend/callback_autodetect_test.py::test_same_callback_kwargs
+    callback_autodetect_test_myprogram: classic 2 (passed), new 1 (passed)
+        classic: call of mycb
+        classic: call of mycb_0
+        new: [detected-callback] call to Python callback "callback_autodetect_test.mycb"; [detected-callback] call to Python callback "mycb_0"
+tests/python_frontend/callback_autodetect_test.py::test_pyobject_return
+    callback_autodetect_test_tester: classic 2 (passed), new 1 (passed)
+        classic: call of MyCustomObject
+        classic: call of MyCustomObject_0
+        new: [detected-callback] call to Python callback "callback_autodetect_test.MyCustomObject"; [detected-callback] call to Python callback "MyCustomObject_0"
+tests/python_frontend/callback_exception_test.py::test_object_callback
+    callback_exception_test_program: classic 2 (passed), new 1 (passed)
+        classic: call of make_object
+        classic: call of read_object
+        new: [detected-callback] call to Python callback "callback_exception_test.make_object"; [detected-callback] call to Python callback "callback_exception_test.read_object"
+tests/python_frontend/callback_exception_test.py::test_no_callbacks_after_exception
+    callback_exception_test_program: classic 3 (passed), new 2 (passed)
+        classic: 2 x call of record
+        classic: call of fail
+        new: [detected-callback] call to Python callback "callback_exception_test.record"
+        new: [detected-callback] call to Python callback "callback_exception_test.fail"; [detected-callback] call to Python callback "callback_exception_test.record"
+tests/python_frontend/constant_and_keyword_args_test.py::test_constant_proper_use_2
+    constant_and_keyword_args_test_program: classic 2 (passed), new 1 (passed)
+        classic: call of print
+        classic: call of print_0
+        new: [detected-callback] call to Python callback "print"; [detected-callback] call to Python callback "print_0"
+tests/python_frontend/constant_and_keyword_args_test.py::test_constant_field
+    constant_and_keyword_args_test_program: classic 1 (passed), new 0 (passed)
+        classic: call of function
+
+=== Programs with FEWER callbacks in the new frontend, at least one does not pass: none ===
+
+=== Totals ===
+Tests compared:                                                                       1702
+... of which use a program:                                                           1528
+Tests with equal numbers of callbacks:                                                1681
+Tests with MORE callbacks in the new frontend, both frontends pass:                      4
+Tests with MORE callbacks in the new frontend, at least one does not pass:               0
+Tests with FEWER callbacks in the new frontend, both frontends pass:                    17
+Tests with FEWER callbacks in the new frontend, at least one does not pass:              0
+Tests that pass with one frontend and fail with the other:                              12
+Tests that only one frontend can run (not compared):                                    56
+Programs that only one frontend compiles (not compared):                                23
+Callbacks of the classic frontend:                                                     159
+Callbacks of the new frontend:                                                          96
+Programs that run entirely in Python, classic frontend:                                  0
+Programs that run entirely in Python, new frontend:                                      0
