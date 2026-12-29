@@ -69,6 +69,7 @@ class Transaction:
         self._loop_exits = [len(points) for points in state.loop_exits]
         self._index_arrays = dict(state.index_arrays)
         self._promoted_scalars = list(state.promoted_scalars)
+        self._typed_targets = dict(state.typed_targets)
         self.failed = False  #: Whether an error discarded the transaction (see :meth:`LoweringState.speculate`)
         self.reason: UnsupportedFeatureError | None = None  #: The error
 
@@ -88,6 +89,7 @@ class Transaction:
             del points[count:]
         state.index_arrays = dict(self._index_arrays)
         state.promoted_scalars = list(self._promoted_scalars)
+        state.typed_targets = dict(self._typed_targets)
 
 
 @dataclass
@@ -121,6 +123,8 @@ class LoweringState:
         #: Names that refer to a symbol instead of a scalar in the current statement, with their previous and their
         #: temporary meaning. Later statements must read the scalar, as a called function can change it.
         self.promoted_scalars: list[tuple[str, Any, Any]] = []
+        #: Names that the current statement assigns, and their containers, whose type was inferred from the statement
+        self.typed_targets: dict[str, str] = {}
         #: For each loop around the current statement, the points at which an iteration ends
         #: (``mechanisms.loop_carried.LoopExit``).
         self.loop_exits: list[list[Any]] = []
@@ -180,7 +184,8 @@ class LoweringState:
 
         :param statement: The statement that runs in the callback.
         :param category: The category of the reason, unless the error has one (see :mod:`.fallback`).
-        :param keep_type: Whether the callback assigns a variable of the type that the attempt chose for its name.
+        :param keep_type: Whether the callback assigns a variable of the type that the attempt chose for its name. It
+            always does if the type was inferred from the statement (see :attr:`typed_targets`).
         """
         from dace.frontend.python.nextgen.lowering import fallback  # Avoid import loop
 
@@ -286,7 +291,8 @@ def _descriptors_of_results(
 
     :param statement: The statement.
     :param returned: The number of return values before the statement.
-    :param previous: The meaning of the assigned name before the statement, or ``_ANY`` to ignore the name.
+    :param previous: The meaning of the assigned name before the statement, or ``_ANY`` to ignore the name unless its type
+        was inferred from the statement.
     :param state: The lowering state, before anything is discarded.
     :return: The descriptors by the name of the return value (without the prefix of the function) or assigned name.
     """
@@ -301,7 +307,8 @@ def _descriptors_of_results(
                 result[name[len(context.return_prefix) :]] = copy.deepcopy(descriptor)
     name = _target_name(statement)
     binding = context.bindings.get(name)
-    if previous is not _ANY and binding is not None and binding is not previous and binding.kind == "container":
+    is_new = binding is not None and binding.kind == "container" and binding is not previous
+    if is_new and (previous is not _ANY or state.typed_targets.get(name) == binding.container):
         descriptor = context.containers.get(binding.container)
         if type(descriptor) in (data.Array, data.Scalar):
             result[name] = copy.deepcopy(descriptor)
@@ -326,8 +333,8 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
         )
     if state.progress is not None:
         state.progress.next()
-    outer = state.index_arrays, state.promoted_scalars
-    state.index_arrays, state.promoted_scalars = {}, []
+    outer = state.index_arrays, state.promoted_scalars, state.typed_targets
+    state.index_arrays, state.promoted_scalars, state.typed_targets = {}, [], {}
     outer_location = state.emitter.location
     if hasattr(statement, "lineno"):
         functions = state.context.inline_stack
@@ -360,4 +367,4 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
                 )
     finally:
         state.emitter.location = outer_location
-        state.index_arrays, state.promoted_scalars = outer
+        state.index_arrays, state.promoted_scalars, state.typed_targets = outer

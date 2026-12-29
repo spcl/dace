@@ -1,10 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Which names a piece of canonical Python code reads and writes.
+Which names a piece of canonical Python code reads and writes, and where a function defines each of its names.
 """
 
 import ast
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from dace.frontend.python.nextgen.canonical import cpa
@@ -52,6 +53,102 @@ def tasklet_connections(tasklet: cpa.ExplicitTasklet | cpa.ExplicitConsume) -> N
                 if name is not None:
                     (result.reads if isinstance(node.op, ast.LShift) else result.modified).add(name)
     return result
+
+
+class Definition(NamedTuple):
+    """
+    A place that gives a name a value, or modifies its object.
+
+    :param block: Identifies the block of statements that contains it, by the statements around it from the outside in.
+    :param value: The value, or None if canonical code does not show it (e.g., the target of a loop, or a name that an
+        opaque statement writes).
+    """
+
+    block: tuple[int, ...]
+    value: ast.expr | None
+
+    @property
+    def is_none(self) -> bool:
+        """Whether this only assigns ``None``."""
+        return isinstance(self.value, ast.Constant) and self.value.value is None
+
+
+@dataclass
+class DefinitionSummary:
+    """
+    All definitions and reads of the names of a function, including those in statements whose contents are not visible to
+    traversals. Facts about names that do not depend on the position in the function must be derived from this summary.
+    """
+
+    #: The definitions of each name, in the order of the program.
+    definitions: dict[str, list[Definition]] = field(default_factory=dict)
+    #: The blocks in which each name is read.
+    reads: dict[str, list[tuple[int, ...]]] = field(default_factory=dict)
+    #: Names that a loop reads before their first definition, so that they can have the value of the last iteration.
+    read_first_in_loop: set[str] = field(default_factory=set)
+    #: The annotations of each name (``x: float = 0``).
+    annotations: dict[str, list[ast.expr]] = field(default_factory=dict)
+    #: The identifiers of loops in blocks, whose statements run several times.
+    loops: set[int] = field(default_factory=set)
+
+
+def summarize_definitions(body: list[ast.stmt]) -> DefinitionSummary:
+    """
+    Finds where the canonical statements of a function define and read each name.
+
+    :param body: The canonical statements.
+    """
+    summary = DefinitionSummary()
+    loops = summary.loops
+
+    def record(flow: NameFlow, block: tuple[int, ...], value: ast.expr | None = None) -> None:
+        for name in flow.reads:
+            summary.reads.setdefault(name, []).append(block)
+        for name in flow.writes:
+            previous_reads = summary.reads.get(name, ())
+            if name not in summary.definitions and not loops.isdisjoint(block):
+                # The statement itself also counts. The reads in the outermost loop are those of previous iterations.
+                loop = next(i for i, each in enumerate(block) if each in loops)
+                if any(read[: loop + 1] == block[: loop + 1] for read in previous_reads):
+                    summary.read_first_in_loop.add(name)
+            summary.definitions.setdefault(name, []).append(Definition(block, value))
+
+    def visit(statements: list[ast.stmt], block: tuple[int, ...]) -> None:
+        for statement in statements:
+            inner = (*block, id(statement))
+            annotation = getattr(statement, "annotation", None)
+            target = statement.target if isinstance(statement, ast.AnnAssign) else None
+            if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+                target = statement.targets[0]
+            if annotation is not None and isinstance(target, ast.Name):
+                summary.annotations.setdefault(target.id, []).append(annotation)
+            if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+                record(name_flow(statement), block, statement.value if isinstance(target, ast.Name) else None)
+            elif isinstance(statement, (ast.If, ast.While)):
+                if isinstance(statement, ast.While):
+                    loops.add(id(statement))
+                    record(name_flow(statement.test), inner)
+                record(name_flow(statement.test), block)
+                visit(statement.body, inner)
+                visit(statement.orelse, inner)
+            elif isinstance(statement, ast.For):
+                loops.add(id(statement))
+                record(name_flow(statement.iter), block)
+                record(name_flow(statement.target), inner)  # Has a new value in each iteration
+                visit(statement.body, inner)
+                visit(statement.orelse, inner)
+            elif isinstance(statement, cpa.NamedRegionStmt):
+                visit(statement.body, block)  # Always runs
+            elif isinstance(statement, cpa.ExplicitConsume) and statement.scope_body:
+                loops.add(id(statement))
+                record(name_flow(statement), block)
+                record(NameFlow(set(), {statement.element, statement.pe_index}, set()), inner)
+                visit(statement.statements, inner)
+            else:
+                record(name_flow(statement), block)
+
+    visit(body, ())
+    return summary
 
 
 def _base_name(node: ast.AST) -> str | None:

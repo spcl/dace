@@ -136,7 +136,7 @@ def _store_value(value: ast.expr, state: LoweringState) -> str:
     source = value.id if isinstance(value, ast.Name) else value.attr
     name = state.context.fresh_name(f"__element_{source}_")
     if source in state.context.python_number_names:
-        state.context.python_number_names.add(name)
+        state.context.record_python_number(name)
     assignment = ast.Assign(targets=[ast.Name(name, ast.Store())], value=value)
     lower_statement(ast.fix_missing_locations(ast.copy_location(assignment, value)), state)
     return name

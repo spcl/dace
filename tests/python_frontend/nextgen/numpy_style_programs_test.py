@@ -114,11 +114,23 @@ def _append(a: np.ndarray) -> np.ndarray:
     return np.concatenate((a, [1.0]))
 
 
-def test_callback_result_with_wrong_size():
+def test_callback_result_with_another_size():
 
     @dace.program
     def grow(a: dace.float64[5]):
         b = a * 2
+        b = _append(b)
+        return b
+
+    with dace.config.set_temporary("frontend", "force_callbacks", value="undecorated"):
+        assert np.array_equal(grow(_values(5)), _append(_values(5) * 2))
+
+
+def test_callback_result_with_wrong_size():
+
+    @dace.program
+    def grow(a: dace.float64[5]):
+        b: dace.float64[5] = a * 2
         b = _append(b)
         return b
 
@@ -317,6 +329,7 @@ if __name__ == "__main__":
     test_shape_changes_in_loop(0)
     test_shape_changes_in_loop(3)
     test_argument_changes_before_new_value()
+    test_callback_result_with_another_size()
     test_callback_result_with_wrong_size()
     test_update_in_callback()
     test_result_with_other_type()

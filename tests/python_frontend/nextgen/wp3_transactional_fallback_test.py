@@ -16,6 +16,7 @@ from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import registry
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, loop_carried
+from dace.frontend.python.nextgen.semantics.context import name_facts
 from dace.frontend.python.nextgen.semantics.revisions import observed
 
 SETTINGS = {"n": 3}
@@ -101,6 +102,7 @@ def _content(state):
                 result[type(owner).__name__, name] = copy.copy(value)
     result["callback_mapping"] = dict(state.emitter.root.callback_mapping)
     result["sequences"] = [state.context.sequences]
+    result["name_facts"] = [state.context.name_facts]
     result["children"] = list(state.emitter.current_scope.children)
     return result
 
@@ -125,6 +127,8 @@ def _content(state):
         "D = A[::-1]\nE = D[idx]\nx = A is D",
         "B = A + 1\nL = [B, 1]\nM = L\nL.append(idx)\nB = B * 2\nprint(M)",
         "x = A[0]\nT = (x, A[1:3])\nx = x + 1\nB = T[1]\nB[0] = T[0]",
+        "k = 2\nn = k * 3\nC = np.zeros((n,))\nk2 = 1\nL = [k2, idx]\nk2 = print(A)\nA[n] = L[0]",
+        "B = A + 1\nif A[0] > 1:\n    k = 2\nelse:\n    k = 3\nB = print(B)\nC = B is None\nA[k] = 1",
     ],
 )
 def test_rollback_restores_everything(code):
@@ -138,6 +142,7 @@ def test_rollback_restores_everything(code):
 
     context = PipelineContext("f", "file", state.context.globals, {})
     body = CanonicalizationPipeline(default_passes()).run(ast.parse(source).body[0], context).body
+    state.context.name_facts = name_facts(body)
     before = _content(state)
     nodes = [(list(node.inputs), dict(node.names)) for node in before["children"]]
     with state.transaction() as transaction:
@@ -236,14 +241,14 @@ def test_fallback_with_break_and_continue():
         s = 0.0
         for i in range(10):
             if A[i] > 5.0:
-                y = np.zeros(3)
+                y = np.ones(3)
                 if i == 6:
                     continue
                 if i == 8:
                     break
             else:
-                y = np.zeros(5)
-            s += A[i]
+                y = np.ones(5)
+            s += A[i] + np.sum(y)  # Requires a container for arrays of both shapes
         return s
 
     assert _compare(program, np.arange(10.0))

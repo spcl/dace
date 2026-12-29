@@ -452,7 +452,9 @@ def target_access(
     if isinstance(target, DataAccess):
         return target
     if isinstance(target, ast.Name):
-        return prepare_name_target(target, inferred, state, statement)
+        access = prepare_name_target(target, inferred, state, statement)
+        state.typed_targets[target.id] = access.container
+        return access
     access = resolve_access(target, state)
     if access is None:
         raise state.context.unsupported("Unsupported call assignment target", statement, "assign-target")

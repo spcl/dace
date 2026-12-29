@@ -365,6 +365,7 @@ def _lower_name_assign(
 
     previous = state.context.resolve(target.id)
     target_access = prepare_name_target(target, inferred, state, statement)
+    state.typed_targets[target.id] = target_access.container
     if (
         previous is not None
         and previous.kind == "container"
@@ -375,14 +376,10 @@ def _lower_name_assign(
         value = statement.value = _rename_previous(value, target.id, previous, state)
     # Record compile-time values for use in shapes and subsets (``C[k]`` after ``k = i * N + j``). This is only correct
     # for temporaries and names in ``foldable_scalar_names``, which are assigned once.
-    if (
-        target.id.startswith("__anf")
-        or target.id.startswith("__unpack")
-        or target.id in state.context.foldable_scalar_names
-    ):
-        value_of_temporary = _compile_time_scalar_value(inferred)
-        if value_of_temporary is not None:
-            state.context.symbolic_scalar_values[target_access.container] = value_of_temporary
+    facts = state.context.name_facts
+    is_temporary = target.id.startswith(("__anf", "__unpack")) and target.id not in facts.reassigned
+    is_foldable = is_temporary or target.id in facts.foldable
+    state.context.record_value(target_access.container, _compile_time_scalar_value(inferred) if is_foldable else None)
     dispatch.lower_computation(target_access, value, statement, state)
 
 
@@ -750,21 +747,36 @@ def _lower_reference_set(
 def apply_annotation_hint(target_name: str, statement: ast.stmt, state: LoweringState) -> None:
     """
     Registers the target of an annotated assignment with its declared type, if the name does not refer to a container.
+
+    Only types of DaCe (``dace.float32``, ``dace.float64[20]``) are declarations. Python ignores other annotations
+    (``int``, ``numpy.ndarray``), so the assigned values determine the type. The annotation only provides the type of
+    results that inference cannot determine (see :mod:`~dace.frontend.python.nextgen.lowering.rules.callbacks`).
     """
-    descriptor = annotation_descriptor(getattr(statement, "annotation", None), state)
+    annotation = getattr(statement, "annotation", None)
+    descriptor = annotation_descriptor(annotation, state)
     if descriptor is None:
+        return
+    if not is_declaration(annotation, state):
+        if isinstance(statement, ast.Assign):
+            _warn_about_mismatch(target_name, descriptor, statement, state, is_declared=False)
         return
     binding = state.context.resolve(target_name)
     if binding is not None and binding.kind == "container":
         return
     if isinstance(statement, ast.Assign):
-        _warn_about_conversion(target_name, descriptor, statement, state)
+        _warn_about_mismatch(target_name, descriptor, statement, state, is_declared=True)
     container = state.context.add_container(target_name, descriptor)
     state.context.bind(target_name, container, declared=True)
 
 
-def _warn_about_conversion(name: str, declared: data.Data, statement: ast.Assign, state: LoweringState) -> None:
-    """Warns if a type hint, which Python ignores, changes the value of a variable (``x: int = 2.5``)."""
+def _warn_about_mismatch(
+    name: str, declared: data.Data, statement: ast.Assign, state: LoweringState, is_declared: bool
+) -> None:
+    """
+    Warns if an annotation does not fit the value of a variable (``x: int = 2.5``).
+
+    :param is_declared: Whether the value is converted to the type of the annotation. Otherwise, it is ignored.
+    """
     try:
         dtype = state.inference.dtype_of(state.inference.infer(statement.value))
     except UnsupportedFeatureError:  # The type is only known to the interpreter
@@ -774,23 +786,35 @@ def _warn_about_conversion(name: str, declared: data.Data, statement: ast.Assign
         return
     given, target = (numpy.dtype(each.type).kind if each.type is not None else "" for each in (dtype, declared.dtype))
     if given in ("f", "c") and target in kinds and kinds.index(target) < kinds.index(given):
-        state.emitter.warn(
-            f'{state.context.filename}:{statement.lineno}: The type hint of "{name}" converts a value of type {dtype} '
-            f"to {declared.dtype}. Python ignores the type hint."
+        effect = (
+            f"converts a value of type {dtype} to {declared.dtype}. Python ignores the type hint."
+            if is_declared
+            else f"is ignored, as in Python. The value has the type {dtype}."
         )
+        state.emitter.warn(f'{state.context.filename}:{statement.lineno}: The type hint of "{name}" {effect}')
+
+
+def _annotation_value(annotation: ast.expr | None, state: LoweringState) -> Any | None:
+    """The object that an annotation refers to, or None if there is none or it cannot be evaluated."""
+    if annotation is None or isinstance(annotation, ast.Constant):
+        return getattr(annotation, "value", None)
+    try:
+        return astutils.evalnode(annotation, _annotation_environment(state))
+    except Exception:
+        return None
+
+
+def is_declaration(annotation: ast.expr | None, state: LoweringState) -> bool:
+    """Whether an annotation is a type of DaCe, which defines the type of a container, as opposed to a type hint."""
+    value = _annotation_value(annotation, state)
+    return isinstance(value, (data.Data, dtypes.typeclass)) or hasattr(value, "__descriptor__")
 
 
 def annotation_descriptor(annotation: ast.expr | None, state: LoweringState) -> data.Data | None:
-    """Returns the data descriptor that a type annotation declares, or None if it does not declare one."""
-    if annotation is None:
+    """Returns the data descriptor of an annotation, or None if it does not define one."""
+    value = _annotation_value(annotation, state)
+    if value is None:
         return None
-    if isinstance(annotation, ast.Constant):
-        value = annotation.value
-    else:
-        try:
-            value = astutils.evalnode(annotation, _annotation_environment(state))
-        except Exception:
-            return None
     try:
         descriptor = data.create_datadescriptor(value)
     except Exception:

@@ -24,7 +24,7 @@ category in brackets, so that reports can group callbacks by their cause:
   ``explicit-map``, ``explicit-consume``, ``join-merge``, ``loop-stability``,
   ``type-inference``, ``undefined-name``, ``static-sequence``, ``ufunc``,
   ``array-creation``, ``reduction``, ``reference-set``, ``structure-member``,
-  ``assign-target``, ``reshape`` — per-feature semantic gaps,
+  ``assign-target``, ``reshape``, ``null-test`` — per-feature semantic gaps,
 - ``internal-error`` — an exception that is a bug in the frontend. With the
   configuration entry ``frontend.strict_fallback``, it is raised instead,
 - ``code-generation`` — generating code for the statement failed after lowering
@@ -124,7 +124,9 @@ def _assign_new_container(
         state.context.bindings[old_name] = previous
         statement = astutils.copy_tree(statement)
         statement.value = astutils.ASTFindReplace({name: ast.Name(old_name, ast.Load())}).visit(statement.value)
-    state.context.bind(name, state.context.add_container(name, descriptor))
+    container = state.context.add_container(name, descriptor)
+    state.context.bind(name, container)
+    state.typed_targets[name] = container
     return statement
 
 

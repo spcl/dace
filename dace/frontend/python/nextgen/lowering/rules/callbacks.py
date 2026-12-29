@@ -6,7 +6,8 @@ Lowering rule for :class:`OpaqueStmt` markers: statements that must execute in t
 The statements become the body of a function, with every name that they read as a parameter:
 
 - A name that refers to a container is an input of the callback, and a name that the statements bind is an output.
-  Outputs without a declared type become ``pyobject`` scalars, which later callbacks can use.
+  As the value can have another type than the previous one of the name, each output has a new container. Without a
+  declared type, it is a ``pyobject`` scalar, which later callbacks can use (see :func:`_replace_container`).
 - Symbols, such as loop variables, are passed by value.
 - Names of compile-time values and sequences are assigned at the start of the function.
 - Other objects of the calling program, such as functions and modules, become constants of the program as well.
@@ -22,10 +23,11 @@ from typing import Any
 
 from dace import data, dtypes, symbolic
 from dace.config import Config
-from dace.frontend.python import astutils, rebound_values
-from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python import astutils, iterators, rebound_values
+from dace.frontend.python.common import DaceSyntaxError, InvalidProgram
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
 from dace.frontend.python.nextgen.lowering.mechanisms import iteration
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
@@ -47,9 +49,6 @@ MODIFYING_FUNCTIONS = frozenset(
     {"copyto", "fill_diagonal", "place", "put", "put_along_axis", "putmask", "shuffle", "asarray", "ravel"}
 )
 
-#: Reasons for a callback that assigns arrays of different shapes to one name
-_CHANGING_SHAPES = ("[loop-stability]", "[join-merge]")
-
 #: Names in explicit dataflow, which has a different meaning if Python runs it
 _EXPLICIT_DATAFLOW = frozenset({"tasklet", "consume", "mapscope", "consumescope"})
 
@@ -70,45 +69,32 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
 
     # Conditionally assigned names keep their value, or are None if they had none
     unassigned = flow.bound - _always_bound(statements)
-    changes_shapes = statement.reason.startswith(_CHANGING_SHAPES)  # These names become objects below
-    for name in sorted(flow.bound - flow.modified) if not changes_shapes else ():
-        _separate_array(name, name in flow.reads | unassigned, flow.reads, state)
-    inputs = _CallbackInputs(statement, flow, state)
-    for name in sorted(flow.bound):
-        binding = state.context.resolve(name)
-        if binding is not None and binding.container in state.context.aliases.reversed:
-            if name in flow.reads | unassigned:
-                inputs.add(name)
-            _add_result(name, statement, state)
-    if changes_shapes:
-        shared = {
-            name
-            for name in flow.bound
-            if name in state.context.bindings
-            and state.context.bindings[name].kind == "container"
-            and state.context.is_captured(name, flow.reads)
-        }
-        for name in sorted(flow.bound):
-            _replace_array_by_object(name, name in flow.reads | unassigned, name in shared, inputs, statement, state)
     _create_modified_lists(statements, flow, statement, state)
+    inputs = _CallbackInputs(statement, flow, state)
+    kept = _names_with_same_type(statements, flow, state)
+    shared = {
+        name
+        for name in flow.bound - kept
+        if name in state.context.bindings
+        and state.context.bindings[name].kind == "container"
+        and state.context.is_captured(name, flow.reads)
+    }
+    for name in sorted(kept - flow.modified):
+        _separate_array(name, name in flow.reads | unassigned, flow.reads, state)
+    # The inputs must be known before the names refer to the results
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
+    for name in sorted(flow.bound - kept):
+        _replace_container(name, name in shared, inputs, statement, state)
     for each in statements:
         for node in ast.walk(each):
             inputs.unify_compared_arrays(node)
-    for name in sorted(flow.bound & inputs.symbols.keys()):  # The result has another type than the symbol
-        previous = state.context.fresh_name(f"__previous_{name}")
-        inputs.symbols[previous] = inputs.symbols.pop(name)
-        inputs.values[name] = ast.Name(id=previous, ctx=ast.Load())
     initialized = [
         ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value) for name, value in inputs.values.items()
     ]
     names = {**inputs.containers, **inputs.symbols}
 
     for name in sorted(flow.bound):
-        binding = state.context.resolve(name)
-        if binding is None or binding.kind != "container":
-            _add_result(name, statement, state)
         names[name] = state.context.container_of(name)
     _record_references(flow.bound, inputs, state)
     _record_stored_arrays(statements, flow, inputs, state)
@@ -139,6 +125,8 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         state.emitter.root.callback_mapping[node.outlined_function_name] = node.outlined_function_name
         state.emitter.emit(node)
         previous = node
+    for name in node.outputs:
+        state.context.record_value(node.names[name])
     if accesses:
         state.context.callback_accesses.append((previous, accesses))
 
@@ -277,38 +265,168 @@ def _separate_array(name: str, is_read: bool, used: set[str], state: LoweringSta
     state.context.bind(name, container)
 
 
-def _replace_array_by_object(
+#: Functions with a number as the result, and its type
+_NUMBER_FUNCTIONS = types.MappingProxyType({int: int, float: float, bool: bool, len: int})
+
+#: Expressions whose type is not looked up in the statements of a callback
+_COMPLEX_EXPRESSIONS = (ast.Call, ast.IfExp, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _names_with_same_type(statements: list[ast.stmt], flow: NameFlow, state: LoweringState) -> set[str]:
+    """
+    Finds the names that a callback binds, but whose container it can write, because it fits every value that the
+    statements assign: The type of the container is declared, or was inferred for the current statement, or the values
+    in the statements have the same type.
+
+    :param statements: The statements that run in the callback.
+    :param flow: The names that they use.
+    """
+    context = state.context
+    result: set[str] = set()
+    candidates: dict[str, dtypes.typeclass] = {}
+    for name in flow.bound:
+        binding = context.resolve(name)
+        if binding is None or binding.kind != "container" or binding.container in context.aliases.reversed:
+            continue  # Reversed views only exist in the frontend
+        descriptor = context.containers[binding.container]
+        is_typed = binding.declared or state.typed_targets.get(name) == binding.container
+        # TODO(WP9): All ``return`` statements share one container
+        if is_typed or name.startswith(f"{context.return_prefix}__return"):
+            result.add(name)
+        elif isinstance(descriptor, data.Scalar) and not isinstance(descriptor.dtype, dtypes.pyobject):
+            candidates[name] = descriptor.dtype
+
+    values, only_updated = _assigned_values(statements, flow, state)
+    for name in only_updated - candidates.keys():  # ``x += y`` changes an array in place
+        binding = context.resolve(name)
+        if binding is not None and binding.kind == "container" and binding.container not in context.aliases.reversed:
+            result.add(name)
+
+    # The type of a value can depend on names that the statements assign as well
+    while others := {
+        name
+        for name, dtype in candidates.items()
+        if name not in values
+        or any(
+            name_flow(value).reads & (flow.bound - candidates.keys() - result)
+            or not _has_type(value, dtype, state)
+            for value in values[name]
+        )
+    }:
+        candidates = {name: dtype for name, dtype in candidates.items() if name not in others}
+    return result | candidates.keys()
+
+
+def _assigned_values(
+    statements: list[ast.stmt], flow: NameFlow, state: LoweringState
+) -> tuple[dict[str, list[ast.expr]], set[str]]:
+    """
+    The values that statements assign to names.
+
+    :return: A tuple of the values of all names for which every assignment shows the value, and the names that are only
+        targets of augmented assignments (``x += y``).
+    """
+    values: dict[str, list[ast.expr]] = {}
+    updated: set[str] = set()
+    visible: set[int] = set()  # The targets of the assignments below
+    nodes = [node for statement in statements for node in ast.walk(statement)]
+    for node in nodes:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            target, value = node.target, node.value
+        elif isinstance(node, ast.For) and iterators.iteration_callable(node.iter, state.context.globals) is range:
+            target, value = node.target, ast.Constant(0)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            target = node.target
+            value = ast.BinOp(left=ast.Name(target.id, ast.Load()), op=node.op, right=node.value)
+            updated.add(target.id)
+        else:
+            continue
+        if isinstance(target, ast.Name):
+            values.setdefault(target.id, []).append(value)
+            visible.add(id(target))
+    others = {
+        node.id
+        for node in nodes
+        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load) and id(node) not in visible
+    }
+    # Names that do not appear as targets are bound by other means, such as an exception handler or import
+    result = {name: each for name, each in values.items() if name not in others and name in flow.bound}
+    assignments = {node.targets[0].id for node in nodes if isinstance(node, ast.Assign) and id(node.targets[0]) in visible}
+    assignments |= {node.target.id for node in nodes if isinstance(node, ast.AnnAssign) and id(node.target) in visible}
+    return result, (updated & flow.bound) - assignments - others
+
+
+def _has_type(value: ast.expr, dtype: dtypes.typeclass, state: LoweringState) -> bool:
+    """Whether an expression is known to have a scalar value of the given type."""
+    if isinstance(value, ast.IfExp):
+        return _has_type(value.body, dtype, state) and _has_type(value.orelse, dtype, state)
+    if isinstance(value, ast.Call):
+        _, callee = state.inference.calls.resolve_callee(value.func)
+        if callee is None and isinstance(value.func, ast.Name) and state.context.resolve(value.func.id) is None:
+            callee = vars(builtins).get(value.func.id)
+        return any(
+            callee is function and dtypes.typeclass(number) == dtype for function, number in _NUMBER_FUNCTIONS.items()
+        )
+    if any(isinstance(node, _COMPLEX_EXPRESSIONS) for node in ast.walk(value)):
+        return False
+    try:
+        inferred = state.inference.infer(value)
+    except (UnsupportedFeatureError, DaceSyntaxError, InvalidProgram):
+        return False
+    if inferred.kind == "static" or (inferred.is_data and not isinstance(inferred.descriptor, data.Scalar)):
+        return False
+    value_type = state.inference.dtype_of(inferred)
+    return value_type is not None and value_type == dtype
+
+
+def _replace_container(
     name: str,
-    is_read: bool,
     is_shared: bool,
     inputs: "_CallbackInputs",
     statement: OpaqueStmt,
     state: LoweringState,
 ) -> None:
     """
-    Gives a name that a callback assigns a Python object as its value, if it refers to an array, since the array cannot
-    store a value of another shape.
+    Gives a name that a callback assigns a new container, since the previous one of the name can only store values of
+    the same type and shape. A container with a Python object can store all values, so it does not change.
 
     :param name: The name.
-    :param is_read: Whether the callback uses the previous value as well.
     :param is_shared: Whether something else refers to the array as well.
-    :param inputs: The inputs of the callback, which receive the previous value.
+    :param inputs: The inputs of the callback, which include the previous value if the callback uses it.
     :param statement: The statement that runs in the callback.
     :param state: The active lowering state.
     """
     context = state.context
     binding = context.resolve(name)
-    if binding is None or binding.kind != "container":
+    descriptor = context.containers[binding.container] if binding is not None and binding.container else None
+    inferred_container = state.typed_targets.get(name)
+    result = _declared_descriptor(name, statement, state)
+    if descriptor is None or inferred_container is not None:
+        pass
+    elif isinstance(descriptor.dtype, dtypes.pyobject) and isinstance(descriptor, data.Scalar) and result is None:
         return
-    if not isinstance(context.containers[binding.container], data.Array):
+    elif isinstance(descriptor, data.Scalar) and isinstance(result, data.Scalar) and descriptor.dtype == result.dtype:
         return
-    if is_read:
+    if name in inputs.containers or name in inputs.symbols:
+        # The argument of the callback needs another name than the result, which is another container
         previous = context.fresh_name(f"__previous_{name}")
-        inputs.add_container(previous, binding.container)
+        inputs.rename(name, previous)
+        code = previous
         # The object must not refer to memory of the program, unless something else refers to the array as well
-        code = previous if is_shared else f"{previous}.copy()"
+        is_array = descriptor is not None and not isinstance(descriptor, data.Scalar)
+        is_object = inferred_container is None and result is None
+        if is_array and is_object and not is_shared:
+            code = f"{previous}.copy()"
         inputs.values[name] = ast.parse(code, mode="eval").body
-    _add_result(name, statement, state)
+    if inferred_container is not None:
+        context.bind(name, inferred_container)
+    else:
+        _add_result(name, result, statement, state)
+        if descriptor is not None:
+            # The program did not depend on the type of the result, so that other callbacks can use it like any object
+            context.untyped_call_results.discard(context.container_of(name))
 
 
 def _create_modified_lists(
@@ -345,15 +463,17 @@ def _create_modified_lists(
                 context.bind(other, context.container_of(name))
 
 
-def _add_result(name: str, statement: OpaqueStmt, state: LoweringState) -> None:
+def _add_result(
+    name: str, descriptor: data.Data | None, statement: OpaqueStmt, state: LoweringState
+) -> None:
     """
-    Adds a container for a name that a callback defines. Its type is a Python object if nothing declares another one.
+    Adds a container for a name that a callback defines.
 
     :param name: The name.
+    :param descriptor: The type of the value, or None if nothing declares it, so that it is a Python object.
     :param statement: The statement that runs in the callback.
     :param state: The active lowering state.
     """
-    descriptor = _declared_descriptor(name, statement, state)
     is_typed = descriptor is not None
     if not is_typed:
         _report_untyped_result(name, statement, state)
@@ -522,6 +642,14 @@ class _CallbackInputs:
                 return
         self.containers[name] = container
 
+    def rename(self, name: str, new_name: str) -> None:
+        """Changes the name of an argument, also where the values of other names use it."""
+        for arguments in (self.containers, self.symbols):
+            if name in arguments:
+                arguments[new_name] = arguments.pop(name)
+        replacement = astutils.ASTFindReplace({name: ast.Name(new_name, ast.Load())})
+        self.values = {each: replacement.visit(astutils.copy_tree(value)) for each, value in self.values.items()}
+
     def unify_compared_arrays(self, node: ast.AST) -> None:
         """
         Makes the operands of ``a is b`` the same object if they are the same array. A callback receives a new object
@@ -605,7 +733,8 @@ class _CallbackInputs:
 def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState) -> data.Data | None:
     """
     Returns the descriptor that the program declares for a result of the statement, or None. It can be declared by an
-    annotation (``a: dace.float64[20] = f(b)``) or by the return type hint of the called function.
+    annotation (``a: dace.float64[20] = f(b)``), also of another assignment to the name, or by the return type hint of
+    the called function.
     """
     from dace.frontend.python.nextgen.lowering.rules.assign import annotation_descriptor
 
@@ -624,7 +753,8 @@ def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState)
             descriptor = _return_hint_descriptor(node.value, state)
             if descriptor is not None:
                 return descriptor
-    return None
+    # An annotation applies to the variable, and not only to one assignment (``x: float = 0`` before ``x, y = f()``)
+    return annotation_descriptor(state.context.name_facts.annotations.get(name), state)
 
 
 def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data | None:

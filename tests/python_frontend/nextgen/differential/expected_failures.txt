@@ -30,8 +30,6 @@ int_factorial_overflow                               wrong        none
 int_pow_negative                                     wrong        WP10
 isinstance_dispatch                                  rejected     WP11
 mutate_object_argument                               rejected     WP9
-optional_argument                                    rejected     WP7
-rebinding_types                                      wrong        WP7
 return_mixed_types                                   rejected     WP9
 return_none_paths                                    wrong        WP9
 slices_and_objects                                   rejected     WP11,WP9
@@ -66,7 +64,6 @@ zero_dim_and_numpy_scalars                           rejected     WP9
 global_function_rebound_between_calls                wrong        WP6
 
 # probes_reviewers
-annotation_is_not_a_cast                             wrong        WP7
 attribute_set_by_callee                              wrong        WP6
 boolean_mask_keeps_rank                              rejected     WP10,WP9
 callback_exception_stops_loop                        crash        WP5
@@ -75,13 +72,10 @@ chained_assignment_value                             wrong        WP8
 folded_global_list_between_calls                     wrong        WP6
 for_else_break_in_handler                            wrong        WP8
 lambda_argument_evaluated_once                       wrong        WP8
-none_test_joined_over_branches                       wrong        WP7
-optional_rebound_under_none_test                     rejected     WP7
 positional_ufunc_output                              wrong        WP10
 read_before_call_order                               wrong        WP8
 return_none_or_array                                 wrong        WP9
 runtime_slice_bounds_clamp                           wrong        WP10
-scalar_assigned_inside_try                           wrong        WP7
 scatter_duplicates_last_wins                         flaky        WP10
 symbolic_broadcast_size_one                          wrong        WP10
 unpacking_iterates                                   wrong        WP8
@@ -90,7 +84,6 @@ write_seen_by_later_callback                         wrong        WP5
 # probes_findings
 architecture_f7_option_changed_between_calls         wrong        WP6
 callback_exception_stops_later_writes_reviewer       wrong        WP5
-callback_result_keeps_its_type_reviewer              wrong        WP7
 canonical_pipeline_f10_generator_header_call         wrong        WP8,WP6
 canonical_pipeline_f13_shadowed_range                wrong        WP8
 canonical_pipeline_f14_match_guard_capture           wrong        WP8
@@ -105,13 +98,10 @@ conditional_import_alias_reviewer                    wrong        WP6
 lowering_core_f3_positional_out                      wrong        WP10
 lowering_core_f4_slice_clamp                         wrong        WP10
 lowering_mechanisms_f5_mask_rank                     wrong        WP10
-lowering_rules_f4_callback_result_array              wrong        WP7
 non_frontend_f4_combiner_in_tasklet                  wrong        WP12
 non_frontend_f5_schedule_tree_roundtrip              wrong        WP12
 non_frontend_f6_exception_in_map                     wrong        WP5
-semantics_f12_cmath_sqrt                             wrong        WP7
 semantics_f8_callback_return_hint                    wrong        WP5
-semantics_f8_local_hint                              wrong        WP7
 tests_f1_array_shift                                 wrong        WP13
 tests_f1_stream_shift                                crash        WP13
 tests_f7_recursive_program                           rejected     WP4
@@ -158,7 +148,6 @@ generators__3                                        rejected     WP4
 generators__4                                        rejected     WP4
 import_inside_function__0                            rejected     WP9
 import_inside_function__1                            rejected     WP9
-rebinding_types__1                                   wrong        WP7
 slices_and_objects__0                                rejected     WP11
 slices_and_objects__2                                rejected     WP11
 slices_and_objects__4                                rejected     WP9

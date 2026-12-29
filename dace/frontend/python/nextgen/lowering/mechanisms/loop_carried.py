@@ -32,7 +32,7 @@ from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics.aliases import UNKNOWN, AliasRegistry
 from dace.frontend.python.nextgen.semantics.context import Binding, BindingSnapshot, ProgramContext
-from dace.frontend.python.nextgen.semantics.joins import assignment_node, promoted_scalar_type
+from dace.frontend.python.nextgen.semantics.joins import assignment_node, promoted_scalar_type, store_value
 from dace.frontend.python.nextgen.semantics.liveness import live_after, live_in_next_iteration
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -518,22 +518,29 @@ def _write_back(
     for point in exits:
         changed = {name: point.names.bindings[name] for name in names}
         changed = {name: binding for name, binding in changed.items() if binding.container != targets[name]}
-        if any(binding.kind != "container" or binding.container in targets.values() for binding in changed.values()):
+        if any(binding.kind == "static" or binding.container in targets.values() for binding in changed.values()):
             raise state.context.unsupported(
                 f"Cannot store the values of {sorted(changed)} at the end of a loop iteration",
                 statement,
                 "loop-stability",
             )
         for name, binding in changed.items():
-            _check_copy(name, targets[name], binding.container, point, statement, state)
-            node = assignment_node(targets[name], binding.container, state.context.containers)
+            new_nodes = []
+            source = binding.container
+            if source is None:
+                value = point.names.constant_values.get(name)
+                source, definition = store_value(name, binding, value, statement, state)
+                new_nodes.append(definition)
+            _check_copy(name, targets[name], source, point, statement, state)
+            new_nodes.append(assignment_node(targets[name], source, state.context.containers))
             position = len(point.scope.children)
             if point.node is not None:
                 position = next(i for i, child in enumerate(point.scope.children) if child is point.node)
-            node.parent = point.scope
-            point.scope.children.insert(position, node)
-            if isinstance(node, tn.RefSetNode):
-                state.context.aliases.record_reference(targets[name], binding.container)
+            for node in new_nodes:
+                node.parent = point.scope
+            point.scope.children[position:position] = new_nodes
+            if isinstance(new_nodes[-1], tn.RefSetNode):
+                state.context.aliases.record_reference(targets[name], source)
     for name in names:
         state.context.bindings[name] = before.bindings[name]
 
