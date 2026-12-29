@@ -11,7 +11,7 @@ from typing import Any
 from dace import data, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import nested_call
-from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.common import DaceSyntaxError, DaceUsageError
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -509,7 +509,9 @@ def call_replacement(call: tn.ReplacementCallNode, shim: ReplacementVisitorShim,
             return function(shim, None, sdfg, state, call.ufunc_name, arguments, dict(call.keyword_arguments))
         return function(shim, sdfg, state, *call.arguments, **call.keyword_arguments)
     except DaceSyntaxError as error:  # The error message uses members of the visitor that the shim does not have
-        raise DaceSyntaxError(None, error.node, error.message) from error
+        is_usage = isinstance(error, DaceUsageError) or (call.qualname or "").startswith("dace.")
+        error_type = DaceUsageError if is_usage else DaceSyntaxError
+        raise error_type(None, error.node, error.message) from error
 
 
 def _release_handle_declaration(target: str | None, sdfg: SDFG) -> None:

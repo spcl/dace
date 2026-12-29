@@ -66,7 +66,7 @@ from dace.frontend.python.call_analysis import (
     leads_to_objects,
     static_attribute,
 )
-from dace.frontend.python.common import DaceSyntaxError, SDFGClosure
+from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, SDFGClosure
 
 
 def _is_number(value: Any) -> bool:
@@ -256,13 +256,14 @@ def _is_same(first: Any, second: Any) -> bool:
 # ---- Types
 
 
-def _number_type(node: ast.expr, scope: Scope, value: Any) -> Any:
+def _number_type(node: ast.expr, scope: Scope, value: Any, default: Any) -> Any:
     """
-    The type of an attribute or global variable that is a number: its type hint, or the type of the current value.
+    The type of an attribute or global variable that is a number: its type hint, or the given default.
 
     :param node: The expression that reads the attribute or variable.
     :param scope: The scope of the program.
     :param value: The current value.
+    :param default: The type if there is no type hint.
     """
     hints: dict[str, Any] = {}
     name = None
@@ -285,7 +286,7 @@ def _number_type(node: ast.expr, scope: Scope, value: Any) -> Any:
             return hint
     except (KeyError, TypeError, AttributeError):  # Not a type of numbers
         pass
-    return type(value)
+    return default
 
 
 # ---- Changes to the program
@@ -348,6 +349,7 @@ class ReboundValueReader(ast.NodeTransformer):
         # State while visiting the program
         self.has_operators = False  #: Whether operators in the program call methods written in Python
         self.rebound: dict[ReboundValue, str] = {}  #: What may have changed, and why
+        self.assigned_here: set[ReboundValue] = set()  #: What the program itself assigns
         self.points: dict[_Point, None] = {}  #: The points that may have run since the values were read
         self.is_refreshed = False  #: Whether one of the points always runs before the current statement
         self.statement: ast.stmt | None = None  #: The statement to which the point of a call belongs
@@ -369,6 +371,7 @@ class ReboundValueReader(ast.NodeTransformer):
         self.rebound, self.points, self.is_refreshed = dict(self.initial), {}, False
         uses = self.analysis.assigned(function.body, self.scope)
         self.has_operators = self.analysis.has_operators(function.body, self.scope)
+        self.assigned_here = set(uses.assigned)
         if self.initial or uses.assigned or uses.callees:
             function.body = self._visit_body(function.body)
         return tree
@@ -799,6 +802,10 @@ class ReboundValueReader(ast.NodeTransformer):
             changed = changed or set(possibly_assigned.values())
         is_constant = not changed and self._is_constant(node, reads)
         if len(values) == 1 and _is_number(values[0]) and root is not None and not self.is_fixed and not is_constant:
+            if changed & self.assigned_here:
+                hint = _number_type(node, self.scope, values[0], None)
+                if hint is None:  # The program can assign a value of any type
+                    return self._read(node, expression, root, None)
             return self._read_number(node, expression, root, values[0])
         if self._is_local(node):
             return self._visit_parts(node)  # For example, the variable of a loop that is not unrolled yet
@@ -819,7 +826,9 @@ class ReboundValueReader(ast.NodeTransformer):
                 if self.is_fixed and all(map(_is_number, values))
                 else "Explicit dataflow and unrolled loops cannot use other values."
             )
-            raise DaceSyntaxError(
+            # Explicit dataflow and ``dace.unroll`` cannot read values in the interpreter
+            error_type = DaceUsageError if self.is_fixed else DaceSyntaxError
+            raise error_type(
                 None,
                 node,
                 f'The program uses "{source}" after a function call that changes it: {place}. {advice}',
@@ -865,10 +874,10 @@ class ReboundValueReader(ast.NodeTransformer):
         :param node: The expression that uses the value.
         :param reads: What the expression reads, which includes the objects that lead to the value.
         :param changed: Those of them that the function assigns.
-        :raises DaceSyntaxError: If this is the case.
+        :raises DaceUsageError: If this is the case.
         """
         if any(constant_attributes.is_annotated_as_constant(value) for value in reads):
-            raise DaceSyntaxError(
+            raise DaceUsageError(
                 None,
                 node,
                 f'"{astutils.unparse(node)}" is declared as constant with ``dace.compiletime``, but a function changes it: '
@@ -931,7 +940,7 @@ class ReboundValueReader(ast.NodeTransformer):
             reads = self._reads(node)
             reason = next((place for value, place in self.rebound.items() if value in reads or value == ANYTHING), "")
             self.conditions[node.lineno, astutils.unparse(node)] = reason
-        number_type = _number_type(node, self.scope, value)
+        number_type = _number_type(node, self.scope, value, type(value))
         assigned = (self.analysis.assigned_numbers.get(each, {}).values() for each in self._reads(node))
         if not all(_fits(number, number_type) for numbers_of_value in assigned for number in numbers_of_value):
             return self._read(node, expression, root, None)  # Python uses numbers of different types

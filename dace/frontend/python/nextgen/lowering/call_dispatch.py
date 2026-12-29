@@ -13,7 +13,7 @@ import numpy
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils, preprocessing
-from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.common import DaceSyntaxError, DaceUsageError
 from dace.frontend.python.nextgen.lowering import dispatch, fallback, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
@@ -66,9 +66,14 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
         return
     category = _call_gap_category(call, qualname, state)
     error = state.context.replacement_results.errors.get(qualname)
-    if error is not None and qualname.startswith("dace."):  # There is no Python function to call instead
+    if isinstance(call.func, ast.Attribute):
+        receiver = state.inference.calls.bound_descriptor_of(call.func.value)
+        if isinstance(receiver, data.Stream):  # Errors of methods are recorded without the name of the object
+            error = state.context.replacement_results.errors.get(call.func.attr)
+    if isinstance(error, DaceUsageError) or error is not None and qualname.startswith("dace."):
+        # There is no Python function to call instead
         message = error.message if isinstance(error, DaceSyntaxError) else str(error)
-        raise DaceSyntaxError(None, statement, f'Invalid call to "{qualname}": {message}') from error
+        raise DaceUsageError(None, statement, f'Invalid call to "{qualname}": {message}') from error
     if category == "detected-callback":
         message = f'call to Python callback "{qualname}"'
     else:

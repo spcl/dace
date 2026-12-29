@@ -25,6 +25,7 @@ import inspect
 import io
 import json
 import math
+import os
 import re
 import sys
 import time
@@ -163,6 +164,8 @@ def _run(p, call):
 
 
 def run_probe(name, nextgen=True):
+    # Without strict mode, a program that cannot be compiled runs in CPython, which would hide the failure
+    os.environ.setdefault('DACE_frontend_strict_fallback', '1')
     import dace
     dace.Config.set('frontend', 'use_nextgen', value=nextgen)
     p = REGISTRY[name]

@@ -17,7 +17,7 @@ from typing import Any
 
 from dace import data, dtypes
 from dace.config import Config
-from dace.frontend.python.common import CallbackNotAllowedError, DaceSyntaxError, InvalidProgram
+from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, InvalidProgram
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.common import CanonicalViolationError, UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
@@ -33,7 +33,7 @@ _RULES: dict[type[ast.stmt], LoweringRule] = {}
 
 
 #: Errors in the program itself, which a callback to the interpreter must not hide
-PROGRAM_ERRORS = (DaceSyntaxError, CallbackNotAllowedError, InvalidProgram)
+PROGRAM_ERRORS = (DaceSyntaxError, InvalidProgram)
 
 #: The directory of the frontend, whose stack frames are named in the messages of internal errors
 _FRONTEND_DIRECTORY = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + os.sep
@@ -157,12 +157,15 @@ class LoweringState:
         This also applies to unexpected exceptions, which are bugs in the frontend, unless ``frontend.strict_fallback``
         is set. Errors in the program itself are still raised.
 
-        :param errors: Other exceptions that mean that something is not supported.
+        :param errors: Other exceptions that mean that something is not supported. This never includes wrong uses of DaCe
+            constructs.
         """
         with self.transaction() as transaction:
             try:
                 yield transaction
                 return
+            except DaceUsageError:
+                raise
             except (UnsupportedFeatureError, *errors) as error:
                 reason = error
             except PROGRAM_ERRORS:

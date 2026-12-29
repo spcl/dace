@@ -247,6 +247,10 @@ def test_assign_to_compiletime_scalar():
             self.scalar = 1
 
     obj = MyScalar()
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # The attribute can change without the hint dace.compiletime
+        obj.method()
+        assert obj.scalar == 1
+        return
     with pytest.raises(DaceSyntaxError):
         obj.method()
 
@@ -262,6 +266,10 @@ def test_augassign_to_compiletime_scalar():
             self.scalar += 1
 
     obj = MyScalar()
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # The attribute can change without the hint dace.compiletime
+        obj.method()
+        assert obj.scalar == 6
+        return
     with pytest.raises(DaceSyntaxError):
         obj.method()
 

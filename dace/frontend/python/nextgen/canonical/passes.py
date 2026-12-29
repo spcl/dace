@@ -26,7 +26,7 @@ import numpy
 from dace import dtypes
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, iterators
-from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.common import DaceUsageError
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.cpa import (
@@ -36,7 +36,7 @@ from dace.frontend.python.nextgen.canonical.cpa import (
     NamedRegionStmt,
     OpaqueStmt,
 )
-from dace.frontend.python.nextgen.canonical.effects import is_settled, let, let_parts, may_have_effects
+from dace.frontend.python.nextgen.canonical.effects import ShadowedName, is_settled, let, let_parts, may_have_effects
 from dace.frontend.python.nextgen.canonical.exits import extract_exits
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.semantics.calls import SYMBOLIC_INTRINSICS
@@ -175,10 +175,16 @@ class RecognizeExplicitDataflow(_BodyTransformer):
       of a tasklet, and ``@dace.consumescope(...)`` functions with an ordinary body.
     - ``with dace.named("label"):`` becomes a :class:`NamedRegionStmt` with an ordinary body.
 
-    Malformed forms are left for :class:`MarkOpaque`.
+    :raises DaceUsageError: If the decorators of maps and consume scopes are malformed, or a statement leaves a map or
+        consume scope.
     """
 
     name = "recognize-explicit-dataflow"
+
+    def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
+        result = super().apply(tree, context)
+        cpa.check_scope_exits(result.body, context.global_vars)
+        return result
 
     def transform_statement(self, statement: ast.stmt) -> ast.stmt | list[ast.stmt] | None:
         if isinstance(statement, CANONICAL_LEAVES):
@@ -275,8 +281,7 @@ class RecognizeExplicitDataflow(_BodyTransformer):
         """Turns a ``@dace.map`` function into a loop over ``dace.map`` with a tasklet as its body."""
         extraction = self._extract_map_ranges(function, decorator)
         if extraction is None:
-            # Malformed map: leave it for MarkOpaque
-            return function
+            raise _malformed_scope(function, "dace.map")
         parameter_names, dimension_slices = extraction
         tasklet = ExplicitTasklet(label=function.name, statements=function.body, location=function)
         return self._build_map_for_loop(function, parameter_names, dimension_slices, [tasklet])
@@ -285,8 +290,7 @@ class RecognizeExplicitDataflow(_BodyTransformer):
         """Turns a ``@dace.mapscope`` function into a loop over ``dace.map`` with the same body."""
         extraction = self._extract_map_ranges(function, decorator)
         if extraction is None:
-            # Malformed map scope: leave it for MarkOpaque
-            return function
+            raise _malformed_scope(function, "dace.mapscope")
         parameter_names, dimension_slices = extraction
         body = self._transform_body(function.body)
         return self._build_map_for_loop(function, parameter_names, dimension_slices, body)
@@ -298,7 +302,12 @@ class RecognizeExplicitDataflow(_BodyTransformer):
         parameters.
         """
         if not isinstance(decorator, ast.Call) or len(decorator.args) < 2 or len(function.args.args) != 2:
-            return function
+            raise DaceUsageError(
+                None,
+                function,
+                f'The consume function "{function.name}" requires two parameters (the element and the index of the '
+                "processing element), and a decorator with a stream and the number of processing elements",
+            )
         element, pe_index = (argument.arg for argument in function.args.args)
         original = astutils.copy_tree(function)
         body = self._transform_body(function.body) if scope_body else function.body
@@ -315,6 +324,15 @@ class RecognizeExplicitDataflow(_BodyTransformer):
             location=function,
             original=original,
         )
+
+
+def _malformed_scope(function: ast.FunctionDef, construct: str) -> DaceUsageError:
+    return DaceUsageError(
+        None,
+        function,
+        f'The ranges of the {construct} function "{function.name}" do not match its parameters. Give one range for each '
+        "parameter, either as its annotation (i: _[0:N]) or in the decorator",
+    )
 
 
 def _refers_to(node: ast.expr, qualified_name: str, global_vars: dict) -> bool:
@@ -840,7 +858,7 @@ class DesugarStatements(_BodyTransformer):
     - Docstrings and ``...`` statements are removed, and ``return None`` becomes ``return``.
     - ``del a, b`` becomes ``del a; del b``.
     - ``b = np.empty(N) @ storage`` becomes ``b = np.empty(N); b = b @ storage``.
-    - ``global`` declarations are removed. Programs cannot assign global variables.
+    - ``global`` declarations are removed (see :mod:`~dace.frontend.python.nextgen.canonical.outer_variables`).
     """
 
     name = "desugar-statements"
@@ -849,27 +867,11 @@ class DesugarStatements(_BodyTransformer):
     _bindings: dict[str, int] = {}
 
     def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
-        self._check_declarations(tree)
         self._bindings = {}
         for node in cpa.walk(tree):
             for name in _bound_names(node):
                 self._bindings[name] = self._bindings.get(name, 0) + 1
         return super().apply(tree, context)
-
-    @staticmethod
-    def _check_declarations(tree: ast.FunctionDef) -> None:
-        """
-        Raises an error if the program assigns a global variable, or if a nested function assigns a variable of the
-        program. Neither of them would see the new value.
-        """
-        bound = name_flow(tree.body).bound
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Global, ast.Nonlocal)) and not bound.isdisjoint(node.names):
-                names = ", ".join(name for name in node.names if name in bound)
-                what = "global variables" if isinstance(node, ast.Global) else "its variables in a nested function"
-                raise DaceSyntaxError(
-                    None, node, f'A DaCe program cannot assign {what} ("{names}"). Return the new value instead'
-                )
 
     def transform_statement(self, statement: ast.stmt) -> ast.stmt | list[ast.stmt] | None:
         if isinstance(statement, CANONICAL_LEAVES):
@@ -890,10 +892,20 @@ class DesugarStatements(_BodyTransformer):
         if isinstance(statement, ast.For):
             return self._transform_loop(statement)
         if isinstance(statement, ast.AugAssign):
+            is_separate = may_have_effects(statement.value, self.context.global_vars)
+            is_separate = is_separate and self._is_part_of_object(statement.target)
             setup = self._name_target_parts(statement)
             read_target = astutils.as_load(statement.target)
+            if is_separate:
+                previous = self.context.fresh_name("__anf")
+                setup = [self._read_object(each) if self._is_part_of_object(each.value) else each for each in setup]
+                setup.append(self._read_object(_assign(previous, read_target, statement)))
+                read_target = _name_load(previous, statement)
             value = _located(ast.BinOp(left=read_target, op=statement.op, right=statement.value), statement)
             assign = _located(ast.Assign(targets=[statement.target], value=value), statement)
+            if is_separate:
+                assign.separate_update = statement.op
+                return [*setup, assign]
             # Writes in dataflow scopes need the operator for conflict resolution
             assign.augmented_op = statement.op
             return [*setup, assign]
@@ -938,6 +950,27 @@ class DesugarStatements(_BodyTransformer):
         for target in targets:
             statements.append(_located(ast.Assign(targets=[target], value=astutils.copy_tree(value)), statement))
         return statements
+
+    def _is_part_of_object(self, node: ast.expr) -> bool:
+        """Whether an expression is an attribute or item of an object outside of the program, such as ``self.count``."""
+        root = node
+        while isinstance(root, (ast.Attribute, ast.Subscript)):
+            root = root.value
+        if root is node:
+            return False
+        if isinstance(root, ast.Constant):
+            return True
+        known = self.context.global_vars.get(root.id) if isinstance(root, ast.Name) else None
+        return known is not None and not isinstance(known, ShadowedName)
+
+    def _read_object(self, assignment: ast.Assign) -> OpaqueStmt:
+        """
+        Reads a part of an object in the interpreter, before the value of ``self.count += self.next()`` is computed.
+        Otherwise, inference would use the value that it has while the program is parsed.
+        """
+        reason = "[rebound-value] a function may change the value before the program assigns it"
+        name, reads = assignment.targets[0].id, name_flow(assignment.value).reads
+        return OpaqueStmt(assignment, reason, reads, {name})
 
     def _name_target_parts(self, statement: ast.AugAssign) -> list[ast.stmt]:
         """

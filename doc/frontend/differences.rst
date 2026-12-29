@@ -138,8 +138,14 @@ The classic frontend reports an error for the following features:
 - Variables with a different shape in each iteration of a loop: ``a = a[1:]``
 - Assignments to the shape of an array: ``a.shape = (4, 3)``
 - Python objects as arguments without a type hint, which callbacks can use
+- Assignments to global and nonlocal variables, and to attributes of objects: ``self.count += 1``
+- Nested generators and ``async`` functions, and calls with double-starred arguments: ``f(**options)``
+- Programs that call themselves
 
-If the default frontend cannot compile a statement, the Python interpreter runs it (see :doc:`daceprograms`).
+If the default frontend cannot compile a statement, the Python interpreter runs it (see :doc:`daceprograms`). If it cannot
+compile the program at all, the interpreter runs the entire program, with a warning.
+
+A call to an ``async`` function returns a coroutine, as in Python. The classic frontend runs it until it ends.
 
 
 What still differs from Python

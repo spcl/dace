@@ -12,7 +12,7 @@ from dace import data, dtypes, subsets
 from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
-from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.common import DaceSyntaxError, DaceUsageError
 from dace.memlet import Memlet
 from dace.symbolic import SymbolicType, pyindex, pystr_to_symbolic
 
@@ -432,7 +432,7 @@ def ParseMemlet(
     # Detects expressions of the form "A(2)[...]", "A(300)", "A(1, sum)[:]"
     if isinstance(node, ast.Call):
         if len(node.args) < 1 or len(node.args) > 3:
-            raise DaceSyntaxError(
+            raise DaceUsageError(
                 visitor, node, "Number of accesses in memlet must be a number, symbolic expression, or -1 (dynamic)"
             )
         num_accesses = pyexpr_to_symbolic(das, node.args[0])
@@ -440,7 +440,7 @@ def ParseMemlet(
             write_conflict_resolution = node.args[1]
     elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Call):
         if len(node.value.args) < 1 or len(node.value.args) > 3:
-            raise DaceSyntaxError(
+            raise DaceUsageError(
                 visitor, node, "Number of accesses in memlet must be a number, symbolic expression, or -1 (dynamic)"
             )
         num_accesses = pyexpr_to_symbolic(das, node.value.args[0])
@@ -485,14 +485,13 @@ def parse_memlet(
         srcexpr = ParseMemlet(visitor, defined_arrays_and_symbols, src, is_nonnegative=is_nonnegative)
     if isinstance(dst, ast.Name) and rname(dst) not in defined_arrays_and_symbols:
         if localvar is not None:
-            raise DaceSyntaxError(visitor, src, "Memlet source and destination cannot both be local variables")
+            raise DaceUsageError(visitor, src, "Memlet source and destination cannot both be local variables")
         localvar = rname(dst)
     else:
         dstexpr = ParseMemlet(visitor, defined_arrays_and_symbols, dst, is_nonnegative=is_nonnegative)
 
     if srcexpr is not None and dstexpr is not None:
-        # Create two memlets
-        raise NotImplementedError
+        raise DaceUsageError(visitor, src, "A memlet connects a container to a local variable, not to another container")
     elif srcexpr is not None:
         expr = srcexpr
     else:

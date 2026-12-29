@@ -21,14 +21,14 @@ import sympy as sp
 
 from dace import SDFG, Memlet, SDFGState, data, subsets, symbolic
 from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.common import DaceUsageError
 from dace.frontend.python.replacements.utils import ProgramVisitor
 
 
 def _stream_descriptor(sdfg: SDFG, name: str, method: str) -> data.Stream:
     desc = sdfg.arrays.get(name)
     if not isinstance(desc, data.Stream):
-        raise DaceSyntaxError(None, None, f"'{name}.{method}' requires a stream, but got {type(desc).__name__}.")
+        raise DaceUsageError(None, None, f"'{name}.{method}' requires a stream, but got {type(desc).__name__}.")
     return desc
 
 
@@ -38,7 +38,7 @@ def _resolve_count(count: Any, method: str) -> symbolic.SymbolicType | None:
         return None
     if isinstance(count, (Number, sp.Basic)) or symbolic.issymbolic(count):
         return count
-    raise DaceSyntaxError(None, None, f"'{method}' expects a constant or symbolic element count, but got '{count}'.")
+    raise DaceUsageError(None, None, f"'{method}' expects a constant or symbolic element count, but got '{count}'.")
 
 
 @oprepo.replaces_method("Stream", "push")
@@ -74,13 +74,13 @@ def _stream_push(
     wnode = state.add_write(stream)
     if isinstance(value, str) and value in sdfg.arrays:
         if isinstance(sdfg.arrays[value], data.Stream):
-            raise DaceSyntaxError(None, None, f"'{stream}.push' does not support pushing a stream ('{value}').")
+            raise DaceUsageError(None, None, f"'{stream}.push' does not support pushing a stream ('{value}').")
         state.add_nedge(state.add_read(value), wnode, memlet)
     elif isinstance(value, (Number, sp.Expr)) or symbolic.issymbolic(value):
         tasklet = state.add_tasklet(f"_push_{stream}_", {}, {"__out"}, f"__out = {symbolic.symstr(value)}")
         state.add_edge(tasklet, "__out", wnode, None, memlet)
     else:
-        raise DaceSyntaxError(None, None, f"Unsupported value '{value}' for '{stream}.push'.")
+        raise DaceUsageError(None, None, f"Unsupported value '{value}' for '{stream}.push'.")
 
     return stream
 
@@ -142,7 +142,7 @@ def _stream_pop(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, stream: str, c
     if num_elements is None:
         num_elements = desc.buffer_size
     if num_elements == 0:
-        raise DaceSyntaxError(
+        raise DaceUsageError(
             None,
             None,
             f"'{stream}.pop' cannot infer how many elements to pop from a stream with no "

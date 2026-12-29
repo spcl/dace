@@ -14,10 +14,12 @@ passthrough machinery) and both forms compile and execute.
 """
 
 import numpy as np
+import pytest
 
 import dace
 from dace import data, nodes
 from dace.frontend.python import nextgen
+from dace.frontend.python.common import DaceUsageError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -124,7 +126,7 @@ def test_consume_condition_and_chunksize():
     assert consume.chunksize == 3
 
 
-def test_consume_malformed_fallback():
+def test_consume_malformed_is_an_error():
 
     @dace.program
     def missing_pes(iv: dace.int32[1], res: dace.float32[1]):
@@ -139,11 +141,9 @@ def test_consume_malformed_fallback():
             val >> res(-1, lambda a, b: a + b)
             val = elem
 
-    # Fewer than two decorator arguments violates the classic contract; the
-    # decorated def stays unrecognized and falls back to a callback.
-    tree = nextgen.parse_program(missing_pes)
-    assert len(_nodes_of_type(tree, tn.PythonCallbackNode)) >= 1
-    assert not _nodes_of_type(tree, tn.ConsumeScope)
+    # In a callback, Python would define the function without running it
+    with pytest.raises(DaceUsageError, match="requires two parameters"):
+        nextgen.parse_program(missing_pes)
 
 
 def test_consume_execution():
@@ -182,6 +182,6 @@ if __name__ == "__main__":
     test_consume_tasklet_form()
     test_consumescope_form()
     test_consume_condition_and_chunksize()
-    test_consume_malformed_fallback()
+    test_consume_malformed_is_an_error()
     test_consume_execution()
     test_consumescope_execution()

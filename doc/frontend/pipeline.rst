@@ -156,8 +156,22 @@ Two rules follow:
 
 - Raise ``UnsupportedFeatureError``, with a category, for a valid program that the frontend cannot compile. Raise
   ``DaceSyntaxError`` only if Python or NumPy would report an error as well, or if a callback would give a wrong result.
+- Raise ``DaceUsageError`` if a program uses a construct or option of DaCe in a way that DaCe cannot honor, for example
+  a ``return`` statement in a ``dace.map``. No fallback catches this error: the user has to correct the program.
 - Keep callbacks small. Give a value of unknown type a name of its own, instead of running the statements around it in
   the interpreter.
+
+If a statement is not enough, larger parts of the program run in the interpreter:
+
+- A called program that cannot be parsed or inlined, or that calls itself, becomes a callback to its original function.
+- If the program itself cannot be parsed or compiled, ``DaceProgram.__call__`` runs the original function, and warns
+  about it once. This only happens before the compiled program starts to run. The configuration entry
+  ``frontend.strict_fallback`` disables it. ``to_sdfg`` always raises the error, as there is no SDFG to return. There is
+  also an error if the interpreter cannot run the program: if it contains explicit dataflow or symbols, or if callbacks
+  are not allowed (``no_callbacks``, ``frontend.typed_callbacks_only``).
+
+Generated functions have their own global and local variables. ``canonical/outer_variables.py`` replaces variables that a
+``global`` or ``nonlocal`` statement names by objects that all callbacks share.
 
 Parsing in parallel
 -------------------

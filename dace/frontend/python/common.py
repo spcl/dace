@@ -33,13 +33,29 @@ class DaceSyntaxError(Exception):
             return self.message + f"\n  encountered in line {line}{col_suffix}"
 
 
-class CallbackNotAllowedError(Exception):
+class DaceUsageError(DaceSyntaxError):
+    """
+    Raised if a program uses a construct or option of DaCe (such as ``dace.map``, tasklets, memlets, ``dace.compiletime``
+    or ``no_callbacks``) in a way that DaCe cannot honor.
+
+    As opposed to errors about Python code that cannot be compiled, this is a mistake in the program that the user has to
+    correct. The Python interpreter must not run the program or a part of it instead.
+    """
+
+    def __str__(self) -> str:
+        return super().__str__() if self.node is not None else self.message
+
+
+class CallbackNotAllowedError(DaceUsageError):
     """
     Raised if a program that was created with ``no_callbacks=True`` needs the Python interpreter. The caller of the
     program must not replace it by a callback either.
     """
 
     __noskipcall__ = True  #: The classic frontend raises errors with this attribute in all calling programs
+
+    def __init__(self, message: str):
+        super().__init__(None, None, message)
 
 
 class InvalidProgram(Exception):

@@ -30,7 +30,7 @@ import numpy
 from dace import data, dtypes, symbolic
 from dace.config import Config
 from dace.frontend.python import astutils, iterators, rebound_values
-from dace.frontend.python.common import DaceSyntaxError, InvalidProgram
+from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, InvalidProgram
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
@@ -41,6 +41,7 @@ from dace.frontend.python.nextgen.provenance import describe_statement
 from dace.frontend.python.nextgen.semantics import none_tests
 from dace.frontend.python.nextgen.semantics.indexing import NEWAXIS, AxisKind
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, is_declaration, item_hint, return_hint
+from dace.frontend.python.preprocessing import python_function
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -101,9 +102,6 @@ _IN_PLACE_OPERATORS = {
     ast.BitXor: operator.ixor,
     ast.BitAnd: operator.iand,
 }
-
-#: Names in explicit dataflow, which has a different meaning if Python runs it
-_EXPLICIT_DATAFLOW = frozenset({"tasklet", "consume", "mapscope", "consumescope"})
 
 
 @rule(OpaqueStmt)
@@ -973,7 +971,7 @@ def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringStat
     """
     Warns about a callback result without a declared type, which becomes an opaque Python object.
 
-    :raises DaceSyntaxError: If the ``frontend.typed_callbacks_only`` configuration entry is set.
+    :raises DaceUsageError: If the ``frontend.typed_callbacks_only`` configuration entry is set.
     """
     if _program_without_callbacks(statement, state) is not None:
         return  # The callback itself is an error
@@ -994,23 +992,8 @@ def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringStat
         "`frontend.typed_callbacks_only` configuration entry to True."
     )
     if Config.get_bool("frontend", "typed_callbacks_only"):
-        raise DaceSyntaxError(None, statement, message)
+        raise DaceUsageError(None, statement, message)
     state.emitter.warn(message)
-
-
-def _python_function(value: object) -> object:
-    """
-    The original function of a DaCe program, which callbacks call instead of the compiled program: it accepts any
-    argument, and does not need to be compiled. Other objects, and programs that Python cannot or must not run, are not
-    changed.
-    """
-    from dace.frontend.python.parser import DaceProgram  # Avoid import loop
-
-    if not isinstance(value, DaceProgram) or value.no_callbacks:
-        return value
-    if not _EXPLICIT_DATAFLOW.isdisjoint(value.f.__code__.co_names):
-        return value
-    return value.f if value.methodobj is None else types.MethodType(value.f, value.methodobj)
 
 
 def _constant_reference(value: object, state: LoweringState, name: str | None = None) -> str:
@@ -1022,13 +1005,14 @@ def _constant_reference(value: object, state: LoweringState, name: str | None = 
     :param name: The preferred name, which is used if it does not refer to another object.
     :return: The name of the constant.
     """
-    value = _python_function(value)
+    value = python_function(value)
     constants = state.context.constants
     if name is not None and (name not in constants or constants[name][1] is value):
         constants.setdefault(name, (data.Scalar(dtypes.pyobject()), value))
         return name
+    is_method = isinstance(value, types.MethodType)  # Each access creates a new object
     for existing_name, (_, existing) in constants.items():
-        if existing is value:
+        if existing is value or is_method and isinstance(existing, types.MethodType) and existing == value:
             return existing_name
     name = state.context.fresh_name("__nextgen_object")
     constants[name] = (data.Scalar(dtypes.pyobject()), value)
@@ -1093,6 +1077,10 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             if restored is not None:
                 if isinstance(restored, ast.Call):
                     restored = restored.func
+                program = node.func.value
+                if not isinstance(restored, ast.Name) and python_function(program) is not program:
+                    # The attribute ``self.method`` is the compiled program instead of the original function
+                    restored = ast.Name(id=_constant_reference(program, state), ctx=ast.Load())
                 node.func = ast.copy_location(restored, node.func)
             return self.generic_visit(node)
 

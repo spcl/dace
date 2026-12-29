@@ -53,11 +53,8 @@ The following keywords use callbacks:
 - assert, raise (see 7.3 and 7.8 below)
 - try, except, finally
 - class
-
-The following keywords are NOT accepted in the body of a ``@dace.program``:
-
-- global and nonlocal, if the variable is assigned
-- yield, async, await
+- global and nonlocal, if the variable is assigned (see 7.12 and 7.13)
+- yield, async, await, in nested functions. A program that contains them itself runs in the Python interpreter
 
 2.3.2 Reserved classes of identifiers:
 
@@ -109,7 +106,7 @@ Some binary operations are handled differently, as described in the sections bel
 - Set and dictionary displays: Callback, except for tests such as ``x in {1, 2, 3}``
 - Comprehensions: Callback, unless they are unrolled at compile time
 - Generator expressions: Supported in reductions such as ``sum(A[i] for i in range(3))``, otherwise callback
-- Yield expressions: Unsupported
+- Yield expressions: See 7.7
 
 6.3 Primaries
 ^^^^^^^^^^^^^
@@ -135,7 +132,8 @@ tasklets in other languages. As opposed to Python, an index outside of the array
 6.4 Await expression
 ^^^^^^^^^^^^^^^^^^^^
 
-Unsupported
+Nested ``async`` functions run in a callback. As in Python, calling an ``async`` function returns a coroutine, so use
+``asyncio.run(function(...))`` to obtain its result. An ``async`` program runs in the Python interpreter.
 
 6.5 The power (**) operator
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -266,7 +264,8 @@ value, including None on some paths, is returned as a Python object, which needs
 7.7 The yield statement
 ^^^^^^^^^^^^^^^^^^^^^^^
 
-Unsupported
+Loops over simple generator functions are compiled. Other generators, including nested functions, run in callbacks. A
+program that is a generator itself runs in the Python interpreter.
 
 7.8 The raise statement
 ^^^^^^^^^^^^^^^^^^^^^^^
@@ -303,12 +302,13 @@ the program is compiled. All others, such as those in a branch, are callbacks, a
 7.12 The global statement
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Supported for reading. Programs cannot assign global variables, but they can modify global arrays
+Supported. Assignments run in callbacks, which change the variable of the module. Afterwards, the program reads the
+variable in callbacks as well, unless a type hint declares it as a number.
 
 7.13 The nonlocal statement
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Unsupported for the variables of a DaCe program
+Supported. If a nested function assigns a variable of the program, all uses of the variable run in callbacks.
 
 8 Compound Statements
 ---------------------

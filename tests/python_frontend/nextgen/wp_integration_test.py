@@ -4,6 +4,7 @@ Tests of programs that need the mechanisms of several work packages of the fix p
 same results as in CPython, and as many statements that become callbacks as given.
 """
 
+import copy
 import warnings
 
 import numpy as np
@@ -1104,6 +1105,208 @@ def test_calls_run_only_when_the_program_runs(function):
         np.testing.assert_allclose(np.squeeze(result), expected)
         np.testing.assert_allclose(argument, expected_argument)
         assert CALLS == expected_calls
+
+
+# WP4: variables of other scopes, attributes, and functions that cannot be compiled
+
+TOTAL = 1
+KEPT = []
+SHARED = np.arange(6.0)
+
+
+class _Model:
+    def __init__(self):
+        self.count = 1
+        self.values = [1, 2]
+        self.data = np.ones(6)
+
+    def next(self):
+        self.count += 1
+        return self.count
+
+    def grow(self):
+        self.values[0] += 100
+        return 1
+
+
+MODEL = _Model()
+
+
+def _append(values, value):
+    values.append(value)
+
+
+def _scaled(A, k=1, **others):
+    return A * k + sum(others.values())
+
+
+def list_in_modifying_function(A):
+    values = [1.0, 2.0]
+    other = values
+    _append(values, A[0])
+    _append(other, 3.0)
+    return len(values) + other[2]
+
+
+def list_kept_by_callback(A):
+    values = [1.0]
+    KEPT.append(values)
+    values.append(5.0)
+    values[0] = A[1]
+    return len(values)
+
+
+def global_of_different_types(A):
+    global TOTAL
+    if A[0] > 0:
+        TOTAL = A[1]
+        return TOTAL
+    TOTAL = "none"
+    return None
+
+
+def global_in_handler(A):
+    global TOTAL
+    try:
+        TOTAL += 1
+        record(1 / (TOTAL - 2))
+    except ZeroDivisionError:
+        TOTAL = 100
+    return TOTAL, A.sum()
+
+
+def global_array_with_alias(A):
+    global SHARED
+    old = SHARED
+    SHARED = SHARED * 2
+    SHARED[0] = 50
+    old[1] = 7
+    return SHARED.sum() + old.sum()
+
+
+def global_in_chain(A):
+    global TOTAL
+    x = TOTAL = A[2]
+    TOTAL += x
+    a, TOTAL = TOTAL, record(A[0])
+    return a, TOTAL, x
+
+
+def nonlocal_array_kept_by_callback(A):
+    a = A * 2
+
+    def update():
+        nonlocal a
+        a = a + 1
+        return 3
+
+    KEPT.append(a)
+    k = update()
+    a[0] = 100.0
+    return a * k
+
+
+def nonlocal_and_exception(A):
+    n = 0
+
+    def add(i):
+        nonlocal n
+        n += i
+        if n > 4:
+            raise ValueError(n)
+
+    for i in range(10):
+        add(i)
+        A[0] = n
+    return n
+
+
+def generator_reads_later_value(A):
+    a = A * 2
+
+    def elements():
+        for i in range(4):
+            yield a[i]
+
+    iterator = elements()
+    first = next(iterator)
+    a[1] = 99.0
+    return first, next(iterator)
+
+
+def double_starred_calls_run_once(A):
+    options = dict(k=3)
+    options["z"] = record(1.5)
+    x = _scaled(A, **options)
+    options["k"] = 1
+    return x + _scaled(A, **options) + _scaled(A, **{"k": record(2)}, m=record(3))
+
+
+def attribute_is_read_before_value(A):
+    A[MODEL.next() % 4] += MODEL.next()
+    MODEL.count += MODEL.next()
+    MODEL.values[0] += MODEL.grow()
+    return MODEL.count, MODEL.values[0]
+
+
+def attributes_in_loop(A):
+    for i in range(3):
+        MODEL.count += i
+        MODEL.data = MODEL.data * 2
+        MODEL.data[i] += 1
+        MODEL.values.append(MODEL.count)
+    return MODEL.count + MODEL.data[0]
+
+
+def _plain(value):
+    if isinstance(value, (tuple, list)):
+        return [_plain(each) for each in value]
+    return value if value is None or isinstance(value, str) else np.squeeze(np.array(value))
+
+
+def _run_twice(function):
+    """Runs a function twice, and returns the results or exceptions, and what the function changed."""
+    global TOTAL, SHARED
+    TOTAL, SHARED = 1, np.arange(6.0)
+    KEPT.clear()
+    CALLS.clear()
+    MODEL.__init__()
+    outcome, argument = [], np.arange(6.0)
+    for _ in range(2):
+        try:
+            result = _plain(function(argument))
+        except ValueError as error:
+            result = [type(error).__name__, str(error)]
+        state = [argument, TOTAL, SHARED, KEPT, CALLS, vars(MODEL)]
+        outcome.append(copy.deepcopy([result, state]))
+        TOTAL, MODEL.count = 5, 7  # Cached programs must use the new values
+    return outcome
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        list_in_modifying_function,
+        list_kept_by_callback,
+        global_of_different_types,
+        global_in_handler,
+        global_array_with_alias,
+        global_in_chain,
+        nonlocal_array_kept_by_callback,
+        nonlocal_and_exception,
+        generator_reads_later_value,
+        double_starred_calls_run_once,
+        attribute_is_read_before_value,
+        attributes_in_loop,
+    ],
+    ids=lambda function: function.__name__,
+)
+def test_outer_variables(function):
+    expected = _run_twice(function)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        actual = _run_twice(dace.program(function))
+    np.testing.assert_equal(actual, expected)
 
 
 if __name__ == "__main__":

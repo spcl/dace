@@ -15,6 +15,7 @@ import functools
 import inspect
 import textwrap
 import types
+from collections.abc import Sequence
 from typing import Any
 
 import sympy
@@ -25,6 +26,8 @@ from dace.frontend.python import astutils, parse_session, preprocessing
 from dace.frontend.python.call_analysis import static_attribute
 from dace.frontend.python.common import (
     DaceSyntaxError,
+    DaceUsageError,
+    InvalidProgram,
     SDFGConvertible,
     closure_array_identities,
     closure_constant_descriptor,
@@ -32,7 +35,12 @@ from dace.frontend.python.common import (
 )
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError, sdfg_expression
+from dace.frontend.python.nextgen.common import (
+    CallerVisibleError,
+    RuntimeSizeError,
+    UnsupportedFeatureError,
+    sdfg_expression,
+)
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, overlap, streams
@@ -173,7 +181,10 @@ def lower_nested_call(
 def _inline_nested_call(
     target: ast.expr | None, call: ast.Call, callee: Any, statement: ast.stmt, state: LoweringState
 ) -> None:
-    """Lowers a call to a nested ``@dace.program`` to a :class:`FunctionCallScope` with the body of the program."""
+    """
+    Lowers a call to a nested ``@dace.program`` to a :class:`FunctionCallScope` with the body of the program. If this
+    fails, the interpreter runs the original function of the program.
+    """
     if isinstance(target, ast.Name) and state.context.sequences.receives_list(target.id):
         fallback.fallback_to_callback(
             statement,
@@ -195,6 +206,8 @@ def _inline_nested_call(
     with state.transaction() as transaction:
         try:
             prepared = _prepare_callee(call, callee, state)
+        except DaceUsageError:
+            raise
         except Exception as error:  # For example, a callee that cannot be parsed, or an unsupported argument
             transaction.rollback()
             # Preprocessing reports unsupported programs with various exceptions, but not with these
@@ -208,7 +221,7 @@ def _inline_nested_call(
             category=getattr(reason, "category", None) or "inline-fallback:parse-failure",
         )
         return
-    callee_body, parameter_bindings, callee_globals, argument_labels, pending_views, pending_symbols = prepared
+    callee_body, *arguments = prepared
     unsupported = _unsupported_return_shape(callee_body)
     if unsupported is not None:
         fallback.fallback_to_callback(
@@ -232,7 +245,63 @@ def _inline_nested_call(
         return
     callee_body = _merge_returns(callee_body, _annotated_return_dtype(callee), state)
 
-    # From here on, the callee is inlined. Its symbols and argument views must be defined before the scope, whose
+    try:
+        _inline_body(target, callee, callee_body, arguments, statement, state)
+    except DaceUsageError:
+        raise
+    except (UnsupportedFeatureError, DaceSyntaxError, InvalidProgram) as error:
+        if not _can_call_in_python(callee, error, state):
+            raise
+        # The attempt to lower the statement discards the code, and creates the callback
+        category = getattr(error, "category", None) or "error"
+        raise state.context.unsupported(
+            f'cannot compile the function "{callee.name}", which runs in the Python interpreter instead: '
+            f"{type(error).__name__}: {error}",
+            statement,
+            category if category.startswith("inline-fallback:") else f"inline-fallback:{category}",
+        ) from error
+
+
+def _can_call_in_python(callee: Any, reason: Exception, state: LoweringState) -> bool:
+    """
+    Whether a callback can replace a called program that cannot be lowered.
+
+    :param callee: The program.
+    :param reason: The error that lowering the program raised.
+    :param state: The active lowering state.
+    """
+    from dace.frontend.python.parser import is_fallback_strict  # Avoid import loop
+
+    if isinstance(reason, CallerVisibleError) or state.context.no_callbacks is not None or callee.no_callbacks:
+        return False
+    if isinstance(reason, RuntimeSizeError) and reason.symbolic_arguments:
+        return False  # The frontend converts the program again
+    if Config.get_bool("frontend", "typed_callbacks_only") or not callee.is_valid_python:
+        return False
+    return not is_fallback_strict() or isinstance(reason, (UnsupportedFeatureError, DaceSyntaxError))
+
+
+def _inline_body(
+    target: ast.expr | None,
+    callee: Any,
+    callee_body: list[ast.stmt],
+    arguments: Sequence[Any],
+    statement: ast.stmt,
+    state: LoweringState,
+) -> None:
+    """
+    Lowers the body of a called program into a new scope, and assigns its results.
+
+    :param target: The target of the assignment that contains the call, if any.
+    :param callee: The program.
+    :param callee_body: Its canonical body.
+    :param arguments: The other results of :func:`_prepare_callee`.
+    :param statement: The statement that contains the call.
+    :param state: The active lowering state.
+    """
+    parameter_bindings, callee_globals, argument_labels, pending_views, pending_symbols = arguments
+
+    # The symbols and argument views of the callee must be defined before the scope, whose
     # contents use them (see ``_map_symbol_keywords`` and ``_reshape_view_descriptor``).
     for symbol_name, source_container in pending_symbols:
         # Generated code passes scalars by value, so they cannot be indexed
@@ -384,7 +453,7 @@ def _check_argument_sizes(call: ast.Call, callee: Any, state: LoweringState) -> 
     """
     Checks that no array argument has fewer elements than the callee declares. Other differences in shape are allowed.
 
-    :raises DaceSyntaxError: If an argument is too small.
+    :raises DaceUsageError: If an argument is too small.
     """
     for parameter, argument in [*zip(callee.argnames, call.args), *((node.arg, node.value) for node in call.keywords)]:
         declared = _declared_parameter_descriptor(callee, parameter)
@@ -394,7 +463,7 @@ def _check_argument_sizes(call: ast.Call, callee: Any, state: LoweringState) -> 
         declared_size, given_size = prod(declared.shape), prod(given.shape)
         # Symbols of the callee are defined by the argument
         if not symbolic.issymbolic(declared_size) and (declared_size > given_size) == True:
-            raise DaceSyntaxError(
+            raise DaceUsageError(
                 None,
                 call,
                 f'Argument "{parameter}" in call to "{callee.name}" is declared with {declared_size} elements '

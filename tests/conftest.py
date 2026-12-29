@@ -7,8 +7,8 @@ import os
 
 import pytest
 
-# Bugs in the Python frontend must fail a test instead of creating a callback. This is an environment variable, so that
-# it also applies to processes that tests start.
+# Errors in the Python frontend must fail a test instead of creating a callback, or running the program in the Python
+# interpreter. This is an environment variable, so that it also applies to processes that tests start.
 os.environ.setdefault("DACE_frontend_strict_fallback", "1")
 
 
