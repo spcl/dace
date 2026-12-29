@@ -106,8 +106,8 @@ def test_view_update_writes_through():
     assert np.allclose(a, reference)
 
 
-def test_view_computation_writes_through():
-    """The same, for a computed value rather than an accumulation."""
+def test_view_computation_rebinds_name():
+    """As opposed to an update, an assignment makes the name refer to a new array, and does not change the old one."""
 
     @dace.program
     def scale(a: dace.float64[4, 10], b: dace.float64[2, 10]):
@@ -123,7 +123,6 @@ def test_view_computation_writes_through():
     # rejects NumPy views as arguments unless compiler.allow_view_arguments.
     b = np.arange(20, dtype=np.float64).reshape(2, 10).copy()
     reference = a.copy()
-    reference[0:2, :] = b * 2.0
     func(a=a, b=b)
     assert np.allclose(a, reference)
 
@@ -146,5 +145,5 @@ if __name__ == "__main__":
     test_single_element_slice_is_array()
     test_view_shapes_execution()
     test_view_update_writes_through()
-    test_view_computation_writes_through()
+    test_view_computation_rebinds_name()
     test_integer_element_read_stays_scalar()

@@ -112,6 +112,24 @@ leave the choice of how to compute a value to three modules:
 - ``normalize.py`` first computes operands that the mechanisms cannot read directly, for example ``A.T`` or ``A[mask]``.
 - ``call_dispatch.py`` handles calls. Functions of the program are inlined, and library functions use their replacement.
 
+Aliasing
+--------
+
+Several names can refer to the same memory, directly or through views, references, and the elements of sequences. The
+frontend records this in ``state.context.aliases`` (see ``semantics/aliases.py``). Rules ask two questions:
+
+- ``context.is_captured(name)``: May an assignment to the name overwrite its array? Python creates a new array for
+  ``a = a + 1``. The frontend writes to the previous one if no other name that is still used refers to it, and otherwise
+  creates a new container. ``semantics/liveness.py`` finds out which names are still used.
+- ``overlap.may_overlap(read, write, state)``: Does an operation read elements that it writes? It then has to read them
+  from a copy.
+
+Loops are lowered again if an iteration leaves a relation between names to the next one that was not known before.
+Discarding code (see below) also discards the relations that it added, so ``loop_carried.py`` records these again first.
+
+A reversed slice (``b = a[::-1]``) is a view that generated code cannot contain. It only exists in the frontend, which
+translates accesses to its elements (``access.translate``). A statement that needs the view itself is a callback.
+
 Callbacks
 ---------
 

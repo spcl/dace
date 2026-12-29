@@ -11,15 +11,17 @@ are views of an argument (``numpy.reshape``) become views in the schedule tree i
 
 import ast
 import copy
+import dataclasses
 from collections.abc import Sequence
 
 import numpy
 
 from dace import data, dtypes, subsets
 from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access
+from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access, translate
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.semantics.indexing import AxisKind
 from dace.frontend.python.nextgen.semantics.inferred import Inferred
 from dace.frontend.python.nextgen.semantics.replacement_results import ReplacementResult, ResolvedCall
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
@@ -74,7 +76,7 @@ def lower_replacement(
                 return False
             _emit(node, result, state)
         if isinstance(target, ast.Name):
-            state.context.bind(target.id, source)
+            state.context.bind(target.id, viewed_container(source, state))
         elif target is not None:
             _copy_result(source, target_access(target, inferred, statement, state), statement, state)
         return True
@@ -118,6 +120,7 @@ def read_attribute(value: ast.Attribute, state: LoweringState, writable: bool = 
     if container is None:
         return None
     state.context.bind(container, container)
+    state.context.live_names.add_temporary(container)
     descriptor = state.context.containers[container]
     return DataAccess.whole(container, descriptor)
 
@@ -141,17 +144,30 @@ def _prepare(call: ResolvedCall, statement: ast.stmt | None, state: LoweringStat
         result = results.run(call.node, call.descriptors)
         if result is None or result.is_compile_time_value:
             return None
+    reversed_views = call.node.data_arguments & state.context.aliases.reversed.keys()
+    for name in sorted(reversed_views):  # Replacements need a container with the elements in this order
+        if name in result.written or name in result.retyped or result.is_view or result.value == name:
+            return None
+        copied = copy_whole(name, statement, state)
+        call.substitute(name, copied)
+        call.descriptors[copied] = containers[copied]
+    if reversed_views:
+        return _prepare(call, statement, state)
     if not call.expressions:
         return result
 
     for name, expression in call.expressions.items():
-        aliased = name in result.written or name in result.retyped or result.is_view
+        aliased = name in result.written or name in result.retyped or result.is_view or result.value == name
         access = _resolve_operand(expression, state)
         if access is None and not aliased:
             access = _compute_operand(expression, call.descriptors[name], statement, state)
         if access is None:
             return None
+        if access.container in state.context.aliases.reversed:
+            access = translate(access, state)
         if access.reversed_axes or str(access.subset) != str(subsets.Range.from_array(containers[access.container])):
+            if aliased and access.reversed_axes:
+                return None  # A container for these elements would be a copy
             aliased = aliased or not _is_written_by(statement, access.container, state)
             use_view = aliased and not access.reversed_axes and isinstance(access.descriptor, data.Array)
             access = create_view("__operand", access, state) if use_view else _copy_operand(access, statement, state)
@@ -206,6 +222,48 @@ def _copy_operand(access: DataAccess, statement: ast.stmt | None, state: Lowerin
     return result
 
 
+def create_reversed_view(name: str, access: DataAccess, state: LoweringState) -> str:
+    """
+    Creates the name of a view with the opposite direction (``a[::-1]``), which only exists in the frontend.
+
+    :param name: The name of the view, which is changed if it is in use.
+    :param access: The part of the container.
+    :param state: The lowering state.
+    :return: The container that stands for the view.
+    """
+    access = dataclasses.replace(access, container=viewed_container(access.container, state))
+    descriptor = data.ArrayView(access.descriptor.dtype, access.numpy_shape)
+    container = state.context.add_container(name, descriptor)
+    memlet = Memlet(data=access.container, subset=access.subset)
+    state.context.aliases.record_reversed_view(container, memlet, access)
+    return container
+
+
+def viewed_container(container: str, state: LoweringState) -> str:
+    """
+    Returns the container that a new view of a container has to refer to. Views are evaluated where they are used, so a
+    view of a reference that can be set again needs a reference that keeps its current array.
+    """
+    if not state.context.can_be_set(container):
+        return container
+    descriptor = state.context.containers[container]
+    result = state.context.add_container(container, copy.deepcopy(descriptor))
+    state.emitter.emit(
+        tn.RefSetNode(
+            target=result,
+            memlet=Memlet.from_array(container, descriptor),
+            src_desc=descriptor,
+            ref_desc=copy.deepcopy(descriptor),
+        )
+    )
+    return result
+
+
+def copy_whole(container: str, statement: ast.stmt | None, state: LoweringState) -> str:
+    """Copies a container, which can be a reversed view, to a new one."""
+    return _copy_operand(DataAccess.whole(container, state.context.containers[container]), statement, state).container
+
+
 def create_view(name: str, access: DataAccess, state: LoweringState) -> DataAccess:
     """
     Creates a view of a part of a container, with the shape that NumPy gives to it.
@@ -215,6 +273,7 @@ def create_view(name: str, access: DataAccess, state: LoweringState) -> DataAcce
     :param state: The lowering state.
     :return: An access to the entire view.
     """
+    access = dataclasses.replace(access, container=viewed_container(access.container, state))
     strides = None
     if isinstance(access.descriptor, data.Array):
         strides = [stride * step for stride, (_, _, step) in zip(access.descriptor.strides, access.subset.ranges)]
@@ -269,9 +328,18 @@ def _create_transposed_view(
     axes = axes or range(dimensions)[::-1]
     if sorted(axes) != list(range(dimensions)):
         return None
+    if source.container in state.context.aliases.reversed:
+        source = translate(source, state)
+        kept = [slot for slot in source.plan.slots if slot.kind is not AxisKind.DROP]
+        dropped = [slot for slot in source.plan.slots if slot.kind is AxisKind.DROP]
+        plan = dataclasses.replace(source.plan, slots=[*(kept[i] for i in axes), *dropped])
+        container = create_reversed_view(name, dataclasses.replace(source, plan=plan), state)
+        state.context.bind(container, container)
+        state.context.live_names.add_temporary(container)
+        return DataAccess.whole(container, state.context.containers[container])
     shape, strides = [source.descriptor.shape[i] for i in axes], [source.descriptor.strides[i] for i in axes]
     view = _create_whole_view(name, source, data.ArrayView(source.descriptor.dtype, shape, strides=strides), state)
-    state.emitter.transposed_views[view.container] = (source.container, list(axes))
+    state.emitter.transposed_views[view.container] = (state.emitter.views[view.container].data, list(axes))
     return view
 
 
@@ -298,8 +366,10 @@ def create_component_view(value: ast.expr, state: LoweringState) -> DataAccess |
 def _create_whole_view(name: str, source: DataAccess, view: data.ArrayView, state: LoweringState) -> DataAccess:
     """Defines a view of an entire array."""
     container = state.context.add_container(name, view)
-    state.emitter.emit_view(container, source.container, Memlet(data=source.container, subset=source.subset))
+    viewed = viewed_container(source.container, state)
+    state.emitter.emit_view(container, viewed, Memlet(data=viewed, subset=source.subset))
     state.context.bind(container, container)
+    state.context.live_names.add_temporary(container)
     return DataAccess.whole(container, view)
 
 
@@ -309,7 +379,9 @@ def _create_result_view(name: str, result: ReplacementResult, state: LoweringSta
         return None
     ((source, memlet),) = result.views.values()
     container = state.context.add_container(name, copy.deepcopy(result.descriptors[0]))
-    state.emitter.emit_view(container, source, copy.deepcopy(memlet))
+    memlet = copy.deepcopy(memlet)
+    memlet.data = viewed_container(source, state)
+    state.emitter.emit_view(container, memlet.data, memlet)
     return container
 
 

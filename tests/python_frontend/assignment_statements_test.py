@@ -10,9 +10,9 @@ from dace.frontend.python.common import DaceSyntaxError
 def single_target(a: dace.float32[1]):
     b = dace.ndarray((1,), dtype=dace.float32)
     if a[0] < 0:
-        b = 0
+        b[:] = 0
     elif a[0] < 1:
-        b = 1
+        b[:] = 1
     else:
         b = a
     return b

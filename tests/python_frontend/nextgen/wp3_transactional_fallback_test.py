@@ -95,7 +95,7 @@ def _state(program, *args):
 def _content(state):
     """The contents of all tables in the lowering state."""
     result = {}
-    for owner in (state, state.context, state.emitter):
+    for owner in (state, state.context, state.emitter, state.context.aliases, state.context.live_names):
         for name, value in vars(owner).items():
             if isinstance(value, (dict, set, list)) and name not in ("globals", "loop_types", "_scope_stack"):
                 result[type(owner).__name__, name] = copy.copy(value)
@@ -118,6 +118,10 @@ def _content(state):
         "print(A)\nprint(idx)",
         "A[idx] = 3",
         "s = 0\nfor i in range(2):\n    s = s + 0.5",
+        "B = A[2:5]\nC = B if idx[0] > 1 else A[4:7]\nC[0] = 1",
+        "B = A + 1\nC = B[2:5]\nfor i in range(3):\n    C[0] = i\n    B = B * 2\n    print(C)",
+        "B, C = A + 1, A + 2\nfor i in range(3):\n    B[1:] = C[:-1]\n    B, C = C, B",
+        "D = A[::-1]\nE = D[idx]\nx = A is D",
     ],
 )
 def test_rollback_restores_everything(code):

@@ -230,8 +230,14 @@ def emit_scatter(
     index_connectors = [f"__inp{i}" for i in range(len(access.index_memlets))]
 
     code, operands = substitute_data_operands(value, state, connector_prefix="__val")
-    in_memlets: dict[str, Memlet] = dict(zip(index_connectors, access.index_memlets))
     written = DataAccess(access.container, access.base_subset, state.context.containers[access.container])
+    # All elements are read before the first one is written, including the indices (``A[A] = 7``)
+    in_memlets: dict[str, Memlet] = {
+        connector: Memlet(
+            data=overlap.stable_container(memlet.data, written, state), subset=memlet.subset, volume=memlet.volume
+        )
+        for connector, memlet in zip(index_connectors, access.index_memlets)
+    }
     for connector, operand in operands:
         if overlap.may_overlap(operand, written, state):
             operand = overlap.copy_to_temporary(operand, state)
@@ -268,6 +274,9 @@ def emit_masked_write(
     """
     mask_container = resolve_single_boolean_mask(node, expr, container, state.context, state.inference)
     target_shape = list(expr.subset.size())
+    region = DataAccess(container, expr.subset, descriptor)
+    mask = DataAccess.whole(mask_container, state.context.containers[mask_container])
+    mask_container = overlap.read_before_write(mask, region, state).container  # As in ``mask[1:][mask[:-1]] = False``
 
     line = getattr(statement, "lineno", 0)
     parameters = [f"__i{i}" for i in range(len(target_shape))]
@@ -283,7 +292,6 @@ def emit_masked_write(
     symbol = WCR_OPERATORS.get(type(operator)) if operator is not None else None
     code, operands = substitute_masked_operands(value, state)
     if any(not operand.is_scalar_access for _, operand in operands) and not state.emitter.in_dataflow_scope:
-        region = DataAccess(container, expr.subset, descriptor)
         _emit_masked_scatter(region, mask_container, value, symbol, statement, state)
         return
     in_memlets: dict[str, Memlet] = {
@@ -299,7 +307,7 @@ def emit_masked_write(
                 node,
                 "advanced-indexing",
             )
-        if overlap.may_overlap(operand, DataAccess(container, expr.subset, descriptor), state):
+        if overlap.may_overlap(operand, region, state):
             operand = overlap.copy_to_temporary(operand, state)
         in_memlets[connector] = Memlet(data=operand.container, subset=operand.subset, volume=1)
 

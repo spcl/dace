@@ -26,9 +26,12 @@ from dace.frontend.python import astutils, rebound_values
 from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
+from dace.frontend.python.nextgen.lowering.access import DataAccess
 from dace.frontend.python.nextgen.lowering.mechanisms import iteration
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.provenance import describe_statement
+from dace.frontend.python.nextgen.semantics import none_tests
+from dace.frontend.python.nextgen.semantics.indexing import NEWAXIS, AxisKind
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint, return_hint
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -67,14 +70,35 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
 
     # Conditionally assigned names keep their value, or are None if they had none
     unassigned = flow.bound - _always_bound(statements)
-    for name in sorted(flow.bound - flow.modified):
-        _separate_array(name, name in flow.reads | unassigned, state)
+    changes_shapes = statement.reason.startswith(_CHANGING_SHAPES)  # These names become objects below
+    for name in sorted(flow.bound - flow.modified) if not changes_shapes else ():
+        _separate_array(name, name in flow.reads | unassigned, flow.reads, state)
     inputs = _CallbackInputs(statement, flow, state)
-    if statement.reason.startswith(_CHANGING_SHAPES):
+    for name in sorted(flow.bound):
+        binding = state.context.resolve(name)
+        if binding is not None and binding.container in state.context.aliases.reversed:
+            if name in flow.reads | unassigned:
+                inputs.add(name)
+            _add_result(name, statement, state)
+    if changes_shapes:
+        shared = {
+            name
+            for name in flow.bound
+            if name in state.context.bindings
+            and state.context.bindings[name].kind == "container"
+            and state.context.is_captured(name, flow.reads)
+        }
         for name in sorted(flow.bound):
-            _replace_array_by_object(name, name in flow.reads | unassigned, inputs, statement, state)
+            _replace_array_by_object(name, name in flow.reads | unassigned, name in shared, inputs, statement, state)
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
+    for each in statements:
+        for node in ast.walk(each):
+            inputs.unify_compared_arrays(node)
+    for name in sorted(flow.bound & inputs.symbols.keys()):  # The result has another type than the symbol
+        previous = state.context.fresh_name(f"__previous_{name}")
+        inputs.symbols[previous] = inputs.symbols.pop(name)
+        inputs.values[name] = ast.Name(id=previous, ctx=ast.Load())
     initialized = [
         ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=value) for name, value in inputs.values.items()
     ]
@@ -85,6 +109,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         if binding is None or binding.kind != "container":
             _add_result(name, statement, state)
         names[name] = state.context.container_of(name)
+    _record_references(flow.bound, inputs, state)
 
     node = tn.PythonCallbackNode(
         code=CodeBlock([ast.fix_missing_locations(each) for each in (*initialized, *statements)]),
@@ -95,6 +120,8 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         symbols=list(inputs.symbols),
         modifies_arrays=not all(_is_readonly_call(call, state) for call in _calls(statements)) or bool(flow.modified),
     )
+
+    node.reachable_arrays = _arrays_of_objects(inputs, state)
 
     # Extend a callback that runs directly before this one, instead of calling the interpreter twice
     children = state.emitter.current_scope.children
@@ -115,6 +142,54 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
 
     if statement.always_raises:
         _leave_program(state)
+
+
+def _record_references(results: set[str], inputs: "_CallbackInputs", state: LoweringState) -> None:
+    """Records that the objects that a callback assigns can refer to the arrays and objects that it receives."""
+    context = state.context
+
+    def is_object(container: str) -> bool:
+        return isinstance(context.containers[container].dtype, dtypes.pyobject)
+
+    given = [
+        each
+        for each in inputs.containers.values()
+        if isinstance(context.containers[each], data.Array) or is_object(each)
+    ]
+    for name in results:
+        container = context.container_of(name)
+        if given and is_object(container):
+            context.aliases.record_reference(container, *given)
+            _keep_allocated(given, state)
+
+
+def _arrays_of_objects(inputs: "_CallbackInputs", state: LoweringState) -> list[str]:
+    """The arrays that a callback can access through its other inputs, which earlier callbacks created."""
+    context = state.context
+    given = set(inputs.containers.values())
+    objects = [each for each in given if isinstance(context.containers[each].dtype, dtypes.pyobject)]
+    roots = set().union(*(context.aliases.roots(each) for each in objects)) - given
+    return sorted(
+        each
+        for each in roots
+        if each in context.containers
+        and isinstance(context.containers[each], data.Array)
+        and not isinstance(context.containers[each].dtype, dtypes.pyobject)
+    )
+
+
+def _keep_allocated(containers: list[str], state: LoweringState) -> None:
+    """Allocates arrays until the program ends, as Python objects can use their memory after the last access."""
+    # TODO(WP5): Objects that outlive the program, and arrays in maps
+    if state.emitter.in_dataflow_scope:
+        return
+    for container in containers:
+        for root in state.context.aliases.roots(container):
+            descriptor = state.context.containers.get(root)
+            if type(descriptor) is data.Array and descriptor.transient:
+                if descriptor.lifetime.is_automatic:
+                    state.context.revision.record_attributes(descriptor, "lifetime")
+                    descriptor.lifetime = dtypes.AllocationLifetime.SDFG
 
 
 def _leave_program(state: LoweringState) -> None:
@@ -138,20 +213,23 @@ def _check_length(statement: ast.stmt) -> ast.stmt:
     return ast.fix_missing_locations(statement)
 
 
-def _separate_array(name: str, is_read: bool, state: LoweringState) -> None:
+def _separate_array(name: str, is_read: bool, used: set[str], state: LoweringState) -> None:
     """
     Gives a name that a callback assigns its own array, if it refers to an array that must not change, such as an
-    argument.
+    argument or a part of another array.
 
     :param name: The name.
     :param is_read: Whether the callback uses the previous value as well.
+    :param used: All names that the callback reads.
     :param state: The active lowering state.
     """
     binding = state.context.resolve(name)
-    if binding is None or binding.kind != "container" or not state.context.is_shared_array(name):
+    if binding is None or binding.kind != "container" or binding.container in state.context.aliases.reversed:
         return
     descriptor = state.context.containers[binding.container]
-    if type(descriptor) is not data.Array:
+    if type(descriptor) not in (data.Array, data.ArrayView, data.ArrayReference) or not state.context.is_captured(
+        name, used
+    ):
         return
     container = state.context.add_container(name, data.Array(descriptor.dtype, descriptor.shape))
     if is_read:
@@ -161,7 +239,12 @@ def _separate_array(name: str, is_read: bool, state: LoweringState) -> None:
 
 
 def _replace_array_by_object(
-    name: str, is_read: bool, inputs: "_CallbackInputs", statement: OpaqueStmt, state: LoweringState
+    name: str,
+    is_read: bool,
+    is_shared: bool,
+    inputs: "_CallbackInputs",
+    statement: OpaqueStmt,
+    state: LoweringState,
 ) -> None:
     """
     Gives a name that a callback assigns a Python object as its value, if it refers to an array, since the array cannot
@@ -169,6 +252,7 @@ def _replace_array_by_object(
 
     :param name: The name.
     :param is_read: Whether the callback uses the previous value as well.
+    :param is_shared: Whether something else refers to the array as well.
     :param inputs: The inputs of the callback, which receive the previous value.
     :param statement: The statement that runs in the callback.
     :param state: The active lowering state.
@@ -181,9 +265,9 @@ def _replace_array_by_object(
         return
     if is_read:
         previous = context.fresh_name(f"__previous_{name}")
-        inputs.containers[previous] = binding.container
-        # The object must not refer to memory of the program, unless the callback modifies an array with another name
-        code = previous if context.is_shared_array(name) else f"{previous}.copy()"
+        inputs.add_container(previous, binding.container)
+        # The object must not refer to memory of the program, unless something else refers to the array as well
+        code = previous if is_shared else f"{previous}.copy()"
         inputs.values[name] = ast.parse(code, mode="eval").body
     _add_result(name, statement, state)
 
@@ -242,13 +326,14 @@ def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode, state: 
         return False
     if len(set(names.values())) != len(names) and (previous.outputs or node.outputs):
         return False
-    attributes = ("names", "inputs", "outputs", "symbols", "modifies_arrays", "code", "reason")
+    attributes = ("names", "inputs", "outputs", "symbols", "modifies_arrays", "reachable_arrays", "code", "reason")
     state.context.revision.record_attributes(previous, *attributes)
     previous.names = names
     previous.inputs += [name for name in node.inputs if name not in previous.outputs and name not in previous.inputs]
     previous.outputs += [name for name in node.outputs if name not in previous.outputs]
     previous.symbols += [name for name in node.symbols if name not in previous.symbols]
     previous.modifies_arrays |= node.modifies_arrays
+    previous.reachable_arrays = list(dict.fromkeys(previous.reachable_arrays + node.reachable_arrays))
     previous.code = CodeBlock(previous.code.code + node.code.code)
     previous.reason = "; ".join(dict.fromkeys([previous.reason, node.reason]))
     return True
@@ -338,8 +423,10 @@ class _CallbackInputs:
         binding = context.resolve(name)
         if binding is None:
             self._add_global(name)
+        elif binding.kind == "container" and binding.container in context.aliases.reversed:
+            self._add_reversed_view(name, context.aliases.reversed[binding.container])
         elif binding.kind == "container":
-            self.containers[name] = binding.container
+            self.add_container(name, binding.container)
         elif binding.kind == "symbol":
             self.symbols[name] = str(context.symbol_of(name))
         elif binding.kind == "constant":
@@ -353,6 +440,54 @@ class _CallbackInputs:
             display = ast.Tuple if sequence.kind == "tuple" else ast.List
             elements = [astutils.copy_tree(element) for element in sequence.elements]
             self.values[name] = display(elts=elements, ctx=ast.Load())
+
+    def add_container(self, name: str, container: str) -> None:
+        """Adds a name that refers to a container. An array with several names is one object (``a is b``)."""
+        if isinstance(self.state.context.containers[container], data.Array):
+            existing = next((each for each, other in self.containers.items() if other == container), None)
+            if existing is not None:
+                self.values[name] = ast.Name(id=existing, ctx=ast.Load())
+                return
+        self.containers[name] = container
+
+    def unify_compared_arrays(self, node: ast.AST) -> None:
+        """
+        Makes the operands of ``a is b`` the same object if they are the same array. A callback receives a new object
+        for each container, although references and arguments can refer to the same array.
+        """
+        operands = none_tests.identity_operands(node)
+        if operands is None or not all(isinstance(operand, ast.Name) for operand in operands):
+            return
+        names = [operand.id for operand in operands]
+        parameters = [self.values.get(name, ast.Name(id=name)) for name in names]
+        if not all(isinstance(each, ast.Name) and each.id in self.containers for each in parameters):
+            return
+        first, second = (each.id for each in parameters)
+        descriptors = [self.state.context.containers[self.containers[each]] for each in (first, second)]
+        if first == second or not any(isinstance(each, data.Array) for each in descriptors):
+            return
+        layouts = [f"getattr({each}, '__array_interface__', None)" for each in (first, second)]
+        code = f"{first} if {layouts[0]} == {layouts[1]} else {second}"
+        self.values.pop(names[1], None)  # Follows the values that it uses
+        self.values[names[1]] = ast.parse(code, mode="eval").body
+
+    def _add_reversed_view(self, name: str, view: DataAccess) -> None:
+        """Adds a name that refers to an array in the opposite direction, which is a view in Python as well."""
+        base = self.state.context.fresh_name(f"__base_{name}")
+        self.containers[base] = view.container
+        kinds = {slot.axis: slot.kind for slot in view.plan.slots}
+        # The first index selects the elements, and the second one defines the order of the axes
+        elements = [
+            str(begin) if kinds[axis] is AxisKind.DROP else f"({begin}):({end}) + 1:({step})"
+            for axis, (begin, end, step) in enumerate(view.subset.ranges)
+        ]
+        layout = [
+            "None" if entry.kind == NEWAXIS else "::-1" if entry.axis in view.reversed_axes else ":"
+            for entry in view.plan.result_layout()
+        ]
+        value = ast.parse(f"{base}[{', '.join(elements)}][{', '.join(layout)}]", mode="eval").body
+        self._add_names_of(value)
+        self.values[name] = value
 
     def _add_global(self, name: str) -> None:
         """Adds a name that the program does not define before this point."""

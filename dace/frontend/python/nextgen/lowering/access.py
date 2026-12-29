@@ -21,7 +21,9 @@ from dace.frontend.python.nextgen.lowering.mechanisms import branch_facts
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import (
     SOURCE,
+    AxisKind,
     IndexPlan,
+    IndexSlot,
     build_plan,
     index_slots,
     reverse_normalized,
@@ -157,7 +159,7 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
             )
         _reject_out_of_range(node, subset, base_descriptor)
         plan = build_plan(node.slice, len(subset.ranges))
-        return DataAccess(
+        access = DataAccess(
             base_container,
             subset,
             base_descriptor,
@@ -166,7 +168,62 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
             unmodeled=plan is None,
             unmodeled_new_axes=plan is None and bool(expr.new_axes),
         )
+        return translate(access, state)
     return None
+
+
+def translate(access: DataAccess, state: LoweringState) -> DataAccess:
+    """
+    Translates an access to a reversed view (``b = a[::-1]``) to the container that the view refers to, since the view
+    does not exist in generated code. Other accesses do not change.
+
+    :param access: The access.
+    :param state: The lowering state.
+    :return: An access to the same elements in the same order.
+    :raises UnsupportedFeatureError: If the meaning of the index is not known.
+    """
+    view: DataAccess | None = state.context.aliases.reversed.get(access.container)
+    if view is None:
+        return access
+    if access.plan is None or access.indirect:
+        raise UnsupportedFeatureError("Unsupported index of a reversed array", category="data-dependent-subscript")
+
+    ranges, reversed_axes = list(view.subset.ranges), set(view.reversed_axes)
+    layout = view.plan.result_layout()
+    sizes = access.subset.size()
+    for dimension, entry in enumerate(layout):  # Of the view
+        if entry.kind != SOURCE:
+            continue  # An axis of size 1 that the view inserted
+        axis = entry.axis
+        start, end, step = view.subset.ranges[axis]
+        first, _, stride = access.subset.ranges[dimension]
+        last = first + (sizes[dimension] - 1) * stride
+        stride = 1 if sizes[dimension] == 1 else stride * step
+        if axis in view.reversed_axes:
+            ranges[axis] = (end - last * step, end - first * step, stride)
+        else:
+            ranges[axis] = (start + first * step, start + last * step, stride)
+        if (axis in view.reversed_axes) != (dimension in access.reversed_axes) and sizes[dimension] != 1:
+            reversed_axes.add(axis)
+        else:
+            reversed_axes.discard(axis)
+
+    # The axes that the view kept can have been removed by an integer, and each access can insert new ones
+    slots = []
+    for slot in access.plan.slots:
+        axis = layout[slot.axis].axis if slot.axis is not None else None
+        if axis is not None:
+            slots.append(IndexSlot(slot.kind, axis))
+        elif slot.kind in (AxisKind.KEEP, AxisKind.NEWAXIS):
+            slots.append(IndexSlot(AxisKind.NEWAXIS, None))
+    slots += [slot for slot in view.plan.slots if slot.kind is AxisKind.DROP]
+    return DataAccess(
+        view.container,
+        subsets.Range(ranges),
+        view.descriptor,
+        plan=IndexPlan(slots, view.plan.ndim),
+        reversed_axes=frozenset(reversed_axes),
+    )
 
 
 def _reject_out_of_range(node: ast.Subscript, subset: subsets.Range, descriptor: data.Data) -> None:

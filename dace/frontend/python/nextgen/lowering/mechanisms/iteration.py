@@ -18,11 +18,16 @@ from dace import data, dtypes
 from dace.frontend.python import astutils, iterators
 from dace.frontend.python.nextgen.canonical.cpa import CollectedItems, OpaqueStmt, exits_loop
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
-from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.mechanisms import static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
+from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
+from dace.frontend.python.nextgen.semantics.liveness import inherit_liveness
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
+
+
+#: The prefix of names for the arrays that loops iterate over
+ITERABLE_PREFIX = "__iterable"
 
 
 @dataclass
@@ -76,7 +81,7 @@ def simplify_loop(statement: ast.For, state: LoweringState) -> tuple[list[ast.st
     header = ast.Call(ast.Name("range", ast.Load()), [ast.Constant(0), items.length, ast.Constant(1)], [])
     body = [*_bind(statement.target, item, statement, state), *statement.body]
     loop = ast.For(ast.Name(position.id, ast.Store()), header, body, [])
-    return [], ast.fix_missing_locations(ast.copy_location(loop, statement))
+    return [], inherit_liveness(ast.fix_missing_locations(ast.copy_location(loop, statement)), statement)
 
 
 def _bind(target: ast.expr, value: ast.expr, statement: ast.For, state: LoweringState) -> list[ast.stmt]:
@@ -104,6 +109,14 @@ def _unpack(value: ast.expr, count: int, state: LoweringState) -> list[ast.expr]
     return []
 
 
+def forget_iterables(before: BindingSnapshot, state: LoweringState) -> None:
+    """Removes the names of the arrays that a loop iterated over, as nothing uses them after the loop."""
+    names = [name for name in state.context.bindings if name.startswith(ITERABLE_PREFIX)]
+    for name in names:
+        if name not in before.bindings:
+            del state.context.bindings[name]
+
+
 def collect_items(comprehension: CollectedItems, state: LoweringState) -> bool:
     """
     Creates an array with the items of a list comprehension.
@@ -112,6 +125,7 @@ def collect_items(comprehension: CollectedItems, state: LoweringState) -> bool:
     :param state: The lowering state.
     :return: False if only the interpreter can create the list. Nothing changes in that case.
     """
+    before = state.context.snapshot()
     with state.speculate() as attempt:
         *setup, loop = comprehension.statements
         state.lower_body(setup)
@@ -135,6 +149,7 @@ def collect_items(comprehension: CollectedItems, state: LoweringState) -> bool:
         store = ast.Assign(targets=[element], value=ast.Name(comprehension.item, ast.Load()))
         loop.body = [*loop.body, ast.fix_missing_locations(ast.copy_location(store, loop))]
         _lower_natively([loop], state)
+        forget_iterables(before, state)
     return not attempt.failed
 
 
@@ -205,7 +220,7 @@ def _indexable_items(node: ast.expr, state: LoweringState) -> _Items | None:
 
 def _array_items(node: ast.expr, state: LoweringState) -> _Items | None:
     """The elements of an array along its first dimension."""
-    name = state.context.fresh_name("__iterable")
+    name = state.context.fresh_name(ITERABLE_PREFIX)
     binding = state.context.resolve(node.id) if isinstance(node, ast.Name) else None
     if binding is not None and binding.kind == "container":
         state.context.bindings[name] = binding  # The loop may assign another object to the original name
@@ -294,7 +309,8 @@ if not {found}:
     item = ast.Tuple(elements, ast.Load()) if is_tuple else elements[0]
     body = [_python(advance, statement), stop, *_bind(statement.target, item, statement, state), *statement.body]
     loop = ast.While(ast.Constant(True), body, [])
-    return [_python(create, statement)], ast.fix_missing_locations(ast.copy_location(loop, statement))
+    loop = inherit_liveness(ast.fix_missing_locations(ast.copy_location(loop, statement)), statement)
+    return [_python(create, statement)], loop
 
 
 def _python(code: ast.stmt, statement: ast.For) -> OpaqueStmt:

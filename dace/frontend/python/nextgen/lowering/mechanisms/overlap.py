@@ -15,12 +15,14 @@ from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 def may_overlap(read: DataAccess, write: DataAccess, state: LoweringState) -> bool:
     """
-    Whether two accesses may refer to the same elements, directly or through views. Unless symbolic ranges are provably
-    disjoint, they are considered to overlap.
+    Whether two accesses may refer to the same elements, directly or through views and references. Unless symbolic ranges
+    of the same container are provably disjoint, they are considered to overlap.
     """
     read_source, read_subset = _source(read, state)
     write_source, write_subset = _source(write, state)
-    return read_source == write_source and subsets.intersects(read_subset, write_subset) is not False
+    if read_source == write_source:
+        return subsets.intersects(read_subset, write_subset) is not False
+    return state.context.aliases.may_alias(read_source, write_source)
 
 
 def read_before_write(read: DataAccess, write: DataAccess, state: LoweringState) -> DataAccess:
@@ -36,6 +38,15 @@ def read_before_write(read: DataAccess, write: DataAccess, state: LoweringState)
         and list(read.numpy_shape) == list(write.numpy_shape)
     )
     return read if is_same_element or not may_overlap(read, write, state) else copy_to_temporary(read, state)
+
+
+def stable_container(container: str, write: DataAccess, state: LoweringState) -> str:
+    """
+    Returns a container with the elements of another one, which does not change while the elements of ``write`` are
+    written in an unknown order.
+    """
+    access = DataAccess.whole(container, state.context.containers[container])
+    return copy_to_temporary(access, state).container if may_overlap(access, write, state) else container
 
 
 def _without_slice_view(access: DataAccess, state: LoweringState) -> tuple[str, subsets.Subset]:

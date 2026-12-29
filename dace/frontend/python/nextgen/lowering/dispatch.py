@@ -13,6 +13,7 @@ import contextlib
 
 from dace import dtypes
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
 )
@@ -46,7 +47,48 @@ def lower_computation(
             opaque_values.reject_opaque_slice(value, statement, state)
             reason = f'the type of "{state.context.describe_expression(python_object)}" is not known'
             raise UnsupportedFeatureError(reason, category="pyobject-propagation")
-        compute(target, value, statement, state, wcr)
+        reversed_views = [] if target.is_scalar_access else _reversed_views_in(value, state)
+        if not reversed_views:
+            compute(target, value, statement, state, wcr)
+            return
+        with state.speculate() as native:
+            compute(target, value, statement, state, wcr)
+        if native.failed:
+            with state.speculate() as copied:
+                _compute_from_copies(target, value, reversed_views, statement, state, wcr)
+            if copied.failed:
+                raise native.reason
+
+
+def _reversed_views_in(value: ast.expr, state: LoweringState) -> list[str]:
+    """The names in an expression that refer to reversed views, which only exist in the frontend."""
+    bindings = ((name, state.context.resolve(name)) for name in sorted(name_flow(value).reads))
+    reversed_views = state.context.aliases.reversed
+    return [name for name, binding in bindings if binding is not None and binding.container in reversed_views]
+
+
+def _compute_from_copies(
+    target: DataAccess,
+    value: ast.expr,
+    reversed_views: list[str],
+    statement: ast.stmt,
+    state: LoweringState,
+    wcr: str | None,
+) -> None:
+    """
+    Lowers an expression that reads reversed views in a form that needs a container, such as ``a[::-1][indices]``. The
+    result does not refer to the memory of its operands, so that it can be computed from copies of them.
+
+    :param reversed_views: The names that refer to the reversed views.
+    :raises UnsupportedFeatureError: If the expression has no native form either way.
+    """
+    copies: dict[str, ast.expr] = {}
+    for name in reversed_views:
+        container = replacement_calls.copy_whole(state.context.container_of(name), statement, state)
+        state.context.bind(container, container)
+        state.context.live_names.add_temporary(container)
+        copies[name] = ast.Name(container)
+    compute(target, astutils.ASTFindReplace(copies).visit(astutils.copy_tree(value)), statement, state, wcr)
 
 
 def compute(

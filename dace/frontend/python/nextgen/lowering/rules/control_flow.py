@@ -96,7 +96,10 @@ def _lower_if_chain(
     _lower_branch(tn.IfScope(condition=CodeBlock(astutils.unparse(condition)), children=[]), statement.body, condition)
 
     orelse = statement.orelse
-    while len(orelse) == 1 and isinstance(orelse[0], ast.If) and _python_object_in(orelse[0].test, state) is None:
+    while len(orelse) == 1 and isinstance(orelse[0], ast.If):
+        # A callback cannot run between two branches, so it needs a nested ``if``
+        if _python_object_in(orelse[0].test, state) or normalize.has_runtime_identity(orelse[0].test, state):
+            break
         condition = _lower_condition(orelse[0], state)
         if isinstance(condition, ast.Constant):
             orelse = orelse[0].body if condition.value else orelse[0].orelse
@@ -134,40 +137,14 @@ def _python_object_in(test: ast.expr, state: LoweringState) -> str | None:
     return None
 
 
-class _ArrayIdentity(ast.NodeTransformer):
-    """Evaluates ``a is b`` for arrays at compile time, since generated code and callbacks do not know the objects."""
-
-    def __init__(self, state: LoweringState):
-        self.state = state
-
-    def visit_Compare(self, node: ast.Compare) -> ast.expr:
-        self.generic_visit(node)
-        if len(node.ops) != 1 or not isinstance(node.ops[0], (ast.Is, ast.IsNot)):
-            return node
-        context, containers = self.state.context, []
-        for operand in (node.left, node.comparators[0]):
-            binding = context.resolve(operand.id) if isinstance(operand, ast.Name) else None
-            container = binding.container if binding is not None else None
-            if not isinstance(context.containers.get(container), data.Array):
-                return node
-            containers.append(container)
-        descriptors = [context.containers[container] for container in containers]
-        is_same = containers[0] == containers[1]
-        # The caller can pass one array twice, and references can refer to any array
-        unknown = all(not each.transient for each in descriptors)
-        unknown = unknown or any(isinstance(each, data.Reference) for each in descriptors)
-        if not is_same and unknown:
-            raise DaceSyntaxError(None, node, f'"{astutils.unparse(node)}" is only known while the program runs')
-        return ast.copy_location(ast.Constant(is_same == isinstance(node.ops[0], ast.Is)), node)
-
-
 def _lower_condition(statement: ast.If, state: LoweringState) -> ast.expr:
     """
     Prepares the condition of a branch for generated code. If only the interpreter can evaluate the condition, a
     callback that returns its truth value precedes the branch.
     """
 
-    test = _ArrayIdentity(state).visit(astutils.copy_tree(statement.test))
+    # Must come first, as a callback receives other objects than the program
+    test = normalize.materialize_identity_tests(statement.test, state)
     return _resolve_condition(_convert_python_object(test, "bool", dtypes.bool, state), state)
 
 
@@ -193,7 +170,7 @@ def _convert_python_object(value: ast.expr, function: str, dtype: dtypes.typecla
 
 def _resolve_condition(test: ast.expr, state: LoweringState) -> ast.expr:
     """Replaces the names in a condition, and evaluates what is known at compile time."""
-    test = elementwise.replace_boolean_inversion(test, state)
+    test = elementwise.replace_boolean_inversion(normalize.materialize_identity_tests(test, state), state)
     test = _fold_symbolic_temporaries(test, state, keep_fractions=True)
     test = normalize.materialize_process_grid_comparisons(normalize.fold_known_comparisons(test, state), state)
     test = resolve_condition_names(test, state)
@@ -240,12 +217,14 @@ def lower_for(statement: ast.For, state: LoweringState) -> None:
 def _lower_iteration(statement: ast.For, state: LoweringState) -> None:
     """Lowers a loop over an iterable object (see :mod:`~...mechanisms.iteration`)."""
 
+    before = state.context.snapshot()
     setup, loop = iteration.simplify_loop(statement, state)
     state.lower_body(setup)
     if isinstance(loop, ast.For):
         loop_carried.lower_loop(loop, lambda s: _lower_range_loop(loop, s), state, {loop.target.id}, statement)
     elif loop is not None:
         loop_carried.lower_loop(loop, lambda s: _lower_while_loop(loop, s), state, set(), statement)
+    iteration.forget_iterables(before, state)
 
 
 def _lower_while_loop(statement: ast.While, state: LoweringState) -> None:
@@ -256,6 +235,9 @@ def _lower_while_loop(statement: ast.While, state: LoweringState) -> None:
             ast.Constant(value=True),
             [ast.fix_missing_locations(ast.copy_location(stop, statement)), *body],
         )
+    if normalize.has_runtime_identity(test, state):  # The result can change in every iteration
+        stop = ast.If(test=ast.UnaryOp(op=ast.Not(), operand=test), body=[ast.Break()], orelse=[])
+        test, body = ast.Constant(value=True), [ast.fix_missing_locations(ast.copy_location(stop, statement)), *body]
     condition = _resolve_condition(test, state)
     loop = LoopRegion(f"while_{statement.lineno}", condition_expr=astutils.unparse(condition))
     with state.emitter.scope(tn.WhileScope(loop=loop, children=[])):

@@ -97,6 +97,8 @@ def merge_branches(
                 access = static_values.materialize(static, state, name_hint=f"__const_{name}")
                 path_containers.append(access.container)
 
+        if any(container in state.context.aliases.reversed for container in path_containers):
+            raise state.context.unsupported(f'Cannot merge "{name}", which is a reversed view', statement, "join-merge")
         descriptors = [state.context.containers[container] for container in path_containers if container is not None]
         literals = [binding.literal for binding, _ in defined]
         merged_descriptor = _merged_descriptor(name, descriptors, literals, statement, state)
@@ -113,6 +115,8 @@ def merge_branches(
             if scope is None:
                 scope = _implicit_else(branch_scopes, index, state)
             scope.add_child(assignment_node(merged, container, state.context.containers))
+            if reference_merge:
+                state.context.aliases.record_reference(merged, container)
         state.context.bind(name, merged)
 
 
@@ -205,11 +209,12 @@ def _merged_descriptor(name: str, descriptors: list[data.Data], literals: list[b
             raise state.context.unsupported(
                 f'Cannot merge conditional rebinding of "{name}": shape mismatch', statement, "join-merge"
             )
-        if isinstance(descriptor, data.View) or isinstance(first, data.View):
+        # A reference has the same strides on every path, and a copy would not be the same array
+        if tuple(descriptor.strides) != tuple(first.strides):
             raise state.context.unsupported(
-                f'Cannot merge conditional rebinding of "{name}" through views', statement, "join-merge"
+                f'Cannot merge conditional rebinding of "{name}": memory layout mismatch', statement, "join-merge"
             )
-    return data.Array(first.dtype, list(first.shape))
+    return data.Array(first.dtype, list(first.shape), strides=list(first.strides))
 
 
 def _implicit_else(branch_scopes: list[tn.ScheduleTreeScope | None], index: int, state) -> tn.ScheduleTreeScope:

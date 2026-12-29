@@ -58,7 +58,6 @@ integer_array_assign_duplicates_last_wins            flaky        WP10
 integer_array_augassign_duplicates                   wrong        WP10
 integer_true_div_and_power                           rejected     WP9
 linalg_solvers                                       rejected     none
-name_alias_is_same_array                             wrong        WP1
 out_of_bounds_read                                   exc-mismatch WP10
 out_of_bounds_slice_clamps                           rejected     WP10
 out_of_bounds_write                                  exc-mismatch WP10
@@ -79,7 +78,6 @@ python_objects_through_native_code                   wrong        WP2
 
 # probes_reviewers
 annotation_is_not_a_cast                             wrong        WP7
-asarray_is_not_a_copy                                wrong        WP1
 attribute_set_by_callee                              wrong        WP6
 augassign_index_evaluated_once                       wrong        WP8
 boolean_mask_keeps_rank                              rejected     WP10,WP9
@@ -88,7 +86,6 @@ callback_keeps_program_array                         wrong        WP5
 chained_assignment_value                             wrong        WP8
 folded_global_list_between_calls                     wrong        WP6
 for_else_break_in_handler                            wrong        WP8
-inlined_call_returns_alias                           wrong        WP1
 lambda_argument_evaluated_once                       wrong        WP8
 list_accumulator                                     wrong        WP2
 list_alias_append                                    wrong        WP2
@@ -99,10 +96,7 @@ none_test_joined_over_branches                       wrong        WP7
 optional_rebound_under_none_test                     rejected     WP7
 positional_ufunc_output                              wrong        WP10
 read_before_call_order                               wrong        WP8
-rebinding_alias_to_scalar_zero_fills_argument        wrong        WP1
-rebinding_argument_to_scalar                         wrong        WP1
 return_none_or_array                                 wrong        WP9
-reversed_view_written_in_loop                        rejected     WP1
 runtime_slice_bounds_clamp                           wrong        WP10
 scalar_assigned_inside_try                           wrong        WP7
 scatter_duplicates_last_wins                         wrong        WP10
@@ -126,18 +120,14 @@ canonical_pipeline_f7_user_prange                    wrong        WP8
 canonical_pipeline_f8_return_in_try                  rejected     WP9
 canonical_pipeline_f9_chain_in_generator             rejected     WP8
 conditional_import_alias_reviewer                    wrong        WP6
-index_array_aliases_target_reviewer                  wrong        WP1
 lowering_core_f3_positional_out                      wrong        WP10
 lowering_core_f4_slice_clamp                         wrong        WP10
-lowering_mechanisms_f3_index_view_aliases_target     wrong        WP1
 lowering_mechanisms_f5_mask_rank                     wrong        WP10
 lowering_rules_f4_callback_result_array              wrong        WP7
 non_frontend_f4_combiner_in_tasklet                  wrong        WP12
 non_frontend_f5_schedule_tree_roundtrip              wrong        WP12
 non_frontend_f6_exception_in_map                     wrong        WP5
-overlap_through_name_alias_reviewer                  wrong        WP1
 semantics_f12_cmath_sqrt                             wrong        WP7
-semantics_f7_view_of_overwritten_local               wrong        WP1
 semantics_f8_callback_return_hint                    wrong        WP5
 semantics_f8_local_hint                              wrong        WP7
 tests_f1_array_shift                                 wrong        WP13
@@ -147,7 +137,6 @@ toplevel_frontend_f2_pandas_callback                 rejected     WP6
 toplevel_frontend_f3_local_import_value              wrong        WP6
 toplevel_frontend_f7_rebound_array_attribute         rejected     WP6,WP4
 toplevel_frontend_f9_slice_object_classic            wrong        WP13
-view_survives_rebinding_of_base_reviewer             wrong        WP1
 
 # probes_split_python
 augassign_side_effect_index__0                       rejected     WP2,WP4
@@ -223,7 +212,6 @@ integer_true_div_and_power__1                        rejected     WP9
 integer_true_div_and_power__2                        rejected     WP9
 linalg_solvers__1                                    rejected     none
 linalg_solvers__3                                    rejected     none
-name_alias_is_same_array__2                          wrong        WP1
 out_of_bounds_slice_clamps__0                        rejected     WP10
 out_of_bounds_slice_clamps__1                        rejected     WP10
 promotion_rules__0                                   rejected     WP9

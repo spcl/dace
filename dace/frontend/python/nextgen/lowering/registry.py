@@ -341,7 +341,10 @@ def lower_statement(statement: ast.stmt, state: LoweringState) -> None:
     provenance.adopt_statement_source(statement, state.context.expression_sources)
     try:
         # The category shows that no rule expected the error, which makes a bug more likely
-        with state.attempt(statement, category="safety-net", keep_type=earlier_error is not None):
+        with (
+            state.context.live_names.during(statement),
+            state.attempt(statement, category="safety-net", keep_type=earlier_error is not None),
+        ):
             handler(state.inference.accesses.replace_index_objects(statement), state)
             for source_name, previous, promoted in reversed(state.promoted_scalars):
                 if state.context.bindings.get(source_name) is not promoted:
