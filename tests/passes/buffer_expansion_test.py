@@ -277,6 +277,7 @@ def _fill_read_loop(fills, read_hi):
     state), then reads ``buf[0:read_hi]``. Returns ``(sdfg, loop)``."""
     sdfg = dace.SDFG("fr")
     sdfg.add_array("out", [N], dace.float64)
+    sdfg.add_symbol("M", dace.int32)
     sdfg.add_transient("buf", [2 * M], dace.float64)
     loop = LoopRegion("lp", "i < N", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)

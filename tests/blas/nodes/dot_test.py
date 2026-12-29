@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import argparse
 
@@ -24,6 +25,7 @@ def pure_graph(implementation, dtype, veclen):
 
     vtype = dace.vector(dtype, veclen)
 
+    sdfg.add_symbol("n", dace.int32)
     sdfg.add_array("x", [n / veclen], vtype)
     sdfg.add_array("y", [n / veclen], vtype)
     sdfg.add_array("r", [1], dtype)

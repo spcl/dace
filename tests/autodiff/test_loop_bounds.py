@@ -26,12 +26,17 @@ N = 5
         ("i = max(3, nrdmax - 2)", "i <= min(N - 1, k)", "i = i + 1", "Max(3, nrdmax - 2)", "Min(k, N - 1) + 1"),
         ("i = 5", "i >= 0", "i = i - 1", "5", "-1"),
         ("i = 5", "i > 0", "i = i - 1", "5", "0"),
-        ("i = 0", "i <= floor(N / 2)", "i += 1", "0", "floor(N/2) + 1"),
+        # The integer division in a loop header truncates, as in the generated code
+        ("i = 0", "i <= floor(N / 2)", "i += 1", "0", "int_floor(N - CMod(N, 2), 2) + 1"),
         ("i = N - 1", "i >= 0", "i -= 1", "N - 1", "-1"),
     ],
 )
 def test_extract_loop_region_info(init_expr, cond_expr, update_expr, expected_start, expected_end):
+    sdfg = dace.SDFG("loop_bounds")
+    for name in ("N", "s", "k", "nrdmax"):
+        sdfg.add_symbol(name, dace.int32)
     loop = LoopRegion("loop", cond_expr, "i", init_expr, update_expr)
+    sdfg.add_node(loop, is_start_block=True)
     start, end = ad_utils.extract_loop_region_info(loop)
     assert symbolic.pystr_to_symbolic(start) == symbolic.pystr_to_symbolic(expected_start)
     assert symbolic.pystr_to_symbolic(end) == symbolic.pystr_to_symbolic(expected_end)

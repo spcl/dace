@@ -162,6 +162,8 @@ def test_refuses_unprovable_and_negative_exponents():
     M = dace.symbol("M", integer=True)  # no sign assumption
 
     sdfg = dace.SDFG("unprovable")
+    sdfg.add_symbol("M", dace.int32)
+    sdfg.add_symbol("R", dace.int32)
     sdfg.add_array("u", [R**M], dace.float64)
     sdfg.add_state().add_access("u")
     RelaxIntegerPowers().apply_pass(sdfg, {})
@@ -222,6 +224,8 @@ def test_a_symbolic_exponent_of_unknown_sign_is_not_relaxed_by_the_pass():
     R = dace.symbol("R", positive=True, integer=True)
     M = dace.symbol("M", integer=True)
     sdfg = dace.SDFG("unknown_sign_exponent")
+    sdfg.add_symbol("M", dace.int32)
+    sdfg.add_symbol("R", dace.int32)
     sdfg.add_array("u", [R**M], dace.float64)
     sdfg.add_state().add_access("u")
     RelaxIntegerPowers().apply_pass(sdfg, {})
@@ -233,6 +237,7 @@ def test_an_unsigned_exponent_is_relaxed_by_the_pass():
     M = dace.symbol("M", dace.uint32)
     sdfg = dace.SDFG("unsigned_exponent")
     sdfg.add_symbol("M", dace.uint32)
+    sdfg.add_symbol("R", dace.int32)
     sdfg.add_array("u", [R**M], dace.float64)
     sdfg.add_state().add_access("u")
     RelaxIntegerPowers().apply_pass(sdfg, {})

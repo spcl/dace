@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import warnings
 
 import numpy as np
@@ -200,6 +201,7 @@ def test_a_view_a_nested_sdfg_reads_under_renamed_symbols_is_kept():
 
     N, S, S0 = (dace.symbol(name) for name in ("N", "S", "S0"))
     inner = dace.SDFG("reads_a_view")
+    inner.add_symbol("S0", dace.int32)
     inner.add_array("v", [N - S0], dace.float64)
     inner.add_array("o", [N - S0], dace.float64)
     inner.add_state().add_mapped_tasklet(
@@ -207,6 +209,7 @@ def test_a_view_a_nested_sdfg_reads_under_renamed_symbols_is_kept():
     )
     sdfg = dace.SDFG("view_into_renamed_nest")
     sdfg.add_array("A", [4, N], dace.float64)
+    sdfg.add_symbol("S", dace.int32)
     sdfg.add_array("O", [N - S], dace.float64)
     sdfg.add_view("v", [N - S], dace.float64)
     state = sdfg.add_state()

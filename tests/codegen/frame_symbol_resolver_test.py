@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The code generator's ``symbols_defined_at`` must agree with ``SDFGState.symbols_defined_at`` node for node.
 
 The frame's resolver exists only to avoid recomputing a state-invariant table per node, so equivalence is the
@@ -112,6 +113,8 @@ def test_realistic_program(simplify):
 def test_scalar_free_symbols_reach_every_scope():
     """An array extent symbol is SDFG-global and must appear at the innermost scope too."""
     sdfg = dace.SDFG("extents")
+    sdfg.add_symbol("M", dace.int32)
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", [N * M], dace.float64)
     state = sdfg.add_state("s", is_start_block=True)
     entry, exit_ = state.add_map("m", {"i": "0:N"})

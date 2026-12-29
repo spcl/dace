@@ -65,6 +65,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState, SymbolResolver
+from dace.sdfg.symbol_scopes import widen_mapped_symbols
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
@@ -665,6 +666,7 @@ class ChunkAntiDependence(ppl.Pass):
         # Sequential inner, parallel outer. The differing schedules also stop MapCollapse
         # from fusing the two back into one parallel map, which would race the seam.
         me.map.schedule = dtypes.ScheduleType.Sequential
+        widen_mapped_symbols(state, outer)
         return outer
 
     def sequentialize(

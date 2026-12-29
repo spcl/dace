@@ -60,6 +60,7 @@ def store_beside_fold() -> dace.SDFG:
     connector of its own: on a shared one the WCR would not reach the edge that leaves the map."""
     sdfg = dace.SDFG("store_beside_fold")
     sdfg.add_array("weights", [N], dace.float64)
+    sdfg.add_symbol(bins.name, dace.int64)
     sdfg.add_array("out", [N + bins], dace.float64)
     state = sdfg.add_state(is_start_block=True)
     entry, exit_node = state.add_map("both", {"i": "0:N"}, schedule=dace.ScheduleType.CPU_Multicore)

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -14,6 +15,7 @@ def gathered_product_sdfg(name: str, implementation: str, storage: dace.StorageT
     """``C[p] = A[ia[p]] @ B[ib[p]]``, or ``A[ia[p]] @ B`` with ``shared_b``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [PA, M, K], dace.float64, storage=storage)
+    sdfg.add_symbol("PB", dace.int32)
     sdfg.add_array("B", [K, NC] if shared_b else [PB, K, NC], dace.float64, storage=storage)
     sdfg.add_array("C", [N, M, NC], dace.float64, storage=storage)
     sdfg.add_array("ia", [N], dace.int64, storage=storage)

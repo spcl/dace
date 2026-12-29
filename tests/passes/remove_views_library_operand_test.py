@@ -206,6 +206,7 @@ def test_a_whole_operand_spelled_with_int_floor_is_read_in_place_of_the_view():
     operand, so the View goes."""
     S = dace.symbol("S")
     sdfg = dace.SDFG("rv_libop_reduce_floor_spelling")
+    sdfg.add_symbol("S", dace.int32)
     sdfg.add_array("P", ["py_floor(S - 7, 2) + 1", 2], dace.float64)
     sdfg.add_array("out", [1], dace.float64)
     sdfg.add_view("pv", [(S - 7) // 2 + 1], dace.float64, strides=[2])

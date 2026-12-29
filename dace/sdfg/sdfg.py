@@ -1227,7 +1227,7 @@ class SDFG(ControlFlowRegion):
         # Replace in arrays and symbols (if a variable name)
         if replace_keys:
             # Filter out nested data names, as we cannot and do not want to replace names in nested data descriptors
-            repldict_filtered = {k: v for k, v in repldict.items() if "." not in k}
+            repldict_filtered = {k: str(v) for k, v in repldict.items() if "." not in k}
             renames = {name: value for name, value in repldict_filtered.items() if validate_name(value)}
             self._symbol_repo.replace(
                 repldict_filtered,

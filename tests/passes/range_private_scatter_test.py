@@ -710,6 +710,7 @@ def nest_over_particles(name: str, body: dace.SDFG, reads: dict[str, tuple[str, 
     """``body`` nested in a parallel map over ``i``: it folds into its ``acc``, all of ``out``, at rows from ``ix[i]``,
     all of ``idx``. ``reads`` maps a further input to its connector and shape."""
     sdfg = dace.SDFG(f"{name}_{os.getpid()}")
+    body.add_symbol("i", dace.int64)
     sdfg.add_array("out", [M], dace.float64)
     state = sdfg.add_state(is_start_block=True)
     entry, exit_node = state.add_map("particles", {"i": "0:N"}, schedule=dace.ScheduleType.CPU_Multicore)
@@ -829,6 +830,7 @@ def test_dead_transient_output_of_nested_sdfg_is_pruned_inside_nest():
     dead, so pruning drops its output connector from the inner nest; the inner nest must drop the disconnected array
     instead of keeping a non-transient descriptor with no parent connector."""
     leaf = dace.SDFG("leaf_pair")
+    leaf.add_symbol("i", dace.int64)
     leaf.add_array("v", [N], dace.float64)
     leaf.add_array("fi", [2], dace.float64)
     leaf_state = leaf.add_state("leaf_write", is_start_block=True)
@@ -839,6 +841,7 @@ def test_dead_transient_output_of_nested_sdfg_is_pruned_inside_nest():
     leaf_state.add_edge(leaf_task, "o1", leaf_fi, None, dace.Memlet("fi[1]"))
 
     inner = dace.SDFG("inner_loop")
+    inner.add_symbol("i", dace.int64)
     inner.add_array("ix", [N], dace.int64)
     inner.add_array("v", [N], dace.float64)
     inner.add_array("acc", [M], dace.float64)

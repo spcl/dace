@@ -890,6 +890,7 @@ def test_declined_scaled_iterator_loop_keeps_its_states():
     """``a[2*i] = ...`` then ``b[2*i + 1] = ...`` in two states: the iterator unscales, no matcher accepts the
     two different statements, and the body must keep both states."""
     sdfg = dace.SDFG("declined_scaled_iterator")
+    sdfg.add_symbol("N", dace.int32)
     for name in ("a", "b", "x", "y"):
         sdfg.add_array(name, [2 * N], dace.float64)
     loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")

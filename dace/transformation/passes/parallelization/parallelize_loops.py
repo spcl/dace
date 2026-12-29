@@ -587,7 +587,7 @@ def lift(
         # The expansion rewrote the loop's subsets and the buffers' shapes: what was derived from them is stale.
         if xform.lift_context is not None:
             xform.lift_context.loop_facts.pop(loop, None)
-            xform.lift_context.extent_types = None
+            xform.lift_context.extent_names = None
             xform.lift_context.facts = None
         if xform.symbol_resolver is not None:
             xform.symbol_resolver.forget_within(sd)

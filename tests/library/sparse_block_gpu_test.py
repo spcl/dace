@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CSRMV and CSRMM inside a GPU kernel lower to one thread block per product (CSR-scalar, outputs strided over the
 lanes): a batch of independent sparse products, one per kernel iteration."""
 
@@ -26,6 +27,7 @@ GLOBAL = dtypes.StorageType.GPU_Global
 def batched_kernel(node: nodes.LibraryNode, dense: list, out: list, dense_subset: str, out_subset: str):
     """A ``GPU_Device`` map over ``p`` running ``node`` on the ``p``-th CSR matrix and dense operand."""
     sdfg = dace.SDFG(f"block_{node.label}")
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("rows", [BATCH, M + 1], dace.int32, storage=GLOBAL)
     sdfg.add_array("cols", [BATCH, NNZ], dace.int32, storage=GLOBAL)
     sdfg.add_array("vals", [BATCH, NNZ], dace.float64, storage=GLOBAL)

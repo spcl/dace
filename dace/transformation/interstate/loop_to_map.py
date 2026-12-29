@@ -10,7 +10,7 @@ import enum
 import functools
 import itertools
 import warnings
-from collections import ChainMap, Counter, defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -3113,10 +3113,11 @@ class LiftContext:
     #: Counts of edges/loops binding each name, built for :func:`declare_lifted_symbols`.
     edge_assignments: Counter | None = None
     loop_variables: Counter | None = None
-    #: Name -> assigning edges and extent-inferred symbol types, for :func:`declare_lifted_symbols`.
+    #: Name -> assigning edges, for :func:`declare_lifted_symbols`.
     assigning_edges: dict[str, list[Any]] | None = None
-    extent_types: dict[str, dtypes.typeclass] | None = None
-    #: ``sdfg.facts()`` (:func:`lift_facts`); stale with ``extent_types`` and after every lift.
+    #: The names the descriptors read, for :func:`only_definitions_in`.
+    extent_names: set[str] | None = None
+    #: ``sdfg.facts()`` (:func:`lift_facts`); stale with ``extent_names`` and after every lift.
     facts: symbolic.Facts | None = None
     #: Current scope-bound names plus iterators lifted since, a superset.
     scope_bound: set[str] | None = None
@@ -3314,16 +3315,11 @@ def assignments_in(sdfg: SDFG, ctx: LiftContext | None) -> dict[str, list[Any]]:
     return edges
 
 
-def array_extent_types(sdfg: SDFG, ctx: LiftContext | None) -> dict[str, dtypes.typeclass]:
-    """The symbol types the extents of ``sdfg``'s arrays give (:attr:`LiftContext.extent_types`)."""
-    types = None if ctx is None else ctx.extent_types
-    if types is None:
-        types = {}
-        for desc in sdfg.arrays.values():
-            types.update({s.name: sdfg.symbols.get(s.name) for s in desc.free_symbols})
-        if ctx is not None:
-            ctx.extent_types = types
-    return types
+def array_extent_names(sdfg: SDFG, ctx: LiftContext) -> set[str]:
+    """The names that the descriptors of ``sdfg`` read (:attr:`LiftContext.extent_names`)."""
+    if ctx.extent_names is None:
+        ctx.extent_names = {str(s) for desc in sdfg.arrays.values() for s in desc.free_symbols}
+    return ctx.extent_names
 
 
 def declare_lifted_symbols(nsdfg: SDFG, sdfg: SDFG, loop: LoopRegion, ctx: LiftContext | None = None) -> None:
@@ -3345,8 +3341,7 @@ def declare_lifted_symbols(nsdfg: SDFG, sdfg: SDFG, loop: LoopRegion, ctx: LiftC
         """Whether an edge assigns ``name``, or a loop other than ``loop`` binds it."""
         return edge_assignments[name] > 0 or loop_variables[name] > (name == loop.loop_variable)
 
-    # A declared symbol type wins over the type an array extent's symbol carries.
-    table = ChainMap(sdfg.symbols, array_extent_types(sdfg, ctx))
+    table = sdfg.symbols
     itervar = loop.loop_variable
     for name in sorted(n for n in free - {itervar} if not rebound(n)):
         if name in table:
@@ -3394,7 +3389,7 @@ def only_definitions_in(sdfg: SDFG, loop: LoopRegion, names: set[str], ctx: Lift
     inside = Counter(k for e in loop.all_interstate_edges() for k in e.data.assignments)
     if ctx.scope_bound is None:
         ctx.scope_bound = scope_bound_names(sdfg)
-    extents = array_extent_types(sdfg, ctx)
+    extents = array_extent_names(sdfg, ctx)
     assumed = {name for relation in sdfg.symbol_repo.runtime_premises for name in symbolic.relation_names(relation)}
     return all(
         edge_assignments[name] == inside[name]
@@ -4896,7 +4891,7 @@ class LoopLift:
         if lift_ctx is not None:
             lift_ctx.internalized_data = internalized
             if internalized or direct_edges:
-                lift_ctx.extent_types = None
+                lift_ctx.extent_names = None
                 lift_ctx.facts = None
             if view_assignments:
                 lift_ctx.assigning_edges = None

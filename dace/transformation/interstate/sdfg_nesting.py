@@ -23,7 +23,7 @@ from dace.sdfg.premise_repo import move_premises
 from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion, is_read, is_written
-from dace.sdfg.symbol_scopes import scope_bound_names
+from dace.sdfg.symbol_scopes import declare_parent_symbols, scope_bound_names
 from dace.transformation import helpers, transformation
 from dace.transformation.interstate.multistate_inline import (
     disambiguate_code_connectors,
@@ -772,6 +772,9 @@ class InlineSDFG(transformation.SingleStateTransformation):
         # Two-step replacement (N -> __dacesym_N --> map[N]) to avoid clashes
         symbolic.safe_replace(nsdfg_node.symbol_mapping, nsdfg.replace_dict)
         sdfg.symbol_repo.runtime_premises.update(nsdfg.symbol_repo.runtime_premises)
+
+        # The nested SDFG now reads the names of the parent, and the nested SDFGs within take their types from it
+        declare_parent_symbols(nsdfg, sdfg, nsdfg_node.symbol_mapping.values(), state, nsdfg_node)
 
         # The replacement restates the descriptors of this SDFG and the symbol mappings of the nested SDFGs within,
         # but not the connector descriptors inside those. Symbol mapping entries that are not plain symbols (e.g.,

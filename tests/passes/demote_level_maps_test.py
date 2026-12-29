@@ -112,6 +112,7 @@ def atom_gathers(atom_plane: bool = False) -> dace.SDFG:
     sdfg = dace.SDFG("atom_gathers")
     for name, shape, dtype in (("table", [NAT, M], dace.float64), ("idx", [G], dace.int64), ("w", [G], dace.float64)):
         sdfg.add_array(name, shape, dtype)
+    sdfg.add_symbol("G", dace.int32)
     sdfg.add_array("out", [NAT * G], dace.float64)
     body = dace.SDFG("atom_body")
     for name, shape, dtype in (("table", [NAT, M], dace.float64), ("idx", [G], dace.int64), ("w", [G], dace.float64)):

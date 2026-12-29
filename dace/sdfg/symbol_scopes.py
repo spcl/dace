@@ -18,6 +18,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.symbol_repo import is_narrower
+from dace.sdfg.type_inference import infer_iteration_symbol_type
 
 if TYPE_CHECKING:
     from dace.sdfg.sdfg import SDFG, InterstateEdge
@@ -122,6 +123,25 @@ def take_types_of_parent(sdfg: "SDFG", types: Mapping[str, dtypes.typeclass | No
                 state_symbols = state.symbols_defined_at_state(sdfg_symbols=around)
                 visible = state.symbols_defined_at(node, state_symbols=state_symbols)
                 take_types_of_parent(node.sdfg, {name: visible.get(name) for name in kept})
+
+
+def widen_mapped_symbols(state: SDFGState, entry: nodes.EntryNode | None = None) -> None:
+    """Declares the mapped symbols of the nested SDFGs in ``state`` (below ``entry``, if given) wide enough for their
+    values. A pass calls it after it gave a map wider bounds, such as bounds that read the thread count.
+    """
+    for node in state.nodes() if entry is None else state.scope_subgraph(entry).nodes():
+        if not isinstance(node, nodes.NestedSDFG):
+            continue
+        visible = state.symbols_defined_at(node)
+        widened = False
+        for name, value in node.symbol_mapping.items():
+            needed = infer_iteration_symbol_type(value, symbols=visible)
+            if name in node.sdfg.symbols and is_narrower(node.sdfg.symbols[name], needed):
+                node.sdfg.set_symbol_type(name, needed)
+                widened = True
+        if widened:
+            for inner in node.sdfg.states():
+                widen_mapped_symbols(inner)
 
 
 def expression_names(exprs: Iterable[Any]) -> OrderedSet[str]:

@@ -181,6 +181,7 @@ def test_reduction_with_wcr_lowers_to_tile_reduce(widths):
     contract was the inverse refusal."""
     N = dace.symbol("N")
     sdfg = dace.SDFG(f"reduce_{'x'.join(str(w) for w in widths)}")
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("a", (N,) if len(widths) == 1 else (N, N), dace.float64)
     sdfg.add_array("s", (1,), dace.float64)
     state = sdfg.add_state("main")

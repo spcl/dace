@@ -19,6 +19,7 @@ IDENTITIES = {"sum": 0.0, "max": float(np.finfo(np.float64).min), "min": float(n
 def column_sdfg(op: str) -> dace.SDFG:
     """``out[c] = op(a[1:R + 1, 0:C], axis=0)`` over a wider ``a``: the input rows are ``C + 3`` apart."""
     sdfg = dace.SDFG(f"reduce_columns_{op}")
+    sdfg.add_symbol("R", dace.int64)
     sdfg.add_array("a", [R + 1, C + 3], dace.float64)
     sdfg.add_array("out", [C], dace.float64)
     state = sdfg.add_state("main")

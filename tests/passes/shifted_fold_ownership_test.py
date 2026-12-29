@@ -107,6 +107,7 @@ def test_a_kernel_folding_twice_into_one_element_keeps_its_owner_axis():
 def test_folds_of_a_nested_body_drop_their_atomics_only_at_one_position(offset):
     """A nested body of a map over ``j`` folding into ``a[j]`` and ``a[j + offset]``: each is injective in ``j``."""
     sdfg = dace.SDFG(f"nested_folds_{offset}")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("a", [N + 1], dace.float64)
     state = sdfg.add_state()
     inner = dace.SDFG("body")
