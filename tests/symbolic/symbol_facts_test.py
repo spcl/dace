@@ -404,6 +404,24 @@ def test_a_ceiling_of_a_quotient_is_exact_like_int_ceil():
     assert symbolic.symstr(sympy.ceiling(-x / 4), cpp_mode=True) == "(int_ceil(-x, 4))"
 
 
+# Reproducer: Fix ten symbol-registry review findings (648819b75d)
+def test_divisibility_keeps_the_order_facts_of_its_multiple():
+    facts = facts_of(Relation(RelationKind.DIVIDES, sympy.Integer(4), N), Relation(RelationKind.LT, ZERO, N))
+    assert ask(Relation(RelationKind.LE, ZERO, N), facts) is Truth.TRUE
+    assert ask(Relation(RelationKind.DIVIDES, sympy.Integer(4), N), facts) is Truth.TRUE
+
+
+# Reproducer: Fix the second round of symbol-registry review findings (88205a5616)
+def test_simplify_writes_a_divisibility_quotient_back():
+    facts = facts_of(Relation(RelationKind.DIVIDES, sympy.Integer(4), N))
+    assert {str(free) for free in sympy.sympify(symbolic.simplify(N / 4, facts)).free_symbols} == {"N"}
+
+
+# Reproducer: Fix the second round of symbol-registry review findings (88205a5616)
+def test_inequality_of_identical_expressions_is_false():
+    assert ask(Relation(RelationKind.NE, N, N), Facts.none()) is Truth.FALSE
+
+
 if __name__ == "__main__":
     for case in ORDER_CASES:
         test_order_facts_decide_order_queries(*case)
@@ -446,3 +464,6 @@ if __name__ == "__main__":
     test_extremum_only_inside_a_division_is_generalized_away_without_error()
     test_an_order_on_a_symbol_bound_to_an_array_element_is_kept()
     test_a_ceiling_of_a_quotient_is_exact_like_int_ceil()
+    test_divisibility_keeps_the_order_facts_of_its_multiple()
+    test_simplify_writes_a_divisibility_quotient_back()
+    test_inequality_of_identical_expressions_is_false()

@@ -2927,14 +2927,15 @@ class SDFG(ControlFlowRegion):
                     f'"{size}" is already a data descriptor ({self._arrays[size]}). An extent must be symbolic at '
                     f'parse time, so declare "{size}" as a dace.symbol instead of passing it as a scalar argument.'
                 )
-            dtype = self.symbols.get(size, new.dtype)
+            reserved = size == symbolic.NUM_THREADS_SYMBOL
+            dtype = self.symbols.get(size, symbolic.NUM_THREADS_TYPE if reserved else new.dtype)
             signs = self._symbol_repo.predicates.get(size, frozenset())
             if new.explicit and dtype != new.dtype:
                 raise symbolic.InconsistentPremisesError(
                     size,
                     [f"declared {dtype}", f'the shape of "{name}" uses {new.dtype}. Use one type'],
                 )
-            if size not in self.symbols and not new.explicit:
+            if size not in self.symbols and not new.explicit and not reserved:
                 warnings.warn(
                     f'Symbol "{size}" of data descriptor "{name}" is not declared, so it gets the default type '
                     f"{dtype}; declare it with add_symbol first."

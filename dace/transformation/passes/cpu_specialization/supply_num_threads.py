@@ -9,7 +9,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
 #: One name, one dtype.
-DTYPE = dtypes.int64
+DTYPE = symbolic.NUM_THREADS_TYPE
 
 
 def symbol_dtype(sdfg: SDFG) -> dtypes.typeclass:

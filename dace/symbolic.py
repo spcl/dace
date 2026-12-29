@@ -75,6 +75,8 @@ if TYPE_CHECKING:
     from dace.codegen.python.kernel import Dialect as TileDialect
 
 DEFAULT_SYMBOL_TYPE = dtypes.int32
+#: The type of ``NUM_THREADS_SYMBOL`` in every SDFG
+NUM_THREADS_TYPE = dtypes.int64
 
 
 #: The types of the symbols in the code being printed, and those types as a cache key. An expression does not know the
