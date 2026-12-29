@@ -23,24 +23,22 @@ def _nodes_of_type(tree, node_type):
     return [node for node in tree.preorder_traversal() if isinstance(node, node_type)]
 
 
-def test_split_emits_one_call_with_two_targets():
+def test_split_creates_views():
 
     @dace.program
     def prog(a: dace.float64[8]):
         p, q = np.split(a, 2)
+        p[0] = 1
         return p + q
 
     tree = nextgen.parse_program(prog, np.zeros(8))
-    assert not _nodes_of_type(tree, tn.PythonCallbackNode)
-    calls = _nodes_of_type(tree, tn.ReplacementCallNode)
-    assert len(calls) == 1
-    assert calls[0].qualname == "numpy.split"
-    # One result container per output, the first in ``target`` and the rest in
-    # ``extra_targets``.
-    assert len(calls[0].targets) == 2
-    assert calls[0].extra_targets and calls[0].target not in calls[0].extra_targets
-    assert all(name in tree.containers for name in calls[0].targets)
-    assert all(tuple(tree.containers[name].shape) == (4,) for name in calls[0].targets)
+    assert not _nodes_of_type(tree, (tn.PythonCallbackNode, tn.ReplacementCallNode))
+    views = [node.target for node in _nodes_of_type(tree, tn.ViewNode)]
+    assert [tuple(tree.containers[name].shape) for name in views[-2:]] == [(4,), (4,)]
+
+    a = np.arange(8.0)
+    assert np.allclose(prog(a), [5, 6, 8, 10])
+    assert a[0] == 1
 
 
 def test_divmod_is_a_ufunc_call_with_two_targets():

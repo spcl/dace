@@ -189,8 +189,8 @@ class AccessInference:
         """
         Limits the bounds of a slice to ``0 <= start <= stop <= size``.
 
-        If they only depend on the size itself (``A[2:-2]`` or ``A[1:N - 1]``), the array is assumed to be large enough,
-        since the ranges of maps and the sizes of temporaries would be too complex to analyze otherwise.
+        If they only depend on the size itself (``A[2:-2]`` or ``A[1:N - 1]``) and on loops, the array is assumed to be
+        large enough, since the ranges of maps and the sizes of temporaries would be too complex to analyze otherwise.
         """
         assumed = {
             name
@@ -200,7 +200,12 @@ class AccessInference:
 
         def is_nonnegative(value: symbolic.SymbolicType) -> bool | None:
             sign = self.context.is_nonnegative(value, size)
-            return True if sign is None and assumed and assumed.issuperset(symbolic.symlist(value)) else sign
+            if sign is not None or not assumed:
+                return sign
+            lowest = self._lowest_value(value)
+            if lowest is None or not assumed.issuperset(symbolic.symlist(lowest)):
+                return None
+            return None if self.context.is_nonnegative(lowest, size) is False else True
 
         def clamped(bound: symbolic.SymbolicType) -> symbolic.SymbolicType:
             # ``pyindex`` expects an index that is not before the first element
@@ -218,6 +223,23 @@ class AccessInference:
         order = is_nonnegative(stop - start)  # Clamping does not change the order
         start, stop = clamped(start), clamped(stop)
         return start, start if order is False else stop if order else sympy.Max(start, stop)
+
+    def _lowest_value(self, value: symbolic.SymbolicType) -> symbolic.SymbolicType | None:
+        """
+        The lowest value of an expression in the loops and maps around it, or None if it is not a linear function of
+        their variables or a range is not known.
+        """
+        for name, (low, high) in reversed(self.context.active_symbols.items()):
+            variable = symbolic.symlist(value).get(name)
+            if variable is None:
+                continue
+            slope = sympy.expand(value).coeff(variable)
+            bound = low if slope.is_positive else high
+            rest = sympy.expand(value - slope * variable)
+            if not slope.is_number or bound is None or name in symbolic.symlist(rest):
+                return None
+            value = rest + slope * bound
+        return value
 
     def _forward_reversed_slices(self, node: ast.Name | ast.Subscript) -> ast.Name | ast.Subscript:
         """
