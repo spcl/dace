@@ -436,9 +436,6 @@ class ProgramContext(Observed):
         #: Facts about the names of the current function that hold on all of its paths.
         self.name_facts = NameFacts()
 
-        #: The arguments that are symbols and were NumPy scalars in the call
-        self.numpy_scalar_symbols: frozenset[str] = frozenset()
-
         #: Names in explicit tasklets, which may refer to constants that are added to the SDFG later on
         self.tasklet_names: set[str] = set()
 

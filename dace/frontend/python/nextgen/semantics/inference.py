@@ -45,10 +45,6 @@ DESCRIPTOR_PROPERTIES: dict[str, Any] = {
     "ndim": lambda descriptor: len(descriptor.shape) if isinstance(descriptor, data.Array) else None,
 }
 
-#: The types that Python numbers have in generated code
-_PYTHON_TYPES = (dtypes.bool_, dtypes.int64, dtypes.float64, dtypes.complex128)
-
-
 def _is_numpy_integer(dtype: Any) -> bool:
     """Whether a value is an integer type, as opposed to the value of a Python number."""
     return isinstance(dtype, dtypes.typeclass) and dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_
@@ -125,7 +121,8 @@ class InferenceService:
         inferred = self.infer(index)
         if inferred.kind not in ("symbolic", "constant"):
             return None
-        return self.context.is_nonnegative(inferred.value, extent)
+        value = int(inferred.value) if isinstance(inferred.value, bool) else inferred.value
+        return self.context.is_nonnegative(value, extent)
 
     def constant_int(self, node: ast.expr) -> int | None:
         """The value of an expression, if it is a compile-time integer, or None."""
@@ -563,21 +560,15 @@ class InferenceService:
 
     def is_python_number(self, expression: ast.expr) -> bool:
         """
-        Whether an expression is a scalar of the program that is a Python number. In contrast to NumPy scalars, they
-        adopt the type of other operands, and their operators have the rules of Python.
+        Whether an expression that is not a literal is a Python number, such as the variable of a loop or a size. In
+        contrast to NumPy scalars, they adopt the type of other operands, and their operators have the rules of Python.
+        Symbols of the program have the type of their declaration instead.
         """
         if isinstance(expression, ast.UnaryOp):
             return isinstance(expression.op, ast.Not) or self.is_python_number(expression.operand)
+        if isinstance(expression, ast.Subscript):
+            return isinstance(expression.value, ast.Attribute) and expression.value.attr == "shape"
         return isinstance(expression, ast.Name) and expression.id in self.context.python_number_names
-
-    def _is_python_symbol(self, operand: Inferred) -> bool:
-        """
-        Whether a symbolic value is a Python number: the size of an array, or the variable of a loop. Symbols of another
-        type have been declared by the program or contain a NumPy scalar.
-        """
-        names = symbolic.symlist(operand.value).keys()
-        is_python_type = self.dtype_of(operand) in _PYTHON_TYPES or names <= self.context.active_symbols.keys()
-        return is_python_type and self.context.numpy_scalar_symbols.isdisjoint(names)
 
     def binary_operand_values(
         self, node: ast.BinOp | ast.Compare, operands: list[Inferred] | None = None
@@ -602,10 +593,11 @@ class InferenceService:
                 values.append(operand.value)
             elif operand.kind == "symbolic":
                 value, dtype = symbolic_number(operand.value), self.dtype_of(operand)
-                if not self._is_python_symbol(operand):
+                if not self.is_python_number(expression):
                     values.append(dtype)
                 else:
-                    values.append(dtype.type(1).item() if value is None else dtype.type(value).item())
+                    representative = dtype.type(1).item()
+                    values.append(representative if value is None else type(representative)(value))
             else:
                 return None
         return values

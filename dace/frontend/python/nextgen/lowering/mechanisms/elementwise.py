@@ -519,7 +519,11 @@ def emit_elementwise(
         return
 
     # Array result
-    operands = [(connector, _staged_scalar(access, state)) for connector, access in operands]
+    arrays = {access.container for _, access in operands if not access.is_scalar_access}
+    operands = [
+        (connector, access if access.container in arrays else _staged_scalar(access, state))
+        for connector, access in operands
+    ]
     if wcr is None:
         operands = [(connector, overlap.read_before_write(access, target, state)) for connector, access in operands]
     ranges = {param: (0, size - 1, 1) for param, size in iterating}

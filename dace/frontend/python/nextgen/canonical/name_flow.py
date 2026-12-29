@@ -62,7 +62,7 @@ class Definition(NamedTuple):
     :param block: Identifies the block of statements that contains it, by the statements around it from the outside in.
     :param value: The value, or None if canonical code does not show it (e.g., the target of a loop, or a name that an
         opaque statement writes).
-    :param is_counter: Whether it is the target of a loop over a ``range``, which contains integers.
+    :param is_counter: Whether it is the target of a loop over a ``range`` or map, which contains integers.
     """
 
     block: tuple[int, ...]
@@ -145,7 +145,8 @@ def summarize_definitions(body: list[ast.stmt]) -> DefinitionSummary:
                 loops.add(id(statement))
                 record(name_flow(statement.iter), block)
                 # Has a new value in each iteration
-                record(name_flow(statement.target), inner, is_counter=cpa.is_range_iterator(statement.iter))
+                is_counter = cpa.is_range_iterator(statement.iter) or cpa.is_dace_map_iterator(statement.iter)
+                record(name_flow(statement.target), inner, is_counter=is_counter)
                 visit(statement.body, inner)
                 visit(statement.orelse, inner)
             elif isinstance(statement, cpa.NamedRegionStmt):

@@ -129,7 +129,6 @@ def build_schedule_tree(
         context.live_names = LiveNames(known_names, context.revision)
         numbers = {name: is_python_number(descriptor) for name, descriptor in types.items()}
         context.name_facts = name_facts(program.body, numbers)
-        context.numpy_scalar_symbols = frozenset(name for name in symbolic_arguments if not numbers[name])
         context.callback_callables.update(
             {name: interpreter_callable(function) for name, function in (callbacks or {}).items()}
         )
