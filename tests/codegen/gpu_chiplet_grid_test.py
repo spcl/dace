@@ -12,9 +12,6 @@ import dace
 from dace.codegen import common
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
 
-# Only the old GPU code generator distributes thread-blocks over chiplets
-pytestmark = pytest.mark.old_gpu_codegen_only
-
 N = 512
 M = 1024
 K = 8
@@ -83,6 +80,8 @@ def _generate(program, chiplets=None, allow_distribution=None):
     with dace.config.temporary_config():
         # Set explicitly, so that the test does not depend on the GPU of the machine it runs on
         dace.config.Config.set("compiler", "cuda", "backend", value="hip")
+        # Only the old GPU code generator distributes thread-blocks over chiplets
+        dace.config.Config.set("compiler", "cuda", "implementation", value="old")
         if chiplets is not None:
             dace.config.Config.set("compiler", "cuda", "chiplet_number", value=chiplets)
 
@@ -168,6 +167,7 @@ def test_detected_chiplet_number_is_written_back(monkeypatch):
 
     with dace.config.temporary_config():
         dace.config.Config.set("compiler", "cuda", "backend", value="hip")
+        dace.config.Config.set("compiler", "cuda", "implementation", value="old")
         common.get_gpu_backend.cache_clear()
         common.get_gpu_chiplet_count.cache_clear()
         try:

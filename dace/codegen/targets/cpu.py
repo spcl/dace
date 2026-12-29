@@ -1260,6 +1260,7 @@ class CPUCodeGen(TargetCodeGenerator):
                 not isinstance(dst_node, nodes.AccessNode) and not isinstance(dst_node, nodes.CodeNode)
             ):
                 continue
+
             # Skip array->code (will be handled as a tasklet input)
             if isinstance(node, nodes.AccessNode) and isinstance(v, nodes.CodeNode):
                 continue
@@ -1624,16 +1625,13 @@ class CPUCodeGen(TargetCodeGenerator):
         else:
             raise TypeError(f"Unknown variable type: {var_type}")
 
-        if desc.dtype == dtypes.gpuStream_t:
-            # Rebound per kernel launch
-            defined, allow_shadowing = DefinedType.GPUStream, True
-
         if defined is not None:
             self._dispatcher.defined_vars.add(
                 local_name,
                 defined,
                 memlet_type.dtype,
-                allow_shadowing=allow_shadowing,
+                # A launch may take its stream under the name of another launch around it
+                allow_shadowing=allow_shadowing or desc.dtype == dtypes.gpuStream_t,
                 read_only=memlet_type.read_only,
             )
 

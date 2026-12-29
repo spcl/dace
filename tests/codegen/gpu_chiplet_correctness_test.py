@@ -115,8 +115,6 @@ def test_cloudsc_tidy_branch_cpu():
     _assert_results(args, expected, "on the CPU")
 
 
-# Only the old GPU code generator distributes thread-blocks over chiplets
-@pytest.mark.old_gpu_codegen_only
 @pytest.mark.gpu
 def test_cloudsc_tidy_branch_gpu_chiplet_distribution():
     # The distribution is only of use on a multi-chiplet AMD GPU, but it is a pure remapping of
@@ -129,6 +127,8 @@ def test_cloudsc_tidy_branch_gpu_chiplet_distribution():
         args, expected = _setup()
 
         with dace.config.temporary_config():
+            # Only the old GPU code generator distributes thread-blocks over chiplets
+            dace.config.Config.set("compiler", "cuda", "implementation", value="old")
             dace.config.Config.set("compiler", "cuda", "chiplet_number", value=chiplets)
 
             sdfg = cloudsc_tidy_branch.to_sdfg(simplify=True)
