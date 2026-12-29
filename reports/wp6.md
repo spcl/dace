@@ -80,3 +80,29 @@ Minimum over 400 calls, in microseconds, under load:
 - `LimitedSizeDict(size_limit=size)` in `cached_program.py` ignores `frontend.cache_size` unless `size` is given, so the
   cache is not limited. Not changed; now that more values are in the key, this matters more.
 - An inlined callee is preprocessed twice. A value that only the second time folds is not in the key.
+
+## Probes
+
+Flipped to `ok` (their lines are removed from `expected_failures.txt`): `attribute_set_by_callee`,
+`folded_global_list_between_calls`, `global_function_rebound_between_calls`, `conditional_import_alias_reviewer`,
+`toplevel_frontend_f2_pandas_callback`, `toplevel_frontend_f3_local_import_value`,
+`toplevel_frontend_f7_rebound_array_attribute`, `architecture_f7_option_changed_between_calls`. No baseline-`ok` probe
+changed its status.
+
+Callback counts of baseline-`ok` probes that rose:
+
+- `conditional_import_alias` 1 -> 3: imports in branches are callbacks now (rule 4). It was only `ok` for its one input.
+- `returns_function_result_object` 3 -> 4: `Vec3(1, 2, 3).z` ran the constructor of the user's class while parsing.
+
+## Verification
+
+The last commit with frontend code is `e8b16bbc6`; later commits only change documentation and this report.
+
+- Full probe suite against the baseline on `e8b16bbc6`: 497 probes, 10 changed, 0 regressed. During this run, `folding.py`
+  had an additional check for data classes for less than a minute, which was then reverted. One or two probes may have run
+  with it.
+- 28 related files in `tests/python_frontend/nextgen`: 587 passed, 13 failed. Eight failures (`test_force_callbacks`, CMake
+  configuration) also occur at the baseline, five need `mpi4py`, which is not installed.
+- 17 related files in `tests/python_frontend`: 270 passed, 1 failed (needs `cupy`).
+- The two new test files: 78 passed (one commit earlier; only expected failures and the order of one import changed since).
+- Not run: the full `tests/python_frontend/nextgen` directory, `tests/numpy`, and parallel parsing with threads.
