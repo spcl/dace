@@ -7,7 +7,6 @@ from dace import config, data, dtypes
 from dace.codegen import exceptions as exc
 from dace.codegen.codeobject import CodeObject
 from dace.codegen.instrumentation import InstrumentationProvider
-from dace.codegen.python_arrays import prepare_python_arrays
 from dace.codegen.targets import framecode
 from dace.config import Config
 from dace.sdfg import SDFG, infer_types
@@ -260,8 +259,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # (``R**i * R**(K-i-1) -> R**(K-1)``), which the opaque ``ipow`` would freeze.
     RelaxIntegerPowers().apply_pass(sdfg, {})
 
-    python_arrays = prepare_python_arrays(sdfg)
-    frame = framecode.DaCeCodeGenerator(sdfg, python_arrays)
+    frame = framecode.DaCeCodeGenerator(sdfg)
 
     # Test for undefined symbols in SDFG arguments
     if "?" in frame.arglist.keys():

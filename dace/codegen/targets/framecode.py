@@ -4,7 +4,6 @@ import copy
 import pathlib
 import re
 import warnings
-from collections.abc import Collection
 from typing import Any
 
 import networkx as nx
@@ -22,6 +21,7 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes, utils
 from dace.sdfg import scope as sdscope
 from dace.sdfg.analysis import cfg as cfg_analysis
+from dace.sdfg.analysis.schedule_tree.frontend_nodes import EXCEPTION_FLAG
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -30,6 +30,7 @@ from dace.sdfg.state import (
     ControlFlowBlock,
     ControlFlowRegion,
     LoopRegion,
+    ReturnBlock,
     SymbolResolver,
 )
 from dace.sdfg.type_inference import infer_expr_type
@@ -76,13 +77,7 @@ class DaCeCodeGenerator:
     state machines, and uses a dispatcher to generate code for
     individual states based on the target."""
 
-    def __init__(self, sdfg: SDFG, python_arrays: Collection[tuple[SDFG, str]] = ()):
-        """
-        :param sdfg: The top-level SDFG to generate code for.
-        :param python_arrays: The SDFGs and names of the arrays whose memory belongs to Python (see
-                              :mod:`dace.codegen.python_arrays`).
-        """
-        self.python_arrays = python_arrays
+    def __init__(self, sdfg: SDFG):
         self._dispatcher = disp.TargetDispatcher(self)
         self._dispatcher.register_state_dispatcher(self)
         self._initcode = CodeIOStream()
@@ -327,8 +322,6 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
 
         if self._has_exceptions:
             self.statestruct.append("dace::ProgramException exception;")
-        if self.python_arrays:
-            self.statestruct.append("dace::PythonArrays python_arrays;")
 
         self.generate_fileheader(sdfg, global_stream, "frame")
 
@@ -389,15 +382,6 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
 DACE_EXPORTED const dace::ProgramException *__dace_get_exception({mangle_dace_state_struct_name(fname)} *__state)
 {{
     return &__state->exception;
-}}""",
-                sdfg,
-            )
-        if self.python_arrays:
-            callsite_stream.write(
-                f"""
-DACE_EXPORTED dace::PythonArrays *__dace_get_python_arrays({mangle_dace_state_struct_name(fname)} *__state)
-{{
-    return &__state->python_arrays;
 }}""",
                 sdfg,
             )
@@ -1340,6 +1324,25 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
     def state_may_raise(self, state: SDFGState) -> bool:
         """Whether a node of a state can end the program with an exception (see :meth:`may_raise`)."""
         return self._has_exceptions and any(self.may_raise(state.sdfg, node) for node in state.nodes())
+
+    def has_exit_after_exception(self, state: SDFGState, node: nodes.Node) -> bool:
+        """
+        Whether the control flow of the SDFG leaves it after an exception in a tasklet, so that no check is necessary: a
+        return block follows the state, or a condition that uses the ``EXCEPTION_FLAG`` that the tasklet writes.
+        """
+        if not isinstance(node, nodes.Tasklet) or state.entry_node(node) is not None:
+            return False
+        if any(edge.data.data == EXCEPTION_FLAG for edge in state.out_edges(node)):
+            return True
+        successors = state.parent_graph.successors(state)
+        return len(successors) == 1 and isinstance(successors[0], ReturnBlock)
+
+    def needs_exit_after_exception(self, state: SDFGState) -> bool:
+        """Whether a node of a state can raise an exception after which the SDFG itself does not end the program."""
+        return self._has_exceptions and any(
+            self.may_raise(state.sdfg, node) and not self.has_exit_after_exception(state, node)
+            for node in state.nodes()
+        )
 
     def scope_may_raise(self, state: SDFGState, entry: nodes.EntryNode) -> bool:
         """Whether a node in a scope can end the program with an exception (see :meth:`may_raise`)."""

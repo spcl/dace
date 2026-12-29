@@ -297,7 +297,7 @@ def control_flow_region_to_code(
             else:
                 # Dispatch empty state in any case in order to register that the state was dispatched.
                 expr += dispatch_state(node)
-            if codegen.state_may_raise(node):
+            if codegen.needs_exit_after_exception(node):
                 expr += f"if ({EXCEPTION_OCCURRED}) {{\n"
                 expr += deallocation_on_jump(node, codegen)
                 expr += f"goto __state_exit_{node.sdfg.cfg_id};\n}}\n"

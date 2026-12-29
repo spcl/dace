@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Python checks whether the result of a callback has its declared type. A value that does not fit is an error, instead of
-an undefined value in the program.
+Python checks whether the result of a callback has its declared type, if this is a DaCe type. A value that does not fit is
+an error, instead of an undefined value in the program. Other hints, such as ``int``, do not change the value.
 """
 
 import numpy as np
@@ -19,17 +19,17 @@ def in_python(function):
 
 
 @in_python
-def as_int() -> int:
+def as_int() -> dace.int64:
     return VALUE[0]
 
 
 @in_python
-def as_float() -> float:
+def as_float() -> dace.float64:
     return VALUE[0]
 
 
 @in_python
-def as_bool() -> bool:
+def as_bool() -> dace.bool_:
     return VALUE[0]
 
 
@@ -115,6 +115,33 @@ def test_array():
         with pytest.raises(TypeError, match="declares the type of the result as"):
             program_array(A)
         assert np.array_equal(A, [7, 7, 7])
+
+
+@in_python
+def hinted_as_int(x) -> int:
+    return x / 2
+
+
+def test_python_hints_are_ignored():
+    @dace.program
+    def return_hint(a: dace.float64):
+        y = hinted_as_int(a)
+        return y + 0.0
+
+    @dace.program
+    def annotation(a: dace.float64):
+        y: int = hinted_as_int(a)
+        return y + 0.0
+
+    @dace.program
+    def declaration(a: dace.float64):
+        y: int
+        y = hinted_as_int(a)
+        return y + 0.0
+
+    for program in (return_hint, annotation, declaration):
+        assert program(5.0) == program.f(5.0) == 2.5
+        assert program(6.0) == program.f(6.0) == 3.0
 
 
 def test_array_of_objects():

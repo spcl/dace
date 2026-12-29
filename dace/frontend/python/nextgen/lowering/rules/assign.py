@@ -44,6 +44,7 @@ from dace.frontend.python.nextgen.semantics import structures as structure_suppo
 from dace.frontend.python.nextgen.semantics.context import Binding
 from dace.frontend.python.nextgen.semantics.inferred import Inferred, is_none_literal
 from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
+from dace.frontend.python.nextgen.semantics.type_hints import is_declaration
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -714,17 +715,32 @@ def _lower_reference_set(
 def apply_annotation_hint(target_name: str, statement: ast.stmt, state: LoweringState) -> None:
     """
     Registers the target of an annotated assignment with its declared type, if the name does not refer to a container.
+    Hints that are not DaCe types, such as ``int``, do not apply to values that only Python can compute.
     """
-    descriptor = annotation_descriptor(getattr(statement, "annotation", None), state)
+    annotation = getattr(statement, "annotation", None)
+    descriptor = annotation_descriptor(annotation, state)
     if descriptor is None:
         return
     binding = state.context.resolve(target_name)
     if binding is not None and binding.kind == "container":
         return
+    is_hint = annotation_descriptor(annotation, state, declarations_only=True) is None
+    if is_hint and isinstance(statement, ast.Assign) and _is_python_value(statement.value, state):
+        return
     if isinstance(statement, ast.Assign):
         _warn_about_conversion(target_name, descriptor, statement, state)
     container = state.context.add_container(target_name, descriptor)
     state.context.bind(target_name, container, declared=True)
+    if is_hint and isinstance(statement, ast.AnnAssign):
+        state.context.unassigned_hints.add(container)
+
+
+def _is_python_value(value: ast.expr, state: LoweringState) -> bool:
+    """Whether the type of a value is only known to the interpreter, such as the result of a callback."""
+    try:
+        return isinstance(state.inference.dtype_of(state.inference.infer(value)), dtypes.pyobject)
+    except UnsupportedFeatureError:
+        return True
 
 
 def _warn_about_conversion(name: str, declared: data.Data, statement: ast.Assign, state: LoweringState) -> None:
@@ -744,8 +760,16 @@ def _warn_about_conversion(name: str, declared: data.Data, statement: ast.Assign
         )
 
 
-def annotation_descriptor(annotation: ast.expr | None, state: LoweringState) -> data.Data | None:
-    """Returns the data descriptor that a type annotation declares, or None if it does not declare one."""
+def annotation_descriptor(
+    annotation: ast.expr | None, state: LoweringState, declarations_only: bool = False
+) -> data.Data | None:
+    """
+    Returns the data descriptor that a type annotation declares, or None if it does not declare one.
+
+    :param annotation: The annotation, if any.
+    :param state: The active lowering state.
+    :param declarations_only: If True, ignores hints that are not DaCe types, such as ``int``.
+    """
     if annotation is None:
         return None
     if isinstance(annotation, ast.Constant):
@@ -755,6 +779,8 @@ def annotation_descriptor(annotation: ast.expr | None, state: LoweringState) -> 
             value = astutils.evalnode(annotation, _annotation_environment(state))
         except Exception:
             return None
+    if declarations_only and not is_declaration(value):
+        return None
     try:
         descriptor = data.create_datadescriptor(value)
     except Exception:
@@ -786,6 +812,7 @@ def prepare_name_target(
 
     # A declared type takes precedence over the types of assigned values: ``total: float32 = 0`` is not an integer
     if binding is not None and binding.kind == "container" and binding.declared:
+        state.context.unassigned_hints.discard(binding.container)
         declared = state.context.containers[binding.container]
         if _writable_as(declared, result_descriptor):
             return DataAccess.whole(binding.container, declared)

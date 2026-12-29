@@ -77,9 +77,13 @@ A function that does not modify its arguments can be marked with ``@dace.readonl
 around the callback. Without this decorator, only built-in functions, functions of ``math``, and most functions of NumPy
 are known not to modify their arguments.
 
-A function can keep the arrays that it receives. They share the memory of the program, which stays valid as long as Python
-uses the arrays. If a function raises an exception, the program ends at this point. If its result does not have the type
-of the annotation or return type hint, the program raises a ``TypeError``.
+The arrays that a function receives share the memory of the program. A function must not use local arrays of the program
+after the program returned, and has to copy them instead. If a function raises an exception, the program ends at this
+point.
+
+A DaCe type in an annotation or return type hint, such as ``dace.float64``, declares the type of a result. If the result
+does not have this type, the program raises a ``TypeError``. Other hints, such as ``int``, are ignored as in Python, so
+that the result is a Python object.
 
 To ensure that a program never uses the Python interpreter, create it with ``no_callbacks=True``. Everything that would
 become a callback then raises a ``CallbackNotAllowedError`` during parsing, which lists the code and the reasons:

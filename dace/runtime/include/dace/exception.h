@@ -60,4 +60,7 @@ namespace dace {
 
 }  // namespace dace
 
+/// Whether the program must end because of an exception, for the code of tasklets
+#define __dace_exception_occurred() (__state->exception.occurred())
+
 #endif  // __DACE_EXCEPTION_H

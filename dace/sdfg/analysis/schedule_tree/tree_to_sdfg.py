@@ -15,6 +15,7 @@ import sympy
 
 from dace import data, dtypes, subsets, symbolic, utils
 from dace.memlet import Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import memlet_utils as mmu
 from dace.sdfg import nodes, propagation
 from dace.sdfg import utils as sdutil
@@ -566,6 +567,21 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         cf_region.add_node(block, ensure_unique_name=True, reset_cfg_list=False)
         _insert_and_split_assignments(self._current_state, block, assignments=self._pending_interstate_assignments())
         self._current_state = _insert_and_split_assignments(block, label=f"after_{block.label}")
+
+    def _insert_exit_after_exception(self, sdfg: SDFG) -> None:
+        """
+        Leaves the SDFG after the current state, which writes ``EXCEPTION_FLAG``, if an exception occurred.
+
+        :param sdfg: The SDFG that is currently being built.
+        """
+        before_state = self._current_state
+        block = ConditionalBlock(f"if_exception_{next(self._label_numbers)}")
+        before_state.parent_graph.add_node(block, reset_cfg_list=False)
+        _insert_and_split_assignments(before_state, block, assignments=self._pending_interstate_assignments())
+        body = ControlFlowRegion("exception", sdfg=sdfg)
+        block.add_branch(CodeBlock(frontend_nodes.EXCEPTION_FLAG), body, reset_cfg_list=False)
+        body.add_node(ReturnBlock(f"return_{next(self._label_numbers)}"), is_start_block=True)
+        self._current_state = _insert_and_split_assignments(block, label=f"after_exception_{next(self._label_numbers)}")
 
     def visit_BreakNode(self, node: tn.BreakNode, sdfg: SDFG) -> None:
         self._insert_exit_block(BreakBlock(f"break_{next(self._label_numbers)}"))

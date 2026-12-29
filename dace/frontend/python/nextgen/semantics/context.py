@@ -392,6 +392,9 @@ class ProgramContext:
         #: :func:`~dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays.connect_accessed_arrays`)
         self.callback_accesses: list[tuple[Any, list[tuple[Any, ...] | None]]] = []
 
+        #: Containers of names that were only declared with a hint that is not a DaCe type (``x: int``)
+        self.unassigned_hints: set[str] = set()
+
         self.escaped_containers: set[str] = set()  #: See :meth:`record_escape`
 
         self._name_counter = 0

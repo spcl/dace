@@ -242,15 +242,6 @@ class ProgramException(ctypes.Structure):
     ARGUMENT_BYTES = 16
 
 
-class PythonArrays(ctypes.Structure):
-    """Functions that allocate memory for a program, with the layout of ``dace::PythonArrays`` (``python_arrays.h``)."""
-
-    _fields_ = [
-        ("allocate", ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_uint64)),
-        ("release", ctypes.CFUNCTYPE(None, ctypes.c_void_p)),
-    ]
-
-
 class _CallbackErrors(list):
     """
     The exceptions that callbacks raised during a call, after which no other callbacks run. This is also the case after
@@ -333,11 +324,6 @@ class CompiledSDFG:
             "__dace_get_exception", restype=ctypes.POINTER(ProgramException)
         )
 
-        # Only programs with arrays that a Python function can keep export this function
-        self._get_python_arrays = self.get_exported_function(
-            "__dace_get_python_arrays", restype=ctypes.POINTER(PythonArrays)
-        )
-
         # Cache SDFG return values
         self._return_syms: dict[str, Any] = None
         # Contains the shape of the array or the name if the return array is passed as argument.
@@ -347,10 +333,7 @@ class CompiledSDFG:
         self._return_arrays: list[np.ndarray] = []
         self._callback_retval_references: list[Any] = []  # Avoids garbage-collecting callback return values
         self._callback_errors = _CallbackErrors()  # Raised by callbacks during the current call
-        self._argument_to_pyobject = dtypes.MemoryOwners()  # Maps ctypes arguments back to original Python objects
-        allocate, release = self._argument_to_pyobject.allocate, self._argument_to_pyobject.release
-        # Must exist as long as the program can call these functions
-        self._python_arrays = PythonArrays(*(t(f) for (_, t), f in zip(PythonArrays._fields_, (allocate, release))))
+        self._argument_to_pyobject: dict[Any, Any] = {}  # Maps ctypes arguments back to original Python objects
 
         # If there are return values, the following is set to ``True`` only if it is a single value. Note that
         #  ``False`` either means that a tuple is returned or there are no return values.
@@ -543,8 +526,6 @@ class CompiledSDFG:
             self._initialized = True
             if self._get_exception is not None:
                 self._callback_errors.program_exception = self._get_exception(self._libhandle).contents
-            if self._get_python_arrays is not None:
-                self._get_python_arrays(self._libhandle)[0] = self._python_arrays
 
     def initialize(self, *args, **kwargs):
         """

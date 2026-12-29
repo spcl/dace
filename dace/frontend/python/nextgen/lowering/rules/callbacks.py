@@ -115,7 +115,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
 
     for name in sorted(flow.bound):
         binding = state.context.resolve(name)
-        if binding is None or binding.kind != "container":
+        if binding is None or binding.kind != "container" or binding.container in state.context.unassigned_hints:
             _add_result(name, statement, state)
         names[name] = state.context.container_of(name)
 
@@ -450,7 +450,8 @@ class _CallbackInputs:
 def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState) -> data.Data | None:
     """
     Returns the descriptor that the program declares for a result of the statement, or None. It can be declared by an
-    annotation (``a: dace.float64[20] = f(b)``) or by the return type hint of the called function.
+    annotation (``a: dace.float64[20] = f(b)``) or by the return type hint of the called function. Only DaCe types are
+    declarations, as Python ignores hints such as ``int``.
     """
     from dace.frontend.python.nextgen.lowering.rules.assign import annotation_descriptor
 
@@ -463,7 +464,7 @@ def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState)
                 and node.targets[0].id == name
             ):
                 continue
-            descriptor = annotation_descriptor(getattr(node, "annotation", None), state)
+            descriptor = annotation_descriptor(getattr(node, "annotation", None), state, declarations_only=True)
             if descriptor is not None:
                 return descriptor
             descriptor = _return_hint_descriptor(node.value, state)
@@ -561,7 +562,7 @@ def _report_callback(statement: OpaqueStmt, state: LoweringState) -> None:
     elif statement.reason.startswith("[pyobject-propagation]"):
         advice = (
             "To compile it, declare the type of the object, for example with an annotation (a: dace.float64[20] = f(b)) "
-            "or a return type hint of the function that creates it."
+            "or a DaCe type as the return type hint of the function that creates it."
         )
     elif statement.reason.startswith("[rebound-value]"):
         subject = "for a value that a called function may have assigned"

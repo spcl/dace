@@ -655,8 +655,6 @@ class CPUCodeGen(TargetCodeGenerator):
             if _use_aligned_operator_new(nodedesc):
                 align_value = 64 if nodedesc.alignment == 0 else nodedesc.alignment
                 allocation = f"dace::aligned_new_array<{nodedesc.dtype.ctype}>({cpp.sym2cpp(arrsize)}, {align_value})"
-            if (sdfg, node.data) in self._frame.python_arrays:
-                allocation = f"__state->python_arrays.allocate<{nodedesc.dtype.ctype}>({cpp.sym2cpp(arrsize)})"
             allocation_stream.write(f"{alloc_name} = {allocation};\n", cfg, state_id, node)
             define_var(name, DefinedType.Pointer, ctypedef)
 
@@ -766,9 +764,7 @@ class CPUCodeGen(TargetCodeGenerator):
             nodedesc.storage == dtypes.StorageType.Register
             and not register_array_on_stack(sdfg, nodedesc, arrsize, nodedesc.lifetime, declared)
         ):
-            if (sdfg, node.data) in self._frame.python_arrays:
-                callsite_stream.write(f"__state->python_arrays.release({alloc_name});\n", cfg, state_id, node)
-            elif isinstance(nodedesc, data.Array):
+            if isinstance(nodedesc, data.Array):
                 if _use_aligned_operator_new(nodedesc):
                     align_value = 64 if nodedesc.alignment == 0 else nodedesc.alignment
                     callsite_stream.write(
@@ -1827,6 +1823,8 @@ class CPUCodeGen(TargetCodeGenerator):
         # Process outgoing memlets. If a callback raises an exception, it has no results
         outputs = {edge.data.data for edge in state_dfg.out_edges(node)} - {None, "__pystate"}
         may_raise = bool(outputs) and self._frame.may_raise(sdfg, node)
+        if may_raise and self._frame.has_exit_after_exception(state_dfg, node):
+            may_raise = False  # The SDFG does not use the results
         if may_raise:
             inner_stream.write(f"if (!{EXCEPTION_OCCURRED}) {{", cfg, state_id, node)
         codegen.process_out_memlets(
