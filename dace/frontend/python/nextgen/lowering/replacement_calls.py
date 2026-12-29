@@ -12,12 +12,14 @@ are views of an argument (``numpy.reshape``) become views in the schedule tree i
 import ast
 import copy
 import dataclasses
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 
 import numpy
 
 from dace import data, dtypes, subsets
 from dace.frontend.common import op_repository as oprepo
+from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.lowering.access import DataAccess, nondegenerate_shape, resolve_access, translate
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
@@ -459,6 +461,36 @@ def target_access(
     if access is None:
         raise state.context.unsupported("Unsupported call assignment target", statement, "assign-target")
     return access
+
+
+@contextmanager
+def assigned_target(
+    target: ast.expr, value: ast.expr, inferred: Inferred, statement: ast.stmt, state: LoweringState
+) -> Iterator[tuple[DataAccess, ast.expr]]:
+    """
+    Prepares the target of an assignment whose value is lowered afterwards. If the target is a name that gets another
+    container, the value may still read what the name referred to before (``x = x + 0.5`` with an integer x, or
+    ``n = max(n, y)`` with ``n = len(x)``).
+
+    :return: The access that writes the target, and the value, in which another name replaces the target.
+    """
+    context, name = state.context, target.id if isinstance(target, ast.Name) else None
+    previous, previous_name = context.resolve(name) if name is not None else None, None
+    access = target_access(target, inferred, statement, state)
+    if (
+        previous is not None
+        and (previous.kind != "container" or previous.container != access.container)
+        and any(isinstance(node, ast.Name) and node.id == name for node in ast.walk(value))
+    ):
+        previous_name = context.fresh_name(f"__previous_{name}")
+        context.bindings[previous_name] = previous
+        for values in (context.static_values, context.constant_values):
+            if name in values:
+                values[previous_name] = values[name]
+        value = astutils.ASTFindReplace({name: ast.Name(previous_name)}).visit(astutils.copy_tree(value))
+    yield access, value
+    if previous_name is not None:  # Only this statement uses the name, so it must not count as another one of the array
+        context.bindings.pop(previous_name, None)
 
 
 def _fills(descriptor: data.Data | None, subset: subsets.Range) -> bool:

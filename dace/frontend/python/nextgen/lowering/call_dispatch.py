@@ -241,28 +241,29 @@ def _lower_registry_call(
         return False  # Assigns ``None``
     out_access = _out_keyword_access(call, state) if target is None and inferred.is_data else None
 
+    assigned = replacement_calls.assigned_target
     # Operations on scalars that also have to work in dataflow scopes, where replacements cannot be used
     if target is not None and not call.keywords:
         if qualname == "abs" and len(call.args) == 1:
-            target_access = replacement_calls.target_access(target, inferred, statement, state)
-            elementwise.emit_ufunc(target_access, "absolute", call.args, statement, state)
+            with assigned(target, call, inferred, statement, state) as (target_access, call):
+                elementwise.emit_ufunc(target_access, "absolute", call.args, statement, state)
             return True
         if qualname in ("min", "max") and len(call.args) > 1:
-            target_access = replacement_calls.target_access(target, inferred, statement, state)
-            elementwise.emit_computation(target_access, _nested_extremum(qualname, call), statement, state)
+            with assigned(target, call, inferred, statement, state) as (target_access, call):
+                elementwise.emit_computation(target_access, _nested_extremum(qualname, call), statement, state)
             return True
 
         # Modulo functions with explicit semantics are operators in tasklet code
         if qualname in symbolic.MODULO_FUNCTIONS and len(call.args) == 2:
-            target_access = replacement_calls.target_access(target, inferred, statement, state)
-            elementwise.emit_computation(target_access, call, statement, state)
+            with assigned(target, call, inferred, statement, state) as (target_access, call):
+                elementwise.emit_computation(target_access, call, statement, state)
             return True
 
         if len(call.args) == 1 and state.emitter.in_dataflow_scope:
             cast_dtype = _converter_dtype(qualname)
             if cast_dtype is not None:
-                target_access = replacement_calls.target_access(target, inferred, statement, state)
-                elementwise.emit_cast(target_access, cast_dtype, call.args[0], statement, state)
+                with assigned(target, call, inferred, statement, state) as (target_access, call):
+                    elementwise.emit_cast(target_access, cast_dtype, call.args[0], statement, state)
                 return True
 
     # Universal functions are operations on each element, unless they are called through a method
@@ -277,8 +278,8 @@ def _lower_registry_call(
             and (target is not None or out_access is not None)
         ):
             # Arguments after the first ``nin`` are outputs
-            target_access = out_access or replacement_calls.target_access(target, inferred, statement, state)
-            elementwise.emit_ufunc(target_access, ufunc.__name__, call.args[: ufunc.nin], statement, state)
+            with assigned(out_access or target, call, inferred, statement, state) as (target_access, call):
+                elementwise.emit_ufunc(target_access, ufunc.__name__, call.args[: ufunc.nin], statement, state)
             return True
 
     if target is not None and qualname in creation.CREATION_CALLS:
@@ -288,8 +289,8 @@ def _lower_registry_call(
             for keyword in call.keywords
         ):
             return False
-        target_access = replacement_calls.target_access(target, inferred, statement, state)
-        creation.lower_creation(qualname, target_access, call, statement, state)
+        with assigned(target, call, inferred, statement, state) as (target_access, call):
+            creation.lower_creation(qualname, target_access, call, statement, state)
         return True
 
     if streams.lower_stream_push(call, statement, state):
