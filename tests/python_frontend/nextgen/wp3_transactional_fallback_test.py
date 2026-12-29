@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering import registry
@@ -341,20 +342,35 @@ def test_error_in_opaque_statement_is_not_repeated(monkeypatch):
 # Errors after lowering
 
 
+def fails_late(array):
+    return np.add.accumulate(array)
+
+
+@oprepo.replaces(f"{__name__}.fails_late")
+def _invalid_replacement(pv, sdfg, state, array):
+    """Creates a map without parameters, which is not valid."""
+    result, _ = sdfg.add_temp_transient_like(sdfg.arrays[array])
+    entry, exit_node = state.add_map("without_parameters", {})
+    tasklet = state.add_tasklet("copy", {"a"}, {"b"}, "b = a")
+    state.add_memlet_path(state.add_read(array), entry, tasklet, dst_conn="a", memlet=dace.Memlet(f"{array}[0]"))
+    state.add_memlet_path(tasklet, exit_node, state.add_write(result), src_conn="b", memlet=dace.Memlet(f"{result}[0]"))
+    return result
+
+
 def _accumulate(A: dace.float64[10]):
     B = A + 1
-    E = np.add.accumulate(B)
+    E = fails_late(B)
     return E * 2
 
 
 def test_late_failure_creates_callback():
     callbacks = _compare(_accumulate, np.arange(10.0), strict=False)
-    assert len(callbacks) == 1 and "[code-generation]" in callbacks[0] and "accumulate" in callbacks[0]
+    assert len(callbacks) == 1 and "[code-generation]" in callbacks[0] and "fails_late" in callbacks[0]
 
 
 def test_late_failure_in_return():
     def program(B: dace.float64[4, 4]):
-        return np.add.accumulate(B[0])
+        return fails_late(B[0])
 
     assert _compare(program, np.arange(16.0).reshape(4, 4), strict=False)
 
