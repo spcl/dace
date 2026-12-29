@@ -150,6 +150,10 @@ def _get_locals_and_globals(f):
     return result
 
 
+class InconsistentSymbolsError(pycommon.DaceUsageError, ValueError):
+    """Raised if the shapes of arguments do not match the symbols in the type hints of the program."""
+
+
 def infer_symbols_from_datadescriptor(
     sdfg: SDFG, args: dict[str, Any], exclude: set[str] | None = None
 ) -> dict[str, Any]:
@@ -164,6 +168,7 @@ def infer_symbols_from_datadescriptor(
     :return: A dictionary mapping from symbol names that are not in ``args``
              to their inferred values.
     :raise ValueError: If symbol values are ambiguous.
+    :raise InconsistentSymbolsError: If the shapes of the arguments give one symbol different values.
     """
     exclude = exclude or set()
     exclude = {symbolic.symbol(s) for s in exclude}
@@ -219,7 +224,7 @@ def infer_symbols_from_datadescriptor(
     if len(results) > 1:
         raise ValueError(f"Ambiguous values for symbols in inference. Options: {str(results)}")
     if len(results) == 0:
-        raise ValueError("Cannot infer values for symbols in inference.")
+        raise InconsistentSymbolsError(None, None, "Cannot infer values for symbols in inference.")
 
     result = results[0]
     if not result:
@@ -769,6 +774,8 @@ class DaceProgram(pycommon.SDFGConvertible):
         If the program cannot be compiled, the Python interpreter runs the original function, with a warning. The
         configuration entry ``frontend.strict_fallback`` raises the error instead. A program that calls itself also
         continues in the interpreter.
+
+        :raises DaceUsageError: If the program uses a construct of DaCe in the wrong way, regardless of the configuration.
         """
         attempt = _Attempt()
         if not self._can_run_in_python(args, kwargs):
@@ -782,6 +789,8 @@ class DaceProgram(pycommon.SDFGConvertible):
         if failure_key is None or failure_key not in self._failures:
             try:
                 return self._call_compiled(args, dict(kwargs), attempt)
+            except pycommon.DaceUsageError:
+                raise  # The user has to correct the program
             except Exception as reason:
                 if not attempt.is_repeatable:
                     raise

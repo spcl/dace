@@ -23,6 +23,7 @@ import numpy
 from dace import dtypes
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, iterators
+from dace.frontend.python.common import DaceUsageError
 from dace.frontend.python.nextgen import provenance
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.cpa import (
@@ -142,10 +143,16 @@ class RecognizeExplicitDataflow(_BodyTransformer):
       of a tasklet, and ``@dace.consumescope(...)`` functions with an ordinary body.
     - ``with dace.named("label"):`` becomes a :class:`NamedRegionStmt` with an ordinary body.
 
-    Malformed forms are left for :class:`MarkOpaque`.
+    :raises DaceUsageError: If the decorators of maps and consume scopes are malformed, or a statement leaves a map or
+        consume scope.
     """
 
     name = "recognize-explicit-dataflow"
+
+    def apply(self, tree: ast.FunctionDef, context) -> ast.FunctionDef:
+        result = super().apply(tree, context)
+        cpa.check_scope_exits(result.body, context.global_vars)
+        return result
 
     def transform_statement(self, statement: ast.stmt) -> ast.stmt | list[ast.stmt] | None:
         if isinstance(statement, CANONICAL_LEAVES):
@@ -242,8 +249,7 @@ class RecognizeExplicitDataflow(_BodyTransformer):
         """Turns a ``@dace.map`` function into a loop over ``dace.map`` with a tasklet as its body."""
         extraction = self._extract_map_ranges(function, decorator)
         if extraction is None:
-            # Malformed map: leave it for MarkOpaque
-            return function
+            raise _malformed_scope(function, "dace.map")
         parameter_names, dimension_slices = extraction
         tasklet = ExplicitTasklet(label=function.name, statements=function.body, location=function)
         return self._build_map_for_loop(function, parameter_names, dimension_slices, [tasklet])
@@ -252,8 +258,7 @@ class RecognizeExplicitDataflow(_BodyTransformer):
         """Turns a ``@dace.mapscope`` function into a loop over ``dace.map`` with the same body."""
         extraction = self._extract_map_ranges(function, decorator)
         if extraction is None:
-            # Malformed map scope: leave it for MarkOpaque
-            return function
+            raise _malformed_scope(function, "dace.mapscope")
         parameter_names, dimension_slices = extraction
         body = self._transform_body(function.body)
         return self._build_map_for_loop(function, parameter_names, dimension_slices, body)
@@ -265,7 +270,12 @@ class RecognizeExplicitDataflow(_BodyTransformer):
         parameters.
         """
         if not isinstance(decorator, ast.Call) or len(decorator.args) < 2 or len(function.args.args) != 2:
-            return function
+            raise DaceUsageError(
+                None,
+                function,
+                f'The consume function "{function.name}" requires two parameters (the element and the index of the '
+                "processing element), and a decorator with a stream and the number of processing elements",
+            )
         element, pe_index = (argument.arg for argument in function.args.args)
         original = astutils.copy_tree(function)
         body = self._transform_body(function.body) if scope_body else function.body
@@ -282,6 +292,15 @@ class RecognizeExplicitDataflow(_BodyTransformer):
             location=function,
             original=original,
         )
+
+
+def _malformed_scope(function: ast.FunctionDef, construct: str) -> DaceUsageError:
+    return DaceUsageError(
+        None,
+        function,
+        f'The ranges of the {construct} function "{function.name}" do not match its parameters. Give one range for each '
+        "parameter, either as its annotation (i: _[0:N]) or in the decorator",
+    )
 
 
 def _refers_to(node: ast.expr, qualified_name: str, global_vars: dict) -> bool:

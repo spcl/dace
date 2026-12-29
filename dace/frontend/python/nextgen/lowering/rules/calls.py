@@ -24,8 +24,8 @@ from dace.config import Config
 from dace.frontend.python import astutils, parse_session, preprocessing
 from dace.frontend.python.call_analysis import static_attribute
 from dace.frontend.python.common import (
-    CallbackNotAllowedError,
     DaceSyntaxError,
+    DaceUsageError,
     SDFGConvertible,
     closure_array_identities,
     closure_constant_descriptor,
@@ -190,6 +190,8 @@ def _inline_nested_call(
         (callee_body, parameter_bindings, callee_globals, argument_labels, pending_views, pending_symbols) = (
             _prepare_callee(call, callee, state)
         )
+    except DaceUsageError:
+        raise
     except Exception as reason:  # For example, a callee that cannot be parsed, or an unsupported argument
         fallback.fallback_to_callback(
             statement,
@@ -231,6 +233,8 @@ def _inline_nested_call(
             statement,
             state,
         )
+    except DaceUsageError:
+        raise
     except Exception as reason:
         if not _can_call_in_python(callee, reason, state):
             raise
@@ -257,7 +261,7 @@ def _can_call_in_python(callee: Any, reason: Exception, state: LoweringState) ->
     """
     from dace.frontend.python.parser import is_fallback_strict  # Avoid import loop
 
-    if isinstance(reason, (CallbackNotAllowedError, CallerVisibleError)) or state.context.no_callbacks is not None or callee.no_callbacks:
+    if isinstance(reason, CallerVisibleError) or state.context.no_callbacks is not None or callee.no_callbacks:
         return False
     if isinstance(reason, RuntimeSizeError) and reason.symbolic_arguments:
         return False  # The frontend converts the program again
@@ -428,7 +432,7 @@ def _check_argument_sizes(call: ast.Call, callee: Any, state: LoweringState) -> 
     """
     Checks that no array argument has fewer elements than the callee declares. Other differences in shape are allowed.
 
-    :raises DaceSyntaxError: If an argument is too small.
+    :raises DaceUsageError: If an argument is too small.
     """
     for parameter, argument in [*zip(callee.argnames, call.args), *((node.arg, node.value) for node in call.keywords)]:
         declared = _declared_parameter_descriptor(callee, parameter)
@@ -438,7 +442,7 @@ def _check_argument_sizes(call: ast.Call, callee: Any, state: LoweringState) -> 
         declared_size, given_size = prod(declared.shape), prod(given.shape)
         # Symbols of the callee are defined by the argument
         if not symbolic.issymbolic(declared_size) and (declared_size > given_size) == True:
-            raise DaceSyntaxError(
+            raise DaceUsageError(
                 None,
                 call,
                 f'Argument "{parameter}" in call to "{callee.name}" is declared with {declared_size} elements '

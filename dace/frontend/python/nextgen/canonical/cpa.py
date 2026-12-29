@@ -52,6 +52,7 @@ from collections.abc import Iterable
 from typing import Any, NamedTuple
 
 from dace.frontend.python import astutils
+from dace.frontend.python.common import DaceUsageError
 from dace.frontend.python.nextgen.common import CanonicalViolationError
 
 
@@ -461,6 +462,65 @@ def is_iterable(node: ast.AST, global_vars: dict[str, Any] | None = None) -> boo
     return all(is_iterable(argument, global_vars) for argument in node.args) and all(
         keyword.arg is not None and is_atom(keyword.value) for keyword in node.keywords
     )
+
+
+def scope_exit_error(node: ast.stmt, construct: str = "dace.map") -> DaceUsageError:
+    """
+    Creates the error for a statement that leaves a map or consume scope, whose iterations are independent.
+
+    :param node: A ``return``, ``break`` or ``continue`` statement.
+    :param construct: The name of the scope in the program.
+    """
+    if isinstance(node, ast.Return):
+        name = "A map" if construct == "dace.map" else "A consume scope"
+        return DaceUsageError(None, node, f"{name} cannot be left with a return statement. Use a loop instead")
+    keyword = "break" if isinstance(node, ast.Break) else "continue"
+    return DaceUsageError(
+        None,
+        node,
+        f'"{keyword}" is not allowed inside a {construct} scope: its iterations are '
+        f"independent and may run in parallel, so there is no sequential order to {keyword} out of. "
+        'Use a sequential "for" loop, or guard the body with an "if" instead.',
+    )
+
+
+def check_scope_exits(body: Iterable[ast.stmt], global_vars: dict[str, Any]) -> None:
+    """
+    Checks that no statement leaves a map or consume scope. This must run before statements become opaque, as Python would
+    run the scope as an ordinary loop.
+
+    :param body: The statements of a program, in which explicit dataflow was recognized.
+    :param global_vars: The global variables of the program.
+    :raises DaceUsageError: If there is such a statement.
+    """
+
+    def check(node: ast.AST, scope: str | None, loop_scope: str | None) -> None:
+        """
+        :param scope: The innermost map or consume scope around the node.
+        :param loop_scope: The same scope if there is no loop between it and the node.
+        """
+        if scope is not None and isinstance(node, ast.Return):
+            raise scope_exit_error(node, scope)
+        if loop_scope is not None and isinstance(node, (ast.Break, ast.Continue)):
+            raise scope_exit_error(node, loop_scope)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            return
+        if isinstance(node, ExplicitConsume) and node.scope_body:
+            for child in node.statements:
+                check(child, "dace.consume", "dace.consume")
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+            is_map = isinstance(node, ast.For) and is_dace_map_iterator(node.iter, global_vars)
+            for child in node.body:
+                check(child, "dace.map" if is_map else scope, "dace.map" if is_map else None)
+            for child in node.orelse:
+                check(child, scope, loop_scope)
+        else:
+            children = [*node.body] if isinstance(node, NamedRegionStmt) else ast.iter_child_nodes(node)
+            for child in children:
+                check(child, scope, loop_scope)
+
+    for statement in body:
+        check(statement, None, None)
 
 
 def exits_loop(body: Iterable[ast.stmt]) -> bool:

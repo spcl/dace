@@ -17,10 +17,10 @@ from collections.abc import Iterator
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.common import DaceUsageError
 from dace.frontend.python.memlet_parser import parse_memlet
 from dace.frontend.python.nextgen.canonical.cpa import ExplicitConsume, ExplicitTasklet
-from dace.frontend.python.nextgen.common import FrontendError, UnsupportedFeatureError
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indirect_index_reads,
@@ -126,10 +126,8 @@ def lower_explicit_tasklet(
         ):
             # C++ code by default
             if intrinsic_code is not None:
-                raise FrontendError(
-                    "Cannot provide more than one intrinsic implementation for a tasklet",
-                    state.context.filename,
-                    body_statement,
+                raise DaceUsageError(
+                    None, body_statement, "Cannot provide more than one intrinsic implementation for a tasklet"
                 )
             intrinsic_code = body_statement.value.value
             continue
@@ -368,14 +366,15 @@ def _parse_tasklet_memlet(
     """
     Parses a memlet of a tasklet.
 
-    :raises UnsupportedFeatureError: If this fails, which creates a callback. The container may only be available in the
+    :raises DaceUsageError: If the statement is not a valid memlet.
+    :raises UnsupportedFeatureError: If parsing fails for another reason, which creates a callback. The container may only be available in the
         interpreter, and an invalid memlet raises an error there as well.
     """
     try:
         return parse_memlet(
             _shim(state), memlet_expression, connector_expression, defined, state.context.is_nonnegative
         )
-    except UnsupportedFeatureError:
+    except (UnsupportedFeatureError, DaceUsageError):
         raise
     except Exception as error:
         raise state.context.unsupported(f"Cannot parse tasklet memlet: {error}", statement, "memlet-parse")
@@ -397,10 +396,10 @@ def _reject_symbol_memlet_target(target: ast.expr, state: LoweringState, stateme
     name = target
     while isinstance(name, ast.Subscript):
         name = name.value
-    if not isinstance(name, ast.Name):
-        return
-    if _names_a_symbol(name.id, state):
-        raise DaceSyntaxError(None, statement, "Symbolic variables cannot be used as memlet targets")
+    # Called programs contain the values of symbols that are known
+    is_number = isinstance(name, ast.Constant) and isinstance(name.value, numbers.Number)
+    if is_number or isinstance(name, ast.Name) and _names_a_symbol(name.id, state):
+        raise DaceUsageError(None, statement, "Symbolic variables cannot be used as memlet targets")
 
 
 def _stored_names(target: ast.expr) -> Iterator[ast.Name]:
@@ -435,7 +434,7 @@ def _validate_tasklet_body(
                     if name.id in connectors:
                         continue
                     if _names_a_symbol(name.id, state):
-                        raise DaceSyntaxError(
+                        raise DaceUsageError(
                             None,
                             statement,
                             f'Cannot store into symbol "{name.id}" from a tasklet: a symbol is a '
@@ -448,7 +447,7 @@ def _validate_tasklet_body(
                 continue
             binding = state.context.resolve(node.id)
             if binding is not None and binding.kind == "container":
-                raise DaceSyntaxError(
+                raise DaceUsageError(
                     None,
                     statement,
                     f'"{node.id}" is a data container and cannot be accessed directly in tasklet '
@@ -464,7 +463,7 @@ def _validate_tasklet_body(
             symbol = state.context.symbols.get(node.func.id)
             dtype = getattr(symbol, "dtype", symbol)
             if isinstance(dtype, dtypes.callback) and not dtype.is_scalar_function():
-                raise DaceSyntaxError(
+                raise DaceUsageError(
                     None,
                     statement,
                     "Python callbacks that return arrays are not supported within `dace.tasklet` "
@@ -491,11 +490,9 @@ def _check_connector(
     statement: ast.stmt,
 ) -> None:
     if connector is None:
-        raise state.context.unsupported("Memlet statements require a local connector name", statement, "memlet-parse")
+        raise DaceUsageError(None, statement, "Memlet statements require a local connector name")
     if connector in in_memlets or connector in out_memlets:
-        raise FrontendError(
-            f'Local variable "{connector}" is already a tasklet input or output', state.context.filename, statement
-        )
+        raise DaceUsageError(None, statement, f'Local variable "{connector}" is already a tasklet input or output')
 
 
 def _to_repository(memlet: Memlet, state: LoweringState, statement: ast.stmt) -> Memlet:
@@ -522,6 +519,11 @@ def lower_explicit_consume(statement: ExplicitConsume, state: LoweringState) -> 
     function. The index of the processing element becomes a symbol.
     """
     stream_access = resolve_access(statement.stream, state) if statement.stream is not None else None
+    is_known = stream_access is not None and not isinstance(stream_access.descriptor.dtype, dtypes.pyobject)
+    if is_known and not isinstance(stream_access.descriptor, data.Stream):
+        raise DaceUsageError(
+            None, statement, f'A consume scope requires a stream, but got "{astutils.unparse(statement.stream)}"'
+        )
     if stream_access is None or not isinstance(stream_access.descriptor, data.Stream):
         raise state.context.unsupported(
             f'Consume scope requires a stream input (got "{astutils.unparse(statement.stream)}")',
@@ -568,5 +570,5 @@ def _language(statement: ExplicitTasklet, intrinsic_code: str | None, state: Low
         try:
             return dtypes.Language[statement.language]
         except KeyError:
-            raise FrontendError(f'Unknown tasklet language "{statement.language}"', state.context.filename, statement)
+            raise DaceUsageError(None, statement, f'Unknown tasklet language "{statement.language}"')
     return dtypes.Language.CPP if intrinsic_code is not None else dtypes.Language.Python

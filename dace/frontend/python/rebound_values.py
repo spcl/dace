@@ -63,7 +63,7 @@ from dace.frontend.python.call_analysis import (
     is_evaluated_when_parsing,
     static_attribute,
 )
-from dace.frontend.python.common import DaceSyntaxError, SDFGClosure
+from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, SDFGClosure
 
 _MISSING = object()
 
@@ -755,7 +755,9 @@ class ReboundValueReader(ast.NodeTransformer):
                 if self.is_fixed and all(map(_is_number, values))
                 else "Modify the contents of arrays instead of replacing them, or move the call out of the program."
             )
-            raise DaceSyntaxError(
+            # Explicit dataflow and ``dace.unroll`` cannot read values in the interpreter
+            error_type = DaceUsageError if self.is_fixed else DaceSyntaxError
+            raise error_type(
                 None,
                 node,
                 f'The program uses "{source}" after a function call that changes it: {place}. '
@@ -794,10 +796,10 @@ class ReboundValueReader(ast.NodeTransformer):
         :param node: The expression that uses the value.
         :param reads: What the expression reads, which includes the objects that lead to the value.
         :param changed: Those of them that the function assigns.
-        :raises DaceSyntaxError: If this is the case.
+        :raises DaceUsageError: If this is the case.
         """
         if any(constant_attributes.is_annotated_as_constant(value) for value in reads):
-            raise DaceSyntaxError(
+            raise DaceUsageError(
                 None,
                 node,
                 f'"{astutils.unparse(node)}" is declared as constant with ``dace.compiletime``, but a function changes it: '

@@ -13,7 +13,7 @@ import numpy
 
 from dace import dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
-from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.common import DaceSyntaxError, DaceUsageError
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
@@ -355,7 +355,7 @@ def _lower_map_loop(statement: ast.For, state: LoweringState) -> None:
     params = [target.id for target in targets]
     for node in ast.walk(statement):
         if isinstance(node, ast.Return):
-            raise DaceSyntaxError(None, node, "A map cannot be left with a return statement. Use a loop instead")
+            raise cpa.scope_exit_error(node)
     generator = iterators.iteration_object(statement.iter, state.context.globals)
     if generator is None:
         raise state.context.unsupported(
@@ -419,7 +419,7 @@ def _parse_map_ranges(
         stop = _bound(dimension.upper, None, state, dynamic_inputs)
         step = _bound(dimension.step, 1, state, dynamic_inputs)
         if stop is None:
-            raise state.context.unsupported("dace.map dimensions require an upper bound", location, "explicit-map")
+            raise DaceUsageError(None, location, "The dimensions of a dace.map require an upper bound")
         ranges.append((start, stop - 1, step))
     return ranges
 
@@ -559,7 +559,7 @@ def _known_types(state: LoweringState) -> dict[str, dtypes.typeclass]:
     return result
 
 
-def _reject_in_dataflow_scope(keyword: str, statement: ast.stmt, state: LoweringState) -> None:
+def _reject_in_dataflow_scope(statement: ast.stmt, state: LoweringState) -> None:
     """
     Raises an error for ``break`` and ``continue`` directly in a map or consume scope, whose iterations are independent
     and may run in parallel.
@@ -570,25 +570,19 @@ def _reject_in_dataflow_scope(keyword: str, statement: ast.stmt, state: Lowering
             return
         if isinstance(scope, tn.DataflowScope):
             construct = "dace.consume" if isinstance(scope, tn.ConsumeScope) else "dace.map"
-            raise DaceSyntaxError(
-                None,
-                statement,
-                f'"{keyword}" is not allowed inside a {construct} scope: its iterations are '
-                f"independent and may run in parallel, so there is no sequential order to {keyword} out of. "
-                'Use a sequential "for" loop, or guard the body with an "if" instead.',
-            )
+            raise cpa.scope_exit_error(statement, construct)
         scope = scope.parent
 
 
 @rule(ast.Break)
 def lower_break(statement: ast.Break, state: LoweringState) -> None:
-    _reject_in_dataflow_scope("break", statement, state)
+    _reject_in_dataflow_scope(statement, state)
     loop_carried.emit_loop_exit(tn.BreakNode(), state)
 
 
 @rule(ast.Continue)
 def lower_continue(statement: ast.Continue, state: LoweringState) -> None:
-    _reject_in_dataflow_scope("continue", statement, state)
+    _reject_in_dataflow_scope(statement, state)
     loop_carried.emit_loop_exit(tn.ContinueNode(), state)
 
 

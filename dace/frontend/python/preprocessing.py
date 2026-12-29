@@ -27,7 +27,8 @@ from dace.attr_enum import ExtensibleAttributeEnum
 from dace.config import Config
 from dace.frontend.python import astutils, parse_session
 from dace.frontend.python.call_analysis import CallAnalysis, ReboundValue
-from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
+from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, SDFGClosure, SDFGConvertible, StringLiteral
+from dace.frontend.python.constant_attributes import is_compiletime_hint
 from dace.frontend.python.rebound_values import ReboundValueReader, describe_fixed_value
 from dace.sdfg import SDFG
 
@@ -156,7 +157,7 @@ class StructTransformer(ast.NodeTransformer):
         name = struct.name
         fields = {astutils.rname(arg.arg): arg.value for arg in node.keywords}
         if tuple(sorted(fields.keys())) != tuple(sorted(struct.fields.keys())):
-            raise SyntaxError("Mismatch in fields in struct definition")
+            raise DaceUsageError(None, node, "Mismatch in fields in struct definition")
 
         # Create custom node
         # new_node = astutils.StructInitializer(name, fields)
@@ -1153,7 +1154,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 global_val = node
         except SyntaxError:
             if always_inline:
-                raise DaceSyntaxError(
+                raise DaceUsageError(
                     None,
                     node,
                     f'Cannot evaluate the call to "{astutils.unparse(node.func)}" at compile time, '
@@ -1177,7 +1178,7 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
                 if newnode is not None:
                     return newnode
                 if always_inline:
-                    raise DaceSyntaxError(
+                    raise DaceUsageError(
                         None,
                         node,
                         f'The result of "{astutils.unparse(node.func)}" (of type '
@@ -1546,7 +1547,7 @@ class LoopUnroller(ast.NodeTransformer):
                 return node
 
         if explicitly_requested and cannot_unroll:
-            raise DaceSyntaxError(None, node, 'Cannot unroll loop due to "break", "continue", or "else" statements.')
+            raise DaceUsageError(None, node, 'Cannot unroll loop due to "break", "continue", or "else" statements.')
 
         # Find out if unrolling should be done implicitly
         implicit = True
@@ -1708,13 +1709,13 @@ class ExpressionInliner(ast.NodeTransformer):
             return node
 
         if len(node.args) != 1:
-            raise DaceSyntaxError(None, node, "dace.inline must be called with one argument")
+            raise DaceUsageError(None, node, "dace.inline must be called with one argument")
 
         # Try to inline the expression on the current AST
         try:
             contents = astutils.evalnode(node.args[0], self.globals)
         except SyntaxError:
-            raise DaceSyntaxError(
+            raise DaceUsageError(
                 None, node, "Cannot inline expression with dace.inline, it cannot be evaluated at compile time."
             )
 
@@ -1930,7 +1931,7 @@ class CallTreeResolver(ast.NodeVisitor):
                 self.closure.depends_on_callers |= child.depends_on_callers
             else:
                 self.closure.nested_closures.append((qualname, SDFGClosure()))
-        except DaceRecursionError:  # Parsing failed in a nested context, raise
+        except (DaceRecursionError, DaceUsageError):  # Parsing failed in a nested context, raise
             raise
         except Exception as ex:  # Parsing failed (anything can happen here)
             optional_qname = ""
@@ -2001,15 +2002,22 @@ class DisallowedAssignmentChecker(ast.NodeVisitor):
     ``DaceSyntaxError`` exception if one is found.
     """
 
-    def __init__(self, filename: str, allow_double_starred: bool = False) -> None:
+    def __init__(self, filename: str, allow_double_starred: bool = False, constants: Iterable[str] = ()) -> None:
+        """
+        :param filename: The name of the source file.
+        :param allow_double_starred: Whether to allow calls with double-starred arguments.
+        :param constants: The names of parameters that the user declared as constant.
+        """
         super().__init__()
+        self.constants = frozenset(constants)
         self.allow_double_starred = allow_double_starred
         self.visitor = NamedTuple("Visitor", [("filename", str)])
         self.visitor.filename = filename
 
     def _check_assignment_target(self, node: ast.expr, parent_node: ast.AST):
         if hasattr(node, "qualname"):
-            raise DaceSyntaxError(
+            error_type = DaceUsageError if node.qualname in self.constants else DaceSyntaxError
+            raise error_type(
                 self.visitor,
                 parent_node,
                 f'Trying to assign to a compile-time constant "{node.qualname}", which is '
@@ -2270,14 +2278,14 @@ class ConsumeLoopConverter(ast.NodeTransformer):
         if not isinstance(node.iter, ast.Call) or astutils.rname(node.iter.func) != "dace.consume":
             return node
         if node.orelse:
-            raise DaceSyntaxError(None, node, "A consume loop cannot have an else clause")
+            raise DaceUsageError(None, node, "A consume loop cannot have an else clause")
         if not isinstance(node.target, ast.Tuple) or len(node.target.elts) != 2:
-            raise DaceSyntaxError(
+            raise DaceUsageError(
                 None, node, "A consume loop iterates over an element and a processing element index: for x, pe in ..."
             )
         element, pe = node.target.elts
         if not isinstance(element, ast.Name) or not isinstance(pe, ast.Name):
-            raise DaceSyntaxError(None, node, "The targets of a consume loop must be names")
+            raise DaceUsageError(None, node, "The targets of a consume loop must be names")
         stream = node.iter.args[0] if node.iter.args else None
         label = f"consume_{stream.id}" if isinstance(stream, ast.Name) else f"consume_{node.lineno}"
         decorator = ast.Call(
@@ -2519,6 +2527,9 @@ def preprocess_dace_program(
             f"keyword: {disallowed}"
         )
 
+    constant_parameters = [
+        name for name, hint in getattr(f, "__annotations__", {}).items() if is_compiletime_hint(hint)
+    ]
     passes = int(Config.get("frontend", "preprocessing_passes"))
     if passes >= 0:
         gen = range(passes)
@@ -2543,7 +2554,7 @@ def preprocess_dace_program(
                 src_ast = rebound_value_reader.apply(src_ast)
             closure_resolver.toplevel_function = True
             src_ast = closure_resolver.visit(src_ast)
-            DisallowedAssignmentChecker(src_file, allow_double_starred=native_callbacks).visit(src_ast)
+            DisallowedAssignmentChecker(src_file, native_callbacks, constant_parameters).visit(src_ast)
             src_ast = LoopUnroller(resolved, src_file, closure_resolver, keep_ranges=native_iterators).visit(src_ast)
             src_ast = ExpressionInliner(resolved, src_file, closure_resolver).visit(src_ast)
             src_ast = ContextManagerInliner(

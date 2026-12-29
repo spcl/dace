@@ -23,7 +23,7 @@ from typing import Any
 from dace import data, dtypes, symbolic
 from dace.config import Config
 from dace.frontend.python import astutils, rebound_values
-from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.common import DaceUsageError
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.lowering.mechanisms import iteration
@@ -590,7 +590,7 @@ def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringStat
     """
     Warns about a callback result without a declared type, which becomes an opaque Python object.
 
-    :raises DaceSyntaxError: If the ``frontend.typed_callbacks_only`` configuration entry is set.
+    :raises DaceUsageError: If the ``frontend.typed_callbacks_only`` configuration entry is set.
     """
     if _program_without_callbacks(statement, state) is not None:
         return  # The callback itself is an error
@@ -611,7 +611,7 @@ def _report_untyped_result(name: str, statement: OpaqueStmt, state: LoweringStat
         "`frontend.typed_callbacks_only` configuration entry to True."
     )
     if Config.get_bool("frontend", "typed_callbacks_only"):
-        raise DaceSyntaxError(None, statement, message)
+        raise DaceUsageError(None, statement, message)
     state.emitter.warn(message)
 
 
