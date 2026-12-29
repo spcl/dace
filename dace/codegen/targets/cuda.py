@@ -29,6 +29,7 @@ from dace.codegen.targets.cpp import (
     synchronize_streams,
     unparse_cr,
 )
+from dace.codegen.targets.experimental_cpu import hands_on_unchanged
 from dace.config import Config
 from dace.frontend import operations
 from dace.libraries.standard.nodes.sync import SyncScope, has_grid_sync, sync_code
@@ -1894,6 +1895,8 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
+        if hands_on_unchanged(dfg, src_node, dst_node, memlet):
+            return
         # Setting a reference only assigns a pointer, never a copy: the CPU code generator handles it.
         if (
             isinstance(dst_node, nodes.AccessNode)

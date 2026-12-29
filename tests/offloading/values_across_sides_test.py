@@ -476,12 +476,46 @@ def test_a_persistent_container_ends_a_run_where_the_next_one_finds_it():
     assert read != written and [(e.src.data, e.dst.data) for state in after for e in state.edges()] == [(written, read)]
 
 
+# Reproducer (never remove): the host copy of the device argument ``x`` took the name of another argument, and overwrote it
+# (review of #2553, H1)
+def test_an_argument_named_as_a_copy_is_refused():
+    sdfg = dace.SDFG("argument_named_as_a_copy")
+    sdfg.add_array("x", [N], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    for name in ("x_host", "out"):
+        sdfg.add_array(name, [N], dace.float64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state(is_start_block=True)
+    add = body.add_tasklet("add", {"a", "b"}, {"c"}, "c = a + b")
+    body.add_edge(body.add_read("x"), None, add, "a", dace.Memlet("x[i]"))
+    body.add_edge(body.add_read("x_host"), None, add, "b", dace.Memlet("x_host[i]"))
+    body.add_edge(add, "c", body.add_write("out"), None, dace.Memlet("out[i]"))
+    with pytest.raises(NotImplementedError, match="'x_host'.*rename it"):
+        OffloadToAccelerator().apply_pass(sdfg, {})
+
+
+# Reproducer (never remove): a kernel wrote the device copy of a reference, which nothing brought back to the container it
+# refers to (review of #2553, M4)
+def test_a_reference_in_a_kernel_is_refused():
+    sdfg = dace.SDFG("reference_in_a_kernel")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_reference("r", [N], dace.float64)
+    state = sdfg.add_state("set", is_start_block=True)
+    state.add_edge(state.add_read("A"), None, state.add_write("r"), "set", dace.Memlet("A[0:N]"))
+    kernel = sdfg.add_state_after(state, "kernel")
+    kernel.add_mapped_tasklet("two", {"i": "0:N"}, {}, "o = 2.0", {"o": dace.Memlet("r[i]")}, external_edges=True)
+    with pytest.raises(NotImplementedError, match="references"):
+        OffloadToAccelerator().apply_pass(sdfg, {})
+
+
 if __name__ == "__main__":
     test_a_persistent_container_ends_a_run_where_the_next_one_finds_it()
     test_a_container_bound_to_two_connectors_has_one_copy()
     test_overlapping_parts_of_one_container_on_both_sides_are_refused()
     for kernel_first in (True, False):
         test_an_arm_that_returns_does_not_place_the_data_after_the_branch(kernel_first)
+    test_an_argument_named_as_a_copy_is_refused()
+    test_a_reference_in_a_kernel_is_refused()
     test_an_early_return_hands_back_what_the_host_wrote()
     test_a_host_write_between_two_kernels_reaches_the_device()
     test_a_branch_reads_an_array_that_the_device_overwrites_later()

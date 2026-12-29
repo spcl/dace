@@ -439,6 +439,29 @@ def conversion_survives_fold(state: SDFGState, node: nodes.AccessNode, dtype: dt
     return True
 
 
+def reads_end_before_write(graph: SDFGState, copied: nodes.AccessNode, write: nodes.AccessNode) -> bool:
+    """Whether every scope and code node that reads ``copied`` ends before a writer of ``write`` starts. A read that is
+    a copy itself does not count: it is made when its source is visited, also after the fold."""
+    pending, ends = [copied], []
+    while pending:
+        for edge in data_out_edges(graph, pending.pop()):
+            if isinstance(edge.dst, nodes.AccessNode):
+                if isinstance(edge.dst.desc(graph.sdfg), data.View):
+                    pending.append(edge.dst)
+            else:
+                ends.append(graph.exit_node(edge.dst) if isinstance(edge.dst, nodes.EntryNode) else edge.dst)
+    pending, starts = [write], []
+    while pending:
+        for edge in graph.in_edges(pending.pop()):
+            if edge.data.is_empty():
+                continue
+            if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.src.desc(graph.sdfg), data.View):
+                pending.append(edge.src)
+            else:
+                starts.append(graph.entry_node(edge.src) if isinstance(edge.src, nodes.ExitNode) else edge.src)
+    return all(nx.has_path(graph.nx, end, start) for end in ends for start in starts)
+
+
 def order_write_guards(graph: SDFGState, in_array: nodes.AccessNode) -> None:
     """Move every ordering (empty) in-edge of ``in_array`` onto the scopes producing it.
 
@@ -1353,6 +1376,10 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                             if has_fward_path and a in G.successors(true_out_array):
                                 return False
                         except NetworkXError:
+                            return False
+                        # The copy kept the old value for its readers. Without it they read in_array, so they must
+                        # be done when the write starts.
+                        if has_fward_path and not reads_end_before_write(graph, out_array, a):
                             return False
 
         # Make sure that both arrays are using the same storage location

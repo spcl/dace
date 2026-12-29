@@ -806,6 +806,34 @@ def test_a_kernel_in_a_loop_over_rows_at_offsets_computes_the_same_values():
     np.testing.assert_array_equal(cp.asnumpy(b), doubled_rows(17, a))
 
 
+# Reproducer (never remove): the last value of a loop was dropped if only a nested SDFG after the loop read it, so the
+# program read the value before the loop (SimplifyInductionVariables, 4091ecca9e)
+def test_a_nested_sdfg_after_the_loop_reads_the_last_value():
+    inner = dace.SDFG("reads_last")
+    inner.add_symbol("k", dace.int64)
+    inner.add_array("a", [1], dace.int64)
+    store = inner.add_state(is_start_block=True)
+    store.add_edge(store.add_tasklet("t", {}, {"o"}, "o = k"), "o", store.add_write("a"), None, dace.Memlet("a[0]"))
+
+    sdfg = dace.SDFG("last_value_in_a_nest")
+    sdfg.add_array("A", [1], dace.int64)
+    sdfg.add_symbol("last", dace.int64)
+    loop = LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(sdfg.add_state(is_start_block=True), loop, dace.InterstateEdge(assignments={"last": "0"}))
+    first, second = loop.add_state(is_start_block=True), loop.add_state()
+    loop.add_edge(first, second, dace.InterstateEdge(assignments={"last": "i"}))
+    after = sdfg.add_state_after(loop)
+    nest = after.add_nested_sdfg(inner, {}, {"a"}, symbol_mapping={"k": "last"})
+    after.add_edge(nest, "a", after.add_write("A"), None, dace.Memlet("A[0]"))
+
+    SimplifyInductionVariables().apply_pass(sdfg, {})
+
+    A = np.zeros(1, np.int64)
+    sdfg(A=A)
+    assert A[0] == 3
+
+
 if __name__ == "__main__":
     test_folds_memlet_subset_and_removes_dead_assignment()
     test_no_action_when_no_derived_iv()
@@ -836,3 +864,4 @@ if __name__ == "__main__":
     test_a_counter_bumped_in_a_guarded_triangular_nest_keeps_its_carry(True)
     test_a_closed_form_that_reads_an_array_is_not_folded()
     test_a_kernel_in_a_loop_over_rows_at_offsets_computes_the_same_values()
+    test_a_nested_sdfg_after_the_loop_reads_the_last_value()

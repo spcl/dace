@@ -2091,6 +2091,13 @@ class OffloadToAccelerator(ppl.Pass):
             gpu_set |= g
             cpu_set |= c
 
+        references = [name for name in gpu_set if isinstance(sdfg.arrays[name], data.Reference)]
+        if references:
+            raise NotImplementedError(
+                f"a kernel in state {state} accesses the references {references}: the offloading does not place what they "
+                "refer to, so access the containers themselves"
+            )
+
         # A name a host-issued call reads BY VALUE cannot be moved, whatever the surrounding state does.
         pinned = self.host_pinned_arrays_in_state(sdfg, state) | (self._entry_host_copies & (gpu_set | cpu_set))
         if pinned:

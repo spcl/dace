@@ -497,14 +497,8 @@ def assignment_dominates_uses(loop: LoopRegion, name: str, edges: list) -> bool:
 
 
 def state_reads_symbol(state: SDFGState, name: str) -> bool:
-    """Whether a memlet subset or a tasklet's code in ``state`` names ``name``."""
-    for edge in state.edges():
-        for subset in (edge.data.subset, edge.data.other_subset):
-            if subset is not None and name in {str(sym) for sym in subset.free_symbols}:
-                return True
-    return any(
-        isinstance(node, nodes.Tasklet) and name_in_expr_string(name, node.code.as_string) for node in state.nodes()
-    )
+    """Whether anything in ``state`` reads ``name``: a memlet, a map range, code, a nested SDFG's symbol mapping."""
+    return name in state.free_symbols
 
 
 def header_code(block: Any) -> list[CodeBlock]:

@@ -446,6 +446,8 @@ def declare_twin(sdfg: SDFG, name: str) -> str:
             sdfg.add_view(twin, desc.shape, desc.dtype, **layout)
         else:
             sdfg.add_array(twin, desc.shape, desc.dtype, transient=True, **layout)
+    elif not sdfg.arrays[twin].transient:
+        raise NotImplementedError(f"the argument {twin!r} has the name of the copy of {name!r}: rename it")
     return twin
 
 
