@@ -393,6 +393,8 @@ class ProgramContext(Observed):
         #: Element type from the return type annotation of the current inlined function, if any. The annotation of the
         #: program itself is part of ``argtypes``.
         self.return_dtype: dtypes.typeclass | None = None
+        #: The return type hint of the current function (:class:`~dace.frontend.python.return_hints.ReturnHint`), if any
+        self.return_hint: Any | None = None
 
         #: Stack of function objects currently being inlined (recursion detection).
         self.inline_stack: list[Any] = []
@@ -899,6 +901,7 @@ class ProgramContext(Observed):
         callee_globals: dict[str, Any],
         return_prefix: str,
         return_dtype: dtypes.typeclass | None = None,
+        return_hint: Any | None = None,
         body: list[ast.stmt] | None = None,
         no_callbacks: str | None = None,
     ) -> Iterator[list[str]]:
@@ -911,6 +914,7 @@ class ProgramContext(Observed):
         :param callee_globals: The global variables of the function.
         :param return_prefix: The prefix for the names of return containers.
         :param return_dtype: The element type in the return type annotation, if any.
+        :param return_hint: The return type annotation, whose shapes refer to symbols of the caller.
         :param body: The canonical body of the function.
         :param no_callbacks: The name of the function if it does not allow callbacks. The setting of the caller applies
             to the function as well.
@@ -926,6 +930,7 @@ class ProgramContext(Observed):
             self.return_form,
             self.expression_sources,
             self.return_dtype,
+            self.return_hint,
             self.name_facts,
             self.sequences,
             self.caller_containers,
@@ -947,6 +952,7 @@ class ProgramContext(Observed):
         self.return_names = []
         self.return_form = ReturnForm(self.revision)
         self.return_dtype = return_dtype
+        self.return_hint = return_hint
         self.name_facts = name_facts(body)
         self.live_names = LiveNames(annotate_liveness(body) if body is not None else None, self.revision)
         self.analyze_sequences(body or [])
@@ -964,6 +970,7 @@ class ProgramContext(Observed):
                 self.return_form,
                 self.expression_sources,
                 self.return_dtype,
+                self.return_hint,
                 self.name_facts,
                 self.sequences,
                 self.caller_containers,

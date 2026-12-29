@@ -59,6 +59,11 @@ def _aliasing_required(statement: ast.stmt) -> bool:
 
 @rule(ast.Assign)
 def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
+    if hasattr(statement, "declared_result"):
+        from dace.frontend.python.nextgen.lowering.rules.returns import lower_declared_result  # Avoid import loop
+
+        lower_declared_result(statement, state)
+        return
     if cpa.is_unpacking(statement):
         _lower_unpacking(statement, state)
         return

@@ -796,7 +796,7 @@ def _modify(array):
 
 @keeps(callbacks=1)
 def array_received_in_loop(A):
-    """The loops are compiled, although the function could keep ``x``."""
+    """The function could keep ``x``, for which each iteration needs new memory, so the loops run in Python."""
     x = A * 1.0
     for i in range(2):
         for _ in range(3):
@@ -899,7 +899,7 @@ def test_kept_arrays_and_exceptions(function, callbacks):
         if call == 0:
             messages = [str(each.message) for each in caught]
             assert sum("creating callback" in message for message in messages) == callbacks
-            is_loop_in_python = function is kept_array_changes_in_loop
+            is_loop_in_python = function in (kept_array_changes_in_loop, array_received_in_loop)
             assert any("[loop-stability]" in message for message in messages) == is_loop_in_python
         assert result[1] == expected[1]
         if expected[0] is not None:

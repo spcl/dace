@@ -10,15 +10,22 @@ same object. The call rule reads the containers from :attr:`ProgramContext.retur
 The caller allocates one container for each value before the call. A value that is the same type of array with the same
 shape on all paths is stored there directly. Any other value is returned as a Python object, for which a callback stores
 a reference in the container (see :class:`~dace.frontend.python.nextgen.semantics.return_form.ReturnForm`).
+
+If the function has a type hint for its result, every value must fit it (see :mod:`dace.frontend.python.return_hints`). A
+value that is known not to fit is a :class:`~dace.frontend.python.common.DaceUsageError`. If this depends on values that
+are only known when the program runs, a callback checks the value, and raises a ``TypeError``.
 """
 
 import ast
 import warnings
 from typing import Any
 
-from dace import data, dtypes, subsets
+import numpy
+
+from dace import data, dtypes, subsets, symbolic
 from dace.config import Config
-from dace.frontend.python import astutils
+from dace.frontend.python import astutils, return_hints
+from dace.frontend.python.common import DaceUsageError
 from dace.frontend.python.nextgen.canonical.cpa import NamedRegionStmt, OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import RuntimeSizeError, UnsupportedFeatureError
@@ -38,6 +45,10 @@ from dace.sdfg.analysis.schedule_tree import treenodes as tn
 @rule(ast.Return)
 def lower_return(statement: ast.Return, state: LoweringState) -> None:
     form = state.context.return_form
+    if state.context.return_hint is not None and not state.context.return_prefix:
+        checked = _fit_to_hint(statement, state)
+        if checked is not None:
+            statement = checked
     if not form.whole:
         kind, values = _returned_values(statement.value, state)
         form.join_kind(kind, len(values))
@@ -138,6 +149,356 @@ def _is_sequence(value: ast.expr, state: LoweringState) -> bool:
     """Whether an expression is a list or tuple that only exists at compile time."""
     is_name = isinstance(value, ast.Name)
     return isinstance(value, (ast.Tuple, ast.List)) or is_name and state.context.static_value_of(value.id) is not None
+
+
+# Type hints
+
+
+def _hint_error(problem: str, value: ast.expr | None, statement: ast.stmt, state: LoweringState) -> DaceUsageError:
+    """
+    :param problem: What is wrong with the value, as the end of a sentence.
+    """
+    hint, location = state.context.return_hint, _location_of(statement, state)
+    subject = "None" if value is None else f'"{state.context.describe_expression(value)}"'
+    return DaceUsageError(
+        None,
+        statement,
+        f'The value of {location} does not fit the return type hint "{hint.text}" of "{hint.program}": {subject} '
+        f"{problem}. Change the hint or the returned value, or remove the hint to return any Python object.",
+    )
+
+
+def _location_of(statement: ast.stmt, state: LoweringState) -> str:
+    """Describes a ``return`` statement for error messages."""
+    statement = getattr(statement, "returned", statement)  # The assignment of a result in an inlined function
+    functions = state.context.inline_stack
+    filename = functions[-1].__code__.co_filename if functions else state.context.filename
+    value = getattr(statement, "value", None)
+    code = "return" if value is None else f"return {state.context.describe_expression(value)}"
+    return f'"{code}" (File "{filename}", line {statement.lineno})'
+
+
+#: Expressions whose value is always an object that no type hint of a number or array describes
+_OBJECTS = (ast.Dict, ast.Set, ast.Lambda, ast.JoinedStr, ast.DictComp, ast.SetComp, ast.GeneratorExp)
+
+
+def check_return_statements(body: list[ast.stmt], state: LoweringState) -> None:
+    """
+    Checks the form of all ``return`` statements of a function with a type hint before it is lowered.
+
+    :param body: The canonical body of the function.
+    :param state: The lowering state, in which the hint is the one of the function.
+    :raises DaceUsageError: If a statement cannot fit the hint.
+    """
+    hint = state.context.return_hint
+    if hint is None:
+        return
+    # Canonicalization stores objects in temporary variables, which it assigns once
+    temporaries: dict[str, ast.expr] = {}
+    for node in (node for each in body for node in ast.walk(each)):
+        for assignment in node.originals if isinstance(node, OpaqueStmt) else [node]:
+            if isinstance(assignment, ast.Assign) and isinstance(assignment.targets[0], ast.Name):
+                name = assignment.targets[0].id
+                if name.startswith("__"):
+                    temporaries[name] = assignment.value
+    for statement in returns_in(body):
+        value = statement.value
+        if value is None or is_none_constant(value):
+            if not hint.is_none:
+                raise _hint_error("is a Python object", None, statement, state)
+            continue
+        elements = value.elts if isinstance(value, (ast.Tuple, ast.List)) else None
+        if hint.is_none and not isinstance(value, (ast.Name, ast.Call)):  # Which can be None
+            raise _hint_error("is not None", value, statement, state)
+        if hint.is_tuple and elements is not None:
+            if isinstance(value, ast.List) or len(elements) != len(hint.types):
+                kind = "list" if isinstance(value, ast.List) else "tuple"
+                raise _hint_error(f"is a {kind} with {len(elements)} elements", value, statement, state)
+        elif elements is not None and not hint.is_none:
+            kind = "list" if isinstance(value, ast.List) else "tuple"
+            raise _hint_error(f"is a {kind}", value, statement, state)
+        for each in elements if hint.is_tuple and elements is not None else [value]:
+            stored = temporaries.get(each.id) if isinstance(each, ast.Name) else each
+            is_text = isinstance(stored, ast.Constant) and isinstance(stored.value, (str, bytes))
+            if not hint.is_none and (is_text or isinstance(stored, _OBJECTS)):
+                if stored is not each:
+                    state.context.expression_sources[each.id] = stored
+                raise _hint_error("is a Python object", stored, statement, state)
+
+
+def _fit_to_hint(statement: ast.Return, state: LoweringState) -> ast.Return | None:
+    """
+    Checks the values of a ``return`` statement of the program, and converts those that have another type.
+
+    :return: The statement that returns the converted values, or None if the hint does not define their types.
+    :raises DaceUsageError: If a value does not fit.
+    """
+    hint = state.context.return_hint
+    kind, values = _returned_values(statement.value, state)
+    if hint.is_none:
+        if _is_none(statement.value, state) if statement.value is not None else True:
+            return None
+        raise _hint_error("is not None", statement.value, statement, state)
+    if kind == "value" and not values:
+        raise _hint_error("is a Python object", None, statement, state)
+    if hint.is_tuple and kind == "value":
+        if _type_of(values[0], state) is not None:
+            raise _hint_error("is not a tuple", values[0], statement, state)
+        results = [state.context.fresh_name("__result") for _ in hint.types]
+        _unpack_checked(values[0], results, statement, state)
+    elif hint.is_tuple:
+        if kind != "tuple" or len(values) != len(hint.types):
+            raise _hint_error(f"is a {kind} with {len(values)} elements", statement.value, statement, state)
+        results = [
+            _fit_value(value, expected, statement, state, is_program=True)
+            for value, expected in zip(values, hint.types)
+        ]
+    elif kind != "value":
+        raise _hint_error(f"is a {kind}", statement.value, statement, state)
+    else:
+        results = [_fit_value(values[0], hint.types[0], statement, state, is_program=True)]
+    names = [ast.Name(each, ast.Load()) if isinstance(each, str) else each for each in results]
+    result = ast.Return(ast.Tuple(names, ast.Load()) if hint.is_tuple else names[0])
+    return ast.fix_missing_locations(ast.copy_location(result, statement))
+
+
+def _type_of(value: ast.expr, state: LoweringState) -> tuple[Any, list[Any], Any] | None:
+    """
+    The type of a value: its element type, its shape, and the value itself if it is a constant number. None if the type is
+    not known, for example for an object that a callback returned.
+    """
+    context = state.context
+    if isinstance(value, ast.Name):
+        binding = context.resolve(value.id)
+        if binding is not None and binding.kind == "container":
+            descriptor = context.containers[binding.container]
+            shape = list(descriptor.shape) if isinstance(descriptor, data.Array) else []
+            is_array = isinstance(descriptor, (data.Array, data.Scalar))
+            return (descriptor.dtype, shape, None) if is_array and return_hints.is_numeric(descriptor.dtype) else None
+    inferred = state.inference.infer(value)
+    if inferred.is_data:
+        descriptor = inferred.descriptor
+        if not isinstance(descriptor, (data.Array, data.Scalar)) or not return_hints.is_numeric(descriptor.dtype):
+            return None
+        return descriptor.dtype, list(descriptor.shape) if isinstance(descriptor, data.Array) else [], None
+    if inferred.kind == "static":
+        if inferred.value.kind == "tuple":
+            raise return_hints.ReturnMismatch("is a tuple")
+        return None
+    dtype = state.inference.dtype_of(inferred)
+    if inferred.kind == "constant" and not isinstance(inferred.value, (bool, int, float, complex, numpy.number)):
+        if inferred.value is None or isinstance(inferred.value, (str, bytes)):
+            raise return_hints.ReturnMismatch("is a Python object")
+        return None
+    if not return_hints.is_numeric(dtype):
+        return None
+    return dtype, [], inferred.value if inferred.kind == "constant" else None
+
+
+def _fit_value(
+    value: ast.expr, expected: data.Data | None, statement: ast.stmt, state: LoweringState, is_program: bool = False
+) -> str | ast.expr:
+    """
+    Checks and converts one value of a ``return`` statement.
+
+    :param expected: The type in the hint, or None if it can be anything.
+    :param is_program: Whether an expression that fits can be returned as it is, instead of storing it first.
+    :return: The name of a variable that contains the value with the type in the hint, or the expression itself.
+    :raises DaceUsageError: If the value does not fit.
+    """
+    context = state.context
+    name = context.fresh_name("__result")
+    context.expression_sources[name] = value
+    if expected is None:
+        if is_program:
+            return value
+        _assign(name, value, None, statement, state)
+        return name
+    is_simple = is_program or isinstance(value, ast.Constant)
+
+    def fit(each: ast.expr) -> str:
+        known = _type_of(each, state)
+        return "unknown" if known is None else return_hints.fit(expected, *known)
+
+    try:
+        result = None
+        with state.speculate() as inferred:  # Does not emit anything
+            result = fit(value)
+        if not inferred.failed and result == "same" and is_program:
+            return value
+        if inferred.failed or not is_simple:
+            result = None
+            with state.speculate() as native:
+                _assign(name, value, None, statement, state, is_attempt=True)
+                result = fit(ast.Name(name, ast.Load()))
+                if result == "unknown":
+                    native.rollback()
+            if native.failed:
+                result = "unknown"
+            elif result == "same":
+                return name
+            elif result == "convert":
+                value = ast.Name(name, ast.Load())
+    except return_hints.ReturnMismatch as error:
+        raise _hint_error(str(error), value, statement, state) from None
+    if result == "unknown":
+        _check_at_run_time(name, value, expected, statement, state)
+        return name
+    converted = context.fresh_name("__result")
+    context.expression_sources[converted] = value
+    if isinstance(expected, data.Array) and _type_of(value, state)[1]:
+        function = ast.Attribute(value=value, attr="astype", ctx=ast.Load())
+        _assign(converted, ast.Call(function, [ast.Constant(expected.dtype)], []), None, statement, state)
+    else:
+        context.bind(converted, context.add_container(converted, data.Scalar(expected.dtype)), declared=True)
+        _assign(converted, value, data.Scalar(expected.dtype), statement, state)
+    return converted
+
+
+def _assign(
+    name: str,
+    value: ast.expr,
+    descriptor: data.Data | None,
+    statement: ast.stmt,
+    state: LoweringState,
+    is_attempt: bool = False,
+) -> None:
+    """
+    Assigns a value to a new variable.
+
+    :param descriptor: The declared type of the variable, if any.
+    :param is_attempt: Whether to raise errors instead of creating a callback for the statement.
+    """
+    from dace.frontend.python.nextgen.lowering.rules.assign import lower_assign  # Avoid import loop
+
+    assignment = ast.Assign(targets=[ast.Name(name, ast.Store())], value=value)
+    assignment.is_result = True
+    if descriptor is not None:
+        assignment.annotation = ast.Constant(descriptor)
+    ast.fix_missing_locations(ast.copy_location(assignment, statement))
+    if is_attempt:
+        lower_assign(assignment, state)
+    else:
+        lower_statement(assignment, state)
+
+
+def _check_call(value: ast.expr, expected: data.Data, statement: ast.stmt, state: LoweringState) -> ast.Call:
+    """The call that checks a value in a callback (see :class:`~dace.frontend.python.return_hints.ReturnCheck`)."""
+    from dace.frontend.python.nextgen.lowering.rules.callbacks import _constant_reference  # Avoid import loop
+
+    location = _location_of(statement, state)
+    check = return_hints.ReturnCheck.create(state.context.return_hint, expected, location)
+    shape = ast.Tuple([astutils.symbolic_ast(size) for size in _array_shape(expected)], ast.Load())
+    result = ast.Call(ast.Name(_constant_reference(check, state), ast.Load()), [value, shape], [])
+    result.is_readonly, result.described_as = True, value
+    return result
+
+
+def _array_shape(expected: data.Data) -> list[Any]:
+    return list(expected.shape) if isinstance(expected, data.Array) else []
+
+
+def _local_type(expected: data.Data, statement: ast.stmt, state: LoweringState) -> data.Data:
+    """
+    The type of a variable for a value that fits a hint.
+
+    :raises UnsupportedFeatureError: If the size of the array is not known in this function. Its caller can call it in a
+        callback.
+    """
+    shape = _array_shape(expected)
+    if any(isinstance(symbol, symbolic.UndefinedSymbol) for size in shape for symbol in symbolic.symlist(size).values()):
+        raise state.context.unsupported("The size in the return type hint is not known", statement, "return-value")
+    return data.Array(expected.dtype, shape) if shape and shape != [1] else data.Scalar(expected.dtype)
+
+
+def _check_at_run_time(
+    name: str, value: ast.expr, expected: data.Data, statement: ast.stmt, state: LoweringState
+) -> None:
+    """Assigns a value to a variable of the type in the hint in a callback, which raises an error if it does not fit."""
+    from dace.frontend.python.nextgen.lowering.rules.callbacks import lower_opaque  # Avoid import loop
+
+    descriptor = _local_type(expected, statement, state)
+    code = ast.Assign(targets=[ast.Name(name, ast.Store())], value=_check_call(value, expected, statement, state))
+    code.annotation = ast.Constant(descriptor)
+    ast.fix_missing_locations(ast.copy_location(code, statement))
+    flow = name_flow(code)
+    text = state.context.describe_expression(value)
+    reason = f'[return-value] whether "{text}" fits the return type hint is only known while the program runs'
+    lower_opaque(OpaqueStmt(code, reason, flow.reads, flow.writes), state)
+
+
+def _unpack_checked(value: ast.expr, names: list[str], statement: ast.stmt, state: LoweringState) -> None:
+    """The same as :func:`_check_at_run_time` for a value that has to be a tuple, whose elements are assigned to names."""
+    from dace.frontend.python.nextgen.lowering.rules.callbacks import _constant_reference, lower_opaque
+
+    hint, location = state.context.return_hint, _location_of(statement, state)
+    count = _constant_reference(return_hints.TupleCheck(hint.text, hint.program, location, len(hint.types)), state)
+    result = state.context.fresh_name("__results")
+    call = ast.Call(ast.Name(count, ast.Load()), [value], [])
+    call.is_readonly, call.described_as = True, value
+    code = [ast.Assign(targets=[ast.Name(result, ast.Store())], value=call)]
+    for i, (name, expected) in enumerate(zip(names, hint.types)):
+        element: ast.expr = ast.Subscript(ast.Name(result, ast.Load()), ast.Constant(i), ast.Load())
+        state.context.expression_sources[name] = value
+        assignment = ast.Assign(targets=[ast.Name(name, ast.Store())], value=element)
+        if expected is not None:
+            assignment.annotation = ast.Constant(_local_type(expected, statement, state))
+            assignment.value = _check_call(element, expected, statement, state)
+        code.append(assignment)
+    for each in code:
+        ast.fix_missing_locations(ast.copy_location(each, statement))
+    flow = name_flow(code)
+    reason = "[return-value] whether the result fits the return type hint is only known while the program runs"
+    lower_opaque(OpaqueStmt(code[0], reason, flow.reads, flow.writes, originals=code), state)
+
+
+def check_returned(returned: list[str], statement: ast.Return, state: LoweringState) -> None:
+    """
+    Checks the containers of the results of an inlined function, for ``return`` statements that do not show whether they
+    return None or a tuple.
+
+    :raises DaceUsageError: If a result does not fit the type hint.
+    :raises UnsupportedFeatureError: If only Python can check or convert the results, so that it has to run the function.
+    """
+    hint, value = state.context.return_hint, statement.value
+    descriptors = [state.context.containers[name] for name in returned]
+    is_known = all(return_hints.is_numeric(each.dtype) for each in descriptors)
+    if hint.is_none:
+        if returned and is_known:
+            raise _hint_error("is not None", value, statement, state)
+        is_same = not returned
+    elif not hint.is_tuple:
+        return
+    elif is_known and len(returned) != len(hint.types):
+        raise _hint_error(f"has {len(returned)} elements", value, statement, state)
+    else:
+        is_same = is_known
+        for descriptor, expected in zip(descriptors, hint.types) if is_known else ():
+            shape = list(descriptor.shape) if isinstance(descriptor, data.Array) else []
+            try:
+                fits = "same" if expected is None else return_hints.fit(expected, descriptor.dtype, shape)
+            except return_hints.ReturnMismatch as error:
+                raise _hint_error(f"contains an element that {error}", value, statement, state) from None
+            is_same &= fits == "same"
+    if not is_same:
+        raise state.context.unsupported(
+            f'the result of "{hint.program}" may not fit its return type hint',
+            statement,
+            "inline-fallback:return-shape",
+        )
+
+
+def lower_declared_result(statement: ast.Assign, state: LoweringState) -> None:
+    """
+    Lowers the assignment of a result of an inlined function with a return type hint, which replaces a ``return``
+    statement (see ``rules.calls._merge_returns``).
+    """
+    expected = state.context.return_hint.types[statement.declared_result]
+    result = _fit_value(statement.value, expected, statement, state)
+    state.context.bind(statement.targets[0].id, state.context.container_of(result))
+
+
+# Results
 
 
 class _DisagreementError(UnsupportedFeatureError):
@@ -375,14 +736,28 @@ def always_returns(body: list[ast.stmt]) -> bool:
     return False
 
 
-def add_missing_return(program: ast.FunctionDef, form: ReturnForm) -> None:
+def add_missing_return(program: ast.FunctionDef, form: ReturnForm, hint: return_hints.ReturnHint | None = None) -> None:
     """
-    Adds the ``return None`` that Python runs at the end of a function, if other paths return a value.
+    Adds the ``return None`` that Python runs at the end of a function, if other paths return a value. If the function has
+    a type hint for its result, reaching the end is an error instead.
 
     :param program: The canonical program, which is modified in place.
     :param form: The form of the results, which is a Python object if some paths return None.
+    :param hint: The type hint of the result.
     """
-    returns = _returns_in(program.body)
+    returns = returns_in(program.body)
+    if hint is not None and not hint.is_none:
+        if not always_returns(program.body):
+            message = (
+                f'"{hint.program}" has the return type hint "{hint.text}", but reached its end without a "return" '
+                "statement, which returns None."
+            )
+            error = ast.parse(f"raise TypeError({message!r})").body[0]
+            for node in ast.walk(error):
+                ast.copy_location(node, program.body[-1])
+            flow = name_flow(error)
+            program.body.append(OpaqueStmt(error, "[return-value] missing return", flow.reads, flow.writes))
+        return
     with_value = [node for node in returns if node.value is not None and not is_none_constant(node.value)]
     if not with_value:
         return
@@ -397,28 +772,29 @@ def is_none_constant(value: ast.expr) -> bool:
     return isinstance(value, ast.Constant) and value.value is None
 
 
-def _returns_in(body: list[ast.stmt]) -> list[ast.Return]:
+def returns_in(body: list[ast.stmt]) -> list[ast.Return]:
     """The ``return`` statements of a function, except for those in code that Python runs."""
     result = []
     for node in body:
         if isinstance(node, ast.Return):
             result.append(node)
         elif not isinstance(node, OpaqueStmt):
-            result += _returns_in([*getattr(node, "body", ()), *getattr(node, "orelse", ())])
+            result += returns_in([*getattr(node, "body", ()), *getattr(node, "orelse", ())])
     return result
 
 
-def warn_about_missing_results(program: ast.FunctionDef, context: ProgramContext) -> None:
+def warn_about_missing_results(program: ast.FunctionDef, context: ProgramContext, is_hinted: bool = False) -> None:
     """
     Warns about results that Python and compiled programs treat differently: paths without a ``return`` statement if
     other paths return a value, and new values for the names of arguments, which do not change the arguments.
 
     :param program: The canonical program.
     :param context: The context of the program, before lowering.
+    :param is_hinted: Whether the program has a type hint for its result, so that a missing one is an error.
     """
     nodes = list(ast.walk(program))
     if any(isinstance(node, ast.Return) and node.value is not None for node in nodes):
-        if not always_returns(program.body):
+        if not is_hinted and not always_returns(program.body):
             warnings.warn(
                 f'{context.filename}:{program.lineno}: "{program.name}" does not return a value on every path. It '
                 "returns a Python object, which is None on the other paths, instead of an array. This needs a callback."

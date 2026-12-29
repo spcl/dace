@@ -40,6 +40,7 @@ from dace.frontend.python.nextgen.lowering.parallel_calls import parse_callees
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.lowering.rules.returns import (
     add_missing_return,
+    check_return_statements,
     convert_return_values,
     own_returned_arrays,
     remove_unused_results,
@@ -53,6 +54,7 @@ from dace.frontend.python.nextgen.semantics.context import (
 from dace.frontend.python.nextgen.semantics.liveness import LiveNames, annotate_liveness
 from dace.frontend.python.nextgen.semantics.return_form import ReturnForm
 from dace.frontend.python.nextgen.verify import verify_tree
+from dace.frontend.python.return_hints import ReturnHint
 from dace.sdfg.sdfg import NestedDict
 
 # Registers the lowering rules
@@ -76,6 +78,7 @@ def build_schedule_tree(
     interpreted: dict[tuple[Any, ...], Exception] | None = None,
     return_form: ReturnForm | None = None,
     reported: set[Any] | None = None,
+    return_hint: ReturnHint | None = None,
 ) -> tn.ScheduleTreeRoot:
     """
     Builds a verified schedule tree from a preprocessed Python program.
@@ -100,6 +103,7 @@ def build_schedule_tree(
     :param return_form: Which results are Python objects. The function calls itself again with this parameter if it finds
         a ``return`` statement that disagrees with a previous one.
     :param reported: Warnings about kept arrays that were already shown (see :meth:`.TreeEmitter.show_warnings`).
+    :param return_hint: The return type hint of the program. All ``return`` statements must fit it.
     :return: A verified :class:`ScheduleTreeRoot`.
     :raises CallbackNotAllowedError: If the program, or a function that it calls, needs a callback that is not allowed.
     """
@@ -153,9 +157,9 @@ def build_schedule_tree(
 
     context = create_context({})
 
-    warn_about_missing_results(program, context)
+    context.return_hint = return_hint
+    warn_about_missing_results(program, context, is_hinted=return_hint is not None)
     context.return_form = (return_form or ReturnForm()).restarted(context.revision)
-    add_missing_return(program, context.return_form)
 
     def restart(symbols: frozenset[str]) -> tn.ScheduleTreeRoot:
         """Converts the program again, after finding out more about its results."""
@@ -175,6 +179,7 @@ def build_schedule_tree(
             interpreted=interpreted,
             return_form=context.return_form,
             reported=reported,
+            return_hint=return_hint,
         )
 
     # Lowering finds the results in the session of the outermost program
@@ -182,6 +187,8 @@ def build_schedule_tree(
 
     # Lowering. The number of statements is a lower bound, as inlined functions also advance the progress bar.
     state = create_state(context)
+    check_return_statements(program.body, state)
+    add_missing_return(program, context.return_form, return_hint)
     state.interpreted = interpreted or {}
     root = state.emitter.root
     total_statements = sum(1 for node in ast.walk(program) if isinstance(node, ast.stmt))

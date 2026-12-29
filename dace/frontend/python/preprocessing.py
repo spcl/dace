@@ -1866,15 +1866,18 @@ def python_function(program: Any) -> Any:
     """
     The original function of a DaCe program, which callbacks call instead of the compiled program: it accepts any
     argument, and does not need to be compiled. Other objects, and programs that Python cannot or must not run, are not
-    changed.
+    changed. If the program has a return type hint, the function checks its result.
     """
     from dace.frontend.python.parser import DaceProgram  # Avoid import loop
+    from dace.frontend.python.return_hints import CheckedFunction
 
     if not isinstance(program, DaceProgram) or program.no_callbacks or program.uses_explicit_dataflow:
         return program
     # The function of a method that preprocessing detected already contains its object
     is_bound = program.methodobj is None or getattr(program.f, "__self__", None) is not None
-    return program.f if is_bound else types.MethodType(program.f, program.methodobj)
+    function = program.f if is_bound else types.MethodType(program.f, program.methodobj)
+    hint = program.return_hint()
+    return function if hint is None else CheckedFunction(function, hint)
 
 
 class CallTreeResolver(ast.NodeVisitor):

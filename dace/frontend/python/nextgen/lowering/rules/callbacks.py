@@ -29,7 +29,7 @@ import numpy
 
 from dace import data, dtypes, symbolic
 from dace.config import Config
-from dace.frontend.python import astutils, iterators, rebound_values
+from dace.frontend.python import astutils, iterators, rebound_values, return_hints
 from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, InvalidProgram
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
@@ -970,7 +970,7 @@ def _callee_name(statement: OpaqueStmt) -> str | None:
         for node in ast.walk(original):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Lambda):
                 names.add("lambda")
-            elif isinstance(node, ast.Call):
+            elif isinstance(node, ast.Call) and not hasattr(node, "described_as"):
                 names.add(getattr(node.func, "qualname", None) or astutils.rname(node.func))
     return next(iter(names)) if len(names) == 1 else None
 
@@ -1093,16 +1093,23 @@ def _constant_reference(value: object, state: LoweringState, name: str | None = 
     """
     value = python_function(value)
     constants = state.context.constants
-    if name is not None and (name not in constants or constants[name][1] is value):
+    if name is not None and (name not in constants or _is_same_object(constants[name][1], value)):
         constants.setdefault(name, (data.Scalar(dtypes.pyobject()), value))
         return name
-    is_method = isinstance(value, types.MethodType)  # Each access creates a new object
     for existing_name, (_, existing) in constants.items():
-        if existing is value or is_method and isinstance(existing, types.MethodType) and existing == value:
+        if _is_same_object(existing, value):
             return existing_name
     name = state.context.fresh_name("__nextgen_object")
     constants[name] = (data.Scalar(dtypes.pyobject()), value)
     return name
+
+
+def _is_same_object(first: object, second: object) -> bool:
+    """Whether two objects are the same, including those that are created again each time they are accessed."""
+    if first is second:
+        return True
+    created = (types.MethodType, return_hints.CheckedFunction, return_hints.ReturnCheck, return_hints.TupleCheck)
+    return isinstance(first, created) and type(first) is type(second) and first == second
 
 
 def _is_struct_field(node: ast.Attribute, state: LoweringState) -> bool:
