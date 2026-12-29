@@ -40,6 +40,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
     conflict,
     elementwise,
     overlap,
+    runtime_checks,
     static_values,
 )
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
@@ -252,14 +253,10 @@ def _lower_unpacking(statement: ast.Assign, state: LoweringState) -> None:
 
 def _check_unpacked_length(length: Any, count: int, statement: ast.Assign, state: LoweringState) -> None:
     """Raises an exception at run time if an array with a symbolic size does not have the right number of elements."""
-    size = astutils.symbolic_ast(length)
-    for operator, message in (
-        (ast.Gt(), f"too many values to unpack (expected {count})"),
-        (ast.Lt(), f"not enough values to unpack (expected {count})"),
-    ):
-        test = ast.Compare(left=astutils.copy_tree(size), ops=[operator], comparators=[ast.Constant(value=count)])
-        check = ast.If(test=test, body=[_raise_value_error(message, statement)], orelse=[])
-        lower_statement(ast.fix_missing_locations(ast.copy_location(check, statement)), state)
+    size = astutils.unparse(astutils.symbolic_ast(length)).strip()
+    for operator, problem in ((">", "too many"), ("<", "not enough")):
+        message = f"{problem} values to unpack (expected {count})"
+        runtime_checks.raise_if(f"{size} {operator} {count}", "ValueError", message, statement, state)
 
 
 def _raise_unpacking_error(length: int, count: int, statement: ast.Assign, state: LoweringState) -> None:
@@ -268,14 +265,7 @@ def _raise_unpacking_error(length: int, count: int, statement: ast.Assign, state
         message = f"too many values to unpack (expected {count})"
     else:
         message = f"not enough values to unpack (expected {count}, got {length})"
-    lower_statement(_raise_value_error(message, statement), state)
-
-
-def _raise_value_error(message: str, statement: ast.Assign) -> cpa.OpaqueStmt:
-    code = ast.parse(f"raise ValueError({message!r})").body[0]
-    for node in ast.walk(code):
-        ast.copy_location(node, statement)
-    return cpa.OpaqueStmt(code, "[unpacking] wrong number of values to unpack", {"ValueError"}, set())
+    runtime_checks.raise_error("ValueError", message, statement, state)
 
 
 def _replace_expression(value: ast.expr, original: str, replacement: ast.expr) -> ast.expr:
@@ -999,7 +989,8 @@ def prepare_name_target(
                     "pyobject-propagation",
                 )
             _check_type_of_update(existing, inferred, statement)
-        if isinstance(existing, data.Array) and _fits(existing, result_descriptor):
+        # A result with another shape is an error in NumPy. One element can also be a scalar, which Python replaces
+        if isinstance(existing, data.Array) and (_fits(existing, result_descriptor) or _element_count(existing) != 1):
             # Python defines ``B **= A`` as an update in place that keeps the type of ``B``. The name also cannot refer
             # to a new container, as the statement still reads the previous one.
             return DataAccess.whole(binding.container, existing)

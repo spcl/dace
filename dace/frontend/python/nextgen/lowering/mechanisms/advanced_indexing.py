@@ -230,6 +230,7 @@ def emit_scatter(
     index_connectors = [f"__inp{i}" for i in range(len(access.index_memlets))]
 
     code, operands = substitute_data_operands(value, state, connector_prefix="__val")
+    elementwise.check_operands([operand.numpy_shape for _, operand in operands], access.output_shape, statement, state)
     written = DataAccess(access.container, access.base_subset, state.context.containers[access.container])
     # All elements are read before the first one is written, including the indices (``A[A] = 7``)
     in_memlets: dict[str, Memlet] = {
@@ -242,7 +243,7 @@ def emit_scatter(
         if overlap.may_overlap(operand, written, state):
             operand = overlap.copy_to_temporary(operand, state)
         in_memlets[connector] = Memlet(
-            data=operand.container, subset=indexed_subset(operand, access.parameters), volume=1
+            data=operand.container, subset=indexed_subset(operand, access.parameters, access.output_shape), volume=1
         )
 
     out_memlets = {"__arr": Memlet(data=access.container, subset=access.base_subset, volume=1, wcr=wcr)}

@@ -6,10 +6,12 @@ results or to a map with a tasklet for array results. Operands are broadcast as 
 
 import ast
 import re
+from collections.abc import Sequence
+from typing import Any
 
 import numpy
 
-from dace import data, dtypes, subsets
+from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
 from dace.frontend.python.nextgen.lowering.access import (
@@ -19,7 +21,7 @@ from dace.frontend.python.nextgen.lowering.access import (
     translate,
     substitute_data_operands,
 )
-from dace.frontend.python.nextgen.lowering.mechanisms import overlap
+from dace.frontend.python.nextgen.lowering.mechanisms import overlap, runtime_checks
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.inferred import broadcast_shapes
 from dace.memlet import Memlet
@@ -32,11 +34,10 @@ def iteration_shape(
     """
     Returns the iteration space of a computation, which is the shape of the target.
 
-    The shapes of the operands are only checked for compatibility. Symbolic sizes that may differ are assumed to be
-    equal.
+    The program raises an exception when it runs if the shape of an operand with symbolic sizes does not fit.
 
-    :raises UnsupportedFeatureError: If the operands have more dimensions than the target, except for leading dimensions
-        of size 1.
+    :raises UnsupportedFeatureError: If the operands cannot be broadcast to the target, or have more dimensions, except
+        for leading dimensions of size 1.
     """
     target_shape = target.numpy_shape
     operand_shape: tuple = ()
@@ -53,7 +54,27 @@ def iteration_shape(
             statement,
             "broadcast",
         )
+    check_operands([access.numpy_shape for _, access in operands if not access.indirect], target_shape, statement, state)
     return target_shape
+
+
+def check_operands(
+    shapes: Sequence[Sequence[Any]], target_shape: Sequence[Any], statement: ast.stmt, state: LoweringState
+) -> None:
+    """
+    Checks that every dimension of the operands has the size of the result or size 1. If this is only known when the
+    program runs, the check is part of the program, before the operation.
+
+    :raises UnsupportedFeatureError: If an operand never fits, so that NumPy raises the exception.
+    """
+    pairs = (pair for shape in shapes for pair in zip(reversed(shape), reversed(target_shape)))
+    for size, target in dict.fromkeys(pairs):
+        if size == target or size == 1 or symbolic.as_number(size - target) == 0:
+            continue
+        if not symbolic.issymbolic(size) and not symbolic.issymbolic(target):
+            message = f"Cannot broadcast a dimension of size {size} to size {target}"
+            raise state.context.unsupported(message, statement, "broadcast")
+        runtime_checks.check_broadcast(size, target, statement, state)
 
 
 def emit_computation(
@@ -425,7 +446,7 @@ def emit_elementwise(
         if access.indirect or access.is_scalar_access:
             in_memlets[connector] = Memlet(data=access.container, subset=access.subset)
         else:
-            in_memlets[connector] = Memlet(data=access.container, subset=indexed_subset(access, params))
+            in_memlets[connector] = Memlet(data=access.container, subset=indexed_subset(access, params, result_shape))
     out_memlets = {"__out": Memlet(data=target.container, subset=indexed_subset(target, params), wcr=wcr)}
     state.emitter.emit_mapped_tasklet(
         f"assign_{line}",

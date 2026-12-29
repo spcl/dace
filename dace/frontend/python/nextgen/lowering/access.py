@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy
+import sympy
 
 from dace import data, dtypes, subsets, symbolic
 from dace.config import Config
@@ -938,7 +939,9 @@ def _squeeze_index_to_memlet(index: ast.expr, subset: subsets.Range) -> ast.expr
     return kept[0] if len(kept) == 1 else ast.Tuple(elts=kept, ctx=ast.Load())
 
 
-def indexed_subset(access: DataAccess, params: list[str]) -> subsets.Range:
+def indexed_subset(
+    access: DataAccess, params: list[str], result_shape: Sequence[Any] | None = None
+) -> subsets.Range:
     """
     Computes the element of an access that one iteration of a map over the result uses.
 
@@ -947,6 +950,7 @@ def indexed_subset(access: DataAccess, params: list[str]) -> subsets.Range:
 
     :param access: The access.
     :param params: The map parameter for each dimension of the result, or None for dimensions that are not iterated.
+    :param result_shape: The shape of the result, if dimensions of the access can have size 1 at run time instead.
     :raises UnsupportedFeatureError: If the access has more dimensions than the result, except for leading ones of size
         1.
     """
@@ -977,12 +981,11 @@ def indexed_subset(access: DataAccess, params: list[str]) -> subsets.Range:
         if slot is None or slot < 0 or sizes[axis] == 1 or params[slot] is None:
             # The axis is not part of the result, has a single element, or is not iterated
             index = start
-        elif axis in access.reversed_axes:
-            # ``A[::-1]`` starts at the end of the forward range
-            param = symbolic.pystr_to_symbolic(params[slot])
-            index = end - param * step
         else:
-            param = symbolic.pystr_to_symbolic(params[slot])
-            index = start + param * step
+            distance = symbolic.pystr_to_symbolic(params[slot]) * step
+            if result_shape is not None and symbolic.as_number(sizes[axis] - result_shape[slot]) != 0:
+                distance *= sympy.Min(1, sizes[axis] - 1)  # Repeats a dimension of size 1
+            # ``A[::-1]`` starts at the end of the forward range
+            index = end - distance if axis in access.reversed_axes else start + distance
         ranges[axis] = (index, index, 1)
     return subsets.Range(ranges)
