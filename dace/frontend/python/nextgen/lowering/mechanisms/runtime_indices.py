@@ -10,11 +10,11 @@ in generated code.
 
 import ast
 import re
-import warnings
 from collections.abc import Iterator
 
 from dace import symbolic
 from dace.frontend.python import astutils
+from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
 from dace.frontend.python.nextgen.semantics.indexing import index_slots
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -22,12 +22,13 @@ from dace.sdfg.analysis.schedule_tree import treenodes as tn
 _NAMED_INDICES = 5
 
 
-def warn_about_runtime_indices(root: tn.ScheduleTreeRoot, filename: str) -> None:
+def warn_about_runtime_indices(root: tn.ScheduleTreeRoot, filename: str, emitter: TreeEmitter) -> None:
     """
     Emits one performance warning for all indices of a program that are checked at run time.
 
     :param root: The complete tree of the program.
     :param filename: The file that defines the program.
+    :param emitter: Receives the warning.
     """
     tree_nodes = list(root.preorder_traversal())
     indices = dict.fromkeys(index for node in tree_nodes for index in _runtime_indices(node))
@@ -39,7 +40,7 @@ def warn_about_runtime_indices(root: tn.ScheduleTreeRoot, filename: str) -> None
     examples = list(dict.fromkeys(_replace_names(index, sources) for _, index in indices))
     named = ", ".join(examples[:_NAMED_INDICES]) + (", ..." if len(examples) > _NAMED_INDICES else "")
     subject = "1 array index" if len(indices) == 1 else f"{len(indices)} array indices"
-    warnings.warn(
+    emitter.warn(
         f'Performance warning: {subject} in program "{root.name}" checked for negative values at run time\n'
         f'  in File "{filename}"\n'
         f"  indices: {named}\n"

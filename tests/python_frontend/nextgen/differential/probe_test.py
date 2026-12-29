@@ -21,7 +21,7 @@ from run_probes import collect, run_one  # noqa: E402
 
 MODULES = [
     'probes_python', 'probes_numpy', 'probes_callbacks', 'probes_reviewers', 'probes_findings', 'probes_split_python',
-    'probes_split_numpy', 'probes_split_callbacks'
+    'probes_split_numpy', 'probes_split_callbacks', 'probes_integration'
 ]
 CLASSIC = os.environ.get('PROBE_FRONTEND', 'nextgen') == 'classic'
 TIMEOUT = 150

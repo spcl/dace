@@ -88,3 +88,5 @@ ufunc_out_where_kwargs__3                            rejected     WP10  # fails 
 zero_dim_and_numpy_scalars__6                        wrong        WP10
 
 # probes_split_callbacks
+
+# probes_integration

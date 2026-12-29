@@ -19,6 +19,7 @@ of one call for one array.
 """
 
 import ast
+from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -33,6 +34,12 @@ from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import names_read, names_written
 
 
+#: Methods of the containers of Python that store their arguments
+_STORING_METHODS = frozenset(
+    {"add", "append", "appendleft", "extend", "extendleft", "insert", "setdefault", "update", "__setitem__"}
+)
+
+
 @dataclass(frozen=True)
 class KeptArray:
     """An array that Python may refer to after a call."""
@@ -43,16 +50,28 @@ class KeptArray:
     line: int
     code: str
     caller: str | None = None  #: The called program that contains the call, if it has an SDFG of its own
+    #: The function that the program calls, if this function is a part of the compiled program and only the method of a
+    #: list or another container (``values.append``) runs in Python, which always stores the array
+    stored_by: str | None = None
 
     def message(self, consequences: Iterable[str]) -> str:
         """The warning about everything that the call causes."""
-        if self.function is None:
+        if self.stored_by is not None:
+            subject = f'"{self.function}" in the function "{self.stored_by}" stores the array "{self.array}", which DaCe '
+            subject += "manages"
+        elif self.function is None:
             subject = f'Python may keep the array "{self.array}", which DaCe manages'
         else:
             caller = f', which "{self.caller}" calls,' if self.caller is not None else ""
             subject = f'The function "{self.function}"{caller} may keep the array "{self.array}", which DaCe manages'
         text = f'Performance warning: {subject}\n  in File "{self.filename}", line {self.line}\n  code: {self.code}\n'
         text += "Consequences:\n" + "".join(f"  - {each}\n" for each in dict.fromkeys(consequences))
+        if self.stored_by is not None:
+            return text + (
+                "To avoid this, store the values in an array instead of a Python object. Otherwise, store a copy in "
+                f'"{self.stored_by}", and place the decorator @dace.readonly on this function, as it does not keep its '
+                "arguments then."
+            )
         if self.function is None:
             return text + "To avoid this, store the values in an array instead of a Python object."
         return text + (
@@ -127,7 +146,21 @@ def describe(name: str, calls: list[ast.Call], statement: ast.stmt, state: Any) 
     code = describe_statement(ast.Expr(call) if call is not None else statement, context.expression_sources)
     line = getattr(call, "lineno", None) or getattr(statement, "lineno", 0)
     function = context.describe_expression(call.func) if call is not None else None
-    return KeptArray(function, context.describe_expression(name), filename, line, code)
+    stored_by = None
+    if call is not None and _stores_arguments(call, state):
+        stored_by, function = (functions[-1].__name__, function) if functions else (None, None)
+    return KeptArray(function, context.describe_expression(name), filename, line, code, stored_by=stored_by)
+
+
+def _stores_arguments(call: ast.Call, state: Any) -> bool:
+    """Whether a call is known to store its arguments in a container of Python, such as ``values.append(x)``."""
+    from dace.frontend.python.nextgen.lowering.rules.callbacks import _global_value  # Avoid import loop
+
+    function = _global_value(call.func.id, state) if isinstance(call.func, ast.Name) else None
+    if function is None:
+        _, function = state.inference.calls.resolve_callee(call.func)
+    owner = getattr(function, "__self__", None)
+    return isinstance(owner, (list, dict, set, deque)) and function.__name__ in _STORING_METHODS
 
 
 def kept_by_nested_sdfg(sdfg: Any) -> tuple[dict[str, str], str | None]:

@@ -156,7 +156,7 @@ jobs:
 
     - name: Run probes with both frontends
       run: |
-        probes="probes_python probes_numpy probes_callbacks probes_reviewers probes_findings probes_split_python probes_split_numpy probes_split_callbacks"
+        probes="probes_python probes_numpy probes_callbacks probes_reviewers probes_findings probes_split_python probes_split_numpy probes_split_callbacks probes_integration"
         run="uv run --group testing --extra agent python tests/python_frontend/nextgen/differential/run_probes.py $probes -j $(nproc)"
         $run --classic -o callback-report/probes-classic.jsonl > /dev/null
         $run -o callback-report/probes-nextgen.jsonl > /dev/null

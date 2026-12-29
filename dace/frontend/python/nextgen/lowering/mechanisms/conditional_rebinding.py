@@ -2,10 +2,11 @@
 """
 Loops that may not assign a new array to a name, although they contain such an assignment.
 
-A name that a loop assigns (``x = A`` before ``for i in range(n): x = x + 1``) gets a container of its own, which receives a
-copy of the previous array before the loop. If the loop does not run, or stops before the assignment, the name refers to
-the original array in Python. This makes a difference if the program modifies the array afterwards, by this name or another
-one. In this case, the program remembers whether the assignment ran, and the name refers to the original array otherwise::
+A name that a loop assigns (``x = A`` before ``for i in range(n): x = x + 1``) gets a container of its own, which receives
+a copy of the previous array before the loop. If the loop does not run, or stops before the assignment, the name refers
+to the original array in Python. This makes a difference if the program modifies the array afterwards, by this name or
+another one. In this case, the program remembers whether the assignment ran, and the name refers to the original array
+otherwise::
 
     original, assigned = x, False
     for i in range(n):
@@ -71,7 +72,8 @@ def _names_to_track(loop: ast.For | ast.While, state: LoweringState) -> list[str
     if following is None or is_map or state.emitter.in_dataflow_scope:
         return []
     result, changed = [], None
-    for name in sorted(_assigned_names([*loop.body, *loop.orelse]) & context.bindings.keys() - _always_assigned(loop, state)):
+    assigned = _assigned_names([*loop.body, *loop.orelse]) - _always_assigned(loop, state)
+    for name in sorted(assigned & context.bindings.keys()):
         container = context.bindings[name].container
         if container is None or not isinstance(context.containers[container], data.Array):
             continue
@@ -124,7 +126,7 @@ def _always_assigned(loop: ast.For | ast.While, state: LoweringState) -> set[str
 
 def _changed_names(statements: tuple[ast.stmt, ...], state: LoweringState) -> set[str]:
     """
-    The names whose array statements may modify, by any name. This includes all arrays that are passed to functions which
+    The names whose array statements may modify, by any name. This includes all arrays that are passed to functions that
     are not known to only read them, and those that an inlined function returns to its caller.
     """
     from dace.frontend.python.nextgen.lowering.rules.callbacks import _is_readonly_call  # Avoid import loop
@@ -134,7 +136,8 @@ def _changed_names(statements: tuple[ast.stmt, ...], state: LoweringState) -> se
     originals = [each for statement in statements for each in getattr(statement, "originals", [statement])]
     for node in (node for statement in originals for node in ast.walk(statement)):
         if isinstance(node, ast.Call):
-            method = node.func if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) else None
+            is_method = isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+            method = node.func if is_method else None
             binding = state.context.bindings.get(method.value.id) if method is not None else None
             if binding is not None and binding.kind == "container":
                 if method.attr in MODIFYING_METHODS:

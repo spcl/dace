@@ -286,23 +286,24 @@ class TreeEmitter(Observed):
         """Removes all but the first consequences, because the code that has them could not be created."""
         del self._kept[count:]
 
-    def show_warnings(self, reported: set[Any] | None = None) -> None:
+    def show_warnings(self, reported: set[Any]) -> None:
         """
         Shows each warning once.
 
-        :param reported: The calls (``KeptArray``) that were already reported when the program was converted before, if
-            it is converted again after a late failure. New ones are added.
+        :param reported: The warnings, and the calls (``KeptArray``) with a warning, that were already shown when the program
+            was converted before, if it is converted again after a late failure. New ones are added.
         """
         for message in dict.fromkeys(self._warnings):
-            warnings.warn(message)
+            if message not in reported:
+                warnings.warn(message)
+                reported.add(message)  # Not if the user turned the warning into an error
         consequences: dict[Any, list[str]] = {}
         for kept, consequence in self._kept:
             consequences.setdefault(kept, []).append(consequence)
         for kept, each in consequences.items():
-            if reported is None or kept not in reported:
+            if kept not in reported:
                 warnings.warn(kept.message(each), KeptArrayWarning)
-                if reported is not None:  # Not if the user turned the warning into an error
-                    reported.add(kept)
+                reported.add(kept)
 
     def reject_callback(self, program: str, description: str) -> None:
         """

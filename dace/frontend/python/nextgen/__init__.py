@@ -102,11 +102,12 @@ def build_schedule_tree(
         failed (see :attr:`.LoweringState.interpreted`).
     :param return_form: Which results are Python objects. The function calls itself again with this parameter if it finds
         a ``return`` statement that disagrees with a previous one.
-    :param reported: Warnings about kept arrays that were already shown (see :meth:`.TreeEmitter.show_warnings`).
+    :param reported: Warnings that were already shown (see :meth:`.TreeEmitter.show_warnings`).
     :param return_hint: The return type hint of the program. All ``return`` statements must fit it.
     :return: A verified :class:`ScheduleTreeRoot`.
     :raises CallbackNotAllowedError: If the program, or a function that it calls, needs a callback that is not allowed.
     """
+    reported = set() if reported is None else reported
     original_ast = astutils.copy_tree(parsed_ast.preprocessed_ast)  # Canonicalization changes the program
     program = _program_node(parsed_ast)
 
@@ -158,7 +159,6 @@ def build_schedule_tree(
     context = create_context({})
 
     context.return_hint = return_hint
-    warn_about_missing_results(program, context, is_hinted=return_hint is not None)
     context.return_form = (return_form or ReturnForm()).restarted(context.revision)
 
     def restart(symbols: frozenset[str]) -> tn.ScheduleTreeRoot:
@@ -187,6 +187,7 @@ def build_schedule_tree(
 
     # Lowering. The number of statements is a lower bound, as inlined functions also advance the progress bar.
     state = create_state(context)
+    warn_about_missing_results(program, state, is_hinted=return_hint is not None)
     check_return_statements(program.body, state)
     add_missing_return(program, context.return_form, return_hint)
     state.interpreted = interpreted or {}
@@ -244,7 +245,8 @@ def build_schedule_tree(
     # Verification
     verify_tree(root, context.tasklet_names)
 
-    warn_about_runtime_indices(root, parsed_ast.filename)
+    warn_about_runtime_indices(root, parsed_ast.filename, state.emitter)
+    state.emitter.show_warnings(reported)
 
     # Creates functions from the source code of callbacks, so that the tree and its SDFG can be called directly
     root.materialize_callbacks()

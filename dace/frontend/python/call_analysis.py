@@ -1202,12 +1202,18 @@ class _Callee:
         return id(self.function), tuple((name, *map(id, values)) for name, values in self.values.items())
 
 
+#: Methods of containers that store their arguments, but do not use what the container contains
+_STORING_METHODS = frozenset({"add", "append", "appendleft", "clear", "extend", "extendleft", "insert"})
+
+
 @dataclass
 class Uses:
     """What a part of a program assigns and reads. The values of the dictionary describe where it is assigned."""
 
     assigned: dict[ReboundValue, str] = field(default_factory=dict)
     read: set[ReboundValue] = field(default_factory=set)
+    #: What is read in another way than to store something in a container (``values.append(x)``)
+    used: set[ReboundValue] = field(default_factory=set)
     arrays: dict[int, Any] = field(default_factory=dict)  #: Arrays whose contents may be used, by their ``id``
     any_array: bool = False  #: Whether other arrays may be used as well
     callees: list[_Callee] = field(default_factory=list)  #: Functions that are not part of the other fields
@@ -1217,6 +1223,7 @@ class Uses:
         for value, place in other.assigned.items():
             self.assigned.setdefault(value, place)
         self.read |= other.read
+        self.used |= other.used
         self.arrays |= other.arrays
         self.any_array |= other.any_array
 
@@ -1528,6 +1535,7 @@ class CallAnalysis:
         """
         result = Uses()
         receivers: set[ast.expr] = set()
+        only_extended: set[ast.expr] = set()
         updated: set[ast.expr] = set()
         called: set[ast.expr] = set()
         compiled: set[ast.AST] = set()  # The contents of tasklets, which cannot run Python code
@@ -1540,7 +1548,7 @@ class CallAnalysis:
             if isinstance(each, ast.AugAssign):
                 values = scope.objects(each.target)
                 if with_reads and isinstance(each.target, (ast.Attribute, ast.Subscript, ast.Name)):
-                    self.add_read(each.target, scope, result)
+                    self._add_use(each.target, scope, result)
                 for value in values:
                     if isinstance(value, CONTAINERS) and not self.is_literal(value):
                         self._assign(ReboundValue(value), each, scope, result)
@@ -1552,6 +1560,8 @@ class CallAnalysis:
                 called.add(each.func)
                 if isinstance(each.func, ast.Attribute):
                     receivers.add(each.func.value)
+                    if each.func.attr in _STORING_METHODS:
+                        only_extended.add(each.func.value)
             elif isinstance(each, (ast.FunctionDef, ast.AsyncFunctionDef)) and not scope.is_program:
                 scope.objects(ast.Name(each.name, ast.Load()))
                 for decorator in each.decorator_list:
@@ -1571,7 +1581,10 @@ class CallAnalysis:
                     continue
                 if isinstance(each.ctx, ast.Load):
                     # ``values.append`` and ``values[0]`` do not use all contents of ``values``
-                    self.add_read(each, scope, result, contents=each not in receivers)
+                    if each in only_extended:
+                        self.add_read(each, scope, result, contents=False)
+                    else:
+                        self._add_use(each, scope, result, contents=each not in receivers)
                     if each not in called and not scope.is_program:
                         for value in scope.objects(each):
                             if isinstance(value, _LocalFunction):  # Other functions can call it
@@ -1744,6 +1757,13 @@ class CallAnalysis:
                 if not scope.is_program and node.attr == "__dict__":
                     self._assign(ANYTHING, node, scope, result)
                 self._add_descriptor(owner, node, "fget", scope, result)
+
+    def _add_use(self, node: ast.expr, scope: Scope, result: Uses, contents: bool = True) -> None:
+        """Like :meth:`add_read`, for expressions whose value the program uses (see :attr:`Uses.used`)."""
+        found = Uses(callees=result.callees)
+        self.add_read(node, scope, found, contents)
+        found.used = found.read
+        result.include(found)
 
     def _add_descriptor(self, owner: Any, node: ast.Attribute, kind: str, scope: Scope, result: Uses) -> None:
         """Adds the function that runs if a property or another descriptor is read (``fget``) or assigned (``fset``)."""

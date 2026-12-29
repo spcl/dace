@@ -32,6 +32,7 @@ from dace.config import Config
 from dace.frontend.python import astutils, iterators, rebound_values, return_hints
 from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, InvalidProgram
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
+from dace.frontend.python.nextgen.canonical.effects import MODIFYING_METHODS
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
@@ -136,7 +137,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         _separate_array(name, name in flow.reads | unassigned, flow.reads, statement, state)
     live = state.context.live_names
     for name in unassigned - flow.reads - kept:
-        if not live.contains(name, live.current()):  # Nothing uses its value, which may be the symbol of an earlier loop
+        if not live.contains(name, live.current()):  # Nothing uses the value, which may be a symbol of an earlier loop
             inputs.values[name] = ast.Constant(value=None)
     # The inputs must be known before the names refer to the results
     for name in sorted(flow.reads | unassigned):
@@ -478,7 +479,7 @@ def _kept_results(
 ) -> set[str]:
     """
     Finds the arrays that a callback both creates and passes to a function that may keep them. If the declared container
-    of the name received a copy of the result, the kept array would miss later changes, so the name refers to the object.
+    of the name received a copy of the result, the kept array would miss later changes. The name refers to the object.
 
     :param names: The names whose container the callback could write.
     """
@@ -500,8 +501,8 @@ def _kept_results(
             receiver = kept_arrays.describe(name, calls, statements[0], state)
             state.emitter.report_kept(
                 receiver,
-                f'the statements after line {getattr(statements[0], "lineno", 0)} access "{receiver.array}" in the Python '
-                "interpreter, although its type is declared, since they must use the same array as the function",
+                f'the statements after line {getattr(statements[0], "lineno", 0)} access "{receiver.array}" in the '
+                "Python interpreter, although its type is declared, since they must use the same array as the function",
             )
     return result
 
@@ -770,6 +771,11 @@ def _is_readonly_call(call: ast.Call, state: LoweringState) -> bool:
         name, callee = state.inference.calls.resolve_callee(call.func)
     if is_readonly(callee):
         return True
+    if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name) and len(call.args) <= 1:
+        binding, method = state.context.resolve(call.func.value.id), call.func.attr
+        descriptor = state.context.containers.get(binding.container) if binding is not None else None
+        if isinstance(descriptor, data.Array) and not isinstance(descriptor.dtype, dtypes.pyobject):
+            return hasattr(numpy.ndarray, method) and method not in MODIFYING_METHODS  # For example, ``x.tolist()``
     try:
         if callee in READONLY_FUNCTIONS:
             return "key" not in keywords and "default" not in keywords
