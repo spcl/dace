@@ -307,7 +307,8 @@ class AccessInference:
         if not isinstance(value, slice):
             return None
         parts = (value.start, value.stop, value.step)
-        return ast.Slice(*(None if part is None else ast.Constant(value=part) for part in parts))
+        convert = {part: astutils.symbolic_ast(part) for part in parts if symbolic.issymbolic(part)}
+        return ast.Slice(*(None if each is None else convert.get(each, ast.Constant(each)) for each in parts))
 
     def _index_tuple(self, elements: list[ast.expr]) -> ast.Slice | ast.Tuple:
         """Creates a tuple, or a slice if it is the only element: Preprocessing puts ``slice`` objects in tuples."""

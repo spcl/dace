@@ -356,6 +356,11 @@ class CallInference:
             result = self.context.replacement_results.run(node, descriptors)
             if result is None:
                 return None
+            if result.is_compile_time_value and node.qualname == "slice":
+                (value,) = result.value  # The classic frontend uses it as an index, and expects a tuple
+                if any(isinstance(each, str) for each in (value.start, value.stop, value.step)):
+                    return None  # The value of a container is only known at run time
+                return Inferred(kind="constant", value=value)
             if result.is_compile_time_value:
                 kind = "symbolic" if symbolic.issymbolic(result.value) else "constant"
                 return Inferred(kind=kind, value=result.value)

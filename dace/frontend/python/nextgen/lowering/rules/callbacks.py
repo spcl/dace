@@ -893,6 +893,10 @@ class _CallbackInputs:
 
         if symbolic.issymbolic(value):
             value = astutils.symbolic_ast(value)  # The callback receives the values of the symbols
+        elif isinstance(value, slice) and any(map(symbolic.issymbolic, (value.start, value.stop, value.step))):
+            function = ast.Name(id=_constant_reference(slice, self.state), ctx=ast.Load())
+            parts = [astutils.symbolic_ast(each) for each in (value.start, value.stop, value.step)]
+            value = ast.Call(func=function, args=parts, keywords=[])
         if isinstance(value, ast.expr):
             self._add_names_of(value)
             self.values[name] = astutils.copy_tree(value)
