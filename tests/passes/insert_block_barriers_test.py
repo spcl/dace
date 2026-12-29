@@ -135,6 +135,19 @@ def test_a_state_waits_before_it_overwrites_what_a_condition_read():
     assert len(before) == 1 and len(after) == 1
 
 
+# Reproducer (never remove): a thread overwrote a global element that a late thread had yet to load (#2259 review)
+def test_a_map_waits_before_it_overwrites_what_every_thread_loads():
+    inner = dace.SDFG("load_then_overwrite")
+    sdfg = kernel_around("load", inner)
+    inner.add_scalar("first", dace.int32, storage=dtypes.StorageType.Register, transient=True)
+    load = inner.add_state("load", is_start_block=True)
+    load.add_nedge(load.add_read("A"), load.add_write("first"), dace.Memlet("A[0]"))
+    overwrite = inner.add_state_after(load, "overwrite")
+    add_block_map(overwrite, "overwrite", "first[0]", "A[t]")
+    InsertBlockBarriers().apply_pass(sdfg, {})
+    assert len(barriers(load)) == 1 and not barriers(overwrite)
+
+
 def test_a_kernel_of_one_map_has_no_barrier():
     inner = dace.SDFG("one_map")
     sdfg = kernel_around("single", inner)
@@ -149,4 +162,5 @@ if __name__ == "__main__":
     test_a_transition_waits_for_the_map_that_writes_what_it_reads()
     test_a_sequential_map_waits_after_the_map_that_reads_its_shared_memory()
     test_a_state_waits_before_it_overwrites_what_a_condition_read()
+    test_a_map_waits_before_it_overwrites_what_every_thread_loads()
     test_a_kernel_of_one_map_has_no_barrier()

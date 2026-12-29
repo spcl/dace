@@ -19,7 +19,14 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.graph import NodeT
 from dace.sdfg.nodes import Node
-from dace.sdfg.state import AbstractControlFlowRegion, BreakBlock, ContinueBlock, LoopRegion, ReturnBlock
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    BreakBlock,
+    ConditionalBlock,
+    ContinueBlock,
+    LoopRegion,
+    ReturnBlock,
+)
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -197,6 +204,23 @@ def meta_reads_gpu_written(block, sdfg: SDFG, gpu_written: OrderedSet) -> bool:
     reads a GPU-written array. That code runs on the host before anything inside ``block``."""
     reads = {str(sym) for code in block.get_meta_codeblocks() for sym in code.get_free_symbols()}
     return bool(reads & sdfg.arrays.keys() & gpu_written)
+
+
+def next_iteration_reads_gpu_written(loop: LoopRegion, sdfg: SDFG, gpu_written: OrderedSet) -> bool:
+    """Whether control-flow code or a kernel launch anywhere in ``loop`` reads, on the host, an array the loop's GPU work
+    writes: the next iteration reads it, and no edge leads there."""
+    written = gpu_written & loop.read_and_write_sets()[1]
+    regions = list(loop.all_control_flow_regions())
+    return (
+        any(meta_reads_gpu_written(region, sdfg, written) for region in regions)
+        or any(
+            iedge_reads_gpu_array(edge.data, sdfg, written)
+            for region in regions
+            if not isinstance(region, ConditionalBlock)
+            for edge in region.edges()
+        )
+        or launches_read_gpu_written(loop, written)
+    )
 
 
 def block_reads_gpu_written(block, gpu_written: OrderedSet) -> bool:
@@ -521,11 +545,12 @@ class AutoGPUStreamScheduler(ppl.Pass):
                 edges_to_splice.append((region, edge))
                 synced_edges.add(edge)
 
-        # The host evaluates a GPU loop's condition and update after each iteration's GPU work
+        # The host evaluates a GPU loop's condition and update, and the next iteration's branches and launches, after each
+        # iteration's GPU work
         for loop in level.all_control_flow_regions(recursive=True):
             if not (isinstance(loop, LoopRegion) and loop.sdfg is level and self.block_kind(loop) == NodeKind.GPU):
                 continue
-            if not meta_reads_gpu_written(loop, level, gpu_written):
+            if not next_iteration_reads_gpu_written(loop, level, gpu_written):
                 continue
             for block in list(loop.nodes()):
                 if loop.out_degree(block) > 0 or isinstance(block, (BreakBlock, ContinueBlock, ReturnBlock)):
