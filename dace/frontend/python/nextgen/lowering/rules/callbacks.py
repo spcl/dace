@@ -86,8 +86,8 @@ READONLY_NUMPY_FUNCTIONS = frozenset(
     "random.random random.random_sample random.seed random.standard_normal random.uniform".split()
 )
 
-#: In classes, Python changes names that start with two underscores, unless they end with them as well. In callbacks, names
-#: of the frontend have this suffix in classes, and refer to the same object as the name without it.
+#: In classes, Python changes names that start with two underscores, unless they end with them as well. In callbacks,
+#: names of the frontend have this suffix in classes, and refer to the same object as the name without it.
 _NAME_IN_CLASS = "_in_class__"
 
 #: What Python calls for augmented assignments
@@ -119,7 +119,8 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
             _leave_program(state)
             return
     _report_callback(statement, state)
-    statements = [_reconstitute_source(original, state) for original in statement.originals]
+    statements = [*_passed_functions(statement), *statement.originals]
+    statements = [_reconstitute_source(original, state) for original in statements]
     flow = name_flow(statements)
 
     # Conditionally assigned names keep their value, or are None if they had none
@@ -887,6 +888,8 @@ class _CallbackInputs:
             self.symbols[name] = str(value)
         elif isinstance(value, slice):
             self._add_value(name, value)
+        elif isinstance(value, ast.FunctionDef):  # The caller has to run this call in a callback
+            self._fail(f'uses "{name}", which is a nested function of the caller')
         elif value is not None:
             constant = _constant_reference(value, self.state, name)
             if constant != name:
@@ -1171,6 +1174,13 @@ def _is_same_object(first: object, second: object) -> bool:
     return isinstance(first, created) and type(first) is type(second) and first == second
 
 
+def _passed_functions(statement: OpaqueStmt) -> list[ast.stmt]:
+    """The nested functions that a statement contains as arguments, where preprocessing inserts their definitions."""
+    nodes = (node for original in statement.originals for node in ast.walk(original))
+    values = [node.value for node in nodes if isinstance(node, ast.Constant)]
+    return list({value.name: value for value in values if isinstance(value, ast.FunctionDef)}.values())
+
+
 def _is_struct_field(node: ast.Attribute, state: LoweringState) -> bool:
     """Whether an attribute access names a field of a struct-typed container."""
     if not isinstance(node.value, ast.Name):
@@ -1256,6 +1266,8 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             """Returns the source expression of an embedded object, or None for literals and other expressions."""
             if not isinstance(node, ast.Constant) or is_literal_constant(node.value):
                 return None
+            if isinstance(node.value, ast.FunctionDef):
+                return ast.Name(id=node.value.name, ctx=ast.Load())
             qualname = getattr(node, "qualname", None)
             if qualname is not None:
                 try:

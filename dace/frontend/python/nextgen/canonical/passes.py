@@ -423,7 +423,7 @@ class InlineLambdas(_BodyTransformer):
         return _located(_assign(statement.name, ast.Lambda(statement.args, body[0].value), statement), statement)
 
     def _collect(self, tree: ast.FunctionDef) -> dict[str, ast.Lambda]:
-        """Finds the names outside of classes that are bound exactly once in all scopes, to a lambda that can be inlined."""
+        """Finds the names outside of classes that are bound once in all scopes, to a lambda that can be inlined."""
         counts: dict[str, int] = {}
         for node in cpa.walk(tree):
             for name in _bound_names(node):

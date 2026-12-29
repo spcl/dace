@@ -40,8 +40,8 @@ def record_assignment(name: str, is_numpy: bool, state: LoweringState) -> None:
 
 def scalar_type(container: str, state: LoweringState) -> str | None:
     """
-    Returns the name of the type in ``numpy`` that the value of a container has in Python, or None if it is not a scalar,
-    or may be a Python number.
+    Returns the name of the type in ``numpy`` that the value of a container has in Python, or None if it is not a
+    scalar, or may be a Python number.
     """
     descriptor = state.context.containers[container]
     if not isinstance(descriptor, data.Scalar) or not state.context.numpy_scalars.get(container):
@@ -100,7 +100,8 @@ def _returns_numpy_scalar(call: ast.Call, state: LoweringState) -> bool:
 
 def _is_array(node: ast.expr, state: LoweringState) -> bool:
     """Whether an expression refers to an array whose elements are NumPy scalars, as opposed to a list of numbers."""
-    if isinstance(node, ast.Subscript) or isinstance(node, ast.Attribute) and node.attr in ("T", "flat", "imag", "real"):
+    is_part = isinstance(node, ast.Attribute) and node.attr in ("T", "flat", "imag", "real")
+    if is_part or isinstance(node, ast.Subscript):
         return _is_array(node.value, state)
     binding = state.context.resolve(node.id) if isinstance(node, ast.Name) else None
     if binding is None or binding.kind != "container":

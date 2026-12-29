@@ -236,6 +236,38 @@ def test_classes(function):
     assert dace.program(function)(3) == function(3)
 
 
+# Nested functions
+
+
+def call_with_zero(function):
+    return {"result": function(0)}
+
+
+def passed_to_python(A, n: dace.int64):
+    def key(i):
+        t = n + i
+        return -t
+
+    return sorted([3, 1, 2], key=key), max([1, 2], key=key)
+
+
+def passed_to_inlined_function(A, n: dace.int64):
+    def add(i):
+        return n + i
+
+    A += 1
+    n = n + 4
+    A += 1
+    return call_with_zero(add)
+
+
+@pytest.mark.parametrize("function", [passed_to_python, passed_to_inlined_function])
+def test_nested_function_as_argument(function):
+    first, second = np.ones(3), np.ones(3)
+    assert dace.program(function)(first, 1) == function(second, 1)
+    np.testing.assert_array_equal(first, second)
+
+
 # Slices
 
 
@@ -392,9 +424,8 @@ def python_numbers(A, n):
 
 def functions_of_numbers(A, n):
     x = A[0]
-    return types_of(
-        math.sin(n), np.sin(n), np.sqrt(x), min(x, A[1]), max(n, 2), round(x, 1), round(x), np.float32(n), np.allclose(A, A)
-    )
+    first = types_of(math.sin(n), np.sin(n), np.sqrt(x), min(x, A[1]), max(n, 2))
+    return first, types_of(round(x, 1), round(x), np.float32(n), np.allclose(A, A))
 
 
 def reductions(A, n):

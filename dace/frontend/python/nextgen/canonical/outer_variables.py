@@ -9,7 +9,8 @@ the variables by items and attributes of objects that all generated functions sh
 - Global variables that the program assigns become items of the real dictionary of the module.
 - Variables of the function that contains the program become the contents of their real closure cell.
 - Variables of the program that a nested function assigns are stored in a :class:`Variable`. This also applies to
-  variables that the program assigns after it defined a nested function or class that reads them, which sees the new value.
+  variables that the program assigns after the definition of a nested function or class that reads them, which sees the
+  new value.
 
 This happens before the global names of the program are resolved. Reads of existing global variables (except
 for arrays) and closure cells keep their name, as :mod:`dace.frontend.python.rebound_values` finds out which of them see a new value.
@@ -319,8 +320,8 @@ def assigns_outer_variables(tree: ast.AST) -> bool:
 
 def _assigned_after_capture(scopes: dict[ast.AST, _Scope], program: _Scope) -> set[str]:
     """
-    The variables that the program assigns after it defined a function that reads them. This only includes functions that
-    always run in the interpreter: methods, and functions with several statements that are not generators.
+    The variables that the program assigns after the definition of a function that reads them. This only includes
+    functions that always run in the interpreter: methods, and functions with several statements, except generators.
     """
     result: set[str] = set()
     for node, scope in scopes.items():
