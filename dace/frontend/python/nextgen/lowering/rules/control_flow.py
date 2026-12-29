@@ -32,8 +32,8 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
     static_values,
 )
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
-from dace.frontend.python.nextgen.semantics.indexing import index_slots
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
+from dace.frontend.python.nextgen.semantics.indexing import index_slots
 from dace.frontend.python.nextgen.semantics.inferred import is_fractional
 from dace.frontend.python.nextgen.semantics.joins import merge_branches
 from dace.frontend.python.nextgen.verify import BUILTIN_NAMES
@@ -117,21 +117,10 @@ def _lower_if_chain(
     return branch_scopes, branch_ends
 
 
-def _selects_array(node: ast.Subscript, state: LoweringState) -> bool:
-    """Whether a subscript selects several elements with a slice."""
-    if not any(isinstance(each, ast.Slice) for each in index_slots(node.slice)):
-        return False
-    try:
-        inferred = state.inference.infer(node)
-    except UnsupportedFeatureError:
-        return False
-    return inferred.is_data and any(size != 1 for size in inferred.descriptor.shape)
-
-
 def _python_object_in(test: ast.expr, state: LoweringState) -> str | None:
     """
     The first name in a condition that refers to a Python object, which only the interpreter can evaluate, or None. This
-    includes the truth value of an array, which is an error in Python unless it has one element.
+    includes the truth value of an array or slice, which is an error in Python unless it has one element.
     """
     elements = {id(node.value) for node in ast.walk(test) if isinstance(node, (ast.Subscript, ast.Attribute))}
     elements.update(id(each) for node in ast.walk(test) if isinstance(node, ast.Call) for each in node.args)
@@ -139,7 +128,7 @@ def _python_object_in(test: ast.expr, state: LoweringState) -> str | None:
         if isinstance(node, ast.Compare) and all(isinstance(each, (ast.Is, ast.IsNot)) for each in node.ops):
             elements.update(id(each) for each in (node.left, *node.comparators))
     for node in ast.walk(test):
-        if isinstance(node, ast.Subscript) and id(node) not in elements and _selects_array(node, state):
+        if isinstance(node, ast.Subscript) and any(isinstance(each, ast.Slice) for each in index_slots(node.slice)):
             return next(each.id for each in ast.walk(node.value) if isinstance(each, ast.Name))
         binding = state.context.resolve(node.id) if isinstance(node, ast.Name) else None
         descriptor = state.context.containers.get(binding.container) if binding is not None else None

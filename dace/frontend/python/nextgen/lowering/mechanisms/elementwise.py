@@ -377,7 +377,8 @@ def emit_ufunc(
         access = resolve_access(argument, state)
         if access is not None:
             operands.append((connector, access))
-            operand_values.append(access.descriptor)
+            is_number = state.inference.is_python_number(argument)
+            operand_values.append(access.descriptor.dtype.type(1).item() if is_number else access.descriptor)
             continue
         inferred = state.inference.infer(argument)
         if inferred.kind not in ("constant", "symbolic"):
