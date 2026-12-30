@@ -95,6 +95,34 @@ def test_hints_of_dace_types():
     assert np.array_equal(A, np.arange(4.0) + 3)
 
 
+def test_check_in_the_callback_of_an_inlined_function():
+    """The function is compiled, but its first and last statements run in Python together with the check."""
+    holder = Holder()
+    FUNCTIONS["opaque"] = lambda: None
+
+    def inlined(A):
+        opaque()
+        A += 1
+        opaque()
+
+    @dace.program
+    def program(A: dace.float64[4]):
+        inlined(A)
+        A += holder.array
+
+    assert len(generated_callbacks(program.to_sdfg(simplify=False))) == 2
+    A = np.zeros(4)
+    program(A)
+    assert np.array_equal(A, np.full(4, 2.0))
+    FUNCTIONS["opaque"] = holder.swap
+    program(A)  # The second call restores the array
+    assert np.array_equal(A, np.full(4, 4.0))
+    calls = iter([holder.swap, lambda: None])
+    FUNCTIONS["opaque"] = lambda: next(calls)()
+    with pytest.raises(RuntimeError, match="assigned"):
+        program(A)
+
+
 # Checks and callbacks that are necessary
 
 

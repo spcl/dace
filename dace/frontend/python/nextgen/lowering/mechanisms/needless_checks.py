@@ -12,6 +12,9 @@ from dace.frontend.python import rebound_values
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
+#: Why a check is a callback
+REASON = "checks that a function call does not replace values that the program uses"
+
 
 def remove_needless_checks(root: tn.ScheduleTreeRoot, callables: dict[str, Any]) -> None:
     """
@@ -49,6 +52,10 @@ def _remove_in_scope(scope: tn.ScheduleTreeScope, root: tn.ScheduleTreeRoot, cal
         remaining = [each for each in node.code.code if each is not statement]
         if remaining:
             node.code = CodeBlock(remaining)
+            is_check = (rebound_values.guard_of(rebound_values.called_function(each, callables)) for each in remaining)
+            if not any(is_check):
+                reasons = node.reason.split("; ")
+                node.reason = "; ".join(each for each in reasons if each != f"[rebound-value] {REASON}")
         else:
             scope.children = [each for each in scope.children if each is not node]
             root.callback_mapping.pop(node.outlined_function_name, None)

@@ -23,6 +23,7 @@ from dace.frontend.python.nextgen.lowering.access import (
 from dace.frontend.python.nextgen.lowering.mechanisms import (
     creation,
     elementwise,
+    needless_checks,
     streams,
 )
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
@@ -44,7 +45,7 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
         if call.func.rebound_value is not None:
             reason = f'"{astutils.unparse(call.func.rebound_value)}" can change while the program runs'
         else:
-            reason = "checks that a function call does not replace values that the program uses"
+            reason = needless_checks.REASON
         fallback.fallback_to_callback(statement, state, reason, category="rebound-value")
         return
     if _is_forced_callback(call, qualname, callee):
