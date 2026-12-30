@@ -279,7 +279,10 @@ class LoopPeeling(LoopUnroll):
             iterations = [(i, start + (i * stride)) for i in range(self.count)]
             if not iterations:
                 return iterations, None, None
-            new_start = symbolic.evaluate(start + (self.count * stride), sdfg.constants)
+            new_start = start + (self.count * stride)
+            if symbolic.issymbolic(new_start, sdfg.constants):
+                raise ValueError(f"The new start {new_start} of the remaining loop is not a constant")
+            new_start = symbolic.evaluate(new_start, sdfg.constants)
             return iterations, f"{loop.loop_variable} = {new_start}", None
         if any(loop_analysis.body_writes(loop, value) for value in (end, stride)):
             raise ValueError("The body changes the bound that the last iterations depend on")

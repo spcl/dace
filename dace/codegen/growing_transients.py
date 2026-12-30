@@ -1,9 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""A transient is allocated once, at the size its symbols have then. Where an assignment raises that size and the array
-is written afterwards, the generated program stops with an error instead of writing past the end of the buffer."""
+"""A transient is allocated once, at the size its symbols have then. Where an assignment raises that size while the
+array is allocated, and the array is written afterwards, the generated program stops with an error instead of writing
+past the end of the buffer."""
 
 from collections.abc import Iterator
+from typing import NamedTuple
 
 from ordered_set import OrderedSet
 
@@ -11,7 +13,7 @@ from dace import cpf_lowering, data, dtypes, symbolic
 from dace.codegen.common import sym2cpp
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.state import ControlFlowBlock, LoopRegion
+from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, LoopRegion
 
 
 def size_symbols(desc: data.Data) -> set[str]:
@@ -32,7 +34,10 @@ def states_from(block: ControlFlowBlock) -> Iterator[SDFGState]:
                     frontier.append(edge.dst)
         # A loop around runs its body again
         for reached in region.nodes() if isinstance(region, LoopRegion) else seen:
-            yield from [reached] if isinstance(reached, SDFGState) else reached.states()
+            if isinstance(reached, SDFGState):
+                yield reached
+            elif isinstance(reached, AbstractControlFlowRegion):  # A break, continue or return block has no states
+                yield from reached.states()
         block = region
 
 
@@ -48,10 +53,53 @@ def written_from(block: ControlFlowBlock, name: str) -> bool:
     )
 
 
+class Lifetime(NamedTuple):
+    """The scopes that allocate a transient and those that free it: SDFGs, control flow blocks and states."""
+
+    allocated: list[SDFG | ControlFlowBlock]
+    freed: list[SDFG | ControlFlowBlock]
+
+
+def ancestors(block: ControlFlowBlock | SDFG) -> list[ControlFlowBlock | SDFG]:
+    """``block`` and the regions around it, up to its SDFG."""
+    chain = [block]
+    while not isinstance(chain[-1], SDFG):
+        chain.append(chain[-1].parent_graph)
+    return chain
+
+
+def allocated_before(block: ControlFlowBlock, lifetime: Lifetime) -> bool:
+    """Whether the buffer can exist on an edge into ``block``."""
+    around = ancestors(block)[1:]  # The regions the edge is part of
+    for start in lifetime.allocated:
+        for end in lifetime.freed or [block.sdfg]:
+            # A scope around the edge, or one of another SDFG, holds the buffer while the edge runs
+            if start in around or end in around or ancestors(start)[-1] is not block.sdfg:
+                return True
+            if start is end:
+                continue
+            starts, ends = ancestors(start), ancestors(end)
+            region = next(r for r in starts[1:] if r in ends[1:])
+            first, last = starts[starts.index(region) - 1], ends[ends.index(region) - 1]
+            seen = OrderedSet([first])
+            frontier = [first]
+            while frontier:
+                node = frontier.pop()
+                for edge in region.out_edges(node) if node is not last else ():
+                    if edge.dst not in seen:
+                        seen.add(edge.dst)
+                        frontier.append(edge.dst)
+            seen.discard(first)
+            if first is last or any(reached in seen for reached in ancestors(block)):
+                return True
+    return False
+
+
 class GrowthChecks:
     """The capacities the program keeps, and the checks against them."""
 
-    def __init__(self, top_sdfg: SDFG, sized_anew: set[tuple[int, str]]):
+    def __init__(self, top_sdfg: SDFG, sized_anew: set[tuple[int, str]], lifetimes: dict[tuple[int, str], Lifetime]):
+        self.lifetimes = lifetimes
         #: ``(cfg_id, name)`` of each transient an assignment may outgrow, to its SDFG
         self.watched: dict[tuple[int, str], SDFG] = {}
         for sdfg in top_sdfg.all_sdfgs_recursive():
@@ -66,6 +114,7 @@ class GrowthChecks:
                     and not isinstance(desc, (data.View, data.Reference))
                     and desc.lifetime != dtypes.AllocationLifetime.External
                     and (sdfg.cfg_id, name) not in sized_anew
+                    and (sdfg.cfg_id, name) in lifetimes
                     and size_symbols(desc) & assigned
                 ):
                     self.watched[(sdfg.cfg_id, name)] = sdfg
@@ -117,7 +166,12 @@ class GrowthChecks:
         code = ""
         for cfg_id, name in self.watched:
             desc = sdfg.arrays.get(name) if cfg_id == sdfg.cfg_id else None
-            if desc is None or not size_symbols(desc) & assignments.keys() or not written_from(block, name):
+            if (
+                desc is None
+                or not size_symbols(desc) & assignments.keys()
+                or not allocated_before(block, self.lifetimes[(cfg_id, name)])
+                or not written_from(block, name)
+            ):
                 continue
             size = symbolic.pystr_to_symbolic(desc.total_size)
             values = {

@@ -9,6 +9,7 @@ import pytest
 import dace
 from dace import InterstateEdge, Memlet
 from dace.codegen import cpf
+from dace.sdfg.state import BreakBlock, LoopRegion
 
 
 def resized(name: str, assignments: dict[str, str], written: str) -> dace.SDFG:
@@ -78,6 +79,41 @@ def test_a_size_that_falls_below_zero_with_nothing_to_write_does_not_stop():
     sdfg = resized("negative", {"N": "M"}, "0:N")
     out = np.zeros(1)
     sdfg(out=out, N=4, M=-1)
+    assert out[0] == 8
+
+
+# Reproducer (never remove): a break behind the assignment stopped code generation with AttributeError (gmres)
+def test_a_break_behind_the_assignment_generates_code():
+    sdfg = resized("growing_break", {"N": "N + 4"}, "0:N")
+    put = sdfg.sink_nodes()[0]
+    loop = LoopRegion("l", "k < 1", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(put, loop, InterstateEdge())
+    loop.add_state("body", is_start_block=True)
+    stop = BreakBlock("stop")
+    loop.add_node(stop)
+    loop.add_edge(loop.start_block, stop, InterstateEdge())
+
+    with pytest.raises(RuntimeError, match="outgrew|raised the size"):
+        sdfg(out=np.zeros(1), N=8, M=0)
+
+
+# Reproducer (never remove): a check compared with no allocation where the array is allocated later (conv_2d)
+def test_a_size_assigned_before_the_allocation_is_not_checked():
+    sdfg = dace.SDFG("allocated_after_the_size")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_transient("A", ["N"], dace.float64, storage=dace.StorageType.CPU_Heap)
+    first = sdfg.add_state(is_start_block=True)
+    second = sdfg.add_state()
+    sdfg.add_edge(first, second, InterstateEdge(assignments={"N": "8"}))
+    second.add_mapped_tasklet("fill", {"i": "0:N"}, {}, "o = i + 7", {"o": Memlet("A[i]")}, external_edges=True)
+    third = sdfg.add_state_after(second)
+    third.add_nedge(third.add_read("A"), third.add_write("out"), Memlet("A[1] -> out[0]"))
+
+    assert "__capacity_" not in "".join(obj.clean_code for obj in sdfg.generate_code())
+    out = np.zeros(1)
+    sdfg(out=out)
     assert out[0] == 8
 
 

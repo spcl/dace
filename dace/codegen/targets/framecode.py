@@ -18,7 +18,7 @@ from dace.cli import progress
 from dace.codegen import control_flow as cflow
 from dace.codegen import dispatcher as disp
 from dace.codegen.common import codeblock_to_cpp, readable_cpu, sym2cpp
-from dace.codegen.growing_transients import GrowthChecks
+from dace.codegen.growing_transients import GrowthChecks, Lifetime
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
 from dace.sdfg import SDFG, SDFGState, nodes, utils
@@ -1549,7 +1549,16 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             } | {
                 (tsdfg.cfg_id, node.data) for entries in self.allocated_ahead.values() for tsdfg, _, node, *_ in entries
             }
-            self.growth = GrowthChecks(sdfg, sized_anew)
+            lifetimes: dict[tuple[int, str], Lifetime] = collections.defaultdict(lambda: Lifetime([], []))
+            for scope, entries in self.to_allocate.items():
+                if isinstance(scope, nodes.EntryNode):  # No assignment runs inside a map scope
+                    continue
+                for tsdfg, _, node, _, allocate, deallocate in entries:
+                    if allocate:
+                        lifetimes[(tsdfg.cfg_id, node.data)].allocated.append(scope)
+                    if deallocate:
+                        lifetimes[(tsdfg.cfg_id, node.data)].freed.append(scope)
+            self.growth = GrowthChecks(sdfg, sized_anew, dict(lifetimes))
             self.statestruct.extend(self.growth.members())
 
         # Generate code

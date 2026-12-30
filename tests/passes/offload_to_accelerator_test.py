@@ -635,6 +635,41 @@ def test_a_vendor_coefficient_may_stay_on_the_host():
     assert MergeLibraryNode.host_or_device_connectors == frozenset()
 
 
+# Reproducer (never remove): a scan seed computed on the device was copied to the host (tsvc_2_s221, 1.2.2 GPU code)
+def test_a_scan_seed_computed_on_the_device_stays_there():
+    sdfg = dace.SDFG("accelerator_device_scan_seed")
+    sdfg.add_array("x", [64], dace.float64)
+    sdfg.add_array("y", [64], dace.float64)
+    sdfg.add_array("seed", [1], dace.float64, transient=True)
+    first = sdfg.add_state("make_seed")
+    first.add_mapped_tasklet(
+        "seed",
+        {"i": "0:1"},
+        {"inp": dace.Memlet("x[i]")},
+        "o = inp",
+        {"o": dace.Memlet("seed[i]")},
+        external_edges=True,
+    )
+    second = sdfg.add_state_after(first, "scan")
+    scan = Scan("scan", op=ScanOp.SUM)
+    scan.add_in_connector("_scan_init")
+    second.add_node(scan)
+    second.add_edge(second.add_read("x"), None, scan, "_scan_in", dace.Memlet("x[0:64]"))
+    second.add_edge(second.add_read("seed"), None, scan, "_scan_init", dace.Memlet("seed[0]"))
+    second.add_edge(scan, "_scan_out", second.add_write("y"), None, dace.Memlet("y[0:64]"))
+
+    sdfg.apply_gpu_transformations()
+
+    ((read, state),) = [
+        (edge.src, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, Scan)
+        for edge in state.in_edges(node)
+        if edge.dst_conn == "_scan_init"
+    ]
+    assert state.sdfg.arrays[read.data].storage in GPU_RESIDENT_STORAGES, read.data
+
+
 @pytest.mark.gpu
 def test_a_select_with_a_host_computed_fallback_runs_on_the_device():
     """The same program, run: no host pointer reaches the kernel, and every masked-out slot is -x."""
