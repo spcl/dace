@@ -61,7 +61,11 @@ def extreme_index_sdfg(node: "ExtremeIndex", state: SDFGState, sdfg: SDFG) -> SD
     else:
         position, positions = params[axis], shape[axis]
     no_match = -1 if node.back else symstr(positions)
-    identity = dtypes.max_value(dtype) if node.FUNC == "min" else dtypes.min_value(dtype)
+    if dtype in dtypes.FLOAT_TYPES:
+        # Not the largest finite value: an infinite element has to equal the extreme found
+        identity = "inf" if node.FUNC == "min" else "-inf"
+    else:
+        identity = dtypes.max_value(dtype) if node.FUNC == "min" else dtypes.min_value(dtype)
     pick = "max" if node.back else "min"
     offset = 1 if node.one_based else 0
 

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 
 import dace
@@ -70,7 +71,19 @@ def test_argmax_skips_masked_elements_and_takes_the_last_tie():
     assert idx[0] == 1  # x[0] is the largest unmasked element
 
 
+# Reproducer (never remove): an array whose extreme is infinite found no element, and the index was out of range
+# (review of ArgMin / ArgMax)
+def test_argmin_finds_an_infinite_extreme():
+    for node_cls, value in ((ArgMin, np.inf), (ArgMax, -np.inf)):
+        x = np.full(3, value)
+        sdfg = _build_whole(node_cls, x.shape, dace.float64)
+        idx = np.zeros(1, dtype=np.int32)
+        sdfg(v=x, idx=idx)
+        assert idx[0] == 1
+
+
 if __name__ == "__main__":
     test_argmax_3d_whole_array_returns_subscript()
     test_argmin_2d_dim2()
     test_argmax_skips_masked_elements_and_takes_the_last_tie()
+    test_argmin_finds_an_infinite_extreme()
