@@ -21,6 +21,7 @@ from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
+from dace.utils import prod
 
 #: Per-dimension matmul extent at or below which canonicalization picks an inlined expansion over
 #: a BLAS call. MEASURED against OpenBLAS at 64/128/256 cubed: OpenBLAS wins at every one of them
@@ -34,23 +35,29 @@ def matmul_extents_small(state: SDFGState, node: nodes.LibraryNode, limit: int, 
     """True iff every operand/output extent of library ``node`` is provably at most ``limit``: a compile-time constant
     (a literal, or a symbol ``SDFG.specialize`` fixed), or bounded by the facts at ``node`` (a symbol relation, a
     guard, an enclosing range). A ``SMALL`` scale alone bounds nothing. ``per_matrix`` bounds only the last two
-    extents of each operand, the matrix of one product of a batch."""
+    extents of each operand, the matrix of one product of a batch. An operand of more axes is a matrix whose sides are
+    products of them, so its element count is bounded as well."""
     saw = False
     facts = None
     for e in list(state.in_edges(node)) + list(state.out_edges(node)):
         if e.data is None or e.data.subset is None:
             continue
         extents = as_range(e.data.subset).size()
-        for ext in extents[-2:] if per_matrix else extents:
+        extents = extents[-2:] if per_matrix else extents
+        axes = [ext for ext in extents if ext != 1]
+        bounds = [(ext, limit) for ext in extents]
+        if len(axes) > 2:
+            bounds.append((prod(axes), limit**2))
+        for ext, most in bounds:
             saw = True
             value = compile_time_extent(ext, state.sdfg)
             if value is not None:
-                if value > limit:
+                if value > most:
                     return False
                 continue
             if facts is None:
                 facts = SymbolResolver().facts_at(state, node)
-            if not symbolic.provably_le(ext, limit, facts):
+            if not symbolic.provably_le(ext, most, facts):
                 return False
     return saw
 
