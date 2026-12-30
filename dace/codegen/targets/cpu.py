@@ -609,7 +609,8 @@ class CPUCodeGen(TargetCodeGenerator):
             allocation = f"new {nodedesc.dtype.ctype} [{cpp.sym2cpp(arrsize)}]"
             if _use_aligned_operator_new(nodedesc):
                 align_value = _alignment_in_bytes(nodedesc)
-                allocation = f"dace::aligned_new_array<{nodedesc.dtype.ctype}>({cpp.sym2cpp(arrsize)}, {align_value})"
+                debug = ", true" if Config.get_bool("compiler", "debug_alloc") else ""
+                allocation = f"dace::aligned_new_array<{nodedesc.dtype.ctype}{debug}>({cpp.sym2cpp(arrsize)}, {align_value})"
             allocation_stream.write(f"{alloc_name} = {allocation};\n", cfg, state_id, node)
             define_var(name, DefinedType.Pointer, ctypedef)
 
@@ -670,7 +671,8 @@ class CPUCodeGen(TargetCodeGenerator):
             allocation = f"new {nodedesc.dtype.ctype} [{cpp.sym2cpp(arrsize)}]"
             if _use_aligned_operator_new(nodedesc):
                 align_value = _alignment_in_bytes(nodedesc)
-                allocation = f"dace::aligned_new_array<{nodedesc.dtype.ctype}>({cpp.sym2cpp(arrsize)}, {align_value})"
+                debug = ", true" if Config.get_bool("compiler", "debug_alloc") else ""
+                allocation = f"dace::aligned_new_array<{nodedesc.dtype.ctype}{debug}>({cpp.sym2cpp(arrsize)}, {align_value})"
 
             allocation_stream.write(
                 f"""
