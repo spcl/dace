@@ -4939,7 +4939,8 @@ class ProgramVisitor(ExtNodeVisitor):
         # Create a matching callback symbol from function type
         if not isinstance(return_type, (list, tuple)) and return_type == dtypes.typeclass(None):
             return_type = None
-        callback_type = dace.callback(return_type, *argtypes)
+        # Assignments to a container and to its elements (``A[:] = f()``) look the same in the SDFG
+        callback_type = dace.callback(return_type, *argtypes, repeats_numbers=True)
 
         if funcname not in self.sdfg.symbols:
             self.sdfg.add_symbol(funcname, callback_type)

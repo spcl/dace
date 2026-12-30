@@ -1253,7 +1253,14 @@ class callback(typeclass):
     #: list of tuples or None
     RESULT_HINTS = "Type hints of the results: "
 
-    def __init__(self, return_types, *variadic_args, size_symbols: Sequence[str] = (), deferred: bool = False):
+    def __init__(
+        self,
+        return_types,
+        *variadic_args,
+        size_symbols: Sequence[str] = (),
+        deferred: bool = False,
+        repeats_numbers: bool = False,
+    ):
         """
         :param return_types: The type(s) that the callback returns.
         :param variadic_args: The types of the arguments.
@@ -1264,11 +1271,14 @@ class callback(typeclass):
                          ``CompiledSDFG`` calls the function after the program returns. The program only records the
                          first call. The function raises an exception, and is not an argument of the generated code,
                          which does not need Python to raise exceptions this way.
+        :param repeats_numbers: If True, a number can be the result for an array, and becomes the value of all elements
+                                (``A[:] = f()``). Otherwise, the result must have the size of the array.
         """
         from dace import data
 
         self.size_symbols = list(size_symbols)
         self.deferred = deferred
+        self.repeats_numbers = repeats_numbers
         if return_types is None:
             return_types = []
         elif not isinstance(return_types, (list, tuple, set)):
@@ -1488,7 +1498,8 @@ class callback(typeclass):
             for output, value, arg, hint in zip(outputs, values, self.return_types, hints):
                 if isinstance(arg, data.Scalar) and (arg.dtype in _CHECKED_RESULT_TYPES or arg.dtype.is_complex()):
                     value = _checked_result(value, arg.dtype, hint)
-                if isinstance(output, numpy.ndarray) and output.size != numpy.size(value):
+                is_repeated = self.repeats_numbers and numpy.ndim(value) == 0
+                if isinstance(output, numpy.ndarray) and output.size != numpy.size(value) and not is_repeated:
                     # NumPy would repeat values if the shape permits it
                     raise ValueError(
                         f"A Python callback returned a value of shape {numpy.shape(value)}, but the program stores it "
@@ -1522,7 +1533,7 @@ class callback(typeclass):
         return guarded_trampoline
 
     def __hash__(self):
-        return hash((*self.return_types, *self.input_types, *self.size_symbols, self.deferred))
+        return hash((*self.return_types, *self.input_types, *self.size_symbols, self.deferred, self.repeats_numbers))
 
     def to_json(self):
         result = {
@@ -1534,6 +1545,8 @@ class callback(typeclass):
             result["size_symbols"] = self.size_symbols
         if self.deferred:
             result["deferred"] = True
+        if self.repeats_numbers:
+            result["repeats_numbers"] = True
         return result
 
     @staticmethod
@@ -1550,6 +1563,7 @@ class callback(typeclass):
             *(dace.serialize.from_json(arg, context) for arg in json_obj["arguments"]),
             size_symbols=json_obj.get("size_symbols", ()),
             deferred=json_obj.get("deferred", False),
+            repeats_numbers=json_obj.get("repeats_numbers", False),
         )
 
     def __str__(self):
@@ -1566,6 +1580,7 @@ class callback(typeclass):
             and self.return_types == other.return_types
             and self.size_symbols == other.size_symbols
             and self.deferred == other.deferred
+            and self.repeats_numbers == other.repeats_numbers
         )
 
     def __ne__(self, other):
