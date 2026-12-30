@@ -306,18 +306,23 @@ class LoopUnroll(xf.MultiStateTransformation):  # type: ignore[type-var]  # type
             unrolled_iterations.append(iteration_region)
 
         if len(unrolled_iterations) == 0:
-            s = graph.add_state(label="empty_unroll", is_start_block=True)
-            unrolled_iterations.append(s)
+            empty = graph.add_state(label="empty_unroll", is_start_block=graph.start_block is self.loop)
+            unrolled_iterations.append(empty)
 
-        if unrolled_iterations:
-            for ie in graph.in_edges(self.loop):
-                assert ie.src in graph.nodes()
-                assert unrolled_iterations[0] in graph.nodes()
-                graph.add_edge(ie.src, unrolled_iterations[0], ie.data)
-            for oe in graph.out_edges(self.loop):
-                assert unrolled_iterations[-1] in graph.nodes()
-                assert oe.dst in graph.nodes()
-                graph.add_edge(unrolled_iterations[-1], oe.dst, oe.data)
+        # The loop leaves the first value that fails its condition in its variable, the start value without an
+        # iteration. What reads it after the loop needs that assignment once the loop is gone.
+        first = unrolled_iterations[0]
+        last = unrolled_iterations[-1]
+        itervar = self.loop.loop_variable
+        if loop_analysis.read_outside(sdfg, self.loop, {itervar}, set()):
+            last = graph.add_state(self.loop.label + "_unroll_post")
+            final = symbolic.symstr(start + len(offsets) * stride)
+            graph.add_edge(unrolled_iterations[-1], last, sd.InterstateEdge(assignments={itervar: final}))
+
+        for ie in graph.in_edges(self.loop):
+            graph.add_edge(ie.src, first, ie.data)
+        for oe in graph.out_edges(self.loop):
+            graph.add_edge(last, oe.dst, oe.data)
 
         # The loop is never the start block here (a start-block loop got an empty ``pre`` predecessor
         # above), so removing it cannot orphan the parent's start -- no start-block re-designation needed.
