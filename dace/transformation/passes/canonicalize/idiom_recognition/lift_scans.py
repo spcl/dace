@@ -4440,6 +4440,9 @@ class LiftScans(ppl.Pass):
                 if isinstance(blk, SDFGState) and self.writes_nontransient(blk, sdfg):
                     return None  # phase 1 and phase 3 both re-run the preamble
 
+        if not self.preamble_reruns_alike(loop, sdfg, levels):
+            return None  # phase 3 would start from what phase 1 left behind: ``t[i] += 1`` adds twice
+
         if not self.cursor_arrays_are_isolated(loop, cursor_name, sdfg):
             return None  # in-place compaction / the scatter would race its own input
 
@@ -4920,6 +4923,17 @@ class LiftScans(ppl.Pass):
             for blk in level.preamble
             for state in ([blk] if isinstance(blk, SDFGState) else blk.states())
         ]
+
+    def preamble_reruns_alike(self, loop: LoopRegion, sdfg: SDFG, levels: tuple[NestLevel, ...]) -> bool:
+        """Whether every container a preamble writes is rewritten by each iteration before the iteration reads it."""
+        written = OrderedSet(
+            node.data
+            for state in self.preamble_states(levels)
+            for node in state.data_nodes()
+            if is_written(state, node)
+        )
+        index, shapes = AccessIndex(sdfg), RegionShapes()
+        return not any(MustDefinition(Accesses(name), index, shapes).exposed(loop) for name in written)
 
     # match helpers
 

@@ -748,6 +748,31 @@ def continue_in_guard(a: dace.float64[N], b: dace.float64[N]):
             continue
 
 
+@dace.program
+def filter_a_bumped_copy(x: dace.float64[N], out: dace.float64[N], count: dace.int64[1]):
+    t = dace.define_local([N], dace.float64)
+    for i in range(N):
+        t[i] = x[i]
+    c = 0
+    for i in range(N):
+        t[i] = t[i] + 1.0
+        if t[i] > 5.0:
+            out[c] = t[i]
+            c += 1
+    count[0] = c
+
+
+# Reproducer (never remove): the mask phase and the scatter phase both ran the increment (review of LiftScans)
+def test_refuse_a_preamble_that_updates_what_it_reads():
+    sdfg = build(filter_a_bumped_copy)
+    assert not lifted(sdfg)
+    x = np.arange(10, dtype=np.float64)
+    out, count = np.zeros(10), np.zeros(1, dtype=np.int64)
+    sdfg(x=x, out=out, count=count, N=10)
+    assert count[0] == 5
+    np.testing.assert_array_equal(out[:5], np.arange(6, 11, dtype=np.float64))
+
+
 def test_refuse_continue_in_guard():
     """Phase 1 re-executes the preamble and phase 3 the body; a control-flow escape breaks both."""
     assert not lifted(build(continue_in_guard))
@@ -1551,6 +1576,7 @@ if __name__ == "__main__":
     test_refuse_body_carried_dependence()
     test_refuse_else_arm()
     test_refuse_guard_read_array_written_anywhere_by_the_body()
+    test_refuse_a_preamble_that_updates_what_it_reads()
     test_refuse_continue_in_guard()
     test_refuse_break()
     test_a_copy_naming_one_side_only_does_not_stop_the_compaction()
