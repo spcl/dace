@@ -790,7 +790,12 @@ class NormalizeWCR(ppl.Pass):
         if red is None:
             return False
         # A minimum starts at infinity: the largest finite value would win against an input that is infinite
-        extreme = {dtypes.ReductionType.Min: "min", dtypes.ReductionType.Max: "max"}.get(red)
+        extreme = {
+            dtypes.ReductionType.Min: "min",
+            dtypes.ReductionType.Max: "max",
+            dtypes.ReductionType.Min_Or_NaN: "min",
+            dtypes.ReductionType.Max_Or_NaN: "max",
+        }.get(red)
         try:
             val = fold_identity(extreme, desc.dtype) if extreme else dtypes.reduction_identity(desc.dtype, red)
         except (TypeError, ValueError):

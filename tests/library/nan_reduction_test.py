@@ -11,6 +11,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.frontend.operations import NAN_PROPAGATING_WCR, detect_reduction_type
+from dace.transformation.passes.canonicalize.normalization.normalize_wcr import NormalizeWCR
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 M, N = 6, 100
@@ -62,7 +63,21 @@ def python_max(A: dace.float64[M, N], B: dace.float64[M, N], C: dace.float64[M, 
     C[0, 0] = largest
 
 
-PROGRAMS = (full, method, rows, columns, elementwise, running, python_max)
+@dace.program
+def python_max_accumulator_second(A: dace.float64[M, N], B: dace.float64[M, N], C: dace.float64[M, N]):
+    largest = A[0, 0]
+    for i in range(1, N):
+        largest = max(A[0, i], largest)
+    C[0, 0] = largest
+
+
+@dace.program
+def clipped(A: dace.float64[M, N], B: dace.float64[M, N], C: dace.float64[M, N]):
+    C[:] = np.clip(A, B, 0.9) + np.clip(A, 0.1, B) + np.clip(A, 0.1, 0.9)
+
+
+# Reproducer (never remove): m = max(x, m) became max(m, x) and kept another NaN; np.clip dropped a NaN bound (1.2.1)
+PROGRAMS = (full, method, rows, columns, elementwise, running, python_max, python_max_accumulator_second, clipped)
 
 
 def assert_as_numpy(program, sdfg: dace.SDFG) -> None:
@@ -130,6 +145,32 @@ def test_the_operator_is_known_in_every_spelling():
     assert detect_reduction_type("lambda a, b: b if (a != a or b > a) else a") == dtypes.ReductionType.Custom
 
 
+# Reproducer (never remove): the accumulator of a NaN-keeping max was seeded with the lowest finite value
+@pytest.mark.parametrize("kind", (dtypes.ReductionType.Max_Or_NaN, dtypes.ReductionType.Min_Or_NaN))
+def test_the_seed_of_a_nan_keeping_fold_is_an_infinity(kind: dtypes.ReductionType):
+    far = -np.inf if kind == dtypes.ReductionType.Max_Or_NaN else np.inf
+    sdfg = dace.SDFG(f"seed_{kind.name}")
+    sdfg.add_array("values", [N], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_scalar("acc", dace.float64, transient=True)
+    state = sdfg.add_state(is_start_block=True)
+    wcr = NAN_PROPAGATING_WCR[kind]
+    state.add_mapped_tasklet(
+        "fold",
+        {"i": f"0:{N}"},
+        {"v": dace.Memlet("values[i]")},
+        "o = v",
+        {"o": dace.Memlet("acc[0]", wcr=wcr)},
+        external_edges=True,
+    )
+    after = sdfg.add_state_after(state)
+    after.add_nedge(after.add_read("acc"), after.add_write("out"), dace.Memlet("acc[0]"))
+    assert NormalizeWCR().seed_accumulator(sdfg, "acc", wcr, {state})
+    out = np.zeros(1)
+    sdfg(values=np.full(N, far), out=out)
+    assert out[0] == far
+
+
 if __name__ == "__main__":
     for tested in PROGRAMS:
         for canonical_form in (False, True):
@@ -138,3 +179,5 @@ if __name__ == "__main__":
     test_a_fold_that_keeps_a_nan_is_one_parallel_vector_loop()
     test_integers_keep_the_plain_reduction()
     test_the_operator_is_known_in_every_spelling()
+    test_the_seed_of_a_nan_keeping_fold_is_an_infinity(dtypes.ReductionType.Max_Or_NaN)
+    test_the_seed_of_a_nan_keeping_fold_is_an_infinity(dtypes.ReductionType.Min_Or_NaN)
