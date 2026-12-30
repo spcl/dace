@@ -289,8 +289,6 @@ def devicelevel_block_size(
     :return: A tuple of sizes or None if the node is not in device-level
              code.
     """
-    from dace.sdfg import nodes as nd
-    from dace.sdfg.sdfg import SDFGState
 
     while sdfg is not None:
         sdict = state.scope_dict()
@@ -308,19 +306,37 @@ def devicelevel_block_size(
                 return gpu_helpers.dynamic_map_block_dims()
 
             scope = sdict[scope]
-        # Traverse up nested SDFGs
+        # Traverse up nested SDFGs (which may be in states of control flow regions, e.g., branches)
         if sdfg.parent is not None:
-            if isinstance(sdfg.parent, SDFGState):
-                parent = sdfg.parent.parent
-            else:
-                parent = sdfg.parent
-            state, node = next(
-                (s, n)
-                for s in parent.nodes()
-                for n in s.nodes()
-                if isinstance(n, nd.NestedSDFG) and n.sdfg.name == sdfg.name
-            )
+            state, node, parent = sdfg.parent, sdfg.parent_nsdfg_node, sdfg.parent_sdfg
         else:
-            parent = sdfg.parent
+            parent = None
         sdfg = parent
     return None
+
+
+def nesting_level(levels_up: int, num_levels: int) -> int:
+    """Converts the level of an allocation lifetime, which may be negative, to the closest one of the existing levels."""
+    return min(levels_up, num_levels - 1) if levels_up >= 0 else max(num_levels + levels_up, 0)
+
+
+def allocating_scope_level(entries: list[nd.EntryNode], desc: "dace.data.Data") -> int:
+    """
+    Finds the dataflow scope that allocates a data container that is only used in one state.
+
+    :param entries: The entry nodes of the scopes around all uses, starting with the innermost.
+    :param desc: The descriptor of the data container.
+    :return: The index of the scope in ``entries``, or the length of ``entries`` if no scope allocates the container.
+    """
+    if desc.lifetime.is_automatic:
+        level = 0
+    elif desc.lifetime.is_scope:
+        level = nesting_level(desc.lifetime.levels_up, len(entries) + 1)
+    else:
+        level = len(entries)
+    if desc.storage in (dtypes.StorageType.Register, dtypes.StorageType.GPU_Shared):
+        # A GPU kernel cannot access registers and shared memory from outside of the kernel
+        kernels = [index for index, entry in enumerate(entries) if entry.schedule in dtypes.GPU_KERNEL_SCHEDULES]
+        if kernels:
+            level = min(level, kernels[-1])
+    return level

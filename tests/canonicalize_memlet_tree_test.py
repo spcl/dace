@@ -244,6 +244,36 @@ def test_multi_use_value_output():
     assert ret == initial_non_standard_memlets
 
 
+def _make_sdfg_with_empty_edges() -> dace.SDFG:
+    sdfg = dace.SDFG(utility.unique_name("canonicalize_empty_edges"))
+    sdfg.add_array("A", [10], dace.float64)
+    sdfg.add_array("B", [10], dace.float64)
+    sdfg.add_array("C", [1], dace.float64)
+    state = sdfg.add_state()
+
+    before = state.add_tasklet("before", {}, {"o"}, "o = 0")
+    state.add_edge(before, "o", state.add_write("C"), None, dace.Memlet("C[0]"))
+    after = state.add_tasklet("after", {}, {}, "")
+
+    me, mx = state.add_map("m", dict(i="0:10"))
+    t = state.add_tasklet("t", {"a"}, {"b"}, "b = a + 1")
+    state.add_memlet_path(state.add_read("A"), me, t, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(t, mx, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+    # Ordering dependencies: empty Memlets without connectors at the map entry and the map exit.
+    state.add_nedge(before, me, dace.Memlet())
+    state.add_nedge(mx, after, dace.Memlet())
+    sdfg.validate()
+    return sdfg
+
+
+def test_empty_edges_at_scope_nodes():
+    # Empty Memlets are not part of a Memlet tree, they used to crash the canonicalization.
+    sdfg = _make_sdfg_with_empty_edges()
+    assert canonicalize_memlet_trees(sdfg) == 0
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_multi_use_value_input()
     test_multi_use_value_output()
+    test_empty_edges_at_scope_nodes()

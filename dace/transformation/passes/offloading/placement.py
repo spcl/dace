@@ -128,8 +128,10 @@ class Placement:
         wants = self.wants[state]
         targets: Where = {**dict.fromkeys(wants.gpu, True), **dict.fromkeys(wants.cpu, False)}
         for name in wants.gpu:
-            if where.get(name) is False and helpers.is_overwritten_by_a_map(self.sdfg, state, name):
-                where[name] = True  # nothing reads the value a copy right before the kernel would bring
+            accesses = [node for node in state.data_nodes() if node.data == name]
+            if where.get(name) is False and len(accesses) == 1 and state.out_degree(accesses[0]) == 0:
+                if helpers.overwrites_all_elements(state, accesses[0]):
+                    where[name] = True  # nothing reads the value a copy right before the kernel would bring
         self.move(where, targets, region, state, before=True)
         self.twins.rename_in_state(state, where)
 

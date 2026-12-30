@@ -78,7 +78,7 @@ def update_persistent_desc(desc: data.Data, sdfg: SDFG):
     The replacement happens recursively up to the top-level SDFG.
     """
     if (
-        desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External)
+        desc.lifetime.outlives_call
         and sdfg.parent
         and any(str(s) in sdfg.parent_nsdfg_node.symbol_mapping for s in desc.free_symbols)
     ):

@@ -3,7 +3,6 @@
 
 import collections
 import time
-import warnings
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -20,6 +19,16 @@ from dace.sdfg.state import ControlFlowRegion
 from dace.sdfg.validation import InvalidSDFGError
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation as xf
+
+
+def _top_level_state_id(sdfg: SDFG, tcfg: ControlFlowRegion, match: xf.PatternTransformation) -> int | None:
+    """
+    The block ID of the state ``match`` applied to, for an ``InvalidSDFGError`` on ``sdfg``. The ID counts the blocks
+    of ``tcfg``, so it only names a block of ``sdfg`` there; a multi-state transformation has no state (-1).
+    """
+    if tcfg is sdfg and match.state_id >= 0:
+        return match.state_id
+    return None
 
 
 @dataclass
@@ -122,23 +131,6 @@ class PatternMatchAndApply(ppl.Pass):
 
         # For every transformation in the list, find first match and apply
         for xform in self.transformations:
-            if sdfg.root_sdfg.using_explicit_control_flow:
-                if not xform.__explicit_cf_compatible__:
-                    warnings.warn(
-                        "Pattern matching is skipping transformation "
-                        + xform.__class__.__name__
-                        + " due to incompatibility with experimental control flow blocks. If the "
-                        + "SDFG does not contain experimental blocks, ensure the top level SDFG does "
-                        + "not have `SDFG.using_explicit_control_flow` set to True. If "
-                        + xform.__class__.__name__
-                        + " is compatible with experimental blocks, "
-                        + "please annotate it with the class decorator "
-                        + "`@dace.transformation.explicit_cf_compatible`. see "
-                        + "`https://github.com/spcl/dace/wiki/Experimental-Control-Flow-Blocks` "
-                        + "for more information."
-                    )
-                    continue
-
             # Find only the first match. No metadata: the cached one covers all transformations and would
             #  override `[xform]`.
             match = next(match_patterns(sdfg, [xform], permissive=self.permissive, states=self.states), None)
@@ -230,7 +222,9 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
                 sdfg.validate()
             except InvalidSDFGError as err:
                 raise InvalidSDFGError(
-                    f"Validation failed after applying {match_name}. {type(err).__name__}: {err}", sdfg, match.state_id
+                    f"Validation failed after applying {match_name}. {type(err).__name__}: {err}",
+                    sdfg,
+                    _top_level_state_id(sdfg, tcfg, match),
                 ) from err
 
     def _apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any], apply_once: bool) -> dict[str, list[Any]]:
@@ -255,23 +249,6 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
             while applied_anything:
                 applied_anything = False
                 for xform in xforms:
-                    if sdfg.root_sdfg.using_explicit_control_flow:
-                        if not xform.__explicit_cf_compatible__:
-                            warnings.warn(
-                                "Pattern matching is skipping transformation "
-                                + xform.__class__.__name__
-                                + " due to incompatibility with experimental control flow blocks. If the "
-                                + "SDFG does not contain experimental blocks, ensure the top level SDFG does "
-                                + "not have `SDFG.using_explicit_control_flow` set to True. If "
-                                + xform.__class__.__name__
-                                + " is compatible with experimental blocks, "
-                                + "please annotate it with the class decorator "
-                                + "`@dace.transformation.explicit_cf_compatible`. see "
-                                + "`https://github.com/spcl/dace/wiki/Experimental-Control-Flow-Blocks` "
-                                + "for more information."
-                            )
-                            continue
-
                     applied = True
                     while applied:
                         applied = False
@@ -322,7 +299,9 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
                 assert match is not None
                 tcfg = sdfg.cfg_list[match.cfg_id]
                 raise InvalidSDFGError(
-                    f"Validation failed after applying {match.print_match(tcfg)}.", sdfg, match.state_id
+                    f"Validation failed after applying {match.print_match(tcfg)}. {type(err).__name__}: {err}",
+                    sdfg,
+                    _top_level_state_id(sdfg, tcfg, match),
                 ) from err
 
         return applied_transformations
@@ -461,23 +440,6 @@ def _try_to_match_transformation(
                 # Set manually
                 for oname, oval in opts.items():
                     setattr(match, oname, oval)
-
-        if sdfg.root_sdfg.using_explicit_control_flow:
-            if not match.__explicit_cf_compatible__:
-                warnings.warn(
-                    "Pattern matching is skipping transformation "
-                    + match.__class__.__name__
-                    + " due to incompatibility with experimental control flow blocks. If the "
-                    + "SDFG does not contain experimental blocks, ensure the top level SDFG does "
-                    + "not have `SDFG.using_explicit_control_flow` set to True. If "
-                    + match.__class__.__name__
-                    + " is compatible with experimental blocks, "
-                    + "please annotate it with the class decorator "
-                    + "`@dace.transformation.explicit_cf_compatible`. see "
-                    + "`https://github.com/spcl/dace/wiki/Experimental-Control-Flow-Blocks` "
-                    + "for more information."
-                )
-                return None
 
         cfg_id = graph.parent_graph.cfg_id if isinstance(graph, SDFGState) else graph.cfg_id
         match.setup_match(sdfg, cfg_id, state_id, subgraph, expr_idx, options=options)

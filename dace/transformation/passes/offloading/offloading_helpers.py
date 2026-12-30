@@ -1,13 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Facts about containers and nodes shared by the offloading phases."""
 
-import math
 import re
 from collections.abc import Callable, Container, Iterable, Iterator
 
+import sympy
 from ordered_set import OrderedSet
 
-from dace import data, dtypes, symbolic
+from dace import data, dtypes, subsets
 from dace.libraries.standard import nodes as stdnodes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -132,31 +132,34 @@ def is_read_on_the_host(sdfg: SDFG, name: str) -> bool:
     return False
 
 
-def is_overwritten_by_a_map(sdfg: SDFG, state: SDFGState, name: str) -> bool:
-    """The only access to ``name`` in ``state`` writes each of its elements in a map outside every other map: the map
-    has as many iterations as ``name`` has elements, and no two of them write the same one."""
-    accesses = [node for node in state.data_nodes() if node.data == name]
-    if len(accesses) != 1 or state.in_degree(accesses[0]) != 1 or state.out_degree(accesses[0]) != 0:
-        return False
-    path = state.memlet_path(state.in_edges(accesses[0])[0])
-    write = path[0].data
-    maps = [edge.dst.map for edge in path[:-1]]
-    if not isinstance(path[0].src, nodes.Tasklet) or not maps or write.dynamic or write.wcr is not None:
-        return False
-    params = [param for scope in maps for param in scope.params]
-    shifted: list[str] = []
-    for begin, end, _ in write.subset.ndrange():
-        used = [symbol for symbol in symbolic.pystr_to_symbolic(begin).free_symbols if str(symbol) in params]
-        if begin != end or len(used) > 1:
-            return False
-        if used:
-            if used[0] in (begin - used[0]).free_symbols:  # more than a shift: two iterations can meet
-                return False
-            shifted.append(str(used[0]))
-    iterations = math.prod(scope.range.num_elements() for scope in maps)
-    return sorted(shifted) == sorted(params) and bool(
-        symbolic.equal(iterations, sdfg.arrays[name].total_size, is_length=False)
-    )
+def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
+    """
+    Checks whether a state overwrites a data container completely, such that its previous contents are not necessary.
+    Writes through views are followed to the nodes that write the view.
+
+    :param state: The state that contains the access node.
+    :param node: The access node of the container that is written.
+    :return: True if one of the writes to the access node sets all elements, or False if this is not certain.
+    """
+    full_subset = subsets.Range.from_array(node.desc(state.sdfg))
+    for edge in state.in_edges(node):
+        if edge.data.is_empty() or edge.data.get_dst_subset(edge, state) != full_subset:
+            continue
+        for write in state.memlet_tree(edge):
+            if write.data.dynamic or write.data.wcr is not None:
+                break
+            volume, size = write.data.volume, write.data.get_dst_subset(write, state).num_elements()
+            if volume / size != sympy.floor(volume / size):
+                break
+            if isinstance(write.src, nodes.AccessNode) and isinstance(write.src.desc(state.sdfg), data.View):
+                # If the view is of the written container, the memlet only describes the viewed elements
+                view_edge = sdutil.get_view_edge(state, write.src)
+                writes_view = view_edge is not None and view_edge.src is write.src
+                if writes_view and not overwrites_all_elements(state, write.src):
+                    break
+        else:
+            return True
+    return False
 
 
 def is_array(data_name: str, sdfg: SDFG) -> bool:

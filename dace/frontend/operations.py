@@ -257,7 +257,9 @@ def reduce(op, in_array, out_array=None, axis=None, identity=None):
 
     Requires `out_array` with `len(axis)` dimensions less than `in_array`, or a scalar if `axis` is None.
 
-    :param op: binary operation to use for reduction.
+    :param op: A binary reduction operation. A Python function can use local assignments
+               followed by a return of a scalar expression. Native callables such as
+               ``operator.mul`` can dispatch to a supported binary NumPy ufunc.
     :param in_array: array to reduce.
     :param out_array: output array to write the result to. If `None`, a new array will be returned.
     :param axis: the axis or axes to reduce over. If `None`, all axes will be reduced.
