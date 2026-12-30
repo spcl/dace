@@ -1437,6 +1437,16 @@ def extremum_code(op: str, inputs: list[UfuncInput], types: list[dtypes.typeclas
     return f"__out = {op}(__in1, __in2)"
 
 
+def clip_code(inputs: list[UfuncInput], types: list[dtypes.typeclass]) -> str:
+    """The tasklet code of ``numpy.clip``, which is ``minimum(maximum(a, a_min), a_max)`` including its NaN."""
+    lower = extremum_code("max", inputs[:2], types[:2]).replace("__out", "__low")
+    lower = replace_connector(replace_connector(lower, "__in1", "__in_a"), "__in2", "__in_amin")
+    low_type = dtypes.float64 if types[0].base_type in dtypes.FLOAT_TYPES else types[1]
+    upper = extremum_code("min", ["__low", inputs[2]], [low_type, types[2]])
+    upper = replace_connector(replace_connector(upper, "__in1", "__low"), "__in2", "__in_amax")
+    return f"{lower}\n{upper}"
+
+
 def _set_tasklet_params(
     ufunc_impl: dict[str, Any], inputs: list[UfuncInput], casting: list[dtypes.typeclass] = None
 ) -> dict[str, Any]:
@@ -1758,7 +1768,7 @@ def implement_ufunc(
     # Create output data (if needed)
     outputs = _create_output(sdfg, inputs, outputs, out_shape, result_type, name_hint=visitor.get_target_name())
 
-    if ufunc_name in ("minimum", "maximum"):
+    if ufunc_name in ("minimum", "maximum", "clip"):
         types = [
             sdfg.arrays[arg].dtype
             if isinstance(arg, str)
@@ -1767,7 +1777,8 @@ def implement_ufunc(
             else dtypes.dtype_to_typeclass(type(arg))
             for arg in inputs
         ]
-        ufunc_impl = {**ufunc_impl, "code": extremum_code(ufunc_name[:3], inputs, types)}
+        code = clip_code(inputs, types) if ufunc_name == "clip" else extremum_code(ufunc_name[:3], inputs, types)
+        ufunc_impl = {**ufunc_impl, "code": code}
 
     # Set tasklet parameters
     tasklet_params = _set_tasklet_params(ufunc_impl, inputs, casting=casting)
