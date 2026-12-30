@@ -12,6 +12,7 @@ run on a fixed number of threads, so the commit of overlapping row ranges runs e
 thread.
 """
 
+import ctypes
 import os
 import re
 from unittest import mock
@@ -291,6 +292,9 @@ def _indices(pattern: str, shape, m: int) -> np.ndarray:
 
 
 def _run(sdfg: dace.SDFG, **kwargs) -> None:
+    # A program of as many threads as its teams: what the threads tell each other is sized by the program's
+    teams = [n.map.omp_num_threads for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    ctypes.CDLL("libgomp.so.1").omp_set_num_threads(max([*teams, 0]) or THREADS)
     with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
         sdfg(**kwargs)
 
