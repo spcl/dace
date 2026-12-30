@@ -18,7 +18,7 @@ from dace.cli import progress
 from dace.codegen import control_flow as cflow
 from dace.codegen import dispatcher as disp
 from dace.codegen.common import codeblock_to_cpp, readable_cpu, sym2cpp
-from dace.codegen.growing_transients import GrowthChecks
+from dace.codegen.growing_transients import GrowthChecks, Lifetime
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
 from dace.sdfg import SDFG, SDFGState, nodes, utils
@@ -1508,11 +1508,11 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
             desc = node.desc(tsdfg)
 
+            if isinstance(node, nodes.AccessNode):
+                callsite_stream.write(self.growth.freed(tsdfg, node.data), tsdfg)
             self._dispatcher.dispatch_deallocate(
                 tsdfg, state.parent_graph, state, state_id, node, desc, function_stream, callsite_stream
             )
-            if isinstance(node, nodes.AccessNode):
-                callsite_stream.write(self.growth.freed(tsdfg, node.data), tsdfg)
         for instr in self._dispatcher.instrumentation.values():
             if instr is not None:
                 instr.on_deallocation_end(sdfg, scope, callsite_stream)
@@ -1543,10 +1543,22 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         # Analyze allocation lifetime of SDFG and all nested SDFGs
         if is_top_level:
             self.determine_allocation_lifetime(sdfg)
-            resized = {
+            # Arrays allocated anew ahead of their use: resized ones, and VLAs a loop iteration declares
+            sized_anew = {
                 (tsdfg.cfg_id, node.data) for entries in self.to_reallocate.values() for tsdfg, _, node in entries
+            } | {
+                (tsdfg.cfg_id, node.data) for entries in self.allocated_ahead.values() for tsdfg, _, node, *_ in entries
             }
-            self.growth = GrowthChecks(sdfg, resized)
+            lifetimes: dict[tuple[int, str], Lifetime] = collections.defaultdict(lambda: Lifetime([], []))
+            for scope, entries in self.to_allocate.items():
+                if isinstance(scope, nodes.EntryNode):  # No assignment runs inside a map scope
+                    continue
+                for tsdfg, _, node, _, allocate, deallocate in entries:
+                    if allocate:
+                        lifetimes[(tsdfg.cfg_id, node.data)].allocated.append(scope)
+                    if deallocate:
+                        lifetimes[(tsdfg.cfg_id, node.data)].freed.append(scope)
+            self.growth = GrowthChecks(sdfg, sized_anew, dict(lifetimes))
             self.statestruct.extend(self.growth.members())
 
         # Generate code

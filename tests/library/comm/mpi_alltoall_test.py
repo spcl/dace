@@ -97,6 +97,8 @@ def test_half_precision_arrives_bit_for_bit(dtype):
 
 def make_compound_extents_sdfg():
     sdfg = dace.SDFG("mpi_alltoall_compound_extents")
+    for name in ("p", "m"):
+        sdfg.add_symbol(name, dace.int64)
     state = sdfg.add_state("dataflow")
     shape = [dace.symbol("p"), dace.symbolic.pystr_to_symbolic("(m + 1) // 2 + 3")]
     for name in ("inbuf", "outbuf"):

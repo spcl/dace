@@ -135,7 +135,7 @@ def create_datadescriptor(obj, no_custom_desc=False):
         itemsize = obj.itemsize
         return Array(dtype=dtype, shape=obj.shape, strides=tuple(s // itemsize for s in obj.strides), storage=storage)
     elif isinstance(obj, symbolic.symbol):
-        return Scalar(obj.declaration.dtype)
+        return Scalar(obj.declared_type)
     elif symbolic.issymbolic(obj):
         raise TypeError(
             f'Cannot create a data descriptor for the symbolic expression "{obj}" without the types of '

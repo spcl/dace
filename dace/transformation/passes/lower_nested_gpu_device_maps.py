@@ -25,6 +25,7 @@ from dace.sdfg.state import (
     StateSubgraphView,
     is_written,
 )
+from dace.sdfg.symbol_scopes import widen_mapped_symbols
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
@@ -571,6 +572,11 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
                     if isinstance(n, nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_Persistent
                 ]:
                     lowered += self.lower_persistent(state, kernel)
+        if lowered:
+            # The index of a thread in the grid has 64 bits
+            for nsdfg in sdfg.all_sdfgs_recursive():
+                for state in nsdfg.states():
+                    widen_mapped_symbols(state)
         if lowered and self.validate:
             sdfg.validate()
         return lowered or None

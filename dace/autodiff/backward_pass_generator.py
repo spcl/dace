@@ -850,11 +850,10 @@ class BackwardPassGenerator:
             transient_desc.transient = True
 
             # Add the new array to the sdfg
-            transient_name = self.array_grad_name(forward_node.data) + "_tmp"
-
-            # Check if the array is already in the backward sdfg
-            if transient_name not in self.backward_sdfg.arrays:
-                self.backward_sdfg.add_datadesc(transient_name, transient_desc)
+            # Each access has its own: two saves to one container race if the accesses share a state
+            transient_name = self.backward_sdfg.add_datadesc(
+                self.array_grad_name(forward_node.data) + "_tmp", transient_desc, find_new_name=True
+            )
 
             # Create an AcessNode for this transient and add it to backward state
             transient_node = backward_state.add_read(transient_name)

@@ -106,14 +106,29 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
     def written_pairs(graph, map_exit):
         """``(written, waiting)``: what waited for the exit waits for each outer access node the exit wrote, unless the
         graph already puts it before that node. The write happens behind the node that produced the value, so waiting
-        for the producer is not enough."""
+        for the producer is not enough. An output waits for a copy out of the body the same way where another access of
+        the copy's container follows that output."""
         outs = graph.out_edges(map_exit)
         written = [e.dst for e in outs if not e.data.is_empty() and isinstance(e.dst, nodes.AccessNode)]
         pairs = []
         for waiting in (e.dst for e in outs if e.data.is_empty()):
             later = closure(graph, [waiting], True)
             pairs += [(dst, waiting) for dst in written if dst not in later]
-        return pairs
+        for dst in dict.fromkeys(outer for _, outer in copies_through(graph, map_exit) if outer in written):
+            others = [n for n in graph.data_nodes() if n.data == dst.data and n is not dst]
+            if not others:
+                continue
+            behind = closure(graph, [dst], True)
+            for end in dict.fromkeys(e.dst for e in outs):
+                if end in behind:
+                    continue
+                later = closure(graph, [end], True)
+                # An output that nothing reads is a write beside this one: the map did not order the two
+                if dst not in later and any(
+                    n in later and n not in behind and (n is not end or graph.out_degree(n)) for n in others
+                ):
+                    pairs.append((dst, end))
+        return list(dict.fromkeys(pairs))
 
     def apply(self, graph, sdfg):
         map_entry = self.map_entry
@@ -238,6 +253,21 @@ def connect(graph, src, src_conn, dst, dst_conn, memlet) -> None:
         graph.add_edge(src, src_conn, dst, dst_conn, memlet)
 
 
+def copies_through(graph, scope_node) -> list:
+    """``(edge, outer)`` for each copy between a body access node and the access node ``outer`` that passes
+    ``scope_node``, with the edge on the body's side."""
+    entry = isinstance(scope_node, nodes.EntryNode)
+    copies = []
+    for edge in graph.out_edges(scope_node) if entry else graph.in_edges(scope_node):
+        if edge.data.is_empty() or not isinstance(edge.dst if entry else edge.src, nodes.AccessNode):
+            continue
+        path = graph.memlet_path(edge)
+        outer = path[0].src if entry else path[-1].dst
+        if isinstance(outer, nodes.AccessNode):
+            copies.append((edge, outer))
+    return copies
+
+
 def accessed(graph, node) -> tuple[set[str], set[str]]:
     """The containers ``node`` reads and writes through its edges."""
     if isinstance(node, nodes.AccessNode):
@@ -291,8 +321,12 @@ def propagate(graph, region: dict, seeds: dict, forward: bool) -> dict:
 
 def scope_level_groups(graph, map_entry, map_exit) -> tuple[list, dict]:
     """``(head, tail, reads, writes)`` per node at ``map_entry``'s own scope level, plus every body node: a nested
-    scope is one group headed by its entry and tailed by its exit, reading and writing what any node inside it does."""
+    scope is one group headed by its entry and tailed by its exit, reading and writing what any node inside it does. An
+    access node that a copy through ``map_entry`` fills reads the copy's outer container."""
     children = graph.scope_children()
+    copied_in: dict[nodes.Node, set[str]] = {}
+    for edge, outer in copies_through(graph, map_entry):
+        copied_in.setdefault(edge.dst, set()).add(outer.data)
     groups = []
     body = {}
     for child in children[map_entry]:
@@ -300,6 +334,7 @@ def scope_level_groups(graph, map_entry, map_exit) -> tuple[list, dict]:
             continue
         body[child] = None
         reads, writes = accessed(graph, child)
+        reads |= copied_in.get(child, set())
         tail = child
         if isinstance(child, nodes.EntryNode):
             tail = graph.exit_node(child)
@@ -377,9 +412,15 @@ def scope_conflicts(graph, map_entry, map_exit) -> list:
     nested scope, and a pair is listed only when no path through the reconnected edges orders it already."""
     groups, body = scope_level_groups(graph, map_entry, map_exit)
     body_reads, body_writes = set(), set()
+    # A copy out writes behind its body node: the node waits for the inputs, and ``written_pairs`` orders the outputs
+    copied_out: dict[nodes.Node, set[str]] = {}
+    for edge, outer in copies_through(graph, map_exit):
+        copied_out.setdefault(edge.src, set()).add(outer.data)
+        body_writes.add(outer.data)
     for _, _, r, w in groups:
         body_reads |= r
         body_writes |= w
+    ahead = [(head, tail, r, w | copied_out.get(head, set())) for head, tail, r, w in groups]
     scope = dict(body)
     scope[map_entry] = scope[map_exit] = None
     candidates = {
@@ -394,6 +435,7 @@ def scope_conflicts(graph, map_entry, map_exit) -> list:
     pairs = []
     for entry, (ends, seeds) in zip((True, False), sides):
         inside = propagate(graph, body, seeds, forward=entry)
+        side_groups = ahead if entry else groups
         bit = {n: 1 << i for i, n in enumerate(ends)}
         # An input never follows an output (nor an output precedes an input), and an end its own reconnected edge
         # already orders before (after) every group it conflicts with needs no walk
@@ -406,7 +448,7 @@ def scope_conflicts(graph, map_entry, map_exit) -> list:
                 node in bit
                 and all(
                     bit[node] & inside[head if entry else tail]
-                    for head, tail, r, w in groups
+                    for head, tail, r, w in side_groups
                     if conflicting(*access, r, w)
                 )
             )
@@ -418,7 +460,7 @@ def scope_conflicts(graph, map_entry, map_exit) -> list:
         for node, (reads, writes) in pending.items():
             if node not in outside:
                 continue
-            for head, tail, r, w in groups:
+            for head, tail, r, w in side_groups:
                 rep = head if entry else tail
                 if conflicting(reads, writes, r, w) and not joined[node] & inside[rep]:
                     lowest = joined[node] & -joined[node]

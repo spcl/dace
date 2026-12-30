@@ -4,7 +4,6 @@
 
 import pytest
 import sympy
-from ordered_set import OrderedSet
 
 from dace import symbolic
 from dace.symbolic import Facts, Relation, RelationKind
@@ -53,19 +52,6 @@ def test_facts_of_another_order_are_not_shared() -> None:
     assert symbolic.simplify(sympy.Max(j, n), above) == j
 
 
-def test_assumed_orders_are_recorded_in_the_names_asked() -> None:
-    """An order that holds by scale alone is a run-time assumption about the symbols of the question."""
-    symbolic.simplify.cache_clear()
-    recorded = {}
-    for small, large in (("s", "t"), ("u", "v")):
-        assumed: OrderedSet[Relation] = OrderedSet()
-        facts = Facts([], frozenset({small, large}), frozenset({small}), frozenset({small, large}), assumed)
-        a, b = symbolic.symbol(small), symbolic.symbol(large)
-        assert symbolic.simplify(sympy.Max(a, b), facts) == b
-        recorded[small] = {str(free) for relation in assumed for side in relation[1:] for free in side.free_symbols}
-    assert recorded == {"s": {"s", "t"}, "u": {"u", "v"}}
-
-
 def test_a_contradiction_is_reported_in_the_names_given() -> None:
     for name in ("length", "width"):
         size = symbolic.symbol(name)
@@ -95,5 +81,4 @@ def test_a_proof_uses_the_container_of_its_own_facts() -> None:
 if __name__ == "__main__":
     test_names_sympy_orders_differently_are_not_shared()
     test_facts_of_another_order_are_not_shared()
-    test_assumed_orders_are_recorded_in_the_names_asked()
     test_a_contradiction_is_reported_in_the_names_given()

@@ -78,6 +78,22 @@ def test_symbol_narrower_than_a_map_parameter_is_an_error():
         _map_over_nested_sdfg(dace.int32).validate()
 
 
+# Reproducer (never remove): uint32 row pointers became int64 symbols, the iterator over a row stayed uint32 (spmv_2x)
+def test_an_iterator_over_unsigned_row_pointers_is_as_wide_as_their_symbols():
+    @dace.program
+    def row_sums(starts: dace.uint32[5], values: dace.float64[8], sums: dace.float64[4]):
+        for i in range(4):
+            first = starts[i]
+            last = starts[i + 1]
+            for j in dace.map[first:last]:
+                sums[i] += values[j]
+
+    starts, values, sums = np.array([0, 2, 2, 5, 8], np.uint32), np.arange(8.0), np.zeros(4)
+    row_sums.to_sdfg(simplify=True).validate()
+    row_sums(starts, values, sums)
+    assert np.array_equal(sums, [1, 0, 9, 18])
+
+
 def test_value_beyond_32_bits_reaches_the_nested_sdfg():
     sdfg = _map_over_nested_sdfg(dace.int64, start=OFFSET)
     A = np.zeros(4, dtype=np.int64)
@@ -154,6 +170,7 @@ def test_a_nested_sdfg_declares_a_parent_symbol_with_the_parent_type(tmp_path):
 
 if __name__ == "__main__":
     test_symbol_narrower_than_a_map_parameter_is_an_error()
+    test_an_iterator_over_unsigned_row_pointers_is_as_wide_as_their_symbols()
     test_value_beyond_32_bits_reaches_the_nested_sdfg()
     test_declared_wider_symbol_is_kept()
     test_a_number_needs_a_type_that_holds_it()

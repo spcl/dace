@@ -1065,12 +1065,16 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "static inline void np_frexp(const T& value, T& mantissa, int& exponent) {\n"
     "    mantissa = std::frexp(value, &exponent);\n"
     "}",
-    "ipow": "template <typename T, typename U>\n"
-    "static constexpr inline T ipow(T base, U exponent) {\n"
-    "    T result = 1;\n"
+    # ``ipow(2, k)`` of a 64-bit ``k`` is a 64-bit product: a narrower integer base takes the exponent's type
+    "ipow": "template <typename T, typename U,\n"
+    "          typename R = std::conditional_t<std::is_integral_v<T> && std::is_integral_v<U> && (sizeof(U) > 4) &&\n"
+    "                                              (sizeof(U) > sizeof(T)), U, T>>\n"
+    "static constexpr inline R ipow(T base, U exponent) {\n"
+    "    R result = 1;\n"
+    "    R factor = base;\n"
     "    while (exponent > 0) {\n"
-    "        if (exponent & 1) { result *= base; }\n"
-    "        base *= base;\n"
+    "        if (exponent & 1) { result *= factor; }\n"
+    "        factor *= factor;\n"
     "        exponent >>= 1;\n"
     "    }\n"
     "    return result;\n"
@@ -1219,23 +1223,19 @@ REDUCE_OPERATIONS: dict[str, tuple[str, str, str]] = {
     "bitwise_xor": ("^", "{a} ^ {x}", "{a} ^ {x}"),
     "logical_and": ("&&", "{a} && {x}", "{a} && {x}"),
     "logical_or": ("||", "{a} || {x}", "{a} || {x}"),
-    # Each entry declares these identifiers itself (:data:`NAN_PROPAGATING_COMBINERS`)
-    "min_or_nan": ("cpf_min_or_nan", *["({x} != {x} || ({T}){x} < {a}) ? ({T}){x} : {a}"] * 2),
-    "max_or_nan": ("cpf_max_or_nan", *["({x} != {x} || {a} < ({T}){x}) ? ({T}){x} : {a}"] * 2),
+    # Sequential entries only: a fold that keeps a NaN has no reduction identifier
+    "min_or_nan": ("", *["({x} != {x} || ({T}){x} < {a}) ? ({T}){x} : {a}"] * 2),
+    "max_or_nan": ("", *["({x} != {x} || {a} < ({T}){x}) ? ({T}){x} : {a}"] * 2),
 }
 
-#: Each ``dace::reduce`` entry, an operation and whether it runs on a team.
+#: Each ``dace::reduce`` entry, an operation and whether it runs on a team. One without a reduction identifier does not.
 REDUCE_ENTRIES: tuple[tuple[str, bool], ...] = tuple(
-    (operation, parallel) for parallel in (True, False) for operation in REDUCE_OPERATIONS
+    (operation, parallel)
+    for parallel in (True, False)
+    for operation, (clause, *_) in REDUCE_OPERATIONS.items()
+    if clause or not parallel
 )
 
-
-#: How the partials ``omp_out`` and ``omp_in`` of a fold that keeps a NaN combine. Folding a value in twice changes
-#: nothing, so every partial starts from the seed.
-NAN_PROPAGATING_COMBINERS: dict[str, str] = {
-    "min_or_nan": "(omp_in != omp_in || omp_in < omp_out) ? omp_in : omp_out",
-    "max_or_nan": "(omp_in != omp_in || omp_out < omp_in) ? omp_in : omp_out",
-}
 
 #: Complex sum/product reduction combiner: identifier, operator and identity.
 COMPLEX_REDUCE_COMBINERS: dict[str, tuple[str, str, int]] = {
@@ -1259,11 +1259,6 @@ def reduce_body(
         declare = [
             "    #pragma omp declare reduction(%s : %s : omp_out %s omp_in) initializer(omp_priv = %s)"
             % (clause, ctype, combine, complex_initial.format(identity=identity))
-        ]
-    if parallel and operation in NAN_PROPAGATING_COMBINERS:
-        declare = [
-            "    #pragma omp declare reduction(%s : %s : omp_out = %s) initializer(omp_priv = omp_orig)"
-            % (clause, ctype, NAN_PROPAGATING_COMBINERS[operation])
         ]
     modifier = "parallel for simd" if parallel and simd else "parallel for" if parallel else "simd" if simd else ""
     pragma = ["    #pragma omp %s reduction(%s:acc)" % (modifier, clause)] if modifier and clause else []
@@ -3438,6 +3433,9 @@ def c_helper_operand_types(name: str, types: tuple[str | None, ...] | None) -> t
     parameters = C_TYPED_HELPER_SPECS[name][0]
     if types is None or len(types) != len(parameters):
         return None
+    # As the runtime's ipow: an int32 base and a 64-bit exponent give a 64-bit product
+    if name == "ipow" and types[0] == "int32" and types[1] in ("int64", "uint64"):
+        return (types[1],)
     return tuple(dtype for (ptype, _), dtype in zip(parameters, types) if ptype == "{T}")
 
 

@@ -30,14 +30,6 @@ from dace.sdfg.nodes import Node
 from dace.sdfg.utils import in_desc_with_name, in_edge_with_name, out_desc_with_name, out_edge_with_name
 
 
-def extremum_of(kind: dtypes.ReductionType) -> dtypes.ReductionType:
-    """``kind``, a minimum or maximum that propagates NaN as the plain one: both have the same gradient."""
-    return {
-        dtypes.ReductionType.Min_Or_NaN: dtypes.ReductionType.Min,
-        dtypes.ReductionType.Max_Or_NaN: dtypes.ReductionType.Max,
-    }.get(kind, kind)
-
-
 @autoregister_params(node_type=dace.libraries.standard.nodes.Reduce, name="pure")
 class ReverseReduce(BackwardImplementation):
     """Backward implementation for DaCe Reduce library nodes.
@@ -57,7 +49,7 @@ class ReverseReduce(BackwardImplementation):
         :param sdfg: The SDFG containing the state (unused but required by interface).
         :return: True if backward pass can be applied, False otherwise.
         """
-        reduction_type = extremum_of(detect_reduction_type(node.wcr))
+        reduction_type = detect_reduction_type(node.wcr)
         if reduction_type not in (dtypes.ReductionType.Sum, dtypes.ReductionType.Max, dtypes.ReductionType.Min):
             return False
 
@@ -79,7 +71,7 @@ class ReverseReduce(BackwardImplementation):
         :return: Tuple of the backward node and the backward result.
         :raises AutoDiffException: If the node has invalid number of edges.
         """
-        reduction_type = extremum_of(detect_reduction_type(forward_node.wcr))
+        reduction_type = detect_reduction_type(forward_node.wcr)
 
         if len(given_gradients) != 1:
             raise AutoDiffException(

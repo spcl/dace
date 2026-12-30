@@ -179,8 +179,6 @@ def _loop_region_to_code(
     else:
         updates = []
 
-    # A loop variable that sizes an array: checked ahead of every iteration's body
-    grown = codegen.growth.checks(loop, {loop.loop_variable: None}) if loop.loop_variable else ""
     if loop.inverted:
         init = ";\n".join(inits)
         update = ";\n".join(updates)
@@ -188,7 +186,6 @@ def _loop_region_to_code(
             if init:
                 expr += f"{init};\n"
             expr += "do {\n"
-            expr += grown
             expr += _clean_loop_body(control_flow_region_to_code(loop, dispatch_state, codegen, symbols))
             if update:
                 expr += f"{update};\n"
@@ -199,7 +196,6 @@ def _loop_region_to_code(
             if init:
                 expr += f"{init};\n"
             expr += "while (1) {\n"
-            expr += grown
             expr += _clean_loop_body(control_flow_region_to_code(loop, dispatch_state, codegen, symbols))
             expr += f"if (!({cond}))\n"
             expr += "break;\n"
@@ -215,11 +211,10 @@ def _loop_region_to_code(
             else:
                 expr += "#pragma unroll\n"
         expr += f"for ({init}; {cond}; {update}) {{\n"
-        expr += grown
         expr += _clean_loop_body(control_flow_region_to_code(loop, dispatch_state, codegen, symbols))
         expr += "\n}\n"
 
-    return expr + grown
+    return expr
 
 
 def _conditional_block_to_code(
