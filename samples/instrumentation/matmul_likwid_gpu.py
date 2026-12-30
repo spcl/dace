@@ -3,9 +3,9 @@ import numpy as np
 
 import dace
 
-M = dace.symbol("M")
-K = dace.symbol("K")
-N = dace.symbol("N")
+M = dace.symbol("M", positive=True)
+K = dace.symbol("K", positive=True)
+N = dace.symbol("N", positive=True)
 
 
 @dace.program

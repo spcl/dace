@@ -11,7 +11,7 @@ from typing import Any, Optional
 import networkx as nx
 
 import dace.sdfg.nodes
-from dace import config, dtypes
+from dace import config, dtypes, symbolic
 from dace import data as dt
 from dace import memlet as mm
 from dace import subsets as sbs
@@ -676,6 +676,9 @@ def canonicalize_memlet_trees_of_scope_node(
     modified_memlet = 0
     for outer_edge in outer_edges:
         outer_edge_connector = get_outer_edge_connector(outer_edge)
+        if outer_edge_connector is None:
+            # An empty Memlet (e.g., an ordering dependency) is not part of a Memlet tree.
+            continue
         if may_have_dynamic_map_range and (not outer_edge_connector.startswith(outer_prefix)):
             continue
         assert outer_edge_connector.startswith(outer_prefix)
@@ -822,8 +825,11 @@ def consolidate_edges_scope(state: SDFGState, scope_node: nd.EntryNode | nd.Exit
 
         def get_outer_data(e: MultiConnectorEdge[dace.Memlet]):
             mpath = state.memlet_path(e)
-            assert isinstance(mpath[-1].dst, nd.AccessNode)
-            return mpath[-1].dst.data
+            dst = mpath[-1].dst
+            assert isinstance(dst, nd.AccessNode)
+            # An access node with readers keeps its own write edge, which orders the readers after the write
+            is_read = any(not oe.data.is_empty() for oe in state.out_edges(dst))
+            return (dst.data, dst if is_read else None)
 
         def get_outer_subset(e: MultiConnectorEdge[dace.Memlet]):
             return e.data.get_dst_subset(e, state)
@@ -1402,16 +1408,9 @@ def weakly_connected_component(dfg, node_in_component: Node) -> StateSubgraphVie
         if node in seen:
             continue
         seen.add(node)
+        # Follow edges in both directions, so that, e.g., the other inputs of a successor are included
         to_search.extend(dfg.successors(node))
-    to_search = [node_in_component]
-    seen.remove(node_in_component)
-    while to_search:
-        node = to_search.pop()
-        if node in seen:
-            continue
-        seen.add(node)
-        for succ in dfg.predecessors(node):
-            to_search.append(succ)
+        to_search.extend(dfg.predecessors(node))
     subgraph = StateSubgraphView(dfg, seen)
     return subgraph
 
@@ -1472,48 +1471,6 @@ def concurrent_subgraphs(graph):
     # them. Sort according to original order of nodes
     all_nodes = graph.nodes()
     return [ScopeSubgraphView(graph, [n for n in all_nodes if n in sg], None) for sg in subgraphs]
-
-
-def separate_maps(state, dfg, schedule):
-    """Separates the given ScopeSubgraphView into subgraphs with and without
-    maps of the given schedule type. The function assumes that the given
-    ScopeSubgraph view does not contain any concurrent segments (i.e. pass
-    it through concurrent_subgraphs first). Only top level maps will be
-    accounted for, if the desired schedule occurs in another (undesired)
-    map, it will be ignored.
-
-    Returns a list with the subgraph views in order of the original DFG.
-    ScopeSubgraphViews for the parts with maps, StateSubgraphViews for the
-    parts without maps."""
-
-    from dace import nodes
-    from dace.sdfg.scope import StateSubgraphView
-
-    sorted_nodes = list(dfs_topological_sort(dfg, dfg.source_nodes()[0]))
-    nodes_to_skip = [dfg.source_nodes()[0], dfg.sink_nodes()[0]]
-    result = []
-
-    current = []
-    for node in sorted_nodes:
-        if node in nodes_to_skip:
-            continue
-        if isinstance(node, nodes.MapEntry):
-            if node.map.schedule == schedule:
-                result.append(StateSubgraphView(state, current))
-                result.append(state.scope_subgraph(node))
-                nodes_to_skip += result[-1].nodes()
-                current = []
-            else:
-                temp_nodes = state.scope_subgraph(node).nodes()
-                nodes_to_skip += temp_nodes
-                current += temp_nodes
-        else:
-            current.append(node)
-
-    if len(current) > 0:
-        result.append(StateSubgraphView(state, current))
-
-    return result
 
 
 def _transients_in_scope(sdfg, outer_scope, scope_dict, include_nested):
@@ -1899,6 +1856,28 @@ def distributed_compile(sdfg: SDFG | None, comm, *, validate: bool = True) -> cs
         raise DistributedCompilationError(f"Loading the compiled SDFG failed on other ranks:\n{details}")
 
     return func
+
+
+def data_bound_symbols(sdfg: SDFG) -> set[str]:
+    """
+    Returns the symbols of ``sdfg`` that the enclosing SDFGs bind to data, through the symbol mapping of its nested SDFG
+    node (e.g., ``{'N': N_scalar}`` for a scalar container ``N_scalar``). Inlining ``sdfg`` replaces such a symbol by
+    its binding, so a value that reads one depends on data, and a subset or tasklet that names one would then name the
+    container.
+
+    :param sdfg: The SDFG to inspect.
+    :return: The names of the data-bound symbols of ``sdfg``. Empty for a top-level SDFG.
+    """
+    node = sdfg.parent_nsdfg_node
+    parent = sdfg.parent_sdfg
+    if node is None or parent is None:
+        return set()
+    outer = parent.arrays.keys() | data_bound_symbols(parent)
+    return {
+        sym
+        for sym, value in node.symbol_mapping.items()
+        if (symbolic.free_symbols_and_functions(value) | set(symbolic.arrays(value))) & outer
+    }
 
 
 def get_next_nonempty_states(sdfg: SDFG, state: SDFGState) -> set[SDFGState]:
@@ -2576,10 +2555,17 @@ def set_nested_sdfg_parent_references(sdfg: SDFG):
     point_nested_sdfgs_at_their_parents(sdfg)
 
 
-def point_nested_sdfgs_at_their_parents(sdfg: SDFG):
-    for state in sdfg.states():
+def point_nested_sdfgs_at_their_parents(region: ControlFlowRegion):
+    """
+    Sets the parent_sdfg attribute for all NestedSDFGs in an SDFG (or only one of its control flow regions, e.g., after
+    copying it), recursively.
+
+    :param region: The SDFG or region. A region must already belong to its SDFG.
+    """
+    sdfg = region if isinstance(region, SDFG) else region.sdfg
+    for state in region.states():
         for node in state.nodes():
-            if isinstance(node, NestedSDFG):
+            if isinstance(node, NestedSDFG) and node.sdfg is not None:
                 node.sdfg.parent_sdfg = sdfg
                 point_nested_sdfgs_at_their_parents(node.sdfg)
 

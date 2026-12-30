@@ -57,6 +57,15 @@ def _arrays_from_json(obj, context=None):
     return OrderedDict((k, serialize.from_json(v, context)) for k, v in obj)
 
 
+def _set_lifetime(descriptor: "Data", lifetime: dtypes.AllocationLifetime) -> None:
+    """Sets the lifetime of a data descriptor. ``Scope`` without a level was the name of ``Automatic``."""
+    if lifetime.is_template:
+        if not lifetime.is_automatic:
+            raise TypeError("The Region lifetime needs a level, e.g., AllocationLifetime.Region(levels_up=0)")
+        lifetime = dtypes.AllocationLifetime.Automatic
+    descriptor._lifetime = lifetime
+
+
 @make_properties
 class Data:
     """Data type descriptors that can be used as references to memory.
@@ -80,7 +89,8 @@ class Data:
         dtype=dtypes.AllocationLifetime,
         category="Memory",
         desc="Data allocation span",
-        default=dtypes.AllocationLifetime.Scope,
+        default=dtypes.AllocationLifetime.Automatic,
+        setter=_set_lifetime,
     )
     location = DictProperty(
         key_type=str, value_type=str, category="Memory", desc="Full storage location identifier (e.g., rank, GPU ID)"
@@ -127,7 +137,7 @@ class Data:
 
     @property
     def toplevel(self):
-        return self.lifetime is not dtypes.AllocationLifetime.Scope
+        return not self.lifetime.is_automatic
 
     def is_equivalent(self, other: "Data", symbol_mapping: SymbolMapping | None = None) -> bool:
         """
@@ -299,7 +309,7 @@ class Scalar(Data):
         storage=dtypes.StorageType.Default,
         allow_conflicts=False,
         location=None,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
     ):
         self.allow_conflicts = allow_conflicts
@@ -535,7 +545,8 @@ class Array(Data):
          selected standard. A value of ``0``, the default, indicates "default alignment", a negative value indicates
          no alignment requirements.
          The GPU backend ignores the alignment hint entirely. The CPU backend will use aligned ``new`` allocations if
-         requested and C++17 and later is used, otherwise normal ``new`` expressions are used.
+         requested and C++17 and later is used, otherwise normal ``new`` expressions are used. Arrays of constant size
+         on the stack are aligned as well.
        * Lastly, a property called ``offset`` controls the logical access of the array, i.e., what would be the first
          element's index after padding and alignment. This mimics a language feature prominent in scientific languages
          such as FORTRAN, where one could set an array to begin with 1, or any arbitrary index. By default this is set
@@ -628,7 +639,7 @@ class Array(Data):
         strides=None,
         offset=None,
         may_alias=False,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         alignment=0,
         debuginfo=None,
         total_size=None,
@@ -818,8 +829,8 @@ class Array(Data):
         if not with_types or for_call:
             return arrname
         if self.may_alias:
-            return str(self.dtype.ctype) + " *" + arrname
-        return str(self.dtype.ctype) + " * __restrict__ " + arrname
+            return self.dtype.as_arg(" *" + arrname)
+        return self.dtype.as_arg(" * __restrict__ " + arrname)
 
     def as_python_arg(self, with_types=True, for_call=False, name=None):
         arrname = name
@@ -947,7 +958,7 @@ class ContainerArray(Array):
         strides=None,
         offset=None,
         may_alias=False,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         alignment=0,
         debuginfo=None,
         total_size=None,
@@ -1003,7 +1014,19 @@ class ContainerArray(Array):
 
 @make_properties
 class Stream(Data):
-    """Stream (or stream array) data descriptor."""
+    """Stream (or stream array) data descriptor.
+
+    A copy out of a stream pops elements in FIFO order. A non-dynamic copy blocks until it has popped
+    the whole destination subset. A dynamic copy does not block: it pops up to that many elements, as
+    many as are queued, possibly none. Its count goes to the edge leaving the stream access node
+    through the out-connector :attr:`NUM_POPPED_CONNECTOR`, if there is one.
+    """
+
+    #: Out-connector of a stream access node that carries the element count of a dynamic copy out of it.
+    NUM_POPPED_CONNECTOR = "num_popped"
+
+    #: Runtime representation selected by GPU code generation, not a serialized SDFG property.
+    _use_gpu_queue: bool = False
 
     # Properties
     offset = ListProperty(element_type=sp.Basic, category="Memory")
@@ -1018,7 +1041,7 @@ class Stream(Data):
         storage=dtypes.StorageType.Default,
         location=None,
         offset=None,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
     ):
 
@@ -1115,6 +1138,9 @@ class Stream(Data):
     def as_arg(self, with_types=True, for_call=False, name=None):
         if not with_types or for_call:
             return name
+        if self._use_gpu_queue:
+            block = ", true" if self.storage == dtypes.StorageType.GPU_Shared else ""
+            return f"dace::GPUQueue<{self.dtype.ctype}{block}> {name}"
         if self.storage in [dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared]:
             return "dace::GPUStream<{}, {}> {}".format(
                 str(self.dtype.ctype),
@@ -1201,7 +1227,7 @@ class Structure(Data):
         transient: bool = False,
         storage: dtypes.StorageType = dtypes.StorageType.Default,
         location: dict[str, str] = None,
-        lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Scope,
+        lifetime: dtypes.AllocationLifetime = dtypes.AllocationLifetime.Automatic,
         debuginfo: dtypes.DebugInfo = None,
     ):
 
@@ -1455,7 +1481,7 @@ class View:
                 name=viewed_container.name,
                 storage=viewed_container.storage,
                 location=viewed_container.location,
-                lifetime=dtypes.AllocationLifetime.Scope,
+                lifetime=dtypes.AllocationLifetime.Automatic,
                 debuginfo=debuginfo,
             )
         elif isinstance(viewed_container, ContainerArray):
@@ -1468,7 +1494,7 @@ class View:
                 strides=viewed_container.strides,
                 offset=viewed_container.offset,
                 may_alias=viewed_container.may_alias,
-                lifetime=dtypes.AllocationLifetime.Scope,
+                lifetime=dtypes.AllocationLifetime.Automatic,
                 alignment=viewed_container.alignment,
                 debuginfo=debuginfo,
                 total_size=viewed_container.total_size,
@@ -1486,7 +1512,7 @@ class View:
                 strides=viewed_container.strides,
                 offset=viewed_container.offset,
                 may_alias=viewed_container.may_alias,
-                lifetime=dtypes.AllocationLifetime.Scope,
+                lifetime=dtypes.AllocationLifetime.Automatic,
                 alignment=viewed_container.alignment,
                 debuginfo=debuginfo,
                 total_size=viewed_container.total_size,
@@ -1556,7 +1582,7 @@ class Reference:
 
         # References are always transient and bound where they are used
         result.transient = True
-        result.lifetime = dtypes.AllocationLifetime.Scope
+        result.lifetime = dtypes.AllocationLifetime.Automatic
         return result
 
 
@@ -1573,10 +1599,10 @@ class ArrayView(Array, View):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
-            raise ValueError("Only Scope allocation lifetime is supported for Views")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for Views")
 
     def as_array(self):
         copy = cp.deepcopy(self)
@@ -1604,10 +1630,10 @@ class StructureView(Structure, View):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
-            raise ValueError("Only Scope allocation lifetime is supported for Views")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for Views")
 
     def as_structure(self):
         copy = cp.deepcopy(self)
@@ -1633,7 +1659,7 @@ class ContainerView(ContainerArray, View):
         strides=None,
         offset=None,
         may_alias=False,
-        lifetime=dtypes.AllocationLifetime.Scope,
+        lifetime=dtypes.AllocationLifetime.Automatic,
         alignment=0,
         debuginfo=None,
         total_size=None,
@@ -1664,10 +1690,10 @@ class ContainerView(ContainerArray, View):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
-            raise ValueError("Only Scope allocation lifetime is supported for ContainerViews")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for ContainerViews")
 
     def as_array(self):
         copy = cp.deepcopy(self)
@@ -1686,10 +1712,10 @@ class ArrayReference(Array, Reference):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
-            raise ValueError("Only Scope allocation lifetime is supported for References")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for References")
 
     def as_array(self):
         copy = cp.deepcopy(self)
@@ -1708,10 +1734,10 @@ class StructureReference(Structure, Reference):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
-            raise ValueError("Only Scope allocation lifetime is supported for References")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for References")
 
         if "set" in self.members:
             raise NameError('A structure that is referenced may not contain a member called "set" (reserved keyword).')
@@ -1734,10 +1760,10 @@ class ContainerArrayReference(ContainerArray, Reference):
     def validate(self):
         super().validate()
 
-        # We ensure that allocation lifetime is always set to Scope, since the
+        # We ensure that allocation lifetime is always set to Automatic, since the
         # view is generated upon "allocation"
-        if self.lifetime != dtypes.AllocationLifetime.Scope:
-            raise ValueError("Only Scope allocation lifetime is supported for References")
+        if not self.lifetime.is_automatic:
+            raise ValueError("Only Automatic allocation lifetime is supported for References")
 
     def as_array(self):
         copy = cp.deepcopy(self)

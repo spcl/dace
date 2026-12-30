@@ -11,19 +11,17 @@
 // Device-callable on CUDA (which provides device-side ``operator new[]``),
 // host-only on HIP and other runtimes (which do not).
 #if defined(__CUDACC__)
-    #define DACE_ALLOC_ATTR DACE_HDFI
+#define DACE_ALLOC_ATTR DACE_HDFI
 #else
-    #define DACE_ALLOC_ATTR DACE_HFI
+#define DACE_ALLOC_ATTR DACE_HFI
 #endif
 
-namespace dace
-{
+namespace dace {
     // Aligned heap arrays. The aligned ``operator delete[]`` runs no destructors, so only trivially
     // destructible types are allocated aligned; all others use plain ``new[]`` / ``delete[]``.
 
     template <typename T>
-    DACE_ALLOC_ATTR T *aligned_new_array(std::size_t size, std::size_t alignment)
-    {
+    DACE_ALLOC_ATTR T *aligned_new_array(std::size_t size, std::size_t alignment) {
 #if defined(__cpp_aligned_new)
         // Compiler supports aligned new (C++17 feature)
         if constexpr (std::is_trivially_destructible<T>::value) {
@@ -38,8 +36,7 @@ namespace dace
     }
 
     template <typename T>
-    DACE_ALLOC_ATTR void aligned_delete_array(T *ptr, std::size_t alignment)
-    {
+    DACE_ALLOC_ATTR void aligned_delete_array(T *ptr, std::size_t alignment) {
 #if defined(__cpp_aligned_new)
         // Compiler supports aligned new (C++17 feature)
         if constexpr (std::is_trivially_destructible<T>::value) {

@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 
 INPUT_CONNECTOR_NAME = "_cpy_in"
 OUTPUT_CONNECTOR_NAME = "_cpy_out"
+#: Per-element tasklet code of a byte-preserving copy, with ``{inp}``/``{out}`` connector placeholders.
+ASSIGNMENT = "{out} = {inp}"
 
 
 @dataclass
@@ -130,6 +132,11 @@ def cuda2d_pitch_params(
     return None
 
 
+def _copy_codegen_label(node: "CopyLibraryNode") -> str:
+    """A copy of an array member can have a label like ``copy_S.f_to_B``. Generated C++ names cannot contain dots."""
+    return node.label.replace(".", "_")
+
+
 def _make_expansion_sdfg(
     node: "CopyLibraryNode", parent_state: dace.SDFGState, allow_cross_storage: bool = False
 ) -> CopyExpansion:
@@ -147,9 +154,7 @@ def _make_expansion_sdfg(
     in_shape_collapsed, in_strides_collapsed = collapse_shape_and_strides(in_subset, inp.strides)
     out_shape_collapsed, out_strides_collapsed = collapse_shape_and_strides(out_subset, out.strides)
 
-    # The label is built from data names, and a struct member carries a '.' -- the SDFG name reaches
-    # C++ as an identifier (``dace/sdfg/sdfg.py`` sanitizes data names the same way).
-    label = node.label.replace(".", "_")
+    label = _copy_codegen_label(node)
     sdfg = dace.SDFG(f"{label}_sdfg")
     sdfg.add_array(inp_name, in_shape_collapsed, inp.dtype, inp.storage, strides=in_strides_collapsed)
     sdfg.add_array(out_name, out_shape_collapsed, out.dtype, out.storage, strides=out_strides_collapsed)
@@ -174,7 +179,10 @@ def _make_expansion_sdfg(
 
 
 def _make_mapped_tasklet_expansion(
-    node: "CopyLibraryNode", parent_state: dace.SDFGState, allow_cross_storage: bool = False
+    node: "CopyLibraryNode",
+    parent_state: dace.SDFGState,
+    allow_cross_storage: bool = False,
+    body: str = ASSIGNMENT,
 ) -> dace.SDFG:
     """Element-wise mapped tasklet expansion. Raises if the copy crosses the CPU/GPU boundary.
 
@@ -185,6 +193,7 @@ def _make_mapped_tasklet_expansion(
     :param node: the :class:`CopyLibraryNode` being expanded.
     :param parent_state: state containing ``node``.
     :param allow_cross_storage: permit differing src/dst storages.
+    :param body: per-element tasklet code with ``{inp}``/``{out}`` placeholders (see :func:`cast_body`).
     :returns: the wrapper SDFG holding the mapped tasklet.
     :raises ValueError: the copy crosses the CPU/GPU boundary.
     """
@@ -287,17 +296,24 @@ def _make_mapped_tasklet_expansion(
         inputs = {inner_in: _side_access(ctx.inp_name, in_shape)}
         outputs = {inner_out: _side_access(ctx.out_name, out_shape)}
 
-    _, map_entry, _ = ctx.state.add_mapped_tasklet(
+    ctx.state.add_mapped_tasklet(
         f"{node.label}_tasklet",
         map_rng,
         inputs,
-        f"{inner_out} = {inner_in}",
+        body.format(inp=inner_in, out=inner_out),
         outputs,
         schedule=schedule,
         external_edges=True,
     )
 
     return ctx.sdfg
+
+
+def cast_body(dtype: dtypes.typeclass) -> str:
+    """Per-element ``Cast`` tasklet code: an explicit ``dace.<dtype>(...)``, so the conversion shows in the graph."""
+    name = dtype.to_string()
+    cast = name if dtype in (dtypes.bool, dtypes.bool_) else f"dace.{name}"
+    return f"{{out}} = {cast}({{inp}})"
 
 
 def _memcpy_kind(inp: data.Data, out: data.Data) -> str:

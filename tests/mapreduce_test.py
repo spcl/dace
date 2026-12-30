@@ -448,6 +448,61 @@ def test_a_reduction_into_an_offset_slice_keeps_the_offset():
     assert np.allclose(out, ref), out
 
 
+def test_positive_symbol_preserves_assumptions_on_map_and_fuses():
+    """Positive symbols declared in Python must keep their assumptions on ``@dace.map`` bounds and fuse."""
+    P = dace.symbol("P", positive=True)
+    Q = dace.symbol("Q", positive=True)
+
+    @dace.program
+    def prog(A: dace.float64[P, Q]):
+        tmp = dace.define_local([P, Q], dtype=A.dtype)
+
+        @dace.map
+        def scale(i: _[0:P], j: _[0:Q]):
+            inp << A[i, j]
+            out >> tmp[i, j]
+            out = inp * 2.0
+
+        return dace.reduce(lambda a, b: a + b, tmp, axis=1, identity=0)
+
+    sdfg = prog.to_sdfg(simplify=True)
+    me = next(n for st in sdfg.states() for n in st.nodes() if isinstance(n, dace.nodes.MapEntry))
+    assert all(s.is_positive for (_, hi, _) in me.map.range.ranges for s in hi.free_symbols)
+    assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
+
+    a = np.random.default_rng(1).random((6, 5))
+    assert np.allclose(sdfg(A=a, P=6, Q=5), (2.0 * a).sum(axis=1))
+
+
+def test_mapreduce_fusion_tolerates_differing_symbol_assumptions():
+    """SDFG API: a ``positive=True`` array shape still fuses with a string-parsed ``0:P`` map range."""
+    P = dace.symbol("P", positive=True)
+    sdfg = dace.SDFG("mapreduce_mixed_assumptions")
+    sdfg.add_array("a", (4, P), dace.float64)
+    sdfg.add_array("out", (4,), dace.float64)
+    sdfg.add_transient("sq", (4, P), dace.float64)
+    state = sdfg.add_state()
+    sq = state.add_access("sq")
+    state.add_mapped_tasklet(
+        "square",
+        dict(i="0:4", j="0:P"),
+        dict(inp=dace.Memlet("a[i, j]")),
+        "o = inp * inp",
+        dict(o=dace.Memlet("sq[i, j]")),
+        output_nodes={"sq": sq},
+        external_edges=True,
+    )
+    red = state.add_reduce("lambda x, y: x + y", axes=[1], identity=0)
+    state.add_edge(sq, None, red, None, dace.Memlet.from_array("sq", sdfg.arrays["sq"]))
+    state.add_edge(red, None, state.add_write("out"), None, dace.Memlet.from_array("out", sdfg.arrays["out"]))
+
+    assert sdfg.apply_transformations_repeated(MapReduceFusion) == 1
+    a = np.random.default_rng(2).random((4, 5))
+    out = np.zeros(4)
+    sdfg(a=a, out=out, P=5)
+    assert np.allclose(out, (a * a).sum(axis=1))
+
+
 if __name__ == "__main__":
     test_basic()
     test_mmm()
@@ -460,3 +515,5 @@ if __name__ == "__main__":
     test_a_reduction_inside_an_outer_map_is_reinitialized_every_outer_iteration()
     test_a_reduction_written_straight_into_the_outer_map_exit_fuses()
     test_a_reduction_into_an_offset_slice_keeps_the_offset()
+    test_positive_symbol_preserves_assumptions_on_map_and_fuses()
+    test_mapreduce_fusion_tolerates_differing_symbol_assumptions()

@@ -67,7 +67,6 @@ def read_consumers(state: SDFGState, owner_sdfg: sdfg.SDFG, node: nodes.AccessNo
     return consumers
 
 
-@transformation.explicit_cf_compatible
 @properties.make_properties
 class StateFusionExtended(transformation.MultiStateTransformation):
     """Implements the state-fusion transformation extended to fuse states with RAW and WAW dependencies.

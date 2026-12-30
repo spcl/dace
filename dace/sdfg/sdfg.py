@@ -671,10 +671,6 @@ class SDFG(ControlFlowRegion):
         "(for when the same callback is used with a different signature)",
     )
 
-    using_explicit_control_flow = Property(
-        dtype=bool, default=False, category="(Debug)", desc="Whether the SDFG contains explicit control flow constructs"
-    )
-
     build_folder = Property(
         dtype=str,
         default=None,
@@ -916,8 +912,13 @@ class SDFG(ControlFlowRegion):
 
         ret = SDFG(name=attrs["name"], constants=constants_prop, parent=context["sdfg"])
 
+        # ``using_explicit_control_flow`` was removed in DaCe 2.0 (control flow regions are always used), but SDFG
+        # files saved by earlier versions still contain it
         dace.serialize.set_properties_from_json(
-            ret, json_obj, context=context, ignore_properties={"constants_prop", "name", "hash"}
+            ret,
+            json_obj,
+            context=context,
+            ignore_properties={"constants_prop", "name", "hash", "using_explicit_control_flow"},
         )
 
         nodelist = []
@@ -1003,7 +1004,7 @@ class SDFG(ControlFlowRegion):
         return hsh.hexdigest()
 
     @property
-    def arrays(self):
+    def arrays(self) -> dict[str, dt.Data]:
         """Returns a dictionary of data descriptors (`Data` objects) used
         in this SDFG, with an extra `None` entry for empty memlets.
         """
@@ -2070,7 +2071,7 @@ class SDFG(ControlFlowRegion):
         transient=False,
         strides=None,
         offset=None,
-        lifetime=dace.dtypes.AllocationLifetime.Scope,
+        lifetime=dace.dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
         allow_conflicts=False,
         total_size=None,
@@ -2148,7 +2149,7 @@ class SDFG(ControlFlowRegion):
             transient=True,
             strides=strides,
             offset=offset,
-            lifetime=dtypes.AllocationLifetime.Scope,
+            lifetime=dtypes.AllocationLifetime.Automatic,
             alignment=alignment,
             debuginfo=debuginfo,
             total_size=total_size,
@@ -2194,7 +2195,7 @@ class SDFG(ControlFlowRegion):
             transient=True,
             strides=strides,
             offset=offset,
-            lifetime=dtypes.AllocationLifetime.Scope,
+            lifetime=dtypes.AllocationLifetime.Automatic,
             alignment=alignment,
             debuginfo=debuginfo,
             total_size=total_size,
@@ -2212,7 +2213,7 @@ class SDFG(ControlFlowRegion):
         storage=dtypes.StorageType.Default,
         transient=False,
         offset=None,
-        lifetime=dace.dtypes.AllocationLifetime.Scope,
+        lifetime=dace.dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
         find_new_name=False,
     ) -> tuple[str, dt.Stream]:
@@ -2249,7 +2250,7 @@ class SDFG(ControlFlowRegion):
         dtype,
         storage=dtypes.StorageType.Default,
         transient=False,
-        lifetime=dace.dtypes.AllocationLifetime.Scope,
+        lifetime=dace.dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
         find_new_name=False,
     ) -> tuple[str, dt.Scalar]:
@@ -2277,7 +2278,7 @@ class SDFG(ControlFlowRegion):
         location=None,
         strides=None,
         offset=None,
-        lifetime=dace.dtypes.AllocationLifetime.Scope,
+        lifetime=dace.dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
         allow_conflicts=False,
         total_size=None,
@@ -2339,7 +2340,7 @@ class SDFG(ControlFlowRegion):
         location=None,
         strides=None,
         offset=None,
-        lifetime=dace.dtypes.AllocationLifetime.Scope,
+        lifetime=dace.dtypes.AllocationLifetime.Automatic,
         debuginfo=None,
         allow_conflicts=False,
         total_size=None,
@@ -3351,15 +3352,3 @@ class SDFG(ControlFlowRegion):
         :return: a Memlet that fully transfers array
         """
         return dace.Memlet.from_array(array, self.data(array))
-
-    def recheck_using_explicit_control_flow(self) -> bool:
-        found_explicit_cf_block = False
-        for node, graph in self.root_sdfg.all_nodes_recursive():
-            if isinstance(graph, ControlFlowRegion) and not isinstance(graph, SDFG):
-                found_explicit_cf_block = True
-                break
-            if isinstance(node, ControlFlowBlock) and not isinstance(node, SDFGState):
-                found_explicit_cf_block = True
-                break
-        self.root_sdfg.using_explicit_control_flow = found_explicit_cf_block
-        return found_explicit_cf_block

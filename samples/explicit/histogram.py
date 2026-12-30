@@ -7,8 +7,9 @@ import numpy as np
 
 import dace
 
-W = dace.symbol("W")
-H = dace.symbol("H")
+# Declare image dimensions as positive so symbolic analysis can simplify bounds better
+W = dace.symbol("W", positive=True)
+H = dace.symbol("H", positive=True)
 BINS = 256
 
 
