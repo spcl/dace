@@ -176,7 +176,7 @@ def per_iter_host_then_parallel_then_host(A: dace.float64[N], B: dace.float64[N]
 def test_a_loop_of_host_and_gpu_work_waits_once_per_iteration():
     sdfg = gpu_stream_sdfg(per_iter_host_then_parallel_then_host)
     assert len(stream_waits(sdfg)) == 1
-    A, B = np.linspace(0.0, 2.0, 16), np.zeros(16)
+    A, B = np.array(np.linspace(0.0, 2.0, 16)), np.zeros(16)  # DaCe takes no view
     sdfg(A=A, B=B, N=16)
     np.testing.assert_allclose(B, sum((A + k) * (k + 1) for k in range(4)), rtol=1e-10, atol=1e-12)
 
