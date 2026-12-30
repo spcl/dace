@@ -9,7 +9,7 @@ import dace
 from dace import Memlet, dtypes
 from dace.libraries import blas
 from dace.properties import CodeBlock
-from dace.sdfg import nodes
+from dace.sdfg import infer_types, nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
 
 N = dace.symbol("N")
@@ -243,19 +243,48 @@ def test_a_tile_shared_by_the_blocks_in_two_nested_sdfgs_is_no_register():
             state.add_edge(tile, None, call, "tile", Memlet("tile[0:8]"))
             state.add_memlet_path(call, exit_node, state.add_write("B"), src_conn="B", memlet=Memlet("B[0:N]"))
     offload(sdfg)
+    infer_types.set_default_schedule_and_storage_types(sdfg)
     assert sdfg.arrays["tile"].storage != dace.StorageType.Register
 
 
 # Reproducer (never remove): the host read device memory through a reference to what a kernel wrote (#2553)
-def test_a_reference_to_what_a_kernel_writes_is_refused():
+@pytest.mark.parametrize("through_view", [False, True])
+def test_a_reference_to_what_a_kernel_writes_is_refused(through_view):
     sdfg = program("A", "B")
     sdfg.add_reference("r", [N], dace.float64)
     state = sdfg.add_state(is_start_block=True)
     add_kernel(state, "o = 2.0", {}, "A[i]")
     point = sdfg.add_state_after(state)
-    point.add_edge(point.add_read("A"), None, point.add_write("r"), "set", Memlet("A[0:N]"))
+    source = point.add_read("A")
+    if through_view:
+        sdfg.add_view("v", [N], dace.float64)
+        view = point.add_access("v")
+        point.add_edge(source, None, view, "views", Memlet("A[0:N]"))
+        source = view
+    point.add_edge(source, None, point.add_write("r"), "set", Memlet(f"{source.data}[0:N]"))
     add_host_copy(sdfg.add_state_after(point), "r[2]", "B[0]")
     with pytest.raises(NotImplementedError, match="reference 'r'"):
+        offload(sdfg)
+
+
+# Reproducer (never remove): a kernel read the array of a structure through a host pointer (#2553)
+def test_a_structure_in_a_kernel_is_refused():
+    sdfg = program("B")
+    sdfg.add_datadesc("s", dace.data.Structure({"values": dace.float64[8]}, name="Values"))
+    sdfg.add_view("v", [8], dace.float64)
+    state = sdfg.add_state()
+    view = state.add_access("v")
+    state.add_edge(state.add_read("s"), None, view, "views", Memlet("s.values[0:8]"))
+    state.add_mapped_tasklet(
+        "kernel",
+        {"i": "0:8"},
+        {"x": Memlet("v[i]")},
+        "o = x",
+        {"o": Memlet("B[i]")},
+        input_nodes={"v": view},
+        external_edges=True,
+    )
+    with pytest.raises(NotImplementedError, match="structure in host memory"):
         offload(sdfg)
 
 
@@ -334,7 +363,9 @@ if __name__ == "__main__":
     test_a_scalar_that_a_branch_reads_is_not_written_in_a_kernel()
     test_a_stream_is_popped_once_in_front_of_a_kernel()
     test_a_tile_shared_by_the_blocks_in_two_nested_sdfgs_is_no_register()
-    test_a_reference_to_what_a_kernel_writes_is_refused()
+    test_a_reference_to_what_a_kernel_writes_is_refused(through_view=False)
+    test_a_reference_to_what_a_kernel_writes_is_refused(through_view=True)
+    test_a_structure_in_a_kernel_is_refused()
     test_host_tasklets_on_both_sides_of_device_work_stay_apart()
     for case in (("2*i + 3*j", 16, True), ("2*i", 7, True), ("4*i + j", 16, True), ("i, j", (5, 4), True)):
         test_an_array_is_copied_unless_a_map_writes_each_element(*case)

@@ -21,9 +21,8 @@ class Locations:
     """The wants of the states of one SDFG.
 
     A kernel wants what it accesses on the device, host code (a top-level tasklet, a map without a GPU schedule) on the
-    host. A state that
-    wants a container on both sides is *hybrid*: it is recorded in ``hybrid_states`` and reported as wanting all
-    of them on the device, which is where wrapping its host code in size-1 maps puts them.
+    host. A state that wants a container on both sides is *hybrid*: it is recorded in ``hybrid_states`` and reported as
+    wanting all of them on the device, which is where wrapping its host code in size-1 maps puts them.
     """
 
     def __init__(self, sdfg: SDFG) -> None:

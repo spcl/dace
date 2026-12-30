@@ -808,8 +808,7 @@ def isolate_nested_sdfg(
     pre_nodes: OrderedSet[nodes.Node] = OrderedSet()
     to_visit: list[nodes.Node] = []
     for iedge in state.in_edges(nsdfg_node):
-        input_node: nodes.AccessNode = iedge.src
-        assert isinstance(input_node, nodes.AccessNode)
+        input_node = iedge.src  # Whether it is an AccessNode is checked below.
         if state.in_degree(input_node) != 0:
             to_visit.append(input_node)
     visited: set[nodes.Node] = set()

@@ -143,6 +143,7 @@ class OffloadToAccelerator(ppl.Pass):
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
         wants = self.settle(sdfg)
         refuse_references(sdfg, OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu))
+        refuse_structures(sdfg)
         Placement(sdfg, wants, overlapping).apply()
         stage_kernel_ranges_on_host(sdfg)
 
@@ -220,8 +221,7 @@ def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
             continue
         if isinstance(kept, nodes.MapEntry):
             kept = nest_state_subgraph(sdfg, state, state.scope_subgraph(kept))
-        orders = any(not isinstance(edge.src, nodes.AccessNode) for edge in state.in_edges(kept))
-        if orders or not isolate_nested_sdfg(state, kept, test_if_applicable=True):
+        if not isolate_nested_sdfg(state, kept, test_if_applicable=True):
             raise NotImplementedError(f"State {state} cannot be split around {kept}, which stays on the host")
         before, _, after = isolate_nested_sdfg(state, kept)
         pending += [before, after]
@@ -246,11 +246,31 @@ def refuse_references(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
         for node in state.data_nodes():
             if not isinstance(node.desc(sdfg), data.Reference):
                 continue
-            sources = OrderedSet(edge.data.data for edge in state.in_edges_by_connector(node, "set"))
-            if node.data in on_device or sources & on_device:
+            if node.data in on_device or any(
+                with_views(state, OrderedSet([edge.data.data])) & on_device
+                for edge in state.in_edges_by_connector(node, "set")
+            ):
                 raise NotImplementedError(
                     f"kernels cannot access the reference {node.data!r} or what it is set to: use the container instead"
                 )
+
+
+def refuse_structures(sdfg: SDFG) -> None:
+    """Raise if a kernel accesses a structure or a container of containers in host memory: only arrays are copied."""
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            origin = sdutil.get_last_view_node(state, node) if isinstance(node.desc(sdfg), data.View) else node
+            if (
+                origin is not None
+                and isinstance(origin.desc(sdfg), (data.Structure, data.ContainerArray))
+                and not helpers.is_array_stored_on_GPU(sdfg, origin.data)
+                and any(
+                    isinstance(neighbor, (nodes.EntryNode, nodes.ExitNode, nodes.LibraryNode))
+                    and neighbor.schedule in dtypes.GPU_SCHEDULES
+                    for neighbor in state.neighbors(node)
+                )
+            ):
+                raise NotImplementedError(f"kernels cannot access {origin.data!r}, a structure in host memory")
 
 
 def accumulating_copies_to_code(sdfg: SDFG) -> None:

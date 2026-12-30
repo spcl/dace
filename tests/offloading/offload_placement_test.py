@@ -11,6 +11,7 @@ import dace
 from dace import data, dtypes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.properties import CodeBlock
+from dace.sdfg import infer_types
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToAccelerator
@@ -830,6 +831,7 @@ def test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register():
 
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
+    infer_types.set_default_schedule_and_storage_types(sdfg)
     assert body.arrays["scratch"].storage == dtypes.StorageType.Register
 
 

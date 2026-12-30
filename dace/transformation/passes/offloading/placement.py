@@ -31,7 +31,6 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
-from dace.transformation.helpers import gpu_map_has_explicit_threadblocks
 from dace.transformation.passes.offloading.locations import Wants
 from dace.transformation.passes.offloading.twins import Copy, Twins, place_views_and_streams
 
@@ -52,7 +51,7 @@ class Placement:
             if not desc.transient and helpers.is_array(name, sdfg)
         }
         # Never placed: a transient that one kernel holds, and a shared-memory or register container that no device
-        # code uses. The first is a register, unless thread-block maps can share it: then code generation decides.
+        # code uses. Code generation picks the storage of the first inside its kernel.
         touching = helpers.kernels_touching(sdfg)
         on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
         self.scope_local = OrderedSet(
@@ -66,12 +65,6 @@ class Placement:
             )
             or (desc.storage in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register) and name not in on_device)
         )
-        for name in self.scope_local:
-            desc = sdfg.arrays[name]
-            if desc.storage == dtypes.StorageType.Default:
-                kernel, state = touching[name][0]
-                if not gpu_map_has_explicit_threadblocks(state, kernel):
-                    desc.storage = dtypes.StorageType.Register
         self.fixed_storage = OrderedSet(self.scope_local)
         self.copies: list[Copy] = []
         # The first copy of an argument stands at the entry of the SDFG, unless a loop or a branch comes before it: a run

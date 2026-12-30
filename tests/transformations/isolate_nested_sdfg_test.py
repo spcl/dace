@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import dace
 from dace import nodes as dace_nodes
 from dace.transformation.helpers import isolate_nested_sdfg
@@ -539,3 +539,16 @@ def test_multi_path_islolation():
     assert {"A", "T3", "T2", "T4", "B"} == {n.data for n in post_ac_nodes}
     assert len(post_me_nodes) == 2
     assert all(me.map.label.startswith("comp_post") for me in post_me_nodes)
+
+
+# Reproducer (never remove): an ordering edge into the nested SDFG failed an assertion instead of returning False (#2553)
+def test_an_ordering_edge_into_the_nested_sdfg_is_not_applicable():
+    sdfg = dace.SDFG("ordered")
+    state = sdfg.add_state(is_start_block=True)
+    for name in "AB":
+        sdfg.add_array(name, [10], dace.float64)
+    nsdfg_node = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    state.add_edge(state.add_read("A"), None, nsdfg_node, "A", dace.Memlet("A[0:10]"))
+    state.add_edge(nsdfg_node, "B", state.add_write("B"), None, dace.Memlet("B[0:10]"))
+    state.add_nedge(state.add_tasklet("before", {}, {}, "pass"), nsdfg_node, dace.Memlet())
+    assert isolate_nested_sdfg(state, nsdfg_node, test_if_applicable=True) is False

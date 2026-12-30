@@ -1511,7 +1511,7 @@ def presynchronize_streams(
             cudastream = common.gpu_stream_expr(e.src._cuda_stream)
             callsite_stream.write(
                 f"DACE_GPU_CHECK({common.get_gpu_backend()}StreamSynchronize({cudastream}));",
-                sdfg,
+                cfg,
                 state_id,
                 [e.src, e.dst],
             )
