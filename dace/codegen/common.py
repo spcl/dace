@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import ctypes.util
 import os
@@ -9,6 +9,8 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from io import StringIO
+
+import numpy as np
 
 from dace import config, data, dtypes, symbolic
 from dace import sdfg as sd
@@ -54,9 +56,17 @@ def sym2cpp(s, arrayexprs: set[str] | None = None) -> str | list[str]:
                        user-functions back to array expressions.
     :return: C++-compilable expression or list thereof.
     """
-    if not isinstance(s, list):
-        return _sym2cpp(s, None if arrayexprs is None else frozenset(arrayexprs))
-    return [sym2cpp(d, arrayexprs) for d in s]
+    if isinstance(s, list):
+        return [sym2cpp(d, arrayexprs) for d in s]
+    # Values symstr cannot carry: a bool prints as Python 'True', negative zero loses its sign, and the smallest
+    # 64-bit integer has no literal
+    if isinstance(s, (bool, np.bool_)):
+        return "true" if s else "false"
+    if isinstance(s, (float, np.floating)) and s == 0 and np.signbit(s):
+        return "-0.0"
+    if isinstance(s, np.int64) and s == np.iinfo(np.int64).min:
+        return f"({s + 1}LL - 1)"
+    return _sym2cpp(s, None if arrayexprs is None else frozenset(arrayexprs))
 
 
 def codeblock_to_cpp(cb: CodeBlock):

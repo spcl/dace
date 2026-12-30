@@ -1,3 +1,5 @@
+.. Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+
 .. _available_passes:
 
 Available Passes
@@ -68,6 +70,15 @@ Memlet Consolidation
 --------------------
 
 .. automodule:: dace.transformation.passes.consolidate_edges
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+
+Constant Table Folding
+----------------------
+
+.. automodule:: dace.transformation.passes.fold_constant_tables
    :members:
    :undoc-members:
    :show-inheritance:

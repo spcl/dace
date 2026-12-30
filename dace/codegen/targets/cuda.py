@@ -2205,6 +2205,9 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 if (nsdfg, node.data) in visited:
                     continue
                 visited.add((nsdfg, node.data))
+                # Constants are declared inside the kernel and are allocated nowhere
+                if node.data in nsdfg.constants_prop:
+                    continue
                 if desc.transient and self._frame.where_allocated[(nsdfg, node.root_data)] is not nsdfg:
                     outer_name = self.ptr(node.data, desc, nsdfg)
 
