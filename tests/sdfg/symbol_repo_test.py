@@ -160,10 +160,12 @@ def test_scales_and_runtime_premises_round_trip():
     assert loaded.symbol_repo.runtime_premises == sdfg.symbol_repo.runtime_premises
 
 
-def test_a_repository_of_an_older_version_is_refused_by_name():
+@pytest.mark.parametrize("version, writer", [("1.2.0", "extended 1.2.0,"), (None, "extended 1.2.1 or older")])
+def test_a_file_of_an_older_version_names_its_writer_and_says_what_to_do(version: str | None, writer: str):
     saved = loop_in_loop_sdfg().to_json()
     saved["attributes"]["symbol_repo"] = {"params": {}}
-    with pytest.raises(ValueError, match="before 1.2.2"):
+    saved["dace_version"] = version
+    with pytest.raises(ValueError, match=f"saved by dace-{writer}.*Create the SDFG again from its program"):
         dace.SDFG.from_json(saved)
 
 
@@ -283,4 +285,5 @@ if __name__ == "__main__":
     test_a_fact_missing_a_field_its_kind_needs_is_refused()
     test_every_fact_form_round_trips_and_an_unknown_kind_name_is_refused()
     test_scales_and_runtime_premises_round_trip()
-    test_a_repository_of_an_older_version_is_refused_by_name()
+    test_a_file_of_an_older_version_names_its_writer_and_says_what_to_do("1.2.0", "extended 1.2.0,")
+    test_a_file_of_an_older_version_names_its_writer_and_says_what_to_do(None, "extended 1.2.1 or older")

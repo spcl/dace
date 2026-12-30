@@ -11,12 +11,14 @@ import dace
 import dace.transformation.transformation as xf
 from dace import data as dt
 from dace import dtypes
+from dace import graphlib as nx
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, dealias, nodes
 from dace.sdfg import state as dstate
 from dace.sdfg import utils as dace_utils
 from dace.sdfg.state import ControlFlowBlock, LoopRegion
+from dace.transformation.dataflow.redundant_array import order_write_guards
 
 try:
     from dace.libraries.onnx.forward_implementation_abc import ONNXForward
@@ -1771,6 +1773,49 @@ class BackwardPassGenerator:
 
             except AutoDiffException as e:
                 raise AutoDiffException(f"Failed at node {node}: {str(e)}") from e
+
+        self.reverse_access_order(forward_state, backward_state)
+
+    def reverse_access_order(self, forward_state: SDFGState, backward_state: SDFGState) -> None:
+        """Order the accesses of each gradient in the opposite order of the forward accesses of its container.
+
+        Dataflow between two forward accesses is reversed with its nodes. An ordering edge, or a writer without a
+        reverse such as ``A[1] = 0``, leaves nothing between the reversed accesses.
+
+        :raises AutoDiffException: If the reversed dataflow needs the forward order.
+        """
+        accesses: dict[str, list[nodes.AccessNode]] = {}
+        for node in dace_utils.dfs_topological_sort(forward_state, forward_state.source_nodes()):
+            if (
+                isinstance(node, nodes.AccessNode)
+                and forward_state.entry_node(node) is None
+                and self.reverse_map.get(node) in backward_state.nodes()
+            ):
+                accesses.setdefault(node.data, []).append(node)
+
+        for same_data in accesses.values():
+            for i, later in enumerate(same_data):
+                # The nearest accesses come first, so that most of the others are ordered already
+                for earlier in reversed(same_data[:i]):
+                    if not nx.has_path(forward_state.nx, earlier, later):
+                        continue
+                    first, second = self.reverse_map[later], self.reverse_map[earlier]
+                    if nx.has_path(backward_state.nx, second, first):
+                        raise AutoDiffException(f"Cannot reverse the order of two accesses of {later.data}")
+                    for done in self.cleared_nodes(backward_state, first) or [first]:
+                        if not nx.has_path(backward_state.nx, done, second):
+                            backward_state.add_order(done, second)
+                    order_write_guards(backward_state, second)
+
+    def cleared_nodes(self, backward_state: SDFGState, gradient: nodes.AccessNode) -> list[nodes.AccessNode]:
+        """The accesses that ``_zero_out_gradient`` writes after ``gradient`` is saved."""
+        clears = [
+            edge.dst
+            for saved in self.zeroed_out.get(gradient, [])
+            for edge in backward_state.out_edges(saved)
+            if edge.data.is_empty() and isinstance(edge.dst, nodes.MapEntry)
+        ]
+        return [edge.dst for clear in clears for edge in backward_state.out_edges(backward_state.exit_node(clear))]
 
     def _set_wcr_if_needed(
         self, backward_state: SDFGState, backward_node: nodes.Node, edge: dstate.MultiConnectorEdge

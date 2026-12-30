@@ -340,7 +340,22 @@ def test_an_index_read_the_propagation_cannot_see_moves_at_most_its_subset():
     assert moved_elements(dace.Memlet(data="A", subset="0:N", volume=n * n)) == n * n
 
 
+# Reproducer (never remove): a map around ``float(a)`` stayed on the host because a callback is called ``f`` (review of
+# #2553, H3)
+def test_a_callback_is_recognized_by_its_whole_name():
+    sdfg = dace.SDFG("callback_named_f")
+    sdfg.add_symbol("f", dace.dtypes.callback(None, dace.float64))
+    for name in "AB":
+        sdfg.add_array(name, [NB], dace.float64)
+    state = sdfg.add_state()
+    ends = {"a": dace.Memlet("A[i]")}, "b = float(a)", {"b": dace.Memlet("B[i]")}
+    _, entry, _ = state.add_mapped_tasklet("convert", {"i": "0:NB"}, *ends, external_edges=True)
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    assert entry.map.schedule == dace.dtypes.ScheduleType.GPU_Device
+
+
 if __name__ == "__main__":
+    test_a_callback_is_recognized_by_its_whole_name()
     pytest.main([__file__, "-v"])
 
 

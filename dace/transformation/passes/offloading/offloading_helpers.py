@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import re
 
 from ordered_set import OrderedSet
 
@@ -118,8 +119,8 @@ def is_callback_tasklet(node: nodes.Node, callback_names: OrderedSet) -> bool:
         return True
     if not callback_names:
         return False
-    code = node.code.as_string or ""
-    return any(name in code for name in callback_names)
+    # Whole names: ``float`` calls no callback ``f``
+    return not callback_names.isdisjoint(re.findall(r"[A-Za-z_]\w*", node.code.as_string or ""))
 
 
 def scope_holds_callback(

@@ -280,16 +280,7 @@ class SymbolRepo:
 
     @classmethod
     def from_json(cls, obj: dict[str, Any], context: dict[str, Any] | None = None) -> "SymbolRepo":
-        """Loads a repository.
-
-        :raise ValueError: If dace-extended before 1.2.2 saved it, with declarations per scope.
-        """
-        unknown = sorted(obj.keys() - {"types", "predicates", "relations", "small", "runtime_premises"})
-        if unknown:
-            raise ValueError(
-                f"dace-extended before 1.2.2 saved the premises of this SDFG (under {unknown}). Build it again from its "
-                f"source program"
-            )
+        """Loads a repository."""
         return cls(
             {name: dtypes.json_to_typeclass(dtype, context) for name, dtype in obj["types"].items()},
             {name: frozenset(Predicate[p] for p in signs) for name, signs in obj.get("predicates", {}).items()},

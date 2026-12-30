@@ -1046,6 +1046,12 @@ class SDFG(ControlFlowRegion):
 
         attrs = dict(json_obj["attributes"])
         has_repository = "symbol_repo" in attrs
+        if "params" in attrs.get("symbol_repo", {}):
+            writer = f"dace-extended {context['version']}" if context["version"] else "dace-extended 1.2.1 or older"
+            raise ValueError(
+                f'SDFG "{attrs["name"]}" was saved by {writer}, and dace-extended {dace.__version__} cannot read it. '
+                f"Create the SDFG again from its program with this version, and save it again."
+            )
         repo_json = {"types": attrs.pop("symbols", {}), **attrs.pop("symbol_repo", {})}
         premise_json = attrs.pop("premise_repo", None) or {}
         json_obj = dict(json_obj)

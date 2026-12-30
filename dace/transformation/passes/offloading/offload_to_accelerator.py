@@ -2179,6 +2179,13 @@ class OffloadToAccelerator(ppl.Pass):
             gpu_set |= g
             cpu_set |= c
 
+        references = [name for name in gpu_set if isinstance(sdfg.arrays[name], data.Reference)]
+        if references:
+            raise NotImplementedError(
+                f"a kernel in state {state} accesses the references {references}: the offloading does not place what they "
+                "refer to, so access the containers themselves"
+            )
+
         # A name a host-issued call reads BY VALUE cannot be moved, whatever the surrounding state does.
         pinned = self.host_pinned_arrays_in_state(sdfg, state) | (self._entry_host_copies & (gpu_set | cpu_set))
         if pinned:
@@ -2969,6 +2976,11 @@ class OffloadToAccelerator(ppl.Pass):
 
         # 3) build all the copies inside the new state
         for old_name, new_name in copy_map.items():
+            twin = new_name if old_name in array_names else old_name
+            if twin in sdfg.arrays and not sdfg.arrays[twin].transient:
+                raise NotImplementedError(
+                    f"the argument {twin!r} has the name of the copy that the offloading makes of another container: rename it"
+                )
             # a) if first copy of this array: register new copy array with sdfg
             if new_name not in sdfg.arrays:
                 self._register_new_copy_transient(sdfg, new_name, old_name)
