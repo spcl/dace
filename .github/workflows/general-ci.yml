@@ -116,3 +116,94 @@ jobs:
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         verbose: true
+
+  fortran:
+    if: "!contains(github.event.pull_request.labels.*.name, 'no-ci')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [cloudsc, icon]
+    env:
+      # Test this DaCe checkout, not dace-fortran's pinned DaCe revision.
+      DACE_FORTRAN_NO_DACE_SETUP: '1'
+      # Workflow-level UV_NO_EDITABLE=1 would copy dace-fortran into site-packages, causing child processes
+      # to see a different source tree than $RUNNER_TEMP/dace-fortran when checking the CMake bridge cache.
+      UV_NO_EDITABLE: '0'
+      LLVM_VERSION: '22'
+      UV_PROJECT_ENVIRONMENT: ${{ github.workspace }}/.venv
+      OMP_STACKSIZE: '64M'
+      OMP_NUM_THREADS: '2'
+      OPENBLAS_NUM_THREADS: '1'
+      DACE_compiler_max_stack_array_size: '65536'
+      DACE_compiler_build_type: 'Release'
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: 'recursive'
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v7
+      with:
+        python-version: '3.14'
+        enable-cache: true
+    - name: Install LLVM 22 / MLIR / flang and build tools
+      run: |
+        # Ubuntu 24.04 apt ships LLVM 18; dace-fortran requires LLVM/Flang 22+ from apt.llvm.org.
+        sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
+        wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
+        sudo add-apt-repository -y "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-$LLVM_VERSION main"
+        sudo apt-get update
+        sudo apt-get install -y \
+          llvm-$LLVM_VERSION-dev libmlir-$LLVM_VERSION-dev mlir-$LLVM_VERSION-tools libflang-$LLVM_VERSION-dev \
+          flang-$LLVM_VERSION clang-$LLVM_VERSION gfortran cmake ninja-build \
+          libblas-dev libopenblas-dev liblapacke-dev
+        echo "/usr/lib/llvm-$LLVM_VERSION/bin" >> "$GITHUB_PATH"
+        command -v flang-new-$LLVM_VERSION || sudo ln -sf /usr/lib/llvm-$LLVM_VERSION/bin/flang-$LLVM_VERSION /usr/local/bin/flang-new-$LLVM_VERSION
+    - name: Install DaCe and latest stable dace-fortran (<2)
+      run: |
+        uv sync --group testing
+        uv pip install "dace-fortran<2" meson
+        uv pip install --no-deps -e .
+        echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+        VER=$(.venv/bin/python -c "import importlib.metadata as m; print(m.version('dace-fortran'))")
+        echo "DACE_FORTRAN_VERSION=$VER" >> "$GITHUB_ENV"
+        echo "LLVM_FULL_VERSION=$(llvm-config-$LLVM_VERSION --version)" >> "$GITHUB_ENV"
+        echo "DACE_FORTRAN_BUILD_DIR=$RUNNER_TEMP/bridge" >> "$GITHUB_ENV"
+        git clone --depth 1 --branch "v$VER" https://github.com/spcl/dace-fortran.git "$RUNNER_TEMP/dace-fortran"
+        uv pip uninstall dace-fortran
+        uv pip install --no-deps -e "$RUNNER_TEMP/dace-fortran"
+    - name: Restore the HLFIR bridge
+      id: bridge
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/bridge
+        key: bridge-py314-${{ env.LLVM_FULL_VERSION }}-${{ env.DACE_FORTRAN_VERSION }}
+    - name: Build the HLFIR bridge
+      run: |
+        if [ "${{ steps.bridge.outputs.cache-hit }}" = true ]; then
+          touch "$DACE_FORTRAN_BUILD_DIR"/hlfir_bridge*.so
+          ln -sf "$DACE_FORTRAN_BUILD_DIR"/hlfir_bridge*.so "$RUNNER_TEMP/dace-fortran/dace_fortran/"
+        fi
+        # Verify from /tmp (not repo CWD) that parent and child processes resolve the exact same editable trees.
+        cd /tmp
+        python -c "import pathlib, dace, dace_fortran; assert pathlib.Path(dace.__file__).resolve().is_relative_to(pathlib.Path('$GITHUB_WORKSPACE').resolve()), dace.__file__; assert pathlib.Path(dace_fortran.__file__).resolve().is_relative_to(pathlib.Path('$RUNNER_TEMP/dace-fortran').resolve()), dace_fortran.__file__; dace_fortran.SDFGBuilder"
+    - name: Save the HLFIR bridge
+      if: ${{ steps.bridge.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ runner.temp }}/bridge
+        key: ${{ steps.bridge.outputs.cache-primary-key }}
+    - name: Run Fortran e2e optimization & numerical tests (${{ matrix.suite }})
+      run: |
+        ulimit -s 65536
+        export NOSTATUSBAR=1
+        # The e2e children run test scripts by path; the editable install exposes only dace_fortran, so put the
+        # checkout root on the path for their `tests.*` imports.
+        export PYTHONPATH="$RUNNER_TEMP/dace-fortran${PYTHONPATH:+:$PYTHONPATH}"
+        cd "$RUNNER_TEMP/dace-fortran"
+        if [ "${{ matrix.suite }}" = "cloudsc" ]; then
+          python -m pytest -m e2e --tb=short --durations=10 tests/e2e/test_cloudsc.py
+        else
+          python -m pytest -m e2e --tb=short --durations=10 tests/e2e/test_graupel.py tests/e2e/test_velocity.py
+        fi

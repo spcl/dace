@@ -10,6 +10,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING
 
 import networkx as nx
+import sympy
 
 from dace import dtypes, subsets, symbolic
 from dace.dtypes import DebugInfo
@@ -19,7 +20,8 @@ if TYPE_CHECKING:
     from dace.memlet import Memlet
     from dace.sdfg import SDFG
     from dace.sdfg import graph as gr
-    from dace.sdfg.state import ControlFlowRegion
+    from dace.sdfg.nodes import ConsumeEntry
+    from dace.sdfg.state import ControlFlowRegion, SDFGState
 
 ###########################################
 # Validation
@@ -406,17 +408,14 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
             if name is not None and not dtypes.validate_name(name):
                 raise InvalidSDFGError(f"Invalid array name {name}", sdfg, None)
             # Allocation lifetime checks
-            if isinstance(desc, (dt.View, dt.Reference)) and desc.lifetime != dtypes.AllocationLifetime.Scope:
+            if isinstance(desc, (dt.View, dt.Reference)) and not desc.lifetime.is_automatic:
                 raise InvalidSDFGError(
                     f'View or reference "{name}" has {desc.lifetime} allocation lifetime; views and references '
-                    "only support Scope lifetime",
+                    "only support Automatic lifetime",
                     sdfg,
                     None,
                 )
-            if (
-                desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External)
-                and desc.storage == dtypes.StorageType.Register
-            ):
+            if desc.lifetime.outlives_call and desc.storage == dtypes.StorageType.Register:
                 raise InvalidSDFGError(
                     f"Array {name} cannot be both persistent/external and use Register as "
                     "storage type. Please use a different storage location.",
@@ -556,6 +555,39 @@ def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
                 state_id,
                 eid,
             )
+
+
+def _consume_condition_scope_symbols(sdfg: "SDFG", state: "SDFGState", entry: "ConsumeEntry") -> set[str]:
+    """Find stop-condition symbols originating in this or an enclosing dataflow scope."""
+    from dace.sdfg import nodes as nd
+
+    symbols = entry.consume.condition.get_free_symbols()
+    local = {entry.consume.pe_index} | {conn for conn in entry.in_connectors if not conn.startswith("IN_")}
+    node = entry
+    while symbols:
+        scopes = state.scope_dict()
+        scope = scopes[node]
+        while scope is not None:
+            if isinstance(scope, nd.MapEntry):
+                local.update(scope.map.params)
+            elif isinstance(scope, nd.ConsumeEntry):
+                local.add(scope.consume.pe_index)
+            local.update(conn for conn in scope.in_connectors if not conn.startswith("IN_"))
+            scope = scopes[scope]
+        if varying := symbols & local:
+            return varying
+        node = sdfg.parent_nsdfg_node
+        if node is None:
+            break
+        symbols = set().union(
+            *(
+                symbolic.free_symbols_and_functions(node.symbol_mapping[name])
+                for name in symbols & node.symbol_mapping.keys()
+            )
+        )
+        state, sdfg = sdfg.parent, sdfg.parent_sdfg
+        local = set()
+    return set()
 
 
 def validate_state(
@@ -758,17 +790,28 @@ def validate_state(
                             nid,
                         )
 
-        if isinstance(node, nd.ConsumeEntry) and "IN_stream" not in node.in_connectors:
-            raise InvalidSDFGNodeError(
-                "Consume entry node must have an input stream", state.parent_graph, state_id, nid
-            )
-        if isinstance(node, nd.ConsumeEntry) and "OUT_stream" not in node.out_connectors:
-            raise InvalidSDFGNodeError(
-                "Consume entry node must have an internal stream",
-                state.parent_graph,
-                state_id,
-                nid,
-            )
+        if isinstance(node, nd.ConsumeEntry):
+            stream_edges = list(state.in_edges_by_connector(node, "IN_stream"))
+            if len(stream_edges) != 1 or not isinstance(sdfg.arrays.get(stream_edges[0].data.data), dt.Stream):
+                raise InvalidSDFGNodeError(
+                    "Consume entry node must have one input stream connected to IN_stream",
+                    state.parent_graph,
+                    state_id,
+                    nid,
+                )
+            if "OUT_stream" not in node.out_connectors:
+                raise InvalidSDFGNodeError(
+                    "Consume entry node must have an internal stream", state.parent_graph, state_id, nid
+                )
+            if node.consume.condition is not None:
+                varying = _consume_condition_scope_symbols(sdfg, state, node)
+                if varying:
+                    raise InvalidSDFGNodeError(
+                        f"Consume stop condition must not depend on scope-local symbols: {', '.join(sorted(varying))}",
+                        state.parent_graph,
+                        state_id,
+                        nid,
+                    )
 
         # Connector tests
         ########################################
@@ -1163,7 +1206,9 @@ def validate_state(
             else:
                 dst_expr = e.data.dst_subset.num_elements()
 
-            if symbolic.inequal_symbols(src_expr, dst_expr):
+            if symbolic.inequal_symbols(src_expr, dst_expr) and not _equal_under_positive_steps(
+                src_expr, dst_expr, _enclosing_map_steps(state, scope, e)
+            ):
                 error = InvalidSDFGEdgeError(
                     "Dimensionality mismatch between src/dst subsets", state.parent_graph, state_id, eid
                 )
@@ -1266,7 +1311,8 @@ class InvalidSDFGError(Exception):
         return dict(message=self.message, cfg_id=self.sdfg.cfg_id, state_id=self.state_id)
 
     def __str__(self):
-        if self.state_id is not None:
+        # A transformation that fails validation may have removed the block it names
+        if self.state_id is not None and 0 <= self.state_id < self.sdfg.number_of_nodes():
             # The id may name a control flow block that is not a state, such as a conditional
             # block, in which case only its label is available.
             block = self.sdfg.node(self.state_id)
@@ -1413,6 +1459,41 @@ class InvalidSDFGEdgeError(InvalidSDFGError):
             locinfo += f"\nInvalid SDFG saved for inspection in {os.path.abspath(self.path)}"
 
         return f"{self.message} (at state {state.label}{edgestr}){locinfo}"
+
+
+def _enclosing_map_steps(state: "SDFGState", scope: dict, edge) -> set[str]:
+    """Names of the symbols appearing as steps of the map ranges enclosing either endpoint of ``edge``."""
+    from dace.sdfg import nodes as nd
+
+    steps: set[str] = set()
+    for endpoint in (edge.src, edge.dst):
+        entry = endpoint if isinstance(endpoint, nd.MapEntry) else scope.get(endpoint)
+        while entry is not None:
+            if isinstance(entry, nd.MapEntry):
+                for _, _, step in entry.map.range.ranges:
+                    if symbolic.issymbolic(step):
+                        steps |= {str(s) for s in step.free_symbols}
+            entry = scope.get(entry)
+    return steps
+
+
+def _equal_under_positive_steps(a, b, step_names: set[str]) -> bool:
+    """
+    Whether ``a`` and ``b`` are equal once the given map-step symbols are assumed positive.
+
+    A well-formed map has a positive step (a non-positive step is an empty scope), so element counts that
+    differ only by identities such as ``ceiling((s * ceiling(x / s) - s + 1) / s) == ceiling(x / s)`` are equal.
+    """
+    if not step_names or not isinstance(a, sympy.Basic) or not isinstance(b, sympy.Basic):
+        return False
+    positive = {
+        s: sympy.Symbol(s.name, integer=True, positive=True)
+        for s in (a.free_symbols | b.free_symbols)
+        if s.name in step_names
+    }
+    if not positive:
+        return False
+    return (a.subs(positive) - b.subs(positive)).simplify() == 0
 
 
 def validate_memlet_data(memlet_data: str, access_data: str) -> bool:

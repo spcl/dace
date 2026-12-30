@@ -1,1 +1,9 @@
 BasedOnStyle: Google
+ColumnLimit: 120
+SortIncludes: Never
+IndentWidth: 4
+AccessModifierOffset: -4
+NamespaceIndentation: All
+PointerAlignment: Right
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
