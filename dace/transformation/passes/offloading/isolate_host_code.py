@@ -109,7 +109,7 @@ def isolate_host_library_nodes(host_code: HostCode, sdfg: SDFG) -> bool:
                 break
             if not isolate_nested_sdfg(state, node, test_if_applicable=True):
                 continue
-            pre, _, post = isolate_nested_sdfg(state, node)
+            pre, middle, post = isolate_nested_sdfg(state, node)
             pending += [pre, post]
             changed = True
             break
@@ -130,7 +130,7 @@ def isolate_callbacks(host_code: HostCode, sdfg: SDFG) -> bool:
         if callback is None or len(code) == 1:
             continue
         if isolate_nested_sdfg(state, callback, test_if_applicable=True):
-            pre, _, post = isolate_nested_sdfg(state, callback)
+            pre, middle, post = isolate_nested_sdfg(state, callback)
             pending += [pre, post]
             changed = True
     return changed

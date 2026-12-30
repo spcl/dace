@@ -75,7 +75,7 @@ def hoist_kernel_guards(host_code: HostCode, sdfg: SDFG) -> bool:
             if not guards or any(
                 condition.get_free_symbols() & body.arrays.keys()
                 for block in guards
-                for condition, _ in block.branches
+                for condition, branch in block.branches
                 if condition is not None
             ):
                 continue
@@ -115,16 +115,17 @@ def serial_loop_beside_kernels(host_code: HostCode, loop: LoopRegion) -> bool:
     body = list(loop.all_nodes_recursive())
     if any(
         isinstance(node, (nodes.MapEntry, nodes.LibraryNode, nodes.NestedSDFG)) or node in host_code.callbacks
-        for node, _ in body
+        for node, parent in body
     ):
         return False
     if any(
-        isinstance(node, nodes.AccessNode) and isinstance(loop.sdfg.arrays[node.data], data.View) for node, _ in body
+        isinstance(node, nodes.AccessNode) and isinstance(loop.sdfg.arrays[node.data], data.View)
+        for node, parent in body
     ):
         return False
     if any(isinstance(block, (BreakBlock, ContinueBlock, ReturnBlock)) for block in loop.all_control_flow_blocks()):
         return False
-    if not any(isinstance(node, nodes.AccessNode) and is_array(node.data, loop.sdfg) for node, _ in body):
+    if not any(isinstance(node, nodes.AccessNode) and is_array(node.data, loop.sdfg) for node, parent in body):
         return False
     outer = loop.parent_graph
     while not isinstance(outer, (LoopRegion, SDFG)):

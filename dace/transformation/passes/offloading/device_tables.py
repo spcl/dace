@@ -160,7 +160,7 @@ def fill_device_constants(sdfg: SDFG) -> None:
         desc = sdfg.arrays.get(name)
         if type(desc) is not data.Array or desc.storage != dtypes.StorageType.GPU_Global:
             continue
-        _, value = sdfg.constants_prop.pop(name)
+        value = sdfg.constants_prop.pop(name)[1]
         host_desc = deepcopy(desc)
         host_desc.storage = dtypes.StorageType.Default
         host_desc.transient = True

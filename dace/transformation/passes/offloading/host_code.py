@@ -180,7 +180,7 @@ class HostCode:
                     threaded.append(node)
                 pending += self.scope_children[state].get(node, ())
             elif isinstance(node, nodes.NestedSDFG):
-                for n, _ in node.sdfg.all_nodes_recursive():
+                for n, parent in node.sdfg.all_nodes_recursive():
                     if isinstance(n, (nodes.MapEntry, nodes.LibraryNode)) and has_GPU_schedule(n):
                         return None
                     if isinstance(n, nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.CPU_Multicore:

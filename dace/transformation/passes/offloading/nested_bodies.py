@@ -32,7 +32,7 @@ def stage_device_scalar_bindings(sdfg: SDFG, state: SDFGState, nsdfg_node: nodes
         if not read_outside_a_kernel(body, edge.dst_conn):
             continue
         desc = body.arrays[edge.dst_conn]
-        host_name, _ = sdfg.add_scalar(
+        host_name, host_desc = sdfg.add_scalar(
             f"{edge.dst_conn}_host",
             desc.dtype,
             transient=True,

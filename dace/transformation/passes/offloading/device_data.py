@@ -154,7 +154,7 @@ def kernel_local_len1_arrays(sdfg: SDFG) -> OrderedSet[str]:
             for entry in state.nodes():
                 if not isinstance(entry, nodes.MapEntry) or entry.map.schedule in dtypes.GPU_SCHEDULES:
                     continue
-                if not all(begin == end for begin, end, _ in entry.map.range):
+                if not all(begin == end for begin, end, step in entry.map.range):
                     continue
                 if not enclosing_kernel(scopes, entry):
                     continue

@@ -54,7 +54,7 @@ class Locations:
         """
 
         # helper to validate data and add it to correct set
-        def _add_data(
+        def add_data(
             data_name: str, gpu_set: OrderedSet[str], cpu_set: OrderedSet[str], is_gpu: bool, host_level: bool = False
         ) -> None:
             # A launcher staging on the host for a kernel is a hybrid state, not an error.
@@ -66,7 +66,7 @@ class Locations:
             (gpu_set if is_gpu else cpu_set).add(data_name)
 
         # main work horse, can recurse to nested maps
-        def _recursive_helper(
+        def visit_map(
             sdfg: SDFG,
             state: SDFGState,
             map_entry: nodes.MapEntry,
@@ -97,17 +97,17 @@ class Locations:
             # internal nodes
             for node in map_nodes:
                 if isinstance(node, nodes.MapEntry):  # recurse on inner map
-                    _recursive_helper(sdfg, state, node, gpu_set, cpu_set, is_gpu, host_level)
+                    visit_map(sdfg, state, node, gpu_set, cpu_set, is_gpu, host_level)
 
                 elif isinstance(node, nodes.AccessNode):  # find accessed arrays -> add
                     # Staging between a launcher and a kernel says nothing about where data belongs.
                     if not host_level:
                         for name in get_data_used_by_access_nodes(sdfg, state, node, downstream=True):
-                            _add_data(name, gpu_set, cpu_set, is_gpu, host_level)
+                            add_data(name, gpu_set, cpu_set, is_gpu, host_level)
 
                 elif isinstance(node, nodes.Tasklet):  # find accessed arrays -> add
                     for name in get_arrays_used_by_node(sdfg, state, node):
-                        _add_data(name, gpu_set, cpu_set, is_gpu, host_level)
+                        add_data(name, gpu_set, cpu_set, is_gpu, host_level)
 
                 elif isinstance(node, nodes.LibraryNode):
                     # Launched from the host, reading device memory: the schedule around it says nothing.
@@ -119,7 +119,7 @@ class Locations:
                         else (host_pinned_arrays(sdfg, state, node) | host_preferred_arrays(sdfg, state, node))
                     )
                     for name in get_arrays_used_by_node(sdfg, state, node):
-                        _add_data(name, gpu_set, cpu_set, on_gpu and name not in host_side, host_level)
+                        add_data(name, gpu_set, cpu_set, on_gpu and name not in host_side, host_level)
 
                 elif isinstance(node, nodes.NestedSDFG):
                     if is_gpu:
@@ -146,7 +146,7 @@ class Locations:
         # function body, calls recursive helper
         gpu_set: OrderedSet[str] = OrderedSet()
         cpu_set: OrderedSet[str] = OrderedSet()
-        _recursive_helper(sdfg, state, map_entry, gpu_set, cpu_set, False)
+        visit_map(sdfg, state, map_entry, gpu_set, cpu_set, False)
         return gpu_set, cpu_set
 
     def of_nested_sdfg(
@@ -296,12 +296,12 @@ class Locations:
         cpu_set |= OrderedSet(name for name in header_reads(block) if is_array(name, sdfg))
 
         # add array accesses in branches
-        sides = [(branch, *self.of_region(sdfg, branch)) for _, branch in block.branches]
+        sides = [(branch, *self.of_region(sdfg, branch)) for condition, branch in block.branches]
         for branch, g, c in sides:
             if holds_fallback_loop(branch):
                 # A fallback arm copies inside itself, so data kept on device by other arms is device data here too,
                 # not a host round-trip for the rarely-taken arm.
-                device_elsewhere = OrderedSet(name for other, og, _oc in sides if other is not branch for name in og)
+                device_elsewhere = OrderedSet(name for other, og, oc in sides if other is not branch for name in og)
                 gpu_set |= g | (c & device_elsewhere)
                 cpu_set |= c - device_elsewhere
             else:
