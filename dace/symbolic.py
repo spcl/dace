@@ -3927,15 +3927,33 @@ SYMPIFY_TRANSFORMATIONS = sympy.parsing.sympy_parser.standard_transformations + 
 )
 
 
+def names_read_as_values(text: str) -> dict[str, sympy.Symbol]:
+    """A symbol for each name of ``text`` that is used as a value and that the parser reads as a function (``limit``,
+    ``sign``): a function that is not called is no value."""
+    found = {}
+    for match in _NAME_TOKENS.finditer(text):
+        name = match.group(1)
+        if name is None or name in found or name in CAST_CLASSES or text[: match.start()].endswith("."):
+            continue
+        rest = text[match.end() :].lstrip()
+        # A call, an attribute or a keyword argument
+        if rest.startswith(("(", ".")) or (rest.startswith("=") and not rest.startswith("==")):
+            continue
+        if callable(_PYSTR2SYM_locals.get(name, SYMPY_PARSER_GLOBALS.get(name))):
+            found[name] = sympy.Symbol(name)
+    return found
+
+
 def sympify_text(text: str, evaluate: bool | None) -> Any:
     """``sympy.sympify(text, _PYSTR2SYM_locals, evaluate=evaluate)`` on the parser namespace built once."""
     if evaluate is None:
         evaluate = sympy.core.parameters.global_parameters.evaluate
     text = text.replace("\n", "")
+    shadowed = names_read_as_values(text)
     try:
         return sympy.parsing.sympy_parser.parse_expr(
             text,
-            local_dict=_PYSTR2SYM_locals,
+            local_dict={**_PYSTR2SYM_locals, **shadowed} if shadowed else _PYSTR2SYM_locals,
             transformations=SYMPIFY_TRANSFORMATIONS,
             global_dict=SYMPY_PARSER_GLOBALS,
             evaluate=evaluate,
