@@ -45,3 +45,23 @@ class CooperativeLaunch:
     init_code = ""
     finalize_code = ""
     dependencies = [CUDA]
+
+
+@dace.library.environment
+class BlockBarrier:
+    """Of a tasklet that contains a barrier of the thread block, and shared memory of its own around it."""
+
+    cmake_minimum_version = None
+    cmake_packages = []
+    cmake_variables = {}
+    cmake_includes = []
+    cmake_libraries = []
+    cmake_compile_flags = []
+    cmake_link_flags = []
+    cmake_files = []
+
+    headers = []
+    state_fields = []
+    init_code = ""
+    finalize_code = ""
+    dependencies = [CUDA]

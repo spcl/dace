@@ -1,0 +1,503 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Where :class:`InsertKernelBarriers` makes the threads of a kernel wait for each other: no race, and no barrier too many."""
+
+import random
+from collections.abc import Callable
+
+import pytest
+
+import dace
+from dace import dtypes, nodes
+from dace.libraries.standard.environments.cuda import BlockBarrier
+from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes.gpu_specialization.helpers import kernel_accesses
+from dace.transformation.passes.gpu_specialization.insert_kernel_barriers import InsertKernelBarriers
+from tests.passes.kernel_race_checker import races
+
+GLOBAL, SHARED = dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared
+REGISTER = dtypes.StorageType.Register
+THREADS = 4
+SUM = "lambda a, b: a + b"
+Schedule = dtypes.ScheduleType
+
+
+def kernel(name: str, build: Callable[[dace.SDFG], None], schedule: Schedule = Schedule.GPU_Device) -> dace.SDFG:
+    """A kernel whose threads all run the nested SDFG that ``build`` fills. It has the global arrays ``A``, ``B`` and
+    ``C``, the shared arrays ``R``, ``S`` and ``T``, and the register ``v``."""
+    sdfg, inner = dace.SDFG(name), dace.SDFG(f"{name}_body")
+    for array in "ABC":
+        sdfg.add_array(array, [THREADS], dace.int32, storage=GLOBAL)
+        inner.add_array(array, [THREADS], dace.int32, storage=GLOBAL)
+    for array in "RST":
+        inner.add_transient(array, [THREADS], dace.int32, storage=SHARED)
+    inner.add_scalar("v", dace.int32, storage=REGISTER, transient=True)
+    build(inner)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"b": "0:2"}, schedule=schedule)
+    node = state.add_nested_sdfg(inner, set("ABC"), set("ABC"))
+    for array in "ABC":
+        whole = f"{array}[0:{THREADS}]"
+        state.add_memlet_path(state.add_read(array), entry, node, dst_conn=array, memlet=dace.Memlet(whole))
+        state.add_memlet_path(node, exit_node, state.add_write(array), src_conn=array, memlet=dace.Memlet(whole))
+    return sdfg
+
+
+def block_map(state: dace.SDFGState, source: str, target: str, wcr: str | None = None) -> nodes.MapEntry:
+    """Thread ``t`` computes ``target`` from ``source``, two memlets."""
+    _, entry, _ = state.add_mapped_tasklet(
+        f"{source}_to_{target}",
+        {"t": f"0:{THREADS}"},
+        {"i": dace.Memlet(source)},
+        "o = i",
+        {"o": dace.Memlet(target, wcr=wcr)},
+        schedule=Schedule.GPU_ThreadBlock,
+        external_edges=True,
+    )
+    return entry
+
+
+def copy(state: dace.SDFGState, source: str, target: str) -> nodes.Tasklet:
+    """The threads of the block copy an array together."""
+    tasklet = state.add_tasklet(
+        f"copy_{source}_to_{target}",
+        {"i": dace.pointer(dace.int32)},
+        {"o": dace.pointer(dace.int32)},
+        "copy(i, o);",
+        language=dtypes.Language.CPP,
+    )
+    state.add_edge(state.add_read(source), None, tasklet, "i", dace.Memlet(f"{source}[0:{THREADS}]"))
+    state.add_edge(tasklet, "o", state.add_write(target), None, dace.Memlet(f"{target}[0:{THREADS}]"))
+    return tasklet
+
+
+def assign(state: dace.SDFGState, source: str, target: str, **kwargs) -> nodes.Tasklet:
+    """Every thread computes ``target`` from ``source``."""
+    tasklet = state.add_tasklet("assign", {"i"}, {"o"}, "o = i", **kwargs)
+    state.add_edge(state.add_read(source.split("[")[0]), None, tasklet, "i", dace.Memlet(source))
+    state.add_edge(tasklet, "o", state.add_write(target.split("[")[0]), None, dace.Memlet(target))
+    return tasklet
+
+
+def barriers(sdfg: dace.SDFG) -> list[SyncScope]:
+    return [node.scope for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Sync)]
+
+
+def synchronize(sdfg: dace.SDFG, races_before: set[str] | None = None) -> list[SyncScope]:
+    """Runs the pass; returns the barriers of ``sdfg``, which has no race then."""
+    if races_before is not None:
+        assert races(sdfg) == races_before
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert not races(sdfg)
+    return barriers(sdfg)
+
+
+# Reproducer (never remove): every copy to shared memory had its own barrier
+def test_one_barrier_after_several_copies_to_shared_memory():
+    def build(inner):
+        state = inner.add_state()
+        tasklet, entry, _ = state.add_mapped_tasklet(
+            "use",
+            {"t": f"0:{THREADS}"},
+            {array: dace.Memlet(f"{array}[{THREADS - 1} - t]") for array in "RST"},
+            "o = R + S + T",
+            {"o": dace.Memlet("A[t]")},
+            schedule=Schedule.GPU_ThreadBlock,
+            external_edges=True,
+        )
+        for edge in state.in_edges(entry):
+            writer = copy(state, "B", edge.data.data)
+            (written,) = state.successors(writer)
+            state.add_edge(written, None, entry, edge.dst_conn, edge.data)
+            state.remove_node(edge.src)
+
+    assert synchronize(kernel("three_copies", build), set("RST")) == [SyncScope.BLOCK]
+
+
+def test_copies_without_a_use_need_no_barrier():
+    def build(inner):
+        state = inner.add_state()
+        for array in "RST":
+            copy(state, "B", array)
+
+    assert synchronize(kernel("unused_copies", build)) == []
+
+
+def test_code_of_every_thread_waits_for_the_map_whose_result_it_reads():
+    def build(inner):
+        state = inner.add_state("write", is_start_block=True)
+        block_map(state, "A[t]", "S[t]")
+        assign(inner.add_state_after(state, "read"), "S[0]", "v[0]")
+
+    assert synchronize(kernel("map_then_code", build), {"S"}) == [SyncScope.BLOCK]
+
+
+@pytest.mark.parametrize("index, count", (("t", 0), (f"{THREADS - 1} - t", 1)))
+@pytest.mark.parametrize("array", "SB")
+def test_a_map_waits_only_for_elements_of_other_threads(array, index, count):
+    def build(inner):
+        state = inner.add_state("write", is_start_block=True)
+        block_map(state, "A[t]", f"{array}[t]")
+        block_map(inner.add_state_after(state, "read"), f"{array}[{index}]", "C[t]")
+
+    assert len(synchronize(kernel(f"two_maps_{array}_{count}", build))) == count
+
+
+@pytest.mark.parametrize("second", ("1:4", "0:2", "3:-1:-1"))
+def test_maps_of_different_ranges_do_not_prove_the_same_thread(second):
+    def build(inner):
+        state = inner.add_state("write", is_start_block=True)
+        block_map(state, "A[t]", "S[t]")
+        entry = block_map(inner.add_state_after(state, "read"), "S[t]", "B[t]")
+        begin, end, step = (*map(int, second.split(":")), 1)[:3]
+        entry.map.range = dace.subsets.Range([(begin, end - 1 if step > 0 else end + 1, step)])
+
+    sdfg = kernel(f"ranges_{second.count(':')}{second[0]}", build)
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert barriers(sdfg) == [SyncScope.BLOCK]
+
+
+# Reproducer (never remove): a thread overwrote shared memory in the next iteration before the others had read it (#2259 review, F8)
+@pytest.mark.parametrize("loop", ("region", "map"))
+def test_the_next_iteration_waits_for_the_readers_of_the_last(loop):
+    def fill(state, scope=None):
+        write = block_map(state, "A[t]", "S[t]")
+        read = block_map(state, f"S[{THREADS - 1} - t]", "B[t]")
+        state.add_nedge(state.exit_node(write), read, dace.Memlet())
+        return write, read
+
+    def build(inner):
+        if loop == "region":
+            region = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+            inner.add_node(region, is_start_block=True)
+            fill(region.add_state(is_start_block=True))
+            return
+        state = inner.add_state()
+        entry, exit_node = state.add_map("k", {"k": "0:3"}, schedule=Schedule.Sequential)
+        for block in fill(state):
+            for edge in [e for e in state.in_edges(block) if not e.data.is_empty()]:
+                state.add_edge(entry, None, edge.src, None, dace.Memlet())
+            for edge in state.out_edges(state.exit_node(block)):
+                if not edge.data.is_empty():
+                    state.add_edge(edge.dst, None, exit_node, None, dace.Memlet())
+
+    assert synchronize(kernel(f"iterations_{loop}", build), {"S"}) == [SyncScope.BLOCK] * 2
+
+
+# Reproducer (never remove): the second use of a buffer had to wait for the readers of the first
+def test_a_buffer_is_reused_after_its_readers():
+    def build(inner):
+        state = inner.add_state(is_start_block=True)
+        copy(state, "A", "S")
+        for index, (source, target) in enumerate((("S", "B"), ("A", "S"), ("S", "C"))):
+            state = inner.add_state_after(state, f"copy_{index}")
+            copy(state, source, target)
+
+    # Copies split the elements in an order that the pass does not know
+    sdfg = kernel("reuse", build)
+    assert synchronize(sdfg) == [SyncScope.BLOCK] * 3
+
+
+# Reproducer (never remove): a condition had to wait for what threads wrote, and their next write for the condition
+@pytest.mark.parametrize("shape", ("transition", "branch", "loop"))
+def test_conditions_and_the_writes_around_them_wait_for_each_other(shape):
+    def build(inner):
+        first = inner.add_state("first", is_start_block=True)
+        block_map(first, "A[t]", "S[t]")
+        if shape == "transition":
+            inner.add_symbol("flag", dace.int32)
+            last = inner.add_state("last")
+            inner.add_edge(first, last, dace.InterstateEdge(assignments={"flag": "S[0]"}))
+        elif shape == "branch":
+            block = ConditionalBlock("branch")
+            inner.add_node(block)
+            inner.add_edge(first, block, dace.InterstateEdge())
+            arm = ControlFlowRegion("arm", sdfg=inner)
+            block.add_branch(CodeBlock("S[0] > 0"), arm)
+            last = arm.add_state("last", is_start_block=True)
+        else:
+            block = LoopRegion("loop", "S[0] > 0")
+            inner.add_node(block)
+            inner.add_edge(first, block, dace.InterstateEdge())
+            last = block.add_state("last", is_start_block=True)
+        block_map(last, "B[t]", "S[t]")
+
+    sdfg = kernel(f"condition_{shape}", build)
+    assert races(sdfg) == {"S"}
+    assert len(synchronize(sdfg)) == (3 if shape == "loop" else 2)
+
+
+def test_atomic_updates_wait_only_before_a_plain_read():
+    def build(inner):
+        state = inner.add_state(is_start_block=True)
+        block_map(state, "A[t]", "S[0]", wcr=SUM)
+        state = inner.add_state_after(state, "more")
+        block_map(state, "B[t]", "S[0]", wcr=SUM)
+        assign(inner.add_state_after(state, "read"), "S[0]", "v[0]")
+
+    assert synchronize(kernel("atomics", build), {"S"}) == [SyncScope.BLOCK]
+
+
+@pytest.mark.parametrize("scope, count", ((SyncScope.BLOCK, 1), (SyncScope.GRID, 1), (SyncScope.WARP, 2)))
+def test_a_barrier_that_is_there_counts_and_stays(scope, count):
+    def build(inner):
+        write = inner.add_state(is_start_block=True)
+        block_map(write, "A[t]", "S[t]")
+        wait = inner.add_state_after(write, "wait")
+        wait.add_node(Sync("wait", scope=scope))
+        assign(inner.add_state_after(wait, "read"), "S[0]", "v[0]")
+
+    assert len(synchronize(kernel(f"present_{scope.value}", build))) == count
+
+
+def test_a_barrier_inside_of_a_tasklet_counts():
+    def build(inner):
+        state = inner.add_state(is_start_block=True)
+        block_map(state, "A[t]", "S[t]")
+        state = inner.add_state_after(state, "collective")
+        collective = state.add_tasklet("collective", {}, {}, "reduce_block();", side_effects=True)
+        collective.language = dtypes.Language.CPP
+        collective.environments = {BlockBarrier.full_class_path()}
+        assign(inner.add_state_after(state, "read"), "S[0]", "v[0]")
+
+    sdfg = kernel("hidden", build)
+    assert InsertKernelBarriers().apply_pass(sdfg, {}) is None
+
+
+def diverging_branch(accesses: Callable[[dace.SDFGState], None], label: str) -> dace.SDFG:
+    """A kernel that writes ``S``, runs ``accesses`` only in thread 0, and reads ``S`` again."""
+
+    def build(inner):
+        first = inner.add_state(is_start_block=True)
+        block_map(first, "A[t]", "S[t]")
+        tasklet = first.add_tasklet("number", {}, {"o"}, "o = threadIdx.x;", language=dtypes.Language.CPP)
+        first.add_edge(tasklet, "o", first.add_write("v"), None, dace.Memlet("v[0]"))
+        block = ConditionalBlock("only_one")
+        inner.add_node(block)
+        inner.add_edge(first, block, dace.InterstateEdge())
+        arm = ControlFlowRegion("arm", sdfg=inner)
+        block.add_branch(CodeBlock("v == 0"), arm)
+        accesses(arm.add_state("masked", is_start_block=True))
+        last = inner.add_state("last")
+        inner.add_edge(block, last, dace.InterstateEdge())
+        block_map(last, f"S[{THREADS - 1} - t]", "B[t]")
+
+    return kernel(f"diverging_{label}", build)
+
+
+def test_the_barriers_of_a_branch_that_threads_decide_differently_are_around_it():
+    sdfg = diverging_branch(lambda state: assign(state, "A[0]", "S[1]"), "around")
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert barriers(sdfg) == [SyncScope.BLOCK] * 2
+    arm = next(state for state in sdfg.all_control_flow_blocks(recursive=True) if state.label == "masked")
+    assert not any(isinstance(node, Sync) for node in arm.nodes())
+
+
+def test_a_barrier_that_not_all_threads_reach_is_an_error():
+    def accesses(state):
+        write = block_map(state, "A[t]", "T[t]")
+        read = block_map(state, f"T[{THREADS - 1} - t]", "C[t]")
+        state.add_nedge(state.exit_node(write), read, dace.Memlet())
+
+    with pytest.raises(ValueError, match="T_3 - t_|differ in the condition of only_one"):
+        InsertKernelBarriers().apply_pass(diverging_branch(accesses, "inside"), {})
+
+
+def test_work_that_completes_by_its_own_event_waits_only_before_its_memory_is_reused():
+    """The entry that an asynchronous copy needs: its readers wait for the event, the next copy for the readers."""
+    environment = "tests.asynchronous_copy"
+
+    def build(inner):
+        state = inner.add_state(is_start_block=True)
+        copy(state, "A", "S").environments = {environment}
+        state = inner.add_state_after(state, "use")
+        block_map(state, "S[t]", "B[t]")
+        copy(inner.add_state_after(state, "again"), "C", "S").environments = {environment}
+
+    kernel_accesses.TASKLET_EFFECTS[environment] = kernel_accesses.Effects(own_event=True)
+    try:
+        sdfg = kernel("own_event", build)
+        assert InsertKernelBarriers().apply_pass(sdfg, {}) == 1
+    finally:
+        del kernel_accesses.TASKLET_EFFECTS[environment]
+    last = next(state for state in sdfg.all_control_flow_blocks(recursive=True) if state.label == "again")
+    assert sum(isinstance(node, Sync) for node in last.nodes()) == 1
+
+
+def test_the_blocks_of_a_persistent_kernel_wait_for_each_other_only_for_global_memory():
+    def build(inner):
+        state = inner.add_state(is_start_block=True)
+        block_map(state, "A[t]", "S[t]")
+        state = inner.add_state_after(state, "to_global")
+        block_map(state, f"S[{THREADS - 1} - t]", "B[t]")
+        block_map(inner.add_state_after(state, "from_global"), "B[t]", "C[t]")
+
+    sdfg = kernel("persistent", build, Schedule.GPU_Persistent)
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert sorted(scope.value for scope in barriers(sdfg)) == ["block", "grid"]
+
+
+@pytest.mark.parametrize("present", (False, True))
+def test_the_grid_waits_between_nested_device_maps(present):
+    sdfg = dace.SDFG(f"nested_device_{present}")
+    for array in "ABC":
+        sdfg.add_array(array, [16], dace.int32, storage=GLOBAL)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"b": "0:1"}, schedule=Schedule.GPU_Device)
+    between = state.add_access("B")
+    for source, target in (("A", "B"), ("B", "C")):
+        inner, inner_exit = state.add_map(f"to_{target}", {"i": "0:16"}, schedule=Schedule.GPU_Device)
+        tasklet = state.add_tasklet("move", {"i_in"}, {"o"}, "o = i_in")
+        read = [state.add_read("A"), entry] if source == "A" else [between]
+        write = [exit_node, state.add_write("C")] if target == "C" else [between]
+        state.add_memlet_path(*read, inner, tasklet, dst_conn="i_in", memlet=dace.Memlet(f"{source}[15 - i]"))
+        state.add_memlet_path(tasklet, inner_exit, *write, src_conn="o", memlet=dace.Memlet(f"{target}[i]"))
+        if present and target == "B":
+            sync = Sync("present", scope=SyncScope.GRID)
+            state.add_nedge(between, sync, dace.Memlet())
+        elif present:
+            state.add_nedge(sync, inner, dace.Memlet())
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert barriers(sdfg) == [SyncScope.GRID]
+
+
+@pytest.mark.parametrize(
+    "threads, index, scope", ((64, "w * 32 + 31 - t % 32", "warp"), (64, "63 - t", "block"), (40, "39 - t", None))
+)
+def test_a_warp_map_waits_for_its_warp_or_the_block(threads, index, scope):
+    sdfg = dace.SDFG(f"warps_{threads}_{scope}")
+    sdfg.add_array("A", [threads], dace.int32, storage=GLOBAL)
+    sdfg.add_transient("S", [2, threads], dace.int32, storage=SHARED)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"b": "0:2"}, schedule=Schedule.GPU_Device)
+    block, block_exit = state.add_map("threads", {"t": f"0:{threads}"}, schedule=Schedule.GPU_ThreadBlock)
+    previous = None
+    state.add_nedge(entry, block, dace.Memlet())
+    row = "w" if scope == "warp" else "0"
+    for label, connectors, element in (
+        ("write", ((), ("o",)), f"S[{row}, t]"),
+        ("read", (("i",), ()), f"S[{row}, {index}]"),
+    ):
+        warp, warp_exit = state.add_map(label, {"w": f"0:{threads // 32}"}, schedule=Schedule.GPU_Warp)
+        tasklet = state.add_tasklet(label, *map(set, connectors), "o = t" if label == "write" else "x = i")
+        state.add_nedge(block if previous is None else previous, warp, dace.Memlet())
+        if label == "write":
+            state.add_nedge(warp, tasklet, dace.Memlet())
+            shared = state.add_access("S")
+            state.add_memlet_path(tasklet, warp_exit, shared, src_conn="o", memlet=dace.Memlet(element))
+        else:
+            state.add_memlet_path(shared, warp, tasklet, dst_conn="i", memlet=dace.Memlet(element))
+            state.add_nedge(tasklet, warp_exit, dace.Memlet())
+        previous = warp_exit
+    state.add_nedge(previous, block_exit, dace.Memlet())
+    state.add_nedge(block_exit, exit_node, dace.Memlet())
+    if scope is None:
+        with pytest.raises(ValueError, match="write.*the range of threads"):
+            InsertKernelBarriers().apply_pass(sdfg, {})
+        return
+    assert races(sdfg, threads=threads, seeds=1) == {"S"}
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert [s.value for s in barriers(sdfg)] == [scope]
+    assert not races(sdfg, threads=threads, seeds=1)
+
+
+class RandomBody:
+    """A random body of a kernel. Only its barriers are missing: no part has a race of its own."""
+
+    def __init__(self, seed: int):
+        self.random = random.Random(seed)
+        self.sdfg = kernel(f"random_{seed}", lambda inner: self.region(inner, 2))
+
+    def unit(self, state: dace.SDFGState) -> tuple[nodes.Node, nodes.Node]:
+        choose = self.random.choice
+        source, target = self.random.sample("ABCRST", 2)
+        kind = choose(("map", "map", "map", "update", "copy", "load", "single"))
+        if kind in ("map", "update"):
+            index, other = choose(("t", f"{THREADS - 1} - t")), choose(("t", f"{THREADS - 1} - t"))
+            update = kind == "update"
+            entry = block_map(
+                state, f"{source}[{index}]", f"{target}[{0 if update else other}]", SUM if update else None
+            )
+            return entry, state.exit_node(entry)
+        if kind == "copy":
+            node = copy(state, source, target)
+        elif kind == "load":
+            node = assign(state, f"{source}[{choose(range(THREADS))}]", "v[0]")
+        else:
+            thread = {"gpu_thread": choose(range(THREADS))}
+            node = assign(state, "v[0]", f"{target}[{choose(range(THREADS))}]", location=thread)
+        return node, node
+
+    def state(self, region) -> dace.SDFGState:
+        state = region.add_state()
+        last = None
+        for _ in range(self.random.randint(1, 4)):
+            first, end = self.unit(state)
+            if last is not None:
+                state.add_nedge(last, first, dace.Memlet())
+            last = end
+        return state
+
+    def region(self, region, depth: int) -> None:
+        sdfg = region.sdfg if region.sdfg is not None else region
+        previous = None
+        for index in range(self.random.randint(1, 4)):
+            kind = self.random.choice(("state", "state", "loop", "branch")) if depth else "state"
+            if kind == "state":
+                block = self.state(region)
+            elif kind == "loop":
+                name = f"k{len(sdfg.symbols)}_{depth}{index}"
+                block = LoopRegion(f"loop_{name}", f"{name} < 2", name, f"{name} = 0", f"{name} = {name} + 1")
+                region.add_node(block, ensure_unique_name=True)
+                self.region(block, depth - 1)
+            else:
+                block = ConditionalBlock("branch")
+                region.add_node(block, ensure_unique_name=True)
+                for condition in (f"{self.random.choice('ABCRST')}[0] > 0", None)[: self.random.randint(1, 2)]:
+                    arm = ControlFlowRegion("arm", sdfg=sdfg)
+                    block.add_branch(CodeBlock(condition) if condition else None, arm)
+                    self.region(arm, depth - 1)
+            if previous is None:
+                region.start_block = region.node_id(block)
+            else:
+                region.add_edge(previous, block, dace.InterstateEdge())
+            previous = block
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_random_kernels_have_no_race(seed):
+    sdfg = RandomBody(seed).sdfg
+    synchronize(sdfg)
+    assert InsertKernelBarriers().apply_pass(sdfg, {}) is None, "the barriers that are there must be enough"
+
+
+if __name__ == "__main__":
+    test_one_barrier_after_several_copies_to_shared_memory()
+    test_copies_without_a_use_need_no_barrier()
+    test_code_of_every_thread_waits_for_the_map_whose_result_it_reads()
+    for memory in "SB":
+        test_a_map_waits_only_for_elements_of_other_threads(memory, "t", 0)
+        test_a_map_waits_only_for_elements_of_other_threads(memory, f"{THREADS - 1} - t", 1)
+    for other_range in ("1:4", "0:2", "3:-1:-1"):
+        test_maps_of_different_ranges_do_not_prove_the_same_thread(other_range)
+    for repetition in ("region", "map"):
+        test_the_next_iteration_waits_for_the_readers_of_the_last(repetition)
+    test_a_buffer_is_reused_after_its_readers()
+    for form in ("transition", "branch", "loop"):
+        test_conditions_and_the_writes_around_them_wait_for_each_other(form)
+    test_atomic_updates_wait_only_before_a_plain_read()
+    for barrier, number in ((SyncScope.BLOCK, 1), (SyncScope.GRID, 1), (SyncScope.WARP, 2)):
+        test_a_barrier_that_is_there_counts_and_stays(barrier, number)
+    test_a_barrier_inside_of_a_tasklet_counts()
+    test_the_barriers_of_a_branch_that_threads_decide_differently_are_around_it()
+    test_a_barrier_that_not_all_threads_reach_is_an_error()
+    test_work_that_completes_by_its_own_event_waits_only_before_its_memory_is_reused()
+    test_the_blocks_of_a_persistent_kernel_wait_for_each_other_only_for_global_memory()
+    for is_there in (False, True):
+        test_the_grid_waits_between_nested_device_maps(is_there)
+    for example in ((64, "w * 32 + 31 - t % 32", "warp"), (64, "63 - t", "block"), (40, "39 - t", None)):
+        test_a_warp_map_waits_for_its_warp_or_the_block(*example)
+    for number in range(60):
+        test_random_kernels_have_no_race(number)
