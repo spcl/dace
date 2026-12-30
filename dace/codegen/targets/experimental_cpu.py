@@ -957,7 +957,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             if line:
                 # Only here is the line known to be brace-free, the one place a fused declaration is visible.
                 line = self.explicit_store_conversion(cfg, state_id, node, line)
-                line = self.fuse_pending_decl(node, line)
+                line = self.fused_declaration(node) + line
                 self.emit_pending_late_decls(cfg, state_id, node, callsite_stream)
                 callsite_stream.write("%s%s\n" % (line, label), cfg, state_id, node)
                 return
@@ -1447,6 +1447,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         self._late_pending[(id(sdfg), ptrname)] = {
             "ctype": desc.dtype.ctype,
             "ptrname": ptrname,
+            "data": node.data,
             "setzero": setzero,
             "tasklets": {id(t) for t in scope_tasklets},
             "writers": writers,
@@ -1623,22 +1624,26 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             names |= identifiers_in(code_blocks_of(value))
         return names
 
-    def fuse_pending_decl(self, tasklet, line: str) -> str:
-        """Fold a pending declaration into ``line``, the brace-free statement of ``tasklet`` (``x = expr;``
-        becomes ``T x = expr;``). Unchanged unless the text itself
-        spells the scalar's first write."""
-        for key, info in list(self._late_pending.items()):
-            if not info["fusable"] or id(tasklet) not in info["writers"]:
-                continue
-            ptrname = info["ptrname"]
-            assignment = re.match(r"%s\s*=([^=].*)" % re.escape(ptrname), line)
-            if assignment is None or re.search(r"\b%s\b" % re.escape(ptrname), assignment.group(1)):
-                continue
-            del self._late_pending[key]
-            # The only writer of a scalar no other scope sees: written once, then only read
-            const = "const " if len(info["writers"]) == 1 else ""
-            return "%s%s %s" % (const, info["ctype"], line)
-        return line
+    def fused_declaration(self, tasklet: nodes.Tasklet) -> str:
+        """The pending declaration that the single statement of ``tasklet`` carries (``T x = expr;``), ``""`` if
+        there is none: only a plain assignment to the scalar that does not read it is its definition."""
+        stmt = tasklet.code.code[0]
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            return ""
+        target = rname(stmt.targets[0])
+        # ``x = IT(c, v)`` prints as ``if (c) { x = v; }``
+        if {n.id for n in ast.walk(stmt.value) if isinstance(n, ast.Name)} & {
+            target,
+            cppunparse.CONDITIONAL_WRITE_FUNC,
+        }:
+            return ""
+        for key, info in self._late_pending.items():
+            if info["fusable"] and info["data"] == target and id(tasklet) in info["writers"]:
+                del self._late_pending[key]
+                # The only writer of a scalar no other scope sees: written once, then only read
+                const = "const " if len(info["writers"]) == 1 else ""
+                return f"{const}{info['ctype']} "
+        return ""
 
     def emit_pending_late_decls(self, cfg, state_id, tasklet, callsite_stream) -> None:
         """Emit before ``tasklet`` the deferred ``T x;`` of every scalar it uses first."""

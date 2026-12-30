@@ -72,16 +72,15 @@ def test_a_scalar_written_once_is_declared_const_and_one_written_twice_is_not(re
     assert "const double t =" not in fused and "double t = " in fused, fused
 
 
-def braced_first_use_sdfg(name):
-    """A scalar ``m`` whose FIRST-use tasklet is multi-statement, so the readable generator keeps that
-    tasklet's ``{ ... }`` brace and the declaration cannot be folded into it."""
+def braced_first_use_sdfg(name, first="tmp = inp * 3.0\no = tmp + 1.0"):
+    """A scalar ``m`` whose first-use tasklet runs ``first``. By default that is two statements, so the readable
+    generator keeps that tasklet's ``{ ... }`` brace and the declaration cannot be folded into it."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [1], dace.float64)
     sdfg.add_array("out", [1], dace.float64)
     sdfg.add_scalar("m", dace.float64, transient=True, storage=dtypes.StorageType.Register)
     state = sdfg.add_state("main")
-    # Two statements -> the readable generator keeps this tasklet's brace.
-    t1 = state.add_tasklet("w", {"inp"}, {"o"}, "tmp = inp * 3.0\no = tmp + 1.0")
+    t1 = state.add_tasklet("w", {"inp"}, {"o"}, first)
     state.add_edge(state.add_read("A"), None, t1, "inp", dace.Memlet("A[0]"))
     m = state.add_access("m")
     state.add_edge(t1, "o", m, None, dace.Memlet("m[0]"))
@@ -112,6 +111,12 @@ def test_unfoldable_scalar_is_declared_at_first_use(require_experimental):
     assert decl_offset(fused) == 1, fused
     # Either way the declaration exists exactly once and precedes the write -- never lost to the brace.
     assert fused.count("double m") == 1
+
+
+def test_a_conditional_first_write_is_no_definition(require_experimental):
+    """``m = IT(c, v)`` prints as ``if (c) { m = v; }``: the declaration stands before it."""
+    fused = readable_code(braced_first_use_sdfg("conditional_first_write", "o = IT(inp > 0.0, inp)"))
+    assert "double m;" in fused and "double m =" not in fused, fused
 
 
 def nested_function_sharing_a_scalar_name_sdfg(name):
