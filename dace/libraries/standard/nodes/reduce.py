@@ -1063,7 +1063,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             """The statement folding the run into ``out``, from ``element`` or, without one, from the identity."""
             initial = element if element is not None else f"({ctype})({sym2cpp(node.identity)})"
             call = "::dace::reduce::{seq}{fn}({x}, (long)({count}), (long)({stride}), {seed})".format(
-                seq="seq::" if outer_loops or reentered or outer_red else "",
+                seq="seq::" if outer_loops or reentered or outer_red or nan_type is not None else "",
                 fn=fname if nan_type is None else f"{fname}_or_nan",
                 x=_IN,
                 count=count,
@@ -1106,9 +1106,9 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         out = f"_out[{', '.join(outputs if outer_loops else ['0'] * output_dims)}]"
 
         from_identity = node.identity is not None and not outer_red
-        # A complex fold has no reduction clause
+        # A NaN-propagating or complex fold has no reduction clause
         is_complex = numpy.issubdtype(output_data.dtype.type, numpy.complexfloating)
-        if outer_loops or reentered or is_complex:
+        if outer_loops or reentered or nan_type is not None or is_complex:
             reads = {_IN: run} if from_identity else {_IN: run, _ACC: dace.Memlet(out)}
             code = reduce_code(_OUT, None if from_identity else _ACC)
             fold: ControlFlowBlock = tasklet_state(
@@ -1137,7 +1137,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
                 "reduce",
                 {p: (0, sizes[axis] - 1, 1) for p, axis in zip(reduced, outer_red)},
                 {_IN: run},
-                f"{_OUT} = ::dace::reduce::seq::{fname}{'' if nan_type is None else '_or_nan'}({_IN}, (long)({count}), (long)({stride}), ({ctype})({sym2cpp(neutral)}));",
+                f"{_OUT} = ::dace::reduce::seq::{fname}({_IN}, (long)({count}), (long)({stride}), ({ctype})({sym2cpp(neutral)}));",
                 {_OUT: dace.Memlet("total[0]", wcr=wcr)},
                 schedule=dtypes.ScheduleType.CPU_Multicore,
                 language=dtypes.Language.CPP,
@@ -1556,11 +1556,12 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
 
 
 def nan_propagating_type(wcr: str) -> dtypes.ReductionType | None:
-    """``Max`` / ``Min`` when ``wcr`` is the NaN-propagating fold of that reduction, else ``None``."""
-    return {
-        dtypes.ReductionType.Min_Or_NaN: dtypes.ReductionType.Min,
-        dtypes.ReductionType.Max_Or_NaN: dtypes.ReductionType.Max,
-    }.get(detect_reduction_type(wcr))
+    """``Max`` / ``Min`` when ``wcr`` is ``LiftReductions``' NaN-propagating fold of that reduction, else ``None``."""
+    # Avoid import loop
+    from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import NAN_PROPAGATING_WCR
+
+    spelled = ast.unparse(ast.parse(wcr))
+    return next((rt for rt, fold in NAN_PROPAGATING_WCR.items() if ast.unparse(ast.parse(fold)) == spelled), None)
 
 
 def block_reduction_type(wcr: str) -> dtypes.ReductionType:

@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import os
 import sys
@@ -138,42 +139,6 @@ class CompiledSDFGProfiler:
         return None
 
 
-#: The names of the folds that numpy.minimum and numpy.maximum compute, by reduction type.
-NAN_PROPAGATING_NAMES = {
-    dtypes.ReductionType.Min_Or_NaN: "min_or_nan",
-    dtypes.ReductionType.Max_Or_NaN: "max_or_nan",
-}
-
-#: Their WCR: a NaN element replaces the accumulator, and a NaN accumulator stays.
-NAN_PROPAGATING_WCR = {
-    dtypes.ReductionType.Min_Or_NaN: "lambda a, b: b if (b != b or b < a) else a",
-    dtypes.ReductionType.Max_Or_NaN: "lambda a, b: b if (b != b or b > a) else a",
-}
-
-
-def nan_propagating_fold(expr: ast.expr) -> tuple[dtypes.ReductionType, ast.expr, ast.expr] | None:
-    """``(type, x, y)`` where ``expr`` is ``x if (x != x or x > y) else y``, or the same with ``<`` or with the comparison
-    turned around: the larger (smaller) value, or NaN if one is NaN. ``None`` for any other expression."""
-    if not (isinstance(expr, ast.IfExp) and isinstance(expr.test, ast.BoolOp) and isinstance(expr.test.op, ast.Or)):
-        return None
-    tests = expr.test.values
-    if len(tests) != 2 or not all(isinstance(test, ast.Compare) and len(test.ops) == 1 for test in tests):
-        return None
-    x, y = ast.unparse(expr.body), ast.unparse(expr.orelse)
-    unequal, order = tests
-    if not isinstance(unequal.ops[0], ast.NotEq) or {
-        ast.unparse(unequal.left),
-        ast.unparse(unequal.comparators[0]),
-    } != {x}:
-        return None
-    sides = (ast.unparse(order.left), ast.unparse(order.comparators[0]))
-    if sides not in ((x, y), (y, x)) or not isinstance(order.ops[0], (ast.Lt, ast.Gt)):
-        return None
-    larger = isinstance(order.ops[0], ast.Gt) == (sides == (x, y))
-    kind = dtypes.ReductionType.Max_Or_NaN if larger else dtypes.ReductionType.Min_Or_NaN
-    return kind, expr.body, expr.orelse
-
-
 def detect_reduction_type(wcr_str, openmp=False):
     """Inspects a lambda function and tries to determine if it's one of the
     built-in reductions that frameworks such as MPI can provide.
@@ -189,9 +154,6 @@ def detect_reduction_type(wcr_str, openmp=False):
     # Get lambda function from string
     wcr = eval(wcr_str)
     wcr_ast = ast.parse(wcr_str).body[0].value.body
-    fold = nan_propagating_fold(wcr_ast)
-    if fold is not None and all(isinstance(side, ast.Name) for side in fold[1:]):
-        return fold[0]
 
     # Run function through symbolic math engine
     a = sympy.Symbol("a")

@@ -5,11 +5,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>  // for __float2half
 #define HIPBLAS_V2         // hipComplex / hipDoubleComplex
-#if __has_include(<hipblas/hipblas.h>)
 #include <hipblas/hipblas.h>
-#else
-#include <hipblas.h>
-#endif
 
 #include <cstddef>    // size_t
 #include <stdexcept>  // std::runtime_error

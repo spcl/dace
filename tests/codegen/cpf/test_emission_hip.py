@@ -799,3 +799,10 @@ def test_a_bfloat16_unit_carries_the_overloads_its_abs_and_integer_arithmetic_ne
 def test_a_bfloat16_unit_with_abs_and_integer_arithmetic_builds_with_hipcc(tmp_path):
     require_gpu_backend("hip")  # before rendering: the render sizes grids by the visible HIP device
     build_units(render_gpu(bf16_abs_scale_sign, "cpf_hip_bf16_build"), tmp_path, "cpf_hip_bf16_build")
+
+
+# Reproducer (never remove): both sides of ``#if __has_include`` were copied into the render, and ROCm 7.2 has no
+# <hipblas.h> (dace-extended 1.2.1)
+def test_a_vendor_wrapper_includes_the_one_hipblas_header_rocm_has():
+    headers, _ = cpf_lowering.vendor_wrapper("libraries/blas/include/dace_hipblas.h", set(), hip=True)
+    assert [header for header in headers if "hipblas" in header] == ["<hipblas/hipblas.h>"]

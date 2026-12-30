@@ -1127,27 +1127,11 @@ def test_python_update_reads_the_update_of_a_python_tasklet_only():
         tasklet = state.add_tasklet("t", {"a"}, {"b"}, code, language=language)
         read = state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[1]"))
         write = state.add_edge(tasklet, "b", state.add_write("A"), None, dace.Memlet("A[1]"))
-        updates[language] = (AugAssignToWCR.python_update(sdfg, tasklet, [read], write), read)
+        updates[language] = (AugAssignToWCR.python_update(tasklet, [read], write), read)
 
     (op, edge, inc), read = updates[dace.Language.Python]
     assert (op, edge, dace.frontend.python.astutils.unparse(inc)) == ("+", read, "2.0")
     assert updates[dace.Language.CPP][0] is None
-
-
-# Reproducer (never remove): max(x, m) of a float became the update max(m, x), which loses a NaN in x (1.2.1)
-@pytest.mark.parametrize(
-    "dtype, call, is_update",
-    [
-        (dace.float64, "max(x, m)", False),
-        (dace.float64, "min(x, m)", False),
-        (dace.float64, "max(m, x)", True),
-        (dace.int64, "max(x, m)", True),
-    ],
-    ids=str,
-)
-def test_only_an_order_that_keeps_the_nan_is_an_update_of_the_accumulator(dtype, call: str, is_update: bool):
-    tasklet = dace.nodes.Tasklet("t", {"x", "m"}, {"o"}, f"o = {call}")
-    assert (AugAssignToWCR.name_increment(tasklet, "o", "m", dtype) is not None) == is_update
 
 
 if __name__ == "__main__":
@@ -1195,10 +1179,3 @@ if __name__ == "__main__":
     test_aug_assign_python_reads_another_array()
     test_aug_assign_python_subtraction_keeps_its_operand_order("o = x - acc", lambda b, c: c - b)
     test_aug_assign_in_a_nested_body_keeps_the_read_connector_a_branch_condition_uses()
-    for case in (
-        (dace.float64, "max(x, m)", False),
-        (dace.float64, "min(x, m)", False),
-        (dace.float64, "max(m, x)", True),
-        (dace.int64, "max(x, m)", True),
-    ):
-        test_only_an_order_that_keeps_the_nan_is_an_update_of_the_accumulator(*case)

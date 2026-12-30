@@ -580,7 +580,7 @@ def _Name(t, symbols, inferred_symbols):
             if isinstance(inferred_type, np.dtype):
                 inferred_type = dtypes.typeclass(inferred_type.type)
             elif isinstance(inferred_type, symbolic.symbol):
-                inferred_type = inferred_type.declaration.dtype
+                inferred_type = inferred_type.declared_type
             elif isinstance(inferred_type, data.Data):
                 inferred_type = inferred_type.dtype
             if subscripted and isinstance(inferred_type, dtypes.pointer):

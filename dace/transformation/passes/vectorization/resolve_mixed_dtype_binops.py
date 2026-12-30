@@ -382,7 +382,8 @@ class ResolveMixedDtypeBinops(ppl.Pass):
             return False
         in_dt = required(sdfg.arrays[required(in_edges[0].data.data)]).dtype
         out_dt = required(sdfg.arrays[required(out_edges[0].data.data)]).dtype
-        if in_dt == out_dt:
+        # An array of pointers takes the address of its source: no value is converted
+        if in_dt == out_dt or isinstance(out_dt, dtypes.pointer):
             return False
         tasklet.code = CodeBlock(f"{out_conn} = dace.{_cast_name(out_dt)}({in_conn})", language=dace.Language.Python)
         return True

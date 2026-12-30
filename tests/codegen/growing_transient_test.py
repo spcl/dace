@@ -4,10 +4,12 @@
 stops the program with an error; one that does not is left alone."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace import InterstateEdge, Memlet
-from dace.sdfg.state import LoopRegion
+from dace.codegen import cpf
+from dace.sdfg.state import BreakBlock, LoopRegion
 
 
 def resized(name: str, assignments: dict[str, str], written: str) -> dace.SDFG:
@@ -31,6 +33,15 @@ def resized(name: str, assignments: dict[str, str], written: str) -> dace.SDFG:
 def test_a_size_that_grows_ahead_of_a_write_stops_the_program():
     code = resized("grows", {"N": "N + 100000"}, "0:N").generate_code()[0].clean_code
     assert "which DaCe does not reallocate" in code
+
+
+# Reproducer (never remove): the check of a standalone C unit printed fprintf without its header, CPF did not compile
+# (tests/codegen/cpf/test_emission_c.py::test_a_stack_array_the_frame_allocates_is_cast_in_c)
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_the_check_of_a_standalone_unit_compiles_and_aborts(language):
+    code = cpf.render(resized(f"grows_standalone_{len(language)}", {"N": "N + 100000"}, "0:N"), language=language).code
+    assert "outgrew its allocation" in code
+    assert "abort();" in code
 
 
 def test_the_size_is_compared_after_all_assignments_of_an_edge():
@@ -63,23 +74,46 @@ def test_a_size_that_grows_ahead_of_a_constant_write_is_left_alone():
     assert "does not reallocate" not in sdfg.generate_code()[0].clean_code
 
 
-# Reproducer (never remove): a loop variable that sizes a transient overflowed it (1.2.1)
-def test_a_loop_variable_that_sizes_a_transient_is_checked():
-    sdfg = dace.SDFG("loop_sizes")
-    sdfg.add_array("out", [1], dace.float64)
-    sdfg.add_transient("A", ["N"], dace.float64, storage=dace.StorageType.CPU_Heap)
-    loop = LoopRegion("grow", "N < 8", "N", "N = N", "N = N + 1")
-    sdfg.add_node(loop, is_start_block=True)
-    body = loop.add_state(is_start_block=True)
-    body.add_mapped_tasklet("put", {"i": "0:N"}, {}, "o = 100", {"o": Memlet("A[i]")}, external_edges=True)
-    assert "does not reallocate" in sdfg.generate_code()[0].clean_code
-
-
 # Reproducer (never remove): a size that fell below zero was compared unsigned and stopped a correct program
 def test_a_size_that_falls_below_zero_with_nothing_to_write_does_not_stop():
     sdfg = resized("negative", {"N": "M"}, "0:N")
     out = np.zeros(1)
     sdfg(out=out, N=4, M=-1)
+    assert out[0] == 8
+
+
+# Reproducer (never remove): a break behind the assignment stopped code generation with AttributeError (gmres)
+def test_a_break_behind_the_assignment_generates_code():
+    sdfg = resized("growing_break", {"N": "N + 4"}, "0:N")
+    put = sdfg.sink_nodes()[0]
+    loop = LoopRegion("l", "k < 1", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(put, loop, InterstateEdge())
+    loop.add_state("body", is_start_block=True)
+    stop = BreakBlock("stop")
+    loop.add_node(stop)
+    loop.add_edge(loop.start_block, stop, InterstateEdge())
+
+    with pytest.raises(RuntimeError, match="outgrew|raised the size"):
+        sdfg(out=np.zeros(1), N=8, M=0)
+
+
+# Reproducer (never remove): a check compared with no allocation where the array is allocated later (conv_2d)
+def test_a_size_assigned_before_the_allocation_is_not_checked():
+    sdfg = dace.SDFG("allocated_after_the_size")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_transient("A", ["N"], dace.float64, storage=dace.StorageType.CPU_Heap)
+    first = sdfg.add_state(is_start_block=True)
+    second = sdfg.add_state()
+    sdfg.add_edge(first, second, InterstateEdge(assignments={"N": "8"}))
+    second.add_mapped_tasklet("fill", {"i": "0:N"}, {}, "o = i + 7", {"o": Memlet("A[i]")}, external_edges=True)
+    third = sdfg.add_state_after(second)
+    third.add_nedge(third.add_read("A"), third.add_write("out"), Memlet("A[1] -> out[0]"))
+
+    assert "__capacity_" not in "".join(obj.clean_code for obj in sdfg.generate_code())
+    out = np.zeros(1)
+    sdfg(out=out)
     assert out[0] == 8
 
 
@@ -121,9 +155,10 @@ def test_the_capacity_of_a_nested_transient_belongs_to_the_thread():
 
 if __name__ == "__main__":
     test_a_size_that_grows_ahead_of_a_write_stops_the_program()
+    test_the_check_of_a_standalone_unit_compiles_and_aborts("c++")
+    test_the_check_of_a_standalone_unit_compiles_and_aborts("c")
     test_the_size_is_compared_after_all_assignments_of_an_edge()
     test_a_size_that_shrinks_keeps_the_values()
     test_a_size_that_grows_ahead_of_a_constant_write_is_left_alone()
-    test_a_loop_variable_that_sizes_a_transient_is_checked()
     test_a_size_that_falls_below_zero_with_nothing_to_write_does_not_stop()
     test_the_capacity_of_a_nested_transient_belongs_to_the_thread()

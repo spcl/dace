@@ -257,6 +257,78 @@ def test_peeling_preserves_map_entry_exit_identity():
     assert not split, f"MapEntry.map is not MapExit.map in {split}"
 
 
+def counting_loop_sdfg(name: str, init: str, condition: str, update: str, inverted: bool = False) -> dace.SDFG:
+    """``A[i] += 1`` in the loop, then ``B[0] = i``."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [1], dace.int64)
+    loop = dace.sdfg.state.LoopRegion(
+        "l", condition, "i", init, update, inverted=inverted, update_before_condition=True
+    )
+    first = sdfg.add_state("first", is_start_block=True)
+    sdfg.add_node(loop)
+    sdfg.add_edge(first, loop, dace.InterstateEdge())
+    body = loop.add_state("body", is_start_block=True)
+    add = body.add_tasklet("add", {"a"}, {"o"}, "o = a + 1")
+    body.add_edge(body.add_read("A"), None, add, "a", dace.Memlet("A[i]"))
+    body.add_edge(add, "o", body.add_write("A"), None, dace.Memlet("A[i]"))
+    after = sdfg.add_state_after(loop, "after")
+    last = after.add_tasklet("last", {}, {"o"}, "o = i")
+    after.add_edge(last, "o", after.add_write("B"), None, dace.Memlet("B[0]"))
+    return sdfg
+
+
+def run_counting_loop(sdfg: dace.SDFG) -> tuple[list, int]:
+    counts, last = np.zeros(20), np.zeros(1, np.int64)
+    sdfg(A=counts, B=last)
+    return counts.tolist(), int(last[0])
+
+
+# Reproducer (never remove): a back peel of range(0, 9, 3) ran iterate 8 instead of 6 and left the last iterate in i
+@pytest.mark.parametrize("guarded", [False, True])
+@pytest.mark.parametrize("count", [1, 3])
+@pytest.mark.parametrize(
+    "init, condition, update",
+    [("i = 0", "i < 9", "i = i + 3"), ("i = 11", "i > 0", "i = i - 4"), ("i = 2", "i <= 6", "i = i + 1")],
+)
+def test_back_peeling_keeps_the_iterates_and_the_last_value(init, condition, update, count, guarded):
+    want = run_counting_loop(counting_loop_sdfg("back_peel_reference", init, condition, update))
+    sdfg = counting_loop_sdfg("back_peel", init, condition, update)
+    applied = sdfg.apply_transformations(LoopPeeling, dict(count=count, begin=False, guarded=guarded))
+    assert applied == 1
+    assert run_counting_loop(sdfg) == want
+
+
+# Reproducer (never remove): a peel ran iterations the loop does not have, and one more of a do-while (LoopPeeling)
+@pytest.mark.parametrize("begin", [True, False])
+@pytest.mark.parametrize("condition, inverted, count", [("i < 1", False, 3), ("i < 0", False, 1), ("i < 5", True, 5)])
+def test_peeling_refuses_more_iterations_than_the_loop_runs(begin, condition, inverted, count):
+    sdfg = counting_loop_sdfg("peel_too_many", "i = 0", condition, "i = i + 1", inverted)
+    assert sdfg.apply_transformations(LoopPeeling, dict(count=count, begin=begin)) == 0
+
+
+# Reproducer (never remove): a back peel of a loop whose body lowers the bound ran an iteration twice (LoopPeeling)
+def test_back_peeling_refuses_a_bound_the_body_changes():
+    sdfg = counting_loop_sdfg("peel_moving_bound", "i = 0", "i < n", "i = i + 1")
+    loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, dace.sdfg.state.LoopRegion))
+    sdfg.add_symbol("n", dace.int64)
+    loop.add_state_after(loop.start_block, "lower", assignments={"n": "n - 1"})
+
+    with pytest.raises(ValueError, match="changes the bound"):
+        LoopPeeling().apply_to(sdfg=sdfg, loop=loop, verify=False, options={"count": 1, "begin": False})
+
+
+# Reproducer (never remove): a front peel from a symbolic start raised TypeError out of apply (LoopPeeling)
+def test_front_peeling_refuses_a_symbolic_start():
+    sdfg = counting_loop_sdfg("peel_symbolic_start", "i = n", "i > n - 8", "i = i - 3")
+    sdfg.add_symbol("n", dace.int64)
+    loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, dace.sdfg.state.LoopRegion))
+
+    assert sdfg.apply_transformations(LoopPeeling, dict(count=1)) == 0
+    with pytest.raises(ValueError, match="not a constant"):
+        LoopPeeling().apply_to(sdfg=sdfg, loop=loop, verify=False, options={"count": 1, "begin": True})
+
+
 if __name__ == "__main__":
     test_peeling_preserves_map_entry_exit_identity()
     test_unroll()

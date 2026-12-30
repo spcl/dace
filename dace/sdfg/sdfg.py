@@ -1293,7 +1293,7 @@ class SDFG(ControlFlowRegion):
                 raise ValueError(f'Symbol "{name}" is declared {declared.dtype}, not {dtype}')
             if predicates and predicates != declared.predicates:
                 raise ValueError(f'Symbol "{name}" is declared with {set(declared.predicates)}, not {set(predicates)}')
-            name, dtype, predicates = name.name, declared.dtype, declared.predicates
+            name, dtype, predicates = name.name, name.declared_type, declared.predicates
         if not isinstance(dtype, dtypes.typeclass):
             raise TypeError(f'Invalid type {stype} for symbol "{name}"')
         if find_new_name:
@@ -2898,7 +2898,8 @@ class SDFG(ControlFlowRegion):
         others = self.constants_prop.keys() | bound_names | set(self.arg_names)
         sizes = [s for s in _dimensions_and_strides(datadesc) if type(s) is symbolic.symbol]
         # Symbol objects with a given type come first
-        for size, new in sorted(((s.name, s.declaration) for s in sizes), key=lambda item: not item[1].explicit):
+        for symbol in sorted(sizes, key=lambda size: not size.declaration.explicit):
+            size, new = symbol.name, symbol.declaration
             if size in others or (size not in self.symbols and size in scope_bound_names(self)):
                 continue
             if size in self._arrays:
@@ -2908,7 +2909,7 @@ class SDFG(ControlFlowRegion):
                     f'parse time, so declare "{size}" as a dace.symbol instead of passing it as a scalar argument.'
                 )
             reserved = size == symbolic.NUM_THREADS_SYMBOL
-            dtype = self.symbols.get(size, symbolic.NUM_THREADS_TYPE if reserved else new.dtype)
+            dtype = self.symbols.get(size, symbolic.NUM_THREADS_TYPE if reserved else symbol.declared_type)
             signs = self._symbol_repo.predicates.get(size, frozenset())
             if new.explicit and dtype != new.dtype:
                 raise symbolic.InconsistentPremisesError(

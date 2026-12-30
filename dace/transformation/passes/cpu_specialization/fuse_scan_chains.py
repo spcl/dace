@@ -26,6 +26,8 @@ identity. Anything else is left as it is.
 import copy
 from typing import Any, NamedTuple
 
+import sympy
+
 from dace import SDFG, InterstateEdge, Memlet, SDFGState, data, dtypes, subsets, symbolic
 from dace.libraries.standard.nodes.scan import (
     COMBINE_PY,
@@ -147,6 +149,9 @@ def match(state: SDFGState, scan: Scan, sdfg: SDFG) -> Form | None:
     if not isinstance(write.src, nodes.Tasklet):
         return None
     form = Form(entry, write, buffer, scan, read, seed, out)
+    # A clamped length stays a Scan, as in 1.2.1: two parallel regions per tile in place of one are not measured
+    if symbolic.pystr_to_symbolic(form.length).atoms(sympy.Min, sympy.Max):
+        return None
     # The map writes buffer[p + k] for a constant k
     if entry.map.params[0] in {str(symbol) for symbol in symbolic.free_symbols_and_functions(form.shift)}:
         return None

@@ -224,5 +224,20 @@ def test_a_producer_that_reads_only_its_position_scans_the_position(n: int):
     assert np.array_equal(b, np.cumsum(values) - values)
 
 
+# Reproducer (never remove): a prefix sum over max(0, N - 1) elements lost its Scan to block loops (tsvc_2 s323)
+def test_a_scan_of_clamped_length_is_left_alone():
+    sdfg = chain_sdfg("fuse_clamped_length", ScanOp.SUM, seeded=True)
+    length = "Max(0, N - 1)"
+    state = sdfg.start_state
+    scan = next(node for node in state.nodes() if isinstance(node, Scan))
+    next(iter(state.in_edges_by_connector(scan, INPUT_CONNECTOR_NAME))).data.subset = dace.subsets.Range.from_string(
+        f"0:{length}"
+    )
+    state.out_edges(scan)[0].data.subset = dace.subsets.Range.from_string(f"1:1 + {length}")
+
+    assert FuseScanChains().apply_pass(sdfg, {}) is None
+    assert any(isinstance(node, Scan) for node, _ in sdfg.all_nodes_recursive())
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-q"])

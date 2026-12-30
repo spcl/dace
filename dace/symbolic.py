@@ -199,6 +199,12 @@ class SymbolDeclaration(NamedTuple):
     explicit: bool = False
 
 
+#: The types of the names around the library node that is being expanded
+types_around_expansion: contextvars.ContextVar[Mapping[str, dtypes.typeclass | None]] = contextvars.ContextVar(
+    "types_around_expansion", default=types.MappingProxyType({})
+)
+
+
 def declared_predicates(name: str, assumptions: Mapping[str, bool]) -> frozenset[Predicate]:
     """The sign predicates that the keywords of a symbol declare. Accepts the redundant ``integer`` and ``real``.
 
@@ -236,6 +242,12 @@ class symbol(sympy.Symbol):
         self.declaration = SymbolDeclaration(dtype, declared_predicates(name, assumptions), explicit)
         self._constraints = []
         return self
+
+    @property
+    def declared_type(self) -> dtypes.typeclass:
+        """The given type, else the type of the name around the library node that is being expanded, else the default."""
+        around = None if self.declaration.explicit else types_around_expansion.get().get(self.name)
+        return self.declaration.dtype if around is None else around
 
     def __getstate__(self):
         return {"declaration": self.declaration, "_constraints": self._constraints}
@@ -937,13 +949,16 @@ def same_value(a: Any, b: Any) -> bool:
     return bool(plain[0] == plain[1])
 
 
-def provably_equal(a: Any, b: Any) -> bool:
-    """Whether two expressions simplify to one value once same-named symbols are equalized; ``False`` means not proven."""
+def provably_equal(a: Any, b: Any, facts: Facts | None = None) -> bool:
+    """Whether two expressions simplify to one value once same-named symbols are equalized; ``False`` means not proven.
+    With ``facts``, Z3 answers where simplification does not."""
     # A range extent may be a SymExpr: its main expression is the value
     a, b = (x.expr if isinstance(x, SymExpr) else pystr_to_symbolic(x) for x in (a, b))
     a, b = equalize_symbols(a, b)
     # Identical spellings need no simplification, the common case at every caller
-    return a == b or bool(simplify(a - b) == 0)
+    if a == b or simplify(a - b) == 0:
+        return True
+    return facts is not None and holds(Relation(RelationKind.EQ, a, b), facts)
 
 
 def evaluate(expr: SymbolicType | int | float, symbols: dict[symbol | str, int | float]) -> int | float | numpy.number:
@@ -3930,15 +3945,33 @@ SYMPIFY_TRANSFORMATIONS = sympy.parsing.sympy_parser.standard_transformations + 
 )
 
 
+def names_read_as_values(text: str) -> dict[str, sympy.Symbol]:
+    """A symbol for each name of ``text`` that is used as a value and that the parser reads as a function (``limit``,
+    ``sign``): a function that is not called is no value."""
+    found = {}
+    for match in _NAME_TOKENS.finditer(text):
+        name = match.group(1)
+        if name is None or name in found or name in CAST_CLASSES or text[: match.start()].endswith("."):
+            continue
+        rest = text[match.end() :].lstrip()
+        # A call, an attribute or a keyword argument
+        if rest.startswith(("(", ".")) or (rest.startswith("=") and not rest.startswith("==")):
+            continue
+        if callable(_PYSTR2SYM_locals.get(name, SYMPY_PARSER_GLOBALS.get(name))):
+            found[name] = sympy.Symbol(name)
+    return found
+
+
 def sympify_text(text: str, evaluate: bool | None) -> Any:
     """``sympy.sympify(text, _PYSTR2SYM_locals, evaluate=evaluate)`` on the parser namespace built once."""
     if evaluate is None:
         evaluate = sympy.core.parameters.global_parameters.evaluate
     text = text.replace("\n", "")
+    shadowed = names_read_as_values(text)
     try:
         return sympy.parsing.sympy_parser.parse_expr(
             text,
-            local_dict=_PYSTR2SYM_locals,
+            local_dict={**_PYSTR2SYM_locals, **shadowed} if shadowed else _PYSTR2SYM_locals,
             transformations=SYMPIFY_TRANSFORMATIONS,
             global_dict=SYMPY_PARSER_GLOBALS,
             evaluate=evaluate,
