@@ -515,13 +515,18 @@ Memlets
 ~~~~~~~
 
 :ref:`sdfg-memlet` are a unit of data movement. We can explicitly define them in Python code using a shift operator
-between a local variable (left-hand side) and an array, or between two arbitrary arrays. The full syntax is as follows
-(gray elements are optional):
+between a local variable of a tasklet (left-hand side) and an array. The full syntax is as follows (gray elements are
+optional):
 
 .. figure:: images/explicit-memlet.png
     :width: 500
     :align: center
     :alt: Syntax of a memlet definition in explicit dataflow mode.
+
+Outside of tasklets, ``a << b`` and ``a >> b`` are the shift operators of Python: they shift integers, call the methods
+of objects that define them (such as ``__lshift__``), and otherwise raise a ``TypeError``. To copy arrays, use an
+assignment (``b[:] = a``), which can also update the values (``b[:] += a``). Streams have methods: ``stream.push(a[i])``
+and ``stream.append(a[i])`` add elements, and ``b[:] = stream.pop()`` removes them.
 
 Tasklets
 ~~~~~~~~

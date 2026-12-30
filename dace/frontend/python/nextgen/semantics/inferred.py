@@ -13,6 +13,7 @@ import sympy
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python.common import DaceSyntaxError
+from dace.frontend.python.folding import has_special_methods
 from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
 )
@@ -87,6 +88,11 @@ class Inferred:
     @property
     def is_pyobject(self) -> bool:
         return self.kind == "data" and isinstance(self.descriptor.dtype, dtypes.pyobject)
+
+    @property
+    def has_operator_methods(self) -> bool:
+        """Whether this is an object that is known at compile time, and whose methods define what operators do."""
+        return self.kind == "constant" and has_special_methods(self.value)
 
     @property
     def dtype(self) -> dtypes.typeclass | None:

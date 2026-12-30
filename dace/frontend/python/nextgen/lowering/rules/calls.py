@@ -54,7 +54,6 @@ from dace.frontend.python.nextgen.lowering.registry import (
     lower_statement,
     rule,
 )
-from dace.frontend.python.nextgen.lowering.rules.dataflow_explicit import lower_container_memlet
 from dace.frontend.python.nextgen.lowering.rules.returns import (
     always_returns,
     check_return_statements,
@@ -97,14 +96,10 @@ def lower_call_assign(statement: ast.Assign, state: LoweringState) -> None:
 
 @rule(ast.Expr)
 def lower_expression_statement(statement: ast.Expr, state: LoweringState) -> None:
-    """Lowers a call without a result, or a memlet between two containers (``tmp << A``, ``A[i] >> stream(-1)``)."""
+    """Lowers a call without a result."""
 
     if isinstance(statement.value, ast.Call):
         call_dispatch.lower_call(None, statement.value, statement, state)
-        return
-    if cpa.is_shift_statement(statement):
-        if not lower_container_memlet(statement, state):
-            fallback.fallback_to_callback(statement, state, "Expression statement")
         return
     raise UnsupportedFeatureError("Unsupported expression statement", node=statement, category="opaque-syntax:Expr")
 

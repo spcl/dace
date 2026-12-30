@@ -18,6 +18,7 @@ are marked with ``dace.readonly`` or known not to (see :mod:`~..mechanisms.kept_
 
 import ast
 import builtins
+import collections
 import inspect
 import operator
 import types
@@ -31,7 +32,7 @@ from dace import data, dtypes, symbolic
 from dace.config import Config
 from dace.frontend.python import astutils, iterators, rebound_values, return_hints
 from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, InvalidProgram
-from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, is_shift_statement
+from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
 from dace.frontend.python.nextgen.canonical.effects import MODIFYING_METHODS
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
@@ -107,18 +108,6 @@ _IN_PLACE_OPERATORS = {
     ast.BitXor: operator.ixor,
     ast.BitAnd: operator.iand,
 }
-
-
-def _shift(left: Any, right: Any, is_left: bool) -> None:
-    """
-    Runs ``left << right`` or ``left >> right`` as a statement. If it points to an array, it is a memlet between two
-    containers, which copies the elements. Other objects can define what the operator does.
-    """
-    target, source = (left, right) if is_left else (right, left)
-    if isinstance(target, numpy.ndarray):
-        target[...] = source
-    else:
-        (operator.lshift if is_left else operator.rshift)(left, right)
 
 
 @rule(OpaqueStmt)
@@ -866,6 +855,12 @@ class _CallbackInputs:
             self._add_global(name)
         elif binding.kind == "container" and binding.container in context.aliases.reversed:
             self._add_reversed_view(name, context.aliases.reversed[binding.container])
+        elif binding.kind == "container" and isinstance(context.containers[binding.container], data.Stream):
+            # Reading a stream would remove its elements. Operators do not need them, since Python has none for its object.
+            if not _only_in_operators(name, self.statement.originals):
+                self._fail(f'uses the elements of the stream "{name}", which only its methods can access')
+            stream = ast.Name(id=_constant_reference(collections.deque, self.state), ctx=ast.Load())
+            self.values[name] = ast.Call(func=stream, args=[], keywords=[])
         elif binding.kind == "container":
             self.add_container(name, binding.container)
         elif binding.kind == "symbol":
@@ -1245,6 +1240,27 @@ def _passed_functions(statement: OpaqueStmt) -> list[ast.stmt]:
     return list({value.name: value for value in values if isinstance(value, ast.FunctionDef)}.values())
 
 
+def _only_in_operators(name: str, statements: list[ast.stmt]) -> bool:
+    """Whether all uses of a name are operands of binary operators, or calls of the object itself."""
+    nodes = [node for statement in statements for node in ast.walk(statement)]
+    operands = [each for node in nodes if isinstance(node, ast.BinOp) for each in (node.left, node.right)]
+    operands += [node.func for node in nodes if isinstance(node, ast.Call)]
+    allowed = {id(each) for each in operands}
+    return all(id(node) in allowed for node in nodes if isinstance(node, ast.Name) and node.id == name)
+
+
+def _has_object_operand(node: ast.BinOp, state: LoweringState) -> bool:
+    """Whether an operand is a Python object, which can define the operator."""
+    for operand in (node.left, node.right):
+        try:
+            inferred = state.inference.infer(operand)
+        except (UnsupportedFeatureError, DaceSyntaxError):
+            continue
+        if inferred.is_pyobject or inferred.has_operator_methods:
+            return True
+    return False
+
+
 def _is_struct_field(node: ast.Attribute, state: LoweringState) -> bool:
     """Whether an attribute access names a field of a struct-typed container."""
     if not isinstance(node.value, ast.Name):
@@ -1272,32 +1288,26 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
     from dace.frontend.python.nextgen.semantics.inferred import is_literal_constant
 
     class _Restorer(ast.NodeTransformer):
-        in_dataflow = False
-
         def visit_Assign(self, node: ast.Assign) -> ast.stmt:
             update, value = getattr(node, "augmented_op", None), node.value
             self.generic_visit(node)
             separate = getattr(node, "separate_update", None)
-            if separate is not None and isinstance(node.value, ast.BinOp):
-                # The previous value was read before a function call, and may be an object that changes in place
+            # Otherwise, it is not an augmented assignment in the program (``A = A + x``)
+            is_update = isinstance(value, ast.BinOp) and type(value.op) is type(update)
+            is_update = is_update and not hasattr(node, "accumulator_side")
+            if is_update and astutils.unparse(value.left) != astutils.unparse(node.targets[0]):
+                if isinstance(value.left, ast.Name) and isinstance(node.targets[0], ast.Name):
+                    separate = update  # The target refers to a new container (see ``_assign_new_container``)
+                is_update = False
+            if separate is not None and isinstance(value, ast.BinOp):
+                # The previous value has another name, and may be an object that changes in place
                 function = _constant_reference(_IN_PLACE_OPERATORS[type(separate)], state)
-                arguments = [node.value.left, node.value.right]
+                arguments = [value.left, value.right]
                 node.value = ast.Call(func=ast.Name(id=function, ctx=ast.Load()), args=arguments, keywords=[])
                 return node
-            if update is None or hasattr(node, "accumulator_side"):
-                return node  # Not an augmented assignment in the program (``A = A + x``)
-            if not isinstance(value, ast.BinOp) or type(value.op) is not type(update):
-                return node
-            if astutils.unparse(value.left) != astutils.unparse(node.targets[0]):
+            if not is_update:
                 return node
             return ast.copy_location(ast.AugAssign(target=node.targets[0], op=update, value=value.right), node)
-
-        def visit_Expr(self, node: ast.Expr) -> ast.stmt:
-            if is_shift_statement(node) and not self.in_dataflow:
-                function = ast.Name(id=_constant_reference(_shift, state), ctx=ast.Load())
-                is_left = ast.Constant(isinstance(node.value.op, ast.LShift))
-                node.value = ast.Call(func=function, args=[node.value.left, node.value.right, is_left], keywords=[])
-            return self.generic_visit(node)
 
         def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
             # In Python, fields of these containers are not attributes, and the error could not leave the callback
@@ -1315,6 +1325,16 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
                 if isinstance(each, ast.Name) and each.id in names:
                     each.id += _NAME_IN_CLASS
             return node
+
+        def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
+            # The method of an object can keep or change the other operand, as any function that the program calls
+            is_call = isinstance(node.op, (ast.LShift, ast.RShift)) and _has_object_operand(node, state)
+            self.generic_visit(node)
+            if not is_call:
+                return node
+            shift = operator.lshift if isinstance(node.op, ast.LShift) else operator.rshift
+            function = ast.Name(id=_constant_reference(shift, state), ctx=ast.Load())
+            return ast.copy_location(ast.Call(func=function, args=[node.left, node.right], keywords=[]), node)
 
         def visit_Call(self, node: ast.Call) -> ast.expr:
             # The name of an embedded callable can be the whole call expression. Only the function is needed here.
@@ -1361,8 +1381,8 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             # The interpreter supports ``with dace.tasklet:``. The bodies of ``@dace.map`` functions have no original
             # statement.
             if node.original is not None:
-                return self._visit_dataflow(node.original)
-            return self._visit_dataflow(self._with_block("tasklet", [], node.statements, node))
+                return self.visit(node.original)
+            return self._with_block("tasklet", [], node.statements, node)
 
         def _with_block(self, name: str, arguments: list[ast.expr], body: list[ast.stmt], node: ast.stmt) -> ast.With:
             """Creates a ``with dace.<name>:`` statement."""
@@ -1370,17 +1390,10 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             if arguments:
                 context = ast.Call(func=context, args=arguments, keywords=[])
             block = ast.With(items=[ast.withitem(context_expr=context, optional_vars=None)], body=body)
-            return ast.copy_location(block if name == "tasklet" else self.generic_visit(block), node)
-
-        def _visit_dataflow(self, node: ast.stmt) -> ast.stmt:
-            """Visits explicit dataflow, whose memlets the interpreter supports."""
-            previous, self.in_dataflow = self.in_dataflow, True
-            result = self.visit(node)
-            self.in_dataflow = previous
-            return result
+            return ast.copy_location(self.generic_visit(block), node)
 
         def visit_ExplicitConsume(self, node) -> ast.stmt:
             # Canonicalization always stores the original function
-            return self._visit_dataflow(node.original)
+            return self.visit(node.original)
 
     return ast.fix_missing_locations(_Restorer().visit(astutils.copy_tree(statement)))

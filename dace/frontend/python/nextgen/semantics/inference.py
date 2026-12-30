@@ -437,9 +437,13 @@ class InferenceService:
 
         if any(op.is_pyobject for op in operands):
             return Inferred(kind="data", descriptor=data.Scalar(dtypes.pyobject()))
+        if any(op.is_data and isinstance(op.descriptor, data.Stream) for op in operands):
+            raise self.context.unsupported("Streams have methods instead of operators", node, "stream-operator")
 
         if not isinstance(node, ast.BoolOp) and all(op.kind == "constant" for op in operands):
             return Inferred(kind="constant", value=values.evaluate_operator(node, [op.value for op in operands]))
+        if not isinstance(node, ast.BoolOp) and any(op.has_operator_methods for op in operands):
+            return Inferred(kind="data", descriptor=data.Scalar(dtypes.pyobject()))  # The result of its method
         if isinstance(node, ast.BinOp) and any(isinstance(op.value, (str, bytes)) for op in operands):
             raise self.context.unsupported(
                 f"Only Python can compute {astutils.unparse(node)}, which contains a string", node, "string"
@@ -522,7 +526,9 @@ class InferenceService:
             return None
         try:
             restype, _ = result_type(arguments, type(node.op).__name__, self.has_nonnegative_exponent(node))
-        except InvalidProgram:
+        except InvalidProgram as error:
+            if isinstance(node.op, (ast.LShift, ast.RShift)):  # ``A >> B`` can look like a memlet. Python explains it
+                raise self.context.unsupported(str(error), node, "operator") from error
             raise
         except Exception:
             return None

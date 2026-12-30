@@ -130,12 +130,12 @@ def named_reduction(a: dace.float64[8]):
     return dace.reduce(max, a)
 
 
-def stream_shorthand(a: dace.float64[8]):
+def stream_methods(a: dace.float64[8]):
     stream = dace.define_stream(dace.float64, 8)
     result = np.zeros(8)
     for i in dace.map[0:8]:
-        stream << a[i]
-    stream >> result
+        stream.push(a[i])
+    result[:] = stream.pop()
     return result
 
 
@@ -295,7 +295,7 @@ def _excess(function: Callable[..., Any], *budget: int) -> Any:
         broadcast_to,
         atomic_update,
         _excess(named_reduction),
-        stream_shorthand,
+        stream_methods,
         method_of_transpose,
         assignment_to_transpose,
         assignment_to_real_part,

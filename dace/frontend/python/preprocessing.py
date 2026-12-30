@@ -1339,7 +1339,8 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         # Ignore memlet targets in tasklets
         if isinstance(node.value, ast.BinOp):
             if isinstance(node.value.op, (ast.LShift, ast.RShift)):
-                if not isinstance(node.value.left, ast.Name):  # ``A[i] >> B``, outside of tasklets
+                # Not the name of a connector, but a shift outside of a tasklet, which the classic frontend does not have
+                if self.only_pure_calls and not isinstance(node.value.left, ast.Name):
                     node.value.left = self.visit(node.value.left)
                 node.value.right = self.visit(node.value.right)
                 return node

@@ -9,7 +9,6 @@ become :class:`OpaqueStmt`, which lowers to a Python callback::
           | Assign(Tuple[Name], atom)    # unpacks a value, whose type decides how
           | AnnAssign(Name, T)           # declaration without a value
           | Expr(Call)                   # call without a result
-          | Expr(BinOp(memlet, << | >>, memlet))            # copy between containers
           | If(test, [stmt], [stmt])
           | While(test, [stmt])          # other tests are evaluated in the loop body
           | For(Name, range(atom, atom, atom), [stmt])
@@ -27,7 +26,6 @@ become :class:`OpaqueStmt`, which lowers to a Python callback::
            | Call(atom, [argument...], keywords with argument values)
 
     argument := atom | Lambda
-    memlet   := operand | dataref(atom, [Lambda]) | dataref(atom, [Lambda])[idx]    # with volume and conflict resolution
 
     atomexpr := operand
               | BinOp(operand, op, operand)
@@ -489,39 +487,6 @@ def is_range_iterator(node: ast.AST, global_vars: dict[str, Any] | None = None) 
     )
 
 
-def is_shift_statement(node: ast.AST) -> bool:
-    """
-    Check whether a statement has the form of a memlet between two containers (``tmp << A[i]``, ``A[i] >> stream(-1)``).
-    """
-    if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.BinOp):
-        return False
-    return isinstance(node.value.op, (ast.LShift, ast.RShift))
-
-
-def split_memlet(node: ast.expr) -> tuple[ast.expr, list[ast.expr]]:
-    """
-    Separates a memlet from its volume and conflict resolution function.
-
-    :return: ``B[i]`` and ``[1, f]`` for ``B(1, f)[i]``.
-    """
-    call = node.value if isinstance(node, ast.Subscript) else node
-    if not isinstance(call, ast.Call) or not is_dataref(call.func) or call.keywords or not 1 <= len(call.args) <= 2:
-        return node, []
-    if call is node:
-        return call.func, call.args
-    return ast.copy_location(ast.Subscript(call.func, node.slice, node.ctx), node), call.args
-
-
-def has_annotated_memlet(node: ast.AST) -> bool:
-    """Check whether a statement is a memlet between two containers with a volume (``A[i] >> stream(-1)``)."""
-    return is_shift_statement(node) and any(split_memlet(each)[1] for each in (node.value.left, node.value.right))
-
-
-def _is_memlet(node: ast.expr) -> bool:
-    access, annotations = split_memlet(node)
-    return is_operand(access) and all(is_call_argument(each) for each in annotations)
-
-
 def is_iterable(node: ast.AST, global_vars: dict[str, Any] | None = None) -> bool:
     """
     Check whether an expression is a canonical iterable object: an atom, or a call to a built-in function such as
@@ -677,10 +642,8 @@ def _violations_in_statement(node: ast.stmt, global_vars: dict[str, Any] | None 
         if node.value is not None and not is_return_value(node.value):
             yield f"Unsupported return value: {_shorten(node.value)}"
     elif isinstance(node, ast.Expr):
-        # Of all expressions, only calls and memlets are canonical statements
-        is_call = isinstance(node.value, ast.Call) and is_flat(node.value)
-        is_memlet = is_shift_statement(node) and _is_memlet(node.value.left) and _is_memlet(node.value.right)
-        if not is_call and not is_memlet:
+        # Of all expressions, only calls are canonical statements
+        if not isinstance(node.value, ast.Call) or not is_flat(node.value):
             yield f"Unsupported expression statement: {_shorten(node.value)}"
     elif isinstance(node, (ast.Break, ast.Continue, ast.Pass, NamedRegionStmt)):
         return
