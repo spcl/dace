@@ -376,8 +376,7 @@ def declared_width(node: ast.expr) -> str:
 
     for name in ast.walk(node):
         if isinstance(name, ast.Name):
-            declared = symbolic.declared_symbol_dtype(name.id)
-            if declared in (dtypes.int64, dtypes.uint64):
+            if symbolic.printing_types.get()[0].get(name.id) in (dtypes.int64, dtypes.uint64):
                 return "int64"
     return ""
 
