@@ -84,7 +84,12 @@ def test_a_nested_sdfg_at_the_top_level_is_inlined_and_its_map_is_the_kernel():
     sdfg = calls_double.to_sdfg(simplify=False)
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
-    found = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, (nodes.NestedSDFG, nodes.MapEntry))]
+    found = [
+        node
+        for state in sdfg.states()
+        for node in state.scope_children()[None]
+        if isinstance(node, (nodes.NestedSDFG, nodes.MapEntry))
+    ]
     assert [type(node) for node in found] == [nodes.MapEntry]
     assert found[0].map.schedule == dtypes.ScheduleType.GPU_Device
 
@@ -196,7 +201,7 @@ def test_a_scalar_a_nested_body_reads_on_the_host_is_bound_to_host_memory(in_con
     reads = [name for edge in sdfg.all_interstate_edges() for name in edge.data.used_arrays(sdfg.arrays)]
     for block in sdfg.all_control_flow_blocks():
         if isinstance(block, ConditionalBlock):
-            reads += [memlet.data for memlet in block.get_meta_read_memlets()]
+            reads += [name for name in block.branches[0][0].get_free_symbols() if name in sdfg.arrays]
     assert reads and all(sdfg.arrays[name].storage == dtypes.StorageType.Default for name in reads), reads
 
 

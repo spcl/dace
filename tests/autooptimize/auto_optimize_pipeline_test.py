@@ -109,7 +109,7 @@ def test_gpu_passes():
 
     gpu = dace.DeviceType.GPU
     assert not names() & {"OffloadToGPU", "ApplyGPUStorage"}
-    offloading = {"OffloadToGPU", "PrepareForOffloading", "InlineSDFGs"}
+    offloading = {"OffloadToGPU", "PrepareForOffloading", "InlineSDFGs", "ControlFlowRaising"}
     assert names(device=gpu) - names() == offloading
     assert names(device=gpu, use_gpu_storage=True) - names() == offloading | {"ApplyGPUStorage"}
 

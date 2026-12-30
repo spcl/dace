@@ -16,10 +16,14 @@ from dace.transformation.passes.length_one_array_scalar_conversion import (
 )
 
 
-def device_written_scalars_to_arrays(sdfg: SDFG) -> None:
-    """A kernel takes a scalar by value, so one that a kernel writes becomes a length-1 array."""
+def device_scalars_to_arrays(sdfg: SDFG) -> None:
+    """A kernel takes a scalar by value, so one that a kernel writes, or that the caller stored on the device, becomes a
+    length-1 array, which can be copied."""
+    written = helpers.data_written_by_device_code(sdfg)
     names = OrderedSet(
-        name for name in helpers.data_written_by_device_code(sdfg) if isinstance(sdfg.arrays[name], data.Scalar)
+        name
+        for name, desc in sdfg.arrays.items()
+        if isinstance(desc, data.Scalar) and (name in written or helpers.is_array_stored_on_GPU(sdfg, name))
     )
     if names:
         opaque = [name for name in names if isinstance(sdfg.arrays[name].dtype, dtypes.opaque)]

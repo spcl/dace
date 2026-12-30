@@ -22,7 +22,7 @@ from dace.transformation.passes.offloading.host_code import (
 )
 from dace.transformation.passes.offloading.launching_maps import launching_maps_to_loops
 from dace.transformation.passes.offloading.single_element import (
-    device_written_scalars_to_arrays,
+    device_scalars_to_arrays,
     read_elements_in_kernels,
 )
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
@@ -96,7 +96,7 @@ class PrepareForOffloading(ppl.Pass):
                 validate=False,
             )
             ppl.Pipeline([fusion]).apply_pass(sdfg, {})
-        device_written_scalars_to_arrays(sdfg)
+        device_scalars_to_arrays(sdfg)
         kernels = [
             node
             for state in sdfg.states()
