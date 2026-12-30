@@ -293,8 +293,9 @@ def promote_for_call(node, state, expansion: type) -> None:
         return
     out_edge = data_out_edges(node, state)[0]
     before, after = list(state.predecessors(node)), list(state.successors(node))
+    existing = set(state.nodes())
     promote_operands(node, state, node.promoted_operands, state.sdfg.arrays[out_edge.data.data].dtype)
-    sdutil.order_inserted_nodes(state, node, before, after)
+    sdutil.order_inserted_nodes(state, node, before, after, existing)
 
 
 def add_copy(
