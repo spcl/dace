@@ -415,12 +415,16 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
     # Feed the final state directly to complete direct-state continuations so state fusion and GPU inlining
     # still apply; otherwise keep the interstate write-back.
     wired: list[tuple[SDFGState, list[nodes.Tasklet]]] = []
+    # Dropping the write-back needs every read of the symbol to be one of the readers wired below: a loop around this
+    # one carries the state into its next iteration, and code after ``parent`` reads it too
     if (
         target == "gpu"
         and node.kind is StateScanKind.FINITE
         and parent is not sdfg
         and found.symbol not in sdfg.arrays
         and found.symbol not in (sdfg.constants_prop or ())
+        and not loop_analysis.enclosing_loops(loop)
+        and not loop_analysis.read_outside(sdfg, parent, {found.symbol}, set())
     ):
         successors = list(dict.fromkeys(edge.dst for edge in parent.out_edges(loop)))
         continuation: set[ControlFlowBlock] = set()
