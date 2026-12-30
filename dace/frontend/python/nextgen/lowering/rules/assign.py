@@ -14,6 +14,8 @@ import builtins
 import copy
 import dataclasses
 import numbers
+import types
+import typing
 from collections.abc import Sequence
 from typing import Any
 
@@ -939,7 +941,7 @@ def apply_annotation_hint(target_name: str, statement: ast.stmt, state: Lowering
     """
     annotation = getattr(statement, "annotation", None)
     descriptor = annotation_descriptor(annotation, state)
-    if descriptor is None:
+    if descriptor is None or is_none_literal(getattr(statement, "value", None)):
         return
     if not is_declaration(_annotation_value(annotation, state)):
         if isinstance(statement, ast.Assign):
@@ -980,13 +982,20 @@ def _warn_about_mismatch(
 
 
 def _annotation_value(annotation: ast.expr | None, state: LoweringState) -> Any | None:
-    """The object that an annotation refers to, or None if there is none or it cannot be evaluated."""
+    """
+    The object that an annotation refers to, or None if there is none or it cannot be evaluated. An optional type is the
+    type itself, and other unions do not define a type.
+    """
     if annotation is None or isinstance(annotation, ast.Constant):
         return getattr(annotation, "value", None)
     try:
-        return astutils.evalnode(annotation, _annotation_environment(state))
+        hint = astutils.evalnode(annotation, _annotation_environment(state))
     except Exception:
         return None
+    if typing.get_origin(hint) not in (typing.Union, types.UnionType):
+        return hint
+    alternatives = [each for each in typing.get_args(hint) if each is not types.NoneType]
+    return alternatives[0] if len(alternatives) == 1 else None
 
 
 def annotation_descriptor(
