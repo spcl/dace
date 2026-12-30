@@ -130,7 +130,7 @@ def build_schedule_tree(
         context.no_callbacks = name if no_callbacks else None
         context.live_names = LiveNames(known_names, context.revision)
         context.name_facts = name_facts(program.body)
-        context.number_lists |= set(number_lists)
+        context.number_lists |= {context.argument_containers.get(each, each) for each in number_lists}
         context.callback_callables.update(
             {name: interpreter_callable(function) for name, function in (callbacks or {}).items()}
         )

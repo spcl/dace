@@ -1309,6 +1309,99 @@ def test_outer_variables(function):
     np.testing.assert_equal(actual, expected)
 
 
+# WP11 and WP16: the types of what callbacks receive
+
+
+class _Recorder:
+    """Has the name of a replacement below, and stores the types and values of its arguments."""
+
+    def __call__(self, scalar, array):
+        CALLS.append((type(scalar).__name__, float(scalar), type(array).__name__, np.array(array).tolist()))
+
+
+class _Timer:
+    def __init__(self, value):
+        CALLS.append(value)
+
+    def __enter__(self):
+        CALLS.append("enter")
+        return self
+
+    def __exit__(self, *_):
+        CALLS.append("exit")
+
+
+log = _Recorder()
+
+
+def object_named_log(A: dace.float64[6]):
+    s = A[0]
+    for i in range(3):
+        s = s + A[i + 1]
+        log(s, A)
+        A[i] += 1
+    log(2.5, A)
+    return s
+
+
+def class_in_with(A: dace.float64[6]):
+    class Vector:
+        def __init__(self, x):
+            self.x = x
+
+        def twice(self):
+            return self.x * 2
+
+    with _Timer(3.0):
+        v = Vector(A[1])
+        log(v.twice(), A)
+        B = A * 2
+    log(v.x, B)
+    return B
+
+
+def nested_function_and_kept_array(A: dace.float64[6]):
+    factor = A[1]
+
+    def store(x):
+        KEPT.append(x)
+        log(factor, x)
+
+    for i in range(3):
+        t = A + i
+        store(t)
+        t[0] = 9
+    factor = 2.0
+    store(A * 3)
+    return A * 2
+
+
+def list_named_like_keyword(double, A: dace.float64[6]):
+    """The elements are Python numbers, although the container has another name."""
+    log(double[1], A)
+    return A * double[0]
+
+
+@pytest.mark.parametrize(
+    "function", [object_named_log, class_in_with, nested_function_and_kept_array, list_named_like_keyword]
+)
+def test_types_in_callbacks(function):
+    def run(program):
+        CALLS.clear()
+        KEPT.clear()
+        array, outcome = np.arange(6.0), []
+        arguments = [[1.5, 2.5], array] if function is list_named_like_keyword else [array]
+        for _ in range(2):
+            outcome.append(_plain(program(*arguments)))
+        return copy.deepcopy([outcome, array, CALLS, KEPT])
+
+    expected = run(function)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        actual = run(dace.program(function))
+    np.testing.assert_equal(actual, expected)
+
+
 if __name__ == "__main__":
     for each in PROGRAMS:
         test_program(*each.values)
