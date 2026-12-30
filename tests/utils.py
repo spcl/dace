@@ -73,6 +73,13 @@ def stream_syncs(state: dace.SDFGState) -> list[Sync]:
     return [n for n in state.nodes() if isinstance(n, Sync) and n.scope == SyncScope.STREAM]
 
 
+def stream_waits(sdfg: dace.SDFG) -> list[tuple[dace.SDFGState, Sync]]:
+    """Every wait for a GPU stream in ``sdfg`` and its nested SDFGs, with its state."""
+    return [
+        (state, sync) for sub in sdfg.all_sdfgs_recursive() for state in sub.states() for sync in stream_syncs(state)
+    ]
+
+
 def synced_streams(state: dace.SDFGState, sync: Sync) -> list[int]:
     """The indices into ``gpu_streams`` of the streams ``sync`` waits for, one per stream connector."""
     return [

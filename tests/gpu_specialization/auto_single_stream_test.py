@@ -1,18 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""One stream for all GPU work: few waits, whatever the number of kernels, and the pass that drops the last one."""
+"""One stream for all GPU work: few waits, whatever the number of kernels."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import STREAM_CONNECTOR
 from tests.gpu_specialization.host_wait_checker import HostWaitChecker
-from tests.utils import gpu_stream_sdfg, stream_syncs, wire_gpu_stream
+from tests.utils import gpu_stream_sdfg, stream_syncs, stream_waits, wire_gpu_stream
 
 N = dace.symbol("N")
-
-
-def all_sync_states(sdfg):
-    return [(nsdfg, state) for nsdfg in sdfg.all_sdfgs_recursive() for state in nsdfg.states() if stream_syncs(state)]
 
 
 def mixed_host_gpu_sdfg() -> dace.SDFG:
@@ -88,25 +85,12 @@ def test_gpu_states_around_a_state_with_host_work_do_not_wait():
     for src, dst in ((g1, g2), (g3, g4)):
         assert outer.out_edges(src)[0].dst is dst, f"no sync state between the GPU states {src} and {dst}"
         assert not stream_syncs(src), f"{src} waits for nothing: stream 0 orders {dst} after it"
-    assert len(all_sync_states(outer)) == 1
+    assert len(stream_waits(outer)) == 1
     assert kernel_streams(outer) == {"gpu_streams[0]"}
 
 
 # Stencil chains: many GPU maps writing GPU transients that later maps read. Every node runs on stream 0, with one
 # stream sync at the sink of the SDFG, whatever the number of kernels and transients.
-
-
-@dace.program
-def stencil_chain_with_transients(A: dace.float64[N], OUT: dace.float64[N]):
-    # Neighbour-offset reads keep the stages as separate kernels (resist map fusion).
-    t1 = np.zeros_like(A)
-    t2 = np.zeros_like(A)
-    for i in dace.map[1 : N - 1]:
-        t1[i] = A[i - 1] + 2.0 * A[i] + A[i + 1]
-    for i in dace.map[1 : N - 1]:
-        t2[i] = t1[i - 1] - t1[i + 1]
-    for i in dace.map[1 : N - 1]:
-        OUT[i] = 0.5 * t2[i] + A[i]
 
 
 @dace.program
@@ -143,7 +127,7 @@ def test_sync_count_independent_of_kernel_count():
         if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.dtypes.ScheduleType.GPU_Device
     ]
     assert len(gpu_device_maps) >= 3, f"expected a deep multi-kernel pipeline, got {len(gpu_device_maps)}"
-    syncs = all_sync_states(sdfg)
+    syncs = stream_waits(sdfg)
     assert len(syncs) == 1, f"sync count must be independent of kernel count (expected 1, got {len(syncs)})"
 
 
@@ -171,10 +155,34 @@ def _build_gpu_resident_pipeline():
 def test_gpu_resident_sink_synced_by_default():
     """A GPU-resident sink gets its exit sync."""
     sdfg = _build_gpu_resident_pipeline()
-    assert len(all_sync_states(sdfg)) == 1, "default must keep the exit sync"
+    assert len(stream_waits(sdfg)) == 1, "default must keep the exit sync"
+
+
+@dace.program
+def per_iter_host_then_parallel_then_host(A: dace.float64[N], B: dace.float64[N]):
+    for k in range(4):
+        scratch = np.empty((N,), dtype=np.float64)
+        for i in range(N):
+            scratch[i] = A[i] + np.float64(k)
+        gscratch = np.empty((N,), dtype=np.float64)
+        for i in dace.map[0:N]:
+            gscratch[i] = scratch[i] * np.float64(k + 1)
+        for i in range(N):
+            B[i] = B[i] + gscratch[i]
+
+
+@pytest.mark.gpu
+@pytest.mark.new_gpu_codegen_only
+def test_a_loop_of_host_and_gpu_work_waits_once_per_iteration():
+    sdfg = gpu_stream_sdfg(per_iter_host_then_parallel_then_host)
+    assert len(stream_waits(sdfg)) == 1
+    A, B = np.linspace(0.0, 2.0, 16), np.zeros(16)
+    sdfg(A=A, B=B, N=16)
+    np.testing.assert_allclose(B, sum((A + k) * (k + 1) for k in range(4)), rtol=1e-10, atol=1e-12)
 
 
 if __name__ == "__main__":
     test_gpu_states_around_a_state_with_host_work_do_not_wait()
     test_sync_count_independent_of_kernel_count()
     test_gpu_resident_sink_synced_by_default()
+    test_a_loop_of_host_and_gpu_work_waits_once_per_iteration()

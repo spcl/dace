@@ -13,6 +13,8 @@ from tests.utils import wire_gpu_stream
 
 GLOBAL = dtypes.StorageType.GPU_Global
 IMPLEMENTATIONS = ("old", "new")
+N = dace.symbol("N", dace.int64)
+K = dace.symbol("K", dace.int64)
 
 
 def generated(sdfg: dace.SDFG, implementation: str) -> tuple[str, str]:
@@ -230,6 +232,68 @@ def test_a_kernel_without_arguments_has_a_valid_argument_list():
     assert re.search(r"_args\[\] = \{ nullptr \};", device), device
 
 
+def build_kernel_in_host_map_sdfg() -> dace.SDFG:
+    """Outer ``blocks`` map stays Sequential (host); the inner ``kernel`` map is GPU_Device."""
+    sdfg = dace.SDFG("kernel_in_host_map")
+    sdfg.add_array("a", (K, N), dace.float64, storage=GLOBAL)
+    sdfg.add_array("b", (K, N), dace.float64, storage=GLOBAL)
+
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("blocks", {"ibl": "0:N"}, schedule=dtypes.ScheduleType.Sequential)
+    kernel_entry, kernel_exit = state.add_map("kernel", {"jk": "0:K"}, schedule=dtypes.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet("scale", {"inp": None}, {"out": None}, "out = inp * 2.0")
+
+    state.add_memlet_path(
+        state.add_read("a"), outer_entry, kernel_entry, tasklet, dst_conn="inp", memlet=dace.Memlet("a[jk, ibl]")
+    )
+    state.add_memlet_path(
+        tasklet, kernel_exit, outer_exit, state.add_write("b"), src_conn="out", memlet=dace.Memlet("b[jk, ibl]")
+    )
+    return sdfg
+
+
+def test_a_kernel_in_a_host_map_launches_on_the_stream_of_the_map():
+    host, _ = generated(build_kernel_in_host_map_sdfg(), "new")
+    launches = [line for line in host.splitlines() if re.match(r"\s*__dace_runkernel_\w+\(.*\);$", line)]
+    assert launches and all("__dace_current_stream" in line and "nullptr" not in line for line in launches), launches
+
+
+def dynamic_range_kernel_sdfg() -> dace.SDFG:
+    """The bounds arrive through connectors named after their scalars, as the frontend emits them."""
+    sdfg = dace.SDFG("dynamic_range_kernel")
+    sdfg.add_scalar("kidia", dace.int32)
+    sdfg.add_scalar("kfdia", dace.int32)
+    sdfg.add_array("a", (N,), dace.float64, storage=GLOBAL)
+    sdfg.add_array("b", (N,), dace.float64, storage=GLOBAL)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"jl": "kidia:kfdia + 1"}, schedule=dtypes.ScheduleType.GPU_Device)
+    for bound in ("kidia", "kfdia"):
+        entry.add_in_connector(bound)
+        state.add_edge(state.add_read(bound), None, entry, bound, dace.Memlet(f"{bound}[0]"))
+    tasklet = state.add_tasklet("scale", {"inp"}, {"out"}, "out = inp * 2.0")
+    state.add_memlet_path(state.add_read("a"), entry, tasklet, dst_conn="inp", memlet=dace.Memlet("a[jl]"))
+    state.add_memlet_path(tasklet, exit_node, state.add_write("b"), src_conn="out", memlet=dace.Memlet("b[jl]"))
+    return sdfg
+
+
+@pytest.mark.gpu
+def test_dynamic_range_bounds_reach_the_kernel():
+    import cupy as cp  # Only GPU tests use CuPy
+
+    sdfg = dynamic_range_kernel_sdfg()
+    host_code = "\n".join(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cpp")
+    self_initialized = re.search(r"^\s*int (kidia|kfdia) = \1;", host_code, re.MULTILINE)
+    assert self_initialized is None, "a bound is shadowed by a self-initialized copy"
+
+    n = 32
+    a = cp.arange(n, dtype=np.float64)
+    b = cp.zeros(n, dtype=np.float64)
+    sdfg(a=a, b=b, kidia=np.int32(4), kfdia=np.int32(20), N=n)
+    expected = np.zeros(n)
+    expected[4:21] = 2.0 * np.arange(4, 21)
+    assert np.array_equal(b.get(), expected)
+
+
 if __name__ == "__main__":
     test_a_kernel_without_arguments_has_a_valid_argument_list()
     test_a_range_connector_is_defined_where_the_range_is_evaluated()
@@ -248,3 +312,5 @@ if __name__ == "__main__":
         test_an_array_that_other_threads_write_is_not_restricted(barrier)
     test_a_range_element_in_device_memory_is_read_after_the_stream_is_wired()
     test_gpu_work_added_after_the_stream_is_wired_is_refused()
+    test_a_kernel_in_a_host_map_launches_on_the_stream_of_the_map()
+    test_dynamic_range_bounds_reach_the_kernel()

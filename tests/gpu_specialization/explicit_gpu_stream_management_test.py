@@ -19,16 +19,9 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
 )
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
-from tests.utils import stream_syncs, synced_streams, wire_gpu_stream
+from tests.utils import stream_syncs, stream_waits, synced_streams, wire_gpu_stream
 
 backend = common.get_gpu_backend()
-
-
-def stream_waits(sdfg: dace.SDFG) -> list[tuple[dace.SDFGState, Sync]]:
-    """Every wait for a GPU stream in ``sdfg`` and its nested SDFGs, with its state."""
-    return [
-        (state, sync) for sub in sdfg.all_sdfgs_recursive() for state in sub.states() for sync in stream_syncs(state)
-    ]
 
 
 def test_three_kernels_dependent_and_independent():
@@ -430,6 +423,51 @@ def test_kernel_gets_a_stream_and_a_wait(schedule, storage):
     assert synced_streams(*waits[0]) == [0]
 
 
+def build_h2d_d2h_pre_expanded_sdfg():
+    """Build an SDFG with ``CopyLibraryNode`` H2D + D2H, then pre-expand."""
+    sdfg = dace.SDFG("preexpanded_h2d_d2h")
+    sdfg.add_array("host_in", [16], dace.float64, dace.dtypes.StorageType.CPU_Heap)
+    sdfg.add_array("host_out", [16], dace.float64, dace.dtypes.StorageType.CPU_Heap)
+    sdfg.add_array("dev", [16], dace.float64, dace.dtypes.StorageType.GPU_Global, transient=True)
+
+    state = sdfg.add_state("s")
+    a = state.add_access("host_in")
+    d = state.add_access("dev")
+    b = state.add_access("host_out")
+    h2d = CopyLibraryNode(name="copy_h2d")
+    h2d.implementation = "MemcpyCUDA1D"
+    state.add_node(h2d)
+    d2h = CopyLibraryNode(name="copy_d2h")
+    d2h.implementation = "MemcpyCUDA1D"
+    state.add_node(d2h)
+    state.add_edge(a, None, h2d, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("host_in[0:16]"))
+    state.add_edge(h2d, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, d, None, dace.Memlet("dev[0:16]"))
+    state.add_edge(d, None, d2h, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("dev[0:16]"))
+    state.add_edge(d2h, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, b, None, dace.Memlet("host_out[0:16]"))
+
+    sdfg.expand_library_nodes()
+    return sdfg
+
+
+def runtime_tasklets(sdfg):
+    return [
+        (n, state)
+        for nsdfg in sdfg.all_sdfgs_recursive()
+        for state in nsdfg.states()
+        for n in state.nodes()
+        if is_already_lowered_gpu_runtime_call(n)
+    ]
+
+
+def test_expanded_copies_get_the_stream_and_a_wait():
+    sdfg = build_h2d_d2h_pre_expanded_sdfg()
+    assert len(runtime_tasklets(sdfg)) == 2
+    wire_gpu_stream(sdfg)
+    for tasklet, _ in runtime_tasklets(sdfg):
+        assert tasklet.in_connectors.get(STREAM_CONNECTOR) == dace.dtypes.gpuStream_t, tasklet.label
+    assert len(stream_waits(sdfg)) == 1
+
+
 if __name__ == "__main__":
     test_three_kernels_dependent_and_independent()
     test_empty_state()
@@ -442,3 +480,4 @@ if __name__ == "__main__":
     test_rerun_after_sync_expansion_keeps_streams_and_syncs()
     test_kernel_gets_a_stream_and_a_wait(dace.dtypes.ScheduleType.GPU_Persistent, dace.dtypes.StorageType.GPU_Global)
     test_kernel_gets_a_stream_and_a_wait(dace.dtypes.ScheduleType.GPU_Device, dace.dtypes.StorageType.CPU_Pinned)
+    test_expanded_copies_get_the_stream_and_a_wait()
