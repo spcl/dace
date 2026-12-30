@@ -19,6 +19,8 @@ from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation.auto.data_placement import ApplyGPUStorage
 from dace.transformation.interstate import StateFusion
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 
@@ -540,7 +542,72 @@ def test_a_value_that_a_branch_overwrites_is_not_copied_ahead_of_it():
         assert_same_values(host_overwrite_in_a_branch(), {"A": (LENGTH,), "last": (1,)}, device_arguments=False, c=c)
 
 
+LIMIT = dace.symbol("LIMIT", dace.float64)
+
+
+@dace.program
+def first_above(a: dace.float64[N], index: dace.int64[1], value: dace.float64[1]):
+    index[0] = -1
+    value[0] = -1.0
+    for i in range(N):
+        if a[i] > LIMIT:
+            index[0] = i
+            value[0] = a[i]
+            break
+
+
+def finalized_search() -> dace.SDFG:
+    sdfg = first_above.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="gpu")
+    offload_to_gpu(sdfg)
+    finalize_for_target(sdfg, "gpu")
+    return sdfg
+
+
+# Reproducer (never remove): a kernel took ``index`` by value, so the -1 for "nothing found" was lost and the caller kept the
+# old value (ext_break_capture, 1.2.0 and 1.2.1)
+def test_the_kernel_that_sets_the_default_of_a_search_writes_device_memory():
+    code = "\n".join(source.clean_code for source in finalized_search().generate_code() if source.title == "CUDA")
+    writes = re.findall(r"^\s*(\w*index\w*)(\[.*)? = -1;", code, re.MULTILINE)
+    assert writes and all(subscript for _, subscript in writes), writes
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("limit", [0.5, 2.0])
+def test_a_search_returns_its_default_if_nothing_is_found(limit):
+    cupy = pytest.importorskip("cupy")
+    a = np.linspace(0.0, 1.0, LENGTH)
+    index, value = cupy.full(1, 77, dtype=np.int64), cupy.full(1, 77.0)
+    finalized_search()(a=cupy.asarray(a), index=index, value=value, LIMIT=limit, N=LENGTH)
+    hits = np.flatnonzero(a > limit)
+    assert int(index[0]) == (hits[0] if hits.size else -1)
+    assert float(value[0]) == (a[hits[0]] if hits.size else -1.0)
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+def test_a_kernel_that_writes_host_memory_is_refused(scalar):
+    sdfg = dace.SDFG("kernel_writes_host_memory")
+    if scalar:
+        sdfg.add_scalar("x", dace.float64, transient=True)
+    else:
+        sdfg.add_array("x", [1], dace.float64, transient=True)
+    sdfg.add_state().add_mapped_tasklet(
+        "kernel",
+        {"i": "0:1"},
+        {},
+        "o = 1.0",
+        {"o": dace.Memlet("x[0]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    with pytest.raises(ValueError, match="device code writes"):
+        OffloadToAccelerator().refuse_host_data_the_device_writes(sdfg)
+
+
 if __name__ == "__main__":
+    test_the_kernel_that_sets_the_default_of_a_search_writes_device_memory()
+    for scalar in (False, True):
+        test_a_kernel_that_writes_host_memory_is_refused(scalar)
     test_a_value_that_a_branch_overwrites_is_not_copied_ahead_of_it()
     test_a_persistent_container_ends_a_run_where_the_next_one_finds_it()
     test_a_container_bound_to_two_connectors_has_one_copy()

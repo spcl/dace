@@ -264,7 +264,7 @@ class OffloadToAccelerator(ppl.Pass):
         self.place_and_copy(sdfg)
         self.offload_host_level_bodies(sdfg)
         self.scalarize_locals_of_removed_trivial_maps(sdfg)
-        self.refuse_by_value_scalars_the_device_writes(sdfg)
+        self.refuse_host_data_the_device_writes(sdfg)
         self.fill_device_constants(sdfg)
 
         return self.device_resident(sdfg) or None
@@ -571,21 +571,22 @@ class OffloadToAccelerator(ppl.Pass):
             and all(on_device(source) for source in sources[name])
         )
 
-    def refuse_by_value_scalars_the_device_writes(self, sdfg: SDFG) -> None:
-        """Raise if a device-written Scalar would reach a kernel by value (non-``GPU_Global`` storage renders a
-        by-value parameter, silently dropping the write)."""
+    def refuse_host_data_the_device_writes(self, sdfg: SDFG) -> None:
+        """Raise if device code writes a container in host memory. A kernel takes a host Scalar by value and drops the write.
+        A host Array of one element is no better: finalization turns it into such a Scalar. An Array that only kernels
+        access is no host data: code generation still chooses its storage."""
+        outside: OrderedSet[str] = OrderedSet()
+        for state in sdfg.states():
+            scopes = state.scope_dict()
+            outside |= OrderedSet(node.data for node in state.data_nodes() if enclosing_kernel(scopes, node) is None)
         offenders = [
-            name
+            (name, sdfg.arrays[name].storage.name)
             for name in self.data_written_by_device_code(sdfg)
-            if isinstance(sdfg.arrays[name], data.Scalar)
-            and sdfg.arrays[name].storage is not dtypes.StorageType.GPU_Global
+            if (isinstance(sdfg.arrays[name], data.Scalar) or (name in outside and is_array(name, sdfg)))
+            and sdfg.arrays[name].storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
         ]
         if offenders:
-            raise ValueError(
-                f"device code writes {offenders}, still Scalars in host storage. A kernel takes those "
-                f"BY VALUE, so the write would be discarded and the result silently wrong: "
-                f"{[(name, sdfg.arrays[name].storage.name) for name in offenders]}"
-            )
+            raise ValueError(f"device code writes {offenders} in host memory, so the writes would be lost")
 
     def scalarize_locals_of_removed_trivial_maps(self, sdfg: SDFG) -> None:
         """Drop single-iteration maps, then scalarize kernel locals that lost theirs.

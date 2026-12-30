@@ -111,6 +111,7 @@ from dace.transformation.passes.minimize_transients import MinimizeTransients
 from dace.transformation.passes.offloading.batch_map_products import BatchMapProducts
 from dace.transformation.passes.offloading.batch_row_scans import BatchRowScans
 from dace.transformation.passes.offloading.fuse_copy_chains import FuseCopyChains
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.parallelization_prep import ShortLoopUnroll
 from dace.transformation.passes.pattern_matching import PatternApplyOnceEverywhere
 from dace.transformation.passes.simplify import SimplifyPass
@@ -1004,6 +1005,8 @@ def finalize_for_target(
             if specialize and device == dtypes.DeviceType.CPU:
                 unroll_short_loops(sdfg)  # the GPU path ran it before its offload
             finalize_stages(sdfg, device, specialize, gpu)
+        if device == dtypes.DeviceType.GPU:
+            OffloadToAccelerator().refuse_host_data_the_device_writes(sdfg)  # The passes after the offload move writes
     finally:
         CANONICAL_TENSOR_LIBRARY.reset(token)
     # On the CPU always: a team inside a team can give wrong values, and no later stage sees it
