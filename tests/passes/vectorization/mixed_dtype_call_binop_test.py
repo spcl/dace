@@ -8,6 +8,7 @@ import pytest
 import dace
 from dace.libraries.tileops.dispatch import detect_host_isa
 from dace.transformation.passes.vectorization.config import VectorizeConfig
+from dace.transformation.passes.vectorization.resolve_mixed_dtype_binops import ResolveMixedDtypeBinops
 from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeCPUMultiDim
 
 
@@ -44,3 +45,17 @@ def test_call_over_mixed_integers_vectorizes_to_the_same_values(function, refere
 if __name__ == "__main__":
     test_call_over_mixed_integers_vectorizes_to_the_same_values("py_mod", np.mod)
     test_call_over_mixed_integers_vectorizes_to_the_same_values("min", np.minimum)
+
+
+# Reproducer (never remove): an address stored in an array of pointers raised KeyError int64_t* (huffman_decode)
+def test_an_address_stored_in_an_array_of_pointers_is_no_cast():
+    sdfg = dace.SDFG("pointer_copy")
+    sdfg.add_array("copy", [4], dace.int64)
+    sdfg.add_array("rows", [1], dace.dtypes.pointer(dace.int64))
+    state = sdfg.add_state()
+    take = state.add_tasklet("take", {"copy_in": dace.dtypes.pointer(dace.int64)}, {"rows_out"}, "rows_out = copy_in")
+    state.add_edge(state.add_read("copy"), None, take, "copy_in", dace.Memlet("copy[0:4]"))
+    state.add_edge(take, "rows_out", state.add_write("rows"), None, dace.Memlet("rows[0]"))
+
+    assert ResolveMixedDtypeBinops().apply_pass(sdfg, {}) is None
+    assert take.code.as_string == "rows_out = copy_in"
