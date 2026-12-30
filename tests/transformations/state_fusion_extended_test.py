@@ -2713,7 +2713,7 @@ def test_a_reassigned_symbol_keeps_no_fact_of_its_old_value(first: str, second: 
 
 def test_a_copy_that_may_overwrite_the_first_state_runs_after_it():
     """Reproducer (s353_scatter_unroll_17): ``B[p] = A[0] + 1; t = A[1] + 1``, then ``B[q] = t``. The write of ``B[p]``
-    was ordered before the node of the second one, but the copy into that node runs with ``t``."""
+    has to come first, which the edge into the target of the copy says."""
     sdfg = SDFG("copy_after_an_overlapping_write")
     for name, size in (("A", 2), ("B", 8)):
         sdfg.add_array(name, [size], dtypes.float64)
@@ -2737,7 +2737,7 @@ def test_a_copy_that_may_overwrite_the_first_state_runs_after_it():
     (copy_edge,) = [
         e for e in state.edges() if e.src in state.data_nodes() and e.dst in state.data_nodes() and e.data.data
     ]
-    assert nx.has_path(state.nx, written, copy_edge.src)
+    assert nx.has_path(state.nx, written, copy_edge.dst)
     for p, q in ((3, 3), (3, 4)):
         a, b = np.array([1.0, 5.0]), np.zeros(8)
         expected = np.zeros(8)

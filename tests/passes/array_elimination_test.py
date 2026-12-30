@@ -675,7 +675,7 @@ def copy_before_overwrite(name: str, overwrites: str, read_after: bool = False, 
     _, clear_entry, _ = state.add_mapped_tasklet(
         "clear", dict(i=overwrites), {}, "o = 0", dict(o=dace.Memlet("A[i]")), **clear
     )
-    state.add_nedge(old, clear_entry, dace.Memlet())
+    state.add_nedge(copied, clear_entry, dace.Memlet())
     if copy_out:
         state.add_nedge(copied, y, dace.Memlet("t[0:4] -> [0:4]"))
         return sdfg

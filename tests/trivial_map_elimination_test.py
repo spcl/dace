@@ -451,6 +451,74 @@ def test_what_waited_for_the_removed_map_waits_for_the_write_behind_its_exit():
     assert b[0] == 5.0 and c[0] == 5.0
 
 
+# Reproducer (never remove): warpx_esirkepov_deposition
+def test_a_read_behind_another_output_follows_a_copy_out_of_the_removed_map():
+    """``map[i=0] { A -> t1 -> s -> B; t2 -> D } ; D -(empty)-> B -> t3 -> C``: the second ``B`` node followed the map
+    through ``D``. The map wrote the first ``B`` node by a copy of ``s``, which the read must follow as well."""
+    sdfg = dace.SDFG("order_through_another_output")
+    for name in "ABCD":
+        sdfg.add_array(name, [1], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state()
+    me, mx = state.add_map("trivial", {"i": "0:1"})
+    other = state.add_access("D")
+    read = state.add_access("B")
+    t3 = state.add_tasklet("t3", {"x"}, {"y"}, "y = x")
+    state.add_edge(read, None, t3, "x", dace.Memlet("B[0]"))
+    state.add_edge(t3, "y", state.add_access("C"), None, dace.Memlet("C[0]"))
+    t2 = state.add_tasklet("t2", {}, {"y"}, "y = 7")
+    state.add_nedge(me, t2, dace.Memlet())
+    state.add_memlet_path(t2, mx, other, src_conn="y", memlet=dace.Memlet("D[0]"))
+    state.add_nedge(other, read, dace.Memlet())
+    t1 = state.add_tasklet("t1", {"x"}, {"y"}, "y = x + 1")
+    inner = state.add_access("s")
+    written = state.add_access("B")
+    state.add_memlet_path(state.add_access("A"), me, t1, dst_conn="x", memlet=dace.Memlet("A[0]"))
+    state.add_edge(t1, "y", inner, None, dace.Memlet("s[0]"))
+    state.add_memlet_path(inner, mx, written, memlet=dace.Memlet("B[0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(TrivialMapElimination) == 1
+    sdfg.validate()
+    assert networkx.has_path(state.nx, written, read)
+    a, b, c, d = np.full(1, 4.0), np.zeros(1), np.zeros(1), np.zeros(1)
+    sdfg(A=a, B=b, C=c, D=d)
+    assert b[0] == 5.0 and c[0] == 5.0 and d[0] == 7.0
+
+
+def test_a_copy_into_the_removed_map_follows_a_write_ahead_of_another_input():
+    """``t1 -> B -(empty)-> D -> map[i=0] { D -> t2 -> E; B -> s -> t3 -> C }``: the copy of ``B`` into ``s`` followed
+    the write of ``B`` through the input ``D``, and reads ``B`` from a node of its own."""
+    sdfg = dace.SDFG("order_through_another_input")
+    for name in "ABCDE":
+        sdfg.add_array(name, [1], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state()
+    me, mx = state.add_map("trivial", {"i": "0:1"})
+    inner = state.add_access("s")
+    t3 = state.add_tasklet("t3", {"x"}, {"y"}, "y = x")
+    state.add_memlet_path(state.add_access("B"), me, inner, memlet=dace.Memlet("B[0]"))
+    state.add_edge(inner, None, t3, "x", dace.Memlet("s[0]"))
+    state.add_memlet_path(t3, mx, state.add_access("C"), src_conn="y", memlet=dace.Memlet("C[0]"))
+    t1 = state.add_tasklet("t1", {"x"}, {"y"}, "y = x + 1")
+    written = state.add_access("B")
+    other = state.add_access("D")
+    state.add_edge(state.add_access("A"), None, t1, "x", dace.Memlet("A[0]"))
+    state.add_edge(t1, "y", written, None, dace.Memlet("B[0]"))
+    state.add_nedge(written, other, dace.Memlet())
+    t2 = state.add_tasklet("t2", {"x"}, {"y"}, "y = x")
+    state.add_memlet_path(other, me, t2, dst_conn="x", memlet=dace.Memlet("D[0]"))
+    state.add_memlet_path(t2, mx, state.add_access("E"), src_conn="y", memlet=dace.Memlet("E[0]"))
+    sdfg.validate()
+
+    assert sdfg.apply_transformations(TrivialMapElimination) == 1
+    sdfg.validate()
+    assert networkx.has_path(state.nx, written, inner)
+    a, b, c, d, e = np.full(1, 4.0), np.zeros(1), np.zeros(1), np.full(1, 7.0), np.zeros(1)
+    sdfg(A=a, B=b, C=c, D=d, E=e)
+    assert b[0] == 5.0 and c[0] == 5.0 and e[0] == 7.0
+
+
 def test_a_map_whose_two_writes_would_wait_for_each_other_stays():
     """``map[i=0] { t1 -> s -> D1, t2 -> u -> D2 }; (exit) -(empty)-> e1 -(empty)-> D2`` and the same from ``e2`` to
     ``D1``: ``D1`` before ``e1`` and ``D2`` before ``e2`` each fit alone and together form a cycle."""
@@ -613,6 +681,8 @@ if __name__ == "__main__":
     test_a_body_node_the_entry_reaches_only_by_an_ordering_edge_stays_after_the_inputs()
     test_an_ordering_edge_out_of_the_removed_map_still_orders_its_body()
     test_what_waited_for_the_removed_map_waits_for_the_write_behind_its_exit()
+    test_a_read_behind_another_output_follows_a_copy_out_of_the_removed_map()
+    test_a_copy_into_the_removed_map_follows_a_write_ahead_of_another_input()
     test_a_map_whose_two_writes_would_wait_for_each_other_stays()
     test_the_order_reaches_a_nested_scope_at_its_entry()
     test_the_body_a_removed_lane_map_unwraps_is_inlined_over_its_states()
