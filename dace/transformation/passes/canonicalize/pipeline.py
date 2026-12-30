@@ -94,6 +94,7 @@ from dace.transformation.passes.length_one_array_scalar_conversion import Conver
 from dace.transformation.passes.loop_invariant_code_motion import LoopInvariantCodeMotion
 from dace.transformation.passes.minimize_access_strides import MinimizeAccessStrides
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
+from dace.transformation.passes.order_copies import OrderCopies
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.contracts.versioning import (
     PremisePass,
@@ -516,6 +517,8 @@ def normalize_statements(target: str) -> Stages:
     label = NORMALIZE_STATEMENTS
     # One container per value before a guard is normalized: a guard nested with a scalar two statements share ties them.
     s: Stages = [(label, PrivatizeScalarsAndArrays())]
+    # Lowering a map splits its state, which keeps only the order that the edges show.
+    s += [(label, OrderCopies())]
     s += [
         (label, NormalizeGuards(final_distribute=True)),
         (label, ConvertLengthOneArraysToScalars()),
