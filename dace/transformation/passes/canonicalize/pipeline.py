@@ -357,7 +357,8 @@ HOIST_GUARDS = "hoist_guards"
 NORMALIZE_ROUNDS = 3
 NORMALIZE_DRIVERS = ("LoopInvariantCodeMotion",)
 #: Round caps of the inner (collapse x fuse x fuse states) and outer (permute, inner, condition fusion) fixpoints.
-FUSION_INNER_ROUNDS = 5
+#: cloudsc_monolith makes progress until inner round 4 (counted from 0), and round 5 confirms it.
+FUSION_INNER_ROUNDS = 6
 FUSION_OUTER_ROUNDS = 4
 
 
