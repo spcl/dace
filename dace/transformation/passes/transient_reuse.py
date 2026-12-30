@@ -23,6 +23,7 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.utils import data_in_edges, is_parallel
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.interstate import loop_to_map
 
 #: Lifetimes a buffer may have to take part; Global and External ones belong to the program or the caller.
 REUSABLE_LIFETIMES = (
@@ -533,6 +534,8 @@ class BufferSharing:
         order = self.order(state)
         desc = self.sdfg.arrays[name]
         full = subsets.Range.from_array(desc)
+        if len(accessed) == 1 and order.scope[accessed[0]] is not None and self.private_fill(state, accessed[0], full):
+            return False, True, True, False
         written, killers, read = [], [], []
         for node in accessed:
             into = data_in_edges(state, node)
@@ -645,43 +648,37 @@ class BufferSharing:
         return self.orders[state]
 
     def full_write(self, state: SDFGState, edge, full: subsets.Range) -> bool:
-        """Whether ``edge``, into an access node, stores every element of ``full``: the propagated memlet alone says
-        which elements may be written."""
-        if edge.data.is_empty() or edge.data.wcr is not None or edge.data.dynamic:
+        """Whether ``edge``, into an access node, certainly stores every element of ``full``: the propagated memlet
+        alone says which elements may be written."""
+        if edge.data.is_empty() or edge.data.wcr is not None:
             return False
-        for leaf in state.memlet_tree(edge).root().leaves():
-            if leaf.data.dynamic or leaf.data.wcr is not None or isinstance(leaf.src, nodes.NestedSDFG):
-                return False
-            if isinstance(leaf.src, nodes.LibraryNode) and leaf.src.folds_onto_output():
-                return False
-            if not self.one_to_one(state, leaf):
-                return False
-        written = edge.data.get_dst_subset(edge, state)
-        return written is not None and written.covers_precise(full, self.facts)
+        stored = loop_to_map.stored_in_edge(state, edge, self.facts, lambda _: False)
+        return any(box.covers_precise(full, self.facts) for box in stored)
 
-    def one_to_one(self, state: SDFGState, leaf) -> bool:
-        """Whether the map parameters around ``leaf`` index its subset by unit steps, each in one axis alone."""
-        subset = leaf.data.get_dst_subset(leaf, state)
-        if not isinstance(subset, subsets.Range):
-            return False
-        params: OrderedSet = OrderedSet()
-        entry = self.order(state).scope[self.order(state).entry_of.get(leaf.src, leaf.src)]
-        while entry is not None:
-            params.update(entry.map.params if isinstance(entry, nodes.MapEntry) else ())
-            entry = self.order(state).scope[entry]
-        seen: OrderedSet = OrderedSet()
-        for begin, end, _ in subset.ranges:
-            names = OrderedSet()
-            for bound in (begin, end):
-                bound = bound.expr if isinstance(bound, symbolic.SymExpr) else bound
-                found = [s for s in sympy.sympify(bound).free_symbols if s.name in params]
-                if len(found) > 1 or (found and abs(sympy.diff(bound, found[0])) != 1):
-                    return False
-                names.update(s.name for s in found)
-            if len(names) > 1 or names & seen:
+    def private_fill(self, state: SDFGState, node: nodes.AccessNode, full: subsets.Range) -> bool:
+        """Whether each iteration of the maps around ``node`` reads only what it stored itself, and all of them together
+        store every element of ``full``."""
+        boxes = []
+        for edge in state.in_edges(node):
+            if edge.data.wcr is not None:
                 return False
-            seen |= names
-        return True
+            boxes.extend(loop_to_map.stored_in_edge(state, edge, self.facts, lambda _: False))
+        for edge in state.out_edges(node):
+            if edge.data.is_empty():
+                continue
+            read = edge.data.get_src_subset(edge, state)
+            if read is None or not any(box.covers_precise(read, self.facts) for box in boxes):
+                return False
+        entry = state.entry_node(node)
+        while entry is not None:
+            for param, bounds in zip(entry.map.params, entry.map.range.ranges):
+                boxes = [
+                    swept
+                    for box in boxes
+                    if (swept := loop_to_map.certain_sweep(box, param, bounds, self.facts)) is not None
+                ]
+            entry = state.entry_node(entry)
+        return any(box.covers_precise(full, self.facts) for box in boxes)
 
     def joined_rep(self, group: Group, name: str) -> str | None:
         """The buffer ``group`` shares once ``name`` joins it, or None if ``name`` cannot join."""
