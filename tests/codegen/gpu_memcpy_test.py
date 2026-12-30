@@ -266,11 +266,6 @@ def test_pseudo_1d_copy_test(c_order: bool):
 
 @pytest.mark.gpu
 def test_gpu_shared_to_global_1D():
-    """Shared -> Global copy inside a GPU kernel. Currently emits a
-    generic per-thread ``dace::CopyND<...>::Copy`` template (each thread
-    redundantly writes the same destination -- correct, slower than the old
-    ``SharedToGlobal1D`` block-cooperative template). Lifting Shared
-    copies to ``SharedMemoryCollective`` is gated on a codegen-scope fix."""
     M = 32
     N = dace.symbol("N")
 
@@ -296,8 +291,7 @@ def test_gpu_shared_to_global_1D():
     assert cp.allclose(ref, B)
 
     code = sdfg.generate_code()[1].clean_code  # Get GPU code (second file)
-    # A Shared->Global copy: ``dace::CopyND<...>::Copy`` (new GPU codegen) or ``dace::SharedToGlobal1D<...>::Copy`` (legacy)
-    assert re.search(r"dace::(CopyND<.+>::.+|SharedToGlobal1D<.+>)::Copy", code) is not None
+    assert re.search("dace::SharedToGlobal1D<.+>::Copy", code) is not None
 
 
 @pytest.mark.gpu

@@ -340,6 +340,7 @@ def split(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[Control
     if len(parts) == 1 and isinstance(parts[0], nodes.NestedSDFG):
         # Fission splits a nested SDFG at its states
         matched["nested_sdfg"] = parts[0]
+        whole = copy.deepcopy(parts[0].sdfg)
         separate_device_maps(parts[0].sdfg)
     # Fission cannot order its parts by an edge without data
     scopes = [(state, kernel)] if len(matched) == 1 else [(part, None) for part in parts[0].sdfg.states()]
@@ -361,6 +362,10 @@ def split(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[Control
             f"The device maps nested in {kernel.map.label} depend on each other across iterations and the "
             "kernel cannot be split; they stay nested, which only the old GPU code generator supports"
         )
+        if len(matched) == 2:  # The old generator orders the maps of one state
+            parts[0].sdfg = whole
+            whole.parent_nsdfg_node, whole.parent, whole.parent_sdfg = parts[0], state, state.sdfg
+            state.sdfg.reset_cfg_list()
         return False
     # What the new kernels hand on is no longer in a kernel. A scalar that they only read travels as an argument.
     for node, parent in state.all_nodes_recursive():

@@ -87,10 +87,12 @@ def test_maps_depending_across_iterations_become_consecutive_kernels(nested: boo
     assert "this_grid().sync();" not in code
 
 
+# Reproducer (never remove): the maps of a nested SDFG lost their grid barrier when fission refused the kernel (#2259)
 @pytest.mark.old_gpu_codegen_only  # The new generator refuses such a kernel
-def test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier():
+@pytest.mark.parametrize("nested", [False, True])
+def test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier(nested: bool):
     """If fission refuses the kernel, its maps stay nested and a cooperative launch syncs the grid between them."""
-    sdfg = _kernel_with_consecutive_maps(False, read=f"T[i, {N} - 1 - j]")
+    sdfg = _kernel_with_consecutive_maps(nested, read=f"T[i, {N} - 1 - j]")
     with mock.patch.object(MapFission, "apply_to", autospec=True, side_effect=ValueError("refused")):
         with pytest.warns(UserWarning, match="cannot be split"):
             code = _cuda_code(sdfg)
@@ -104,4 +106,5 @@ if __name__ == "__main__":
     test_maps_sharing_their_iterations_become_one_kernel(True)
     test_maps_depending_across_iterations_become_consecutive_kernels(False)
     test_maps_depending_across_iterations_become_consecutive_kernels(True)
-    test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier()
+    test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier(False)
+    test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier(True)
