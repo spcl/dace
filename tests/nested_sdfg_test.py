@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import os
 import tempfile
+from unittest.mock import patch
 
 import numpy as np
 
@@ -9,7 +10,7 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFG, dealias
 
 
-def test_integrate_without_connector_views_preserves_internal_graph() -> None:
+def test_integrate_without_connector_views_skips_view_scans() -> None:
     outer = SDFG("outer_without_views")
     outer_state = outer.add_state()
 
@@ -22,8 +23,14 @@ def test_integrate_without_connector_views_preserves_internal_graph() -> None:
 
     graph_before_integration = inner.hash_sdfg()
 
-    dealias.integrate_nested_sdfg(inner)
+    with (
+        patch.object(dealias, "names_in_subtree", wraps=dealias.names_in_subtree) as collect_names,
+        patch.object(inner_state, "data_nodes", wraps=inner_state.data_nodes) as collect_access_nodes,
+    ):
+        dealias.integrate_nested_sdfg(inner)
 
+    collect_names.assert_not_called()
+    collect_access_nodes.assert_not_called()
     outer.validate()
     assert inner.hash_sdfg() == graph_before_integration
 
@@ -260,7 +267,7 @@ def test_symbol_mapping_folded_in_memory_and_external():
 
 
 if __name__ == "__main__":
-    test_integrate_without_connector_views_preserves_internal_graph()
+    test_integrate_without_connector_views_skips_view_scans()
     test()
     test_external_nsdfg()
     test_symbol_mapping_folded_in_memory_and_external()
