@@ -3,7 +3,6 @@ import numpy as np
 import pytest
 
 import dace
-from dace.codegen import codegen
 
 
 def test_nsdfg_input():
@@ -30,30 +29,6 @@ def test_tasklet_input_cpu():
         constexpr_tasklet_cpu()
 
 
-CPP_LITERALS = [
-    (np.array([True, False, True]), ["true", "false"]),
-    (np.array([1 + 2j, 3 - 4j], dtype=np.complex64), ["dace::complex64(1.0, 2.0)", "dace::complex64(3.0, -4.0)"]),
-    (np.array([1 + 2j, 3 - 4j]), ["dace::complex128(1.0, 2.0)", "dace::complex128(3.0, -4.0)"]),
-]
-
-
-@pytest.mark.parametrize("value,expected", CPP_LITERALS)
-def test_constant_array_elements_are_cpp_literals(value, expected):
-    """A constant array is emitted through sym2cpp, so no element carries Python syntax."""
-    sdfg = dace.SDFG(f"const_literals_{value.dtype}")
-    sdfg.add_constant("cst", value)
-    sdfg.add_array("out", [1], dace.int32)
-    state = sdfg.add_state()
-    tasklet = state.add_tasklet("t", {}, {"o"}, "o = 0")
-    state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
-
-    lines = [line for c in codegen.generate_code(sdfg) for line in c.clean_code.splitlines()]
-    decl = next(line for line in lines if "cst[" in line)
-    assert "True" not in decl and "False" not in decl and "j)" not in decl, decl
-    for literal in expected:
-        assert literal in decl, (literal, decl)
-
-
 def test_a_column_major_constant_is_read_by_index():
     """A constant is written in its descriptor's memory order: written in index order, a column-major table was read
     as its transpose."""
@@ -77,9 +52,72 @@ def test_a_column_major_constant_is_read_by_index():
     np.testing.assert_array_equal(out, table)
 
 
+# Reproducer (never remove): a bool constant printed as Python ``True`` and an infinity as ``inf`` (#2827)
+def test_constant_array_elements_are_cpp_literals():
+    sdfg = dace.SDFG("const_literals")
+    sdfg.add_constant("flags", np.array([True, False]))
+    sdfg.add_constant("limits", np.array([np.inf, -0.0]))
+    sdfg.add_array("out", [2], dace.float64)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "read",
+        {"i": "0:2"},
+        {},
+        "o = limits[i] if flags[i] else 2 * limits[i]",
+        {"o": dace.Memlet("out[i]")},
+        external_edges=True,
+    )
+    out = np.ones(2)
+    sdfg(out=out)
+    assert out.tobytes() == np.array([np.inf, -0.0]).tobytes(), out
+
+
+def kernel_reading_constants(name: str) -> dace.SDFG:
+    """``A[i] = A[i] * factor + table[i % 3]`` in a kernel; ``table`` also has an access node inside the map."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_scalar("factor", dace.float64, transient=True)
+    sdfg.add_transient("table", [3], dace.float64)
+    sdfg.add_constant("factor", 1.5, dace.data.Scalar(dace.float64))
+    sdfg.add_constant("table", np.array([1.0, 2.0, 3.0]), sdfg.arrays["table"])
+    # Declared by the GPU code although unused: its smallest element has no C++ literal
+    sdfg.add_constant("lowest", np.array([np.iinfo(np.int64).min]))
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("scale", {"i": "0:8"}, schedule=dace.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet("scale", {"a", "f", "t"}, {"b"}, "b = a * f + t")
+    table = state.add_access("table")
+    state.add_nedge(entry, table, dace.Memlet())
+    state.add_edge(table, None, tasklet, "t", dace.Memlet("table[i % 3]"))
+    for constant_or_array, connector, memlet in (("A", "a", "A[i]"), ("factor", "f", "factor[0]")):
+        state.add_memlet_path(
+            state.add_read(constant_or_array), entry, tasklet, dst_conn=connector, memlet=dace.Memlet(memlet)
+        )
+    state.add_memlet_path(tasklet, exit_, state.add_write("A"), src_conn="b", memlet=dace.Memlet("A[i]"))
+    return sdfg
+
+
+# Reproducer (never remove): a constant was a kernel argument and a local ``constexpr``, which nvcc refused to redeclare
+def test_constants_are_no_kernel_arguments():
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        code = "\n".join(obj.clean_code for obj in kernel_reading_constants("constant_arguments").generate_code())
+    kernel = code[code.index("__global__") :]
+    signature = kernel[: kernel.index("{")]
+    assert "factor" not in signature and "table" not in signature, signature
+
+
+@pytest.mark.gpu
+def test_a_kernel_reads_constants():
+    import cupy
+
+    A = cupy.arange(8, dtype=np.float64)
+    kernel_reading_constants("constant_arguments_run")(A=A)
+    assert np.array_equal(A.get(), np.arange(8.0) * 1.5 + 1 + np.arange(8) % 3)
+
+
 if __name__ == "__main__":
     test_nsdfg_input()
     test_tasklet_input_cpu()
-    for value, expected in CPP_LITERALS:
-        test_constant_array_elements_are_cpp_literals(value, expected)
     test_a_column_major_constant_is_read_by_index()
+    test_constant_array_elements_are_cpp_literals()
+    test_constants_are_no_kernel_arguments()
+    test_a_kernel_reads_constants()

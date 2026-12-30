@@ -2183,8 +2183,8 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         grid_dims, block_dims, tbmap, _ = self.get_kernel_dimensions(dfg_scope)
         is_persistent = dfg_scope.source_nodes()[0].map.schedule == dtypes.ScheduleType.GPU_Persistent
 
-        # Get parameters of subgraph; constants are declared inside the kernel
-        kernel_args = {name: desc for name, desc in self._arglists[scope_entry].items() if name not in sdfg.constants}
+        # Get parameters of subgraph
+        kernel_args = self._arglists[scope_entry]
 
         # Handle dynamic map inputs
         for e in dace.sdfg.dynamic_map_inputs(state, scope_entry):
@@ -2209,6 +2209,9 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 if (nsdfg, node.data) in visited:
                     continue
                 visited.add((nsdfg, node.data))
+                # Constants are declared inside the kernel and are allocated nowhere
+                if node.data in nsdfg.constants_prop:
+                    continue
                 if desc.transient and self._frame.where_allocated[(nsdfg, node.root_data)] is not nsdfg:
                     outer_name = self.ptr(node.data, desc, nsdfg)
 

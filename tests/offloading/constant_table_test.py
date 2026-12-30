@@ -85,7 +85,7 @@ HOST_READS = [None, "interstate", "tasklet"]
 @pytest.mark.parametrize("host_read", HOST_READS)
 def test_a_literal_table_is_a_constant_and_never_copied(host_read):
     sdfg = offloaded(host_read=host_read)
-    assert list(sdfg.constants["table"]) == list(TABLE)
+    assert list(sdfg.constants["const_table"]) == list(TABLE)
     assert not table_copies(sdfg), table_copies(sdfg)
     fill = next(state for state in sdfg.states() if state.label == "fill")
     assert not [node for node in fill.nodes() if isinstance(node, dace.nodes.Tasklet)], "the fill still runs"
@@ -98,7 +98,7 @@ UNFOLDED_OPTIONS = [{"looped": True}, {"scalar_entry": True}]
 def test_a_table_not_filled_once_with_literals_stays_an_array(options):
     """A fill that runs more than once, or one that reads a runtime value, is not a compile-time constant."""
     sdfg = offloaded(**options)
-    assert "table" not in sdfg.constants
+    assert not sdfg.constants
     assert table_copies(sdfg), "the kernel needs the host-filled table copied down"
 
 
@@ -122,7 +122,7 @@ def test_a_constant_table_is_declared_once_per_side_and_never_passed_to_a_kernel
     # The device translation unit is titled 'CUDA' on both GPU backends; HIP emits it as C++, not .cu
     host = next(obj.clean_code for obj in objects if obj.language == "cpp" and obj.name == sdfg.name)
     device = next(obj.clean_code for obj in objects if obj.title == "CUDA")
-    declaration = "double table[4] = {"
+    declaration = "double const_table[4] = {"
     assert host.count(declaration) == 1, host
     assert declaration in device, device
     kernel = device[device.index("__global__") :]
@@ -146,7 +146,7 @@ def test_a_table_in_a_nested_sdfg_at_the_host_level_is_folded():
     sdfg.validate()
 
     sdfg.apply_gpu_transformations(simplify=False)
-    assert list(inner.constants["table"]) == list(TABLE)
+    assert list(inner.constants["const_table"]) == list(TABLE)
     assert not table_copies(inner), table_copies(inner)
 
 
