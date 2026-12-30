@@ -13,15 +13,13 @@ import ast
 import keyword
 import warnings
 
+from dace import Memlet, dtypes, subsets, symbolic
 from dace import data as dt
-from dace import dtypes, subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import is_in_scope
 from dace.sdfg.sdfg import SDFG, memoize_facts
-from dace.sdfg.state import SDFGState, SymbolResolver
+from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.pass_pipeline import Modifies
 from dace.transformation.passes.gpu_shared_memory import is_shared_container
@@ -156,20 +154,16 @@ class InlineTaskletConnectors(ppl.Pass):
         """
         in_acc: dict[str, tuple[str, list[str]]] = {}
         out_acc: dict[str, tuple[str, list[str]]] = {}
-        in_subset: dict[str, subsets.Subset] = {}
-        out_subset: dict[str, subsets.Subset] = {}
         for edge in state.in_edges(node):
             info = self.connector_access(osdfg, state, node, edge, is_output=False)
             if info is not None:
                 conn, data, indices = info
                 in_acc[conn] = (data, indices)
-                in_subset[conn] = edge.data.subset
         for edge in state.out_edges(node):
             info = self.connector_access(osdfg, state, node, edge, is_output=True)
             if info is not None:
                 conn, data, indices = info
                 out_acc[conn] = (data, indices)
-                out_subset[conn] = edge.data.subset
 
         # An inout connector is inlined only if both sides are inlinable and access the same element
         inout = set(node.in_connectors) & set(node.out_connectors)
@@ -191,24 +185,18 @@ class InlineTaskletConnectors(ppl.Pass):
         # A local of the body hides a container of the same name
         stored = {n.id for stmt in node.code.code for n in ast.walk(stmt) if isinstance(n, ast.Name) and is_store(n)}
         accesses = {name: access for name, access in accesses.items() if access[0] not in stored}
-        for name in reads_after_writes_through_views(state, node, [name for name in accesses if name in in_acc]):
-            del accesses[name]
 
-        candidates = [name for name in in_acc if name not in inout and name in accesses]
-        # Only an input sharing its container with another output can alias: the facts of the scope (a derivation per
-        # state) are needed for no other tasklet
-        written = {out_acc[other][0] for other in out_acc}
-        if any(in_acc[name][0] in written for name in candidates):
-            for name in reads_after_aliased_writes(
-                node,
-                candidates,
-                in_acc,
-                out_acc,
-                in_subset,
-                out_subset,
-                (resolver if resolver is not None else SymbolResolver()).facts_at(state, node),
-            ):
-                del accesses[name]
+        # An input that is read after an aliased element was stored keeps the copy made before the body
+        writes = {e.src_conn: e.data for e in state.out_edges(node) if e.src_conn and not e.data.is_empty()}
+        for edge in state.in_edges(node):
+            conn = edge.dst_conn
+            if conn not in accesses or conn in inout or not reads_after_write(node.code.code, conn, set(writes)):
+                continue
+            # The facts of the scope are derived only where an order matters
+            facts = (resolver if resolver is not None else SymbolResolver()).facts_at(state, node)
+            aliased = {name for name, memlet in writes.items() if may_overlap(osdfg, edge.data, memlet, facts)}
+            if reads_after_write(node.code.code, conn, aliased):
+                del accesses[conn]
         partial = partly_inlined_updates(state, node, set(accesses))
         return {name: access for name, access in accesses.items() if access[0] not in partial}
 
@@ -243,28 +231,14 @@ def is_store(name: ast.Name) -> bool:
     return isinstance(name.ctx, ast.Store)
 
 
-def share_memory_through_view(state: SDFGState, read: MultiConnectorEdge, write: MultiConnectorEdge) -> bool:
-    """Whether an input and an output edge of a tasklet access one container under two names. Only views do that."""
-    if read.data.data == write.data.data:
-        return False
-    ends = (state.memlet_path(read)[0].src, state.memlet_path(write)[-1].dst)
-    if not all(isinstance(end, nodes.AccessNode) for end in ends):
-        return False
-    if not any(isinstance(end.desc(state.sdfg), dt.View) for end in ends):
-        return False
-    viewed = [sdutil.get_last_view_node(state, end) for end in ends]
-    return None in viewed or viewed[0].data == viewed[1].data
-
-
-def reads_after_writes_through_views(state: SDFGState, node: nodes.Tasklet, inputs: list[str]) -> list[str]:
-    """The ``inputs`` that ``node`` may read after it stored to the same container under another name."""
-    late = []
-    for read in state.in_edges(node):
-        if read.dst_conn in inputs:
-            writers = [w.src_conn for w in state.out_edges(node) if share_memory_through_view(state, read, w)]
-            if writers and reads_after_write(node.code.code, read.dst_conn, writers):
-                late.append(read.dst_conn)
-    return late
+def may_overlap(sdfg: SDFG, first: Memlet, second: Memlet, facts: symbolic.Facts = symbolic.Facts.none()) -> bool:
+    """Whether two memlets may name the same memory where ``facts`` hold."""
+    if first.data == second.data:
+        if None in (first.subset, second.subset):
+            return True
+        return subsets.intersects(first.subset, second.subset, facts) is not symbolic.Truth.FALSE
+    descs = [sdfg.arrays[memlet.data] for memlet in (first, second)]
+    return any(isinstance(desc, (dt.View, dt.Reference)) for desc in descs) or all(desc.may_alias for desc in descs)
 
 
 def partly_inlined_updates(state, node: nodes.Tasklet, inlined: set[str]) -> set[str]:
@@ -307,43 +281,7 @@ def rebound_names(tree: ast.AST) -> set[str]:
     return names
 
 
-def aliased_writers(
-    name: str,
-    in_acc: dict[str, tuple[str, list[str]]],
-    out_acc: dict[str, tuple[str, list[str]]],
-    in_subset: dict[str, subsets.Subset],
-    out_subset: dict[str, subsets.Subset],
-    facts: symbolic.Facts,
-) -> list[str]:
-    """The outputs other than input ``name`` that write an element of its container it may read."""
-    return [
-        other
-        for other in out_acc
-        if other != name
-        and out_acc[other][0] == in_acc[name][0]
-        and subsets.intersects(in_subset[name], out_subset[other], facts) is not symbolic.Truth.FALSE
-    ]
-
-
-def reads_after_aliased_writes(
-    node: nodes.Tasklet,
-    candidates: list[str],
-    in_acc: dict[str, tuple[str, list[str]]],
-    out_acc: dict[str, tuple[str, list[str]]],
-    in_subset: dict[str, subsets.Subset],
-    out_subset: dict[str, subsets.Subset],
-    facts: symbolic.Facts,
-) -> list[str]:
-    """The ``candidates`` inputs a statement of ``node`` may read after an output writing an aliased element."""
-    aliased = {name: aliased_writers(name, in_acc, out_acc, in_subset, out_subset, facts) for name in candidates}
-    aliased = {name: writers for name, writers in aliased.items() if writers}
-    if not aliased:
-        return []
-    body = ast.parse(node.code.as_string).body
-    return [name for name, writers in aliased.items() if reads_after_write(body, name, writers)]
-
-
-def reads_after_write(body: list[ast.stmt], read: str, writers: list[str]) -> bool:
+def reads_after_write(body: list[ast.stmt], read: str, writers: set[str]) -> bool:
     """True when a statement of ``body`` may read ``read`` after one of ``writers`` was stored."""
     written = False
     for stmt in body:

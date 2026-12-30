@@ -60,7 +60,7 @@ from dace.transformation.passes.analysis.loop_analysis import counter_used_outsi
 from dace.transformation.passes.analysis.scatter_reductions import one_element
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import MAP_DIMENSIONS, PARALLEL
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import NESTED_REASON
-from dace.transformation.passes.inline_tasklet_connectors import share_memory_through_view
+from dace.transformation.passes.inline_tasklet_connectors import may_overlap
 from dace.transformation.passes.mark_simd_maps import lanes_fold_apart
 from dace.utils import find_new_name
 
@@ -1134,7 +1134,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             for write in state_dfg.out_edges(node):
                 if read.data.is_empty() or write.data.is_empty():
                     continue
-                if read.data.data != write.data.data and not share_memory_through_view(state_dfg, read, write):
+                if read.data.data != write.data.data and not may_overlap(state_dfg.sdfg, read.data, write.data):
                     continue
                 reads = [index for index, names in enumerate(statements) if read.dst_conn in names]
                 stores = [index for index, names in enumerate(statements) if write.src_conn in names]

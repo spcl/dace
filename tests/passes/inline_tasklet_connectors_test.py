@@ -381,6 +381,22 @@ def test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(language, th
     assert (x[0], y[0]) == (4.0, 6.0)
 
 
+@pytest.mark.parametrize("may_alias", [False, True])
+def test_a_read_after_a_store_to_an_array_that_may_alias_keeps_its_copy(may_alias):
+    sdfg = dace.SDFG("stored_then_read_alias")
+    for name in ("X", "O"):
+        sdfg.add_array(name, [8], dace.float64, may_alias=may_alias)
+    sdfg.add_array("Y", [8], dace.float64)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("body", {"x"}, {"o", "y"}, "o = x + 1\ny = x * 2")
+    state.add_edge(state.add_read("X"), None, tasklet, "x", dace.Memlet("X[0]"))
+    state.add_edge(tasklet, "o", state.add_write("O"), None, dace.Memlet("O[0]"))
+    state.add_edge(tasklet, "y", state.add_write("Y"), None, dace.Memlet("Y[0]"))
+    sdfg.validate()
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert ("X[0]" in tasklet.code.as_string) == (not may_alias), tasklet.code.as_string
+
+
 # Reproducer (never remove): a tasklet local named like the container it reads did not compile (4386076e5f)
 def test_a_local_named_like_the_container_keeps_the_copy():
     sdfg = dace.SDFG("local_named_like_container")
@@ -420,5 +436,7 @@ if __name__ == "__main__":
     for through_view in (False, True):
         test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(dace.Language.Python, through_view)
         test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(dace.Language.CPP, through_view)
+    test_a_read_after_a_store_to_an_array_that_may_alias_keeps_its_copy(False)
+    test_a_read_after_a_store_to_an_array_that_may_alias_keeps_its_copy(True)
     test_a_local_named_like_the_container_keeps_the_copy()
     print("ok")
