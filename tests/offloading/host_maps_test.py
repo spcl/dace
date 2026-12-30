@@ -12,6 +12,7 @@ from shared_graphs import map_guids
 
 import dace
 from dace.sdfg import nodes
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToAccelerator
@@ -180,6 +181,91 @@ def test_a_host_map_between_kernels_uses_host_memory(option):
         assert (node.map.schedule == dace.ScheduleType.GPU_Device) != kept, node
         for edge in (*state.in_edges(node), *state.out_edges(state.exit_node(node))):
             assert (state.sdfg.arrays[edge.data.data].storage == dace.StorageType.GPU_Global) != kept, edge.data
+
+
+def body_beside_a_kernel(host_code: str) -> tuple[dace.SDFG, list[str]]:
+    """A kernel writes ``A``. In the same state a nested SDFG copies ``A`` to ``C``, in a callback or in a map. Returns the
+    GUID of that map too."""
+    body = dace.SDFG("body")
+    for name in "AC":
+        body.add_array(name, [8], dace.float64)
+    work = body.add_state()
+    if host_code == "callback":
+        body.add_symbol("host_only", dace.dtypes.callback(dace.float64, dace.float64))
+        task = work.add_tasklet("host", ["x"], ["y"], "y = host_only(x)")
+        work.add_edge(work.add_read("A"), None, task, "x", dace.Memlet("A[0]"))
+        work.add_edge(task, "y", work.add_write("C"), None, dace.Memlet("C[0]"))
+    else:
+        ends = {"x": dace.Memlet("A[i]")}, "y = x", {"y": dace.Memlet("C[i]")}
+        work.add_mapped_tasklet("host", {"i": "0:8"}, *ends, external_edges=True)
+    sdfg = dace.SDFG("body_beside_a_kernel")
+    for name in "AC":
+        sdfg.add_array(name, [8], dace.float64)
+    sdfg.add_view("V", [8], dace.float64)
+    symbols = {}
+    if host_code == "callback":
+        sdfg.add_symbol("host_only", dace.dtypes.callback(dace.float64, dace.float64))
+        symbols["host_only"] = "host_only"
+    state = sdfg.add_state()
+    written = state.add_access("A")
+    ends = {}, "o = 1.0", {"o": dace.Memlet("A[i]")}
+    state.add_mapped_tasklet("kernel", {"i": "0:8"}, *ends, output_nodes={"A": written}, external_edges=True)
+    call = state.add_nested_sdfg(body, {"A"}, {"C"}, symbols)
+    state.add_edge(written, None, call, "A", dace.Memlet("A[0:8]"))
+    state.add_edge(call, "C", state.add_write("C"), None, dace.Memlet("C[0:8]"))
+    sdfg.validate()
+    return sdfg, map_guids(sdfg, "host_map")
+
+
+# Reproducer (never remove): a nested SDFG with a callback or a host map was wrapped in a kernel (#2553)
+@pytest.mark.parametrize("option", ["callback", "host_maps", "host_data"])
+def test_host_code_in_a_nested_sdfg_beside_a_kernel_stays_on_the_host(option):
+    sdfg, guids = body_beside_a_kernel("callback" if option == "callback" else "map")
+    options = {"callback": {}, "host_maps": {"host_maps": guids}, "host_data": {"host_data": ["C"]}}[option]
+    sdfg.apply_gpu_transformations(simplify=False, **options)
+    ((task, state),) = [
+        (n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet) and n.label == "host"
+    ]
+    assert not is_devicelevel_gpu(state.sdfg, state, task)
+
+
+# Reproducer (never remove): host_data was ignored for scalars and behind a view in front of a nested SDFG (#2553)
+def test_host_data_holds_for_scalars_and_behind_views():
+    sdfg = dace.SDFG("sum_into_a_scalar")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    add = {"o": dace.Memlet("s[0]", wcr="lambda a, b: a + b")}
+    sdfg.add_state().add_mapped_tasklet(
+        "sum", {"i": "0:8"}, {"a": dace.Memlet("A[i]")}, "o = a", add, external_edges=True
+    )
+    sdfg.apply_gpu_transformations(simplify=False, host_data=["s"])
+    assert dace.ScheduleType.GPU_Device not in map_schedules(sdfg).values()
+
+    sdfg, _ = body_beside_a_kernel("map")
+    state = sdfg.start_state
+    (edge,) = [edge for edge in state.edges() if isinstance(edge.dst, nodes.NestedSDFG)]
+    view = state.add_access("V")
+    state.remove_edge(edge)
+    state.add_edge(edge.src, None, view, "views", dace.Memlet("A[0:8]"))
+    state.add_edge(view, None, edge.dst, "A", dace.Memlet("V[0:8]"))
+    sdfg.apply_gpu_transformations(simplify=False, host_data=["A"])
+    assert dace.ScheduleType.GPU_Device not in map_schedules(sdfg).values()
+
+
+def test_a_host_map_ordered_after_a_kernel_without_data_is_refused():
+    sdfg = dace.SDFG("ordered")
+    for name in "AB":
+        sdfg.add_array(name, [8], dace.float64)
+    state = sdfg.add_state()
+    ends = [
+        state.add_mapped_tasklet(
+            f"write_{n}", {"i": "0:8"}, {}, "o = 1.0", {"o": dace.Memlet(f"{n}[i]")}, external_edges=True
+        )
+        for n in "AB"
+    ]
+    state.add_nedge(ends[0][2], ends[1][1], dace.Memlet())
+    with pytest.raises(NotImplementedError, match="cannot be split"):
+        sdfg.apply_gpu_transformations(host_maps=[ends[1][1].guid])
 
 
 def test_unknown_host_maps_and_host_data_are_refused():
@@ -369,6 +455,10 @@ if __name__ == "__main__":
     test_a_small_map_that_is_scheduled_on_the_device_stays_the_kernel()
     test_a_host_map_between_kernels_uses_host_memory("host_maps")
     test_a_host_map_between_kernels_uses_host_memory("host_data")
+    for option in ("callback", "host_maps", "host_data"):
+        test_host_code_in_a_nested_sdfg_beside_a_kernel_stays_on_the_host(option)
+    test_host_data_holds_for_scalars_and_behind_views()
+    test_a_host_map_ordered_after_a_kernel_without_data_is_refused()
     test_unknown_host_maps_and_host_data_are_refused()
     test_a_frontend_callback_is_never_offloaded()
     test_a_map_around_a_callback_becomes_a_loop()

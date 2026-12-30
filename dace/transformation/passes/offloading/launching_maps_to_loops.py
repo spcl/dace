@@ -8,9 +8,10 @@ from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import dtypes, properties, symbolic
-from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import SDFG, nodes
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapExpansion, MapToForLoop
+from dace.transformation.helpers import get_internal_scopes
 from dace.transformation.interstate import InlineMultistateSDFG
 
 
@@ -74,16 +75,19 @@ class LaunchingMapsToLoops(ppl.Pass):
             for entry in state.scope_children()[None]:
                 if not isinstance(entry, nodes.MapEntry):
                     continue
-                inside: list[tuple[nodes.Node, SDFGState]] = []
-                for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes():
-                    inside.append((node, state))
-                    if isinstance(node, nodes.NestedSDFG):
-                        inside += node.sdfg.all_nodes_recursive()
+                body = state.scope_subgraph(entry, include_entry=False, include_exit=False)
                 if any(
-                    helpers.is_callback_tasklet(n, callbacks) or helpers.is_device_wide_libnode(n) for n, _ in inside
+                    helpers.holds(
+                        node, lambda n: helpers.is_callback_tasklet(n, callbacks) or helpers.is_device_wide_libnode(n)
+                    )
+                    for node in body.nodes()
                 ):
                     return entry
-                maps = [(n, s.sdfg) for n, s in inside if isinstance(n, nodes.MapEntry) and n.guid not in host_maps]
+                maps = [
+                    (inner, parent.sdfg)
+                    for parent, inner in get_internal_scopes(state, entry)
+                    if isinstance(inner, nodes.MapEntry) and inner.guid not in host_maps
+                ]
                 if maps and entry.guid in host_maps:
                     return entry
                 if (

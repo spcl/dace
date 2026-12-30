@@ -23,9 +23,10 @@ def device_written_scalars_to_arrays(sdfg: SDFG) -> bool:
         name for name in helpers.data_written_by_device_code(sdfg) if isinstance(sdfg.arrays[name], data.Scalar)
     )
     if names:
+        opaque = [name for name in names if isinstance(sdfg.arrays[name].dtype, dtypes.opaque)]
+        if opaque:
+            raise NotImplementedError(f"kernels cannot write the opaque scalars {opaque}")
         ConvertScalarsToLengthOneArrays(recursive=False, preserve_abi=True, filter=names).apply_pass(sdfg, {})
-        for name in names:
-            sdfg.arrays[name].lifetime = dtypes.AllocationLifetime.SDFG
     return bool(names)
 
 

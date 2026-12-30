@@ -292,6 +292,36 @@ def test_an_array_of_symbolic_size_is_no_constant_table():
     assert FoldConstantTables().apply_pass(sdfg, {}) is None
 
 
+# Reproducer (never remove): a map that skips elements counted as overwriting the array, and they came back as garbage
+# (spcl/dace main and #2553)
+@pytest.mark.parametrize(
+    ("index", "size", "copied"),
+    [
+        ("2*i + 3*j", 16, True),
+        ("2*i", 7, True),
+        ("4*i + j", 16, True),
+        ("i, j", (4, 4), False),
+        ("j, 3 - i", (4, 4), False),
+    ],
+)
+def test_an_array_is_copied_unless_a_map_writes_each_element(index, size, copied):
+    sdfg = dace.SDFG("overwritten")
+    sdfg.add_array("A", size if isinstance(size, tuple) else [size], dace.float64)
+    write = {"o": Memlet(f"A[{index}]")}
+    sdfg.add_state().add_mapped_tasklet("kernel", {"i": "0:4", "j": "0:4"}, {}, "o = 1.0", write, external_edges=True)
+    assert (("A", "gpu_A") in offload(sdfg)) == copied
+
+
+def test_an_opaque_scalar_that_a_kernel_writes_is_refused():
+    sdfg = dace.SDFG("opaque")
+    sdfg.add_scalar("handle", dtypes.opaque("handle_t"), transient=True)
+    sdfg.add_state().add_mapped_tasklet(
+        "kernel", {"i": "0:4"}, {}, "o = 0", {"o": Memlet("handle[0]")}, external_edges=True
+    )
+    with pytest.raises(NotImplementedError, match="handle"):
+        offload(sdfg)
+
+
 if __name__ == "__main__":
     test_an_argument_named_as_a_twin_is_left_alone()
     test_a_return_keeps_a_length_one_result()
@@ -309,3 +339,7 @@ if __name__ == "__main__":
     test_a_reference_to_what_a_kernel_writes_is_refused()
     test_host_tasklets_on_both_sides_of_device_work_stay_apart()
     test_an_array_of_symbolic_size_is_no_constant_table()
+    for case in (("2*i + 3*j", 16, True), ("2*i", 7, True), ("4*i + j", 16, True), ("i, j", (4, 4), False)):
+        test_an_array_is_copied_unless_a_map_writes_each_element(*case)
+    test_an_array_is_copied_unless_a_map_writes_each_element("j, 3 - i", (4, 4), False)
+    test_an_opaque_scalar_that_a_kernel_writes_is_refused()

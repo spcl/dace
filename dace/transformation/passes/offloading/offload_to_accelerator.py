@@ -96,36 +96,38 @@ class OffloadToAccelerator(ppl.Pass):
         isolate_host_nodes(sdfg, host_nodes)
         for state in sdfg.states():
             for node in helpers.host_level_nested_sdfgs(state):
+                names = with_views(state, host_data)
                 bound = OrderedSet(
                     edge.dst_conn if edge.dst is node else edge.src_conn
                     for edge in state.all_edges(node)
-                    if edge.data.data in host_data
+                    if edge.data.data in names
                 )
                 self.schedule_level(node.sdfg, bound, callbacks)
 
     def nodes_kept_on_host(
         self, sdfg: SDFG, host_data: OrderedSet[str], callbacks: OrderedSet[str]
     ) -> OrderedSet[nodes.Node]:
-        """The nodes outside every map of ``sdfg`` that no kernel may hold: callbacks, the maps of ``host_maps``, and what
-        accesses ``host_data``."""
+        """The nodes outside every map of ``sdfg`` that no kernel may hold: callbacks, the maps of ``host_maps``, what
+        accesses ``host_data``, and nested SDFGs with one of them."""
         locations = Locations(sdfg)
         kept: OrderedSet[nodes.Node] = OrderedSet()
         for state in sdfg.states():
-            viewed = OrderedSet(
-                sdutil.get_last_view_node(state, node).data
-                for node in state.data_nodes()
-                if node.data in host_data and isinstance(node.desc(sdfg), data.View)
-            )
+            names = with_views(state, host_data)
             for node in state.scope_children()[None]:
-                used: OrderedSet[str] = OrderedSet()
+                if not isinstance(node, (nodes.CodeNode, nodes.MapEntry)):
+                    continue
+                used = locations.used_by_node(state, node)
+                edges = state.all_edges(node)
                 if isinstance(node, nodes.MapEntry):
                     used = locations.used_by_map(state, node)
-                elif isinstance(node, (nodes.Tasklet, nodes.LibraryNode)):
-                    used = locations.used_by_node(state, node)
-                if (
-                    used & (host_data | viewed)
-                    or helpers.is_callback_tasklet(node, callbacks)
-                    or (isinstance(node, nodes.MapEntry) and node.guid in self.host_maps)
+                    edges = [*state.in_edges(node), *state.out_edges(state.exit_node(node))]
+                used |= OrderedSet(edge.data.data for edge in edges if not edge.data.is_empty())
+                if used & names or helpers.holds(
+                    node,
+                    lambda n: (
+                        helpers.is_callback_tasklet(n, callbacks)
+                        or (isinstance(n, nodes.MapEntry) and n.guid in self.host_maps)
+                    ),
                 ):
                     kept.add(node)
         return kept
@@ -191,6 +193,17 @@ def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
     return found
 
 
+def with_views(state: SDFGState, names: OrderedSet[str]) -> OrderedSet[str]:
+    """``names``, the views of them in ``state``, and the containers behind those that are views."""
+    found = OrderedSet(names)
+    for node in state.data_nodes():
+        if isinstance(node.desc(state.sdfg), data.View):
+            origin = sdutil.get_last_view_node(state, node)
+            if origin is not None and (node.data in names or origin.data in names):
+                found |= [node.data, origin.data]
+    return found
+
+
 def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
     """Splits each state so that no node of ``host_nodes`` shares it with a map, a library node or a nested SDFG that may
     run on the device. A copy between host and device then fits between them."""
@@ -200,13 +213,15 @@ def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
         top_level = state.scope_children()[None]
         kept = next((node for node in top_level if node in host_nodes), None)
         if kept is None or not any(
-            isinstance(node, (nodes.EntryNode, nodes.LibraryNode, nodes.NestedSDFG)) and node not in host_nodes
+            (isinstance(node, (nodes.EntryNode, nodes.LibraryNode)) and node not in host_nodes)
+            or (isinstance(node, nodes.NestedSDFG) and node is not kept)
             for node in top_level
         ):
             continue
         if isinstance(kept, nodes.MapEntry):
             kept = nest_state_subgraph(sdfg, state, state.scope_subgraph(kept))
-        if not isolate_nested_sdfg(state, kept, test_if_applicable=True):
+        orders = any(not isinstance(edge.src, nodes.AccessNode) for edge in state.in_edges(kept))
+        if orders or not isolate_nested_sdfg(state, kept, test_if_applicable=True):
             raise NotImplementedError(f"State {state} cannot be split around {kept}, which stays on the host")
         before, _, after = isolate_nested_sdfg(state, kept)
         pending += [before, after]

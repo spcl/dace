@@ -11,7 +11,7 @@ from dace.libraries.standard import nodes as stdnodes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import Edge
+from dace.sdfg.graph import Edge, MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.move_array_out_of_kernel import Scope, find_kernel
 
@@ -122,6 +122,8 @@ def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
                 break
             if isinstance(write.src, (nodes.NestedSDFG, nodes.LibraryNode)):
                 break  # its memlet is what it may write, and it may keep old values
+            if isinstance(write.src, nodes.Tasklet) and not writes_without_gaps(state, write, node):
+                break
             volume, size = write.data.volume, write.data.get_dst_subset(write, state).num_elements()
             if volume / size != sympy.floor(volume / size):
                 break
@@ -134,6 +136,32 @@ def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
         else:
             return True
     return False
+
+
+def writes_without_gaps(state: SDFGState, write: MultiConnectorEdge, target: nodes.AccessNode) -> bool:
+    """The maps between ``write`` and ``target`` skip no element: each index follows one parameter at most, in steps no
+    longer than what one iteration writes, and each parameter moves one index at most."""
+    scopes = state.scope_dict()
+    steps: dict[str, symbolic.SymbolicType] = {}
+    scope = scopes[write.src]
+    while scope is not scopes[target]:
+        steps.update({param: step for param, (_, _, step) in zip(scope.map.params, scope.map.range.ndrange())})
+        scope = scopes[scope]
+    moved: list[str] = []
+    written = write.data.get_dst_subset(write, state)
+    for (begin, _, stride), length in zip(written.ndrange(), written.size()):
+        if stride != 1:
+            return False
+        begin = symbolic.pystr_to_symbolic(begin)
+        used = [symbol for symbol in begin.free_symbols if str(symbol) in steps]
+        if len(used) > 1:
+            return False
+        if used:
+            slope = sympy.diff(begin, used[0])
+            if slope.has(used[0]) or (abs(slope * steps[str(used[0])]) <= length) != True:
+                return False
+            moved.append(str(used[0]))
+    return len(set(moved)) == len(moved)
 
 
 def is_array(data_name: str, sdfg: SDFG) -> bool:
