@@ -193,7 +193,7 @@ else
     if [[ -z "${last}" ]]; then
         version="1.0.0"
     else
-        IFS=. read -r major minor patch <<<"${last#extended-v}"
+        IFS=. read -r major minor patch _ <<<"${last#extended-v}"  # 1.2.1.post1 counts as 1.2.1
         if ((bump_minor)); then
             version="${major}.$((minor + 1)).0"
         else
