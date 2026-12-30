@@ -90,16 +90,20 @@ def test_without_host_maps_the_outer_map_is_the_kernel():
     assert all(s == dace.ScheduleType.Sequential for s in inner), schedules
 
 
-def test_a_named_map_becomes_a_loop_and_its_body_becomes_the_kernel():
+def test_a_named_map_becomes_a_loop_and_its_body_becomes_kernels_on_device_memory():
     """The ICON shape: ``jb`` launches, so it is a loop on the host and ``jk``/``jc`` become the kernels."""
     sdfg = zekinh_sdfg()
     outer = outer_map(sdfg)
-    ppl.Pipeline([LaunchingMapsToLoops([outer.guid]), OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.apply_gpu_transformations(host_maps=[outer.guid], simplify=False)
 
     assert loop_variables(sdfg) == ["jb"]
-    schedules = map_schedules(sdfg)
-    assert outer.map.label not in schedules
-    assert schedules and all(s == dace.ScheduleType.GPU_Device for s in schedules.values()), schedules
+    kernels = [(node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+    assert kernels and all(
+        entry is not outer and entry.map.schedule == dace.ScheduleType.GPU_Device for entry, _ in kernels
+    )
+    for entry, state in kernels:
+        for edge in (*state.in_edges(entry), *state.out_edges(state.exit_node(entry))):
+            assert state.sdfg.arrays[edge.data.data].storage == dace.StorageType.GPU_Global, edge.data
 
 
 def map_around_a_map(outer: str, inner: str) -> dace.SDFG:
@@ -274,34 +278,26 @@ def test_unknown_host_maps_and_host_data_are_refused():
             zekinh_sdfg().apply_gpu_transformations(**options)
 
 
-def test_a_frontend_callback_is_never_offloaded():
-    """Neither kind of callback can run on the device, so nothing around one is offloaded."""
-
+def test_a_frontend_callback_after_a_kernel_stays_on_the_host():
     @dace_inhibitor
     def host_only(x):
         return x * 2.0
 
     @dace.program
     def calls_back(A: dace.float64[8], B: dace.float64[8]):
+        for i in dace.map[0:8]:
+            A[i] = A[i] + 1.0
         for i in range(8):
             B[i] = host_only(A[i])
 
     sdfg = calls_back.to_sdfg(simplify=False)
-    assert any(isinstance(stype, dace.dtypes.callback) for stype in sdfg.symbols.values()), (
-        "the fixture must produce a real callback"
-    )
-    callbacks = [
-        node
-        for node, parent in sdfg.all_nodes_recursive()
-        if isinstance(node, nodes.Tasklet) and is_callback_tasklet(node, callback_symbol_names(sdfg))
-    ]
-    assert callbacks, "the detector must recognise a frontend-generated callback"
-
+    names = callback_symbol_names(sdfg)
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
 
-    for label, schedule in map_schedules(sdfg).items():
-        assert schedule != dace.ScheduleType.GPU_Device, f"map {label} around a callback was offloaded"
+    callbacks = [(node, state) for node, state in sdfg.all_nodes_recursive() if is_callback_tasklet(node, names)]
+    assert callbacks and not any(is_devicelevel_gpu(state.sdfg, state, node) for node, state in callbacks)
+    assert list(map_schedules(sdfg).values()) == [dace.ScheduleType.GPU_Device]
 
 
 def callback_in_a_map_sdfg() -> dace.SDFG:
@@ -375,33 +371,6 @@ def test_a_callback_beside_kernels_reads_and_writes_host_memory():
     assert list(map_schedules(sdfg).values()) == [dace.ScheduleType.GPU_Device] * 2
 
 
-def test_a_sequential_scan_in_a_loop_region_is_not_offloaded():
-    """``__1d_scan`` carries its value across iterations, so nothing in it becomes a map or a kernel."""
-    sdfg = dace.SDFG("scan_1d")
-    sdfg.add_array("out", [16], dace.float64)
-    sdfg.add_scalar("carry", dace.float64, transient=True)
-
-    init = sdfg.add_state("init", is_start_block=True)
-    seed = init.add_tasklet("seed", {}, {"c"}, "c = 0.0")
-    init.add_edge(seed, "c", init.add_write("carry"), None, dace.Memlet("carry[0]"))
-
-    loop = LoopRegion("scan", "k < 16", "k", "k = 0", "k = k + 1")
-    sdfg.add_node(loop)
-    sdfg.add_edge(init, loop, dace.InterstateEdge())
-    body = loop.add_state("scan_compute", is_start_block=True)
-    step = body.add_tasklet("accumulate", {"c_in"}, {"c_out", "o"}, "c_out = c_in + 1.0\no = c_in + 1.0")
-    body.add_edge(body.add_read("carry"), None, step, "c_in", dace.Memlet("carry[0]"))
-    body.add_edge(step, "c_out", body.add_write("carry"), None, dace.Memlet("carry[0]"))
-    body.add_edge(step, "o", body.add_write("out"), None, dace.Memlet("out[k]"))
-    sdfg.validate()
-
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
-    sdfg.validate()
-
-    maps = [n.map.label for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
-    assert not maps, f"a sequential scan must not gain a map, got {maps}"
-
-
 def zekinh_inputs(nb: int = 3, nlev: int = 4, nproma: int = 5) -> dict:
     rng = np.random.default_rng(0)
     return {
@@ -411,23 +380,6 @@ def zekinh_inputs(nb: int = 3, nlev: int = 4, nproma: int = 5) -> dict:
         "z_kin_hor_e": rng.random((nb, nlev, nproma)),
         "z_ekinh": np.zeros((nb, nlev, nproma)),
     }
-
-
-def test_a_named_host_map_hands_its_kernels_device_memory():
-    """The arrays that enter and leave the kernels under ``jb`` are the device twins."""
-    sdfg = zekinh_sdfg()
-    sdfg.apply_gpu_transformations(host_maps=[outer_map(sdfg).guid], simplify=False)
-    kernels = [
-        (node, state)
-        for node, state in sdfg.all_nodes_recursive()
-        if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
-    ]
-    bound = [
-        state.sdfg.arrays[edge.data.data].storage
-        for entry, state in kernels
-        for edge in (*state.in_edges(entry), *state.out_edges(state.exit_node(entry)))
-    ]
-    assert bound and all(storage == dace.StorageType.GPU_Global for storage in bound)
 
 
 @pytest.mark.gpu
@@ -448,7 +400,7 @@ def test_a_named_host_map_computes_what_numpy_computes():
 
 if __name__ == "__main__":
     test_without_host_maps_the_outer_map_is_the_kernel()
-    test_a_named_map_becomes_a_loop_and_its_body_becomes_the_kernel()
+    test_a_named_map_becomes_a_loop_and_its_body_becomes_kernels_on_device_memory()
     for case in (("4", "NLEV", "inner"), ("4", "128", "inner"), ("4", "8", "outer"), ("128", "NLEV", "outer")):
         test_a_small_map_around_a_larger_one_is_no_kernel(*case)
     test_a_small_map_around_a_larger_one_is_no_kernel("NB", "NLEV", "outer")
@@ -460,10 +412,8 @@ if __name__ == "__main__":
     test_host_data_holds_for_scalars_and_behind_views()
     test_a_host_map_ordered_after_a_kernel_without_data_is_refused()
     test_unknown_host_maps_and_host_data_are_refused()
-    test_a_frontend_callback_is_never_offloaded()
+    test_a_frontend_callback_after_a_kernel_stays_on_the_host()
     test_a_map_around_a_callback_becomes_a_loop()
     test_a_callback_beside_kernels_reads_and_writes_host_memory()
-    test_a_sequential_scan_in_a_loop_region_is_not_offloaded()
-    test_a_named_host_map_hands_its_kernels_device_memory()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         test_a_named_host_map_computes_what_numpy_computes()

@@ -5,7 +5,6 @@
   needs stay inside it, where only the path that runs the arm pays for them.
 * The blocks after a conditional know the locations every arm leaves, not only the first.
 * A loop body ending in a conditional copies back once per iteration, not once per branch.
-* A copy in front of an interstate edge is placed after the block the edge leaves, also when that block is a loop.
 * The placement visits each arm once, not once per route: 48 conditionals in a row have 2^48 routes.
 """
 
@@ -14,7 +13,7 @@ import sys
 
 import numpy as np
 import pytest
-from shared_graphs import host_write_then_kernel_arm
+from shared_graphs import loop_then_host_read
 
 import dace
 from dace import InterstateEdge, Memlet
@@ -84,17 +83,6 @@ def kernel_arm_then_host_read(A: dace.float64[N], B: dace.float64[N], c: dace.in
         for i in dace.map[0:N]:
             A[i] = A[i] * 2.0
     B[0] = A[0]
-
-
-def test_the_path_that_skips_the_arm_copies_what_the_kernel_after_it_reads():
-    sdfg = offloaded(host_write_then_kernel_arm())
-    guard = next(block for block in sdfg.nodes() if isinstance(block, ConditionalBlock))
-    (next_block,) = sdfg.successors(guard)
-
-    assert ("A", "gpu_A") in copies(sdfg.nodes()), (
-        "no copy of A to the device outside the arm: the skipping path has none"
-    )
-    assert next_block.label.startswith("copy_A_"), next_block.label
 
 
 def test_the_copies_of_a_one_armed_conditional_stay_inside_its_arm():
@@ -200,45 +188,26 @@ def test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("c", [0, 1, 2, 3])
-def test_the_loop_ending_in_a_conditional_computes_what_numpy_computes(c):
-    sdfg = launch_128_wide(offloaded(loop_ending_in_branches.to_sdfg(simplify=True)))
-    A = np.arange(8, dtype=np.float64)
-    B = np.zeros(8)
-    want_A, want_B = A.copy(), B.copy()
-    loop_ending_in_branches_reference(want_A, want_B, c)
-    sdfg(A=A, B=B, c=c, N=8)
-    np.testing.assert_array_equal(A, want_A)
-    np.testing.assert_array_equal(B, want_B)
-
-
-@dace.program
-def loop_then_host_read(A: dace.float64[N], out: dace.float64[1]):
-    for k in range(3):
-        for i in dace.map[0:N]:
-            A[i] = A[i] + 1.0
-    s = A[0]
-    if s > 2.0:
-        out[0] = s
-
-
-def test_a_loop_before_a_host_reading_edge_is_followed_by_its_copy_back():
-    sdfg = offloaded(loop_then_host_read.to_sdfg(simplify=True))
-    loop = next(b for b in sdfg.nodes() if isinstance(b, LoopRegion))
-    after = sdfg.successors(loop)
-    assert len(after) == 1 and isinstance(after[0], dace.SDFGState), after
-    copied = {e.data.data for e in after[0].edges()}
-    assert "gpu_A" in copied, copied
+def test_the_loop_ending_in_a_conditional_computes_what_numpy_computes():
+    compiled = launch_128_wide(offloaded(loop_ending_in_branches.to_sdfg(simplify=True))).compile()
+    for c in range(4):
+        A = np.arange(8, dtype=np.float64)
+        B = np.zeros(8)
+        want_A, want_B = A.copy(), B.copy()
+        loop_ending_in_branches_reference(want_A, want_B, c)
+        compiled(A=A, B=B, c=c, N=8)
+        np.testing.assert_array_equal(A, want_A, err_msg=f"c = {c}")
+        np.testing.assert_array_equal(B, want_B, err_msg=f"c = {c}")
 
 
 @pytest.mark.gpu
 def test_the_host_read_after_the_loop_sees_the_device_result():
     sdfg = launch_128_wide(offloaded(loop_then_host_read.to_sdfg(simplify=True)))
     A = np.arange(8, dtype=np.float64)
-    out = np.zeros(1)
-    sdfg(A=A, out=out, N=8)
+    B = np.zeros(8)
+    sdfg(A=A, B=B, N=8)
     np.testing.assert_array_equal(A, np.arange(8) + 3.0)
-    np.testing.assert_array_equal(out, [3.0])
+    np.testing.assert_array_equal(B, [3.0] + [0.0] * 7)
 
 
 @dace.program
@@ -272,27 +241,23 @@ def test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("c", [0, 5, IN_A_ROW + 2])
-def test_the_offloaded_conditionals_compute_what_numpy_computes(c):
-    sdfg = launch_128_wide(offloaded(conditionals_in_a_row.to_sdfg(simplify=True)))
-    A = np.arange(16, dtype=np.float64)
-    want = A.copy()
-    conditionals_in_a_row_reference(want, c)
-    sdfg(A=A, c=c, N=16)
-    np.testing.assert_array_equal(A, want)
+def test_the_offloaded_conditionals_compute_what_numpy_computes():
+    compiled = launch_128_wide(offloaded(conditionals_in_a_row.to_sdfg(simplify=True))).compile()
+    for c in (0, 5, IN_A_ROW + 2):
+        A = np.arange(16, dtype=np.float64)
+        want = A.copy()
+        conditionals_in_a_row_reference(want, c)
+        compiled(A=A, c=c, N=16)
+        np.testing.assert_array_equal(A, want, err_msg=f"c = {c}")
 
 
 if __name__ == "__main__":
-    test_the_path_that_skips_the_arm_copies_what_the_kernel_after_it_reads()
     test_the_copies_of_a_one_armed_conditional_stay_inside_its_arm()
     test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data()
     test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once()
-    test_a_loop_before_a_host_reading_edge_is_followed_by_its_copy_back()
     test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         test_the_host_read_after_the_conditional_sees_the_device_result()
-        for c in [0, 1, 2, 3]:
-            test_the_loop_ending_in_a_conditional_computes_what_numpy_computes(c)
+        test_the_loop_ending_in_a_conditional_computes_what_numpy_computes()
         test_the_host_read_after_the_loop_sees_the_device_result()
-        for c in [0, 5, IN_A_ROW + 2]:
-            test_the_offloaded_conditionals_compute_what_numpy_computes(c)
+        test_the_offloaded_conditionals_compute_what_numpy_computes()

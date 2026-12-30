@@ -43,6 +43,16 @@ def in_a_loop(region: ControlFlowRegion) -> bool:
     return isinstance(region, LoopRegion)
 
 
+@dace.program
+def loop_then_host_read(A: dace.float64[N], B: dace.float64[N]):
+    for k in range(3):
+        for i in dace.map[0:N]:
+            A[i] = A[i] + 1.0
+    s = A[0]
+    if s > 2.0:
+        B[0] = s
+
+
 def host_write_then_kernel_arm() -> dace.SDFG:
     """``if c > 0: A[0] = 5; B = A + 1`` (a host state, then a kernel), then ``C = 2 * A`` in a kernel."""
     sdfg = dace.SDFG("host_write_then_kernel_arm")

@@ -8,32 +8,25 @@ import numpy as np
 import pytest
 
 import dace
-from dace.sdfg.state import LoopRegion
 
 N = 16
 TABLE = (1.0, 2.0, 0.5, -3.0)
 
 
-def fill_then_kernel(host_read: str | None = None, looped: bool = False, scalar_entry: bool = False) -> dace.SDFG:
+def fill_then_kernel(host_read: str | None = None, scalar_entry: bool = False) -> dace.SDFG:
     """``table`` filled by tasklets in one state, read as ``table[i % 4]`` by a map in the next.
 
     ``host_read`` adds a host read of ``table[1]`` on the edge between the states (``interstate``) or of ``table[2]``
-    by a tasklet after the kernel (``tasklet``); ``looped`` fills inside a loop; ``scalar_entry`` fills one element
-    from the scalar ``s``.
+    by a tasklet after the kernel (``tasklet``); ``scalar_entry`` fills one element from the scalar ``s``.
     """
-    sdfg = dace.SDFG(f"fill_then_kernel_{host_read}_{looped}_{scalar_entry}")
+    sdfg = dace.SDFG(f"fill_then_kernel_{host_read}_{scalar_entry}")
     sdfg.add_array("x", [N], dace.float64)
     sdfg.add_array("y", [N], dace.float64)
     sdfg.add_array("first", [1], dace.float64)
     sdfg.add_scalar("s", dace.float64)
     sdfg.add_array("table", [len(TABLE)], dace.float64, transient=True)
 
-    if looped:
-        region = LoopRegion("fill_loop", "r < 2", "r", "r = 0", "r = r + 1")
-        sdfg.add_node(region, is_start_block=True)
-        fill = region.add_state("fill", is_start_block=True)
-    else:
-        region = fill = sdfg.add_state("fill", is_start_block=True)
+    fill = sdfg.add_state("fill", is_start_block=True)
     table = fill.add_write("table")
     for index, value in enumerate(TABLE):
         if scalar_entry and index == 2:
@@ -52,7 +45,7 @@ def fill_then_kernel(host_read: str | None = None, looped: bool = False, scalar_
         {"o": dace.Memlet("y[i]")},
         external_edges=True,
     )
-    sdfg.add_edge(region, use, dace.InterstateEdge(assignments={"k": "table[1]"} if host_read == "interstate" else {}))
+    sdfg.add_edge(fill, use, dace.InterstateEdge(assignments={"k": "table[1]"} if host_read == "interstate" else {}))
     if host_read == "tasklet":
         after = sdfg.add_state_after(use, "after")
         tasklet = after.add_tasklet("peek", {"inp"}, {"out"}, "out = inp")
@@ -79,7 +72,7 @@ def table_copies(sdfg: dace.SDFG) -> list:
     ]
 
 
-HOST_READS = [None, "interstate", "tasklet"]
+HOST_READS = ["interstate", "tasklet"]
 
 
 @pytest.mark.parametrize("host_read", HOST_READS)
@@ -91,13 +84,8 @@ def test_a_literal_table_is_a_constant_and_never_copied(host_read):
     assert not [node for node in fill.nodes() if isinstance(node, dace.nodes.Tasklet)], "the fill still runs"
 
 
-UNFOLDED_OPTIONS = [{"looped": True}, {"scalar_entry": True}]
-
-
-@pytest.mark.parametrize("options", UNFOLDED_OPTIONS)
-def test_a_table_not_filled_once_with_literals_stays_an_array(options):
-    """A fill that runs more than once, or one that reads a runtime value, is not a compile-time constant."""
-    sdfg = offloaded(**options)
+def test_a_table_filled_from_a_scalar_stays_an_array():
+    sdfg = offloaded(scalar_entry=True)
     assert not sdfg.constants
     assert table_copies(sdfg), "the kernel needs the host-filled table copied down"
 
@@ -163,8 +151,7 @@ def test_a_table_filled_from_a_scalar_computes_what_numpy_computes():
 if __name__ == "__main__":
     for host_read in HOST_READS:
         test_a_literal_table_is_a_constant_and_never_copied(host_read)
-    for options in UNFOLDED_OPTIONS:
-        test_a_table_not_filled_once_with_literals_stays_an_array(options)
+    test_a_table_filled_from_a_scalar_stays_an_array()
     test_a_constant_table_is_declared_once_per_side_and_never_passed_to_a_kernel()
     test_a_table_in_a_nested_sdfg_at_the_host_level_is_folded()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":

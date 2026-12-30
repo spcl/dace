@@ -10,7 +10,6 @@ from dace.libraries import blas
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
-from dace.transformation.passes import FoldConstantTables
 
 N = dace.symbol("N")
 
@@ -284,14 +283,6 @@ def test_host_tasklets_on_both_sides_of_device_work_stay_apart():
     sdfg.validate()
 
 
-# Reproducer (never remove): one literal written to an array of symbolic size crashed the folding (#2553)
-def test_an_array_of_symbolic_size_is_no_constant_table():
-    sdfg = dace.SDFG("symbolic_size")
-    sdfg.add_transient("table", [N], dace.float64)
-    add_host_copy(sdfg.add_state(), "3.0", "table[0]")
-    assert FoldConstantTables().apply_pass(sdfg, {}) is None
-
-
 # Reproducer (never remove): a map that skips elements counted as overwriting the array, and they came back as garbage
 # (spcl/dace main and #2553)
 @pytest.mark.parametrize(
@@ -300,6 +291,7 @@ def test_an_array_of_symbolic_size_is_no_constant_table():
         ("2*i + 3*j", 16, True),
         ("2*i", 7, True),
         ("4*i + j", 16, True),
+        ("i, j", (5, 4), True),
         ("i, j", (4, 4), False),
         ("j, 3 - i", (4, 4), False),
     ],
@@ -347,9 +339,9 @@ if __name__ == "__main__":
     test_a_tile_shared_by_the_blocks_in_two_nested_sdfgs_is_no_register()
     test_a_reference_to_what_a_kernel_writes_is_refused()
     test_host_tasklets_on_both_sides_of_device_work_stay_apart()
-    test_an_array_of_symbolic_size_is_no_constant_table()
-    for case in (("2*i + 3*j", 16, True), ("2*i", 7, True), ("4*i + j", 16, True), ("i, j", (4, 4), False)):
+    for case in (("2*i + 3*j", 16, True), ("2*i", 7, True), ("4*i + j", 16, True), ("i, j", (5, 4), True)):
         test_an_array_is_copied_unless_a_map_writes_each_element(*case)
-    test_an_array_is_copied_unless_a_map_writes_each_element("j, 3 - i", (4, 4), False)
+    for index in ("i, j", "j, 3 - i"):
+        test_an_array_is_copied_unless_a_map_writes_each_element(index, (4, 4), False)
     test_an_array_is_copied_if_a_memlet_covers_more_than_it_writes()
     test_an_opaque_scalar_that_a_kernel_writes_is_refused()

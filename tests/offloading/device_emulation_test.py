@@ -7,7 +7,6 @@ GPU to observe.
 """
 
 import copy
-import functools
 import tempfile
 
 import numpy as np
@@ -24,6 +23,7 @@ from shared_graphs import (
     kernel_in_a_host_map_summing_into_a_scalar,
     kernel_overwriting_the_element_it_divides_by,
     kernel_range_read_from_an_array,
+    loop_then_host_read,
     loop_until_a_sum_is_small,
     map_guids,
     nested_body_reading_a_device_scalar,
@@ -152,9 +152,26 @@ def return_after_a_kernel(A: dace.float64[N], B: dace.float64[N], c: dace.int64)
     for i in dace.map[0:N]:
         A[i] = A[i] + 1.0
     if c > 0:
+        if c > 2:
+            for i in dace.map[0:N]:
+                A[i] = A[i] * 3.0
         return
     for i in dace.map[0:N]:
         B[i] = A[i] * 2.0
+
+
+@dace.program
+def copy_into_a_host_recurrence(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    """``u`` lives on the device (the first arm writes it there); the second copies into it, then scans it on the host."""
+    t = A * 2.0
+    u = np.empty_like(t)
+    if c > 0:
+        u[:] = t + 1.0
+    else:
+        u[:] = t
+        for i in range(1, N):
+            u[i] = u[i] + u[i - 1]
+    B[:] = u
 
 
 @dace.program
@@ -224,6 +241,8 @@ PROGRAMS = {
     # Unsimplified: the write of ``T[0]`` stays apart from the kernel
     "transient_left_on_the_host_by_an_arm": lambda: transient_left_on_the_host_by_an_arm.to_sdfg(simplify=False),
     "return_after_a_kernel": lambda: return_after_a_kernel.to_sdfg(simplify=True),
+    "copy_into_a_host_recurrence": lambda: copy_into_a_host_recurrence.to_sdfg(simplify=True),
+    "loop_then_host_read": lambda: loop_then_host_read.to_sdfg(simplify=True),
     # Reproducers (never remove): the copy-in of an array the device seemed to overwrite was skipped (#2553)
     "overwritten_in_one_arm": lambda: overwritten_in_one_arm.to_sdfg(simplify=True),
     "overwritten_in_a_loop_that_may_not_run": lambda: overwritten_in_a_loop_that_may_not_run.to_sdfg(simplify=True),
@@ -257,32 +276,25 @@ PROGRAMS = {
 }
 
 
-@functools.lru_cache(maxsize=None, typed=True)
-def build_both(name: str) -> tuple:
-    """The original and the offloaded program, built once, in a folder of their own: parallel workers share names."""
-    original = PROGRAMS[name]()
-    with dace.config.set_temporary("default_build_folder", value=tempfile.mkdtemp(prefix=f"{name}_")):
-        offloaded = offloaded_on_the_host(original)
-        # The library nodes of the original may name a device implementation too.
-        return emulate_device(original).compile(), offloaded.compile()
-
-
 @pytest.mark.parametrize("program", sorted(PROGRAMS))
-@pytest.mark.parametrize("c", CONDITIONS)
-def test_the_offloaded_program_computes_what_the_original_computes(program, c):
-    reference, offloaded = build_both(program)
-    rng = np.random.default_rng(7)
-    inputs = {name: rng.random(LENGTH) + 1.0 for name in "ABC"}
-    want = {name: value.copy() for name, value in inputs.items()}
-    got = {name: value.copy() for name, value in inputs.items()}
-    names = {name for name in want if name in reference.sdfg.arglist()}
+def test_the_offloaded_program_computes_what_the_original_computes(program):
+    original = PROGRAMS[program]()
+    # A folder of its own: parallel workers share names.
+    with dace.config.set_temporary("default_build_folder", value=tempfile.mkdtemp(prefix=f"{program}_")):
+        offloaded = offloaded_on_the_host(original).compile()
+        # The library nodes of the original may name a device implementation too.
+        reference = emulate_device(original).compile()
+    names = [name for name in "ABC" if name in reference.sdfg.arglist()]
 
-    for program_run, arrays in ((reference, want), (offloaded, got)):
-        values = {**{name: arrays[name] for name in names}, "c": c, "N": LENGTH}
-        program_run(**{name: value for name, value in values.items() if name in program_run.sdfg.arglist()})
-
-    for name in names:
-        np.testing.assert_array_equal(got[name], want[name], err_msg=name)
+    for c in CONDITIONS if "c" in reference.sdfg.arglist() else [0]:
+        rng = np.random.default_rng(7)
+        want = {name: rng.random(LENGTH) + 1.0 for name in names}
+        got = {name: value.copy() for name, value in want.items()}
+        for program_run, arrays in ((reference, want), (offloaded, got)):
+            values = {**arrays, "c": c, "N": LENGTH}
+            program_run(**{name: value for name, value in values.items() if name in program_run.sdfg.arglist()})
+        for name in names:
+            np.testing.assert_array_equal(got[name], want[name], err_msg=f"{name} for c = {c}")
 
 
 @dace.program
@@ -312,5 +324,4 @@ if __name__ == "__main__":
     for given in (False, True):
         test_an_optional_argument_is_copied_only_under_its_guard(given)
     for program in sorted(PROGRAMS):
-        for c in CONDITIONS:
-            test_the_offloaded_program_computes_what_the_original_computes(program, c)
+        test_the_offloaded_program_computes_what_the_original_computes(program)

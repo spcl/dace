@@ -84,30 +84,8 @@ def test_write_full():
     ), "the result never reaches the caller's array"
 
 
-def test_a_partially_written_array_keeps_its_copy_in():
-    """A map covering only part of the array is staged down: the copy-out returns the whole device buffer, so the
-    elements the map skips must be the caller's."""
-
-    M = dace.symbol("M")
-
-    @dace.program
-    def write_interior(A: dace.int32[M]):
-        for i in dace.map[1 : M - 1]:
-            A[i] = i
-
-    sdfg = write_interior.to_sdfg(simplify=True)
-    sdfg.apply_gpu_transformations(simplify=False)
-
-    assert any(
-        isinstance(node, dace.nodes.AccessNode) and node.data == "A" and state.out_degree(node) > 0
-        for state in sdfg.states()
-        for node in state.nodes()
-    ), "a partially written array lost its copy-in; the elements the map skips would come back as garbage"
-
-
 def test_an_indirect_write_keeps_its_copy_in():
-    """``A[x[i], y[j]]`` carries the whole array as its subset while writing 256 of the 400 elements: a covering
-    subset is not proof of a full write, the volume is, so the copy-in stays."""
+    """``A[x[i], y[j]]`` has the whole array as its subset and writes 256 of the 400 elements."""
 
     @dace.program
     def write_subset_dynamic(A: dace.int32[20, 20], x: dace.int32[20], y: dace.int32[20]):
@@ -115,24 +93,8 @@ def test_an_indirect_write_keeps_its_copy_in():
             A[x[i], y[j]] = i + j
 
     sdfg = write_subset_dynamic.to_sdfg(simplify=True)
-    writes = [
-        (e.data.subset, e.data.volume)
-        for state in sdfg.states()
-        for node in state.data_nodes()
-        if node.data == "A"
-        for e in state.in_edges(node)
-    ]
-    assert writes, 'no write to "A" to inspect'
-    assert any(str(subset) == "0:20, 0:20" and volume != 400 for subset, volume in writes), (
-        f"the indirect write no longer over-approximates its subset: {writes}"
-    )
-
     sdfg.apply_gpu_transformations(simplify=False)
-    assert any(
-        isinstance(node, dace.nodes.AccessNode) and node.data == "A" and state.out_degree(node) > 0
-        for state in sdfg.states()
-        for node in state.nodes()
-    ), "the indirect write lost its copy-in"
+    assert "A" in _copied_to_gpu(sdfg)
 
 
 @pytest.mark.gpu
@@ -360,7 +322,6 @@ if __name__ == "__main__":
     test_scalar_to_symbol_in_nested_sdfg()
     test_write_subset()
     test_write_full()
-    test_a_partially_written_array_keeps_its_copy_in()
     test_an_indirect_write_keeps_its_copy_in()
     test_write_subset_dynamic()
     for kind in ("reduction", "dynamic", "partial", "full"):

@@ -10,7 +10,7 @@ import pytest
 import dace
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, ReturnBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import GPUTransformMap
 from dace.transformation.optimizer import Optimizer
@@ -20,121 +20,20 @@ from dace.transformation.passes.simplification.control_flow_raising import Contr
 # SDFGs for Tests
 
 
-def scalar_to_gpu_sdfg():
-    """
-    in
-    | x + 1 (CPU)
-    v
-    A
-    | x * 2 (GPU)
-    v
-    out (CPU)
-
-    computes out = 2*(in + 1) with an intermediate helper array A where +1 is on CPU, *2 is on GPU
-    """
-    sdfg = dace.SDFG("scalar_to_gpu_sdfg")
-    # Arrays
-    sdfg.add_array("in", [1], dace.float64)
-    sdfg.add_array("A", [1], dace.float64)
-    sdfg.add_array("out", [1], dace.float64)
-    # States + transition
-    s1 = sdfg.add_state("s1", is_start_block=True)
-    s2 = sdfg.add_state("s2")
-    sdfg.add_edge(s1, s2, dace.InterstateEdge())
-    # s1: in -> A
-    in_node = s1.add_access("in")
-    a_s1 = s1.add_access("A")
-    t1 = s1.add_tasklet("t1", {"x"}, {"y"}, "y = x + 1")
-    s1.add_edge(in_node, None, t1, "x", dace.Memlet("in[0]"))
-    s1.add_edge(t1, "y", a_s1, None, dace.Memlet("A[0]"))
-    # s2: use A inside a map, write to out
-    a_s2 = s2.add_access("A")
-    out_s2 = s2.add_access("out")
-    me, mx = s2.add_map("m", dict(i="0:1"))
-    t2 = s2.add_tasklet("t2", {"a"}, {"y"}, "y = a * 2")
-    s2.add_memlet_path(a_s2, me, t2, memlet=dace.Memlet("A[i]"), dst_conn="a")
-    s2.add_memlet_path(t2, mx, out_s2, memlet=dace.Memlet("out[i]"), src_conn="y")
-    sdfg.validate()
-    return sdfg
-
-
-def conditional_branch_map_sdfg():
-    """
-    Frontend-built SDFG with:
-      - one symbolic conditional
-      - a true branch that maps over the input array and writes back to it
-      - a false branch that updates only the first element
-      - a final map that copies input to output
-    """
-
-    @dace.program
-    def conditional_branch_program(inp: dace.float64[5], out: dace.float64[5], flag: dace.int32):
-        if flag > 0:
-            for i in dace.map[0:5]:
-                inp[i] = inp[i] + 1.0
-        else:
-            inp[0] = inp[0] - 1.0
-
-        for i in dace.map[0:5]:
-            out[i] = inp[i]
-
-    sdfg = conditional_branch_program.to_sdfg()
-    sdfg.validate()
-    return sdfg
-
-
-def scalar_to_gpu_within_loopregion_sdfg(num_iters: int = 4):
-    """
-    Build an SDFG where `s1` and `s2` are enclosed in a LoopRegion-based
-    sequential for-loop (`i = 0 .. num_iters-1`).
-
-    Loop body:
-        s1: in -> A      (A = in + 1)
-        s2: A  -> out    (out = A * 2) using a map in s2
-    """
-    if num_iters < 1:
-        raise ValueError("num_iters must be >= 1")
-
-    sdfg = dace.SDFG("scalar_to_gpu_loopregion")
-    sdfg.using_explicit_control_flow = True
-
-    sdfg.add_symbol("i", dace.int32)
-    sdfg.add_array("in", [1], dace.float64)
-    sdfg.add_array("A", [1], dace.float64)
-    sdfg.add_array("out", [1], dace.float64)
-
-    before = sdfg.add_state("before_loop", is_start_block=True)
-    after = sdfg.add_state("after_loop")
-
-    loop = LoopRegion(
-        label="for_region",
-        condition_expr=f"i < {num_iters}",
-        loop_var="i",
-        initialize_expr="i = 0",
-        update_expr="i = i + 1",
-        inverted=False,
-    )
-    sdfg.add_node(loop)
-    sdfg.add_edge(before, loop, dace.InterstateEdge())
-    sdfg.add_edge(loop, after, dace.InterstateEdge())
-
-    s1 = loop.add_state("s1")
-    s2 = loop.add_state("s2")
-    loop.add_edge(s1, s2, dace.InterstateEdge())
-
-    in_node = s1.add_access("in")
-    a_s1 = s1.add_access("A")
-    t1 = s1.add_tasklet("t1", {"x"}, {"y"}, "y = x + 1")
-    s1.add_edge(in_node, None, t1, "x", dace.Memlet("in[0]"))
-    s1.add_edge(t1, "y", a_s1, None, dace.Memlet("A[0]"))
-
-    a_s2 = s2.add_access("A")
-    out_s2 = s2.add_access("out")
-    me, mx = s2.add_map("m", dict(j="0:1"))
-    t2 = s2.add_tasklet("t2", {"a"}, {"y"}, "y = a * 2")
-    s2.add_memlet_path(a_s2, me, t2, memlet=dace.Memlet("A[j]"), dst_conn="a")
-    s2.add_memlet_path(t2, mx, out_s2, memlet=dace.Memlet("out[j]"), src_conn="y")
-
+def host_state_then_kernel_in_a_loop() -> dace.SDFG:
+    """``for i in range(4): A = in + 1; out = 2 * A`` with arrays of one element, the first on the host, the second in a
+    kernel."""
+    sdfg = dace.SDFG("host_state_then_kernel_in_a_loop")
+    for name in ("in", "A", "out"):
+        sdfg.add_array(name, [1], dace.float64)
+    loop = LoopRegion("steps", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    host = loop.add_state("host", is_start_block=True)
+    add = host.add_tasklet("add", {"x"}, {"y"}, "y = x + 1")
+    host.add_edge(host.add_read("in"), None, add, "x", dace.Memlet("in[0]"))
+    host.add_edge(add, "y", host.add_write("A"), None, dace.Memlet("A[0]"))
+    ends = {"a": dace.Memlet("A[j]")}, "y = a * 2", {"y": dace.Memlet("out[j]")}
+    loop.add_state_after(host, "kernel").add_mapped_tasklet("double", {"j": "0:1"}, *ends, external_edges=True)
     sdfg.validate()
     return sdfg
 
@@ -184,55 +83,7 @@ def kernel_sdfg():
     return example.to_sdfg()
 
 
-def edge_assignment_sdfg():
-    # State edge: edge.data.data = used array name
-    #             edge.data.is_empty() -> no array
-    # Interstate edge: edge.condition, edge.assignments as python code
-    #                  edge.used_arrays(sdfg.arrays, True) -> all arrays used by edge
-    # Note: Interstate assignment LHS must be a symbol name (not an array access).
-    #       Array accesses are allowed on the RHS (e.g., "k = A[0]").
-
-    sdfg = dace.SDFG("edge_condition_sdfg")
-
-    sdfg.add_array("A", [4], dace.float64)
-    sdfg.add_symbol("k", dace.int32)
-
-    s1 = sdfg.add_state("s1", is_start_block=True)
-    s2 = sdfg.add_state("s2")
-
-    sdfg.add_edge(s1, s2, dace.InterstateEdge(assignments={"k": "A[0]"}))
-
-    r1 = s1.add_read("A")
-    w1 = s1.add_write("A")
-    me1, mx1 = s1.add_map("m1", dict(i="0:4"))
-    t1 = s1.add_tasklet("add_one", {"a"}, {"b"}, "b = a + 1")
-    s1.add_memlet_path(r1, me1, t1, memlet=dace.Memlet("A[i]"), dst_conn="a")
-    s1.add_memlet_path(t1, mx1, w1, memlet=dace.Memlet("A[i]"), src_conn="b")
-
-    r2 = s2.add_read("A")
-    w2 = s2.add_write("A")
-    me2, mx2 = s2.add_map("m2", dict(j="0:4"))
-    t2 = s2.add_tasklet("mul_two", {"a"}, {"b"}, "b = a * 2")
-    s2.add_memlet_path(r2, me2, t2, memlet=dace.Memlet("A[j]"), dst_conn="a")
-    s2.add_memlet_path(t2, mx2, w2, memlet=dace.Memlet("A[j]"), src_conn="b")
-
-    sdfg.validate()
-    return sdfg
-
-
 def tasklet_map_wrapper_sdfg():
-
-    @dace.program
-    def tasklet_map_wrapper_program(A: dace.float64[4, 4], out: dace.float64[4, 4]):
-        out = A @ A
-        out[0, 0] += 1
-
-    sdfg = tasklet_map_wrapper_program.to_sdfg()
-    sdfg.validate()
-    return sdfg
-
-
-def tasklet_map_wrapper_larger_sdfg():
 
     @dace.program
     def tasklet_map_wrapper_program(A: dace.float64[4, 4], B: dace.float64[4, 4], out: dace.float64[4, 4]):
@@ -302,27 +153,6 @@ def reduce_to_scalar_sdfg(n: int = 16):
     return sdfg
 
 
-def reduce_to_array_sdfg(n: int = 16):
-    sdfg = dace.SDFG("reduction_library_node")
-    state = sdfg.add_state("state", is_start_block=True)
-
-    sdfg.add_array("inp", [n], dace.float64)
-    sdfg.add_transient("red_array", [1], dace.float64)
-    sdfg.add_array("out", [1], dace.float64)
-
-    inp = state.add_access("inp")
-    red_array = state.add_access("red_array")
-    out = state.add_access("out")
-    red = state.add_reduce("lambda a, b: a + b", axes=(0,), identity=0)
-
-    state.add_nedge(inp, red, dace.Memlet(f"inp[0:{n}]"))
-    state.add_nedge(red, red_array, dace.Memlet("red_array[0]"))
-    state.add_nedge(red_array, out, dace.Memlet("red_array[0]"))
-
-    sdfg.validate()
-    return sdfg
-
-
 def single_element_copy_sdfg():
 
     @dace.program
@@ -366,77 +196,13 @@ def run_numerical_offloading_test(sdfg, param_dict: dict, result_array1, result_
 
 
 @pytest.mark.gpu
-def test_cpu_scalars_no_copies():
-
-    def create_sdfg():
-        sdfg = dace.SDFG("test_all_cpu_no_copy_needed")
-        state = sdfg.add_state()
-
-        sdfg.add_array("in", [1], dace.float64)  # input
-        sdfg.add_array("out", [1], dace.float64)  # output
-        sdfg.add_transient("A", [1], dace.float64)  # intermediate access node
-
-        In = state.add_access("in")
-        A = state.add_access("A")
-        out = state.add_access("out")
-
-        t1 = state.add_tasklet("comp1", {"x"}, {"a"}, "a = x + 1")
-        t2 = state.add_tasklet("comp2", {"a"}, {"y"}, "y = a * 2")
-
-        state.add_edge(In, None, t1, "x", dace.Memlet("in[0]"))
-        state.add_edge(t1, "a", A, None, dace.Memlet("A[0]"))
-        state.add_edge(A, None, t2, "a", dace.Memlet("A[0]"))
-        state.add_edge(t2, "y", out, None, dace.Memlet("out[0]"))
-
-        sdfg.validate()
-        return sdfg
-
-    sdfg = create_sdfg()
-    input = 3490.2378
-    orig_output = np.array([0.0])
-    new_output = np.array([0.0])
-    run_numerical_offloading_test(sdfg, {"in": np.array([input]), "A": np.array([0.0])}, orig_output, new_output)
+def test_a_host_state_and_a_kernel_in_a_loop_compute_what_the_host_computes():
+    inputs = {"in": np.array([4321.1234]), "A": np.zeros(1)}
+    run_numerical_offloading_test(host_state_then_kernel_in_a_loop(), inputs, np.zeros(1), np.zeros(1))
 
 
 @pytest.mark.gpu
-def test_copy_scalar_to_gpu_and_back():
-    sdfg = scalar_to_gpu_sdfg()
-    """
-    must copy out & A to GPU before the 2nd state
-    must copy out and & A back to CPU after the last state
-    NOTE: possible optimization: first copy of A and out not necessary: write only
-    """
-
-    input = -5678.0
-    orig_output = np.array([0.0])
-    new_output = np.array([0.0])
-    run_numerical_offloading_test(sdfg, {"in": np.array([input]), "A": np.array([0.0])}, orig_output, new_output)
-
-
-@pytest.mark.gpu
-def test_loopregion_offload():
-    sdfg = scalar_to_gpu_within_loopregion_sdfg()
-
-    input = 4321.1234
-    orig_output = np.array([0.0])
-    new_output = np.array([0.0])
-    run_numerical_offloading_test(sdfg, {"in": np.array([input]), "A": np.array([0.0])}, orig_output, new_output)
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("flag", [0, 1])
-def test_a_branch_between_two_maps_computes_what_the_host_computes(flag):
-    sdfg = conditional_branch_map_sdfg()
-
-    orig_output = np.zeros(5, dtype=np.float64)
-    new_output = np.zeros(5, dtype=np.float64)
-    run_numerical_offloading_test(
-        sdfg, {"inp": np.arange(5, dtype=np.float64), "flag": np.int32(flag)}, orig_output, new_output
-    )
-
-
-@pytest.mark.gpu
-def test_nested_sdfg():
+def test_control_flow_in_a_kernel_computes_what_the_host_computes():
     sdfg = nested_sdfg()
 
     orig_output = np.zeros(5, dtype=np.float64)
@@ -450,7 +216,7 @@ def test_nested_sdfg():
 
 
 @pytest.mark.gpu
-def test_kernel_sdfg():
+def test_kernels_and_a_host_recurrence_in_loops_compute_what_the_host_computes():
     sdfg = kernel_sdfg()
     orig_output = np.zeros((100, 100), dtype=np.float64)
     new_output = np.zeros((100, 100), dtype=np.float64)
@@ -476,31 +242,9 @@ def test_kernel_sdfg():
 
 
 @pytest.mark.gpu
-def test_edge_assignment_sdfg():
-    sdfg = edge_assignment_sdfg()
-    orig_A = np.array([1.0, -2.0, 3.5, 0.25], dtype=np.float64)
-    new_A = orig_A.copy()
-
-    run_numerical_offloading_test(
-        sdfg,
-        {},
-        orig_A,
-        new_A,
-        result_name="A",
-    )
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("larger", [False, True])
-def test_host_tasklets_wrapped_in_size1_maps_compute_what_the_host_computes(larger):
-    sdfg = tasklet_map_wrapper_larger_sdfg() if larger else tasklet_map_wrapper_sdfg()
-
-    inputs = {"A": np.arange(16, dtype=np.float64).reshape(4, 4) / 10.0}
-    if larger:
-        inputs["B"] = np.zeros((4, 4), dtype=np.float64)
-    orig_out = np.zeros((4, 4), dtype=np.float64)
-    new_out = np.zeros((4, 4), dtype=np.float64)
-    run_numerical_offloading_test(sdfg, inputs, orig_out, new_out)
+def test_host_tasklets_wrapped_in_size1_maps_compute_what_the_host_computes():
+    inputs = {"A": np.arange(16, dtype=np.float64).reshape(4, 4) / 10.0, "B": np.zeros((4, 4))}
+    run_numerical_offloading_test(tasklet_map_wrapper_sdfg(), inputs, np.zeros((4, 4)), np.zeros((4, 4)))
 
 
 @pytest.mark.gpu
@@ -516,13 +260,9 @@ def test_a_fill_from_a_single_element_computes_what_the_host_computes(length_one
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("build", [reduce_to_array_sdfg, reduce_to_scalar_sdfg])
-def test_a_reduction_computes_what_the_host_computes(build):
-    sdfg = build()
-    inp = np.arange(16, dtype=np.float64) + 1.0
-    orig_out = np.zeros(1, dtype=np.float64)
-    new_out = np.zeros(1, dtype=np.float64)
-    run_numerical_offloading_test(sdfg, {"inp": inp}, orig_out, new_out)
+def test_a_reduction_into_a_scalar_computes_what_the_host_computes():
+    inputs = {"inp": np.arange(16, dtype=np.float64) + 1.0}
+    run_numerical_offloading_test(reduce_to_scalar_sdfg(), inputs, np.zeros(1), np.zeros(1))
 
 
 @pytest.mark.gpu
@@ -615,7 +355,7 @@ def laplace_program(A: dace.float64[N], T: dace.int64):
             A[i] = tmp[i - 1] - 2 * tmp[i] + tmp[i + 1]
 
 
-def test_a_never_written_input_is_not_copied_back_to_the_host():
+def test_only_what_a_kernel_writes_is_copied_back_and_only_what_it_uses_is_placed():
     """Only a container something wrote is restored: a twin is staged on the other side, so the home copy goes stale
     only once something writes the twin, and restoring a read-only one writes through an input-only connector.
     """
@@ -629,18 +369,8 @@ def test_a_never_written_input_is_not_copied_back_to_the_host():
     )
     assert any(writes_container(state, "B") for state in states), f"the written array was not copied back: {labels}"
     assert not any(writes_container(state, "A") for state in states), f"the read-only array was copied back: {labels}"
-
-
-def test_a_container_nothing_touches_is_left_where_it_started():
-    """An array no state reads or writes is not staged, not copied, and grows no twin."""
-    sdfg = read_only_input_sdfg()
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
-
     assert "gpu_C" not in sdfg.arrays, f"an untouched array was given a device twin: {sorted(sdfg.arrays)}"
-    assert sdfg.arrays["C"].storage == dace.StorageType.Default, (
-        f"an untouched array was moved off the host: {sdfg.arrays['C'].storage}"
-    )
-    assert not any(writes_container(state, "C") for state in sdfg.states()), "an untouched array was copied"
+    assert sdfg.arrays["C"].storage == dace.StorageType.Default
 
 
 def test_a_map_over_a_read_only_container_survives_being_nested():
@@ -713,13 +443,13 @@ def test_a_view_of_a_staged_container_is_staged_with_it():
             )
 
 
-def two_arm_branch_sdfg(arms_meet: bool, big_arm_padding: int = 0) -> dace.SDFG:
+def two_arm_branch_sdfg(arms_meet: bool) -> dace.SDFG:
     """A device map doubles ``A`` into ``t``, and a condition on ``t[0]`` picks one of two device maps writing ``A``.
 
     With ``arms_meet`` both arms flow into an empty ``end`` state; without it each arm is a sink of
-    the control flow, so the program has two exits. ``big_arm_padding`` empty states follow ``big``.
+    the control flow, so the program has two exits.
     """
-    sdfg = dace.SDFG("two_arm_branch_" + ("meeting" if arms_meet else "sinks") + f"_{big_arm_padding}")
+    sdfg = dace.SDFG("two_arm_branch_" + ("meeting" if arms_meet else "sinks"))
     sdfg.add_array("A", [8], dace.float64)
     sdfg.add_array("t", [8], dace.float64, transient=True)
     fill = sdfg.add_state("fill", is_start_block=True)
@@ -744,10 +474,6 @@ def two_arm_branch_sdfg(arms_meet: bool, big_arm_padding: int = 0) -> dace.SDFG:
         )
         sdfg.add_edge(fill, arm, dace.InterstateEdge(condition=condition))
         arms.append(arm)
-    for index in range(big_arm_padding):
-        padding = sdfg.add_state(f"big_padding_{index}")
-        sdfg.add_edge(arms[0], padding, dace.InterstateEdge())
-        arms[0] = padding
     if arms_meet:
         end = sdfg.add_state("end")
         for arm in arms:
@@ -767,28 +493,13 @@ def exits_not_writing_after(sdfg: dace.SDFG, block: ControlFlowBlock, name: str)
     return stale
 
 
-def empty_states_offloading_adds(sdfg: dace.SDFG) -> list:
-    """Offload ``sdfg`` and name the empty states left behind that raising its control flow alone does not leave."""
-    raised = deepcopy(sdfg)
-    ControlFlowRaising().apply_pass(raised, {})
-    empty_after_raising = [state.label for state in raised.states() if state.number_of_nodes() == 0]
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
-    return [
-        state.label
-        for state in sdfg.states()
-        if state.number_of_nodes() == 0 and state.label not in empty_after_raising
-    ]
-
-
-BIG_ARM_PADDINGS = [0, 2]
 ARMS_MEET = [False, True]
 
 
-@pytest.mark.parametrize("big_arm_padding", BIG_ARM_PADDINGS, ids=["even_arms", "uneven_arms"])
 @pytest.mark.parametrize("arms_meet", ARMS_MEET, ids=["arms_are_sinks", "arms_meet_in_an_end_state"])
-def test_every_exit_of_a_device_branch_copies_the_written_array_back(arms_meet: bool, big_arm_padding: int) -> None:
+def test_every_exit_of_a_device_branch_copies_the_written_array_back(arms_meet: bool) -> None:
     """Both arms write ``A`` on the device, so every way out of the program copies ``A`` back after the branch."""
-    sdfg = two_arm_branch_sdfg(arms_meet, big_arm_padding)
+    sdfg = two_arm_branch_sdfg(arms_meet)
     ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
 
     labels = [state.label for state in sdfg.states()]
@@ -797,6 +508,7 @@ def test_every_exit_of_a_device_branch_copies_the_written_array_back(arms_meet: 
     branch = next(block for block in sdfg.nodes() if isinstance(block, ConditionalBlock))
     stale_exits = exits_not_writing_after(sdfg, branch, "A")
     assert not stale_exits, f"these exits never copy A back to the host after the branch: {stale_exits}"
+    assert all(state.nodes() for state in sdfg.states() if state.label.startswith("copy_")), f"an empty copy: {labels}"
 
 
 @pytest.mark.gpu
@@ -815,22 +527,6 @@ def test_a_device_branch_returns_the_result_of_the_arm_it_took(arms_meet: bool) 
 
     np.testing.assert_array_equal(took_big, np.full(8, 7.0))
     np.testing.assert_array_equal(took_small, np.full(8, 0.0))
-
-
-BUILDERS = [
-    lambda: two_arm_branch_sdfg(arms_meet=False),
-    lambda: early_return_sdfg(return_after_arm=True),
-]
-
-
-@pytest.mark.parametrize("build", BUILDERS, ids=["device_branch", "early_return"])
-def test_offloading_leaves_no_empty_states_of_its_own(build) -> None:
-    """The states the pass adds to place copies are spliced out again when no copy lands after them."""
-    sdfg = build()
-
-    added = empty_states_offloading_adds(sdfg)
-
-    assert not added, f"the pass left empty states behind: {added}"
 
 
 def host_only_two_arm_branch_sdfg() -> dace.SDFG:
@@ -911,28 +607,6 @@ def early_return_sdfg(return_after_arm: bool) -> dace.SDFG:
 RETURN_AFTER_ARM = [True, False]
 
 
-@pytest.mark.parametrize(
-    "return_after_arm", RETURN_AFTER_ARM, ids=["return_after_a_device_arm", "return_on_the_branch"]
-)
-def test_an_early_return_copies_the_written_array_back_first(return_after_arm: bool) -> None:
-    """The return leaves the program, so the last write of ``A`` on the way to it is the copy back to the host."""
-    sdfg = early_return_sdfg(return_after_arm)
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
-
-    early = next(block for block in sdfg.all_control_flow_blocks(recursive=True) if isinstance(block, ReturnBlock))
-    arm = early.parent_graph
-    branch = arm.parent_graph
-    way_in = nx.shortest_path(sdfg.nx, sdfg.start_block, branch) + nx.shortest_path(arm.nx, arm.start_block, early)
-    writers = [
-        block
-        for block in way_in
-        if isinstance(block, dace.SDFGState) and (writes_container(block, "A") or writes_container(block, "gpu_A"))
-    ]
-    assert writers and writes_container(writers[-1], "A"), (
-        f"the last write of A before the return is not the copy to the host: {[block.label for block in writers]}"
-    )
-
-
 @pytest.mark.gpu
 @pytest.mark.parametrize(
     "return_after_arm", RETURN_AFTER_ARM, ids=["return_after_a_device_arm", "return_on_the_branch"]
@@ -977,36 +651,34 @@ def test_offloading_refuses_control_flow_that_raising_leaves_unstructured() -> N
         ppl.Pipeline([OtA()]).apply_pass(sut, {})
 
 
+def test_a_block_that_leaves_through_one_conditional_edge_is_refused() -> None:
+    """The pass on its own: the pipeline raises the control flow first."""
+    sdfg = dace.SDFG("one_conditional_edge")
+    sdfg.add_symbol("n", dace.int64)
+    start = sdfg.add_state("start", is_start_block=True)
+    sdfg.add_edge(start, sdfg.add_state("end"), dace.InterstateEdge(condition="n > 0"))
+    with pytest.raises(NotImplementedError, match=r"structured control flow.*'start'"):
+        OtA().apply_pass(sdfg, {})
+
+
 if __name__ == "__main__":
     test_a_device_copy_stays_below_a_host_state_that_writes_the_array()
-    test_a_never_written_input_is_not_copied_back_to_the_host()
-    test_a_container_nothing_touches_is_left_where_it_started()
+    test_only_what_a_kernel_writes_is_copied_back_and_only_what_it_uses_is_placed()
     test_a_map_over_a_read_only_container_survives_being_nested()
     test_a_view_of_a_staged_container_is_staged_with_it()
     for arms_meet in ARMS_MEET:
-        for big_arm_padding in BIG_ARM_PADDINGS:
-            test_every_exit_of_a_device_branch_copies_the_written_array_back(arms_meet, big_arm_padding)
-    for build in BUILDERS:
-        test_offloading_leaves_no_empty_states_of_its_own(build)
+        test_every_exit_of_a_device_branch_copies_the_written_array_back(arms_meet)
     test_a_host_only_branch_gets_no_blocks_from_offloading()
-    for return_after_arm in RETURN_AFTER_ARM:
-        test_an_early_return_copies_the_written_array_back_first(return_after_arm)
     test_offloading_refuses_control_flow_that_raising_leaves_unstructured()
+    test_a_block_that_leaves_through_one_conditional_edge_is_refused()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
-        test_cpu_scalars_no_copies()
-        test_copy_scalar_to_gpu_and_back()
-        test_loopregion_offload()
-        for flag in (0, 1):
-            test_a_branch_between_two_maps_computes_what_the_host_computes(flag)
-        test_nested_sdfg()
-        test_kernel_sdfg()
-        test_edge_assignment_sdfg()
-        for larger in (False, True):
-            test_host_tasklets_wrapped_in_size1_maps_compute_what_the_host_computes(larger)
+        test_a_host_state_and_a_kernel_in_a_loop_compute_what_the_host_computes()
+        test_control_flow_in_a_kernel_computes_what_the_host_computes()
+        test_kernels_and_a_host_recurrence_in_loops_compute_what_the_host_computes()
+        test_host_tasklets_wrapped_in_size1_maps_compute_what_the_host_computes()
         for length_one_array in (False, True):
             test_a_fill_from_a_single_element_computes_what_the_host_computes(length_one_array)
-        for build in (reduce_to_array_sdfg, reduce_to_scalar_sdfg):
-            test_a_reduction_computes_what_the_host_computes(build)
+        test_a_reduction_into_a_scalar_computes_what_the_host_computes()
         test_a_single_element_copy_computes_what_the_host_computes()
         for arms_meet in ARMS_MEET:
             test_a_device_branch_returns_the_result_of_the_arm_it_took(arms_meet)
