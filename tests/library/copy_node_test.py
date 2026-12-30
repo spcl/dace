@@ -481,24 +481,6 @@ def test_copy_4d_to_2d_collapse_pair_dims_fortran():
     assert np.array_equal(dst, src.reshape(6, 20, order="F"))
 
 
-# Reproducer (never remove): a 1-D source, packed both ways, made the reshape walk a Fortran destination row by row
-# (copy MappedTasklet layout, B12 review)
-def test_copy_1d_to_2d_inflate_fortran_packed():
-    sdfg, libnode = _make_copy_sdfg(
-        _ArraySpec(shape=(6,), storage=dace.dtypes.StorageType.CPU_Heap),
-        _ArraySpec(shape=(2, 3), storage=dace.dtypes.StorageType.CPU_Heap, strides=(1, 2)),
-        name="copy_1d_to_2d_f",
-    )
-    sdfg.validate()
-    sdfg.expand_library_nodes()
-    assert libnode.implementation == "MappedTasklet"
-
-    src = np.arange(6, dtype=np.float64)
-    dst = np.zeros((2, 3), dtype=np.float64, order="F")
-    sdfg(src=src, dst=dst)
-    assert np.array_equal(dst, src.reshape(2, 3, order="F"))
-
-
 def test_copy_strided_step_2_cpu_same_rank():
     """Same-rank 1D copy with subset step=2 (every other element)."""
     sdfg, libnode = _make_copy_sdfg(

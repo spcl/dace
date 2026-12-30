@@ -16,6 +16,7 @@ from dace.sdfg import utils as sdutils
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.redundant_array import read_ends
 
 
 def copy_instrumentation(state: SDFGState) -> dtypes.InstrumentationType:
@@ -160,6 +161,41 @@ def order_against_competing_writes(
         writer = state.entry_node(other.src) if isinstance(other.src, nodes.ExitNode) else other.src
         if writer in after_source and writer not in before_libnode and writer not in after_libnode:
             state.add_edge(libnode, None, writer, None, Memlet())
+
+
+def order_after_earlier_accesses(
+    state: SDFGState, libnode: CopyLibraryNode, written: nodes.AccessNode, subset: subsets.Subset
+) -> None:
+    """Order a lifted copy after the accesses of the elements it writes that came before its target ``written``.
+
+    A copy edge is made at its target, so whatever reaches the target came before it. A path that enters the target
+    through another writer's edge does not reach the copy node. What already follows the copy node keeps its place."""
+    if not any(e.src is not libnode and not e.data.is_empty() for e in state.in_edges(written)):
+        return
+    before_written = sdutils.find_upstream_nodes(written, state)
+    earlier = [
+        n for n in before_written if n is not written and isinstance(n, nodes.AccessNode) and n.data == written.data
+    ]
+    if not earlier:
+        return
+    before_libnode = sdutils.find_upstream_nodes(libnode, state)
+    after_libnode = sdutils.find_downstream_nodes(libnode, state)
+    facts = SymbolResolver().facts_at(state, written)
+
+    def touches(touched: subsets.Subset | None) -> bool:
+        return touched is None or subsets.intersects(touched, subset, facts) is not symbolic.Truth.FALSE
+
+    ends: list[nodes.Node] = []
+    for node in earlier:
+        if state.entry_node(node) is not state.entry_node(written):
+            continue
+        if any(touches(e.data.get_dst_subset(e, state)) for e in state.in_edges(node) if not e.data.is_empty()):
+            ends.append(node)
+        if any(touches(e.data.get_src_subset(e, state)) for e in state.out_edges(node) if not e.data.is_empty()):
+            ends += read_ends(state, node)
+    for end in dict.fromkeys(ends):
+        if end in before_written and end is not libnode and end not in before_libnode and end not in after_libnode:
+            state.add_order(end, libnode)
 
 
 @properties.make_properties
@@ -352,6 +388,7 @@ class InsertExplicitCopies(ppl.Pass):
             state.add_edge(libnode, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, dst_node, None, out_memlet)
             _carry_write_ordering(state, dst_node, libnode)
             order_against_competing_writes(state, libnode, src_node, dst_node, dst_name, dst_subset)
+            order_after_earlier_accesses(state, libnode, dst_node, dst_subset)
             count += 1
 
         return count

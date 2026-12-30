@@ -661,6 +661,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # After the targets have moved and renamed containers, whose names it writes into tasklet code
     if common.readable_cpu():
         InlineTaskletConnectors().apply_pass(sdfg, {})
+    frame.resolve_symbols_and_constants(sdfg)
 
     # Give the allocator a state at each loop/conditional boundary, so a transient whose shape depends
     # on a symbol assigned inside the block allocates after that symbol is defined.

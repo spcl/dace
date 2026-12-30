@@ -272,7 +272,7 @@ def test_a_counter_read_in_a_branch_after_its_bump_sees_the_inclusive_value():
     size = 37
     m = np.random.default_rng(0).uniform(-1.0, 1.0, size)
     sdfg = counter_read_after_bump_in_a_branch.to_sdfg(simplify=False)
-    canonicalize(sdfg, validate=True, peel_limit=4)
+    canonicalize(sdfg, validate=True)
     start, cnt = np.zeros(size, np.int64), np.zeros(1, np.int64)
     sdfg(m=m, start=start, cnt=cnt, N=size)
     assert np.array_equal(start, np.where(m > 0.0, np.arange(1, size + 1), 0))

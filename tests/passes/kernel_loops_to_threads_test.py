@@ -133,9 +133,9 @@ def test_a_loop_that_is_parallel_by_the_facts_around_the_kernel_goes_to_the_thre
     state = sdfg.add_state()
     entry, exit_node = state.add_map("columns", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
     call = state.add_nested_sdfg(nest, {"A"}, {"A"}, {"i": "i", "N": "N", "R": "R"})
-    whole = dace.Memlet("A[0:N + 2 * R, 0:N]")
-    state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="A", memlet=whole)
-    state.add_memlet_path(call, exit_node, state.add_write("A"), src_conn="A", memlet=whole)
+    whole = "A[0:N + 2 * R, 0:N]"
+    state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="A", memlet=dace.Memlet(whole))
+    state.add_memlet_path(call, exit_node, state.add_write("A"), src_conn="A", memlet=dace.Memlet(whole))
     sdfg.validate()
     assert KernelLoopsToThreads().apply_pass(sdfg, {}) == 1
     sdfg.validate()

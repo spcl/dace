@@ -720,6 +720,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         #: accumulators hoisted into a local scalar for the duration of the loop nest. Pushed by
         #: ``emit_map_entry``, read by ``write_and_resolve_expr``, drained by ``_generate_MapExit``.
         self._seq_accumulator_stack = []
+        # Map scope key -> whether its MapEntry opened a C scope, which its MapExit closes
+        self.map_scope_braced: dict[tuple, bool] = {}
         #: Map parameter -> the bytes of the integer type its loop declares it with (map_loop_ctypes).
         self.loop_variable_bytes: dict[str, int] = {}
         # Accumulator data-names whose map-exit WCR is folded by an enclosing GPU thread-block
@@ -754,9 +756,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         super().emit_interstate_variable_declaration(name, dtype, callsite_stream, sdfg)
 
     def map_scope_needs_brace(self, sdfg, state_dfg, node: nodes.MapEntry) -> bool:
-        """Whether the map's ``{ }`` scope bounds a declaration; without one the braces only nest. The entry and the
-        exit both ask, so the answer may depend on nothing the map's own code generation changes."""
+        """Whether the map's ``{ }`` scope bounds a declaration; without one the braces only nest."""
         if dynamic_map_inputs(state_dfg, node):
+            return True
+        if (
+            node.map.schedule in dtypes.GPU_SCHEDULES
+        ):  # the legacy GPU generator opens it and leaves the end to this one
             return True
         if node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
             return True
@@ -3889,7 +3894,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         held_reductions = []
 
         # Encapsulate map with a C scope
-        if self.map_scope_needs_brace(sdfg, state_dfg, node):
+        needs_brace = self.map_scope_needs_brace(sdfg, state_dfg, node)
+        self.map_scope_braced[self.map_scope_key(cfg, state_id, state_dfg, node)] = needs_brace
+        if needs_brace:
             callsite_stream.write("{", cfg, state_id, node)
 
         # Define all input connectors of this map entry
@@ -4165,7 +4172,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     result.write(f"{acc['target']} = {acc['var']};", cfg, state_id, node)
 
         # Close the encapsulating C scope only if the matching MapEntry opened one.
-        if self.map_scope_needs_brace(sdfg, state_dfg, map_node):
+        if self.map_scope_braced.pop(self.map_scope_key(cfg, state_id, state_dfg, map_node), True):
             callsite_stream.write("}", cfg, state_id, node)
 
         # Pop only parallel/team frames; nested sequential maps must not pop the outer frame.
@@ -4174,6 +4181,11 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 alias = self._frame.reduction_aliases.pop((sdfg.cfg_id, name), None)
                 if alias is not None:
                     self._dispatcher.defined_vars.remove(alias)
+
+    @staticmethod
+    def map_scope_key(cfg: ControlFlowRegion, state_id: int, state_dfg: SDFGState, entry: nodes.MapEntry) -> tuple:
+        """Key pairing a MapExit with its MapEntry, even across distinct Map copies."""
+        return (cfg.cfg_id, state_id, state_dfg.node_id(entry))
 
 
 class ReadableKeywordRemover(cpp.DaCeKeywordRemover):

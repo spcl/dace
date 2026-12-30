@@ -2,8 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Simplification pass that removes ``ConditionalBlock`` nodes whose condition is provably constant."""
 
-import ast
-import itertools
 import re
 from functools import lru_cache
 from typing import Any
@@ -147,16 +145,6 @@ def constant_truth(code: CodeBlock, sdfg: SDFG) -> bool | None:
     return None
 
 
-def relaxed_bounds(bound, clamp: type) -> list:
-    """``bound`` and the bounds past it that drop a ``clamp`` (``Min`` for an upper bound, ``Max`` for a lower one).
-
-    Dropping an argument of the clamp only widens the range, which holds wherever the clamp enters with a coefficient
-    of 1, the form an index-set split writes (``i < min(x, N)``).
-    """
-    clamps = [c for c in bound.atoms(clamp) if not (bound - c).has(c)]
-    return [bound, *(bound.subs(c, argument) for c in clamps for argument in c.args)]
-
-
 def guard_crossing(
     expr: SymbolicType | str, var: str, bound: SymbolicType | str, strict: bool, facts: Facts
 ) -> SymbolicType | None:
@@ -194,6 +182,32 @@ def guard_crossing(
         if not is_integral(square):
             return None
         return (int_sqrt(square - 1) + 1 if strict else int_sqrt(square) + 1) - shift
+    return None
+
+
+def at_crossing(
+    relation: symbolic.Relation, ranges: dict[str, tuple[SymbolicType, SymbolicType]], facts: Facts
+) -> symbolic.Relation | None:
+    """An increasing guard ``g(i) < c`` as ``i < x`` at its crossing ``x`` (:func:`guard_crossing`), for an iterator ``i``
+    of ``ranges`` that starts at 0 or above. ``None`` for any other relation."""
+    if relation.kind not in (symbolic.RelationKind.LT, symbolic.RelationKind.LE):
+        return None
+    for varying, bound in ((relation.lhs, relation.rhs), (relation.rhs, relation.lhs)):
+        moving = ranges.keys() & {str(s) for s in varying.free_symbols}
+        if len(moving) != 1 or isinstance(varying, sympy.Symbol) or moving & {str(s) for s in bound.free_symbols}:
+            continue
+        [name] = moving
+        if not provably_nonnegative(ranges[name][0], facts):
+            return None
+        below = varying is relation.lhs
+        strict = (relation.kind is symbolic.RelationKind.LT) == below
+        crossing = guard_crossing(varying, name, bound, strict, facts)
+        if crossing is None:
+            return None
+        iterator = symbolic.symbol(name)
+        if below:
+            return symbolic.Relation(symbolic.RelationKind.LT, iterator, crossing)
+        return symbolic.Relation(symbolic.RelationKind.LE, crossing, iterator)
     return None
 
 
@@ -268,31 +282,25 @@ class LiftTrivialIf(ppl.Pass):
     def _trivially_true(self, code: CodeBlock, cfb: ConditionalBlock) -> bool:
         if constant_truth(code, cfb.sdfg) is True:
             return True
-        return self._range_verdict(code, cfb) == "true" or self.facts_verdict(code, cfb) is symbolic.Truth.TRUE
+        return self.facts_verdict(code, cfb) is symbolic.Truth.TRUE
 
     def _trivially_false(self, code: CodeBlock, cfb: ConditionalBlock) -> bool:
         if constant_truth(code, cfb.sdfg) is False:
             return True
-        return self._range_verdict(code, cfb) == "false" or self.facts_verdict(code, cfb) is symbolic.Truth.FALSE
+        return self.facts_verdict(code, cfb) is symbolic.Truth.FALSE
 
     def decided(self, code: CodeBlock, cfb: ConditionalBlock) -> bool | None:
         """``True`` when :meth:`_trivially_true` holds, else ``False`` when :meth:`_trivially_false` does, else
         ``None``: their checks run once each."""
         constant = constant_truth(code, cfb.sdfg)
-        if constant is True:
-            return True
-        ranged = self._range_verdict(code, cfb)
-        if ranged == "true":
-            return True
+        if constant is not None:
+            return constant
         truth = self.facts_verdict(code, cfb)
-        if truth is symbolic.Truth.TRUE:
-            return True
-        if constant is False or ranged == "false" or truth is symbolic.Truth.FALSE:
-            return False
-        return None
+        return None if truth is symbolic.Truth.UNKNOWN else truth is symbolic.Truth.TRUE
 
     def facts_verdict(self, code: CodeBlock, cfb: ConditionalBlock) -> symbolic.Truth:
-        """Whether a comparison guard (or its negation) holds under the facts at ``cfb``."""
+        """Whether a comparison guard (or its negation) holds under the facts at ``cfb`` and over the ranges of the loops
+        whose iterators it names."""
         if code is None or code.language != dace.dtypes.Language.Python:
             return symbolic.Truth.UNKNOWN
         try:
@@ -301,12 +309,26 @@ class LiftTrivialIf(ppl.Pass):
             return symbolic.Truth.UNKNOWN
         negated = isinstance(condition, sympy.Not)
         relation = symbolic.comparison_relation(condition.args[0] if negated else condition)
-        if relation is None or None in (
-            symbolic.provable_expression(relation.lhs),
-            symbolic.provable_expression(relation.rhs),
-        ):
+        if relation is None:
             return symbolic.Truth.UNKNOWN
-        truth = symbolic.ask(relation, self.facts_at(cfb))
+        found = self._loop_iter_ranges(cfb, symbolic.relation_names(relation))
+        ranges = {name: bounds for name, bounds in found.items() if bounds is not None}
+        sides = (relation.lhs, relation.rhs)
+        # An element of a container is a number here only if a range reads it too, which holds it fixed in the loop
+        fixed = {name for bounds in ranges.values() for bound in bounds for name in symbolic.arrays(bound)}
+        if any(symbolic.provable_expression(s, reads=True) is None or symbolic.arrays(s) - fixed for s in sides):
+            return symbolic.Truth.UNKNOWN
+        facts = self.facts_at(cfb).with_relations(
+            symbolic.Relation(symbolic.RelationKind.LE, low, high)
+            for name, (first, last) in ranges.items()
+            for low, high in ((first, symbolic.symbol(name)), (symbolic.symbol(name), last))
+        )
+        # Z3 does not know the value of the integer root that the split at ``i * i < N`` puts into the range. The crossing
+        # names the same root, so this guard is decided there
+        crossed = at_crossing(relation, ranges, facts)
+        truth = symbolic.Truth.UNKNOWN if crossed is None else symbolic.ask(crossed, facts)
+        if truth is symbolic.Truth.UNKNOWN:
+            truth = symbolic.ask(relation, facts)
         if negated and truth is not symbolic.Truth.UNKNOWN:
             return symbolic.Truth.FALSE if truth is symbolic.Truth.TRUE else symbolic.Truth.TRUE
         return truth
@@ -331,132 +353,6 @@ class LiftTrivialIf(ppl.Pass):
                     ranges[graph.loop_variable] = (start, end) if step.is_positive else (end, start)
             graph = graph.parent_graph
         return ranges
-
-    @staticmethod
-    def _cmp_verdict(opname: str, c, start, end, facts: symbolic.Facts) -> str:
-        """Whether ``i <opname> c`` is ``'true'`` / ``'false'`` for every ``i`` in
-        ``[start, end]``, or ``'unknown'`` when the bounds are too symbolic to
-        decide. ``c``, ``start`` and ``end`` are symbolic; a verdict is only
-        returned when the deciding difference reduces to a concrete number."""
-
-        def num(x):
-            s = symbolic.simplify(x, facts)
-            return s if s.is_number else None
-
-        def pos(x):  # provably x > 0
-            n = num(x)
-            return n is not None and n > 0
-
-        def nonneg(x):  # provably x >= 0
-            n = num(x)
-            return n is not None and n >= 0
-
-        def single_point(x_lo, x_hi, target):  # provably start == end == target
-            return nonneg(x_hi - x_lo) and not pos(x_hi - x_lo) and num(x_lo - target) == 0
-
-        if opname == "Eq":  # i == c
-            if pos(start - c) or pos(c - end):
-                return "false"
-            if single_point(start, end, c):
-                return "true"
-        elif opname == "NotEq":  # i != c
-            if pos(start - c) or pos(c - end):
-                return "true"
-            if single_point(start, end, c):
-                return "false"
-        elif opname == "Lt":  # i < c
-            if pos(c - end):
-                return "true"
-            if nonneg(start - c):
-                return "false"
-        elif opname == "LtE":  # i <= c
-            if nonneg(c - end):
-                return "true"
-            if pos(start - c):
-                return "false"
-        elif opname == "Gt":  # i > c
-            if pos(start - c):
-                return "true"
-            if nonneg(c - end):
-                return "false"
-        elif opname == "GtE":  # i >= c
-            if nonneg(start - c):
-                return "true"
-            if pos(c - end):
-                return "false"
-        return "unknown"
-
-    def _range_verdict(self, code: CodeBlock, cfb: ConditionalBlock) -> str:
-        """Whether guard ``code`` is a tautology (``'true'``) or contradiction
-        (``'false'``) over an enclosing loop's iteration range, else ``'unknown'``.
-        Recognizes ``ivar <cmp> C`` / ``C <cmp> ivar`` (with a loop-invariant ``C``)
-        and ``not(<compare>)``, matching the compared variable to the enclosing
-        ``LoopRegion`` whose iterator it is."""
-        if code is None or code.language != dace.dtypes.Language.Python:
-            return "unknown"
-        try:
-            node = ast.parse(truncated_code(code.as_string, cfb.sdfg)).body[0]
-        except (SyntaxError, IndexError, TypeError):
-            return "unknown"
-        names = {sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name)}
-        ivar_to_range = {iv: bounds for iv, bounds in self._loop_iter_ranges(cfb, names).items() if bounds is not None}
-        if not ivar_to_range:
-            return "unknown"
-        if isinstance(node, ast.Expr):
-            node = node.value
-        negate = isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
-        if negate:
-            node = node.operand
-        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
-            return "unknown"
-        left, op, right = node.left, node.ops[0], node.comparators[0]
-        opname = type(op).__name__
-
-        def name_of(n):
-            return n.id if isinstance(n, ast.Name) else None
-
-        def ivar_in(n):
-            names = {sub.id for sub in ast.walk(n) if isinstance(sub, ast.Name)} & ivar_to_range.keys()
-            return next(iter(names)) if len(names) == 1 else None
-
-        lvar, rvar = ivar_in(left), ivar_in(right)
-        if lvar and not rvar:
-            ivar, varying, other = lvar, left, right
-        elif rvar and not lvar:
-            ivar, varying, other = rvar, right, left
-            opname = {"Lt": "Gt", "LtE": "GtE", "Gt": "Lt", "GtE": "LtE"}.get(opname, opname)
-        else:
-            return "unknown"
-        try:
-            c = symbolic.pystr_to_symbolic(ast.unparse(other))
-            if name_of(varying) != ivar:
-                # An increasing guard ``g(i) < c`` is ``i < x`` at its crossing ``x`` (``i * 8192 < N``, ``i * i < N``
-                # over ``i >= 0``): the bare comparison the split that put ``x`` into the loop bounds decides.
-                if opname not in ("Lt", "LtE", "Gt", "GtE") or not symbolic.provably_nonnegative(
-                    ivar_to_range[ivar][0], cfb.sdfg.facts()
-                ):
-                    return "unknown"
-                c = guard_crossing(
-                    ast.unparse(varying), ivar, c, strict=opname in ("Lt", "GtE"), facts=self.facts_at(cfb)
-                )
-                if c is None:
-                    return "unknown"
-                opname = {"Lt": "Lt", "LtE": "Lt", "Gt": "GtE", "GtE": "GtE"}[opname]
-        except Exception:
-            return "unknown"
-        if symbolic.pystr_to_symbolic(ivar) in c.free_symbols:
-            return "unknown"  # C must be loop-invariant
-        start, end = ivar_to_range[ivar]
-        facts = cfb.sdfg.facts()
-        # A wider range answers for the iterations inside it, so each argument of a clamp may stand in for the clamp.
-        verdict = "unknown"
-        for low, high in itertools.product(relaxed_bounds(start, sympy.Max), relaxed_bounds(end, sympy.Min)):
-            verdict = self._cmp_verdict(opname, c, low, high, facts)
-            if verdict != "unknown":
-                break
-        if negate and verdict != "unknown":
-            verdict = "false" if verdict == "true" else "true"
-        return verdict
 
     def dead_branch(self, cond: CodeBlock | None, cfb: ConditionalBlock) -> bool:
         """Whether a branch of ``cfb`` guarded by ``cond`` can never run: a condition that is false (statically or over

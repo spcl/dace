@@ -622,7 +622,7 @@ def reduction_identity(dtype: typeclass, red: ReductionType) -> Any:
         ReductionType.Bitwise_Or: lambda x: x(0),
         ReductionType.Bitwise_Xor: lambda x: x(0),
     }
-    if red not in _VALUE_GENERATORS:
+    if red not in _VALUE_GENERATORS or isinstance(dtype, struct):  # a structure has no neutral value
         return None
     return _VALUE_GENERATORS[red](dtype)
 

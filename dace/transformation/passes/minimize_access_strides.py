@@ -254,6 +254,7 @@ class UndecidableStride(Exception):
 def cancel_common_positive_factors(left: sympy.Expr, right: sympy.Expr) -> tuple[sympy.Expr, sympy.Expr]:
     """Cancel multiplicative factors shared by ``left`` and ``right`` when every cancelled factor is provably positive
     under positive array extents (e.g. ``C * D * H * W`` vs ``D * H * W`` -> ``C`` vs ``1``)."""
+    # Z3 may not order products of several extents: what is left is linear in the common case
     if not (isinstance(left, sympy.Mul) or isinstance(right, sympy.Mul)):
         return left, right
     l_factors = list(sympy.Mul.make_args(left))
@@ -281,6 +282,7 @@ def cancel_common_positive_factors(left: sympy.Expr, right: sympy.Expr) -> tuple
 
 def product_at_least_one(expr: sympy.Expr, extents) -> bool:
     """Whether a product ``expr`` is provably >= 1 under ``extents`` because each factor is provably >= 1."""
+    # Asked factor by factor, as Z3 may not decide a product of several extents
     factors = sympy.Mul.make_args(expr)
     if len(factors) < 2:
         return False
