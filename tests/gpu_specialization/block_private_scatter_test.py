@@ -252,8 +252,8 @@ def test_each_version_of_a_state_names_the_private_scalar_it_declares():
     kernels = [kernel for kernel in re.findall(r"__global__ void .*?\n}\n", code, re.DOTALL) if "shifted" in kernel]
     assert len(kernels) == 4  # one per version
     for kernel in kernels:
-        declared = re.findall(r"\bdouble (private_value\w*);", kernel)
-        assert declared and all(re.search(rf"\b{name} = ", kernel) for name in declared), kernel
+        declared = re.findall(r"\bdouble (private_value\w*)(?:;| =)", kernel)
+        assert declared and set(re.findall(r"\bprivate_value\w*", kernel)) == set(declared), kernel
 
 
 @pytest.mark.parametrize(
