@@ -145,17 +145,13 @@ class ControlFlowBlockReachability(ppl.Pass):
         :return: For each control flow region, a dictionary mapping each control flow block to its other reachable
                  control flow blocks.
         """
-        if top_sdfg.parent_sdfg is None:
-            # A recursive walk looks at every node of every state for nested SDFGs: one is enough
-            tree = cfg_list = top_sdfg.reset_cfg_list()
-        else:
-            # Rebuilding the list of the whole tree for each nested SDFG is quadratic
-            tree, cfg_list = list(top_sdfg.all_control_flow_regions(recursive=True)), top_sdfg.cfg_list
-            if not {id(cfg) for cfg in tree} <= {id(cfg) for cfg in cfg_list}:
-                cfg_list = top_sdfg.reset_cfg_list()
+        # Rebuilding the list of the whole tree for each nested SDFG is quadratic
+        tree, cfg_list = list(top_sdfg.all_control_flow_regions(recursive=True)), top_sdfg.cfg_list
+        if not {id(cfg) for cfg in tree} <= {id(cfg) for cfg in cfg_list}:
+            cfg_list = top_sdfg.reset_cfg_list()
         sdfgs = [cfg for cfg in tree if isinstance(cfg, SDFG)]
         blocks = reachability.BlockReachability(sdfgs)
-        # ``cfg_id`` is a scan of the list just rebuilt; index it once instead of once per block.
+        # ``cfg_id`` is a scan of the list; index it once instead of once per block.
         cfg_ids = {id(cfg): cfg_id for cfg_id, cfg in enumerate(cfg_list)}
 
         single_level_reachable: dict[int, dict[ControlFlowBlock, OrderedSet[ControlFlowBlock]]] = defaultdict(

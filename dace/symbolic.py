@@ -329,11 +329,14 @@ def undeclared(value: Any) -> Any:
 
 
 def _on_undeclared(operator: Callable[..., Any]) -> Callable[..., Any]:
-    """``operator`` applied to undeclared symbols."""
+    """``operator`` applied to undeclared symbols. A result that is an operand (``N + 0``) is the given one, declared."""
 
     @wraps(operator)
     def apply(*operands: Any) -> Any:
-        return operator(*map(undeclared, operands))
+        result = operator(*map(undeclared, operands))
+        if type(result) is symbol:
+            return next((operand for operand in operands if type(operand) is symbol and operand == result), result)
+        return result
 
     return apply
 

@@ -235,6 +235,16 @@ def test_a_computed_size_brings_no_declaration():
     assert sdfg.symbols == {"N": dace.int32} and not sdfg.symbol_repo.predicates
 
 
+# Reproducer (never remove): the shape ``[N + 0]`` declared an int64 ``N`` as int32 (in_place_row_kernel of the block FFT)
+@pytest.mark.parametrize("shift", ["N + 0", "0 + N", "N - 0", "N * 1", "N**1"])
+def test_an_operation_that_changes_nothing_keeps_the_declaration(shift: str):
+    size = eval(shift, {"N": dace.symbol("N", dace.int64, positive=True)})
+    sdfg = dace.SDFG("unchanged_size")
+    sdfg.add_array("A", [size], dace.float64)
+    assert sdfg.symbols == {"N": dace.int64}
+    assert sdfg.symbol_repo.predicates["N"] == {symbolic.Predicate.POSITIVE}
+
+
 @pytest.mark.parametrize("keywords", [{"even": True}, {"integer": False}, {"postive": True}, {"positive": False}])
 def test_a_symbol_rejects_keywords_it_does_not_support(keywords):
     with pytest.raises(TypeError, match="does not support"):
@@ -286,6 +296,8 @@ def test_validation_rejects_a_negative_extent():
 if __name__ == "__main__":
     test_replacing_a_symbol_folds_roundings_of_integers()
     test_a_computed_size_brings_no_declaration()
+    for shift in ("N + 0", "0 + N", "N - 0", "N * 1", "N**1"):
+        test_an_operation_that_changes_nothing_keeps_the_declaration(shift)
     test_a_symbol_rejects_keywords_it_does_not_support({"even": True})
     test_a_shape_declares_its_symbol_like_add_symbol()
     test_a_shape_adds_its_predicates_to_a_declared_symbol()
