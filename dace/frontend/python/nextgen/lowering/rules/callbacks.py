@@ -31,7 +31,7 @@ from dace import data, dtypes, symbolic
 from dace.config import Config
 from dace.frontend.python import astutils, iterators, rebound_values, return_hints
 from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, InvalidProgram
-from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
+from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt, is_shift_statement
 from dace.frontend.python.nextgen.canonical.effects import MODIFYING_METHODS
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
@@ -107,6 +107,18 @@ _IN_PLACE_OPERATORS = {
     ast.BitXor: operator.ixor,
     ast.BitAnd: operator.iand,
 }
+
+
+def _shift(left: Any, right: Any, is_left: bool) -> None:
+    """
+    Runs ``left << right`` or ``left >> right`` as a statement. If it points to an array, it is a memlet between two
+    containers, which copies the elements. Other objects can define what the operator does.
+    """
+    target, source = (left, right) if is_left else (right, left)
+    if isinstance(target, numpy.ndarray):
+        target[...] = source
+    else:
+        (operator.lshift if is_left else operator.rshift)(left, right)
 
 
 @rule(OpaqueStmt)
@@ -1260,6 +1272,8 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
     from dace.frontend.python.nextgen.semantics.inferred import is_literal_constant
 
     class _Restorer(ast.NodeTransformer):
+        in_dataflow = False
+
         def visit_Assign(self, node: ast.Assign) -> ast.stmt:
             update, value = getattr(node, "augmented_op", None), node.value
             self.generic_visit(node)
@@ -1277,6 +1291,13 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             if astutils.unparse(value.left) != astutils.unparse(node.targets[0]):
                 return node
             return ast.copy_location(ast.AugAssign(target=node.targets[0], op=update, value=value.right), node)
+
+        def visit_Expr(self, node: ast.Expr) -> ast.stmt:
+            if is_shift_statement(node) and not self.in_dataflow:
+                function = ast.Name(id=_constant_reference(_shift, state), ctx=ast.Load())
+                is_left = ast.Constant(isinstance(node.value.op, ast.LShift))
+                node.value = ast.Call(func=function, args=[node.value.left, node.value.right, is_left], keywords=[])
+            return self.generic_visit(node)
 
         def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
             # In Python, fields of these containers are not attributes, and the error could not leave the callback
@@ -1340,8 +1361,8 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             # The interpreter supports ``with dace.tasklet:``. The bodies of ``@dace.map`` functions have no original
             # statement.
             if node.original is not None:
-                return self.visit(node.original)
-            return self._with_block("tasklet", [], node.statements, node)
+                return self._visit_dataflow(node.original)
+            return self._visit_dataflow(self._with_block("tasklet", [], node.statements, node))
 
         def _with_block(self, name: str, arguments: list[ast.expr], body: list[ast.stmt], node: ast.stmt) -> ast.With:
             """Creates a ``with dace.<name>:`` statement."""
@@ -1349,10 +1370,17 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             if arguments:
                 context = ast.Call(func=context, args=arguments, keywords=[])
             block = ast.With(items=[ast.withitem(context_expr=context, optional_vars=None)], body=body)
-            return ast.copy_location(self.generic_visit(block), node)
+            return ast.copy_location(block if name == "tasklet" else self.generic_visit(block), node)
+
+        def _visit_dataflow(self, node: ast.stmt) -> ast.stmt:
+            """Visits explicit dataflow, whose memlets the interpreter supports."""
+            previous, self.in_dataflow = self.in_dataflow, True
+            result = self.visit(node)
+            self.in_dataflow = previous
+            return result
 
         def visit_ExplicitConsume(self, node) -> ast.stmt:
             # Canonicalization always stores the original function
-            return self.visit(node.original)
+            return self._visit_dataflow(node.original)
 
     return ast.fix_missing_locations(_Restorer().visit(astutils.copy_tree(statement)))

@@ -123,7 +123,7 @@ def test_stream_push():
                 a << A[i]
                 b >> S_out(-1)
                 b = a
-        B[:] = S_out.pop()
+        S_out >> B
 
     sdfg = program.to_sdfg(simplify=True)
     # Stream push is possible
@@ -135,7 +135,7 @@ def test_stream_pop():
     @dace.program
     def program(A: dace.float32[N], B: dace.float32[N]):
         S_in = dace.define_stream(dace.float32, N)
-        S_in.push(A)
+        S_in << A
         for i in dace.map[0:N]:
             with dace.tasklet:
                 a << S_in(-1)

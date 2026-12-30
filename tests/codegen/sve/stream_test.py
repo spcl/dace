@@ -16,7 +16,7 @@ def test_stream_push():
                 s >> stream(-1)
                 s = 42.0
 
-        B[:] = stream.pop()
+        stream >> B
 
     code = get_code(program)
 

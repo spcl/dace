@@ -11,6 +11,7 @@ create a callback instead, as they may refer to a container that is only availab
 """
 
 import ast
+import contextlib
 import copy
 import numbers
 from collections.abc import Iterator
@@ -19,11 +20,12 @@ from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceUsageError
 from dace.frontend.python.memlet_parser import parse_memlet
-from dace.frontend.python.nextgen.canonical.cpa import ExplicitConsume, ExplicitTasklet
+from dace.frontend.python.nextgen.canonical.cpa import ExplicitConsume, ExplicitTasklet, split_memlet
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indirect_index_reads,
+    nondegenerate_shape,
     promote_index_reads,
     resolve_access,
     substitute_index_reads,
@@ -31,7 +33,7 @@ from dace.frontend.python.nextgen.lowering.access import (
 )
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise
 from dace.frontend.python.nextgen.lowering.mechanisms.tasklet_indices import wrap_tasklet_indices
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
 from dace.frontend.python.nextgen.semantics.accesses import LocationShim
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
@@ -565,6 +567,83 @@ def lower_explicit_consume(statement: ExplicitConsume, state: LoweringState) -> 
             tasklet = ExplicitTasklet(label=statement.label, statements=statement.statements, location=statement)
             lower_explicit_tasklet(tasklet, state, extra_inputs={statement.element: element_memlet})
     state.context.restore_names((statement.pe_index, statement.element), previous)
+
+
+def lower_container_memlet(statement: ast.Expr, state: LoweringState) -> bool:
+    """
+    Lowers a memlet between two containers, such as ``tmp << A[i]``, ``A[i] >> stream(-1)``, or
+    ``tmp >> B(1, lambda a, b: a + b)[:]``.
+
+    :return: False if an operand is not a container, so that the statement is an operator of Python.
+    :raises DaceUsageError: If the sizes differ, or if the index of a target that is not simply overwritten depends on data.
+    """
+    source, target = statement.value.left, statement.value.right
+    if isinstance(statement.value.op, ast.LShift):
+        source, target = target, source
+    (source, _), (target, annotations) = split_memlet(source), split_memlet(target)
+    source_descriptor, target_descriptor = _container_descriptor(source, state), _container_descriptor(target, state)
+    to_stream = isinstance(target_descriptor, data.Stream)
+    if target_descriptor is None or (source_descriptor is None and not to_stream):
+        return False
+
+    source_access = target_access = None
+    with contextlib.suppress(UnsupportedFeatureError):  # An index that depends on data
+        source_access = resolve_access(source, state)
+    with contextlib.suppress(UnsupportedFeatureError):
+        target_access = resolve_access(target, state)
+
+    has_same_size = None
+    if source_access is not None and target_access is not None:
+        has_same_size = symbolic.equal(source_access.subset.num_elements(), target_access.subset.num_elements())
+    is_array_copy = not to_stream and not isinstance(source_descriptor, data.Stream)
+    if is_array_copy and has_same_size is False and (len(annotations) == 2 or not source_access.is_scalar_access):
+        raise DaceUsageError(None, statement, "The two sides of a memlet have different sizes")
+    is_assignment = is_array_copy and len(annotations) < 2
+    if has_same_size:  # An assignment cannot change the shape
+        is_assignment &= nondegenerate_shape(source_access.subset) == nondegenerate_shape(target_access.subset)
+    if is_assignment:
+        if not isinstance(target, ast.Subscript) and isinstance(target_descriptor, data.Array):
+            target = ast.Subscript(target, ast.Slice(), ast.Store())
+        assignment = ast.copy_location(ast.Assign(targets=[target], value=source), statement)
+        lower_statement(ast.fix_missing_locations(assignment), state)
+        return True
+
+    if source_access is None:
+        source_access = _value_container(source, state, statement)
+    if source_access is None:
+        name = ast.copy_location(ast.Name(state.context.fresh_name("__source"), ast.Store()), statement)
+        lower_statement(ast.copy_location(ast.Assign(targets=[name], value=source), statement), state)
+        source_access = resolve_access(name, state)
+    if target_access is None:
+        raise DaceUsageError(
+            None, statement, "The index of a memlet target depends on data. Use a tasklet or an assignment instead"
+        )
+
+    volume = state.inference.constant_int(annotations[0]) if annotations else None
+    wcr = annotations[1] if len(annotations) == 2 else None
+    if wcr is not None and not to_stream and source_access.is_scalar_access and target_access.is_scalar_access:
+        # Code generation does not support conflict resolution in copies of a single element
+        in_memlet = Memlet(data=source_access.container, subset=source_access.subset)
+        out_memlet = Memlet.simple(target_access.container, target_access.subset, wcr_str=wcr)
+        label = f"memlet_{getattr(statement, 'lineno', 0)}"
+        state.emitter.emit_tasklet(label, "__out = __inp", {"__inp": in_memlet}, {"__out": out_memlet})
+    else:
+        memlet = Memlet.simple(
+            source_access.container,
+            source_access.subset,
+            wcr_str=wcr,
+            other_subset_str=target_access.subset,
+            num_accesses=volume,
+        )
+        state.emitter.emit(tn.CopyNode(target=target_access.container, memlet=memlet))
+    state.context.record_value(target_access.container)
+    return True
+
+
+def _container_descriptor(expression: ast.expr, state: LoweringState) -> data.Data | None:
+    """The descriptor of the container that a memlet accesses, or None if there is none in compiled code."""
+    base = resolve_access(expression.value if isinstance(expression, ast.Subscript) else expression, state)
+    return None if base is None or isinstance(base.descriptor.dtype, dtypes.pyobject) else base.descriptor
 
 
 def _language(statement: ExplicitTasklet, intrinsic_code: str | None, state: LoweringState) -> dtypes.Language:

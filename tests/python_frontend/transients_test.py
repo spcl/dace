@@ -15,11 +15,11 @@ def transients(A: dace.float32[n]):
     oscalar = 0
     for i in dace.map[0:n]:
         if A[i] >= 0.5:
-            ostream.push(A[i])
+            A[i] >> ostream(-1)
             with dace.tasklet:
                 out >> oscalar(1, lambda a, b: a + b)
                 out = 1
-    oarray[:] = ostream.pop()
+    ostream >> oarray
     return oscalar, oarray
 
 
@@ -38,8 +38,8 @@ def push_every_element(A: dace.float32[n]):
     ostream = dace.define_stream(dace.float32, n)
     oarray = dace.define_local([n], dace.float32)
     for i in dace.map[0:n]:
-        ostream.push(A[i])
-    oarray[:] = ostream.pop()
+        A[i] >> ostream(-1)
+    ostream >> oarray
     return oarray
 
 
