@@ -13,7 +13,7 @@ from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictChec
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
-N = dace.symbol("N")
+N = dace.symbol("N", dace.int64)
 
 
 def staged_running_max() -> dace.SDFG:
