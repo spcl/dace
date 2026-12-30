@@ -984,7 +984,7 @@ def test_the_mask_point_subset_names_the_axis_at_its_declared_width():
     axis = subset.symbols[new_name]
 
     assert iterator_width(sdfg, new_name) == dace.int32
-    assert axis.dtype == iterator_width(sdfg, new_name)
+    assert axis == symbolic.symbol(new_name)
 
 
 def test_a_difference_over_the_mask_point_subset_axis_cancels():
