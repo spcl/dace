@@ -36,9 +36,7 @@ from dace.sdfg.state import (
     UnstructuredControlFlow,
     last_condition_negates_the_others,
 )
-from dace.sdfg.symbol_repo import premise_check, program_premises
-from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type
-from dace.sdfg.validation import validate_declared_symbols
+from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.scopes import AccessInstances, AllocationScopes, CodegenAnalysisPipeline
 from dace.transformation.passes.cpu_specialization import supply_num_threads
@@ -158,7 +156,6 @@ class DaCeCodeGenerator:
         self._symbol_resolver = SymbolResolver()
         self._struct_types: dict[SDFG, dict[str, dtypes.struct]] = {}
         fsyms = self.free_symbols(sdfg)
-        validate_declared_symbols(sdfg, fsyms)
         self.arglist = sdfg.arglist(scalars_only=False, free_symbols=fsyms)
 
         self.resolve_symbols_and_constants(sdfg)
@@ -520,23 +517,12 @@ struct {mangle_dace_state_struct_name(sdfg)} {{
                     sdfg,
                 )
 
-        # Rejects values that violate declared symbol facts
-        premises = program_premises(sdfg)
-        if premises:
-            readable = {name: stype for name, stype in sdfg.symbols.items() if name in self.free_symbols(sdfg)}
-            callsite_stream.write(premise_check(sdfg.name, initparams, premises, readable), sdfg)
-
         callsite_stream.write(
             f"""
 DACE_EXPORTED {mangle_dace_state_struct_name(sdfg)} *__dace_init_{sdfg.name}({initparams})
 {{""",
             sdfg,
         )
-        if premises:
-            callsite_stream.write(
-                f"    if (__dace_check_premises_{sdfg.name}({initparamnames}) != 0) return nullptr;\n", sdfg
-            )
-
         # Before anything here can start a team: threads keep the stack they start with
         large_arrays = any(
             desc.transient and desc.storage == dtypes.StorageType.Register and desc.storage.force
@@ -1610,22 +1596,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         global_symbols.update({aname: arr.dtype for aname, arr in sdfg.arrays.items()})
         interstate_symbols = {}
         for cfr in sdfg.all_control_flow_regions():
-            if isinstance(cfr, LoopRegion) and cfr.loop_variable is not None and cfr.init_statement is not None:
-                if not cfr.loop_variable in interstate_symbols:
-                    declared = sdfg.symbol_repo.declared(cfr).types.get(cfr.loop_variable)
-                    if declared is not None:
-                        interstate_symbols[cfr.loop_variable] = declared
-                    elif cfr.loop_variable in global_symbols:
-                        interstate_symbols[cfr.loop_variable] = global_symbols[cfr.loop_variable]
-                    else:
-                        l_end = loop_analysis.get_loop_end(cfr)
-                        l_start = loop_analysis.get_init_assignment(cfr)
-                        l_step = loop_analysis.get_loop_stride(cfr)
-                        interstate_symbols[cfr.loop_variable] = infer_iteration_symbol_type(
-                            l_start, l_end, l_step, symbols=global_symbols
-                        )
-                if not cfr.loop_variable in global_symbols:
-                    global_symbols[cfr.loop_variable] = interstate_symbols[cfr.loop_variable]
+            if isinstance(cfr, LoopRegion) and cfr.loop_variable and cfr.init_statement is not None:
+                # All loops with this iterator share one C++ variable
+                iterator = cfr.loop_variable
+                own = cfr.new_symbols(global_symbols).get(iterator, global_symbols.get(iterator))
+                widest = dtypes.result_type_of(own, interstate_symbols.get(iterator, own))
+                interstate_symbols[iterator] = global_symbols[iterator] = widest
                 # Further loop-carried symbols defined by the init statement (e.g. address cursors)
                 for name, rhs in loop_analysis.get_assignments(cfr.init_statement).items():
                     if name == cfr.loop_variable or name in interstate_symbols:
@@ -1677,7 +1653,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         symbol_types = {
             k: v for k, v in global_symbols.items() if v is not None and v not in (dtypes.complex64, dtypes.complex128)
         }
-        with symbolic.serialization_symbol_dtypes(symbol_types, inherit=True):
+        with symbolic.printing_symbol_types(symbol_types):
             states_generated = self.generate_states(sdfg, global_stream, callsite_stream)
         if is_top_level:
             # Code generated from here on (e.g., deallocation in the exit function) uses the state struct

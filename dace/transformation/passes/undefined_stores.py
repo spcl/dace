@@ -14,7 +14,6 @@ from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import data_out_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis.analysis import stores_undefined
 from dace.transformation.passes.canonicalize.dead_stores import drop_writer
 
@@ -50,7 +49,6 @@ def drop_undefined_store(state: SDFGState, tasklet: nodes.Tasklet) -> None:
             remove_if_only_ordering(state, node)
 
 
-@transformation.explicit_cf_compatible
 class DropUndefinedStores(ppl.Pass):
     """Remove the tasklets that store undefined contents, keeping the order they gave."""
 

@@ -26,8 +26,8 @@ def four_vector_statements(a: dace.float64[3], b: dace.float64[3], out: dace.flo
 
 
 def test_statements_over_constant_extents_derive_no_facts():
-    derive = FactsAnalysis.derive_facts
-    with mock.patch.object(FactsAnalysis, "derive_facts", autospec=True, side_effect=derive) as derived:
+    derive = FactsAnalysis.facts_in_scope
+    with mock.patch.object(FactsAnalysis, "facts_in_scope", autospec=True, side_effect=derive) as derived:
         four_vector_statements.to_sdfg(simplify=False)
     assert derived.call_count == 0
 
@@ -43,7 +43,7 @@ def test_a_broadcast_over_a_plain_symbol_needs_no_facts():
     assert extents_need_facts([n], [m], sdfg)
     assert extents_need_facts([n + 1], [1], sdfg)
     assert extents_need_facts([n], [1], sdfg, {n: m + 1})
-    sdfg.symbol_repo.params.relations.add(symbolic.Relation(symbolic.RelationKind.LE, m, n))
+    sdfg.symbol_repo.relations.add(symbolic.Relation(symbolic.RelationKind.LE, m, n))
     assert extents_need_facts([m], [1], sdfg)
 
 

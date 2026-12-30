@@ -11,11 +11,10 @@ from dace import data as dt
 from dace import properties, symbolic
 from dace import sdfg as sd
 from dace.data import Scalar
-from dace.sdfg.state import LoopRegion, SymbolResolver, is_written
+from dace.sdfg.state import LoopRegion, is_written
 from dace.subsets import Range
 from dace.symbolic import issymbolic, pystr_to_symbolic
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import (
     ConditionUniqueWrites,
     FindAccessStates,
@@ -45,7 +44,6 @@ def canonicalize_index_symbols(*index_groups: list[list[tuple | None]]) -> None:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class LoopLocalMemoryReduction(ppl.Pass):
     """
     This pass replaces thread-local array accesses in a loop with a modulo-indexed access to reduce memory footprint.
@@ -135,6 +133,13 @@ class LoopLocalMemoryReduction(ppl.Pass):
         element_type=str,
         default=set(),
         desc="Set of array names to skip for this optimization.",
+    )
+
+    assume_positive_symbols = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Applicability",
+        desc="Assume symbols are positive when checking for applicability.",
     )
 
     annotation_postfix = properties.Property(
@@ -312,7 +317,7 @@ class LoopLocalMemoryReduction(ppl.Pass):
     ) -> list[int | None]:
         k_values = []
         max_indices = self._get_max_indices_before_loop(array_name, sdfg, loop)
-        facts = SymbolResolver().facts_at(loop)
+        facts = loop.facts_at()
 
         # For each dimension
         for dim in range(len(read_indices[0])):
@@ -359,10 +364,13 @@ class LoopLocalMemoryReduction(ppl.Pass):
             if cond_is_concrete_false:
                 cond = self._writes_precede_reads_in_loop(array_name, sdfg, loop)
 
-            # Requires the facts to prove a symbolic condition
             if issymbolic(cond):
-                relation = symbolic.comparison_relation(cond)
-                cond = relation is not None and symbolic.ask(relation, facts) is symbolic.Truth.TRUE
+                query, symbols = symbolic.as_relation(cond), cond.free_symbols
+                cond = symbolic.holds(query, facts)
+                # Facts that contradict the assumption prove nothing together with it
+                if not cond and self.assume_positive_symbols:
+                    positive = [symbolic.predicate_relation(symbolic.Predicate.POSITIVE, s) for s in symbols]
+                    cond = symbolic.holds(query, facts.with_relations(positive))
 
             # Take maximum from previous accesses into account
             try:

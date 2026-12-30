@@ -18,6 +18,7 @@ def dump_row_sdfg(read_rows: str) -> dace.SDFG:
     """``sink = zeros(N + 1, 4)`` as a fill of row ``N`` and a copy of ``c`` into rows ``0:N``, an accumulation into
     row ``N``, then ``c[read_rows] = sink[read_rows]``."""
     sdfg = dace.SDFG("subset_liveness_" + read_rows.replace(":", "_").replace(" ", "").replace("+", "p"))
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("c", [N + 1, 4], dace.float64)
     sdfg.add_array("v", [4], dace.float64)
     sdfg.add_transient("sink", [N + 1, 4], dace.float64)

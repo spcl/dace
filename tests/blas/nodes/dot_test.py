@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import argparse
 
@@ -24,6 +25,7 @@ def pure_graph(implementation, dtype, veclen):
 
     vtype = dace.vector(dtype, veclen)
 
+    sdfg.add_symbol("n", dace.int32)
     sdfg.add_array("x", [n / veclen], vtype)
     sdfg.add_array("y", [n / veclen], vtype)
     sdfg.add_array("r", [1], dtype)
@@ -73,14 +75,14 @@ def run_test(target, size, vector_length):
 
 
 def test_validate_accepts_reparsed_symbol_instances():
-    """Same-named ``n`` reaching Dot.validate at two dtypes (one operand's dace.int32
-    instance vs the other's dace.int64 instance) must compare equal by name -- and a
+    """Same-named ``n`` reaching Dot.validate as two symbol objects, one of them
+    declared positive, must compare equal by name -- and a
     genuine size mismatch must still be rejected."""
-    N32 = dace.symbol("N", dace.int32)
-    N64 = dace.symbol("N", dace.int64)
+    plain = dace.symbol("N")
+    positive = dace.symbol("N", positive=True)
     sdfg = dace.SDFG("dot_validate_symbol_identity")
-    sdfg.add_array("x", [N32], dace.float64)
-    sdfg.add_array("y", [N64], dace.float64)
+    sdfg.add_array("x", [plain], dace.float64)
+    sdfg.add_array("y", [positive], dace.float64)
     sdfg.add_array("r", [1], dace.float64)
     state = sdfg.add_state()
     node = blas.Dot("dot")
@@ -90,7 +92,7 @@ def test_validate_accepts_reparsed_symbol_instances():
     state.add_edge(node, "_result", state.add_write("r"), None, Memlet.from_array("r", sdfg.arrays["r"]))
     node.validate(sdfg, state)  # must not raise
 
-    sdfg.arrays["y"].shape = (dace.symbol("P", dace.int32),)
+    sdfg.arrays["y"].shape = (dace.symbol("P"),)
     y_edge = next(e for e in state.in_edges(node) if e.dst_conn == "_y")
     y_edge.data = Memlet.from_array("y", sdfg.arrays["y"])
     with pytest.raises(ValueError):

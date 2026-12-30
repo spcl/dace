@@ -871,7 +871,7 @@ def reshape(
         total = data._prod(desc.shape)
         # numpy rejects -1 beside a zero extent, so an exact quotient needs no floor (py_floor keeps it opaque)
         quotient = sympy.sympify(total) / sympy.sympify(known)
-        newshape[unknown[0]] = quotient if symbolic.integral_quotient(quotient) else symbolic.py_floor(total, known)
+        newshape[unknown[0]] = quotient if symbolic.is_integral(quotient) else symbolic.py_floor(total, known)
     record_reshape_divisibility(sdfg, desc.shape, newshape)
     undecided = False
     if strides is None:

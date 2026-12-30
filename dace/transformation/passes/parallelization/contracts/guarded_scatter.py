@@ -57,10 +57,9 @@ from dace.sdfg.state import (
     is_read,
     is_written,
 )
-from dace.sdfg.symbol_repo import interstate_bound_names
+from dace.sdfg.symbol_scopes import interstate_bound_names
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import read_only_outward
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.interstate.loop_to_map import Refusal, connector_shift, stores_may_meet
@@ -97,7 +96,6 @@ SLOT_VALUE = "scatter_slot_value"
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class ScatterToGuardedMaps(ppl.Pass):
     """Detect scatter loops, insert per-array runtime guards, then permissively lift to maps.
 

@@ -33,7 +33,6 @@ from dace.sdfg.state import (
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis, reachability
 
 WriteScopeDict = dict[
@@ -51,7 +50,6 @@ SymbolScopeDict = dict[str, dict[Edge[InterstateEdge], set[Edge[InterstateEdge] 
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class StateReachability(ppl.Pass):
     """
     Evaluates state reachability (which other states can be executed after each state).
@@ -119,7 +117,6 @@ class StatePositions:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ControlFlowBlockReachability(ppl.Pass):
     """
     Evaluates control flow block reachability (which control flow block can be executed after each control flow block)
@@ -148,9 +145,14 @@ class ControlFlowBlockReachability(ppl.Pass):
         :return: For each control flow region, a dictionary mapping each control flow block to its other reachable
                  control flow blocks.
         """
-        cfg_list = top_sdfg.reset_cfg_list()
-        # A recursive walk looks at every node of every state for nested SDFGs: one is enough
-        tree = list(top_sdfg.all_control_flow_regions(recursive=True)) if top_sdfg.parent_sdfg else cfg_list
+        if top_sdfg.parent_sdfg is None:
+            # A recursive walk looks at every node of every state for nested SDFGs: one is enough
+            tree = cfg_list = top_sdfg.reset_cfg_list()
+        else:
+            # Rebuilding the list of the whole tree for each nested SDFG is quadratic
+            tree, cfg_list = list(top_sdfg.all_control_flow_regions(recursive=True)), top_sdfg.cfg_list
+            if not {id(cfg) for cfg in tree} <= {id(cfg) for cfg in cfg_list}:
+                cfg_list = top_sdfg.reset_cfg_list()
         sdfgs = [cfg for cfg in tree if isinstance(cfg, SDFG)]
         blocks = reachability.BlockReachability(sdfgs)
         # ``cfg_id`` is a scan of the list just rebuilt; index it once instead of once per block.
@@ -179,7 +181,6 @@ class ControlFlowBlockReachability(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SymbolAccessSets(ppl.ControlFlowRegionPass):
     """
     Evaluates symbol access sets (which symbols are read/written in each control flow block or interstate edge).
@@ -249,7 +250,6 @@ def accumulates_into(sdfg: SDFG, name: str) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AccessSets(ppl.Pass):
     """
     Evaluates memory access sets (which arrays/data descriptors are read/written in each control flow block).
@@ -356,7 +356,6 @@ class AccessSets(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FindAccessStates(ppl.Pass):
     """
     For each data descriptor, creates a set of states in which access nodes of that data are used.
@@ -402,7 +401,6 @@ class FindAccessStates(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FindSingleUseData(ppl.Pass):
     """
     For each SDFG find all data descriptors that are referenced in exactly one location.
@@ -475,7 +473,6 @@ class FindSingleUseData(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FindAccessNodes(ppl.Pass):
     """
     For each data descriptor, creates a dictionary mapping states to all read and write access nodes with the given
@@ -519,7 +516,6 @@ class FindAccessNodes(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SymbolWriteScopes(ppl.ControlFlowRegionPass):
     """
     For each symbol, create a dictionary mapping each interstate edge writing to that symbol to the set of interstate
@@ -1048,7 +1044,6 @@ def must_write_state(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ScalarWriteShadowScopes(ppl.Pass):
     """
     For each scalar or array of size 1, create a dictionary mapping writes to that data container to the set of reads
@@ -1768,7 +1763,6 @@ def fully_overwritten_arrays(sdfg: SDFG) -> set[str]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FissionableScalarWriteShadowScopes(ScalarWriteShadowScopes):
     """Write-shadow scopes of the size-1 transients only, the containers ``ScalarFission`` may touch."""
 
@@ -1779,7 +1773,6 @@ class FissionableScalarWriteShadowScopes(ScalarWriteShadowScopes):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ArrayWriteShadowScopes(ScalarWriteShadowScopes):
     """
     Write-shadow scopes for transient arrays that every write provably overwrites in full.
@@ -1802,7 +1795,6 @@ class ArrayWriteShadowScopes(ScalarWriteShadowScopes):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AccessRanges(ppl.Pass):
     """
     For each data descriptor, finds all memlets used to access it (read/write ranges).
@@ -1840,7 +1832,6 @@ class AccessRanges(ppl.Pass):
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FindReferenceSources(ppl.Pass):
     """
     For each Reference data descriptor, finds all memlets used to set it. If a Tasklet was used
@@ -1936,7 +1927,6 @@ class FindReferenceSources(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DeriveSDFGConstraints(ppl.Pass):
     CATEGORY: str = "Analysis"
 
@@ -1977,7 +1967,6 @@ class DeriveSDFGConstraints(ppl.Pass):
         return {}, invariants, {}
 
 
-@transformation.explicit_cf_compatible
 class StatePropagation(ppl.ControlFlowRegionPass):
     """
     Analyze a control flow region to determine the number of times each block inside of it is executed in the form of a
@@ -1987,9 +1976,12 @@ class StatePropagation(ppl.ControlFlowRegionPass):
     number of executions being 0 indicates that the number of executions is dynamically unbounded.
     Additionally, the pass annotates each block with a `ranges` property, which indicates for loop variables defined
     at that block what range of values the variable may take on.
+    The SDFG the pass is applied to is executed exactly once, so the counts of a nested SDFG analyzed on its own are
+    per invocation (as memlet propagation out of it requires). An SDFG nested in the analyzed one is executed as many
+    times as its parent state is.
     Note: This path directly annotates the graph.
-    This pass supersedes `dace.sdfg.propagation.propagate_states` and is based on its algorithm, with significant
-    simplifications thanks to the use of control flow regions.
+    This pass is what ``dace.sdfg.propagation.propagate_states`` runs, and is based on its former state-machine
+    algorithm, with significant simplifications thanks to the use of control flow regions.
     """
 
     CATEGORY: str = "Analysis"
@@ -1998,6 +1990,14 @@ class StatePropagation(ppl.ControlFlowRegionPass):
         super().__init__()
         self.top_down = True
         self.apply_to_conditionals = True
+        self._analyzed_sdfg: SDFG | None = None
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[int, Any | None] | None:
+        self._analyzed_sdfg = sdfg
+        try:
+            return super().apply_pass(sdfg, pipeline_results)
+        finally:
+            self._analyzed_sdfg = None
 
     def depends_on(self):
         return [ControlFlowBlockReachability]
@@ -2021,7 +2021,7 @@ class StatePropagation(ppl.ControlFlowRegionPass):
                     block.executions = 0
                     block.dynamic_executions = True
                 else:
-                    block.executions = sympy.Max(block.executions, proposed_executions).doit()
+                    block.executions = sympy.Max(block.executions, proposed_executions)
                     block.dynamic_executions = block.dynamic_executions or proposed_dynamic
             elif proposed_dynamic and proposed_executions == 0:
                 # We're propagating a dynamic unbounded number of executions, which always gets propagated
@@ -2075,9 +2075,9 @@ class StatePropagation(ppl.ControlFlowRegionPass):
                 b.ranges = region.ranges
         else:
             if isinstance(region, SDFG):
-                # The root SDFG is executed exactly once, any other, nested SDFG is executed as many times as the parent
-                # state is.
-                if region is region.root_sdfg:
+                # The analyzed (or root) SDFG is executed exactly once, any other, nested SDFG is executed as many times
+                # as the parent state is.
+                if region is self._analyzed_sdfg or region is region.root_sdfg:
                     region.executions = 1
                     region.dynamic_executions = False
                 elif region.parent:
@@ -2121,7 +2121,7 @@ class StatePropagation(ppl.ControlFlowRegionPass):
 
                     # Calculate the number of loop executions.
                     # This resolves ranges based on the order of iteration variables from surrounding loops.
-                    loop_executions = symbolic.ceiling_div((stop + 1) - start, stride)
+                    loop_executions = symbolic.ceil_div((stop + 1) - start, stride)
                     for outer_itvar_string in itvar_stack:
                         outer_range = region.ranges[outer_itvar_string]
                         outer_start = outer_range[0][0]
@@ -2129,9 +2129,12 @@ class StatePropagation(ppl.ControlFlowRegionPass):
                         outer_stride = outer_range[0][2]
                         outer_itvar = symbolic.pystr_to_symbolic(outer_itvar_string)
                         exec_repl = loop_executions.subs({outer_itvar: (outer_itvar * outer_stride + outer_start)})
-                        sum_rng = (outer_itvar, 0, symbolic.ceiling_div(outer_stop - outer_start, outer_stride))
+                        sum_rng = (outer_itvar, 0, symbolic.ceil_div(outer_stop - outer_start, outer_stride))
                         loop_executions = sympy.Sum(exec_repl, sum_rng)
-                    starting_execs = loop_executions.doit()
+                        # A sum over a rounding has no closed form, and SymPy does not stop looking for one
+                        if exec_repl.is_polynomial(outer_itvar) and not exec_repl.has(sympy.Sum):
+                            loop_executions = loop_executions.doit()
+                    starting_execs = loop_executions if loop_executions.free_symbols else loop_executions.doit()
                     starting_dynamic = region.dynamic_executions
                 else:
                     starting_execs = 0
@@ -2147,7 +2150,6 @@ class StatePropagation(ppl.ControlFlowRegionPass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ConditionUniqueWrites(ppl.Pass):
     """
     Finds all access nodes in ConditionalBlocks, which are not written in all branches (i.e. these locations are not guaranteed to be written to).

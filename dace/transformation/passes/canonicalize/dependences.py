@@ -32,7 +32,6 @@ from dace.sdfg.state import (
     SDFGState,
 )
 from dace.symbolic import as_basic
-from dace.symbolic_facts import expression_shape
 from dace.transformation.interstate.loop_to_map import smt_proves_disjoint_boxes
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.buffer_expansion import iteration_private_buffers
@@ -41,6 +40,28 @@ from dace.transformation.passes.loop_fission import linear_blocks
 
 if TYPE_CHECKING:
     from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
+
+
+@functools.lru_cache(maxsize=1 << 14, typed=True)
+def expression_shape(expr: sp.Basic) -> tuple[tuple[object, ...], tuple[sp.Symbol, ...]] | None:
+    """``expr`` in preorder without the names of its symbols, and those symbols in that order. None when a symbol is
+    not known by its name (a ``Dummy``, an undefined value)."""
+    tokens: list[object] = []
+    symbols: list[sp.Symbol] = []
+    pending: list[object] = [expr]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, sp.Symbol):
+            if type(node) not in (sp.Symbol, symbolic.symbol):
+                return None
+            symbols.append(node)
+            tokens.append((type(node), frozenset(node.assumptions0.items())))
+        elif isinstance(node, sp.Basic) and node.args:
+            tokens.append((node.func, len(node.args)))
+            pending.extend(reversed(node.args))
+        else:
+            tokens.append((type(node), node))
+    return tuple(tokens), tuple(symbols)
 
 
 @dataclass(frozen=True)

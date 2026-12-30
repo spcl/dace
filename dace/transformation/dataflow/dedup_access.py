@@ -6,13 +6,12 @@ import copy
 import warnings
 from collections import defaultdict
 
-import dace.transformation.helpers as helpers
 from dace import sdfg as sd
 from dace import subsets
 from dace.memlet import Memlet
 from dace.sdfg import dealias, nodes
 from dace.sdfg import graph as gr
-from dace.sdfg.state import SymbolResolver
+from dace.transformation import helpers
 from dace.transformation import transformation as xf
 
 
@@ -77,7 +76,7 @@ class DeduplicateAccess(xf.SingleStateTransformation):
             copies = [e for e in graph.out_edges(map_entry) if e.src_conn == conn]
             memlets: list[Memlet] = [e.data for e in copies]
             read = [far_end(graph, e, True)[1] for e in copies]
-            facts = SymbolResolver().facts_at(graph, node1)
+            facts = graph.facts_at(node1)
             union_subset = read[0]
             for subset in read[1:]:
                 union_subset = subsets.bounding_box_union(union_subset, subset, facts)
@@ -114,7 +113,7 @@ class DeduplicateAccess(xf.SingleStateTransformation):
         conn = sorted(edges1 & edges2)[0]
 
         edges = [e for e in graph.out_edges(map_entry) if e.src_conn == conn]
-        facts = SymbolResolver().facts_at(graph, node1)
+        facts = graph.facts_at(node1)
 
         # Get original data descriptor
         read = {e: far_end(graph, e, True) for e in edges}

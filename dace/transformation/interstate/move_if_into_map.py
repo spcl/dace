@@ -180,14 +180,15 @@ def private_to_guard(match: GuardMatch) -> bool:
 def declare_guard_names(match: GuardMatch, nsdfg: nodes.NestedSDFG) -> None:
     """Declare guard data and symbols in a nested SDFG."""
     inner, enclosing = nsdfg.sdfg, match.enclosing
+    # Symbols first: a shape would declare them with the default type
+    for name in match.symbols | match.assigned:
+        if name not in inner.symbols:
+            inner.add_symbol(name, enclosing.symbols[name])
     for name in match.reads | match.locals:
         if name not in inner.arrays:
             desc = copy.deepcopy(enclosing.arrays[name])
             desc.transient = name in match.locals
             inner.add_datadesc(name, desc)
-    for name in match.symbols | match.assigned:
-        if name not in inner.symbols:
-            inner.add_symbol(name, enclosing.symbols[name])
     for name in match.symbols:
         nsdfg.symbol_mapping.setdefault(name, name)
     for name in match.assigned:
@@ -285,7 +286,6 @@ def apply_guard_move(match: GuardMatch, cond_block: ConditionalBlock) -> None:
         enclosing.remove_symbol(name)
 
 
-@transformation.explicit_cf_compatible
 class MoveIfIntoMap(transformation.MultiStateTransformation):
     """Pushes a single-branch conditional block and its guard chain into each map of its branch."""
 

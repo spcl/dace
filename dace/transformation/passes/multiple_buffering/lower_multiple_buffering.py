@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lower the ``pipeline_depth`` of loops into multiple buffering made of plain SDFG constructs.
 
 A loop ``i = s; i <= e; i += k`` with ``pipeline_depth = D`` and ``N`` iterations, whose body fills staged buffers
@@ -43,7 +44,6 @@ from dace.sdfg.state import (
     SDFGState,
 )
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis.loop_analysis import get_init_assignment, get_loop_end, get_loop_stride
 from dace.transformation.passes.multiple_buffering.staging_analysis import StagedBuffer, find_staged_buffers
 
@@ -74,7 +74,6 @@ class LoweredLoop:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LowerMultipleBuffering(ppl.Pass):
     """Lower every loop with a ``pipeline_depth`` of 2 or more into a prologue, a main and an epilogue loop that
     rotate its staged buffers through ``pipeline_depth`` slots."""

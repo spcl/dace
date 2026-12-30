@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``TensorTranspose`` and ``TensorDot`` on a SUBSET of a container, and the extents that guard them.
 
 Every pre-existing case moves a whole array, so the descriptor and the memlet agreed and reading
@@ -100,14 +101,13 @@ def test_validate_returns_the_extents_the_memlets_move():
 
 def test_extents_are_compared_by_name_not_by_structure():
     """The comparator half. One extent reaches the two sides through different rewrites and arrives
-    as two sympy instances that raw ``!=`` calls unequal -- here the frontend's int64 ``H``/``W``
-    against a consumer's re-minted int32 -- and the check must not reject shapes that match."""
-    h32 = dace.symbol("H", dtype=dace.int32)
-    w32 = dace.symbol("W", dtype=dace.int32)
+    as two symbol objects, here one with and one without a declared sign, and the check must not reject shapes that match."""
+    rows = dace.symbol("H", dtype=dace.int64, positive=True)
+    columns = dace.symbol("W", dtype=dace.int64, positive=True)
 
     sdfg = dace.SDFG("respelled_transpose")
     sdfg.add_array("x", (B, H, W, 32), dace.float64)
-    sdfg.add_array("y", (B, 256, h32, w32), dace.float64)
+    sdfg.add_array("y", (B, 256, rows, columns), dace.float64)
     state = sdfg.add_state(is_start_block=True)
     node = TensorTranspose("_TensorTranspose", axes=[0, 3, 1, 2])
     state.add_node(node)
@@ -151,12 +151,12 @@ def test_contraction_into_a_slice_of_a_larger_container():
 def test_contraction_extents_are_compared_by_name_not_by_structure():
     """The comparator half for ``TensorDot``: the contracting modes and the output shape are matched
     by name, so an extent respelled on one side does not reject a contraction that agrees."""
-    p32 = dace.symbol("P", dtype=dace.int32)
-    n32 = dace.symbol("N", dtype=dace.int32)
+    rows = dace.symbol("P", dtype=dace.int64, positive=True)
+    columns = dace.symbol("N", dtype=dace.int64, positive=True)
 
     sdfg = dace.SDFG("respelled_dot")
     sdfg.add_array("a", (B, K, P), dace.float64)
-    sdfg.add_array("b", (p32, n32), dace.float64)
+    sdfg.add_array("b", (rows, columns), dace.float64)
     sdfg.add_array("y", (B, K, N), dace.float64)
     state = sdfg.add_state(is_start_block=True)
     node = TensorDot("_TensorDot_", left_axes=[2], right_axes=[0])

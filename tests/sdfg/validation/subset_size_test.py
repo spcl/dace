@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import re
 
@@ -107,6 +108,8 @@ def test_strided_copy_with_a_symbolic_step_is_valid():
     """
     S, M = dace.symbol("S"), dace.symbol("M")
     sdfg = dace.SDFG("strided_copy_with_a_symbolic_step")
+    for size in (S, M):
+        sdfg.add_symbol(size.name, dace.int32)
     sdfg.add_array("A", [S * M + 1], dace.float64)
     sdfg.add_array("B", [M + 1], dace.float64)
     loop = LoopRegion("window", "k < S", "k", "k = 0", "k = k + 1")

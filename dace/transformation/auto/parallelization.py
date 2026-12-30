@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from dace import SDFG, properties
-from dace.transformation import transformation
 from dace.transformation.auto.repetition import AlternatingPipeline, RepeatedTransformationPass
 from dace.transformation.dataflow import MapCollapse, TrivialMapElimination
 from dace.transformation.interstate import MoveLoopIntoMap
@@ -17,7 +16,6 @@ from dace.transformation.passes.undefined_stores import DropUndefinedStores
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class EliminateTrivialMaps(RepeatedTransformationPass):
     """Removes maps with a single iteration."""
 
@@ -26,7 +24,6 @@ class EliminateTrivialMaps(RepeatedTransformationPass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class CollapseMaps(RepeatedTransformationPass):
     """Collapses directly nested maps to parallelize across all of their dimensions."""
 
@@ -35,7 +32,6 @@ class CollapseMaps(RepeatedTransformationPass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class CollapseOptimizedMaps(CollapseMaps):
     """Collapses the nested maps that later passes, such as fusion and tiling, leave behind."""
 
@@ -43,7 +39,6 @@ class CollapseOptimizedMaps(CollapseMaps):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MoveLoopsIntoMaps(RepeatedTransformationPass):
     """Moves loops into the maps they contain, which increases the work that each thread performs."""
 
@@ -53,7 +48,6 @@ class MoveLoopsIntoMaps(RepeatedTransformationPass):
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AutoParallelize(AlternatingPipeline):
     """
     Alternates between simplification and loop parallelization until no more loops can be converted to maps. Then drops

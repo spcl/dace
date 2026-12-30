@@ -13,7 +13,7 @@ from dace import dtypes, subsets, symbolic
 from dace.properties import Property, ShapeProperty, make_properties
 from dace.sdfg import nodes
 from dace.sdfg.propagation import _propagate_node, propagate_memlets_nested_sdfg
-from dace.sdfg.state import SDFGState, SymbolResolver
+from dace.sdfg.state import SDFGState
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_expansion import MapExpansion
@@ -159,8 +159,7 @@ class StencilTiling(transformation.SubgraphTransformation):
         # 1.1: There has to be more than one outermost scope map entry
         if len(map_entries) <= 1:
             return False
-        # Facts outside the maps
-        facts = SymbolResolver().facts_at(graph, map_entries[0])
+        facts = graph.facts_at(map_entries[0])
 
         # 1.2: check basic constraints:
         # - all parameters have to be the same (this implies same length)
@@ -231,7 +230,8 @@ class StencilTiling(transformation.SubgraphTransformation):
         memlets = {}
         for map_entry in map_entries:
             coverages[map_entry] = StencilTiling.coverage_dicts(sdfg, graph, map_entry, facts)
-            memlets[map_entry] = StencilTiling.coverage_dicts(sdfg, graph, map_entry, facts, outer_range=False)
+            inside = graph.facts_at(graph.exit_node(map_entry))
+            memlets[map_entry] = StencilTiling.coverage_dicts(sdfg, graph, map_entry, inside, outer_range=False)
 
         # get DAG neighbours for each map
         dag_neighbors = StencilTiling.topology(sdfg, graph, map_entries)
@@ -326,8 +326,7 @@ class StencilTiling(transformation.SubgraphTransformation):
         subgraph = self.subgraph_view(sdfg)
         graph: SDFGState = subgraph.graph
         map_entries = helpers.get_outermost_scope_maps(sdfg, graph, subgraph)
-        # Facts outside the maps
-        facts = SymbolResolver().facts_at(graph, map_entries[0])
+        facts = graph.facts_at(map_entries[0])
 
         result = StencilTiling.topology(sdfg, graph, map_entries)
         (children_dict, parent_dict, sink_maps) = result

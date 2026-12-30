@@ -10,9 +10,10 @@ import sympy
 import dace
 from dace import PremiseKind as P
 from dace import subsets, symbolic
+from dace.codegen.premises import program_premises
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_repo import program_premises, readable_on_entry
+from dace.sdfg.symbol_scopes import readable_on_entry
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.canonicalize.untile_loops import UntileLoops
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
@@ -48,7 +49,7 @@ def test_a_broken_symbol_premise_raises_and_the_program_has_no_guard_state():
     compiled = sdfg.compile()
     compiled(a=2.0, x=x, y=y, N=16)
     assert np.allclose(y, ref)
-    with pytest.raises(ValueError, match="0 <= N .*does not hold for N=-1"):
+    with pytest.raises(ValueError, match="0 <= N.*does not hold for N=-1"):
         compiled(a=2.0, x=x, y=y, N=-1)
 
 
@@ -65,7 +66,7 @@ def test_a_broken_symbol_premise_raises_before_a_kernel_is_launched():
     compiled = sdfg.compile()
     compiled(a=2.0, x=x, y=y, N=16)
     assert np.array_equal(y.get(), 2.0 * np.arange(16.0) + 1.0)
-    with pytest.raises(ValueError, match="0 <= N .*does not hold for N=-1"):
+    with pytest.raises(ValueError, match="0 <= N.*does not hold for N=-1"):
         compiled(a=2.0, x=x, y=y, N=-1)
 
 
@@ -92,7 +93,7 @@ def test_a_positive_symbol_is_refused_at_zero():
     sdfg = axpy.to_sdfg(simplify=True)
     sdfg.add_premise("N", P.POSITIVE)
     sdfg.add_premise("N", P.NONNEGATIVE)
-    assert sdfg.symbol_repo.params.predicates["N"] == {symbolic.Predicate.POSITIVE}
+    assert sdfg.symbol_repo.predicates["N"] == {symbolic.Predicate.POSITIVE}
     with pytest.raises(ValueError, match="0 < N"):
         sdfg(a=2.0, x=np.zeros(1), y=np.zeros(1), N=0)
 
@@ -130,7 +131,7 @@ def test_a_nonnegative_scalar_argument_promoted_to_a_symbol_stays_nonnegative():
     promote = ScalarToSymbolPromotion()
     promote.transients_only = False
     assert "n" in promote.apply_pass(sdfg, {})
-    assert symbolic.Predicate.NONNEGATIVE in sdfg.symbol_repo.params.predicates["n"]
+    assert symbolic.Predicate.NONNEGATIVE in sdfg.symbol_repo.predicates["n"]
 
 
 def tiled_copy(sdfg: dace.SDFG) -> None:

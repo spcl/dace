@@ -44,12 +44,10 @@ from dace.sdfg.state import (
 )
 from dace.symbolic_facts import Relation, RelationKind
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class LoopInvariantCodeMotion(ppl.Pass):
     """Hoist loop-invariant computations out of ``LoopRegion`` bodies and ``Map`` scopes."""
 

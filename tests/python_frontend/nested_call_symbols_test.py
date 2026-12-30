@@ -1,7 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Symbols crossing a call: which names a callee receives, and what a call leaves behind in it."""
 
 import numpy as np
+import pytest
 import sympy
 
 import dace
@@ -137,6 +139,58 @@ def test_a_descending_iterator_claims_no_sign_it_loses():
     assert not any(dace.symbolic.holds(positive, node.sdfg.facts()) for node in nested)
 
 
+# Reproducer: calling a program with an expression over a symbol it does not know raised KeyError (parser.py)
+def test_an_expression_argument_needs_a_known_type():
+    K = dace.symbol("K", dace.int64)
+
+    @dace.program
+    def increment(a):
+        return a + 1
+
+    @dace.program
+    def annotated_increment(a: dace.int64):
+        return a + 1
+
+    with pytest.raises(TypeError, match="Annotate the argument"):
+        increment.to_sdfg(K + 1)
+    assert annotated_increment.to_sdfg(K + 1).arrays["a"].dtype == dace.int64
+
+
+def filled_by_its_own_symbol():
+    """A program that reads a symbol its callers do not know."""
+    Q = dace.symbol("Q", dace.int64, positive=True)
+
+    @dace.program
+    def callee(B):
+        for i in dace.map[0:Q]:
+            B[i] = 1
+
+    return callee
+
+
+# Reproducer (never remove): a call declared a symbol of the callee without its predicates (newast.py) (#2673)
+def test_a_symbol_of_the_callee_keeps_its_predicates():
+    callee = filled_by_its_own_symbol()
+
+    @dace.program
+    def caller(A: dace.float64[5]):
+        callee(A)
+
+    sdfg = caller.to_sdfg(simplify=False)
+    assert sdfg.symbol_repo.predicates["Q"] == {dace.symbolic.Predicate.POSITIVE}
+
+
+# Reproducer (never remove): an argument over a symbol bound to another Python name raised TypeError (parser.py) (#2673)
+def test_an_expression_argument_finds_a_symbol_by_its_own_name():
+    size = dace.symbol("M", dace.int64)
+
+    @dace.program
+    def increment(a):
+        return a + size
+
+    assert increment.to_sdfg(size + 1).arrays["a"].dtype == dace.int64
+
+
 if __name__ == "__main__":
     test_a_callee_receives_the_loop_iterator_its_slice_names()
     test_a_compile_time_argument_stays_an_expression()
@@ -145,3 +199,6 @@ if __name__ == "__main__":
     test_split_of_a_symbolic_length_is_decided_by_the_facts()
     test_a_symbolic_default_argument_is_typed_by_the_program()
     test_a_descending_iterator_claims_no_sign_it_loses()
+    test_an_expression_argument_needs_a_known_type()
+    test_a_symbol_of_the_callee_keeps_its_predicates()
+    test_an_expression_argument_finds_a_symbol_by_its_own_name()

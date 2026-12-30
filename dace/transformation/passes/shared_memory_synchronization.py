@@ -23,7 +23,7 @@ from dace.sdfg.nodes import AccessNode, LibraryNode, MapEntry, MapExit, NestedSD
 from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.sdfg.utils import dfs_topological_sort
-from dace.transformation import helpers, transformation
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 
 
@@ -54,7 +54,6 @@ def followed_by_barrier(node: Node, state: SDFGState) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DefaultSharedMemorySync(ppl.Pass):
     """Insert a block :class:`Sync` after ``GPU_ThreadBlock`` map exits that write shared memory or ask for one
     (``gpu_force_syncthreads``: a block lowering whose lanes publish global memory to the next one), and after

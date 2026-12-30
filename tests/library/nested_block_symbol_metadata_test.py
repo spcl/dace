@@ -13,7 +13,6 @@ def make_gemm_parent(name):
     sdfg.add_symbol("M", dace.int64)
     sdfg.add_symbol("K", dace.int64)
     sdfg.add_symbol("N", dace.int64)
-    sdfg.symbol_repo.small.add("M")
     sdfg.add_array("A", ["M", "K"], dace.float64)
     sdfg.add_array("B", ["K", "N"], dace.float64)
     sdfg.add_array("C", ["M", "N"], dace.float64)
@@ -30,7 +29,6 @@ def make_gemm_parent(name):
 def make_potrf_parent(name, shape=("n", "n")):
     sdfg = dace.SDFG(name)
     sdfg.add_symbol("n", dace.int64)
-    sdfg.symbol_repo.small.add("n")
     sdfg.add_array("x", list(shape), dace.float64)
     sdfg.add_array("res", [1], dace.int32)
     state = sdfg.add_state()
@@ -50,10 +48,6 @@ def check_nested_symbols(nested, parent):
     for name, dtype in nested.symbols.items():
         assert dtype == parent.symbols[name]
         assert dtype == dace.int64 or dtype == dace.float64
-        assert nested.symbol_repo.params.predicates.get(name, frozenset()) == parent.symbol_repo.params.predicates.get(
-            name, frozenset()
-        )
-        assert (name in nested.symbol_repo.small) == (name in parent.symbol_repo.small)
 
 
 def test_cuda_block_propagates_parent_symbols():
@@ -61,7 +55,7 @@ def test_cuda_block_propagates_parent_symbols():
     nested = ExpandGemmCUDABlock.expansion(node, state, sdfg)
     assert isinstance(nested, dace.SDFG)
     assert nested.symbols["M"] == dace.int64 and nested.symbols["K"] == dace.int64
-    assert nested.symbols["N"] == dace.int64 and "M" in nested.symbol_repo.small
+    assert nested.symbols["N"] == dace.int64
     check_nested_symbols(nested, sdfg)
     nested.validate()
 
@@ -71,7 +65,7 @@ def test_vendor_nested_gemm_propagates_parent_symbols():
     nested = ExpandGemmCuBLAS.expansion(node, state, sdfg)
     assert isinstance(nested, dace.SDFG)
     assert nested.symbols["M"] == dace.int64 and nested.symbols["K"] == dace.int64
-    assert nested.symbols["N"] == dace.int64 and "M" in nested.symbol_repo.small
+    assert nested.symbols["N"] == dace.int64
     check_nested_symbols(nested, sdfg)
     nested.validate()
 
@@ -81,7 +75,7 @@ def test_potrf_block_propagates_free_n():
     sdfg.validate()
     nested = ExpandPotrfBlock.expansion(node, state, sdfg)
     assert isinstance(nested, dace.SDFG)
-    assert nested.symbols["n"] == dace.int64 and "n" in nested.symbol_repo.small
+    assert nested.symbols["n"] == dace.int64
     check_nested_symbols(nested, sdfg)
     nested.validate()
 

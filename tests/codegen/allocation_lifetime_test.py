@@ -1245,7 +1245,7 @@ def _loop_sdfg(
 def _allocates_in_loop(sdfg: dace.SDFG) -> bool:
     code = sdfg.generate_code()[0].clean_code
     allocation = re.search(r"tmp\s*=\s*(dace::aligned_new_array|new)", code)
-    return allocation.start() > re.search(r"for \((?:int |auto |int64_t )?t = 0", code).start()
+    return allocation.start() > re.search(r"for \((?:int |auto |int64_t )?t = ", code).start()
 
 
 @pytest.mark.parametrize("size", ("4", "n + 4"))
@@ -1318,7 +1318,8 @@ def test_nested_loops(size, loops):
     sdfg.add_array("A", [1], dace.float64)
     sdfg.add_array("sizes", [3], dace.int64)
     sdfg.add_symbol("n", dace.int64)
-    sdfg.add_transient("tmp", [dace.symbolic.pystr_to_symbolic(size)], dace.float64)
+    tmp = dace.data.Array(dace.float64, [dace.symbolic.pystr_to_symbolic(size)], transient=True)
+    sdfg.add_datadesc("tmp", tmp, bound_names={"j", "k"})
     parent = sdfg
     for variable in ("i", "j", "k"):
         loop = LoopRegion(

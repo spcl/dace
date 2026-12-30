@@ -65,6 +65,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState, SymbolResolver
+from dace.sdfg.symbol_scopes import widen_mapped_symbols
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
@@ -223,6 +224,9 @@ def run_behind_sweep(
     first = inner.add_state("sweep", is_start_block=True)
     blocks = (first, inner.add_state_after(first, "boundary"))
     symbols = SymbolResolver().defined_at(state, state.out_edges(sweep)[0].dst)
+    # Before the descriptors, which would declare them with the default type
+    for size in sorted({str(s) for name in own for s in sdfg.arrays[name].free_symbols}):
+        inner.add_symbol(size, symbols[size])
     for name in own:
         inner.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]))
     reads: dict[str, list[Memlet]] = {}
@@ -247,6 +251,9 @@ def run_behind_sweep(
     for name in dict.fromkeys([*reads, *writes]):
         desc = copy.deepcopy(sdfg.arrays[name])
         desc.transient = False
+        for size in sorted(str(s) for s in desc.free_symbols):
+            if size not in inner.symbols:
+                inner.add_symbol(size, symbols[size])
         inner.add_datadesc(name, desc)
     for name in inner.free_symbols:
         if name not in inner.symbols:
@@ -593,7 +600,7 @@ class ChunkAntiDependence(ppl.Pass):
             nested.sdfg.arrays[snap] = desc
             for sym in desc.free_symbols:
                 if str(sym) not in nested.sdfg.symbols:
-                    nested.sdfg.add_symbol(str(sym), sym.dtype)
+                    nested.sdfg.add_symbol(str(sym), state.symbols_defined_at(nested)[str(sym)])
                 if str(sym) not in nested.symbol_mapping:
                     nested.symbol_mapping[str(sym)] = sym
             inner_slot, inner_base = slot, base
@@ -665,6 +672,7 @@ class ChunkAntiDependence(ppl.Pass):
         # Sequential inner, parallel outer. The differing schedules also stop MapCollapse
         # from fusing the two back into one parallel map, which would race the seam.
         me.map.schedule = dtypes.ScheduleType.Sequential
+        widen_mapped_symbols(state, outer)
         return outer
 
     def sequentialize(

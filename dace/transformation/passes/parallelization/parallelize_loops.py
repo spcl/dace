@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Lift every parallelizable loop of an SDFG to a Map, outermost-first."""
 
-import contextlib
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -20,7 +19,6 @@ from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_stat
 from dace.sdfg.sdfg import forget_facts, memoize_facts
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, WCRToAugAssign
 from dace.transformation.interstate.loop_to_map import (
     UNCOMPUTED,
@@ -280,7 +278,6 @@ def loop_order_key(loop: LoopRegion) -> tuple[int, int]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ParallelizeLoops(ppl.Pass):
     """Lift every loop ``LoopToMap`` accepts into a Map, top-down, once per level; one refused on a scratch buffer lifts
     with the buffer expanded by one iteration-indexed dimension.
@@ -324,26 +321,17 @@ class ParallelizeLoops(ppl.Pass):
 
         :returns: The number of loops lifted or versioned, or ``None`` if none were.
         """
-        # LoopToMap and propagation re-parse bounds from strings; parse every name at the dtype some
-        # SDFG of the tree declares, as canonicalize does, or a bound and a shape stop cancelling. An
-        # enclosing authority (canonicalize's) already does, and keeps what a lift declares.
-        scope = contextlib.nullcontext()
-        if not symbolic.symbol_dtype_authority_active():
-            scope = symbolic.serialization_symbol_dtypes(
-                {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}
-            )
-        with scope:
-            applied = self.lift_all(sdfg, pipeline_results)
-            refusals = pipeline_results[REFUSALS]
-            updating = [loop for loop, refusal in refusals.items() if refused_on_updates(loop, refusal)]
-            if updating:
-                session = ProbeSession(refusals)
-                versioned = self.version_updates(sdfg, session)
-                # Each sweep probes every loop left, so none runs for updates that no reduction rescues
-                if versioned or any(rescuing_reductions(loop, session, refusals[loop]) for loop in updating):
-                    applied += versioned + self.lift_all(sdfg, pipeline_results, reduce_updates=True)
-            if applied:
-                finish(sdfg, self.propagate)
+        applied = self.lift_all(sdfg, pipeline_results)
+        refusals = pipeline_results[REFUSALS]
+        updating = [loop for loop, refusal in refusals.items() if refused_on_updates(loop, refusal)]
+        if updating:
+            session = ProbeSession(refusals)
+            versioned = self.version_updates(sdfg, session)
+            # Each sweep probes every loop left, so none runs for updates that no reduction rescues
+            if versioned or any(rescuing_reductions(loop, session, refusals[loop]) for loop in updating):
+                applied += versioned + self.lift_all(sdfg, pipeline_results, reduce_updates=True)
+        if applied:
+            finish(sdfg, self.propagate)
         return applied or None
 
     @staticmethod
@@ -599,7 +587,7 @@ def lift(
         # The expansion rewrote the loop's subsets and the buffers' shapes: what was derived from them is stale.
         if xform.lift_context is not None:
             xform.lift_context.loop_facts.pop(loop, None)
-            xform.lift_context.extent_types = None
+            xform.lift_context.extent_names = None
             xform.lift_context.facts = None
         if xform.symbol_resolver is not None:
             xform.symbol_resolver.forget_within(sd)

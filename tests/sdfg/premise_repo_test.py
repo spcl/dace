@@ -34,7 +34,6 @@ def test_scoped_premise_is_not_global_and_survives_copy_and_json():
     assert list(copied.premise_repo.scopes) == [copied.start_block]
     loaded = dace.SDFG.from_json(sdfg.to_json())
     assert loaded.premise_repo.get("idx", at=loaded.start_block) == (checked,)
-    assert loaded.symbol_repo.scopes == {}
 
 
 def test_scope_of_a_removed_owner_is_dropped_by_serialization():

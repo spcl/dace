@@ -4,7 +4,6 @@
 
 import collections
 import time
-import warnings
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, ClassVar, Optional
@@ -12,7 +11,7 @@ from typing import Any, ClassVar, Optional
 from ordered_set import OrderedSet
 
 from dace import graphlib as nx
-from dace import properties, symbolic
+from dace import properties
 from dace.config import Config
 from dace.graphlib import isomorphism as iso
 from dace.sdfg import SDFG, SDFGState
@@ -150,23 +149,6 @@ class PatternMatchAndApply(ppl.Pass):
 
         # For every transformation in the list, find first match and apply
         for xform in self.transformations:
-            if sdfg.root_sdfg.using_explicit_control_flow:
-                if not xform.__explicit_cf_compatible__:
-                    warnings.warn(
-                        "Pattern matching is skipping transformation "
-                        + xform.__class__.__name__
-                        + " due to incompatibility with experimental control flow blocks. If the "
-                        + "SDFG does not contain experimental blocks, ensure the top level SDFG does "
-                        + "not have `SDFG.using_explicit_control_flow` set to True. If "
-                        + xform.__class__.__name__
-                        + " is compatible with experimental blocks, "
-                        + "please annotate it with the class decorator "
-                        + "`@dace.transformation.explicit_cf_compatible`. see "
-                        + "`https://github.com/spcl/dace/wiki/Experimental-Control-Flow-Blocks` "
-                        + "for more information."
-                    )
-                    continue
-
             # Find only the first match. No metadata: the cached one covers all transformations and would
             #  override `[xform]`.
             match = next(
@@ -185,9 +167,7 @@ class PatternMatchAndApply(ppl.Pass):
             match._pipeline_results = pipeline_results
             match.permissive = self.permissive
 
-            # A transformation builds expressions from strings; parse its SDFG's symbols at their declared dtypes.
-            with symbolic.serialization_symbol_dtypes(tcfg.sdfg.symbols, inherit=True):
-                result = match.apply(graph, tcfg.sdfg)
+            result = match.apply(graph, tcfg.sdfg)
             applied_transformations[type(match).__name__].append(result)
             if self.validate_all:
                 self.validate_after_match(match, graph, sdfg)
@@ -266,9 +246,7 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
         if self.validate_all:
             match_name = match.print_match(tcfg)
 
-        # A transformation builds expressions from strings; parse its SDFG's symbols at their declared dtypes.
-        with symbolic.serialization_symbol_dtypes(tcfg.sdfg.symbols, inherit=True):
-            applied_transformations[type(match).__name__].append(match.apply(graph, tcfg.sdfg))
+        applied_transformations[type(match).__name__].append(match.apply(graph, tcfg.sdfg))
         if self.progress or (self.progress is None and (time.time() - start) > 5):
             print(
                 "Applied {}.\r".format(", ".join(["%d %s" % (len(v), k) for k, v in applied_transformations.items()])),
@@ -309,23 +287,6 @@ class PatternMatchAndApplyRepeated(PatternMatchAndApply):
             while applied_anything:
                 applied_anything = False
                 for xform in xforms:
-                    if sdfg.root_sdfg.using_explicit_control_flow:
-                        if not xform.__explicit_cf_compatible__:
-                            warnings.warn(
-                                "Pattern matching is skipping transformation "
-                                + xform.__class__.__name__
-                                + " due to incompatibility with experimental control flow blocks. If the "
-                                + "SDFG does not contain experimental blocks, ensure the top level SDFG does "
-                                + "not have `SDFG.using_explicit_control_flow` set to True. If "
-                                + xform.__class__.__name__
-                                + " is compatible with experimental blocks, "
-                                + "please annotate it with the class decorator "
-                                + "`@dace.transformation.explicit_cf_compatible`. see "
-                                + "`https://github.com/spcl/dace/wiki/Experimental-Control-Flow-Blocks` "
-                                + "for more information."
-                            )
-                            continue
-
                     applied = True
                     while applied:
                         applied = False
@@ -634,7 +595,6 @@ def _try_to_match_transformation(
     options: dict[str, Any],
     pipeline_results: dict[str, Any] | None = None,
     cfg_ids: Optional["CfgIds"] = None,
-    authority: Any = None,
     refused: "OrderedSet[Candidate] | None" = None,
 ) -> xf.PatternTransformation | None:
     """
@@ -647,7 +607,6 @@ def _try_to_match_transformation(
                              is what issue#1911 is about; ``setup_match`` resets the member, so it
                              has to be set after that call.
     :param cfg_ids: The CFG list indexed once by the caller, to resolve the region's ``cfg_id``.
-    :param authority: :func:`match_authority` of ``sdfg``, prepared by a caller trying many matches in a row.
     :param refused: Candidates to skip; this one is added when it is refused.
     """
     # `collapse_multigraph_to_nx` numbers the nodes in the order of `graph.nodes()`, so the index of
@@ -675,31 +634,12 @@ def _try_to_match_transformation(
                 for oname, oval in opts.items():
                     setattr(match, oname, oval)
 
-        if sdfg.root_sdfg.using_explicit_control_flow:
-            if not match.__explicit_cf_compatible__:
-                warnings.warn(
-                    "Pattern matching is skipping transformation "
-                    + match.__class__.__name__
-                    + " due to incompatibility with experimental control flow blocks. If the "
-                    + "SDFG does not contain experimental blocks, ensure the top level SDFG does "
-                    + "not have `SDFG.using_explicit_control_flow` set to True. If "
-                    + match.__class__.__name__
-                    + " is compatible with experimental blocks, "
-                    + "please annotate it with the class decorator "
-                    + "`@dace.transformation.explicit_cf_compatible`. see "
-                    + "`https://github.com/spcl/dace/wiki/Experimental-Control-Flow-Blocks` "
-                    + "for more information."
-                )
-                return None
-
         region = graph.parent_graph if isinstance(graph, SDFGState) else graph
         cfg_id = region.cfg_id if cfg_ids is None else cfg_ids.cfg_id(region)
         match.setup_match(sdfg, cfg_id, state_id, subgraph, expr_idx, options=options)
         # After setup_match, which resets it to None.
         match._pipeline_results = pipeline_results
-        # The predicate parses names from text just as the application does, so it decides under the same dtypes.
-        with symbolic.serialization_symbol_dtypes(sdfg.symbols, inherit=True, prepared=authority):
-            match_found = match.can_be_applied(graph, expr_idx, sdfg, permissive=permissive)
+        match_found = match.can_be_applied(graph, expr_idx, sdfg, permissive=permissive)
     except Exception as e:
         if Config.get_bool("optimizer", "match_exception"):
             raise
@@ -1015,13 +955,8 @@ def state_matches(
     # Collapse multigraph into directed graph in order to use VF2
     digraph = collapse_multigraph_to_nx(state, edges=any(entry[3] is not _node_matcher for entry in candidates))
 
-    # Every probe parses under the same authority; prepare it once per run of probes. A consumer may apply a match
-    # (and change the symbols) once one is yielded, so it is prepared again after each.
-    authority = None
     for xform, expr_idx, nxpattern, matcher, opts in candidates:
         for subgraph in matcher(digraph, nxpattern, node_match, edge_match):
-            if authority is None:
-                authority = match_authority(cfr.sdfg)
             match = _try_to_match_transformation(
                 state,
                 digraph,
@@ -1035,18 +970,10 @@ def state_matches(
                 opts,
                 pipeline_results,
                 cfg_ids,
-                authority,
                 refused,
             )
             if match is not None:
-                authority = None
                 yield match
-
-
-def match_authority(sdfg: SDFG) -> Any:
-    """The symbol-dtype authority :func:`_try_to_match_transformation` parses a probe of ``sdfg`` under -- the
-    enclosing one with ``sdfg``'s own symbols on top -- prepared to be pushed without rebuilding it per probe."""
-    return symbolic.prepare_serialization_symbol_dtypes(sdfg.symbols)
 
 
 def enumerate_matches(

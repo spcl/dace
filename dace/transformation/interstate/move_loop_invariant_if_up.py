@@ -52,7 +52,6 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written, rehome_claimed_block
 from dace.symbolic import simplify
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.interstate.block_fusion import splice_empty_state
 from dace.transformation.passes import parse_or_none
 
@@ -522,7 +521,6 @@ def decide_known_guards(sdfg: SDFG) -> int:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MoveLoopInvariantIfUp(ppl.Pass):
     """Hoist a loop-invariant guarding conditional out of its loop (fixpoint).
 

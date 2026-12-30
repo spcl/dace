@@ -14,7 +14,6 @@ from dace.sdfg.sdfg import forget_all_facts
 from dace.sdfg.state import ControlFlowRegion, LoopRegion, SymbolResolver
 from dace.transformation import dataflow as dftrans
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.distribute_tasklet_into_map import DistributeTaskletIntoMap
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_fusion_helper import index_pairs, intermediate_index_pairs, same_range
@@ -257,7 +256,6 @@ def note_inner_axis_pair(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FuseScopes(ppl.Pass):
     """Fuse adjacent loops and maps (loops, then ``FuseMaps`` for same-space maps, then shared axes);
     with ``perform_map_fusion=False`` it is the loops-only pre-parallelism pass."""

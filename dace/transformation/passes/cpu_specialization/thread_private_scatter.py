@@ -132,7 +132,7 @@ def retype_nested(node: nodes.NestedSDFG, conn: str, private, desc, rows: tuple[
     inner.arrays[conn] = inner_desc
     for symbol in rows:
         if symbol not in inner.symbols:
-            inner.add_symbol(symbol, private.shape[0].dtype if symbolic.issymbolic(private.shape[0]) else dtypes.int64)
+            inner.add_symbol(symbol, inner.parent_sdfg.symbols[symbol])
         node.symbol_mapping[symbol] = symbol
     lo, count = (symbolic.pystr_to_symbolic(r) for r in rows)
     for state in inner.states():
@@ -370,12 +370,11 @@ def in_team(
     mapped = sorted(inner.free_symbols)
     for name in mapped:
         if name in inner.symbols:
-            scale = symbolic.Scale.SMALL if name in repo.small else symbolic.Scale.DEFAULT
-            predicates = repo.params.predicates.get(name, frozenset())
-            outer.add_symbol(name, inner.symbols[name], predicates=predicates, scale=scale)
-    for relation in repo.params.relations:
+            predicates = repo.predicates.get(name, frozenset())
+            outer.add_symbol(name, inner.symbols[name], predicates=predicates)
+    for relation in repo.relations:
         if symbolic.relation_names(relation) <= set(outer.symbols):
-            outer.symbol_repo.add_relation(relation, source=repo.params.source(relation))
+            outer.add_symbol_relation(relation)
     shared = list(team_shared or ())
     for name in sorted(set(inputs) | set(outputs)):
         outer.add_datadesc(name, copy.deepcopy(inner.arrays[name]))

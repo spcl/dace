@@ -22,6 +22,7 @@ from dace.frontend.python import common as pycommon
 from dace.premises import PremisesSpec, stated
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutils
+from dace.sdfg.state import SymbolResolver
 
 if TYPE_CHECKING:
     from dace.codegen.compiled_sdfg import CompiledSDFG
@@ -106,7 +107,8 @@ def infer_symbols_from_datadescriptor(
                  values. This may also include symbols.
     :param exclude: An optional set of symbols to ignore on inference.
     :return: A dictionary mapping from symbol names that are not in ``args``
-             to their inferred values.
+             to their inferred values. Leaves out a symbol whose value depends on
+             another undetermined symbol.
     :raise ValueError: If symbol values are ambiguous.
     """
     exclude = exclude or set()
@@ -188,11 +190,12 @@ def infer_symbols_from_datadescriptor(
     if len(symbols) == 0:
         return {}
 
-    # Dimensions, strides and offsets are integers
-    integer_names = frozenset(str(free) for equation in equations for free in equation.free_symbols)
-    integer_equations = [symbolic.with_integers(equation, integer_names) for equation in equations]
-    integer_symbols = [symbolic.with_integers(sym, integer_names) for sym in symbols]
-    integer_exclude = {symbolic.with_integers(sym, integer_names) for sym in exclude}
+    # Solve for all at once, over integers
+    originals = {str(free): free for equation in equations for free in equation.free_symbols}
+    integers = frozenset(originals) | {str(sym) for sym in symbols | exclude}
+    integer_equations = [symbolic.with_integers(equation, integers) for equation in equations]
+    integer_symbols = [sympy.Symbol(name, integer=True) for name in sorted(map(str, symbols))]
+    integer_exclude = {sympy.Symbol(str(sym), integer=True) for sym in exclude}
     # SymPy cannot invert a C truncation of unknown sign: solve the other equations, then check those by substitution
     solvable = [equation for equation in integer_equations if not equation.has(symbolic.int_floor)]
     deferred = [equation for equation in integer_equations if equation.has(symbolic.int_floor)]
@@ -210,12 +213,11 @@ def infer_symbols_from_datadescriptor(
     if not result:
         raise ValueError("Cannot infer values for symbols in inference.")
 
-    originals = {str(free): free for equation in equations for free in equation.free_symbols}
-    # Removes the __SOLVE_ prefix; skips solutions that still name a placeholder
+    # Remove __SOLVE_ prefix
     return {
         str(k)[8:]: symbolic.replace_symbols(v, originals)
         for k, v in result.items()
-        if not any(str(s).startswith("__SOLVE_") for s in v.free_symbols)
+        if not any(str(free).startswith("__SOLVE_") for free in v.free_symbols)
     }
 
 
@@ -531,9 +533,15 @@ class DaceProgram(pycommon.SDFGConvertible):
         return eval(arg, self.global_vars, extra_constants)
 
     def descriptor_of(self, value: Any) -> Data:
-        """The descriptor of an argument. Types expressions by the program's symbols only."""
+        """The descriptor of an argument."""
         if symbolic.issymbolic(value) and not isinstance(value, symbolic.symbol):
-            symbols = {k: v.declaration.dtype for k, v in self.global_vars.items() if isinstance(v, symbolic.symbol)}
+            symbols = {v.name: v.declaration.dtype for v in self.global_vars.values() if isinstance(v, symbolic.symbol)}
+            unknown = sorted(symbolic.symlist(value).keys() - symbols.keys())
+            if unknown:
+                raise TypeError(
+                    f'The argument "{value}" of {self.name} uses the symbols {unknown}, whose types the program does not '
+                    "know. Annotate the argument with its type."
+                )
             return data.Scalar(symbolic.symtype(value, symbols))
         return create_datadescriptor(value)
 
@@ -680,9 +688,16 @@ class DaceProgram(pycommon.SDFGConvertible):
         if not self.use_explicit_cf:
             for nsdfg in sdfg.all_sdfgs_recursive():
                 sdutils.inline_control_flow_regions(nsdfg)
-        sdfg.using_explicit_control_flow = self.use_explicit_cf
 
         sdfg.reset_cfg_list()
+
+        # Simplification inlines nested SDFGs, and their premises are lost with them
+        if not cached:
+            resolver = SymbolResolver()
+            for nsdfg in sdfg.all_sdfgs_recursive():
+                if nsdfg.parent_nsdfg_node is not None:
+                    nsdfg.parent_nsdfg_node.validate_mapped_types(nsdfg.parent, resolver)
+                    nsdfg.parent_nsdfg_node.validate_premises(nsdfg.parent, resolver)
 
         # Apply simplification pass automatically
         if not cached and (

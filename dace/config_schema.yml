@@ -1024,6 +1024,15 @@ required:
                     Perform an early type check on arguments passed to an SDFG when called directly (from
                     ``SDFG.__call__``). Another type check is performed when calling compiled SDFGs.
 
+            check_premises:
+                type: bool
+                default: true
+                title: Check symbol premises on SDFG call
+                description: >
+                    Check the declared premises on symbols, such as ``N > 0``, on every call from Python. A call with
+                    a value that breaks a premise raises an error. Disable for faster calls if all values are known to
+                    be valid. Read when a compiled SDFG is loaded.
+
             avoid_wcr:
                 type: bool
                 default: false

@@ -18,7 +18,6 @@ from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.idiom_recognition.contraction import tasklet_expr
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 @dataclass(slots=True)
@@ -385,7 +384,6 @@ def fold_operand(sdfg: SDFG, state: SDFGState, node: nodes.LibraryNode, counts: 
     return False
 
 
-@explicit_cf_compatible
 class BetaFold(ppl.Pass):
     """Fold the elementwise scaling around a contraction node onto its ``alpha`` and ``beta`` (module docstring)."""
 

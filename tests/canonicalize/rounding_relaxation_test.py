@@ -25,7 +25,8 @@ from dace.transformation.passes import contract_facts
 
 N = symbolic.pystr_to_symbolic("N")
 FLOOR = symbolic.py_floor(N, 2)
-NO_FACTS = symbolic.Facts.none()
+#: Only that the names are integers
+NO_FACTS = symbolic.Facts((), frozenset({"N", "KOFF"}))
 CEIL = symbolic.int_ceil(N, 2)
 
 

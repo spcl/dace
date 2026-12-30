@@ -20,7 +20,6 @@ from dace import SDFG, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes, propagation
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import replicate_scope
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_subset_expressions
 from dace.transformation.passes.parallelization_prep import LoopPeelingPass
@@ -61,7 +60,6 @@ def wrapped_ends(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SplitWrappingMaps(ppl.Pass):
     """Split the few iterations at each end whose index wraps off every top-level map over one parameter with a
     straight-line body."""

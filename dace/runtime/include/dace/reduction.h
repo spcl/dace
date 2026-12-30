@@ -575,8 +575,8 @@ namespace dace {
     };
     // End of specialization
 
-    // What numpy.minimum and numpy.maximum compute: NaN if an operand is NaN. The order of the operands does not matter,
-    // so an update and a fold are the same operator.
+    // What numpy.minimum and numpy.maximum compute: NaN if an operand is NaN. The order of the operands does not
+    // matter, so an update and a fold are the same operator.
     template <typename T>
     struct _wcr_fixed<ReductionType::Min_Or_NaN, T> {
         static DACE_HDFI T reduce_atomic(T *ptr, const T &value) {
@@ -1210,7 +1210,8 @@ namespace dace {
             return acc;
         }
 
-        // As ``min``, and NaN if there is one. The declared reduction has no order of its operands to keep, so these carry
+        // As ``min``, and NaN if there is one. The declared reduction has no order of its operands to keep, so these
+        // carry
         // ``simd``: GCC folds them in vectors, which it does not do for ``min`` and ``max`` above.
         template <typename T, typename U>
         inline T min_or_nan(const U *in, long n, long s, T seed) {

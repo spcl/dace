@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The numpy.fft functions the Python frontend lowers, each against numpy itself.
 
 The real-input family (``rfft``, ``irfft``, ``rfftn``, ``irfftn``, ``rfft2``, ``irfft2``) keeps only the
@@ -377,3 +378,4 @@ if __name__ == "__main__":
     test_a_typed_extent_is_not_resized_to_itself()
     test_a_one_point_axis_is_a_scaled_copy()
     test_norm_none_is_backward()
+    test_irfft_of_the_default_length_reads_the_input_extent_unchanged()

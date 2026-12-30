@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import dace
 from dace import nodes
 from dace.sdfg import propagation
@@ -16,7 +17,6 @@ def make_backward_loop_nested_sdfg():
     state = sdfg.add_state()
 
     nsdfg = dace.SDFG("nested_backward_loop")
-    nsdfg.using_explicit_control_flow = True
     nsdfg.add_array("a", [40], dace.int64)
 
     loop = dace.sdfg.state.LoopRegion(

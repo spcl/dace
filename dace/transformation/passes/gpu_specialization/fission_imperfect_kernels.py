@@ -33,7 +33,6 @@ from dace.sdfg import nodes, propagation
 from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow import MapCollapse, MapFission
 from dace.transformation.passes.gpu_specialization.block_tile_kernels import coalesced_by_the_kernel
 from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import (
@@ -255,7 +254,6 @@ def split_imperfect_map(state: SDFGState, entry: nodes.MapEntry) -> list[nodes.M
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FissionImperfectKernels(ppl.Pass):
     """Split every top-level map that holds an inner map beside work leaving the map; see the module docstring."""
 

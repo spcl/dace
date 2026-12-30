@@ -16,7 +16,7 @@ from dace import dtypes, symbolic
 from dace.optionals import required
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import AbstractControlFlowRegion
-from dace.sdfg.symbol_repo import scope_bound_names
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.subsets import Range, Subset, as_range
 from dace.symbolic import as_basic, as_expr, free_symbol_names
 from dace.transformation.passes.vectorization.utils.subsets import an_side_subset

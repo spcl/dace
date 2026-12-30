@@ -10,7 +10,6 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 def one_element_copy(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
@@ -39,7 +38,6 @@ def to_tasklet(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> None:
     state.remove_edge(edge)
 
 
-@transformation.explicit_cf_compatible
 class OneElementCopiesToTasklets(ppl.Pass):
     """Turn every one-element access-node copy inside a map into a copy tasklet; see the module docstring."""
 

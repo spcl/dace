@@ -19,7 +19,7 @@ from dace.libraries.standard.nodes.copy.expansions.tasklet import make_single_el
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.libraries.standard.nodes.copy.select import is_block_collective
 from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.symbol_repo import declare_parent_symbols
+from dace.sdfg.symbol_scopes import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 
 

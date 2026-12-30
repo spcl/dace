@@ -613,6 +613,8 @@ def cast_extent_sdfg(name: str) -> dace.SDFG:
     sdfg = dace.SDFG(name)
     sdfg.add_array("a", [extent], dace.float64)
     sdfg.add_array("out", [extent], dace.float64)
+    for size in ("la", "lb"):
+        sdfg.add_symbol(size, dace.int64)
     sdfg.add_transient("tmp", [extent], dace.float64)
     scale = sdfg.add_state("scale")
     entry, exit_node = scale.add_map("m", {"i": "0:%s" % extent})

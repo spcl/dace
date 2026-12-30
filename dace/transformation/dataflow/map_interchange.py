@@ -10,7 +10,7 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.state import SymbolResolver
-from dace.sdfg.symbol_repo import readable_on_entry
+from dace.sdfg.symbol_scopes import readable_on_entry
 from dace.symbolic import symlist
 from dace.transformation import transformation
 

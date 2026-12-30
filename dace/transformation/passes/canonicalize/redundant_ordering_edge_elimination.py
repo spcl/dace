@@ -16,7 +16,6 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.node_order import StateFacts
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.route_ordering_through_data import (
     blocking_ordering_edges,
     guards_nothing,
@@ -225,7 +224,6 @@ def reduce_state(state: SDFGState) -> int:
     return removed
 
 
-@transformation.explicit_cf_compatible
 class RedundantOrderingEdgeElimination(ppl.Pass):
     """Remove ordering (empty-memlet) edges implied by another path in the same state, and nested SDFGs' ordering edges that guard nothing."""
 
@@ -266,7 +264,6 @@ def holds_only_maps_over_arrays(state: SDFGState) -> bool:
     return True
 
 
-@transformation.explicit_cf_compatible
 class OrderAccessesAlone(ppl.Pass):
     """Move the edges that order whole states onto the accesses that may meet, so that they block no map fusion.
 

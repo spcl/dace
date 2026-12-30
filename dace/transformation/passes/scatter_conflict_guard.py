@@ -40,7 +40,6 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegio
 from dace.symbolic import as_expr
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import analysis, loop_analysis
 from dace.transformation.passes.scalar_fission import AccessIndex, DefiniteWrites, MustDefinition
 from dace.utils import find_new_name
@@ -71,7 +70,6 @@ class ScatterIndexSlice(NamedTuple):
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class GuardScatterConflicts(ppl.Pass):
     """Insert a tag-and-verify runtime guard for each named scatter index array.
 

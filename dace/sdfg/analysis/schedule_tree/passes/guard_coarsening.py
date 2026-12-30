@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Guards that rarely hold: moving statements under the guards of their only readers, and skipping loop nests whose
 statements are all guarded when no guard holds."""
 
@@ -616,7 +617,7 @@ def _injective(element: tuple[str, ...], variables: list[str]) -> bool:
     elements)."""
     for variable in variables:
         if not any(
-            symbolic.simplify(symbolic.pystr_to_symbolic(index) - symbolic.pystr_to_symbolic(variable)).is_number
+            symbolic.as_number(symbolic.pystr_to_symbolic(index) - symbolic.pystr_to_symbolic(variable)) is not None
             for index in element
         ):
             return False
@@ -626,8 +627,8 @@ def _injective(element: tuple[str, ...], variables: list[str]) -> bool:
 def _outer_offset(element: tuple[str, ...], variable: str) -> tuple[int, int] | None:
     """``(dimension, c)`` of the first dimension indexed by ``variable + c``, or ``None``."""
     for dim, index in enumerate(element):
-        difference = symbolic.simplify(symbolic.pystr_to_symbolic(index) - symbolic.pystr_to_symbolic(variable))
-        if difference.is_Integer:
+        difference = symbolic.as_number(symbolic.pystr_to_symbolic(index) - symbolic.pystr_to_symbolic(variable))
+        if difference is not None and difference.is_Integer:
             return dim, int(difference)
     return None
 

@@ -47,7 +47,6 @@ from dace.sdfg.state import (
     SymbolResolver,
 )
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis.loop_analysis import get_loop_stride
 
 #: The layout an access has: the tile layout of a block-level node, or ``None`` for an access by any thread.
@@ -132,7 +131,6 @@ def differ(first: Layout, second: Layout) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class InsertTileSync(ppl.Pass):
     """Insert a :class:`~dace.libraries.standard.nodes.sync.Sync` before the first node that needs a tile another thread wrote, or overwrites a
     tile another thread still reads, in every GPU kernel holding ``WARP`` or ``BLOCK`` tile nodes."""

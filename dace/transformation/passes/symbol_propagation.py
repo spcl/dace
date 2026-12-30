@@ -34,11 +34,9 @@ from dace.symbolic import (
     equalize_symbols_across,
     pystr_to_symbolic,
     replace_symbols,
-    serialization_symbol_dtypes,
     symbol_replacements,
 )
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.constant_table_reads import read_constant_tables
 
 
@@ -445,7 +443,6 @@ def resolve_bindings(
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SymbolPropagation(ppl.Pass):
     """
     Propagates symbols that were assigned to one value forward through the SDFG, reducing the number of overall symbols.
@@ -461,12 +458,8 @@ class SymbolPropagation(ppl.Pass):
         return modified != ppl.Modifies.Nothing
 
     def apply_pass(self, sdfg: SDFG, _) -> set[str] | None:
-        # A substituted name is parsed from a string; without the declared dtypes it would come back as a default-int
-        # instance beside the declared one, and one memlet would then hold the name at two dtypes.
-        declared = {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}
-        with serialization_symbol_dtypes(declared):
-            tables = read_constant_tables(sdfg)
-            propagated = self.propagate(sdfg)
+        tables = read_constant_tables(sdfg)
+        propagated = self.propagate(sdfg)
         return set() if tables and propagated is None else propagated
 
     def propagate(self, sdfg: SDFG) -> set[str] | None:

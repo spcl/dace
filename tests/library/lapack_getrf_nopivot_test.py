@@ -28,6 +28,7 @@ def make_sdfg(implementation: str, dtype, storage=dace.StorageType.Default, offs
     storage stages it through a device copy."""
     sdfg = dace.SDFG(f"getrf_nopivot_{implementation}_{dtype.to_string()}_{offset}")
     state = sdfg.add_state()
+    sdfg.add_symbol("n", dace.int32)
     sdfg.add_array("x", [n + offset, n + offset], dtype)
     region = f"{offset}:{offset} + n, {offset}:{offset} + n"
     node = GetrfNoPivot("lu")

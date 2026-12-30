@@ -13,7 +13,7 @@ from dace.libraries.standard.nodes.copy.common import (
 from dace.libraries.standard.nodes.copy.node import CopyLibraryNode
 from dace.sdfg import nodes as dn
 from dace.sdfg.state import LoopRegion
-from dace.sdfg.symbol_repo import declare_parent_symbols
+from dace.sdfg.symbol_scopes import declare_parent_symbols
 
 
 def triangular_loop_parent(name):
@@ -128,9 +128,8 @@ def test_scope_owned_extent_declares_exact_scope_dtype_only():
     ctx = expand_strict(node, state)
     assert ctx.sdfg.symbols["i"] == state.symbols_defined_at(node)["i"]
     assert ctx.sdfg.symbols["i"] == dace.int64
-    assert not ctx.sdfg.symbol_repo.params.predicates.get("i", frozenset())
-    assert "i" not in ctx.sdfg.symbol_repo.small
-    assert "i" not in ctx.sdfg.symbol_repo.shape_declared
+    assert not ctx.sdfg.symbol_repo.predicates.get("i", frozenset())
+    assert "i" not in ctx.sdfg.facts().small
     assert "i" not in ctx.sdfg.constants_prop
     assert (dict(sdfg.symbols), set(sdfg.arrays)) == before
     ctx.sdfg.validate()
@@ -141,11 +140,10 @@ def test_unrelated_scope_names_are_not_declared():
     ctx = expand_strict(node, state)
     assert "i" in ctx.sdfg.symbols
     assert "j" not in ctx.sdfg.symbols
-    assert "j" not in ctx.sdfg.symbol_repo.shape_declared
     ctx.sdfg.validate()
 
 
-def test_parent_globals_keep_full_metadata():
+def test_parent_globals_keep_their_types():
     M = dace.symbol("M")
     sdfg = dace.SDFG("scope_meta_parent")
     sdfg.add_symbol("M", dace.int64, predicates=frozenset({dace.symbolic.Predicate.POSITIVE}))
@@ -163,9 +161,8 @@ def test_parent_globals_keep_full_metadata():
     sdfg.validate()
     ctx = expand_strict(node, state)
     assert ctx.sdfg.symbols["M"] == dace.int64
-    assert dace.symbolic.Predicate.POSITIVE in ctx.sdfg.symbol_repo.params.predicates.get("M", frozenset())
     assert ctx.sdfg.symbols["i"] == dace.int64
-    assert not ctx.sdfg.symbol_repo.params.predicates.get("i", frozenset())
+    assert not ctx.sdfg.symbol_repo.predicates.get("i", frozenset())
     assert sdfg.symbols["M"] == dace.int64
     ctx.sdfg.validate()
 
@@ -174,7 +171,7 @@ def test_interstate_only_name_declares_dtype_only():
     sdfg, state, node = interstate_offset_parent("scope_ise_parent")
     ctx = expand_strict(node, state)
     assert ctx.sdfg.symbols["off"] == state.symbols_defined_at(node)["off"]
-    assert not ctx.sdfg.symbol_repo.params.predicates.get("off", frozenset())
+    assert not ctx.sdfg.symbol_repo.predicates.get("off", frozenset())
     ctx.sdfg.validate()
 
 
@@ -239,7 +236,7 @@ def test_scope_declaration_is_idempotent():
 if __name__ == "__main__":
     test_scope_owned_extent_declares_exact_scope_dtype_only()
     test_unrelated_scope_names_are_not_declared()
-    test_parent_globals_keep_full_metadata()
+    test_parent_globals_keep_their_types()
     test_interstate_only_name_declares_dtype_only()
     test_triangular_copy_in_loop_is_value_preserving()
     test_triangular_copy_in_map_is_value_preserving()

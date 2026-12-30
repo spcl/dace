@@ -10,7 +10,7 @@ import enum
 import functools
 import itertools
 import warnings
-from collections import ChainMap, Counter, defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -46,7 +46,6 @@ from dace.sdfg.state import (
     SymbolResolver,
     is_written,
 )
-from dace.sdfg.symbol_repo import bound_names
 from dace.sdfg.type_inference import infer_expr_type
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.symbolic import Facts, as_basic, provably_nonnegative, simplify
@@ -1333,7 +1332,7 @@ def read_before_written(
         bound: OrderedSet[str] = OrderedSet()
         scope = state.entry_node(dn)
         while scope is not None:
-            bound |= bound_names(scope)
+            bound |= scope.bound_names()
             scope = state.entry_node(scope)
         whole = subsets.Range.from_array(state.sdfg.arrays[dn.data])
         if not bound or not subset.free_symbols & bound:
@@ -3114,10 +3113,11 @@ class LiftContext:
     #: Counts of edges/loops binding each name, built for :func:`declare_lifted_symbols`.
     edge_assignments: Counter | None = None
     loop_variables: Counter | None = None
-    #: Name -> assigning edges and extent-inferred symbol types, for :func:`declare_lifted_symbols`.
+    #: Name -> assigning edges, for :func:`declare_lifted_symbols`.
     assigning_edges: dict[str, list[Any]] | None = None
-    extent_types: dict[str, dtypes.typeclass] | None = None
-    #: ``sdfg.facts()`` (:func:`lift_facts`); stale with ``extent_types`` and after every lift.
+    #: The names the descriptors read, for :func:`only_definitions_in`.
+    extent_names: set[str] | None = None
+    #: ``sdfg.facts()`` (:func:`lift_facts`); stale with ``extent_names`` and after every lift.
     facts: symbolic.Facts | None = None
     #: Current scope-bound names plus iterators lifted since, a superset.
     scope_bound: set[str] | None = None
@@ -3297,7 +3297,7 @@ def lift_facts(ctx: LiftContext, sdfg: SDFG) -> symbolic.Facts:
 def declare_or_retype(sdfg: SDFG, name: str, dtype: dtypes.typeclass) -> None:
     """Declares ``name`` in ``sdfg`` at ``dtype``, retyping an existing declaration."""
     if name in sdfg.symbols:
-        sdfg.symbol_repo.set_type(name, dtype)
+        sdfg.set_symbol_type(name, dtype)
     else:
         sdfg.add_symbol(name, dtype)
 
@@ -3315,16 +3315,11 @@ def assignments_in(sdfg: SDFG, ctx: LiftContext | None) -> dict[str, list[Any]]:
     return edges
 
 
-def array_extent_types(sdfg: SDFG, ctx: LiftContext | None) -> dict[str, dtypes.typeclass]:
-    """The symbol types the extents of ``sdfg``'s arrays give (:attr:`LiftContext.extent_types`)."""
-    types = None if ctx is None else ctx.extent_types
-    if types is None:
-        types = {}
-        for desc in sdfg.arrays.values():
-            types.update({s.name: s.dtype for s in desc.free_symbols if s.dtype is not None})
-        if ctx is not None:
-            ctx.extent_types = types
-    return types
+def array_extent_names(sdfg: SDFG, ctx: LiftContext) -> set[str]:
+    """The names that the descriptors of ``sdfg`` read (:attr:`LiftContext.extent_names`)."""
+    if ctx.extent_names is None:
+        ctx.extent_names = {str(s) for desc in sdfg.arrays.values() for s in desc.free_symbols}
+    return ctx.extent_names
 
 
 def declare_lifted_symbols(nsdfg: SDFG, sdfg: SDFG, loop: LoopRegion, ctx: LiftContext | None = None) -> None:
@@ -3346,8 +3341,7 @@ def declare_lifted_symbols(nsdfg: SDFG, sdfg: SDFG, loop: LoopRegion, ctx: LiftC
         """Whether an edge assigns ``name``, or a loop other than ``loop`` binds it."""
         return edge_assignments[name] > 0 or loop_variables[name] > (name == loop.loop_variable)
 
-    # A declared symbol type wins over the type an array extent's symbol carries.
-    table = ChainMap(sdfg.symbols, array_extent_types(sdfg, ctx))
+    table = sdfg.symbols
     itervar = loop.loop_variable
     for name in sorted(n for n in free - {itervar} if not rebound(n)):
         if name in table:
@@ -3395,7 +3389,7 @@ def only_definitions_in(sdfg: SDFG, loop: LoopRegion, names: set[str], ctx: Lift
     inside = Counter(k for e in loop.all_interstate_edges() for k in e.data.assignments)
     if ctx.scope_bound is None:
         ctx.scope_bound = scope_bound_names(sdfg)
-    extents = array_extent_types(sdfg, ctx)
+    extents = array_extent_names(sdfg, ctx)
     assumed = {name for relation in sdfg.symbol_repo.runtime_premises for name in symbolic.relation_names(relation)}
     return all(
         edge_assignments[name] == inside[name]
@@ -3789,7 +3783,7 @@ class LoopLift:
                 )
             return True
 
-        if loop_analysis.loop_provably_at_most_one_iteration(self.loop, None if ctx is None else lift_facts(ctx, sdfg)):
+        if loop_analysis.loop_provably_at_most_one_iteration(self.loop, self.probe_resolver().facts_at(graph)):
             return leaves_nothing_live(
                 {k for e in self.loop.all_interstate_edges() for k in e.data.assignments} | {itervar}
             )
@@ -4597,22 +4591,26 @@ class LoopLift:
                 if problem_sized(sdfg, name) and sdfg.arrays[name].storage is dtypes.StorageType.Default:
                     sdfg.arrays[name].storage = dtypes.StorageType.CPU_Heap
 
-        # Add NestedSDFG node. The declared types go first: where the parent has none, the types are inferred
+        # Add NestedSDFG node
         for sym, dtype in nsymbols.items():
             nsdfg.add_symbol(sym, dtype)
         declare_lifted_symbols(nsdfg, sdfg, self.loop, lift_ctx)
         read_set, write_set = dict.fromkeys(sorted(read_set)), dict.fromkeys(sorted(write_set))
-        cnode = body.add_nested_sdfg(nsdfg, dict.fromkeys([*read_set, *outside_value.values()]), write_set)
-        passed_on: dict[str, dtypes.typeclass] = {}
+        visible = None
+        if self.loop.loop_variable in nsdfg.free_symbols and self.loop.loop_variable not in nsdfg.symbols:
+            # Several loops bind the iterator, so its type is the one inside this loop
+            visible = body.defined_symbols()
+            visible.update(self.loop.new_symbols(visible))
+        cnode = body.add_nested_sdfg(
+            nsdfg, dict.fromkeys([*read_set, *outside_value.values()]), write_set, defined_symbols=visible
+        )
         if sdfg.parent:
             # Only what the loop body uses: a mapped symbol it never reads is an unused mapping
             used = nsdfg.free_symbols
             for s in sdfg.parent_nsdfg_node.symbol_mapping.keys():
                 if s in used and s not in cnode.symbol_mapping:
                     cnode.symbol_mapping[s] = symbolic.pystr_to_symbolic(s)
-                    # Undeclared mapped symbols get the default type
-                    passed_on[s] = sdfg.symbols.get(s, symbolic.DEFAULT_SYMBOL_TYPE)
-                    nsdfg.add_symbol(s, passed_on[s])
+                    nsdfg.add_symbol(s, sdfg.symbols[s])
         for name in read_set:
             r = body.add_read(name)
             body.add_edge(r, None, cnode, name, memlet.Memlet.from_array(name, sdfg.arrays[name]))
@@ -4629,10 +4627,6 @@ class LoopLift:
             for sym in sdfg.free_symbols - fsymbols:
                 if sym in sdfg.symbols:
                     sdfg.remove_symbol(sym)
-        # Declares the symbols passed on from the parent
-        for sym, dtype in passed_on.items():
-            if sym not in sdfg.symbols:
-                sdfg.add_symbol(sym, dtype)
 
         # Keep nested-edge-assigned symbols off ``symbol_mapping`` so they stay internal.
         internally_defined = set()
@@ -4895,7 +4889,7 @@ class LoopLift:
         if lift_ctx is not None:
             lift_ctx.internalized_data = internalized
             if internalized or direct_edges:
-                lift_ctx.extent_types = None
+                lift_ctx.extent_names = None
                 lift_ctx.facts = None
             if view_assignments:
                 lift_ctx.assigning_edges = None
@@ -4930,7 +4924,6 @@ class LoopLift:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class LoopToMap(LoopLift, xf.MultiStateTransformation):
     """Loop-to-map transformation."""
 

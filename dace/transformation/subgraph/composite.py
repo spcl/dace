@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """This module contains classes that implement a composite
 Subgraph Fusion - Stencil Tiling Transformation
 """
@@ -17,7 +18,6 @@ from dace.transformation.subgraph.stencil_tiling import StencilTiling
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class CompositeFusion(transformation.SubgraphTransformation):
     """MultiExpansion + SubgraphFusion in one Transformation
     Additional StencilTiling is also possible as a canonicalizing

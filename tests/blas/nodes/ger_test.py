@@ -92,20 +92,19 @@ def run_ger(
 
 
 def test_validate_accepts_reparsed_symbol_instances():
-    """The same-named dim reaching Ger.validate as two distinct sympy instances (a
-    descriptor built at one dtype, a memlet built at another) must compare equal by
-    name, not by sympy identity. An extent that cannot be proved equal warns (as Gemm does);
+    """The same-named dim reaching Ger.validate as two symbol objects, one of them declared
+    positive, must compare equal by name. An extent that cannot be proved equal warns (as Gemm does);
     one proved different is rejected."""
-    M32 = dace.symbol("M", dace.int32)
-    M64 = dace.symbol("M", dace.int64)
-    N = dace.symbol("N", dace.int32)
+    plain = dace.symbol("M")
+    positive = dace.symbol("M", positive=True)
+    N = dace.symbol("N")
     sdfg = dace.SDFG("ger_validate_symbol_identity")
     sdfg.add_symbol("M", dace.int64)
     sdfg.add_symbol("N", dace.int64)
-    sdfg.add_array("A", [M32, N], dace.float64)
-    sdfg.add_array("x", [M64], dace.float64)
+    sdfg.add_array("A", [plain, N], dace.float64)
+    sdfg.add_array("x", [positive], dace.float64)
     sdfg.add_array("y", [N], dace.float64)
-    sdfg.add_array("res", [M32, N], dace.float64)
+    sdfg.add_array("res", [plain, N], dace.float64)
     state = sdfg.add_state()
     node = blas.Ger("ger")
     state.add_node(node)
@@ -116,12 +115,12 @@ def test_validate_accepts_reparsed_symbol_instances():
     node.validate(sdfg, state)  # must not raise
 
     x_edge = next(e for e in state.in_edges(node) if e.dst_conn == "_x")
-    sdfg.arrays["x"].shape = (dace.symbol("P", dace.int32),)
+    sdfg.arrays["x"].shape = (dace.symbol("P"),)
     x_edge.data = Memlet.from_array("x", sdfg.arrays["x"])
     with pytest.warns(UserWarning, match="may not match"):
         node.validate(sdfg, state)
 
-    sdfg.arrays["x"].shape = (M32 + 1,)
+    sdfg.arrays["x"].shape = (plain + 1,)
     x_edge.data = Memlet.from_array("x", sdfg.arrays["x"])
     with pytest.raises(ValueError):
         node.validate(sdfg, state)

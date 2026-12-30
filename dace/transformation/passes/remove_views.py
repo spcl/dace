@@ -58,7 +58,6 @@ from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
 
 _PASS = "RemoveViews"
@@ -735,7 +734,6 @@ def _has_view_subscript(tree: ast.AST, view_name: str) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class RemoveViews(ppl.Pass):
     #: Interstate edges paired with their condition text, derived once per :meth:`apply_pass` run
     #: and dropped again at its end. Empty outside a run.

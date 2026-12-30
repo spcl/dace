@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Wires the streams a :class:`GPUStreamSchedulingStrategy` assigned: allocates ``gpu_streams``, connects each
 consumer to ``gpu_streams[i]`` and has the strategy insert its syncs. Applied once: see :func:`is_stream_wiring_applied`.
 """
@@ -17,7 +18,6 @@ from dace.sdfg.nodes import AccessNode, Node
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
     GPUStreamSchedulingStrategy,
     is_gpu_device_exit,
@@ -36,7 +36,6 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
 )
 
 
-@transformation.explicit_cf_compatible
 class GPUStreamWiring(ppl.Pass):
     """Allocate ``gpu_streams``, wire the connectors and insert the strategy's syncs."""
 

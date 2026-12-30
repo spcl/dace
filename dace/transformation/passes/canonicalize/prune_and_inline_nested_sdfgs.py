@@ -98,7 +98,6 @@ def accepts(
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class PruneAndInlineNestedSDFGs(ppl.Pass):
     """Apply ``PruneConnectors`` and ``InlineSDFG`` at every nested SDFG they accept, to a fixpoint."""
 

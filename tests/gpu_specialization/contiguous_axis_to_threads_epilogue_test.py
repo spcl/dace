@@ -25,7 +25,7 @@ def gather_reduce_epilogue_sdfg(name: str, small_b: bool = False, shared_l_targe
     sdfg.add_array("a", [B, 4, K, L], dace.float64, storage=dtypes.StorageType.GPU_Global)
     sdfg.add_array("out", [B, K, L], dace.float64, storage=dtypes.StorageType.GPU_Global)
     if small_b:
-        sdfg.set_symbol_scale("B", dace.symbolic.Scale.SMALL)
+        sdfg.add_premise("B", dace.PremiseKind.SMALL)
 
     state = sdfg.add_state("main")
     oe, ox = state.add_map("outer", dict(jk="0:K"), schedule=dtypes.ScheduleType.GPU_Device)

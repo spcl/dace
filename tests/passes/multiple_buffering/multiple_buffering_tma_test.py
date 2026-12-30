@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Multiple buffering of shared-memory tiles that are filled by TMA (``MemoryEngineBulk``) copies.
 
 By default the copies are asynchronous: ``InsertAsyncWaits`` pipelines them on one mbarrier per slot (parity mode).
@@ -287,11 +288,11 @@ def test_code_structure(depth: int, implementation: str, asynchronous: bool):
         check_async_pipeline(cuda, depth, "tiles", per_stage=1, rank=1)
     else:
         assert "mbarrier_wait_parity" not in cuda and "full_bar" not in cuda
-    assert f"py_mod((t / {TILE}), {depth})" in cuda
+    assert f"((t / {TILE}) % {depth})" in cuda
     assert "dace::cuda::make_tiled_tensor_map(__state, CU_TENSOR_MAP_DATA_TYPE_FLOAT64" in code["Frame"]
     assert code["Frame"].count("make_tiled_tensor_map") == 2
     # Consuming reads the slot of the tile, not slot 0
-    assert f"buf[(j + ({TILE} * py_mod((t / {TILE}), {depth})))]" in cuda
+    assert f"buf[(j + ({TILE} * ((t / {TILE}) % {depth})))]" in cuda
 
 
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)

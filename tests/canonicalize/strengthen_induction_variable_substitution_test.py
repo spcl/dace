@@ -296,8 +296,10 @@ def _build_symbolic_stride_counter_sdfg() -> dace.SDFG:
     """
     sdfg = dace.SDFG("symbolic_stride_counter")
     n = dace.symbol("N", dace.int64)
-    for name in ("N", "START", "STRIDE", "k"):
+    for name in ("N", "START", "k"):
         sdfg.add_symbol(name, dace.int64)
+    # A loop with a stride of unknown sign may not run at all, whatever its bounds
+    sdfg.add_symbol(dace.symbol("STRIDE", dace.int64, positive=True))
     sdfg.add_array("a", [n], dace.float64)
     sdfg.add_array("b", [n], dace.float64)
 

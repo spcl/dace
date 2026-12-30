@@ -73,7 +73,7 @@ def test_a_three_row_map_tiles_its_row_dim_as_one_masked_tile_of_four():
 
 def test_a_small_symbol_row_dim_tiles_at_most_the_small_extent_bound():
     sdfg = scale_rows_sdfg("small_row_tile", "O + 1")
-    sdfg.set_symbol_scale("O", symbolic.Scale.SMALL)
+    sdfg.add_premise("O", dace.PremiseKind.SMALL)
 
     sdfg = vectorized_matches_numpy(sdfg, (128, 8), 6, O=5)
 

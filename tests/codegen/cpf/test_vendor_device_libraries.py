@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPF lowers device tensor and sparse operations to the toolkit's libraries, named on ``Rendering.libraries``:
 contractions (``TensorDot``, ``Einsum``) and transposes (``TensorTranspose``, ``Transpose``) to cuTENSOR / hipTensor,
 CSR products (``CSRMV``, ``CSRMM``) to cuSPARSE / hipSPARSE. A CUDA GPU with the library runs the unit."""
@@ -76,8 +77,10 @@ def device_csr(name: str, node: dace.nodes.LibraryNode, dense: bool) -> dace.SDF
     """``c = A @ b`` with ``A`` in CSR over device memory, ``b`` a vector or (``dense``) an ``M x 3`` matrix."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A_val", [NNZ], dace.float64, storage=GLOBAL)
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A_row", [N + 1], dace.int32, storage=GLOBAL)
     sdfg.add_array("A_col", [NNZ], dace.int32, storage=GLOBAL)
+    sdfg.add_symbol("M", dace.int32)
     sdfg.add_array("B", [M, 3] if dense else [M], dace.float64, storage=GLOBAL)
     sdfg.add_array("C", [N, 3] if dense else [N], dace.float64, storage=GLOBAL)
     state = sdfg.add_state()

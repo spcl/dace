@@ -400,9 +400,6 @@ class MapToForLoop(transformation.SingleStateTransformation):
         # create object field for external nsdfg access
         self.nsdfg = nsdfg
 
-        # Ensure the SDFG is marked as containing CFG regions
-        sdfg.root_sdfg.using_explicit_control_flow = True
-
         # Flatten the wrapping NSDFG so the resulting LoopRegion
         # ends up directly at the parent CFR. The widening step is
         # the InlineMultistateSDFG prerequisite (its can_be_applied

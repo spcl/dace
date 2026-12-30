@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 
 import dace
@@ -17,6 +18,8 @@ def make_sdfg(squeeze, name):
 
     # Create nested SDFG
     nsdfg = dace.SDFG("nested")
+    nsdfg.add_symbol("M", dace.int64)
+    nsdfg.add_symbol("j", dace.int64)
     if squeeze:
         nsdfg.add_array("a1", [N + 1], dace.int64, strides=[M])
         nsdfg.add_array("a2", [N - 1], dace.int64, strides=[M])
@@ -64,6 +67,7 @@ def make_conditional_sdfg():
     w = state.add_write("A")
 
     nsdfg = dace.SDFG("nested_conditional")
+    nsdfg.add_symbol("j", dace.int64)
     nsdfg.add_symbol("M", dace.int64)
     nsdfg.add_symbol("cond", dace.bool_)
     # The connector is the window the outer memlet selects
@@ -109,7 +113,7 @@ def make_inverted_loop_sdfg():
     w = state.add_write("A")
 
     nsdfg = dace.SDFG("nested_inverted_loop")
-    nsdfg.using_explicit_control_flow = True
+    nsdfg.add_symbol("j", dace.int64)
     nsdfg.add_symbol("M", dace.int64)
     # The connector is the window the outer memlet selects
     nsdfg.add_array("a", [5, 2], dace.int64, strides=(M, 1))

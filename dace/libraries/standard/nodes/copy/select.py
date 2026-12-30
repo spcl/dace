@@ -105,7 +105,7 @@ def select_copy_implementation(node: "CopyLibraryNode", parent_state: dace.SDFGS
         and same_memory_order(in_subset, inp, out_subset, out)
         and _both_packed_same_layout(inp, out)
         and not (
-            is_parallel_cpu_transfer_size(in_subset.num_elements(), parent_state.sdfg.facts())
+            is_parallel_cpu_transfer_size(in_subset.num_elements(), parent_state.facts_at(node))
             and not transfer_runs_on_one_core(node, parent_state)
         )
     ):

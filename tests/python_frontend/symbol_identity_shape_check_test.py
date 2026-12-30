@@ -1,14 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""A symbol NAME denotes one value, but sympy folds dtype/assumptions into symbol identity. A
-shape built from ``dace.symbol('N', dace.int32)`` and one built from ``dace.symbol('N',
-dace.int64)`` are the same shape by name but different sympy objects, so a raw ``!=``/``==``
-shape check answers "different" and rejects arrays whose shapes actually agree -- with a
-self-refuting message naming the same symbol on both sides. These replacement functions are
-called directly (not through a full program parse) because parsing both bounds from one string
-mints a single symbol instance and the mismatch cannot arise; ``Memlet.from_array`` and a
-descriptor built straight from the mismatched symbol reproduce the two-instance situation that
-a rebuilt descriptor vs. a reparsed bound produces in practice.
+"""A symbol is its name. Two symbol objects ``N``, one of them declared positive, give equal shapes. The replacement
+functions are called directly, because the parser would make one object for both shapes.
 """
 
 import ast
@@ -30,6 +23,7 @@ class _FakeVisitor:
     def __init__(self, sdfg):
         self.sdfg = sdfg
         self.views = {}
+        self.ended_iterators = {}
         self._counter = 0
 
     def get_target_name(self, output_index=None, default=None):
@@ -46,12 +40,12 @@ class _FakeVisitor:
 
 # Reproducer: fix(frontend): shape checks compare by symbol name, not sympy identity (fa8f63814b)
 def test_dot_shape_check_equalizes_symbols():
-    wide = dace.symbol("N", dace.int32)
-    narrow = dace.symbol("N", dace.int64)
+    plain = dace.symbol("N")
+    positive = dace.symbol("N", positive=True)
 
     sdfg = dace.SDFG("dot_symbol_instances")
-    sdfg.add_array("a", [wide], dace.float64)
-    sdfg.add_array("b", [narrow], dace.float64)
+    sdfg.add_array("a", [plain], dace.float64)
+    sdfg.add_array("b", [positive], dace.float64)
     sdfg.add_array("out", [1], dace.float64)
     state = sdfg.add_state()
 
@@ -71,27 +65,27 @@ def test_dot_shape_check_equalizes_symbols():
 
 # Reproducer: fix(frontend): shape checks compare by symbol name, not sympy identity (fa8f63814b)
 def test_stack_shape_check_equalizes_symbols():
-    wide = dace.symbol("N", dace.int32)
-    narrow = dace.symbol("N", dace.int64)
+    plain = dace.symbol("N")
+    positive = dace.symbol("N", positive=True)
 
     sdfg = dace.SDFG("stack_symbol_instances")
-    sdfg.add_array("a", [wide], dace.float64)
-    sdfg.add_array("b", [narrow], dace.float64)
+    sdfg.add_array("a", [plain], dace.float64)
+    sdfg.add_array("b", [positive], dace.float64)
     state = sdfg.add_state()
 
     # raised "Array shapes are not equal ((N,) != (N,) at index 0)" before the fix
     name = _stack(_FakeVisitor(sdfg), sdfg, state, ("a", "b"))
-    assert symbolic.shapes_equal(sdfg.arrays[name].shape, (2, wide))
+    assert symbolic.shapes_equal(sdfg.arrays[name].shape, (2, plain))
 
 
 # Reproducer: fix(frontend): shape checks compare by symbol name, not sympy identity (fa8f63814b)
 def test_concatenate_shape_check_equalizes_symbols():
-    wide = dace.symbol("N", dace.int32)
-    narrow = dace.symbol("N", dace.int64)
+    plain = dace.symbol("N")
+    positive = dace.symbol("N", positive=True)
 
     sdfg = dace.SDFG("concat_symbol_instances")
-    sdfg.add_array("a", [3, wide], dace.float64)
-    sdfg.add_array("b", [3, narrow], dace.float64)
+    sdfg.add_array("a", [3, plain], dace.float64)
+    sdfg.add_array("b", [3, positive], dace.float64)
     state = sdfg.add_state()
 
     # raised "Array shapes do not match at index 0" before the fix
@@ -109,12 +103,12 @@ def test_concatenate_shape_check_equalizes_symbols():
 
 # Reproducer: fix(frontend): shape checks compare by symbol name, not sympy identity (fa8f63814b)
 def test_tensordot_contracting_modes_equalize_symbols():
-    wide = dace.symbol("N", dace.int32)
-    narrow = dace.symbol("N", dace.int64)
+    plain = dace.symbol("N")
+    positive = dace.symbol("N", positive=True)
 
     sdfg = dace.SDFG("tensordot_symbol_instances")
-    sdfg.add_array("a", [wide, 4], dace.float64)
-    sdfg.add_array("b", [narrow, 5], dace.float64)
+    sdfg.add_array("a", [plain, 4], dace.float64)
+    sdfg.add_array("b", [positive, 5], dace.float64)
     state = sdfg.add_state()
 
     # raised "The input tensors' contracting modes must have the same length." before the fix
@@ -124,14 +118,14 @@ def test_tensordot_contracting_modes_equalize_symbols():
 
 # Reproducer: fix(frontend): shape checks compare by symbol name, not sympy identity (fa8f63814b)
 def test_matmul_vector_forms_equalize_symbols():
-    wide = dace.symbol("N", dace.int32)
-    narrow = dace.symbol("N", dace.int64)
+    plain = dace.symbol("N")
+    positive = dace.symbol("N", positive=True)
 
     shapes = {
-        "vecvec": ([wide], [narrow]),
-        "matvec": ([3, wide], [narrow]),
-        "vecmat": ([wide], [narrow, 3]),
-        "matmat": ([3, wide], [narrow, 3]),
+        "vecvec": ([plain], [positive]),
+        "matvec": ([3, plain], [positive]),
+        "vecmat": ([plain], [positive, 3]),
+        "matmat": ([3, plain], [positive, 3]),
     }
     for label, (shape_a, shape_b) in shapes.items():
         sdfg = dace.SDFG(f"matmul_symbol_instances_{label}")
@@ -148,11 +142,11 @@ def test_matmul_vector_forms_equalize_symbols():
 
 # Reproducer: fix(frontend): shape checks compare by symbol name, not sympy identity (fa8f63814b)
 def test_boolean_array_index_shape_equalizes_symbols():
-    wide = dace.symbol("N", dace.int32)
-    narrow = dace.symbol("N", dace.int64)
+    plain = dace.symbol("N")
+    positive = dace.symbol("N", positive=True)
 
-    arr = dace.data.Array(dace.float64, [wide])
-    mask = dace.data.Array(dace.bool, [narrow])
+    arr = dace.data.Array(dace.float64, [plain])
+    mask = dace.data.Array(dace.bool, [positive])
     das = {"mask": mask}
     ast_ndslice = [ast.Name(id="mask")]
 

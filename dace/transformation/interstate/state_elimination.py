@@ -1,4 +1,5 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """State elimination transformations"""
 
 from dace import data as dt
@@ -12,7 +13,6 @@ from dace.sdfg.state import ControlFlowRegion
 from dace.transformation import transformation
 
 
-@transformation.explicit_cf_compatible
 class EndStateElimination(transformation.MultiStateTransformation):
     """
     End-state elimination removes a redundant state that has one incoming edge
@@ -60,7 +60,6 @@ class EndStateElimination(transformation.MultiStateTransformation):
                 sdfg.remove_symbol(sym)
 
 
-@transformation.explicit_cf_compatible
 class StartStateElimination(transformation.MultiStateTransformation):
     """
     Start-state elimination removes a redundant state that has one outgoing edge
@@ -135,7 +134,6 @@ def _assignments_to_consider(sdfg, edge, is_constant=False):
     return assignments_to_consider
 
 
-@transformation.explicit_cf_compatible
 class StateAssignElimination(transformation.MultiStateTransformation):
     """
     State assign elimination removes all assignments into the final state
@@ -233,7 +231,6 @@ def _alias_assignments(sdfg: SDFG, edge: InterstateEdge):
     return assignments_to_consider
 
 
-@transformation.explicit_cf_compatible
 class SymbolAliasPromotion(transformation.MultiStateTransformation):
     """
     SymbolAliasPromotion moves inter-state assignments that create symbolic
@@ -338,7 +335,6 @@ class SymbolAliasPromotion(transformation.MultiStateTransformation):
             in_edge.assignments[k] = v
 
 
-@transformation.explicit_cf_compatible
 class HoistState(transformation.SingleStateTransformation):
     """Move a state out of a nested SDFG"""
 
@@ -446,6 +442,7 @@ class HoistState(transformation.SingleStateTransformation):
         # Get internal state and interstate edge
         source_state: SDFGState = nsdfg.sdfg.start_state
         nisedge = nsdfg.sdfg.out_edges(source_state)[0]
+        assigned_types = {**nisedge.data.new_symbols(nsdfg.sdfg, nsdfg.sdfg.symbols), **nsdfg.sdfg.symbols}
 
         # Add state contents (nodes)
         new_state.add_nodes_from(source_state.nodes())
@@ -481,10 +478,12 @@ class HoistState(transformation.SingleStateTransformation):
             isedge.data.assignments[newname] = aval
 
             # Add symbol to outer SDFG
-            sdfg.add_symbol(newname, nsdfg.sdfg.symbols[akey])
+            sdfg.add_symbol(newname, assigned_types[akey])
 
             # Add symbol mapping to nested SDFG
             nsdfg.symbol_mapping[akey] = newname
+            if akey not in nsdfg.sdfg.symbols:
+                nsdfg.sdfg.add_symbol(akey, assigned_types[akey])
 
         isedge.data.condition = nisedge.data.condition
 
@@ -495,7 +494,6 @@ class HoistState(transformation.SingleStateTransformation):
         nsdfg.sdfg.start_state = nsdfg.sdfg.node_id(nisedge.dst)
 
 
-@transformation.explicit_cf_compatible
 class TrueConditionElimination(transformation.MultiStateTransformation):
     """
     If a state transition condition is always true, removes condition from edge.
@@ -531,7 +529,6 @@ class TrueConditionElimination(transformation.MultiStateTransformation):
         edge.data.condition = CodeBlock("1")
 
 
-@transformation.explicit_cf_compatible
 class FalseConditionElimination(transformation.MultiStateTransformation):
     """
     If a state transition condition is always false, removes edge.

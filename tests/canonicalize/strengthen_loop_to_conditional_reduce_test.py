@@ -219,7 +219,7 @@ def _build_iedge_symbol_guard_sdfg() -> dace.SDFG:
     gather symbols globally), but the Fortran frontend and hand-built IR do.
     """
     sdfg = dace.SDFG("iedge_symbol_guard")
-    sdfg.add_symbol("N", N.dtype)
+    sdfg.add_symbol("N", N.declaration.dtype)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("out", [1], dace.float64)
     sdfg.add_scalar("s", dace.float64, transient=True)

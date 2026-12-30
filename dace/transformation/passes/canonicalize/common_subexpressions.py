@@ -12,7 +12,6 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.canonicalize.value_forwarding import reachable_nodes
 
 # Duplicate values: two single-assignment transient scalars one state computes alike
@@ -312,7 +311,6 @@ def merge_duplicate_reads(sdfg: SDFG, state: SDFGState) -> int:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class EliminateCommonSubexpressions(ppl.Pass):
     """Merge what one state computes or reads twice.
 

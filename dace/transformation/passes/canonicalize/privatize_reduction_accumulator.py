@@ -12,7 +12,6 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def order_after_writeback(state: SDFGState, arr_node: nodes.AccessNode, after_map: Iterable[nodes.Node]) -> None:
@@ -232,7 +231,6 @@ def privatized_slot(state: SDFGState, written: nodes.AccessNode) -> tuple[nodes.
     return privates[0], writeback
 
 
-@explicit_cf_compatible
 class FoldSequentialPrivateAccumulators(ppl.Pass):  # type: ignore[type-var]  # decorator is typed for instances
     """Undo :func:`privatize_reduction_accumulator` where nothing takes the private scalar: a sequential map that no ``simd`` clause vectorizes reduces into the single-element container it was seeded from and written back to."""
 

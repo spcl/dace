@@ -25,7 +25,6 @@ from dace.sdfg import SDFG, SDFGState, infer_types, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.utils import dynamic_map_inputs
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     descriptor_is_written,
     rewrite_code_slots,
@@ -132,7 +131,7 @@ def rename_same_named_range_inputs(state: SDFGState, name: str) -> None:
                 for s in expr.free_symbols
                 if str(s) == name
             }
-            entry.map.range.replace({s: symbolic.symbol(fresh, s.dtype) for s in olds})
+            entry.map.range.replace({s: symbolic.symbol(fresh) for s in olds})
 
 
 def push_promotion_into_nested(state: SDFGState, name: str, storage: dtypes.StorageType | None = None) -> None:
@@ -216,7 +215,6 @@ def written_by_gpu_map_exit(sdfg: SDFG, name: str) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PromoteScalarOutputsToArrays(ppl.Pass):
     """Replace every written ``Scalar`` the criteria accept with a length-1 ``Array``."""
 

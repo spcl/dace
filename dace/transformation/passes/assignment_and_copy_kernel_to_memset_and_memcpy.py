@@ -17,13 +17,12 @@ from dace.sdfg import utils as sdutils
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion, is_written
 from dace.symbolic import as_expr
-from dace.transformation import helpers, transformation
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
     """Lift contiguous zero-assignments and element-wise copies out of maps.
 
@@ -1355,7 +1354,6 @@ class AssignmentAndCopyKernelToMemsetAndMemcpy(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LiftFillAndCopyMaps(AssignmentAndCopyKernelToMemsetAndMemcpy):
     """Lift the maps that hold one copy or fill and nothing else. A map of several statements keeps them: splitting
     one off would undo the fusion that joined them, and walk the iteration space twice."""

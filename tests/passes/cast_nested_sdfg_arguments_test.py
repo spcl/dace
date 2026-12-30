@@ -89,7 +89,7 @@ def test_scalar_input_is_cast_with_a_warning():
     )
 
     code = "".join(obj.code for obj in sdfg.generate_code())
-    assert "*(float *)(&" not in code
+    assert "*(float*)(&" not in code.replace(" *", "*")
     rng = np.random.default_rng(0)
     x, s = rng.random(N), 1.0 / 3.0
     ref = expected(dace.float32, dace.float64, x, s)
@@ -134,7 +134,7 @@ def test_gpu_kernel_scalar_is_cast_per_thread():
     with pytest.warns(UserWarning, match="'s' converts 'S' from double to float"):
         assert CastNestedSDFGArguments().apply_pass(sdfg, {}) == 1
     code = "".join(obj.code for obj in sdfg.generate_code())
-    assert "*(float *)(&" not in code
+    assert "*(float*)(&" not in code.replace(" *", "*")
     assert "__shared__ float __cast_s" not in code and "float __cast_s;" in code
     rng = np.random.default_rng(2)
     x, s = rng.random(N), 1.0 / 3.0

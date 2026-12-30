@@ -447,6 +447,7 @@ def test_iedge_iv_whose_step_is_another_counter_is_summed():
 # mixed uses are refused. This is the generalization s128 needs.
 def _build_between_blocks_iv(label, use_before, use_after, step_rhs="k + 1"):
     sdfg = dace.SDFG(label)
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("a", [4 * N], dace.float64)
     sdfg.add_symbol("k", dace.int64)
     sdfg.add_symbol("g", dace.float64)
@@ -516,6 +517,7 @@ def test_between_blocks_iv_mixed_uses_take_their_own_offsets():
 # ``k := 2*i``), resolved within IV-subst's fixed point.
 def _build_derived_symbol_loop(label):
     sdfg = dace.SDFG(label)
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("a", [8 * N], dace.float64)
     sdfg.add_symbol("m", dace.int64)
     sdfg.add_symbol("c", dace.int64)
@@ -564,6 +566,7 @@ def test_derived_symbol_rewritten_in_nested_loop_not_inlined():
     reads ``k + jj`` and the loop materialises ``k + N`` on the way out, where ``h`` reads it. That leaves
     the outer init exactly as it was, which is the property this pins."""
     sdfg = dace.SDFG("nested_rewrite")
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("a", [8 * N], dace.float64)
     sdfg.add_symbol("k", dace.int64)
     sdfg.add_symbol("g", dace.float64)

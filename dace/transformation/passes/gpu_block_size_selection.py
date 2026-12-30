@@ -54,7 +54,6 @@ from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis.block_private_scatter import indirect_write
 from dace.transformation.passes.minimize_access_strides import access_begins
 
@@ -345,7 +344,6 @@ def scope_contains_threadblock_map(state: SDFGState, map_entry: nodes.MapEntry) 
     return False
 
 
-@transformation.explicit_cf_compatible
 class SelectGPUDeviceBlockSize(ppl.Pass):
     """Assign a domain-matched ``gpu_block_size`` to every eligible ``GPU_Device`` map.
 

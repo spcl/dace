@@ -18,7 +18,6 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, is_read
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import wcr_lambda, wcr_operator
 from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -174,7 +173,6 @@ def resolve_nested_output_wcr(sdfg: SDFG) -> None:
             )
 
 
-@transformation.explicit_cf_compatible
 class NormalizeWCR(ppl.Pass):
     """Normalize WCR into the codegen-supported shapes."""
 

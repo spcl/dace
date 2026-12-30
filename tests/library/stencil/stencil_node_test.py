@@ -17,6 +17,7 @@ def make_sdfg_1d(implementation: str, vector_length: int):
     vtype = dace.vector(dace.typeclass(DTYPE), vector_length) if vector_length > 1 else DTYPE
 
     sdfg = dace.SDFG(f"stencil_node_test_1d_w{vector_length}")
+    sdfg.add_symbol("size", dace.int32)
     _, a_desc = sdfg.add_array("a", (SIZE / vector_length,), dtype=vtype)
     _, res_desc = sdfg.add_array("res", (SIZE / vector_length,), dtype=vtype)
 
@@ -47,6 +48,7 @@ def make_sdfg_2d(implementation: str, vector_length: int):
     vtype = dace.vector(dace.typeclass(DTYPE), vector_length) if vector_length > 1 else DTYPE
 
     sdfg = dace.SDFG(f"stencil_node_test_2d_w{vector_length}")
+    sdfg.add_symbol("cols", dace.int32)
     _, a_desc = sdfg.add_array("a", (ROWS, COLS / vector_length), dtype=vtype)
     _, b_desc = sdfg.add_array("b", (ROWS,), dtype=DTYPE)
     sdfg.add_symbol("c", DTYPE)

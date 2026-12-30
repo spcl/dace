@@ -1676,8 +1676,12 @@ def scope_ranges(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> list[tuple[s
         entry = state.entry_node(entry)
     region = state.parent_graph
     while isinstance(region, ControlFlowRegion) and not isinstance(region, SDFG):
-        bounds = loop_analysis.loop_range(region) if isinstance(region, LoopRegion) and not region.inverted else None
-        if bounds is not None and loop_analysis.range_holds(region, bounds, sdfg):
+        resolver = SymbolResolver()
+        bounds = None
+        if isinstance(region, LoopRegion) and region.loop_variable:
+            types, facts = resolver.symbols_at_block(region), resolver.facts_at(region.parent_graph)
+            bounds = loop_analysis.iterator_range(region, types, facts)
+        if bounds is not None:
             start, end, step = bounds
             if step.is_positive is None:
                 return None

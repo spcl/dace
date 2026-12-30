@@ -58,8 +58,8 @@ Order within the stage, and why:
    :class:`~dace.transformation.passes.cpu_specialization.recompute_index_tables.RecomputeIndexTables` -- then
    recomputes an integer index table (``idx + arange(n)``) at each element read, so a gather through it is affine.
    :class:`~dace.transformation.passes.cpu_specialization.fuse_scan_chains.FuseScanChains` -- then fuses an
-   elementwise producer map into the top-level ``Scan`` it feeds: one tiled scan tasklet that evaluates the
-   producer in both passes, so the buffer between them disappears.
+   elementwise producer map into the top-level ``Scan`` it feeds: the scan runs in tiles, and each thread computes
+   the values of its block in both passes, so the buffer between them disappears.
 4. :class:`~dace.transformation.passes.cpu_specialization.pad_transient_rows.PadTransientRows` -- pads each row of a
    transient one parallel iteration reads row by row (``sx[k, i]`` for every ``k``) by a cache line, so a
    power-of-two row length does not put all of them into one cache set.

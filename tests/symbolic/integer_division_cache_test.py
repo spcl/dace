@@ -12,7 +12,7 @@ from dace import symbolic
 def test_a_quotient_is_decided_once():
     n = symbolic.symbol("division_cache_n")
     with mock.patch.object(symbolic, "as_integers", wraps=symbolic.as_integers) as walked:
-        verdicts = [symbolic.integral_quotient(n / 7) for _ in range(3)]
+        verdicts = [symbolic.is_integral(n / 7) for _ in range(3)]
     assert verdicts == [False, False, False]
     assert walked.call_count == 1
 

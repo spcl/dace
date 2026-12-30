@@ -83,7 +83,6 @@ from dace.transformation.passes.parallelization.contracts.under_constraint impor
     symbolic_stride_condition,
     zero_stride_symbol,
 )
-from dace.transformation.transformation import explicit_cf_compatible
 
 if TYPE_CHECKING:
     from dace.transformation.passes.parallelization.parallelize_loops import ProbeSession
@@ -301,7 +300,6 @@ def checked_segment(loop: LoopRegion, table: str, fact: symbolic.Premise) -> boo
     return checked is not None and same_segments(checked, fact)
 
 
-@explicit_cf_compatible
 def disjoint_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact] | None:
     """Assumed disjoint-segment facts, ``[]`` for the O(1) footprint check, or ``None``."""
     cased = disjoint_case(loop, context)
@@ -310,7 +308,6 @@ def disjoint_hypothesis(loop: LoopRegion, context: ContractContext) -> list[Fact
     return [] if isinstance(cased, FootprintCase) else [(cased.table, cased.fact)]
 
 
-@explicit_cf_compatible
 def disjoint_check(loop: LoopRegion, context: ContractContext) -> str | None:
     """Run-time conflict-free condition for ``loop``, or ``None`` if neither case applies."""
     cased = disjoint_case(loop, context)
@@ -322,7 +319,6 @@ def disjoint_check(loop: LoopRegion, context: ContractContext) -> str | None:
     return add_segment_check(loop.sdfg, host, cased.table, cased.fact)
 
 
-@explicit_cf_compatible
 def disjoint_rewrite(par_loop: LoopRegion, context: ContractContext) -> bool:
     """Lift the true-branch clone with segment or footprint conflicts waived."""
     # avoid an import cycle
@@ -3350,7 +3346,6 @@ def version_loops(
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class PremisePass(ppl.Pass):
     """Base of the passes that version loops under one premise kind: its contract row, behind its run-time check."""
 

@@ -22,6 +22,7 @@ def dump_row_sdfg(read_rows: str = "0:N", second_row: str | None = None) -> dace
     sdfg = dace.SDFG(f"dump_row_{read_rows.replace(':', '_').replace(' ', '').replace('+', 'p')}_{second_row is None}")
     sdfg.add_array("pos", [M], dace.int64)
     sdfg.add_array("v", [M, 4], dace.float64)
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("c", [N + 1, 4], dace.float64)
     sdfg.add_transient("sink", [N + 1, 4], dace.float64)
     state = sdfg.add_state("init", is_start_block=True)
@@ -104,6 +105,7 @@ def test_a_dump_row_that_is_read_keeps_its_writes():
 def fill_then_read(fill: str, read: str, transient: bool = True) -> dace.SDFG:
     """``sink[fill] = 1`` over a map ``i``, then ``c[read] = sink[read]``."""
     sdfg = dace.SDFG("rows_" + "".join(ch if ch.isalnum() else "_" for ch in fill + read) + str(transient))
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("c", [N + 1, 4], dace.float64)
     sdfg.add_array("sink", [N + 1, 4], dace.float64, transient=transient)
     state = sdfg.add_state("fill", is_start_block=True)
@@ -138,6 +140,7 @@ def test_a_map_into_rows_all_read_or_a_non_transient_is_kept():
 
 def test_a_fill_node_fills_the_live_rows_alone():
     sdfg = dace.SDFG("rows_fill_node")
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("c", [4, N + 1], dace.float64)
     sdfg.add_transient("sink", [4, N + 1], dace.float64)
     state = sdfg.add_state("fill", is_start_block=True)
@@ -227,6 +230,7 @@ def test_a_row_an_interstate_edge_reads_is_kept(through: str):
     """``t[N] = 7; c[0:N] = t[0:N]``, then ``k = t[N]`` on an interstate edge or ``if t[N] > 0`` reads row ``N``
     outside every dataflow read: control flow reads count as the whole array."""
     sdfg = dace.SDFG(f"rows_interstate_{through}")
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("c", [N + 1], dace.float64)
     sdfg.add_array("out", [1], dace.float64)
     sdfg.add_transient("t", [N + 1], dace.float64)

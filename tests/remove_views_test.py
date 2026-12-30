@@ -677,6 +677,7 @@ def test_flatten_of_an_extent_spelled_floor_is_linearized():
     S = dace.symbol("S")
     rows = (S - 7) // 2 + 1
     sdfg = dace.SDFG("test_flatten_view_floor_spelling")
+    sdfg.add_symbol("S", dace.int32)
     sdfg.add_array("A", [rows, 5], dace.float64)
     sdfg.add_array("B", [5 * rows], dace.float64)
     sdfg.add_view("V", [5 * rows], dace.float64)

@@ -43,7 +43,7 @@ from dace.libraries.blas.nodes.matmul import (
 )
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import free_parameters
-from dace.sdfg.symbol_repo import declare_parent_symbols
+from dace.sdfg.symbol_scopes import declare_parent_symbols
 from dace.symbolic import equal, equal_valued, is_small_extent, symstr
 from dace.transformation import helpers as xfh
 from dace.transformation.transformation import ExpandTransformation

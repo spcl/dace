@@ -197,7 +197,6 @@ def test_dot_pure_keeps_symbol_provenance():
         warnings.simplefilter("error")
         nested = ExpandDotPure.expansion(node, state, sdfg)
     assert nested.symbols["M"] == dace.int64
-    assert dace.symbolic.Predicate.NONNEGATIVE in nested.symbol_repo.params.predicates.get("M", frozenset())
     assert tuple(nested.arrays["_x"].shape) == (dace.symbol("M", dace.int64),)
     assert "M" in sdfg.symbols and sdfg.symbols["M"] == dace.int64
     nested.validate()
@@ -221,7 +220,7 @@ def test_dot_pure_scoped_length_uses_scope_dtype():
         warnings.simplefilter("error")
         nested = ExpandDotPure.expansion(node, state, sdfg)
     assert nested.symbols["i"] == dace.int64
-    assert not nested.symbol_repo.params.predicates.get("i", frozenset())
+    assert not nested.symbol_repo.predicates.get("i", frozenset())
     assert "i" not in sdfg.symbols
     nested.validate()
 

@@ -24,6 +24,7 @@ SIZE = 21
 def copy_sdfg(name: str, transient_first: bool, transient_extent=EXTENT) -> tuple[dace.SDFG, dace.SDFGState]:
     """``A -> map(2x) -> t -> B`` when ``transient_first``, else ``A -> t -> map(2x) -> B``."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", [EXTENT], dace.float64)
     sdfg.add_array("B", [EXTENT], dace.float64)
     sdfg.add_transient("t", [transient_extent], dace.float64)
@@ -83,6 +84,7 @@ def view_into_array_sdfg(name: str, view_first: bool) -> dace.SDFG:
     """``map(2x) -> v -> B`` (``v`` a View of ``B``) when ``view_first``, else ``A -> v -> map(2x) -> B`` (``v`` a View
     of ``A``); the View is declared ``floor``, the array it views ``py_floor``."""
     sdfg = dace.SDFG(name)
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", [PARSED_EXTENT if not view_first else EXTENT], dace.float64)
     sdfg.add_array("B", [PARSED_EXTENT if view_first else EXTENT], dace.float64)
     sdfg.add_view("v", [EXTENT], dace.float64)
@@ -133,6 +135,7 @@ def test_a_whole_view_spelled_floor_before_a_library_node_is_removed():
     """``v`` is all of ``A``, its extent spelled ``floor`` against ``A``'s ``py_floor``: an identity view, which a
     library node reads exactly as it read the View."""
     sdfg = dace.SDFG("remove_slice_view_floor_spelling")
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", [PARSED_EXTENT], dace.float64)
     sdfg.add_array("out", [1], dace.float64)
     sdfg.add_view("v", [EXTENT], dace.float64)
@@ -157,6 +160,7 @@ def test_a_staging_copy_spelled_with_int_floor_is_folded():
     """``t = src[n, :]`` inside a map, ``t`` declared ``floor`` and the copy written ``py_floor``: the copy covers
     ``t`` and keeps its one dimension, so the readers take ``src``."""
     sdfg = dace.SDFG("staged_gather_floor_spelling")
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("src", [K, EXTENT], dace.float64)
     sdfg.add_array("idx", [EXTENT], dace.int64)
     sdfg.add_array("out", [K, EXTENT], dace.float64)

@@ -24,7 +24,6 @@ from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.megakernel.discovery import (
     TARGETS,
     Target,
@@ -242,7 +241,6 @@ def best_plan(sdfg: SDFG, target: Target, small: set[str]) -> tuple[OwnershipPla
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class InsertGridSyncs(ppl.Pass):
     """Splits a megakernel body (a hierarchical linear CFG of kernels) into one stage per kernel and copy and adds
     the grid barriers between dependent stages, or between all stages with ``sync_all``. With ``ownership``, it picks the

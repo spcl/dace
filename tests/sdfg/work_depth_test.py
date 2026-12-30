@@ -12,12 +12,12 @@ from pytest import raises
 import dace
 from dace import symbolic
 from dace.frontend.python.parser import DaceProgram
+from dace.libraries.blas import Ger
 from dace.libraries.linalg import TensorTranspose
 from dace.libraries.sort import IntegerSort, ScatterConflictCheck, Sort
 from dace.libraries.standard import ArgMax, CountLibraryNode, CShift, FindFirst, Norm2, Scan, ScanOp
 from dace.libraries.standard.nodes.find_first import INDEX_NAME as FIND_FIRST_INDEX
 from dace.libraries.standard.nodes.state_scan import StateScan, StateScanKind
-from dace.sdfg.performance_evaluation.assumptions import assumption_relations
 from dace.sdfg.performance_evaluation.helpers import get_static_symbols, get_uuid
 from dace.sdfg.performance_evaluation.work_depth import (
     analyze_sdfg,
@@ -254,7 +254,7 @@ def assert_symbolically_equal(res: sp.Expr, correct: sp.Expr) -> None:
     # sympy.simplify is not idempotent on logs of composite integers (log(456)/log(2) and
     # 3 + log(57)/log(2) map to each other), so the shape of a result depends on how many times the
     # traversal simplified it, which in turn depends on the SDFG's state count. Compare values.
-    assert res.expand() == correct.expand() or simplify(res - correct, symbolic.Facts.none()) == 0
+    assert res.expand() == correct.expand() or simplify(res - correct) == 0
 
 
 @pytest.mark.parametrize("test_name", list(work_depth_test_cases.keys()))
@@ -362,8 +362,6 @@ def test_work_depth_bails_on_unstructured_control_flow():
     is not supported; the analysis must warn and produce a zero (work, depth) result."""
     sdfg = single_for_loop.to_sdfg()
     inline_control_flow_regions(sdfg)
-    for sd in sdfg.all_sdfgs_recursive():
-        sd.using_explicit_control_flow = False
     w_d_map: dict[str, sp.Expr] = {}
     with pytest.warns(UserWarning, match="structured control flow"):
         analyze_sdfg(sdfg, w_d_map, get_tasklet_work_depth, [], False)
@@ -420,7 +418,7 @@ tests_for_exception = [
 
 @pytest.mark.parametrize("expr,assums,res", assumptions_tests)
 def test_assumption_system(expr: sp.Expr, assums: list[str], res: sp.Expr):
-    facts = symbolic.Facts(assumption_relations(assums), frozenset())
+    facts = symbolic.Facts(map(symbolic.as_relation, assums), frozenset())
     simplified, res = simplify(expr, facts), sp.sympify(res)
     # Equal under the assumptions, whichever of equal symbols the result is written in
     assert not (simplified.atoms(sp.Max) | simplified.atoms(sp.Min)) - (res.atoms(sp.Max) | res.atoms(sp.Min))
@@ -430,7 +428,7 @@ def test_assumption_system(expr: sp.Expr, assums: list[str], res: sp.Expr):
 @pytest.mark.parametrize("assumptions", tests_for_exception)
 def test_assumption_system_contradictions(assumptions):
     with raises(symbolic.InconsistentPremisesError):
-        symbolic.Facts(assumption_relations(assumptions), frozenset())
+        symbolic.Facts(map(symbolic.as_relation, assumptions), frozenset())
 
 
 def test_depth_counter_vs_work_counter():
@@ -763,6 +761,69 @@ def test_a_scalar_updated_from_its_own_value_is_not_static(updates, static) -> N
     assert {name: str(value) for name, value in found.items() if str(value) != name} == static
 
 
+# Reproducer: equality assumptions left sums and maxima unevaluated (work_depth.py, symbolic.simplify)
+def test_equality_assumptions_evaluate_the_result():
+    n = dace.symbol("n")
+
+    @dace.program
+    def program(A: dace.float64[n], B: dace.float64[n]):
+        for i in range(n):
+            if A[0] > 0:
+                for j in range(i):
+                    B[j] = A[j] * 2
+            else:
+                for j in range(5):
+                    B[j] = A[j] + 1
+
+    assert analyze_sdfg(program.to_sdfg(), {}, get_tasklet_work_depth, ["n==8"]) == (43, 43)
+    facts = symbolic.Facts(map(symbolic.as_relation, ["y<x", "y==3"]), frozenset())
+    assert simplify(sp.Max(x, y), facts) == x
+
+
+# Reproducer: the depth of a library node in a nested SDFG lost its sign (work_depth.py)
+def test_unknown_depth_of_a_nested_library_node_stays_positive():
+    inner = dace.SDFG("inner")
+    outer = dace.SDFG("outer")
+    for sdfg in (inner, outer):
+        sdfg.add_symbol("n", dace.int64)
+        for name in ("x", "y"):
+            sdfg.add_array(name, ["n"], dace.float64)
+        for name in ("A", "R"):
+            sdfg.add_array(name, ["n", "n"], dace.float64)
+
+    state = inner.add_state()
+    ger = Ger("ger", n="n", m="n")
+    for name in ("x", "y", "A"):
+        state.add_edge(state.add_read(name), None, ger, f"_{name}", inner.make_array_memlet(name))
+    state.add_edge(ger, "_res", state.add_write("R"), None, inner.make_array_memlet("R"))
+
+    state = outer.add_state()
+    node = state.add_nested_sdfg(inner, {"x", "y", "A"}, {"R"}, {"n": "n"})
+    for name in ("x", "y", "A"):
+        state.add_edge(state.add_read(name), None, node, name, outer.make_array_memlet(name))
+    state.add_edge(node, "R", state.add_write("R"), None, outer.make_array_memlet("R"))
+
+    result = analyze_sdfg(outer, {}, get_tasklet_work_depth, [])
+    assert result == (dace.symbol("ger_work"), dace.symbol("ger_depth"))
+
+
+# Reproducer (never remove): assumptions no longer decided comparisons (work_depth.py) (#2673)
+@pytest.mark.parametrize("assumption, avg_par, work", [("N>M", M, N), ("M>N", N, M)])
+def test_assumptions_decide_comparisons(assumption: str, avg_par: sp.Expr, work: sp.Expr):
+    @dace.program
+    def larger_branch(x: dace.float64[N], y: dace.float64[M]):
+        if N > M:
+            for i in dace.map[0:N]:
+                x[i] = x[i] + 1
+        else:
+            for i in dace.map[0:M]:
+                y[i] = y[i] + 1
+
+    sdfg = larger_branch.to_sdfg()
+    assert analyze_sdfg(sdfg, {}, get_tasklet_avg_par, [assumption]) == avg_par
+    assert analyze_sdfg(sdfg, {}, get_tasklet_work_depth, [assumption], detailed_analysis=True) == (work, 1)
+
+
 if __name__ == "__main__":
     test_map_write_conflict_work(False)
     test_map_write_conflict_work(True)
@@ -782,3 +843,7 @@ if __name__ == "__main__":
     test_a_map_depth_is_its_deepest_iteration_not_the_map_parameter()
     test_an_access_node_ordered_by_an_empty_tasklet_is_not_assigned_by_it()
     test_a_map_depth_stops_at_the_last_iteration_a_negative_step_reaches()
+    test_equality_assumptions_evaluate_the_result()
+    test_unknown_depth_of_a_nested_library_node_stays_positive()
+    test_assumptions_decide_comparisons("N>M", M, N)
+    test_assumptions_decide_comparisons("M>N", N, M)

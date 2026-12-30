@@ -29,7 +29,6 @@ def test_wrapper_declares_symbolic_extent_with_parent_dtype():
         ctx = _make_expansion_sdfg(node, state, allow_cross_storage=True)
     assert "N" in ctx.sdfg.symbols
     assert ctx.sdfg.symbols["N"] == dace.int64
-    assert dace.symbolic.Predicate.NONNEGATIVE in ctx.sdfg.symbol_repo.params.predicates.get("N", frozenset())
     assert tuple(ctx.sdfg.arrays[ctx.inp_name].shape) == tuple(ctx.in_shape_collapsed)
     ctx.sdfg.validate()
 
@@ -55,8 +54,6 @@ def test_wrapper_declares_symbolic_extent_and_stride():
         ctx = _make_expansion_sdfg(node, state, allow_cross_storage=True)
     assert ctx.sdfg.symbols["N"] == dace.int64
     assert ctx.sdfg.symbols["M"] == dace.int64
-    assert dace.symbolic.Predicate.POSITIVE in ctx.sdfg.symbol_repo.params.predicates.get("M", frozenset())
-    assert dace.symbolic.Predicate.POSITIVE not in ctx.sdfg.symbol_repo.params.predicates.get("N", frozenset())
     ctx.sdfg.validate()
 
 

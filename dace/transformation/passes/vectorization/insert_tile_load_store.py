@@ -29,7 +29,6 @@ from dace.sdfg.utils import data_out_edges
 from dace.subsets import Subset, as_range
 from dace.symbolic import ONE, as_expr, equal, has_one_marker
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.vectorization.utils.broadcast import is_scalar_or_len1_source, splat_scalar_to_tile
 from dace.transformation.passes.vectorization.utils.errors import VectorizeUnsupported
@@ -468,7 +467,6 @@ def stage_tile_store(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class InsertTileLoadStore(ppl.Pass):
     """Walk every tile-tagged Map's body NSDFG; per non-transient AccessNode read the
     AN-incident memlet's per-tile subset, classify via :func:`classify_tile_access`, stage
@@ -1607,7 +1605,6 @@ class InsertTileLoadStore(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PruneUnreadConstantBridges(ppl.Pass):
     """Drop a one-element bridge :class:`InsertTileLoadStore` staged a loop-invariant read through, once nothing reads
     it: the consumer it was staged for may have become a reduction that writes the element instead. A target that

@@ -5,7 +5,6 @@ from unittest import mock
 import pytest
 
 import dace
-from dace import symbolic
 
 
 def _get_sdfg() -> tuple[dace.SDFG, dace.InterstateEdge]:
@@ -174,8 +173,9 @@ def test_new_symbol_names_are_the_keys_new_symbols_types(assignments, names):
 def test_new_symbol_names_parses_only_an_expression_that_may_read_an_assigned_name() -> None:
     """Inlining asks every edge of the SDFG for its names, and most assign a fresh symbol an expression over others."""
     edge = dace.InterstateEdge(assignments={"start": "n * 2 + offset", "last": "start + n"})
+    original = dace.sdfg.sdfg.assignment_rhs_symbol_names
     with mock.patch.object(
-        symbolic, "free_symbols_and_functions", autospec=True, side_effect=symbolic.free_symbols_and_functions
+        dace.sdfg.sdfg, "assignment_rhs_symbol_names", autospec=True, side_effect=original
     ) as parsed:
         assert list(edge.new_symbol_names()) == ["start", "last"]
     assert [call.args for call in parsed.call_args_list] == [("start + n",)]

@@ -101,7 +101,7 @@ class MemletSet(set[Memlet]):
         self,
         iterable: Iterable[Memlet] | None = None,
         *,
-        facts: symbolic.Facts,
+        facts: symbolic.Facts = symbolic.Facts.none(),
         intersection_is_contained: bool = True,
     ) -> None:
         """
@@ -203,7 +203,7 @@ class MemletDict(dict[Memlet, T]):
     or are covered by its other memlets.
     """
 
-    def __init__(self, *, facts: symbolic.Facts, **kwargs) -> None:
+    def __init__(self, *, facts: symbolic.Facts = symbolic.Facts.none(), **kwargs) -> None:
         """
         :param facts: The facts that hold where the memlets are accessed, under which subsets are compared.
         """

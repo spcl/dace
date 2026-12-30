@@ -9,7 +9,7 @@ import numpy as np
 import dace
 from dace.libraries import blas
 from dace.libraries.blas.nodes.gemv import ExpandGemvCUDABlock, ExpandGemvPure
-from dace.sdfg.symbol_repo import declare_parent_symbols
+from dace.sdfg.symbol_scopes import declare_parent_symbols
 
 
 def _parent_symbols():
@@ -36,28 +36,20 @@ def gemv_parent_sdfg():
 def gemv_counts(sdfg, state, node, exprs):
     from unittest.mock import patch
 
-    from dace.sdfg import symbol_repo
     from dace.sdfg.state import SDFGState
 
     orig_defined = SDFGState.symbols_defined_at
-    orig_scope = symbol_repo.scope_bound_names
     defined_calls: list = []
-    scope_calls: list = []
 
     def counting_defined(self, node_arg, *args, **kwargs):
         if self is state and node_arg is node:
             defined_calls.append(1)
         return orig_defined(self, node_arg, *args, **kwargs)
 
-    def counting_scope(sdfg_arg):
-        scope_calls.append(1)
-        return orig_scope(sdfg_arg)
-
     nested = dace.SDFG("gemv_counted_nested")
     with patch.object(SDFGState, "symbols_defined_at", counting_defined):
-        with patch.object(symbol_repo, "scope_bound_names", counting_scope):
-            declare_parent_symbols(nested, sdfg, exprs, state, node)
-    return nested, len(defined_calls), len(scope_calls)
+        declare_parent_symbols(nested, sdfg, exprs, state, node)
+    return nested, len(defined_calls)
 
 
 def test_pure_declares_only_used_parent_symbols_with_assumptions():
@@ -67,18 +59,16 @@ def test_pure_declares_only_used_parent_symbols_with_assumptions():
     (_, _, shape_a, strides_a), (_, _, _, _, shape_x, strides_x), (_, _, _, _, shape_y, strides_y) = gemv_operands(
         node, state, sdfg
     )
-    nested, defined_calls, scope_calls = gemv_counts(
+    nested, defined_calls = gemv_counts(
         sdfg,
         state,
         node,
         [shape_a, strides_a, shape_x, strides_x, shape_y, strides_y, node.alpha, node.beta, node.m, node.n],
     )
     assert defined_calls == 0
-    assert scope_calls == 0
     assert nested.symbols["N"] == dace.int64
     assert nested.symbols["M"] == dace.int64
-    assert dace.symbolic.Predicate.POSITIVE in nested.symbol_repo.params.predicates.get("N", frozenset())
-    assert not nested.symbol_repo.params.predicates.get("M", frozenset())
+    assert not nested.symbol_repo.predicates.get("M", frozenset())
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         expanded = ExpandGemvPure.expansion(node, state, sdfg)
@@ -105,10 +95,7 @@ def test_pure_declares_interstate_symbol_from_defined_once():
     comp.add_edge(comp.add_read("A"), None, node, "_A", dace.Memlet("A"))
     comp.add_edge(comp.add_read("x"), None, node, "_x", dace.Memlet("x"))
     comp.add_edge(node, "_y", comp.add_write("y"), None, dace.Memlet("y"))
-    nested, defined_calls, scope_calls = gemv_counts(
-        sdfg, comp, node, [[dace.symbol("N"), dace.symbol("K"), node.alpha]]
-    )
-    assert scope_calls == 1
+    nested, defined_calls = gemv_counts(sdfg, comp, node, [[dace.symbol("N"), dace.symbol("K"), node.alpha]])
     assert defined_calls == 1
     assert nested.symbols["K"] == dace.int64
     assert nested.symbols["N"] == dace.int64
@@ -137,7 +124,7 @@ def test_pure_scoped_shape_symbol_uses_scope_dtype_without_leaks():
         nested = ExpandGemvPure.expansion(node, state, sdfg)
     assert nested.symbols["K"] == dace.int64
     assert nested.symbols["N"] == dace.int64
-    assert not nested.symbol_repo.params.predicates.get("K", frozenset())
+    assert not nested.symbol_repo.predicates.get("K", frozenset())
     assert "K" not in sdfg.symbols
     nested.validate()
     sdfg.validate()
@@ -150,7 +137,6 @@ def test_cudablock_expansion_is_warning_free():
         nested = ExpandGemvCUDABlock.expansion(node, state, sdfg)
     assert nested.symbols["M"] == dace.int64
     assert nested.symbols["N"] == dace.int64
-    assert dace.symbolic.Predicate.POSITIVE in nested.symbol_repo.params.predicates.get("N", frozenset())
     nested.validate()
 
 

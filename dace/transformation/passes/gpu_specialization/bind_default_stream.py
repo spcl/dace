@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Binds every GPU stream of a single-stream SDFG to the default stream, ``nullptr``.
 
 :class:`~dace.transformation.passes.gpu_specialization.gpu_stream_wiring.GPUStreamWiring` reaches each stream
@@ -19,7 +20,6 @@ from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
 
 #: The default stream, which needs no context to name.
@@ -42,7 +42,6 @@ def bind_tasklet_streams(tasklet: nodes.Tasklet, streams: list[str]) -> None:
     tasklet.code = CodeBlock(declarations + code, dtypes.Language.CPP)
 
 
-@transformation.explicit_cf_compatible
 class BindDefaultStream(ppl.Pass):
     """Remove the ``gpu_streams`` array from every SDFG and bind each stream consumer to the default stream."""
 
@@ -88,7 +87,6 @@ class BindDefaultStream(ppl.Pass):
         return removed or None
 
 
-@transformation.explicit_cf_compatible
 class DropExitStreamSync(ppl.Pass):
     """Remove the default-stream waits that end the program, for an entry whose last statement synchronizes the
     device (a CPF unit without boilerplate): that synchronization already waits for the default stream.

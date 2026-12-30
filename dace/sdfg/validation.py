@@ -256,6 +256,52 @@ def validate_control_flow_region(
     _no_writes_to_scalars_or_arrays_on_interstate_edges(region)
 
 
+def _validate_symbol_repo(sdfg: "dace.sdfg.SDFG") -> None:
+    """Raises ``InvalidSDFGError`` if a scope binds a symbol of the SDFG, or if premises use unknown names or contradict
+    each other."""
+    from dace.sdfg.symbol_scopes import binding_elements, opens_scope  # Avoid import loop
+
+    known = set(sdfg.symbols)
+    for element in binding_elements(sdfg):
+        names = element.bound_names()
+        known |= names
+        both = sorted(names & sdfg.symbols.keys()) if opens_scope(element) else []
+        if both:
+            raise InvalidSDFGError(
+                f'{element} binds "{both[0]}", which is also a symbol of the SDFG. Rename one of them. If the shape of '
+                f"a data container declared the symbol, pass bound_names to add_datadesc.",
+                sdfg,
+                None,
+            )
+    relations = sdfg.symbol_repo.declared_relations()
+    unknown = {name for relation in relations for name in symbolic.relation_names(relation)} - known
+    if unknown:
+        raise InvalidSDFGError(f"The premises use the undeclared names {sorted(unknown)}", sdfg, None)
+    try:
+        sdfg.facts()
+    except (ValueError, TypeError) as error:
+        raise InvalidSDFGError(str(error), sdfg, None) from error
+
+
+def _validate_declared_symbols(sdfg: "dace.sdfg.SDFG") -> None:
+    """Raises ``InvalidSDFGError`` if a data descriptor uses a symbol that nothing declares. The generated code defines
+    names that start with ``__dace``."""
+    users = {
+        str(free): name
+        for name, desc in sdfg.arrays.items()
+        for free in desc.free_symbols
+        if not isinstance(free, symbolic.UndefinedSymbol)
+    }
+    users = {symbol: name for symbol, name in users.items() if not symbol.startswith("__dace")}
+    undeclared = users.keys() - sdfg.symbols.keys()
+    for symbol in sorted(undeclared & sdfg.free_symbols if undeclared else ()):
+        raise InvalidSDFGError(
+            f'Data descriptor "{users[symbol]}" uses the undeclared symbol "{symbol}". Declare it with add_symbol.',
+            sdfg,
+            None,
+        )
+
+
 def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] | None = None, **context: bool):
     """Verifies the correctness of an SDFG by applying multiple tests.
 
@@ -272,10 +318,11 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] | None = None, **
     # Avoid import loop
     from dace import data as dt
     from dace.sdfg.scope import is_devicelevel_gpu
-    from dace.sdfg.state import ConditionalBlock
-    from dace.sdfg.symbol_repo import scope_bound_names
+    from dace.sdfg.state import ConditionalBlock, SymbolResolver
 
     references = references or set()
+    # Shared by all nested SDFGs, whose facts build on those of their parents
+    context.setdefault("symbol_resolver", SymbolResolver())
 
     # Reference check
     if id(sdfg) in references:
@@ -313,13 +360,9 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] | None = None, **
                 )
             seen_names.update(obj_names)
 
-        sdfg.symbol_repo.validate(sdfg)
+        _validate_symbol_repo(sdfg)
+        _validate_declared_symbols(sdfg)
         sdfg.premise_repo.validate(sdfg)
-        scoped = sorted(scope_bound_names(sdfg) & sdfg.symbols.keys())
-        if scoped:
-            raise InvalidSDFGError(
-                f"Symbols {scoped} are bound by a loop or map scope, so they cannot also be SDFG symbols", sdfg, None
-            )
 
         # Ensure that there is a mentioning of constants in either the array or symbol.
         for const_name, (const_type, _) in sdfg.constants_prop.items():
@@ -776,7 +819,7 @@ def edge_into_exit_from_outside(state: "SDFGState") -> "gr.MultiConnectorEdge[Me
         for node in state.nodes()
         if isinstance(node, nd.ExitNode)
     }
-    for entry in state.entry_nodes():
+    for entry in state.scope_entries():
         exit_node = exits.get(id(entry.consume if isinstance(entry, nd.ConsumeEntry) else entry.map))
         if exit_node is None:
             continue  # An entry without its exit has an error of its own
@@ -1629,9 +1672,7 @@ def validate_state(
             warnings.warn(f'WARNING: Use of uninitialized transient "{node.data}" in state "{state.label}"')
 
     if Config.get_bool("experimental.check_race_conditions"):
-        from dace.sdfg.state import SymbolResolver
-
-        facts = SymbolResolver().facts_at(state)
+        facts = state.facts_at()
         node_labels = []
         write_accesses = defaultdict(list)
         read_accesses = defaultdict(list)
@@ -1671,13 +1712,6 @@ def validate_state(
 
 ###########################################
 # Exception classes
-
-
-def validate_declared_symbols(sdfg: "dace.sdfg.SDFG", used: set[str]) -> None:
-    """Raises if a symbol the SDFG uses is not declared. Ignores ``__dace`` names."""
-    undeclared = sorted(name for name in used - sdfg.symbols.keys() if not name.startswith("__dace"))
-    if undeclared:
-        raise InvalidSDFGError(f"Free symbols {undeclared} are not declared as SDFG symbols", sdfg, None)
 
 
 class InvalidSDFGError(Exception):

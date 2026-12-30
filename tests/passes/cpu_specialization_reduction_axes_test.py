@@ -19,7 +19,6 @@ from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
-from dace.symbolic import Scale
 from dace.transformation import helpers
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
@@ -130,7 +129,8 @@ def test_a_reduction_indexed_by_a_small_axis_loops_over_it_outside_one_parallel_
     leaves the threads idle, so the blocks become the outer loop and the reduced axes one parallel map inside, whose
     write names none of its own parameters and so reduces through a clause on that one element."""
     sdfg = dace.SDFG("cpu_reduction_axes_small_index")
-    sdfg.add_symbol("nblks", dace.int64, scale=Scale.SMALL)
+    sdfg.add_symbol("nblks", dace.int64)
+    sdfg.add_premise("nblks", dace.PremiseKind.SMALL)
     sdfg.add_array("a", ["nblks", N, N], dace.float64)
     sdfg.add_array("m", ["nblks"], dace.float64)
     sdfg.add_state().add_mapped_tasklet(

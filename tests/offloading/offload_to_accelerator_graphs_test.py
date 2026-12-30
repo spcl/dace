@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 from copy import deepcopy
 
@@ -102,7 +103,6 @@ def scalar_to_gpu_within_loopregion_sdfg(num_iters: int = 4):
         raise ValueError("num_iters must be >= 1")
 
     sdfg = dace.SDFG("scalar_to_gpu_loopregion")
-    sdfg.using_explicit_control_flow = True
 
     sdfg.add_array("in", [1], dace.float64)
     sdfg.add_array("A", [1], dace.float64)

@@ -85,7 +85,6 @@ def test_a_bool_operand_takes_the_other_operands_integer_type(other):
     "operand,expected",
     [
         (dace.float32, dace.float32),
-        (dace.symbol("N", dace.int32), dace.int32),
         (dace.data.Scalar(dace.float64), dace.float64),
     ],
 )

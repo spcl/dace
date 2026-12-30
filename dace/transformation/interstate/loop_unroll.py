@@ -183,7 +183,6 @@ def own_sizes(
 
 
 @make_properties
-@xf.explicit_cf_compatible
 class LoopUnroll(xf.MultiStateTransformation):  # type: ignore[type-var]  # typed for instances, applied to classes
     """Unrolls a for-loop into multiple individual control flow regions"""
 

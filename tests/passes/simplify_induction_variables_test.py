@@ -129,13 +129,14 @@ def test_a_derived_iv_sizing_a_loop_local_container_folds_into_it_and_converges(
     """mixed_precision_ir's backward solve sizes a row slice by the derived index. The fold rewrites that size too,
     so the assignment stays only if read after the loop, and a rerun reports no change (simplify spun forever)."""
     sdfg, loop = build_derived_iv_sdfg(f"derived_iv_sizes_container_{live_after}")
+    if live_after:
+        # Read after the loop that assigns it: the SDFG declares it, since a loop's assignments do not reach past it
+        sdfg.add_symbol("j", dace.int64)
     sdfg.add_transient("row", ["j"], dace.float64)
     use_state = next(s for s in loop.states() if s.label == "use")
     fill = use_state.add_tasklet("fill", {}, {"o"}, "o = 1.0")
     use_state.add_edge(fill, "o", use_state.add_write("row"), None, dace.Memlet("row[0]"))
     if live_after:
-        # Read after the loop that assigns it: the SDFG declares it, since a loop's assignments do not reach past it
-        sdfg.add_symbol("j", dace.int64)
         sdfg.add_edge(loop, sdfg.add_state("post"), dace.InterstateEdge(assignments={"out": "j"}))
 
     p = SimplifyInductionVariables()
@@ -664,7 +665,7 @@ def test_counter_reseeded_without_reading_itself_is_not_folded():
     """``k = m + 1`` re-seeds ``k`` every iteration; it is not a ``k := k + step`` counter."""
     sdfg = dace.SDFG("reseeded_counter")
     for name in ("N", "m"):
-        sdfg.add_symbol(name, dace.symbol(name).dtype)
+        sdfg.add_symbol(name, dace.symbolic.DEFAULT_SYMBOL_TYPE)
     sdfg.add_array("A", [100], dace.float64)
     loop = LoopRegion(
         "L", condition_expr="i < N", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1", sdfg=sdfg

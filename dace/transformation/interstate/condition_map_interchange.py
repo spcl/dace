@@ -16,12 +16,11 @@ from dace.sdfg import dealias
 from dace.sdfg import utils as sdutil
 from dace.sdfg.nodes import MapEntry, MapExit, NestedSDFG
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, SymbolResolver
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.sdfg.utils import set_nested_sdfg_parent_references
 from dace.transformation import transformation
 
 
-@transformation.explicit_cf_compatible
 class ConditionMapInterchange(transformation.MultiStateTransformation):
     """
     If one or multiple maps are surrounded by a conditional block, moves the conditional block into the nested SDFG of maps.
@@ -63,6 +62,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
 
         # Prepend the condition computation
         cond_sym = graph.sdfg.add_symbol(f"{self.cond_block.label}_cond", dtypes.bool, find_new_name=True)
+        # TODO: Fails if the condition is inside a loop: the state belongs in ``graph``, not in the SDFG
         graph.sdfg.add_state_before(self.cond_block, assignments={cond_sym: branch_cond.as_string})
         cond_syms = [cond_sym]
         branch_cond = CodeBlock(cond_sym)
@@ -83,10 +83,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
                 outputs = OrderedSet(edge.data.data for edge in state.in_edges(map_exit) if edge.data.data is not None)
 
                 # The windows are united inside the map, which runs if they are accessed
-                facts = SymbolResolver().facts_in_scope(state, node)
-
-                # Facts inside the map
-                facts = SymbolResolver().facts_in_scope(state, node)
+                facts = state.facts_at(state.exit_node(node))
 
                 # Create the nested SDFG and add all symbols
                 sym_mapping = {s: s for s in list(state.sdfg.symbols.keys()) + node.map.params}
