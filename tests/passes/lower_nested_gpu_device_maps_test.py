@@ -580,7 +580,14 @@ def test_a_library_node_in_a_kernel_becomes_part_of_it(implementation):
 
 
 def device_map(
-    state: dace.SDFGState, param: str, size: int, read: str | None, write: str, around=(), code="b = a + 1", wcr=None
+    state: dace.SDFGState,
+    param: str,
+    size: int | str,
+    read: str | None,
+    write: str,
+    around=(),
+    code="b = a + 1",
+    wcr=None,
 ):
     """A device map over ``param`` below the scopes ``around`` that computes ``write`` from ``read``, two memlets."""
     entry, exit_node = state.add_map(f"over_{param}", {param: f"0:{size}"}, schedule=GPU_DEVICE)
@@ -803,13 +810,36 @@ def test_a_value_between_the_parts_of_a_split_kernel_is_in_device_memory():
 
 # Reproducer (never remove): the kernels in maps of the host were not lowered (#2259 review 5, 10)
 def test_a_kernel_in_a_host_map_absorbs_its_maps():
-    sdfg = dace.SDFG("in_host_map")
+    assert lower(kernel_in_host_map("in_host_map", 16)) == 1
+
+
+def kernel_in_host_map(name: str, size: int | str) -> dace.SDFG:
+    """``A[h, i, j] = 1`` in a kernel over ``i`` in a host map over ``h``, for ``j`` below ``size``."""
+    sdfg = dace.SDFG(name)
     sdfg.add_array("A", [2, 8, 16], dace.float64, storage=GPU_GLOBAL)
     state = sdfg.add_state()
     host = state.add_map("host", {"h": "0:2"}, schedule=dace.ScheduleType.Sequential)
     kernel = state.add_map("kernel", {"i": "0:8"}, schedule=GPU_DEVICE)
-    device_map(state, "j", 16, None, "A[h, i, j]", (host, kernel), code="b = 1")
-    assert lower(sdfg) == 1
+    device_map(state, "j", size, None, "A[h, i, j]", (host, kernel), code="b = 1")
+    return sdfg
+
+
+# Reproducer (never remove): a range that names the parameter of a host map was refused, though the host knows it (last #2259 review)
+def test_the_range_of_an_absorbed_map_may_name_a_host_map_parameter():
+    assert lower(kernel_in_host_map("host_parameter", "h + 9")) == 1
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_range_with_a_host_map_parameter_runs(implementation):
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A = cp.zeros((2, 8, 16))
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        kernel_in_host_map(f"host_parameter_{implementation}", "h + 9")(A=A)
+    expected = np.zeros((2, 8, 16))
+    expected[0, :, :9] = expected[1, :, :10] = 1
+    assert np.array_equal(A.get(), expected)
 
 
 if __name__ == "__main__":
@@ -822,7 +852,9 @@ if __name__ == "__main__":
     test_a_loop_around_a_map_may_index_other_dimensions()
     test_a_value_between_the_parts_of_a_split_kernel_is_in_device_memory()
     test_a_kernel_in_a_host_map_absorbs_its_maps()
+    test_the_range_of_an_absorbed_map_may_name_a_host_map_parameter()
     for generator in ("old", "new"):
+        test_a_range_with_a_host_map_parameter_runs(generator)
         test_a_library_node_in_a_kernel_becomes_part_of_it(generator)
     for order in ("before", "after"):
         test_a_kernel_with_other_writes_beside_a_nested_map_is_split(order)

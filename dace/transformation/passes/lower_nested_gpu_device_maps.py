@@ -270,7 +270,7 @@ def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry, defined: dict[st
 
 def hoisted_ranges(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> list[subsets.Range]:
     """Each inner map's range in the kernel SDFG's symbols; refuses a bound the host cannot evaluate."""
-    host_symbols = OrderedSet(state.symbols_defined_at_state()).union(state.sdfg.constants.keys())
+    host_symbols = OrderedSet(state.symbols_defined_at(kernel)).union(state.sdfg.constants.keys())
     hoisted = []
     for map_state, inner_map in inner_maps:
         rng = copy.deepcopy(inner_map.map.range)

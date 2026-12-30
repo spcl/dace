@@ -3082,7 +3082,6 @@ gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), d
                 )
             else:  # Device map in Device map
                 brange = subsets.Range(scope_map.range[::-1])
-                kdims = brange.size()
                 dsym = [
                     symbolic.symbol("__DAPT%d" % i, nonnegative=True, integer=True) - off
                     for i, off in zip(range(len(brange)), extra_gdim_offsets[scope_map])
