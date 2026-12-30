@@ -160,7 +160,7 @@ class BatchRowScans(ppl.Pass):
                 batched += 1
                 # The staging and apply maps are now ``map i { map j }``: one kernel each, not a host loop of launches.
                 children = state.scope_children()
-                for outer in set(children[None]) - before:
+                for outer in [node for node in children[None] if node not in before]:
                     inner = [node for node in children.get(outer, ()) if isinstance(node, nodes.MapEntry)]
                     if len(inner) == 1 and MapCollapse.can_be_applied_to(
                         state.sdfg, outer_map_entry=outer, inner_map_entry=inner[0]

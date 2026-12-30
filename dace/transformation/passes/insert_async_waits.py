@@ -37,6 +37,7 @@ import warnings
 from typing import Any
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, SDFGState, dtypes, properties, subsets, symbolic
 from dace.libraries.standard.environments.memory_engine import MemoryEngine
@@ -292,7 +293,7 @@ def _insert_token_wait(sdfg: SDFG, state: SDFGState, copy_node: CopyLibraryNode)
 
     (out_edge,) = [e for e in state.out_edges(copy_node) if e.src_conn == OUTPUT_CONNECTOR_NAME]
     shared = state.memlet_path(out_edge)[-1].dst
-    for reader in {e.dst for e in state.out_edges(shared)}:
+    for reader in OrderedSet(e.dst for e in state.out_edges(shared)):
         state.add_nedge(wait, reader, Memlet())
     return wait
 
