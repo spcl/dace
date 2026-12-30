@@ -336,6 +336,46 @@ def test_row_tensordot_in_a_kernel_matches_numpy():
     assert np.allclose(out, left @ weights)
 
 
+def lane_reduction(identity: float) -> dace.SDFG:
+    """A kernel of blocks of 32 threads, each folding one value per thread from ``identity``."""
+    sdfg = dace.SDFG("lane_reduction")
+    sdfg.add_array("A", [32], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("B", [4], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    for name in ("x", "y"):
+        sdfg.add_scalar(name, dace.float64, storage=dtypes.StorageType.Register, transient=True)
+    state = sdfg.add_state()
+    blocks, blocks_exit = state.add_map("blocks", {"i": "0:4"}, schedule=dtypes.ScheduleType.GPU_Device)
+    lanes, lanes_exit = state.add_map("lanes", {"j": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    load = state.add_tasklet("load", {"a"}, {"v"}, "v = a")
+    state.add_memlet_path(state.add_read("A"), blocks, lanes, load, dst_conn="a", memlet=dace.Memlet("A[j]"))
+    x, y = state.add_access("x"), state.add_access("y")
+    state.add_edge(load, "v", x, None, dace.Memlet("x[0]"))
+    reduce = state.add_reduce("lambda a, b: a + b", None, identity)
+    reduce.implementation = "CUDA (block)"
+    state.add_edge(x, None, reduce, None, dace.Memlet("x[0]"))
+    state.add_edge(reduce, None, y, None, dace.Memlet("y[0]"))
+    store = state.add_tasklet("store", {"t"}, {"o"}, "if j == 0:\n    o = t")
+    state.add_edge(y, None, store, "t", dace.Memlet("y[0]"))
+    state.add_memlet_path(
+        store, lanes_exit, blocks_exit, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]", dynamic=True)
+    )
+    return sdfg
+
+
+# Reproducer (never remove): the block reduce folded the threads' values only and lost the initial value
+# (ExpandReduceCUDABlock, B12 review)
+@pytest.mark.parametrize("identity,added", [(0.0, False), (5.0, True)])
+def test_a_block_reduction_adds_an_initial_value_of_its_own(identity, added):
+    sdfg = lane_reduction(identity)
+    sdfg.expand_library_nodes()
+    (code,) = [
+        n.code.as_string
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.Tasklet) and "BlockReduce" in n.code.as_string
+    ]
+    assert ("(static_cast<double>(5.0), BlockReduce_" in code) == added
+
+
 if __name__ == "__main__":
     for build in REDUCTIONS:
         test_an_in_kernel_reduction_lowers_to_one_block_collective(build)

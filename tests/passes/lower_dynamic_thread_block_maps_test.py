@@ -133,6 +133,17 @@ def test_the_dynamic_maps_of_a_kernel_share_one_queue_state():
     assert code.count("__shared__ __align__(128) int __dace_dynmap_state[") == 1
 
 
+def test_the_extents_keep_their_types():
+    """The nested SDFG of the queue declares the sizes of its arrays with the types around it, not the default type."""
+    sdfg = spmv_sdfg("lower_dynamic_extent_types")
+    for nested in sdfg.all_sdfgs_recursive():
+        for name in list(nested.symbols):
+            nested.set_symbol_type(name, dace.int64)
+    sdfg.validate()
+    assert LowerDynamicThreadBlockMaps().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+
+
 def test_what_is_ordered_after_a_dynamic_map_still_runs_after_it():
     """An empty memlet out of the map orders a write behind it; the lowering must not run that write first."""
 
@@ -171,4 +182,5 @@ if __name__ == "__main__":
     test_a_block_barrier_follows_the_last_round(True)
     test_the_listed_items_run_in_a_counted_loop()
     test_the_dynamic_maps_of_a_kernel_share_one_queue_state()
+    test_the_extents_keep_their_types()
     test_what_is_ordered_after_a_dynamic_map_still_runs_after_it()

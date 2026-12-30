@@ -93,7 +93,8 @@ def test_a_premise_of_a_callee_over_the_callers_symbols_is_checked_at_the_call()
     x = np.zeros(6)
     window_fill(x=x, N=8, H=3)
     assert np.array_equal(x, np.ones(6)), x
-    with pytest.raises(ValueError, match="does not hold for H=9, N=8"):
+    # With ``optimizer.autooptimize`` the values are constants of the program
+    with pytest.raises(ValueError, match="does not hold for (H=9, N=8|the constants of the program)"):
         window_fill(x=np.zeros(1), N=8, H=9)
 
 

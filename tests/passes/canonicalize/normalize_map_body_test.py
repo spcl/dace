@@ -203,6 +203,35 @@ def test_merge_siblings_carries_a_constant_of_the_tail():
     assert np.array_equal(merged.sdfg.constants_prop["table"][1], table)
 
 
+def test_the_merged_node_declares_an_extent_with_the_type_of_the_sibling():
+    """A scratch array of the tail has the extent ``K``, an int64 that the first sibling does not know: the merged node
+    declares it int64 (velocity_tendencies: ``Symbol "p_int_geofac_rot_d0" has the type int, but needs int64_t``)."""
+    sdfg = dace.SDFG("merge_extent_type")
+    sdfg.add_symbol("K", dace.int64)
+    for arr in ("X", "A", "B"):
+        sdfg.add_array(arr, [N], dace.float64)
+    state = sdfg.add_state()
+    me, mx = state.add_map("m", {"i": "0:N"})
+    base = _sibling_nsdfg("sibA", with_tmp_conn=True, with_tmp_array=False)
+    tail = _sibling_nsdfg("sibB", with_tmp_conn=False, with_tmp_array=True)
+    tail.remove_data("tmp", validate=False)
+    tail.add_symbol("K", dace.int64)
+    tail.add_transient("tmp", ["K"], dace.float64)
+    n_base = state.add_nested_sdfg(base, {"x"}, {"o"})
+    n_tail = state.add_nested_sdfg(tail, {"x"}, {"o"}, symbol_mapping={"K": "K"})
+    read = state.add_read("X")
+    state.add_memlet_path(read, me, n_base, dst_conn="x", memlet=dace.Memlet("X[i]"))
+    state.add_memlet_path(read, me, n_tail, dst_conn="x", memlet=dace.Memlet("X[i]"))
+    state.add_memlet_path(n_base, mx, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(n_tail, mx, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
+    convert_legacy_nested_sdfgs(sdfg)
+
+    assert NormalizeMapBody().apply_pass(sdfg, {}) is not None
+    (merged,) = (n for st in sdfg.states() for n in st.nodes() if isinstance(n, nodes.NestedSDFG))
+    assert merged.sdfg.symbols["K"] == dace.int64
+    sdfg.validate()
+
+
 def test_siblings_joined_through_a_tasklet_stay_apart():
     """``A`` feeds a tasklet that feeds ``B``: merged, the node would write the tasklet's input and read its output,
     a cycle (warpx_esirkepov_deposition on GPU: ``State should be acyclic``)."""
@@ -854,6 +883,7 @@ if __name__ == "__main__":
     test_all_tasklet_body_untouched()
     test_merge_siblings_data_vs_connector_name_collision()
     test_merge_siblings_carries_a_constant_of_the_tail()
+    test_the_merged_node_declares_an_extent_with_the_type_of_the_sibling()
     test_siblings_joined_through_a_tasklet_stay_apart()
     test_a_third_sibling_merges_past_a_cycle_risk_pair()
     test_merge_siblings_preserves_deep_nested_state_backpointers()

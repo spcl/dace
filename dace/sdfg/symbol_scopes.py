@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The names that the loops, scope entries and interstate edges of an SDFG bind."""
 
+import copy
 import numbers
 from collections.abc import Iterable, Iterator, Mapping
 from collections.abc import Set as AbstractSet
@@ -16,7 +17,7 @@ from dace.dtypes import validate_name
 from dace.frontend.python import astutils
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
-from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import AbstractControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.sdfg.symbol_repo import is_narrower
 from dace.sdfg.type_inference import infer_iteration_symbol_type
 
@@ -128,6 +129,29 @@ def take_types_of_parent(sdfg: "SDFG", types: Mapping[str, dtypes.typeclass | No
                     if name not in kept and is_narrower(node.sdfg.symbols.get(name), needed):
                         taken[name] = needed
                 take_types_of_parent(node.sdfg, taken)
+
+
+def standalone_copy(sdfg: "SDFG") -> "SDFG":
+    """A copy of ``sdfg`` that is its own root, to try a rewrite on. A nested SDFG takes the facts about its symbols from
+    the scopes around it, which the copy does not have, so the copy declares them."""
+    result = copy.deepcopy(sdfg)
+    result.parent, result.parent_sdfg, result.parent_nsdfg_node = None, None, None
+    result.reset_cfg_list()
+    resolver = SymbolResolver()
+    if sdfg.parent_nsdfg_node is None or not resolver.facts_in_sdfg(sdfg).reachable:
+        return result
+    around, _ = resolver.outer_facts(sdfg)
+    # ``N == outer:N`` names the outer value. The equalities of an SDFG come before those of the SDFG around it
+    names = {name: symbolic.symbol(name) for name in sdfg.symbols}
+    equalities = [r for r in around if r.kind is symbolic.RelationKind.EQ and isinstance(r.rhs, sympy.Symbol)]
+    for relation in sorted(equalities, key=lambda r: str(r.lhs).count("outer:")):
+        if str(relation.lhs) in names:
+            names.setdefault(str(relation.rhs), names[str(relation.lhs)])
+    for relation in (relation.replaced(names) for relation in around):
+        used = symbolic.relation_names(relation)
+        if used and used <= sdfg.symbols.keys() and relation.lhs != relation.rhs:
+            result.symbol_repo.relations.add(relation)
+    return result
 
 
 def widen_mapped_symbols(state: SDFGState, entry: nodes.EntryNode | None = None) -> None:

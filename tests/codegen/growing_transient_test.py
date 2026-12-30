@@ -94,8 +94,8 @@ def test_a_break_behind_the_assignment_generates_code():
     loop.add_node(stop)
     loop.add_edge(loop.start_block, stop, InterstateEdge())
 
-    with pytest.raises(RuntimeError, match="outgrew|raised the size"):
-        sdfg(out=np.zeros(1), N=8, M=0)
+    # Not run: the error ends the process
+    assert "which DaCe does not reallocate" in sdfg.generate_code()[0].clean_code
 
 
 # Reproducer (never remove): a check compared with no allocation where the array is allocated later (conv_2d)

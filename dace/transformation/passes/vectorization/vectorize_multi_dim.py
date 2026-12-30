@@ -59,6 +59,7 @@ from dace.sdfg.nodes import LibraryNode
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import scope_bound_names
 from dace.sdfg.state import ControlFlowRegion, is_read, is_written
+from dace.sdfg.symbol_scopes import standalone_copy
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import set_fast_implementations
@@ -1375,10 +1376,7 @@ class VectorizeGPUMultiDim(VectorizeMultiDim):
 
         The tiles of a kernel are known once it is vectorized, so a copy is, at the requested lanes. Their bytes are
         proportional to the lanes."""
-        trial = copy.deepcopy(sdfg)
-        # A nested SDFG is tried on its own
-        trial.parent, trial.parent_sdfg, trial.parent_nsdfg_node = None, None, None
-        trial.reset_cfg_list()
+        trial = standalone_copy(sdfg)
         kernels = gpu_kernels(trial)
         for index, entry in enumerate(kernels):
             # The remainder split makes several maps of one kernel, all new nodes with new maps: only the label, which

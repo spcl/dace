@@ -68,6 +68,40 @@ def test_a_reader_of_the_folded_container_needs_one():
     assert [later.label for _, later, _, _ in nowait_violations(state)] == ["reader", "reader"]
 
 
+# Reproducer (never remove): loops over one range that both touch out[0] counted as distance zero, though every
+# thread reaches that element (sync distance_zero_refusal, B12 review)
+def test_one_element_shared_by_all_iterations_is_not_distance_zero():
+    sdfg = dace.SDFG("sync_shared_element")
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_array("seen", [8], dace.float64)
+    state = sdfg.add_state()
+    out = state.add_access("out")
+    _, first, _ = state.add_mapped_tasklet(
+        "first",
+        {"i": "0:8"},
+        {},
+        "__out = 1",
+        {"__out": dace.Memlet("out[0]", wcr=SUM)},
+        schedule=dtypes.ScheduleType.CPU_Multicore,
+        output_nodes={"out": out},
+        external_edges=True,
+    )
+    _, then, _ = state.add_mapped_tasklet(
+        "then",
+        {"i": "0:8"},
+        {"__in": dace.Memlet("out[0]")},
+        "__out = __in",
+        {"__out": dace.Memlet("seen[i]")},
+        schedule=dtypes.ScheduleType.CPU_Multicore,
+        input_nodes={"out": out},
+        external_edges=True,
+    )
+    for entry in (first, then):
+        entry.map.omp_schedule = dtypes.OMPScheduleType.Static
+
+    assert [name for _, _, name, _ in nowait_violations(state)] == ["out"]
+
+
 if __name__ == "__main__":
     for operator in (SUM, "lambda a, b: a * b", "lambda a, b: min(a, b)", "lambda a, b: a | b"):
         test_atomic_folds_of_one_commutative_operator_need_no_barrier(operator)
@@ -77,3 +111,4 @@ if __name__ == "__main__":
     test_a_plain_update_needs_one("first")
     test_a_plain_update_needs_one("then")
     test_a_reader_of_the_folded_container_needs_one()
+    test_one_element_shared_by_all_iterations_is_not_distance_zero()

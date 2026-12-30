@@ -63,6 +63,27 @@ def test_arg_reduce_value_and_index(op):
         assert idx[0] == int(np.argmin(a))
 
 
+# Reproducer (never remove): the CPU scan read a column of a matrix as consecutive elements (review of ArgReduce)
+def test_arg_reduce_reads_a_column_at_the_stride_of_the_matrix():
+    sdfg = dace.SDFG("argreduce_column")
+    sdfg.add_array("A", [4, 3], dace.float64)
+    sdfg.add_array("idx", [1], dace.int64)
+    state = sdfg.add_state()
+    node = ArgReduce("argreduce", op="max")
+    node.implementation = "CPU"
+    state.add_node(node)
+    node.remove_out_connector("_out_val")
+    state.add_edge(state.add_read("A"), None, node, "_in", dace.Memlet("A[0:4, 1]"))
+    state.add_edge(node, "_out_idx", state.add_write("idx"), None, dace.Memlet("idx[0]"))
+    sdfg.validate()
+    A = np.zeros((4, 3))
+    A[2, 1] = 1.0
+    A[1, 0] = 5.0
+    idx = np.zeros(1, dtype=np.int64)
+    sdfg(A=A, idx=idx)
+    assert idx[0] == 2
+
+
 @pytest.mark.parametrize("op", ["max", "min"])
 @pytest.mark.parametrize("stride", [2, 3])
 def test_arg_reduce_strided_input(op, stride):

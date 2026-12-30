@@ -9,7 +9,7 @@ Fortran ``CSHIFT(ARRAY, SHIFT [, DIM])`` reads element ``MODULO(i + SHIFT, n)`` 
 import enum
 
 import dace
-from dace import SDFG, library, properties
+from dace import SDFG, library, properties, subsets, symbolic
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import in_kernel_block_or, spread_over_lanes
 from dace.libraries.standard.helper import free_parameters, map_ranges
@@ -47,9 +47,17 @@ class ExpandCShiftPure(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
         if node.shift is None:
             raise ValueError(f"{node.label}: the shift must be set before expansion")
+        x = sdutil.in_edge_with_name(node, parent_state, "_x").data
+        out = sdutil.out_edge_with_name(node, parent_state, "_out").data
+        if (
+            x.data == out.data
+            and subsets.intersects(x.subset, out.subset, parent_sdfg.facts()) is not symbolic.Truth.FALSE
+        ):
+            # The map reads rotated elements while other iterations write them
+            raise ValueError(f"{node.label}: cannot rotate {x.data} in place; write into another container")
         sdfg = SDFG(f"{node.label}_sdfg")
-        shape = connector_array(sdfg, "_x", sdutil.in_edge_with_name(node, parent_state, "_x").data, parent_sdfg)
-        connector_array(sdfg, "_out", sdutil.out_edge_with_name(node, parent_state, "_out").data, parent_sdfg)
+        shape = connector_array(sdfg, "_x", x, parent_sdfg)
+        connector_array(sdfg, "_out", out, parent_sdfg)
         axis = node.dim - 1
         # The direction lives on the node, so this is the one place the sign is chosen
         shift = node.shift if node.direction is ShiftDirection.FORTRAN else -node.shift
