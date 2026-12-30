@@ -9,8 +9,11 @@ import pytest
 
 import dace
 from dace import dtypes, nodes
+from dace.libraries.sort.nodes.scatter_conflict_check import ScatterConflictCheck
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
+
+N = dace.symbol("N")
 
 
 def staged_running_max() -> dace.SDFG:
@@ -161,7 +164,52 @@ def test_an_element_that_only_a_size1_kernel_reads_stays_on_the_device():
     assert sdfg.arrays["x"].storage is dtypes.StorageType.GPU_Global
 
 
+@dace.program
+def double_or_increment(flag: dace.int64, A: dace.float64[N]):
+    if flag > 0:
+        A[:] = 2.0 * A
+    else:
+        A[:] = A + 1.0
+
+
+# Reproducer (never remove): the result that a device call leaves on the host counted as written by the device. The scalar
+# copying it was placed on the device, and host code read it back in every iteration (qe_vloc_psi_k_acc, 57575c78d3)
+def test_a_result_that_a_device_call_leaves_on_the_host_stays_there():
+    sdfg = dace.SDFG("host_result_of_a_device_call")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("index", ["N"], dace.int64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("A", ["N"], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    for name in ("count", "flag"):
+        sdfg.add_scalar(name, dace.int64, transient=True)
+    check = sdfg.add_state("check", is_start_block=True)
+    conflicts, count = ScatterConflictCheck("conflicts"), check.add_access("count")
+    check.add_edge(check.add_read("index"), None, conflicts, "_idx_in", dace.Memlet("index[0:N]"))
+    check.add_edge(conflicts, "_count_out", count, None, dace.Memlet("count[0]"))
+    check.add_nedge(count, check.add_access("flag"), dace.Memlet("count[0]"))
+    use = sdfg.add_state_after(check, "use")
+    body = use.add_nested_sdfg(double_or_increment.to_sdfg(simplify=True), {"flag", "A"}, {"A"}, {"N": "N"})
+    array, flag = use.add_read("A"), use.add_access("flag")
+    use.add_nedge(array, flag, dace.Memlet())  # An ordering edge, as from the entry of a map around the body
+    use.add_edge(flag, None, body, "flag", dace.Memlet("flag[0]"))
+    use.add_edge(array, None, body, "A", dace.Memlet("A[0:N]"))
+    use.add_edge(body, "A", use.add_write("A"), None, dace.Memlet("A[0:N]"))
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    sdfg.validate()
+    copies = [
+        (edge.src.data, edge.dst.data)
+        for level in sdfg.all_sdfgs_recursive()
+        for state in level.states()
+        for edge in state.edges()
+        if isinstance(edge.src, nodes.AccessNode)
+        and isinstance(edge.dst, nodes.AccessNode)
+        and not edge.data.is_empty()
+        and len({level.arrays[end.data].storage is dtypes.StorageType.GPU_Global for end in (edge.src, edge.dst)}) == 2
+    ]
+    assert not copies
+
+
 if __name__ == "__main__":
+    test_a_result_that_a_device_call_leaves_on_the_host_stays_there()
     test_an_element_that_only_a_size1_kernel_reads_stays_on_the_device()
     test_a_device_staged_scalar_is_not_copied_back_to_the_host()
     test_a_device_staged_scalar_keeps_the_running_maximum()

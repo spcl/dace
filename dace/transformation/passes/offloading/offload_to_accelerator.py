@@ -512,9 +512,10 @@ class OffloadToAccelerator(ppl.Pass):
             scopes = state.scope_dict()
             for node in state.nodes():
                 if isinstance(node, (nodes.MapExit, nodes.LibraryNode)) and has_GPU_schedule(node):
+                    # A device call writes the results on its host connectors from host code
                     through_the_exit |= get_data_used_by_access_nodes(
                         sdfg, state, node, downstream=True, include_scalars=True, ordering=False, through_copies=False
-                    )
+                    ) - host_connector_data(state)
                     # A kernel inside a host map writes through that map's exit to the scalar.
                     for edge in state.out_edges(node):
                         if isinstance(edge.dst, nodes.MapExit) and not edge.data.is_empty():
