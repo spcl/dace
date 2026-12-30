@@ -937,13 +937,16 @@ def same_value(a: Any, b: Any) -> bool:
     return bool(plain[0] == plain[1])
 
 
-def provably_equal(a: Any, b: Any) -> bool:
-    """Whether two expressions simplify to one value once same-named symbols are equalized; ``False`` means not proven."""
+def provably_equal(a: Any, b: Any, facts: Facts | None = None) -> bool:
+    """Whether two expressions simplify to one value once same-named symbols are equalized; ``False`` means not proven.
+    With ``facts``, Z3 answers where simplification does not."""
     # A range extent may be a SymExpr: its main expression is the value
     a, b = (x.expr if isinstance(x, SymExpr) else pystr_to_symbolic(x) for x in (a, b))
     a, b = equalize_symbols(a, b)
     # Identical spellings need no simplification, the common case at every caller
-    return a == b or bool(simplify(a - b) == 0)
+    if a == b or simplify(a - b) == 0:
+        return True
+    return facts is not None and holds(Relation(RelationKind.EQ, a, b), facts)
 
 
 def evaluate(expr: SymbolicType | int | float, symbols: dict[symbol | str, int | float]) -> int | float | numpy.number:

@@ -34,71 +34,6 @@ ITER_PLACEHOLDER = "__lv__"
 SCRATCH_PLACEHOLDER = "__scratch__"
 
 
-def ceil_to_py_floor(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
-    """Rewrite DaCe ``int_ceil(a, k)`` with positive integer constant ``k`` to ``py_floor(a + k - 1, k)``."""
-    return expr.replace(
-        lambda x: x.func.__name__ == "int_ceil" and len(x.args) == 2 and x.args[1].is_Integer and int(x.args[1]) > 0,
-        lambda x: symbolic.py_floor(x.args[0] + x.args[1] - 1, x.args[1]),
-    )
-
-
-def py_floor_to_sympy(expr: symbolic.SymbolicType) -> symbolic.SymbolicType:
-    """Rewrite DaCe ``py_floor`` / ``int_ceil`` sub-terms as SymPy ``floor`` / ``ceiling``."""
-    expr = ceil_to_py_floor(expr)
-    expr = expr.replace(
-        lambda x: x.func.__name__ == "py_floor" and len(x.args) == 2, lambda x: sympy.floor(x.args[0] / x.args[1])
-    )
-    return expr.replace(
-        lambda x: x.func.__name__ == "int_ceil" and len(x.args) == 2, lambda x: sympy.ceiling(x.args[0] / x.args[1])
-    )
-
-
-def simplify_extrema(expr: symbolic.SymbolicType, facts: symbolic.Facts | None) -> symbolic.SymbolicType:
-    """Drop ``Max`` / ``Min`` operands that ``facts`` proves redundant (e.g. ``Max(0, py_floor(N, 17))``)."""
-    expr = ceil_to_py_floor(as_expr(expr))
-    if facts is None or not expr.atoms(sympy.Max, sympy.Min):
-        return expr
-
-    def collapse_max(node: sympy.Max) -> sympy.Expr:
-        if len(node.args) == 2:
-            a, b = node.args
-            if provably_ordered(a, b, facts):
-                return b
-            if provably_ordered(b, a, facts):
-                return a
-        return node
-
-    def collapse_min(node: sympy.Min) -> sympy.Expr:
-        if len(node.args) == 2:
-            a, b = node.args
-            if provably_ordered(a, b, facts):
-                return a
-            if provably_ordered(b, a, facts):
-                return b
-        return node
-
-    expr = expr.replace(lambda x: isinstance(x, sympy.Max), collapse_max)
-    expr = expr.replace(lambda x: isinstance(x, sympy.Min), collapse_min)
-    return expr
-
-
-def symbolically_equal(a: symbolic.SymbolicType, b: symbolic.SymbolicType, facts: symbolic.Facts | None = None) -> bool:
-    """Whether two symbolic expressions are provably equal, floor/ceil/facts-aware."""
-    pa, pb = symbolic.equalize_symbols_across(as_expr(a), as_expr(b))
-    diff = symbolic.simplify(as_expr(pa) - as_expr(pb))
-    if diff == 0:
-        return True
-    if symbolic.simplify(py_floor_to_sympy(diff)) == 0:
-        return True
-    if facts is not None:
-        sa = simplify_extrema(pa, facts)
-        sb = simplify_extrema(pb, facts)
-        sdiff = symbolic.simplify(as_expr(sa) - as_expr(sb))
-        if sdiff == 0 or symbolic.simplify(py_floor_to_sympy(sdiff)) == 0:
-            return True
-    return False
-
-
 def value_keys(
     state: SDFGState,
     node_key: Callable[[nodes.Node], Any],
@@ -129,22 +64,6 @@ def value_keys(
         if inputs and isinstance(node, nodes.AccessNode):
             stored[node.data] = keys[node]
     return keys
-
-
-def provably_ordered(low: symbolic.SymbolicType, high: symbolic.SymbolicType, facts: symbolic.Facts) -> bool:
-    """Whether ``low <= high`` is provable, floor/ceil-aware."""
-    low, high = symbolic.equalize_symbols_across(as_expr(low), as_expr(high))
-    if symbolic.provably_le(low, high, facts):
-        return True
-    nlow, nhigh = ceil_to_py_floor(low), ceil_to_py_floor(high)
-    if (nlow is not low or nhigh is not high) and symbolic.provably_le(nlow, nhigh, facts):
-        return True
-    if nlow.atoms(sympy.Max, sympy.Min) or nhigh.atoms(sympy.Max, sympy.Min):
-        slow = simplify_extrema(nlow, facts)
-        shigh = simplify_extrema(nhigh, facts)
-        if (slow != nlow or shigh != nhigh) and symbolic.provably_le(slow, shigh, facts):
-            return True
-    return bool(symbolic.simplify(py_floor_to_sympy(nhigh - nlow)).is_nonnegative)
 
 
 def normalize_iterator(text: str, loop_var: str) -> str:
@@ -289,7 +208,7 @@ def fold_split_accumulator(
     facts = SymbolResolver().facts_at(first.parent_graph)
     first_end_excl = symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(loop_analysis.get_loop_end(first))) + 1)
     second_start = loop_analysis.get_init_assignment(second)
-    if not symbolically_equal(first_end_excl, second_start, facts):
+    if not symbolic.provably_equal(first_end_excl, second_start, facts):
         return False
 
     s1 = single_body_state(first)
@@ -498,9 +417,9 @@ def merge_adjacent(cfg: ControlFlowRegion, first: LoopRegion, second: LoopRegion
     start = symbolic.pystr_to_symbolic(loop_analysis.get_init_assignment(first))
     adjacent = symbolic.pystr_to_symbolic(loop_analysis.get_init_assignment(second))
     new_end_excl = symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(loop_analysis.get_loop_end(second))) + 1)
-    if not provably_ordered(start, adjacent, facts):
+    if not symbolic.provably_le(start, adjacent, facts):
         first.init_statement = dace.properties.CodeBlock(f"{var} = {symbolic.symstr(sympy.Min(start, adjacent))}")
-    if not provably_ordered(adjacent, new_end_excl, facts):
+    if not symbolic.provably_le(adjacent, new_end_excl, facts):
         new_end_excl = sympy.Max(adjacent, new_end_excl)
     first.loop_condition = dace.properties.CodeBlock(f"{var} < ({symbolic.symstr(new_end_excl)})")
 
@@ -533,7 +452,7 @@ def adjacent_identical(first: LoopRegion, second: LoopRegion, symbols: SymbolRes
             return False
     facts = symbols.facts_at(first.parent_graph)
     first_end_excl = symbolic.simplify(as_expr(symbolic.pystr_to_symbolic(loop_analysis.get_loop_end(first))) + 1)
-    if not symbolically_equal(first_end_excl, loop_analysis.get_init_assignment(second), facts):
+    if not symbolic.provably_equal(first_end_excl, loop_analysis.get_init_assignment(second), facts):
         return False
     if not bodies_match(first, second, scratch_index_of(first.sdfg)):
         return False
