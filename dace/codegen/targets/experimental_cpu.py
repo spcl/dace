@@ -660,13 +660,6 @@ def parenthesized_ptr(expr: str) -> str:
     return expr if expr.isidentifier() else f"({expr})"
 
 
-def index_expr_nodes(slicenode: ast.AST) -> list[ast.AST]:
-    """The per-dimension index expressions of a subscript's slice."""
-    if isinstance(slicenode, ast.Tuple):
-        return list(slicenode.elts)
-    return [slicenode]
-
-
 # Not registered with the target registry: ``dace.codegen.codegen.generate_code`` selects it for
 # ``compiler.cpu.implementation = experimental_readable``, and registering would instantiate it twice.
 class ExperimentalCPUCodeGen(CPUCodeGen):
@@ -4194,22 +4187,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return (cfg.cfg_id, state_id, state_dfg.node_id(entry))
 
 
-class NestedMultiDimSubscriptLowerer(ast.NodeTransformer):
-    """Rewrites a nested multi-dim subscript (``idx[i, j]``) inside an index expression to its
-    ``<array>_idx`` text. Left as a ``Tuple`` slice it would lower to ``std::make_tuple``; a rank-1 nested
-    subscript already round-trips and is left alone."""
-
-    def __init__(self, remover: "ReadableKeywordRemover"):
-        self.remover = remover
-
-    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
-        if isinstance(node.slice, ast.Tuple) and self.remover._is_bare_data(rname(node)):
-            access = self.remover._bare_access(node)
-            if access is not None:
-                return ast.copy_location(ast.Name(id=access), node)
-        return self.generic_visit(node)
-
-
 class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
     """The classic keyword remover that also lowers direct array accesses (``A[i, j]`` for ``A`` in
     ``sdfg.arrays``, left by InlineTaskletConnectors) to ``A[A_idx(i, j, ...)]``."""
@@ -4241,12 +4218,24 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
             return self.codegen.ptr(name, desc, self.sdfg)
         if not isinstance(node, ast.Subscript):
             return None
-        indices = self._index_list(node.slice)
+        indices = self.index_list(node.slice)
         if len(indices) != info.ndim:
             return None
-        # An index that reads a container (``A[i + off[0]]``) names it as the generated code does.
-        indices = [cpp.containers_by_pointer(self.sdfg, symbolic.pystr_to_symbolic(ix), self.codegen) for ix in indices]
-        return format_index_access(info, indices)
+        info = info._replace(wide=functools.partial(self.wide_operand, info.wide))
+        return self._expand_nested(format_index_access(info, indices))
+
+    def wide_operand(self, wide: Callable[[str], bool], name: str) -> bool:
+        """``wide``, which also knows the placeholder of a nested access by the type of its container."""
+        if name not in self._nested_subscripts:
+            return wide(name)
+        dtype = self.operand_dtypes.get(self._nested_subscripts[name])
+        return dtype in dtypes.INT_TYPES and dtype.bytes >= 8
+
+    def direct_access(self, text: str, data_name: str, node: ast.AST) -> ast.AST:
+        """The C++ access ``text`` of ``data_name`` in place of ``node``, with its type noted for the unparser."""
+        self.operand_dtypes[text] = self.sdfg.arrays[data_name].dtype
+        hidden = self._slice_depth > 0 and not text.isidentifier()
+        return ast.copy_location(ast.Name(id=self._hide_nested(text) if hidden else text), node)
 
     def visit_Assign(self, node: ast.Assign) -> ast.AST:
         # A chained assignment (``old = conn = value``) passes the last target on: the others, inlined data
@@ -4277,8 +4266,7 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
         access = self._bare_access(node)
         if access is None:
             return self.generic_visit(node)
-        self.operand_dtypes[access] = self.sdfg.arrays[target].dtype
-        return ast.copy_location(ast.Name(id=access), node)
+        return self.direct_access(access, target, node)
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
         name = rname(node)
@@ -4286,10 +4274,15 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
             desc = self.sdfg.arrays[name]
             ptrname = self.codegen.ptr(name, desc, self.sdfg)
             if self.codegen._is_value_scalar(ptrname, desc):
-                self.operand_dtypes[ptrname] = desc.dtype
-                return ast.copy_location(ast.Name(id=ptrname), node)
+                return self.direct_access(ptrname, name, node)
         return super().visit_Name(node)
 
-    def _index_list(self, slicenode: ast.AST) -> list[str]:
-        lowerer = NestedMultiDimSubscriptLowerer(self)
-        return [ast.unparse(lowerer.visit(astutils.copy_tree(e))) for e in index_expr_nodes(slicenode)]
+    def index_list(self, slicenode: ast.AST) -> list[sympy.Basic]:
+        """Each index of a subscript, with the accesses inside it as placeholders (:meth:`_hide_nested`)."""
+        indices = slicenode.elts if isinstance(slicenode, ast.Tuple) else [slicenode]
+        self._slice_depth += 1
+        try:
+            visited = [self.visit(astutils.copy_tree(index)) for index in indices]
+        finally:
+            self._slice_depth -= 1
+        return [symbolic.pystr_to_symbolic(ast.unparse(index)) for index in visited]

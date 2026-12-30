@@ -1933,14 +1933,17 @@ class DaCeKeywordRemover(ExtNodeTransformer):
         defined = set(self.memlets.keys()) | set(self.constants.keys())
         text = f"{target}[{self._expand_nested(sym2cpp(subscript, defined))}]"
         if self._slice_depth > 0:
-            # Nested in another subscript's index: the text is already C++ (e.g., ``/`` is integer division), so hide
-            # it behind an opaque symbol that the enclosing index expression will not re-parse as Python
-            placeholder = f"__dace_nested_subscript_{len(self._nested_subscripts)}"
-            self._nested_subscripts[placeholder] = text
-            text = placeholder
+            text = self._hide_nested(text)
         newnode = ast.Name(id=text)
 
         return ast.copy_location(newnode, node)
+
+    def _hide_nested(self, cpp_text: str) -> str:
+        # Nested in another subscript's index: the text is already C++ (e.g., ``/`` is integer division), so hide
+        # it behind an opaque symbol that the enclosing index expression will not re-parse as Python
+        placeholder = f"__dace_nested_subscript_{len(self._nested_subscripts)}"
+        self._nested_subscripts[placeholder] = cpp_text
+        return placeholder
 
     def _expand_nested(self, cpp_text: str) -> str:
         """Replaces opaque placeholders of nested subscripts with their generated C++ text."""
