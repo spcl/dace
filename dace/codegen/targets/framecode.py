@@ -1025,6 +1025,10 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         reassigned = {sdfg.cfg_id: reassigned_symbols(sdfg) for sdfg in top_sdfg.all_sdfgs_recursive()}
         # Dominator trees per region, shared by every container the region allocates
         dom_cache: dict[ControlFlowRegion, tuple[DominatorTree, DominatorTree, object]] = {}
+        # Each walks the SDFG, so they are computed once and not once per container: the position of every state in
+        # ``states()``, and the symbols every region assigns
+        state_order: dict[SDFG, dict[SDFGState, int]] = {}
+        assigned: dict[AbstractControlFlowRegion, set[str]] = {}
 
         for sdfg, name, desc in top_sdfg.arrays_recursive(include_nested_data=True):
             if isinstance(desc, data.DistributedDescriptor):
@@ -1129,11 +1133,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 relevant = alloc_scopes["root_data_states"][sdfg.cfg_id].get(name, frozenset()) | {
                     s for s, user in code_users
                 }
-                for state in sdfg.states():
+                order = state_order.get(sdfg)
+                if order is None:
+                    order = state_order[sdfg] = {state: index for index, state in enumerate(sdfg.states())}
+                for state in sorted((s for s in relevant if s in order), key=order.__getitem__):
                     if multistate:
                         break
-                    if state not in relevant:
-                        continue
                     sdict = state.scope_dict()
                     state_code_users = {n for s, n in code_users if s is state}
                     for node in state.nodes():
@@ -1262,11 +1267,13 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                             curscope = sdfg
                     else:
                         loops = [
-                            b for b in blocks_with_constant_size(states, changing_sizes) if isinstance(b, LoopRegion)
+                            b
+                            for b in blocks_with_constant_size(states, changing_sizes, assigned)
+                            if isinstance(b, LoopRegion)
                         ]
                         if loops:
                             block = loops[-1]
-                        elif in_unstructured_loop(states, changing_sizes):
+                        elif in_unstructured_loop(states, changing_sizes, assigned):
                             warnings.warn(
                                 f'Container "{name}" is allocated in every iteration of a loop that has no loop region, '
                                 "as its size is only known after the SDFG starts. Values do not carry over between "
@@ -1291,7 +1298,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                     elif level < len(around) or changing_sizes:
                         # Allocating in a region is the same as allocating just before the next inner region. If control
                         # flow leaves the region from there, the allocation has to be further out to be freed.
-                        candidates = blocks_with_constant_size(states, changing_sizes)
+                        candidates = blocks_with_constant_size(states, changing_sizes, assigned)
                         if level > len(candidates):
                             level = len(candidates)
                             symbols = ", ".join(sorted(changing_sizes))
@@ -2059,12 +2066,17 @@ def blocks_in_cycle(region: ControlFlowRegion, block: ControlFlowBlock) -> set[C
     return cycle | {block} if cycle or has_self_loop else set()
 
 
-def assigned_symbols(region: AbstractControlFlowRegion) -> set[str]:
-    """The symbols that a region (or SDFG) assigns: on its edges, or as the variables of its loops."""
-    assigned = {symbol for edge in region.all_interstate_edges() for symbol in edge.data.assignments}
-    for block in (region, *region.all_control_flow_regions()):
-        if isinstance(block, LoopRegion) and block.loop_variable:
-            assigned.add(block.loop_variable)
+def assigned_symbols(region: AbstractControlFlowRegion, known: dict[AbstractControlFlowRegion, set[str]]) -> set[str]:
+    """The symbols that a region (or SDFG) assigns: on its edges, or as the variables of its loops. ``known`` holds the
+    answers for one SDFG tree that does not change."""
+    assigned = known.get(region)
+    if assigned is None:
+        assigned = known[region] = {
+            symbol for edge in region.all_interstate_edges() for symbol in edge.data.assignments
+        }
+        for block in (region, *region.all_control_flow_regions()):
+            if isinstance(block, LoopRegion) and block.loop_variable:
+                assigned.add(block.loop_variable)
     return assigned
 
 
@@ -2081,13 +2093,16 @@ def in_cycle(state: SDFGState) -> bool:
     return False
 
 
-def in_unstructured_loop(states: list[SDFGState], sizes: set[str]) -> bool:
+def in_unstructured_loop(
+    states: list[SDFGState], sizes: set[str], known: dict[AbstractControlFlowRegion, set[str]]
+) -> bool:
     """
     Whether a cycle of control flow blocks (i.e., not a loop region) contains all accesses of a container, and does not
     change its size.
 
     :param states: The states that access the container.
     :param sizes: The symbols in the size of the container that are assigned in the SDFG.
+    :param known: See :func:`assigned_symbols`.
     """
     block = states[0]
     while not isinstance(block, SDFG):
@@ -2103,7 +2118,7 @@ def in_unstructured_loop(states: list[SDFGState], sizes: set[str]) -> bool:
             }
             for other in cycle:
                 if isinstance(other, AbstractControlFlowRegion):
-                    assigned |= assigned_symbols(other)
+                    assigned |= assigned_symbols(other, known)
             return not assigned & sizes
         block = region
     return False
@@ -2117,20 +2132,23 @@ def warn_adjusted_lifetime(name: str, desc: data.Data, reason: str) -> None:
     warnings.warn(f'Container "{name}" cannot have the lifetime {lifetime}, using the closest one: {reason}.')
 
 
-def blocks_with_constant_size(states: list[SDFGState], sizes: set[str]) -> list[ControlFlowBlock]:
+def blocks_with_constant_size(
+    states: list[SDFGState], sizes: set[str], known: dict[AbstractControlFlowRegion, set[str]]
+) -> list[ControlFlowBlock]:
     """
     Finds the blocks around all accesses of a container in which the size of the container stays the same. The container
     can be allocated just before each of these blocks, but not before the blocks around them, which change the size.
 
     :param states: The states that access the container.
     :param sizes: The symbols in the size of the container that are assigned in the SDFG.
+    :param known: See :func:`assigned_symbols`.
     :return: The blocks, starting with the innermost.
     """
-    if not sizes <= assigned_symbols(states[0].sdfg):
+    if not sizes <= assigned_symbols(states[0].sdfg, known):
         return []  # A symbol has no value before the blocks
     result = []
     for block in cfg_analysis.blocks_around(states):
-        if assigned_symbols(block) & sizes:
+        if assigned_symbols(block, known) & sizes:
             break
         result.append(block)
     return result
