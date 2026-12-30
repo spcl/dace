@@ -190,14 +190,25 @@ What still differs from Python
 - A tuple of numbers with different types becomes an array if it is an argument without a type hint (``(1, 2.5)``), but
   ``(1, 2)`` is a Python object. A later pull request on mixed types will unify this.
 - The type of ``a ** b`` cannot depend on the value of ``b``. The power of two integers is a floating-point number, unless
-  the frontend can prove that ``b`` is not negative: a literal, a value with an unsigned type, the variable of a loop with
-  a known range, a symbol with this assumption, or a value after ``assert b >= 0``. In Python, ``2 ** b`` is an integer for
-  ``b = 3``. NumPy keeps the type of integer arrays and raises an error for negative exponents. This rule applies to both
-  Python frontends. To use a power as a size or index, add the assertion.
-- An index that is outside of an array when the program runs does not raise an ``IndexError``. In the same way, the bounds
-  of slices are not limited to the array: ``a[n:m]`` reads memory outside of the array if ``m`` is larger than its size. In
-  Python, the slice ends with the array. Negative bounds have the same meaning as in Python, and constant bounds are
-  limited to arrays with a constant size.
+  the frontend can prove that ``b`` is not negative: a literal, ``abs(n)``, a value with an unsigned type, the size of an
+  array, the variable of a loop with a known range, a symbol with this assumption, or a value after ``assert b >= 0``. In
+  Python, ``2 ** b`` is an integer for ``b = 3``. NumPy keeps the type of integer arrays and raises an error for negative
+  exponents. This rule applies to both Python frontends. The default frontend warns about symbols without assumptions. Use
+  ``dace.symbol("b", nonnegative=True)`` or ``positive=True`` to compute integers.
+- Sizes, indices, and the bounds of slices and ranges must be integers. ``np.zeros(2 ** n)`` is a ``DaceUsageError`` if the
+  sign of ``n`` is not known. Convert the value (``np.zeros(int(2 ** n))``, or ``dace.int64`` and ``np.int64``), or assign it
+  to a variable with a type (``m: dace.int64 = 2 ** n``). For the same reason, ``a **= n`` is an error for an array of
+  integers.
+- An index that is outside of an array when the program runs does not raise an ``IndexError``.
+- The bounds of slices must be in the array. Python shortens ``a[n:m]`` if ``m`` is larger than the size of ``a``, but in
+  DaCe programs, this is an error: a ``DaceUsageError`` if the frontend can prove it, such as for ``a[:20]`` of ten elements
+  or ``a[:N + 1]`` of ``N`` elements, and an ``IndexError`` when the program runs otherwise. For example, a loop over blocks
+  (``for i in range(0, n, k): a[i:i + k] = 0``) raises an error if the last block is not complete. Use
+  ``a[i:min(i + k, n)]`` in this case. A program checks bounds once before it uses the slice, unless they are known to be in
+  the array. The checks are branches, which can prevent transformations such as ``LoopToMap``. To avoid them, state the range
+  before the loop (``assert 0 <= n`` and ``assert n <= a.shape[0]``), or set the ``frontend.runtime_slice_checks``
+  configuration entry to ``False``. Slices outside of the array then access other memory. Slices without elements, and
+  negative bounds that count from the end, have the same meaning as in Python.
 - ``np.add.at(a, indices, b)`` and the same method of ``multiply``, ``minimum``, ``maximum``, ``bitwise_and``,
   ``bitwise_or``, ``bitwise_xor``, ``logical_and`` and ``logical_or`` update the array in any order, which can change
   rounding errors.

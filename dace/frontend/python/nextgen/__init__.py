@@ -36,7 +36,10 @@ from dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays import (
     connect_reachable_arrays,
 )
 from dace.frontend.python.nextgen.lowering.mechanisms.return_elision import elide_return_copies
-from dace.frontend.python.nextgen.lowering.mechanisms.runtime_indices import warn_about_runtime_indices
+from dace.frontend.python.nextgen.lowering.mechanisms.runtime_indices import (
+    warn_about_powers,
+    warn_about_runtime_indices,
+)
 from dace.frontend.python.nextgen.lowering.mechanisms.thread_local import serialize_thread_local_scopes
 from dace.frontend.python.nextgen.lowering.parallel_calls import parse_callees
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
@@ -207,6 +210,7 @@ def build_schedule_tree(
     except RuntimeSizeError as error:
         return restart(error.symbolic_arguments)
     except Exception:
+        warn_about_powers(state)
         state.emitter.show_warnings(reported)  # They can explain the error
         state.emitter.raise_rejected_callbacks()  # The error can be a result of the callback
         raise
@@ -255,6 +259,7 @@ def build_schedule_tree(
     verify_tree(root, context.tasklet_names)
 
     warn_about_runtime_indices(root, parsed_ast.filename, state.emitter)
+    warn_about_powers(state)
     state.emitter.show_warnings(reported)
 
     # Creates functions from the source code of callbacks, so that the tree and its SDFG can be called directly

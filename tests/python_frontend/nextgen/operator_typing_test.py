@@ -76,16 +76,15 @@ def test_a_comparison_compares_in_the_promoted_type():
 
 
 def test_an_augmented_assignment_keeps_its_target():
-    # ``B **= A`` promotes to float64 by DaCe's power rule, but the augmented
-    # form reads B in the same statement: rebinding the name would leave the
-    # read resolving to a fresh, never-written container.
+    # The augmented form reads B in the same statement: rebinding the name
+    # would leave the read resolving to a fresh, never-written container.
 
     @dace.program
-    def power(A: dace.int64[4], B: dace.int64[4]):
+    def power(A: dace.uint32[4], B: dace.int64[4]):
         B **= A
         return B
 
-    A = np.array([1, 2, 3, 2], dtype=np.int64)
+    A = np.array([1, 2, 3, 2], dtype=np.uint32)
     B = np.array([2, 3, 2, 5], dtype=np.int64)
     expected = B.copy()
     expected **= A

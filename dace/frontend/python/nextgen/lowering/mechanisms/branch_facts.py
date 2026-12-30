@@ -16,6 +16,7 @@ import sympy
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
+from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 
 #: The comparison that is true if another one is not
@@ -59,6 +60,23 @@ def assume_false_from_here(condition: ast.expr, state: LoweringState) -> None:
         if assigned_once or name not in context.assigned_source_names:
             unchanged.add(binding.container)
     _add(condition, False, unchanged & context.containers.keys(), state)
+
+
+def record_sign(name: str, value: ast.expr, state: LoweringState) -> None:
+    """Adds that a scalar is not negative, if this is known about the only value that the program assigns to it."""
+    binding = state.context.resolve(name)
+    if binding is None or binding.kind != "container" or binding.container in state.context.symbolic_scalar_values:
+        return
+    descriptor = state.context.containers[binding.container]
+    if not isinstance(descriptor, data.Scalar) or descriptor.dtype not in dtypes.INTEGER_TYPES:
+        return
+    try:
+        is_known = state.inference.is_never_negative(value)
+    except UnsupportedFeatureError:
+        return
+    if is_known:
+        expressions = state.context.nonnegative_expressions
+        state.context.nonnegative_expressions = [*expressions, symbolic.symbol(binding.container)]
 
 
 def transfer(container: str, symbol: str, state: LoweringState) -> None:

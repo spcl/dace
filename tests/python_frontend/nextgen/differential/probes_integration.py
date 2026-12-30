@@ -452,3 +452,21 @@ def callback_with_text_hint(A):
 @probe('integ.hints', A4)
 def callback_with_text_hint_returned(A):
     return describe(A)
+
+
+# ------------------------------------------------------------------------------------------- Slices outside of arrays
+
+
+@probe('integ.slices', lambda: (np.arange(10.0), np.zeros(10), 10, 4))
+def blocks_with_incomplete_last_block(A, B, n, k):
+    for i in range(0, n, k):
+        B[i:i + k] = A[i:i + k] * 2
+    return B
+
+
+@probe('integ.slices', lambda: (np.arange(10.0), np.zeros(10), 10, 4))
+def blocks_with_minimum(A, B, n, k):
+    for i in range(0, n, k):
+        end = min(i + k, n)
+        B[i:end] = A[i:end] * 2
+    return B

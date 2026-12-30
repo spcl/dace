@@ -24,6 +24,7 @@ from dace.frontend.python.nextgen.semantics.indexing import (
     build_plan,
     index_slots,
     reverse_normalized,
+    slice_error,
     substitute_slots,
 )
 from dace.frontend.python.nextgen.semantics.inferred import Inferred
@@ -118,8 +119,9 @@ class AccessInference:
         return access, index_types
 
     def _parse_access(self, node: ast.Name | ast.Subscript) -> tuple[MemletExpr, dict[str, data.Data]]:
+        node = self._forward_reversed_slices(node)
         try:
-            node = self._restore_index_sequences(self._forward_reversed_slices(node))
+            node = self._restore_index_sequences(node)
             names = {each.id for each in ast.walk(node) if isinstance(each, ast.Name) and isinstance(each.id, str)}
             defined = self.context.defined_view(names | {name.split(".")[0] for name in names})
             node, index_types = self._name_array_index_expressions(node, defined)
@@ -129,8 +131,9 @@ class AccessInference:
             is_nonnegative = self.context.is_nonnegative
             access = ParseMemlet(shim, defined, node, partial_boolean_index=True, is_nonnegative=is_nonnegative)
             subset = self._substitute_known_scalars(access.subset)
+            subset = subsets.Range([tuple(map(self.context.integer_powers, each)) for each in subset.ranges])
             if isinstance(node, ast.Subscript):
-                subset = self._fold_slices(subset, access)
+                subset = self._empty_slices(subset, access)
             return dataclasses.replace(access, subset=subset), index_types
         except UnsupportedFeatureError:
             raise
@@ -165,27 +168,41 @@ class AccessInference:
         substituted.replace(symbolic.symbol_replacements(values))
         return substituted
 
-    def _fold_slices(self, subset: subsets.Range, access: MemletExpr) -> subsets.Range:
+    def unproven_bounds(
+        self, access: MemletExpr, node: ast.Subscript, descriptor: data.Data
+    ) -> list[tuple[int, Any, tuple[bool | None, bool | None]]]:
         """
-        Limits constant bounds of slices to dimensions of a constant size, as Python does: ``A[2:100]`` ends with the
-        array. Other bounds are not checked when the program runs.
+        Finds the bounds of slices that may be outside of the array.
+
+        :param access: The result of :meth:`parse_access` for the subscript.
+        :param node: The subscript, for error messages.
+        :param descriptor: The array. Nothing is known about the size of Python objects.
+        :return: For each bound, the axis, the bound, and the result of :meth:`.ProgramContext.is_in_range`.
+        :raises DaceUsageError: If a slice is always out of range.
         """
-        base = self.context.resolve(access.name)
-        if base is None or base.kind != "container" or not access.slice_dims:
-            return subset
-        shape, ranges = self.context.containers[base.container].shape, list(subset.ranges)
+        result = []
         for axis in access.slice_dims:
-            size = symbolic.as_integer(shape[axis])
-            if size is None or axis in access.arrdims:
+            if axis in access.arrdims or isinstance(descriptor.dtype, dtypes.pyobject):
                 continue
+            start, end, _ = access.subset.ranges[axis]
+            for bound in (start, end + 1):
+                in_range = self.context.is_in_range(bound, descriptor.shape[axis])
+                if False in in_range:
+                    # As written in the program
+                    bound = bound - descriptor.shape[axis] if in_range[0] is False else bound
+                    raise slice_error(self.context.describe_expression(node), bound, descriptor.shape[axis], node)
+                if None in in_range:
+                    result.append((axis, bound, in_range))
+        return result
+
+    def _empty_slices(self, subset: subsets.Range, access: MemletExpr) -> subsets.Range:
+        """Gives slices without elements (``A[5:3]``) the size zero, if their bounds are constants."""
+        ranges = list(subset.ranges)
+        for axis in access.slice_dims:
             start, end, step = ranges[axis]
             bounds = [symbolic.as_integer(bound) for bound in (start, end + 1)]
-            begin, stop = (None if bound is None else min(max(bound, 0), size) for bound in bounds)
-            if begin is not None:
-                start = begin
-            if stop is not None:
-                end = (stop if begin is None else max(stop, begin)) - 1
-            ranges[axis] = (start, end, step)
+            if None not in bounds and bounds[1] < bounds[0]:
+                ranges[axis] = (start, start - 1, step)
         return subsets.Range(ranges)
 
     def _forward_reversed_slices(self, node: ast.Name | ast.Subscript) -> ast.Name | ast.Subscript:
@@ -362,6 +379,7 @@ class AccessInference:
             # The index may be an array, so that the number of elements is unknown
             return Inferred(kind="data", descriptor=data.Scalar(dtypes.pyobject()))
         expr, index_types = self.parse_access_typed(node)
+        self.unproven_bounds(expr, node, base.descriptor)
         if expr.arrdims:
             from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing
 

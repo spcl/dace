@@ -334,6 +334,11 @@ class ProgramContext(Observed):
         self.nonnegative_expressions: list[sympy.Expr] = [
             size for each in argtypes.values() for size in each.shape if isinstance(size, sympy.Expr) and size.args
         ]
+        #: Powers in the sizes of the arrays that the caller passes, which are integers
+        self.size_powers = {power for size in self.nonnegative_expressions for power in size.atoms(sympy.Pow)}
+        self.nonnegative_expressions += [each.exp for each in self.size_powers if not each.exp.is_number]
+        #: Powers that are floating-point numbers because a symbol has no assumptions, as the source code and the symbol
+        self.powers_without_assumptions: dict[tuple[str, int, str], str] = {}
         #: Sizes of the arrays that the caller passes, which are never negative.
         self.size_symbols: set[str] = {name for each in argtypes.values() for name in _size_symbols(each)}
         #: Names that loops only assign before a ``break``, and whose value is used after the loop.
@@ -1063,8 +1068,34 @@ class ProgramContext(Observed):
         :param extent: The size of the dimension. Only the elements of an array that is not empty can be accessed.
         :return: True if the index is never negative, False if it is always negative, or None if this is not known.
         """
+        position = self._position(index)
+        return None if position is None else self._sign(position, symbolic.pystr_to_symbolic(extent))
+
+    def is_in_range(
+        self, bound: symbolic.SymbolicType, extent: symbolic.SymbolicType
+    ) -> tuple[bool | None, bool | None]:
+        """
+        Finds out whether the bound of a slice is in a dimension, whose size is a valid bound.
+
+        :param bound: The bound, which does not count from the end anymore.
+        :param extent: The size of the dimension.
+        :return: Whether the bound is not before the start, and not after the end (see :meth:`is_nonnegative`).
+        """
+        position, extent = self._position(bound), symbolic.pystr_to_symbolic(extent)
+        if position is None:
+            return None, None
+        return self._sign(position, extent), self._sign(extent - position, extent)
+
+    def assume_in_range(self, bound: symbolic.SymbolicType, extent: symbolic.SymbolicType) -> None:
+        """Adds that a bound is in a dimension, as the program checks this before the following statements."""
+        position = self._position(bound)
+        if position is not None:
+            difference = symbolic.pystr_to_symbolic(extent) - position
+            self.nonnegative_expressions = [*self.nonnegative_expressions, position, difference]
+
+    def _position(self, index: symbolic.SymbolicType) -> sympy.Expr | None:
+        """Replaces the names of the program in an index by symbols, or returns None if nothing is known about one."""
         index = symbolic.pystr_to_symbolic(index)
-        extent = symbolic.pystr_to_symbolic(extent)
         values = {}
         for name in symbolic.symlist(index):
             binding = self.resolve(name)
@@ -1080,7 +1111,10 @@ class ProgramContext(Observed):
                     return None
                 value = symbolic.pystr_to_symbolic(binding.container)
             values[name] = value
-        index = symbolic.replace_symbols(index, symbolic.symbol_replacements(values))
+        return symbolic.replace_symbols(index, symbolic.symbol_replacements(values))
+
+    def _sign(self, index: sympy.Expr, extent: sympy.Expr) -> bool | None:
+        """Finds out the sign of an expression of symbols. See :meth:`is_nonnegative`."""
         symbols = {name: self.symbols.get(name) for name in symbolic.symlist(index)}
         unsigned = {
             name
@@ -1105,6 +1139,31 @@ class ProgramContext(Observed):
             each for each in (extent - 1, *nonempty, *self.nonnegative_expressions) if names & _names_in(each)
         )
         return index_sign(index, tuple(self.active_symbols.items()), tuple(known), facts)
+
+    def integer_powers(self, expression: Any) -> Any:
+        """
+        Marks the powers of integers in a symbolic expression that are known to be integers (:class:`symbolic.ipow`).
+        """
+        if not isinstance(expression, sympy.Basic) or not expression.has(sympy.Pow):
+            return expression
+
+        def convert(base: sympy.Expr, exponent: sympy.Expr) -> sympy.Expr:
+            power = base**exponent
+            is_known = power.is_integer or power in self.size_powers or not (base.is_integer and exponent.is_integer)
+            if is_known or exponent.is_number or self._sign(exponent, sympy.Integer(1)) is not True:
+                return power
+            return symbolic.ipow(base, exponent)
+
+        return expression.replace(sympy.Pow, convert)
+
+    def has_floating_power(self, expression: Any) -> bool:
+        """Whether a result of :meth:`integer_powers` is a floating-point number because of a power."""
+        if isinstance(expression, sympy.Pow) and not expression.exp.is_number:
+            if not expression.is_integer and expression not in self.size_powers:
+                return True
+        # Functions, such as conversions, have their own type
+        is_operation = isinstance(expression, (sympy.Add, sympy.Mul, sympy.Pow))
+        return is_operation and any(self.has_floating_power(each) for each in expression.args)
 
     def defined_view(self, names: Collection[str] | None = None) -> dict[str, Any]:
         """

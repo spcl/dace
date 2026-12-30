@@ -63,7 +63,7 @@ def index_from_views(k: dace.int64[4, 4], a: dace.float64[8]):
     """Positions of the elements of views, which generated code reads outside of SDFG states."""
     part, column = k[1:3, 1:], k[::2, 1]
     a[: part[0, 1]] = 5
-    a[column[0] : column[1]] += 1
+    a[column[0] : column[1] - 1] += 1
     a[k.T[1, 1]] += 2
 
 

@@ -41,7 +41,7 @@ def test_augmod(A: dace.int64[5, 5], B: dace.int64[5, 5]):
 
 
 @compare_numpy_output(positive=True)
-def test_augpow(A: dace.int64[5, 5], B: dace.int64[5, 5]):
+def test_augpow(A: dace.uint32[5, 5], B: dace.int64[5, 5]):
     B **= A
     return B
 

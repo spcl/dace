@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from dace import symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.lowering.emitter import TreeEmitter
+from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import index_slots
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
@@ -47,6 +48,16 @@ def warn_about_runtime_indices(root: tn.ScheduleTreeRoot, filename: str, emitter
         "To avoid this, state that an index is not negative (assert i >= 0), use an unsigned type, or set the "
         "`frontend.runtime_negative_indices` configuration entry to False if the program has no negative indices."
     )
+
+
+def warn_about_powers(state: LoweringState) -> None:
+    """Emits a warning for each power that is not an integer because the program does not declare the sign of a symbol."""
+    for (filename, line, code), name in state.context.powers_without_assumptions.items():
+        state.emitter.warn(
+            f'{filename}:{line}: The result of "{code}" is a floating-point number, because the symbol "{name}" has no '
+            f'assumptions and may be negative. If it is not, declare it with dace.symbol("{name}", positive=True) or '
+            "nonnegative=True to compute an integer."
+        )
 
 
 def _runtime_indices(node: tn.ScheduleTreeNode) -> Iterator[tuple[str, str]]:

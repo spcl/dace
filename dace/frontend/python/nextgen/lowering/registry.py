@@ -246,7 +246,7 @@ class LoweringState:
         Returns the symbol that was defined from an expression, or None if the value may have changed since then.
 
         The definition must be in the current scope, because a loop can run its body again with other values. Since the
-        definition, the scope may only contain other symbol definitions and views, which do not change containers.
+        definition, the scope may only contain other symbol definitions, views and checks, which do not change containers.
         """
         symbol_name = self.index_symbols.get(expression)
         site = self.index_symbol_sites.get(expression)
@@ -259,6 +259,8 @@ class LoweringState:
             if isinstance(node, tn.AssignNode):
                 continue
             if isinstance(node, tn.ViewNode) and node.target not in sources:
+                continue
+            if isinstance(node, tn.IfScope) and isinstance(node.children[0], tn.RaiseNode):  # Changes nothing
                 continue
             return None
         return symbol_name

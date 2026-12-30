@@ -157,7 +157,7 @@ def test_bounds_of_slices(bounds):
 
 def test_constant_bounds_of_slices():
     def program(A):
-        return A[2:100], A[-100:3], A[20:].shape[0], A[4:2].shape[0]
+        return A[2:6], A[-6:3], A[6:].shape[0], A[4:2].shape[0]
 
     compare(program, VALUES)
 

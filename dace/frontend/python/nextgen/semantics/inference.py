@@ -16,7 +16,7 @@ import sympy
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError, InvalidProgram
+from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, InvalidProgram
 from dace.frontend.python.iterators import UNARY_OPERATORS
 from dace.frontend.python.nextgen.common import (
     UnsupportedFeatureError,
@@ -310,7 +310,8 @@ class InferenceService:
                     registered = global_value
             candidate = registered if registered is not None else free_symbol
             found.append(getattr(candidate, "dtype", symbolic.DEFAULT_SYMBOL_TYPE))
-        if found and is_fractional(expression) and not any(dtype_kind_rank(dtype) > 1 for dtype in found):
+        is_floating = is_fractional(expression) or self.context.has_floating_power(expression)
+        if found and is_floating and not any(dtype_kind_rank(dtype) > 1 for dtype in found):
             return dtypes.float64
         if not found:
             # Without symbols, the expression is a number (``1.0 - 0.5``) that is not necessarily an integer
@@ -386,7 +387,7 @@ class InferenceService:
                     registered = global_value
             if registered is not None and registered is not free_symbol:
                 replacements[free_symbol] = registered
-        return expr.subs(replacements) if replacements else expr
+        return self.context.integer_powers(expr.subs(replacements) if replacements else expr)
 
     def _compare_sequences(self, node: ast.Compare, operands: list[Inferred]) -> Inferred:
         """
@@ -558,14 +559,81 @@ class InferenceService:
         """Whether an expression is a power whose exponent is known to be nonnegative."""
         if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Pow):
             return False
-        inferred = self.infer(node.right)
+        if self.is_never_negative(node.right):
+            return True
+        self._note_missing_assumptions(node)
+        return False
+
+    def is_never_negative(self, node: ast.expr) -> bool:
+        """Whether an integer is known to be nonnegative, including those that are only computed at run time."""
+        inferred = self.infer(node)
         dtype = self.dtype_of(inferred)
         if isinstance(dtype, dtypes.typeclass) and dtype.type is not None and numpy.dtype(dtype.type).kind in "bu":
             return True
-        if isinstance(node.right, ast.Name) and inferred.is_data and isinstance(inferred.descriptor, data.Scalar):
-            # Conditions and assertions around this point may contain the sign
-            return self.context.is_nonnegative(symbolic.symbol(node.right.id), 1) is True
-        return self.is_nonnegative(node.right, 1) is True
+        if not inferred.is_data:
+            return self.is_nonnegative(node, 1) is True
+        if isinstance(node, ast.Name) and isinstance(inferred.descriptor, data.Scalar):
+            # Conditions, assertions and assignments before this point may contain the sign
+            return self.context.is_nonnegative(symbolic.symbol(node.id), 1) is True
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mult, ast.FloorDiv, ast.Mod)):
+            return self.is_never_negative(node.right) and (
+                isinstance(node.op, ast.Mod) or self.is_never_negative(node.left)
+            )
+        if isinstance(node, ast.Call) and len(node.args) == 1:
+            name, _ = self.calls.resolve_callee(node.func)
+            if name in ("abs", "len", "numpy.abs", "numpy.absolute"):
+                return True
+            is_conversion = name.rsplit(".", 1)[-1] in ("int", "int32", "int64")
+            return is_conversion and self.is_never_negative(node.args[0])
+        return False
+
+    def _note_missing_assumptions(self, node: ast.BinOp) -> None:
+        """Records a power of integers that would be an integer if a symbol of the program was known to be positive."""
+        exponent = self.infer(node.right)
+        if exponent.kind != "symbolic" or self.dtype_of(self.infer(node.left)) not in dtypes.INTEGER_TYPES:
+            return
+        context, value = self.context, symbolic.pystr_to_symbolic(exponent.value)
+        names = {name for name in symbolic.symlist(value) if name not in context.active_symbols}
+        unknown = {name for name in names if context.is_nonnegative(symbolic.symbol(name), 1) is None}
+        if not unknown or any(name in context.containers or name in context.deferred_symbols for name in unknown):
+            return
+        positive = symbolic.replace_symbols(value, {name: symbolic.symbol(name, positive=True) for name in unknown})
+        if context.is_nonnegative(positive, 1) is not True:
+            return
+        location = context.filename, getattr(node, "lineno", 0), context.describe_expression(node)
+        if location not in context.powers_without_assumptions:
+            context.powers_without_assumptions[location] = min(unknown)
+
+    def require_integer(self, node: ast.expr, purpose: str) -> None:
+        """
+        Checks a value that must be an integer, which can also be a tuple or list of values.
+
+        :param purpose: What the value is used for, such as "an index".
+        :raises DaceUsageError: If the value is a floating-point number.
+        """
+        try:
+            inferred = self.infer(node)
+        except UnsupportedFeatureError:
+            return
+        if inferred.kind == "static":
+            for element in inferred.value.elements:
+                if isinstance(element, ast.expr):
+                    self.require_integer(element, purpose)
+            return
+        if inferred.is_data:
+            dtype = inferred.descriptor.dtype if isinstance(inferred.descriptor, data.Scalar) else None
+            is_floating = dtype in dtypes.FLOAT_TYPES
+        else:
+            # Sizes such as ``N / 2`` are integers by convention
+            dtype, is_floating = dtypes.float64, self.context.has_floating_power(inferred.value)
+        if is_floating:
+            raise DaceUsageError(
+                None,
+                node,
+                f'Expected an integer as {purpose}, but "{self.context.describe_expression(node)}" has type '
+                f"{dtype.to_string()}.\nIf it is an integer, convert it (int(...), dace.int64(...), np.int64(...)) or "
+                "assign it to an integer variable (m: dace.int64 = ...).",
+            )
 
     def is_integer_power(self, node: ast.expr) -> bool:
         """Whether an expression is a power of integers that may be an integer: the exponent is not a negative literal."""
