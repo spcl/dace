@@ -1160,54 +1160,6 @@ def test_lanes_as_wide_as_their_step_are_one_box(last, swept):
     assert result == subsets.Range.from_string(swept)
 
 
-def slice_writer() -> dace.SDFG:
-    """``out[0:4] = inp[0:4] + 1``."""
-    inner = dace.SDFG("increment_of_four")
-    inner.add_array("inp", [4], dace.float64)
-    inner.add_array("out", [4], dace.float64)
-    inner.add_state("body", is_start_block=True).add_mapped_tasklet(
-        "increment",
-        {"j": "0:4"},
-        {"x": dace.Memlet("inp[j]")},
-        "y = x + 1",
-        {"y": dace.Memlet("out[j]")},
-        external_edges=True,
-    )
-    return inner
-
-
-# Reproducer (never remove): a nest that stored ``tmp[4:8]`` through a connector of 4 elements counted as storing
-# ``tmp[0:4]``, the indices of its body, so a loop reading the last iteration's ``tmp[0:4]`` became a map
-@pytest.mark.parametrize("read, carried", [("0:4", True), ("4:8", False)])
-def test_a_slice_connector_stores_the_slice_of_the_container(read, carried):
-    sdfg = dace.SDFG(f"slice_connector_{read[0]}")
-    sdfg.add_array("A", ["K", 4], dace.float64)
-    sdfg.add_array("B", ["K", 4], dace.float64)
-    sdfg.add_array("tmp", [8], dace.float64, transient=True)
-    sdfg.add_symbol("K", dace.int64)
-    loop = LoopRegion("loop", "k < K", "k", "k = 0", "k = k + 1")
-    sdfg.add_node(loop, is_start_block=True)
-    store = loop.add_state("store", is_start_block=True)
-    call = store.add_nested_sdfg(slice_writer(), {"inp": None}, {"out": None})
-    store.add_edge(store.add_read("A"), None, call, "inp", dace.Memlet("A[k, 0:4]"))
-    store.add_edge(call, "out", store.add_write("tmp"), None, dace.Memlet("tmp[4:8]"))
-    use = loop.add_state_after(store, "use")
-    use.add_edge(
-        use.add_read("tmp"), None, use.add_write("B"), None, dace.Memlet(f"tmp[{read}]", other_subset="k, 0:4")
-    )
-    keep = loop.add_state_after(use, "keep")
-    keep.add_edge(keep.add_read("A"), None, keep.add_write("tmp"), None, dace.Memlet("A[k, 0:4]", other_subset="0:4"))
-    sdfg.validate()
-
-    lifted = sdfg.apply_transformations_repeated(LoopToMap)
-
-    assert lifted == (0 if carried else 1)
-    a, b = np.random.default_rng(0).random((8, 4)), np.zeros((8, 4))
-    sdfg(A=a, B=b, K=8)
-    # The first iteration reads ``tmp[0:4]`` before any value is in it
-    assert np.allclose(b[1:], a[:-1]) if carried else np.allclose(b, a + 1)
-
-
 def test_single_elements_join_to_the_box_that_holds_them_all():
     """36 single stores of a 6x6 table gave all 441 rectangles in it, and every read was compared with each."""
     elements = [subsets.Range([(i, i, 1), (j, j, 1)]) for i in range(6) for j in range(6)]

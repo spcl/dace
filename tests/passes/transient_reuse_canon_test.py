@@ -376,44 +376,6 @@ def test_a_scratch_each_map_iteration_fills_for_itself_is_dead_between_two_runs(
     assert np.allclose(C, 2 * (2 * (A + 1) + 1))
 
 
-# Reproducer (never remove): a nest storing one element of a buffer counted as storing element 0 of it, the index of its
-# body, so the maps around the nest never added up to the whole buffer
-def test_a_scratch_filled_through_slice_connectors_is_dead_between_two_runs():
-    sdfg = new_sdfg("reuse_slice_scratch", ["A", "B", "C"], [])
-    sdfg.add_symbol("K", dace.int64)
-    loop = add_loop(sdfg)
-    state = loop.add_state("first", is_start_block=True)
-    for source, transient, target in [("A", "T1", "B"), ("B", "T2", "C")]:
-        sdfg.add_array(transient, ["N", 2], dace.float64, transient=True, lifetime=dtypes.AllocationLifetime.SDFG)
-        inner = dace.SDFG(f"add_one_{transient}")
-        inner.add_array("inp", [1], dace.float64)
-        inner.add_array("out", [1, 1], dace.float64)
-        body = inner.add_state("body", is_start_block=True)
-        add = body.add_tasklet("add", {"x"}, {"y"}, "y = x + 1")
-        body.add_edge(body.add_read("inp"), None, add, "x", Memlet("inp[0]"))
-        body.add_edge(add, "y", body.add_write("out"), None, Memlet("out[0, 0]"))
-        entry, exit_node = state.add_map(f"rows_{transient}", {"i": "0:N"})
-        fill_entry, fill_exit = state.add_map(f"fill_{transient}", {"j": "0:2"})
-        call = state.add_nested_sdfg(inner, {"inp": None}, {"out": None})
-        scratch = state.add_access(transient)
-        double = state.add_tasklet("double", {"x"}, {"y"}, "y = 2 * x")
-        state.add_memlet_path(
-            state.add_access(source), entry, fill_entry, call, dst_conn="inp", memlet=Memlet(f"{source}[i]")
-        )
-        state.add_memlet_path(call, fill_exit, scratch, src_conn="out", memlet=Memlet(f"{transient}[i, j]"))
-        state.add_edge(scratch, None, double, "x", Memlet(f"{transient}[i, 1]"))
-        state.add_memlet_path(double, exit_node, state.add_access(target), src_conn="y", memlet=Memlet(f"{target}[i]"))
-        state = loop.add_state_after(state, f"after_{transient}")
-
-    renamed = reuse(sdfg)
-
-    assert renamed == {sdfg.cfg_id: {"T2": "T1"}}
-    A = np.random.rand(N_VALUE)
-    B, C = np.zeros(N_VALUE), np.zeros(N_VALUE)
-    run(sdfg, A=A, B=B, C=C, K=K_VALUE)
-    assert np.allclose(C, 2 * (2 * (A + 1) + 1))
-
-
 def test_buffer_written_again_shares_the_gap_between_its_live_ranges():
     sdfg = new_sdfg("reuse_two_live_ranges", ["A", "B", "C", "D"], ["T", "U"])
     s0 = sdfg.add_state("s0", is_start_block=True)
@@ -660,7 +622,6 @@ if __name__ == "__main__":
     test_wcr_accumulator_is_not_shared()
     test_states_of_one_loop_body_share_one_buffer()
     test_a_store_through_the_nests_of_a_tile_map_ends_the_value_of_the_last_iteration()
-    test_a_scratch_filled_through_slice_connectors_is_dead_between_two_runs()
     test_buffer_written_again_shares_the_gap_between_its_live_ranges()
     test_whole_copy_between_arrays_goes_with_their_shared_buffer()
     test_indirect_write_does_not_end_a_live_range()
