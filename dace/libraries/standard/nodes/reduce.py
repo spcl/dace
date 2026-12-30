@@ -1217,6 +1217,18 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
         # A host input cannot feed a device reduce: CUB DeviceReduce reads a device/pinned pointer
         if sdfg.arrays[input_edge.data.data].storage not in GPU_REDUCE_DEVICE_WRITABLE_STORAGE:
             return "the input of a GPU reduction must either reside in global GPU memory or pinned CPU memory"
+        # CUB takes a bare pointer and walks memory element by element, segment after segment
+        output_edge = node.output_edge(state)
+        walked = [input_edge]
+        if sdfg.arrays[output_edge.data.data].storage in GPU_REDUCE_DEVICE_WRITABLE_STORAGE:
+            walked.append(output_edge)
+        for edge in walked:
+            if not edge.data.subset.is_contiguous_subset(sdfg.arrays[edge.data.data]):
+                return f"CUB cannot step over the gaps of the slice of {edge.data.data}"
+        operand = sdfg.arrays[input_edge.data.data]
+        partial = node.axes is not None and len(node.axes) != input_dims
+        if partial and not ExpandReducePure.row_major(operand.shape, operand.strides):
+            return f"CUB reduces the last axes of a row-major array, which {input_edge.data.data} is not"
         return None
 
     @staticmethod
