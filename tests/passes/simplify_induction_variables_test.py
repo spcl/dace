@@ -834,6 +834,32 @@ def test_a_nested_sdfg_after_the_loop_reads_the_last_value():
     assert A[0] == 3
 
 
+# Reproducer (never remove): the last value of a loop was dropped if only the condition of a branch after the loop read
+# it, so the branch tested the value before the loop (SimplifyInductionVariables, loop_to_map_test, 1.2.1)
+def test_a_branch_after_the_loop_reads_the_last_value():
+    sdfg = dace.SDFG("last_value_in_a_branch")
+    sdfg.add_array("A", [1], dace.int64)
+    sdfg.add_symbol("last", dace.int64)
+    loop = LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(sdfg.add_state(is_start_block=True), loop, dace.InterstateEdge(assignments={"last": "0"}))
+    first, second = loop.add_state(is_start_block=True), loop.add_state()
+    loop.add_edge(first, second, dace.InterstateEdge(assignments={"last": "i"}))
+    branch = ConditionalBlock("reads_last")
+    sdfg.add_node(branch)
+    sdfg.add_edge(loop, branch, dace.InterstateEdge())
+    body = ControlFlowRegion("body", sdfg=sdfg)
+    branch.add_branch(CodeBlock("last > 2"), body)
+    store = body.add_state(is_start_block=True)
+    store.add_edge(store.add_tasklet("t", {}, {"o"}, "o = 1"), "o", store.add_write("A"), None, dace.Memlet("A[0]"))
+
+    SimplifyInductionVariables().apply_pass(sdfg, {})
+
+    A = np.zeros(1, np.int64)
+    sdfg(A=A)
+    assert A[0] == 1
+
+
 if __name__ == "__main__":
     test_folds_memlet_subset_and_removes_dead_assignment()
     test_no_action_when_no_derived_iv()
@@ -865,3 +891,4 @@ if __name__ == "__main__":
     test_a_closed_form_that_reads_an_array_is_not_folded()
     test_a_kernel_in_a_loop_over_rows_at_offsets_computes_the_same_values()
     test_a_nested_sdfg_after_the_loop_reads_the_last_value()
+    test_a_branch_after_the_loop_reads_the_last_value()
