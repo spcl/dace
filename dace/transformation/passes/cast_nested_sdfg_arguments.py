@@ -96,7 +96,8 @@ class CastNestedSDFGArguments(ppl.Pass):
         state: SDFGState, nsdfg: nodes.NestedSDFG, edge, conn: str, transients: dict[str, str]
     ) -> str | None:
         """The transient in the connector's dtype that ``edge`` must pass through, or None if it needs no cast."""
-        if edge.data.is_empty() or edge.data.wcr is not None:
+        # A token edge has no connector: it carries no argument
+        if conn is None or edge.data.is_empty() or edge.data.wcr is not None:
             return None
         sdfg = state.sdfg
         outer, inner = sdfg.arrays[edge.data.data], nsdfg.sdfg.arrays[conn]

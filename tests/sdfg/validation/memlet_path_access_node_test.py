@@ -66,11 +66,10 @@ def test_an_empty_memlet_between_two_tasklets_carries_no_connector():
     state.add_edge(tmp, None, consumer, "inp", dace.Memlet("tmp[0]"))
     state.add_edge(consumer, "out", state.add_write("B"), None, dace.Memlet("B[0]"))
     after = state.add_tasklet("after", {}, {}, "")
-    state.add_edge(consumer, None, after, None, dace.Memlet())
+    state.add_dependency(consumer, after)
     sdfg.validate()
 
     after.add_in_connector("inp")
-    state.remove_edge(state.in_edges(after)[0])
     state.add_edge(consumer, None, after, "inp", dace.Memlet())
     with pytest.raises(dace.sdfg.InvalidSDFGEdgeError, match="names a connector"):
         sdfg.validate()

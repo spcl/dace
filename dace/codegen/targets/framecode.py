@@ -796,6 +796,8 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 top_lifetime = dtypes.AllocationLifetime.Region(levels_up=-1)
             if not top_transient:
                 continue
+            if isinstance(desc, data.NonMaterial):
+                continue
             if name in sdfg.constants_prop:
                 # Constants do not need to be allocated
                 continue

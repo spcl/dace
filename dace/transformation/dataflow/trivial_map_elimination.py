@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes that implement the trivial-map-elimination transformation."""
 
 import dace
@@ -113,7 +113,11 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
 
         # Remove map
         graph.remove_nodes_from([map_entry, map_exit])
+        scope = graph.scope_dict()
         for src, dst in [(i, h) for i in inputs for h in heads] + [(t, o) for t in tails for o in outputs]:
             # Also skips a repeated pair: an input feeding several connectors appears once per edge
             if not graph.edges_between(src, dst):
-                graph.add_edge(src, None, dst, None, Memlet())
+                if isinstance(src, nodes.CodeNode) and isinstance(dst, nodes.CodeNode) and scope[src] == scope[dst]:
+                    graph.add_dependency(src, dst)
+                else:
+                    graph.add_edge(src, None, dst, None, Memlet())

@@ -48,9 +48,15 @@ def test_allocated_kinds_are_exactly_the_ones_with_strides():
     """
     assert dt.DistributedDescriptor.strides.fget(None) == []
     assert dt.DistributedDescriptor.total_size.fget(None) == 0
+    assert dt.NonMaterial.strides.fget(None) == []
+    assert dt.NonMaterial.total_size.fget(None) == 0
 
     allocated = (dt.Array, dt.Scalar, dt.Stream, dt.Structure)
     for cls in {c for c in vars(dt).values() if inspect.isclass(c) and issubclass(c, dt.Data)}:
+        if issubclass(cls, dt.NonMaterial):
+            assert cls.strides is dt.NonMaterial.strides, f"{cls.__name__} overrides the strides stub"
+            assert cls.total_size is dt.NonMaterial.total_size, f"{cls.__name__} overrides total_size"
+            continue
         if issubclass(cls, dt.DistributedDescriptor):
             assert cls.strides is dt.DistributedDescriptor.strides, f"{cls.__name__} overrides the strides stub"
             assert cls.total_size is dt.DistributedDescriptor.total_size, f"{cls.__name__} overrides total_size"
