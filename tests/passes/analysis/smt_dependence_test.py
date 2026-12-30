@@ -282,6 +282,18 @@ def test_a_verdict_does_not_depend_on_the_queries_asked_before():
     assert len(set(seen)) == 1, seen
 
 
+def test_the_encoding_of_a_sum_does_not_depend_on_the_queries_asked_before():
+    """z3 sorts the terms of a summand by their numbers, which follow the order in which they were first made."""
+    k = sp.Symbol("k", integer=True)
+    reads = [symbolic.Subscript(sp.Symbol(name), k) for name in ("a", "b", "c")]
+    encoded = []
+    for order in (reads, reads[::-1]):
+        earlier = [smt_dependence._sympy_to_z3(read, {}, {}) for read in order]
+        encoded.append(smt_dependence.sum_term(sp.Sum(sum(reads), (k, 0, N)), {}, {}).sexpr())
+        del earlier
+    assert encoded[0] == encoded[1]
+
+
 SIGNS = [(7, 2), (-7, 2), (7, -2), (-7, -2), (6, 3), (-6, 3)]
 A, B = sp.Symbol("a", integer=True), sp.Symbol("b", integer=True)
 EXACT = {
@@ -464,6 +476,7 @@ if __name__ == "__main__":
     test_one_name_read_at_two_ranks_is_refused()
     test_a_starved_solver_budget_abstains_on_every_call()
     test_a_verdict_does_not_depend_on_the_queries_asked_before()
+    test_the_encoding_of_a_sum_does_not_depend_on_the_queries_asked_before()
     with pytest.MonkeyPatch.context() as monkeypatch:
         test_the_solver_budget_is_resource_units_not_wall_clock(monkeypatch)
     for name in sorted(EXACT):

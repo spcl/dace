@@ -474,6 +474,19 @@ def test_multistate_inline_outer_dependencies():
     assert np.allclose(B, expected_b)
 
 
+def test_an_inlined_region_joins_its_last_blocks_in_their_order():
+    """In memory order, the edges into the end state differed between equal runs."""
+    sdfg = dace.SDFG("region_with_many_ends")
+    region = ControlFlowRegion("region", sdfg=sdfg)
+    sdfg.add_node(region, is_start_block=True)
+    start = region.add_state("start", is_start_block=True)
+    ends = [region.add_state(f"end_{index}") for index in range(12)]
+    for index, end in enumerate(ends):
+        region.add_edge(start, end, dace.InterstateEdge(condition=f"N == {index}"))
+    _, joined = region.inline()
+    assert [edge.src for edge in sdfg.in_edges(joined)] == ends
+
+
 def test_multistate_inline_concurrent_subgraphs():
 
     @dace.program
@@ -2461,6 +2474,7 @@ if __name__ == "__main__":
     test_inlining_an_empty_body_removes_a_map_that_writes_nothing()
     test_multistate_inline()
     test_multistate_inline_outer_dependencies()
+    test_an_inlined_region_joins_its_last_blocks_in_their_order()
     test_multistate_inline_concurrent_subgraphs()
     test_multistate_inline_samename()
     test_multistate_inline_nested_control_flow_blocks()

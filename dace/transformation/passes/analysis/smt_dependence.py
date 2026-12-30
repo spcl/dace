@@ -302,8 +302,12 @@ def sum_term(expr: sp.Sum, sym_cache: dict[str, Any], arr_cache: dict[str, Any])
     lo, hi = (_sympy_to_z3(end, sym_cache, arr_cache) for end in (low, high))
     if any(term is None or not z.is_int(_z3_int(term)) for term in (summand, lo, hi)):
         return None
-    # One spelling per summand, whatever order its terms were written in
-    body = z.Lambda([bound], z.simplify(_z3_int(summand), som=True, sort_sums=True))
+    # One spelling per summand, whatever order its terms were written in. Z3 sorts them by the numbers of the terms,
+    # which depend on the queries before
+    summand = z.simplify(_z3_int(summand), som=True, sort_sums=True)
+    if z.is_add(summand):
+        summand = z.Sum(sorted(summand.children(), key=lambda term: term.sexpr()))
+    body = z.Lambda([bound], summand)
     total = z.Function("sum", z.ArraySort(z.IntSort(), z.IntSort()), z.IntSort(), z.IntSort(), z.IntSort())
     return total(body, _z3_int(lo), _z3_int(hi))
 

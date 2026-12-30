@@ -1660,7 +1660,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         resolved_sets: list[set[str]] = []
         repeated: list[set[str]] = []
         for scope_node in [first_map_entry, first_map_exit, second_map_entry, second_map_exit]:
-            access_set: set[nodes.AccessNode] = self.get_access_set(scope_node, state)
+            access_set = self.get_access_set(scope_node, state)
             access_sets.append({node.data: node for node in access_set})
             resolved_names: list[str] = []
             for node in access_set:
@@ -2158,8 +2158,9 @@ class MapFusionVertical(transformation.SingleStateTransformation):
         self,
         scope_node: nodes.MapEntry | nodes.MapExit,
         state: SDFGState,
-    ) -> set[nodes.AccessNode]:
-        """AccessNodes connected to ``scope_node`` through non-empty data edges (views included)."""
+    ) -> OrderedSet[nodes.AccessNode]:
+        """AccessNodes connected to ``scope_node`` through non-empty data edges (views included), in edge order: a
+        caller keeps the last node of each container."""
         if isinstance(scope_node, nodes.MapEntry):
             get_edges = lambda node: state.in_edges(node)  # noqa: E731 [lambda-assignment]
             other_node = lambda e: e.src  # noqa: E731 [lambda-assignment]
@@ -2167,13 +2168,11 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             get_edges = lambda node: state.out_edges(node)  # noqa: E731 [lambda-assignment]
             other_node = lambda e: e.dst  # noqa: E731 [lambda-assignment]
         # Ordering edges are not data accesses and would otherwise report undescribable subsets.
-        access_set: set[nodes.AccessNode] = {
+        return OrderedSet(
             node
             for node, edge in ((other_node(e), e) for e in get_edges(scope_node))
             if isinstance(node, nodes.AccessNode) and not edge.data.is_empty()
-        }
-
-        return access_set
+        )
 
     def find_subsets(
         self,
