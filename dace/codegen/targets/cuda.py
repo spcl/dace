@@ -31,7 +31,11 @@ from dace.codegen.targets.cpp import (
 )
 from dace.config import Config
 from dace.frontend import operations
-from dace.libraries.standard.nodes.compute_persistent_kernel_range import persistent_blocks_name, sizing_code
+from dace.libraries.standard.nodes.compute_persistent_kernel_range import (
+    is_sizing_code,
+    persistent_blocks_name,
+    sizing_code,
+)
 from dace.libraries.standard.nodes.sync import SyncScope, sync_code
 from dace.properties import CodeBlock
 from dace.sdfg import (
@@ -138,6 +142,16 @@ def mark_device_queues(sdfg: SDFG) -> None:
             if popped:
                 for alias in aliases:
                     alias._use_gpu_queue = True
+
+
+def array_view_node(sdfg: SDFG, stream: str) -> tuple[SDFGState, nodes.AccessNode] | None:
+    """A node, and its state, that makes ``stream`` a view of an array. The first node of the stream need not be one: it
+    may empty the stream."""
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            if node.data == stream and is_array_stream_view(sdfg, state, node):
+                return state, node
+    return None
 
 
 def runs_once_in_every_call(state: SDFGState) -> bool:
@@ -425,15 +439,15 @@ class CUDACodeGen(TargetCodeGenerator):
                 f"uint8_t {_DYNAMIC_SHARED_MEMORY_SYMBOL}[];\n"
             )
         # The host sizes a persistent kernel by the shared memory of its blocks
-        sizing = {}
-        for node, state in sdfg.all_nodes_recursive():
-            if isinstance(node, nodes.Tasklet) and node.language == dtypes.Language.CPP:
-                sizing[node.code.as_string] = (node, state)
         for _, _, kernel in gpu_helpers.gpu_kernels(sdfg):
             dynamic_bytes = getattr(kernel, "_cuda_dynamic_shared_memory", 0)
             if kernel.map.schedule != dtypes.ScheduleType.GPU_Persistent or dynamic_bytes == 0:
                 continue
-            tasklet, state = sizing[sizing_code(kernel.map.label)]
+            tasklet, state = next(
+                (node, state)
+                for node, state in sdfg.all_nodes_recursive()
+                if isinstance(node, nodes.Tasklet) and is_sizing_code(node.code.as_string, kernel.map.label)
+            )
             known = state.symbols_defined_at(tasklet).keys() | state.sdfg.constants.keys()
             unknown = sorted({str(s) for s in symbolic.symlist(dynamic_bytes)} - known)
             if unknown:
@@ -1052,7 +1066,10 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
             ctypedef = "dace::GPUStream<{type}, {is_pow2}>".format(**fmtargs)
             self._dispatcher.defined_vars.add(allocname, DefinedType.Stream, dtypes.opaque(ctypedef))
 
-            if is_array_stream_view(sdfg, dfg, node):
+            view = array_view_node(sdfg, node.data)
+            if view is not None:
+                dfg, node = view
+                cfg, state_id = dfg.parent_graph, dfg.block_id
                 edges = dfg.out_edges(node)
                 if len(edges) > 1:
                     raise NotImplementedError("Cannot handle streams writing to multiple arrays.")
@@ -1166,7 +1183,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
     ) -> None:
         dataname = self.ptr(node.data, nodedesc, sdfg)
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
-            if is_array_stream_view(sdfg, dfg, node):
+            if array_view_node(sdfg, node.data) is not None:
                 callsite_stream.write(f"dace::FreeGPUArrayStreamView({dataname});", cfg, state_id, node)
             else:
                 callsite_stream.write(f"dace::FreeGPUStream({dataname});", cfg, state_id, node)

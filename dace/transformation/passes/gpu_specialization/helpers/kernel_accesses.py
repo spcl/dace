@@ -1,7 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """What the parts of a GPU kernel read and write in memory that threads have in common, and which threads do so."""
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import Any
@@ -131,6 +132,19 @@ class Fact:
     sources: tuple
     limit: Level = Level.GRID
     changes: bool = False
+    #: Whether ``target`` gets its value once in an iteration of the kernel, whatever happens to ``sources`` later
+    once: bool = False
+
+
+def spread(facts: Iterable[Fact]) -> OrderedSet:
+    """What changes, or takes its value from what changes."""
+    facts = list(facts)
+    changing = OrderedSet(fact.target for fact in facts if fact.changes)
+    before = None
+    while before != len(changing):
+        before = len(changing)
+        changing |= OrderedSet(fact.target for fact in facts if any(source in changing for source in fact.sources))
+    return changing
 
 
 class KernelAccesses:
@@ -150,8 +164,12 @@ class KernelAccesses:
         #: The innermost thread-block and warp map around each scope
         self.maps: dict[tuple[SDFGState, nodes.EntryNode | None], dict[dtypes.ScheduleType, nodes.MapEntry]] = {}
         self.known: dict[Any, OrderedSet] = {}
+        #: Whether the code that the constructor looks at may run several times in an iteration of the kernel
+        self.repeats = False
         self.learn_map(state, kernel, (), {})
         self.levels, self.changing = self.solve()
+        #: The names with several values in one iteration of the kernel
+        self.varying = spread(fact for fact in self.facts if not fact.once)
 
     # Which threads agree on a value
 
@@ -176,22 +194,19 @@ class KernelAccesses:
         return min((self.levels.get(name, Level.GRID) for name in names), default=Level.GRID)
 
     def solve(self) -> tuple[dict[Any, Level], OrderedSet]:
-        changing = OrderedSet(fact.target for fact in self.facts if fact.changes)
         common = OrderedSet(s for fact in self.facts for s in (fact.target, *fact.sources) if self.is_common(s))
         levels = {fact.target: Level.GRID for fact in self.facts}
         for container in common:
             # All threads that read one element of it get the same value, but each pops its own from a queue
             levels[container] = Level.THREAD if self.is_queue(container) else self.reach(container)
         before = None
-        while before != (levels, len(changing)):
-            before = (dict(levels), len(changing))
+        while before != levels:
+            before = dict(levels)
             for fact in self.facts:
                 if fact.target not in common:
                     sources = [levels.get(source, Level.GRID) for source in fact.sources]
                     levels[fact.target] = min([levels[fact.target], fact.limit, *sources])
-                if any(source in changing for source in fact.sources):
-                    changing.add(fact.target)
-        return levels, changing | common
+        return levels, spread(self.facts) | common
 
     def learn_scope(self, state: SDFGState, scope: nodes.EntryNode | None, controls: tuple, maps: dict) -> None:
         self.maps[(state, scope)] = maps
@@ -202,7 +217,7 @@ class KernelAccesses:
                 for symbol, value in node.symbol_mapping.items():
                     # A mapping may hold strings, in which ``symlist`` finds no symbols
                     sources = self.names(state.sdfg, symbolic.symlist(symbolic.pystr_to_symbolic(value)), state)
-                    self.facts.append(Fact((node.sdfg, symbol), sources))
+                    self.facts.append(Fact((node.sdfg, symbol), sources, once=not self.repeats))
                     if (state.sdfg, str(value)) in self.axes:
                         self.axes[(node.sdfg, symbol)] = self.axes[(state.sdfg, str(value))]
                 self.learn_region(node.sdfg, controls, maps)
@@ -234,17 +249,17 @@ class KernelAccesses:
             inputs.add((state.sdfg, edge.dst_conn))
             source = self.names(state.sdfg, used_names(edge), state)
             self.facts.append(Fact((state.sdfg, edge.dst_conn), source, changes=True))
-        parameters = ()
+        parameters, repeats = (), True
         if isinstance(entry, nodes.MapEntry):
             schedule = entry.map.schedule
             ranges = tuple(inputs) + self.names(state.sdfg, entry.map.range.free_symbols, state)
             limit = PARAMETER_LEVELS.get(schedule, Level.GRID)
             is_kernel = not self.maps
             spreads = schedule in (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_Warp)
+            repeats = not (is_kernel or spreads)
             for dim, parameter in enumerate(entry.map.params):
                 parameters += ((state.sdfg, parameter),)
-                changes = not (is_kernel or spreads)
-                self.facts.append(Fact((state.sdfg, parameter), ranges, limit, changes))
+                self.facts.append(Fact((state.sdfg, parameter), ranges, limit, changes=repeats))
                 if spreads:
                     self.axes[(state.sdfg, parameter)] = (schedule, dim)
             if spreads:
@@ -252,9 +267,26 @@ class KernelAccesses:
                 maps = maps | {schedule: None if schedule in maps else entry}
             if is_kernel:
                 parameters = ()  # Every thread of the grid runs its body
-        self.learn_scope(state, entry, controls + parameters, maps)
+        with self.repeated(repeats):
+            self.learn_scope(state, entry, controls + parameters, maps)
+
+    @contextmanager
+    def repeated(self, repeats: bool) -> Iterator[None]:
+        before = self.repeats
+        self.repeats = before or repeats
+        yield
+        self.repeats = before
 
     def learn_region(self, region: AbstractControlFlowRegion, controls: tuple, maps: dict) -> None:
+        with self.repeated(isinstance(region, LoopRegion) or region.has_cycles()):
+            self.learn_blocks(region, controls, maps)
+
+    def is_assigned_once(self, sdfg: SDFG, symbol: str) -> bool:
+        assignments = sum(symbol in edge.data.assignments for edge in sdfg.all_interstate_edges())
+        passed = sdfg.parent_nsdfg_node is not None and symbol in sdfg.parent_nsdfg_node.symbol_mapping
+        return not self.repeats and assignments == 1 and not passed
+
+    def learn_blocks(self, region: AbstractControlFlowRegion, controls: tuple, maps: dict) -> None:
         sdfg = region.sdfg
         if not isinstance(region, ConditionalBlock):
             for edge in region.edges():
@@ -262,7 +294,8 @@ class KernelAccesses:
             for edge in region.edges():
                 for symbol, value in edge.data.assignments.items():
                     sources = self.names(sdfg, symbolic.free_symbols_and_functions(value) | symbolic.arrays(value))
-                    self.facts.append(Fact((sdfg, symbol), sources + controls, changes=True))
+                    once = self.is_assigned_once(sdfg, symbol)
+                    self.facts.append(Fact((sdfg, symbol), sources + controls, changes=True, once=once))
         for block in region.nodes():
             if isinstance(block, SDFGState):
                 self.learn_scope(block, None, controls, maps)

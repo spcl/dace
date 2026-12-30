@@ -283,7 +283,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     nested = LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
     # Persistent kernels get their occupancy-sized grid and grid-stride loops
     persistent = LowerPersistentGPUMaps().apply_pass(sdfg, {})
-    if nested or persistent:
+    if nested is not None or persistent is not None:
         sdfg.expand_library_nodes()  # The nodes that size persistent kernels
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)

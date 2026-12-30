@@ -489,11 +489,8 @@ def nest_state_subgraph(
     # Reconnect memlets to nested SDFG
     reconnected_in = set()
     reconnected_out = set()
-    empty_input = None
-    empty_output = None
     for edge in inputs:
         if edge.data.data is None:
-            empty_input = edge
             continue
 
         name = input_names[edge]
@@ -505,7 +502,6 @@ def nest_state_subgraph(
 
     for edge in outputs:
         if edge.data.data is None:
-            empty_output = edge
             continue
 
         name = output_names[edge]
@@ -530,11 +526,13 @@ def nest_state_subgraph(
             state.add_nedge(node, exit, Memlet())
         state.add_edge(nested_sdfg, name, node, None, Memlet(data=name, wcr=wcr))
 
-    # Graph was not reconnected, but needs to be
-    if state.in_degree(nested_sdfg) == 0 and empty_input is not None:
-        state.add_edge(empty_input.src, empty_input.src_conn, nested_sdfg, None, empty_input.data)
-    if state.out_degree(nested_sdfg) == 0 and empty_output is not None:
-        state.add_edge(nested_sdfg, None, empty_output.dst, empty_output.dst_conn, empty_output.data)
+    # Edges without data order the subgraph, unless one with data does so already
+    for edge in inputs:
+        if edge.data.data is None and not state.edges_between(edge.src, nested_sdfg):
+            state.add_edge(edge.src, edge.src_conn, nested_sdfg, None, edge.data)
+    for edge in outputs:
+        if edge.data.data is None and not state.edges_between(nested_sdfg, edge.dst):
+            state.add_edge(nested_sdfg, None, edge.dst, edge.dst_conn, edge.data)
 
     # Remove subgraph nodes from graph
     state.remove_nodes_from(subgraph.nodes())

@@ -46,7 +46,8 @@ def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bo
     storages = {state.sdfg.arrays[name].storage for name in written}
     if dtypes.StorageType.Register in storages:
         return False  # Every thread needs the value
-    if any(tasklet.environments & TASKLET_EFFECTS.keys() for tasklet in tasklets_of(component)):
+    inside = StateSubgraphView(state, list(component)).all_nodes_recursive()
+    if any(isinstance(node, nodes.Tasklet) and node.environments & TASKLET_EFFECTS.keys() for node, _ in inside):
         return False  # The threads of a block run it together
     if dtypes.StorageType.GPU_Shared in storages:
         run_in_one_thread(state, component, one_block=False)
@@ -55,11 +56,6 @@ def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bo
     else:
         return False
     return True
-
-
-def tasklets_of(component: OrderedSet) -> list[nodes.Tasklet]:
-    nested = [n for node in component if isinstance(node, nodes.NestedSDFG) for n, _ in node.sdfg.all_nodes_recursive()]
-    return [node for node in (*component, *nested) if isinstance(node, nodes.Tasklet)]
 
 
 def reset_streams(state: SDFGState) -> int:
@@ -108,16 +104,15 @@ class RunSerialWorkOnce(ppl.Pass):
             if kernel.map.schedule != dtypes.ScheduleType.GPU_Persistent or kernel.map.gpu_grid_strided:
                 continue  # The kernel of a grid-strided map runs only that map
             # The maps of one iteration that this pass adds do not tell how many threads the block has
-            sized = has_map(state.scope_subgraph(kernel), (dtypes.ScheduleType.GPU_ThreadBlock,))
-            block_size = gpu_helpers.kernel_dimensions(kernel, state.scope_subgraph(kernel)).block_size
+            dimensions = gpu_helpers.kernel_dimensions(kernel, state.scope_subgraph(kernel))
             found = 0
             for call in [node for node in state.scope_children()[kernel] if isinstance(node, nodes.NestedSDFG)]:
                 if BLOCK not in call.sdfg.symbols:
                     call.sdfg.add_symbol(BLOCK, dtypes.int64)
                 call.symbol_mapping[BLOCK] = symbolic.pystr_to_symbolic(kernel.map.params[0])
                 found += self.run_once(call.sdfg)
-            if found and not sized and kernel.map.gpu_block_size is None:
-                kernel.map.gpu_block_size = block_size
+            if found and not dimensions.has_tbmap and kernel.map.gpu_block_size is None:
+                kernel.map.gpu_block_size = dimensions.block_size
             changed += found
         return changed or None
 

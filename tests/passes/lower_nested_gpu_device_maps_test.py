@@ -671,6 +671,24 @@ def two_reductions(body: dace.SDFG) -> None:
     device_map(body.add_state_after(first), "j", 16, "B[i, j]", "S[i]", code="b = a", wcr="lambda x, y: max(x, y)")
 
 
+def other_parameters(body: dace.SDFG) -> None:
+    """Each of the maps would run once per iteration of the other."""
+    first = body.add_state(is_start_block=True)
+    device_map(first, "j", 16, "A[i, j]", "S[i]", code="b = a", wcr="lambda x, y: x + y")
+    device_map(body.add_state_after(first), "k", 8, "A[i, k]", "B[i, k]")
+
+
+def loop_variable_after_the_loop(body: dace.SDFG) -> None:
+    """The value of the loop variable leaves the kernel of the loop, which is not split again."""
+    loop = LoopRegion("loop", "k < 4", "k", "k = 0", "k = k + 1")
+    body.add_node(loop, is_start_block=True)
+    body.add_symbol("k", dace.int64)
+    device_map(loop.add_state(is_start_block=True), "j", 4, None, "A[i, 4 * k + j]", code="b = 1")
+    after = body.add_state("after")
+    body.add_edge(loop, after, dace.InterstateEdge())
+    after.add_edge(after.add_tasklet("last", {}, {"o"}, "o = k"), "o", after.add_write("S"), None, dace.Memlet("S[i]"))
+
+
 #: The parameters of the kernels that remain. One that cannot be split stays whole, with its map nested.
 DEPENDENT = {
     read_beside: [["i", "j"]],  # A copy of the first elements comes before it
@@ -678,6 +696,8 @@ DEPENDENT = {
     view_of_the_same: [["i", "j"], ["i", "j"]],
     loop_around: [["i"]],
     two_reductions: [["i", "j"], ["i", "j"]],
+    other_parameters: [["i", "j"], ["i", "k"]],
+    loop_variable_after_the_loop: [["i"], ["i"]],
 }
 
 
@@ -693,6 +713,56 @@ def test_maps_that_depend_on_other_iterations_do_not_share_a_kernel(build):
     if build is read_beside:
         first = [desc for owner in sdfg.all_sdfgs_recursive() for name, desc in owner.arrays.items() if name == "first"]
         assert first and all(list(desc.shape) == [8] and desc.storage == GPU_GLOBAL for desc in first)
+
+
+def read_offset(body: dace.SDFG, through_scalar: bool) -> None:
+    """An offset that every iteration of the kernel reads once, for all iterations of the map."""
+    load, source = body.add_state(is_start_block=True), "S[i]"
+    body.add_symbol("start", dace.int64)
+    if through_scalar:
+        body.add_scalar("v", dace.float64, storage=dace.StorageType.Register, transient=True)
+        load.add_nedge(load.add_read("S"), load.add_write("v"), dace.Memlet("S[i] -> [0]"))
+        source = "v"
+    use = body.add_state("use")
+    body.add_edge(load, use, dace.InterstateEdge(assignments={"start": source}))
+    device_map(use, "j", 4, None, "A[i, start + j]", code="b = 1")
+
+
+# Reproducer (never remove): a symbol that is set once was taken to change, and the split that followed cannot follow the
+# symbol (#2259 review 6, 3 and 4)
+@pytest.mark.parametrize("through_scalar", (False, True))
+def test_a_map_with_an_offset_that_is_set_once_shares_the_kernel(through_scalar):
+    assert lower(kernel_around("offset", lambda body: read_offset(body, through_scalar))) == 1
+
+
+# Reproducer (never remove): fission gave a transient an element per iteration, and left the edge that reads it (#2259 review 6, 3)
+def test_a_kernel_whose_control_flow_reads_a_transient_is_not_split():
+    def build(body):
+        read_offset(body, through_scalar=True)
+        after = body.add_state_after(body.sink_nodes()[0])
+        after.add_edge(
+            after.add_tasklet("set", {}, {"o"}, "o = 1"), "o", after.add_write("B"), None, dace.Memlet("B[i, 0]")
+        )
+
+    with pytest.warns(UserWarning, match="cannot be split"):
+        assert LowerNestedGPUDeviceMaps().apply_pass(kernel_around("control", build), {}) is None
+
+
+# Reproducer (never remove): the arguments of a kernel that is split, but absorbs nothing, had no type (#2259 review 6, 6)
+def test_the_kernels_of_a_split_have_typed_arguments():
+    def build(body):
+        first = body.add_state(is_start_block=True)
+        set_one = first.add_tasklet("set", {}, {"o"}, "o = 1")
+        first.add_edge(set_one, "o", first.add_write("S"), None, dace.Memlet("S[i]"))
+        loop = LoopRegion("loop", "k < 2", "k", "k = 0", "k = k + 1")
+        body.add_node(loop)
+        body.add_edge(first, loop, dace.InterstateEdge())
+        device_map(loop.add_state(is_start_block=True), "j", 8, None, "A[i, j + k]", code="b = 10 * k + j")
+
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
+        with pytest.warns(UserWarning, match="cannot be split"):
+            code = "".join(obj.clean_code for obj in kernel_around("typed", build).generate_code())
+    assert "void&" not in code and "void &" not in code
 
 
 def test_a_loop_around_a_map_may_index_other_dimensions():
@@ -745,6 +815,10 @@ def test_a_kernel_in_a_host_map_absorbs_its_maps():
 if __name__ == "__main__":
     for build in DEPENDENT:
         test_maps_that_depend_on_other_iterations_do_not_share_a_kernel(build)
+    for scalar in (False, True):
+        test_a_map_with_an_offset_that_is_set_once_shares_the_kernel(scalar)
+    test_a_kernel_whose_control_flow_reads_a_transient_is_not_split()
+    test_the_kernels_of_a_split_have_typed_arguments()
     test_a_loop_around_a_map_may_index_other_dimensions()
     test_a_value_between_the_parts_of_a_split_kernel_is_in_device_memory()
     test_a_kernel_in_a_host_map_absorbs_its_maps()

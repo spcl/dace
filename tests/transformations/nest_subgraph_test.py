@@ -539,7 +539,27 @@ def test_a_view_passed_into_the_nest_becomes_a_container():
     assert np.all(A[2] == 3) and A.sum() == 24
 
 
+# Reproducer (never remove): the nest lost the edges that order it if it also had data on that side (#2259 review 6, 5)
+def test_the_nest_keeps_the_edges_that_order_it():
+    sdfg = dace.SDFG("ordered_nest")
+    for name in "AB":
+        sdfg.add_array(name, [1], dace.float64)
+    state = sdfg.add_state()
+    before, middle, after = (
+        state.add_tasklet(name, {}, {"o"} if name == "middle" else {}, code, side_effects=True)
+        for name, code in (("before", ""), ("middle", "o = 1"), ("after", ""))
+    )
+    middle.add_in_connector("i")
+    state.add_edge(state.add_read("A"), None, middle, "i", dace.Memlet("A[0]"))
+    state.add_edge(middle, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
+    state.add_nedge(before, middle, dace.Memlet())
+    state.add_nedge(middle, after, dace.Memlet())
+    nest = nest_state_subgraph(sdfg, state, StateSubgraphView(state, [middle]))
+    assert state.edges_between(before, nest) and state.edges_between(nest, after)
+
+
 if __name__ == "__main__":
+    test_the_nest_keeps_the_edges_that_order_it()
     test_a_view_passed_into_the_nest_becomes_a_container()
     test_nest_oneelementmap()
     test_internal_outarray()

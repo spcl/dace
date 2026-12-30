@@ -439,13 +439,15 @@ def test_persistent_fusion_rejects_return():
 # (#2259, the tests above with the new generator)
 def test_the_search_waits_for_its_counters_and_empties_its_queues():
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        code = "".join(c.clean_code for c in _bfs_in_persistent_kernels().generate_code() if c.language == "cu")
+        code = "".join(c.clean_code for c in _bfs_in_persistent_kernels().generate_code())
     update = code.index("reduce_atomic(count2")
     assert "this_grid().sync()" in code[update : code.index("= count2[0]", update)]
     queues = re.findall(r"auto &__stream = (\w+);", code)
     assert len(queues) == 2
     for queue in queues:
         assert re.search(rf"\b{queue}\.push\(", code)
+        # The queue lies in the array behind it, from which the next level of the search reads
+        assert re.search(rf"__dace_alloc_\w+\(frontier\d \+ 0, N, {queue}\);", code)
         # The host allocates the queue, so the kernel and its launcher take it as an argument
         assert len(re.findall(rf"void [^;{{]*\bdace::GPUStream<int, \w+> {queue}\b", code)) >= 3
 

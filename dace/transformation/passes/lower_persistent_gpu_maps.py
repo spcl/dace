@@ -9,7 +9,7 @@ from dace import dtypes, nodes, subsets, symbolic
 from dace.libraries.standard.nodes.compute_persistent_kernel_range import (
     RESIDENT_BLOCKS_CONNECTOR,
     ComputePersistentKernelRange,
-    sizing_code,
+    is_sizing_code,
 )
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, propagation
@@ -90,7 +90,7 @@ def is_sized(state: SDFGState, kernel: nodes.MapEntry) -> bool:
     """Whether the state right before ``state`` sizes ``kernel``, by a node or by what it expands to."""
     return any(
         (isinstance(node, ComputePersistentKernelRange) and node.kernel_handle == kernel.map.label)
-        or (isinstance(node, nodes.Tasklet) and node.code.as_string == sizing_code(kernel.map.label))
+        or (isinstance(node, nodes.Tasklet) and is_sizing_code(node.code.as_string, kernel.map.label))
         for edge in state.parent_graph.in_edges(state)
         if isinstance(edge.src, SDFGState)
         for node in edge.src.nodes()

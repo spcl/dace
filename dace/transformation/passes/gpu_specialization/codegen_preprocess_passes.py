@@ -59,9 +59,10 @@ def check_block_size(state: SDFGState, kernel: nodes.MapEntry) -> None:
         )
     if differ:
         warnings.warn(
-            f'Thread-block maps of different sizes in kernel "{kernel.map.label}": {dims.detected_block_sizes}. '
-            f"Over-approximating to block size {dims.block_size}. If this was not the intent, try tiling one of the "
-            "thread-block maps to match."
+            "Multiple thread-block maps with different sizes detected for "
+            f'kernel "{kernel.map.label}": {dims.detected_block_sizes}. '
+            f"Over-approximating to block size {dims.block_size}.\n"
+            "If this was not the intent, try tiling one of the thread-block maps to match."
         )
     validate_block_size_limits(kernel, dims.block_size)
 

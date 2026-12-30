@@ -8,7 +8,9 @@ import pytest
 
 import dace
 from dace.libraries.standard.nodes import ComputePersistentKernelRange
+from dace.libraries.standard.nodes.compute_persistent_kernel_range import sizing_code
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.properties import CodeBlock
 from dace.transformation.passes.lower_persistent_gpu_maps import LowerPersistentGPUMaps
 
 GPU_DEVICE = dace.dtypes.ScheduleType.GPU_Device
@@ -237,6 +239,18 @@ def test_a_persistent_kernel_with_shared_memory_of_a_symbolic_size_is_sized(impl
     assert re.search(r"resident_blocks = __dace_persistent_blocks_kernel\(__state, .*\bN\b.*\);", code)
 
 
+# Reproducer (never remove): a kernel with shared memory was sized again when it was lowered again (#2259 review 6, 7)
+def test_a_kernel_with_shared_memory_is_sized_once():
+    sdfg = fill_in_persistent_kernel("N")
+    lower(sdfg)
+    sdfg.expand_library_nodes()
+    (sizing,) = (
+        n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet) and n.label == "kernel_size"
+    )
+    sizing.code = CodeBlock(sizing_code("kernel", "8 * N"), dace.dtypes.Language.CPP)
+    assert LowerPersistentGPUMaps().apply_pass(sdfg, {}) is None
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("shared_size", (None, "N"))
 def test_a_persistent_kernel_with_a_library_node_or_shared_memory_runs(shared_size):
@@ -367,6 +381,7 @@ def test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol()
 
 
 if __name__ == "__main__":
+    test_a_kernel_with_shared_memory_is_sized_once()
     for tiled in [False, True]:
         test_a_device_map_of_a_persistent_kernel_becomes_a_grid_stride_loop(tiled)
     test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thread()

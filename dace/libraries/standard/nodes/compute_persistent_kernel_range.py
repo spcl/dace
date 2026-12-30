@@ -23,6 +23,11 @@ def sizing_code(handle: str, dynamic_shared_bytes: str = "0") -> str:
     return f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(handle)}(__state, {dynamic_shared_bytes});"
 
 
+def is_sizing_code(code: str, handle: str) -> bool:
+    """Whether ``code`` is :func:`sizing_code` of the kernel labeled ``handle``, for any amount of shared memory."""
+    return code.startswith(f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(handle)}(")
+
+
 @library.node
 class ComputePersistentKernelRange(nodes.LibraryNode):
     """Writes to :data:`RESIDENT_BLOCKS_CONNECTOR` how many blocks of the cooperative kernel whose map is labeled
