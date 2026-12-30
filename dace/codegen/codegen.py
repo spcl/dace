@@ -176,6 +176,14 @@ def unselected_cuda_target() -> str:
     return "new_gpu" if cuda_impl == "old" else "cuda"
 
 
+def expand_library_nodes(sdfg: SDFG) -> None:
+    """Expands the library nodes of ``sdfg``, except for the barriers in kernels that the new GPU code generator counts."""
+    if unselected_cuda_target() == "cuda":
+        expand_but_barriers(sdfg)
+    else:
+        sdfg.expand_library_nodes()
+
+
 def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
     """
     Generates code as a list of code objects for a given SDFG.
@@ -270,12 +278,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     LowerMemletAccessPolicies().apply_pass(sdfg, {})
 
     # Recursively expand library nodes that have not yet been expanded
-    expand = (
-        expand_but_barriers
-        if config.Config.get("compiler", "cuda", "implementation") == "new"
-        else SDFG.expand_library_nodes
-    )
-    expand(sdfg)
+    expand_library_nodes(sdfg)
 
     # After expansion, run another pass of connector/type inference
     infer_types.infer_connector_types(sdfg)
@@ -286,7 +289,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # Persistent kernels get their occupancy-sized grid and grid-stride loops
     persistent = LowerPersistentGPUMaps().apply_pass(sdfg, {})
     if nested is not None or persistent is not None:
-        expand(sdfg)  # The nodes that size persistent kernels
+        expand_library_nodes(sdfg)  # The nodes that size persistent kernels
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
 

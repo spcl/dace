@@ -7,6 +7,8 @@ import numpy as np
 import pytest
 
 import dace
+from dace.sdfg.state import StateSubgraphView
+from dace.transformation.helpers import nest_state_subgraph
 
 N = dace.symbol("N")
 ENTRIES = dace.symbol("ENTRIES")
@@ -173,24 +175,17 @@ def test_block_strided_accumulates_per_thread():
 # Reproducer (never remove): the accumulators were rebased in a nested SDFG while the exit of the map was not connected,
 # which stopped with "Leftover nodes in queue" (#2259, sample simple/spmv.py)
 def test_block_strided_accumulates_the_updates_of_a_nested_sdfg():
-    inner = dace.SDFG("inner")
-    inner.add_array("a", [1], dace.float64)
-    inner.add_array("total", [1], dace.float64)
-    state = inner.add_state()
-    tasklet = state.add_tasklet("add", {"i"}, {"o"}, "o = i")
-    state.add_edge(state.add_read("a"), None, tasklet, "i", dace.Memlet("a[0]"))
-    state.add_edge(tasklet, "o", state.add_write("total"), None, dace.Memlet("total[0]", wcr="lambda x, y: x + y"))
-
     sdfg = dace.SDFG("strided_nested_updates")
     sdfg.add_array("A", [N, WIDTH], dace.float64)
     sdfg.add_array("sums", [N], dace.float64)
     state = sdfg.add_state()
     rows, rows_exit = state.add_map("rows", {"i": "0:N"})
     columns, columns_exit = state.add_map("columns", {"j": f"0:{WIDTH}"}, schedule=TB)
-    call = state.add_nested_sdfg(inner, {"a"}, {"total"})
-    state.add_memlet_path(state.add_read("A"), rows, columns, call, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
+    add = state.add_tasklet("add", {"a"}, {"total"}, "total = a")
+    state.add_memlet_path(state.add_read("A"), rows, columns, add, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
     update = dace.Memlet("sums[i]", wcr="lambda x, y: x + y")
-    state.add_memlet_path(call, columns_exit, rows_exit, state.add_write("sums"), src_conn="total", memlet=update)
+    state.add_memlet_path(add, columns_exit, rows_exit, state.add_write("sums"), src_conn="total", memlet=update)
+    nest_state_subgraph(sdfg, state, StateSubgraphView(state, [add]))
     _to_gpu(sdfg, ["i"], [64, 1, 1])
     _mark_strided(sdfg, ["j"])
     dace.transformation.passes.gpu_strided_maps.LowerStridedGPUMaps().apply_pass(sdfg, {})

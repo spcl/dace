@@ -8,13 +8,19 @@ import dace
 from dace import Memlet, dtypes, registry, symbolic
 from dace import data as dt
 from dace.codegen import common
-from dace.codegen.dispatcher import TargetDispatcher, VariableType
+from dace.codegen.dispatcher import DefinedType, TargetDispatcher, VariableType
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
-from dace.codegen.targets.cuda import CUDACodeGen, accumulate_call, mark_device_queues, shared_to_global_1d
-from dace.codegen.targets.new_gpu_scopes import generate_kernel_scope, generate_warp_scope
+from dace.codegen.targets.cuda import (
+    CUDACodeGen,
+    accumulate_call,
+    index_definitions,
+    kernel_launch_qualifiers,
+    mark_device_queues,
+    shared_to_global_1d,
+)
 from dace.libraries.standard.environments.cuda import CooperativeLaunch
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
@@ -23,6 +29,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation import gpu_helpers
+from dace.transformation.dataflow.add_threadblock_map import product
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import copy_site
 from dace.transformation.passes.gpu_specialization.insert_kernel_barriers import InsertKernelBarriers
@@ -148,7 +155,7 @@ class NewGPUCodeGen(CUDACodeGen):
 
             self._in_device_code = True
 
-            generate_kernel_scope(self, sdfg, cfg, dfg_scope, state_id, kernel_function_stream, kernel_stream)
+            self.generate_kernel(sdfg, cfg, dfg_scope, state_id, kernel_function_stream, kernel_stream)
 
             self._localcode.write(scope_entry_stream.getvalue())
             self._localcode.write(kernel_stream.getvalue() + "\n")
@@ -172,13 +179,103 @@ class NewGPUCodeGen(CUDACodeGen):
         if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
             self.generate_devicelevel_scope(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
         elif schedule == dtypes.ScheduleType.GPU_Warp:
-            generate_warp_scope(self, sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
+            self.generate_warp_map(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
         else:
             raise NotImplementedError(
                 f"GPU code generation does not implement the {schedule.name} map {scope_entry.map.label} nested in a "
                 "kernel. If lowering could not move it out, give the maps that depend on each other kernels of their own, "
                 'or set compiler.cuda.implementation to "old", which synchronizes the grid between them'
             )
+
+    def generate_kernel(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg_scope: ScopeSubgraphView,
+        state_id: int,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ) -> None:
+        """Writes a kernel: its parameters from the block index, and its body."""
+        kernel = self._current_kernel_spec
+        entry = kernel.kernel_map_entry
+        maxnreg, launch_bounds = kernel_launch_qualifiers(entry, kernel.block_dims)
+        signature = f"{kernel.kernel_name}({', '.join(kernel.args_typed)})"
+        callsite_stream.write(f"__global__ void {maxnreg} {launch_bounds} {signature} {{", cfg, state_id, entry)
+        # Device code cannot read a host ``constexpr`` array at file scope
+        self._frame.generate_constants(sdfg, callsite_stream)
+        self.define_range_inputs(sdfg, cfg, state_id, entry, callsite_stream)
+
+        chiplets, chunk = self._kernel_chiplet_count, self._kernel_chiplet_chunk
+        for param, expression in index_definitions("blockIdx", entry.map, kernel.index_types, chiplets, chunk):
+            dtype = kernel.index_types[param]
+            callsite_stream.write(f"{dtype.ctype} {param} = {expression};", cfg, state_id, entry)
+            self._dispatcher.defined_vars.add(param, DefinedType.Scalar, dtype)
+
+        self._frame.allocate_arrays_in_scope(sdfg, cfg, entry, function_stream, callsite_stream)
+        conditions = []
+        if chiplets > 1:  # Leaves out the blocks that pad the grid
+            conditions.append(f"{entry.map.params[-1]} < {sym2cpp(entry.map.range[-1][1] + 1)}")
+        self.generate_scope_body(sdfg, cfg, dfg_scope, state_id, conditions, function_stream, callsite_stream)
+        callsite_stream.write("}", cfg, state_id, entry)
+
+    def generate_warp_map(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg_scope: ScopeSubgraphView,
+        state_id: int,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ) -> None:
+        """Writes a warp map in a thread-block map: each warp runs one iteration."""
+        state = cfg.state(state_id)
+        entry = dfg_scope.source_nodes()[0]
+        warp_size = common.gpu_warp_size()
+        threads = product(self._current_kernel_spec.block_dims)
+        # The last parameter varies fastest. Sizes and bounds may be symbolic.
+        dimensions = list(zip(entry.map.params, entry.map.range))[::-1]
+        bounds = [end + 1 for _, (_, end, _) in dimensions]
+        warps = product(bounds)
+        check_warp_map(sdfg, state, entry, warps, threads, warp_size)
+
+        id_type = common.gpu_thread_id_type()
+        warp = f"ThreadId_{entry.map.label}_{cfg.cfg_id}_{state.block_id}_{state.node_id(entry)}"
+        definitions = [(warp, f"({self._get_thread_id()}) / {warp_size}")]
+        definitions += [(param, warp_index_expr(warp, bounds, i)) for i, (param, _) in enumerate(dimensions)]
+        callsite_stream.write("{", cfg, state_id, entry)
+        for name, expression in definitions:
+            callsite_stream.write(f"{id_type.ctype} {name} = {expression};", cfg, state_id, entry)
+            self._dispatcher.defined_vars.add(name, DefinedType.Scalar, id_type)
+        self._frame.allocate_arrays_in_scope(sdfg, cfg, entry, function_stream, callsite_stream)
+
+        conditions = [strided_range_guard(param, start, stride) for param, (start, _, stride) in dimensions]
+        if warps * warp_size != threads:
+            conditions.insert(0, f"{warp} < {sym2cpp(warps)}")
+        self.generate_scope_body(sdfg, cfg, dfg_scope, state_id, conditions, function_stream, callsite_stream)
+        callsite_stream.write("}", cfg, state_id, entry)
+
+    def generate_scope_body(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg_scope: ScopeSubgraphView,
+        state_id: int,
+        conditions: list[str],
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ) -> None:
+        """Writes the content of a scope for the iterations that meet all ``conditions``, of which some may be empty."""
+        entry = dfg_scope.source_nodes()[0]
+        condition = " && ".join(filter(None, conditions))
+        if condition:
+            callsite_stream.write(f"if ({condition}) {{", cfg, state_id, entry)
+        self._dispatcher.dispatch_subgraph(
+            sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream, skip_entry_node=True
+        )
+        self._frame.deallocate_arrays_in_scope(sdfg, cfg, entry, function_stream, callsite_stream)
+        if condition:
+            callsite_stream.write("}", cfg, state_id, entry)
 
     def define_variables_in_kernel_scope(self, sdfg: SDFG, dispatcher: TargetDispatcher):
         """Register every kernel argument in the dispatcher under its device-side pointer name.
@@ -330,52 +427,30 @@ class NewGPUCodeGen(CUDACodeGen):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ):
-        # Setting a reference assigns a pointer
-        sets_reference = (
-            isinstance(dst_node, nodes.AccessNode)
-            and isinstance(dst_node.desc(sdfg), dt.Reference)
-            and edge.dst_conn == "set"
-        )
-        if (
-            isinstance(src_node, nodes.AccessNode)
-            and isinstance(dst_node, nodes.AccessNode)
-            and src_node.desc(sdfg).storage == dtypes.StorageType.GPU_Global
-            and isinstance(src_node.desc(sdfg), dt.Stream)
-            and isinstance(dst_node.desc(sdfg), dt.Array)
-            and not self._in_device_code
-        ):
-            return  # The queue lies over the array, which already holds the elements
-        # Supports device-side copies only: InsertExplicitCopies turns host-side GPU copies into CopyLibraryNodes
-        if (
-            not self._in_device_code
-            and not sets_reference
-            and isinstance(src_node, nodes.AccessNode)
-            and isinstance(dst_node, nodes.AccessNode)
-            and GPU_RESIDENT_STORAGES & {sdfg.arrays[src_node.data].storage, sdfg.arrays[dst_node.data].storage}
-        ):
-            raise CodegenError(
-                f"Copy {src_node} -> {dst_node} involves GPU memory but was not lowered to a "
-                "CopyLibraryNode by InsertExplicitCopies; the CPU fallback would access device "
-                "memory from the host."
-            )
-        if (
-            self._in_device_code
-            and edge.data.wcr is not None
-            and isinstance(src_node, nodes.AccessNode)
-            and isinstance(dst_node, nodes.AccessNode)
-            and src_node.desc(sdfg).storage == dtypes.StorageType.GPU_Shared
-            and not is_in_scope(
-                sdfg,
-                cfg.state(state_id),
-                copy_site(cfg.state(state_id), src_node, dst_node),
-                [dtypes.ScheduleType.GPU_ThreadBlock],
-            )
-        ):
-            # Every thread of the block runs block-level code, so the reduction of a shared buffer is split across
-            # the block. A per-thread (register) source is a thread-level write, as everywhere else.
-            code = self.block_accumulate_code(sdfg, cfg.state(state_id), edge, src_node, dst_node)
-            callsite_stream.write(code, cfg, state_id, [src_node, dst_node])
-            return
+        if isinstance(src_node, nodes.AccessNode) and isinstance(dst_node, nodes.AccessNode):
+            src, dst, state = src_node.desc(sdfg), dst_node.desc(sdfg), cfg.state(state_id)
+            if self._in_device_code:
+                site = copy_site(state, src_node, dst_node)
+                if (
+                    edge.data.wcr is not None
+                    and src.storage == dtypes.StorageType.GPU_Shared
+                    and not is_in_scope(sdfg, state, site, [dtypes.ScheduleType.GPU_ThreadBlock])
+                ):
+                    # Every thread of the block runs block-level code, so the reduction of a shared buffer is split
+                    # across the block. A register is one thread's, so its copy is a write of that thread.
+                    code = self.block_accumulate_code(sdfg, state, edge, src_node, dst_node)
+                    callsite_stream.write(code, cfg, state_id, [src_node, dst_node])
+                    return
+            elif isinstance(src, dt.Stream) and isinstance(dst, dt.Array) and src.storage in GPU_RESIDENT_STORAGES:
+                return  # The queue lies over the array, which already holds the elements
+            elif GPU_RESIDENT_STORAGES & {src.storage, dst.storage} and not (
+                isinstance(dst, dt.Reference) and edge.dst_conn == "set"  # Assigns a pointer
+            ):
+                raise CodegenError(
+                    f"Copy {src_node} -> {dst_node} involves GPU memory but was not lowered to a "
+                    "CopyLibraryNode by InsertExplicitCopies; the CPU fallback would access device "
+                    "memory from the host."
+                )
         self._cpu_codegen.copy_memory(
             sdfg, cfg, dfg, state_id, src_node, dst_node, edge, function_stream, callsite_stream
         )
@@ -459,7 +534,7 @@ class NewGPUCodeGen(CUDACodeGen):
             *dtypes.GPU_KERNEL_SCHEDULES,
             dtypes.ScheduleType.GPU_Warp,
         ):
-            return  # Closed by the scope manager of the map
+            return  # Closed with the scope of the map
         if isinstance(node, nodes.LibraryNode) and self._in_device_code:
             raise NotImplementedError(
                 f"Library node {node.label} ({type(node).__name__}) in a kernel is not expanded: "
@@ -582,3 +657,42 @@ class KernelSpec:
         self.index_types: dict[str, dtypes.typeclass] = common.gpu_map_index_types(
             sdfg, kernel_parent_state, kernel_map_entry
         )
+
+
+def check_warp_map(sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, num_warps, num_threads, warp_size: int) -> None:
+    """Checks that the whole warps of the thread block run every iteration of a warp map.
+
+    :raises ValueError: The map is outside a thread-block map, or this is not known to hold when the code is generated.
+    """
+    label = node.map.label
+    if not is_in_scope(sdfg, state, node, [dtypes.ScheduleType.GPU_ThreadBlock]):
+        raise ValueError(f"GPU_Warp map {label} must be nested within a GPU_ThreadBlock map")
+    if len(node.map.params) > 3:
+        raise NotImplementedError(f"GPU_Warp map {label} has more than 3 dimensions")
+    if (num_threads % warp_size == 0) != True:
+        raise ValueError(f"GPU_Warp map {label} needs a block of whole warps of {warp_size} threads, not {num_threads}")
+    if (num_warps * warp_size <= num_threads) != True:
+        raise ValueError(
+            f"GPU_Warp map {label} needs {num_warps} warps of {warp_size} threads, more than {num_threads}"
+        )
+    for start in node.map.range.min_element():
+        if (start >= 0) != True:
+            raise ValueError(f"GPU_Warp map {label} starts at {start}, which must not be negative")
+
+
+def warp_index_expr(warp_id: str, warp_dim_bounds, i: int) -> str:
+    """Index of warp dimension ``i`` within the flat warp id."""
+    if i == 0:
+        return f"({warp_id} % ({sym2cpp(warp_dim_bounds[0])}))"
+    return f"(({warp_id} / ({sym2cpp(product(warp_dim_bounds[:i]))})) % ({sym2cpp(warp_dim_bounds[i])}))"
+
+
+def strided_range_guard(var_name: str, start, stride) -> str:
+    """Condition selecting the iterations of ``start::stride`` among ``start, start + 1, ...``; empty if all."""
+    terms = []
+    if start != 0:
+        terms.append(f"{var_name} >= {sym2cpp(start)}")
+    if stride != 1:
+        expr = var_name if start == 0 else f"({var_name} - ({sym2cpp(start)}))"
+        terms.append(f"{expr} % ({sym2cpp(stride)}) == 0")
+    return " && ".join(terms)
