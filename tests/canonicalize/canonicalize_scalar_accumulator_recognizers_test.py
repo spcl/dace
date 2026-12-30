@@ -88,6 +88,16 @@ def bumped_counter_staged_and_stored(m: dace.float64[N], start: dace.int64[N]):
         start[i] = t
 
 
+@dace.program
+def counter_read_after_bump_in_a_branch(m: dace.float64[N], start: dace.int64[N], cnt: dace.int64[1]):
+    n = 0
+    for i in range(N):
+        n = n + 1
+        if m[i] > 0.0:
+            start[i] = n
+    cnt[0] = n
+
+
 def test_loop_to_reduce_lifts_a_guarded_scalar_tasklet_accumulator():
     """A transient Scalar or shape-[1] accumulator set by a tasklet under a guard becomes a max Reduce."""
     for kind in ("scalar", "array1"):
@@ -257,7 +267,20 @@ def test_a_scalar_counter_beside_carried_symbols_is_left_alone():
     assert LiftScans().match(sdfg, loop) is None
 
 
+# Reproducer (never remove): a branch behind the counter's update stopped the lift with "no attribute 'all_states'"
+def test_a_counter_read_in_a_branch_after_its_bump_sees_the_inclusive_value():
+    size = 37
+    m = np.random.default_rng(0).uniform(-1.0, 1.0, size)
+    sdfg = counter_read_after_bump_in_a_branch.to_sdfg(simplify=False)
+    canonicalize(sdfg, validate=True, peel_limit=4)
+    start, cnt = np.zeros(size, np.int64), np.zeros(1, np.int64)
+    sdfg(m=m, start=start, cnt=cnt, N=size)
+    assert np.array_equal(start, np.where(m > 0.0, np.arange(1, size + 1), 0))
+    assert cnt[0] == size
+
+
 if __name__ == "__main__":
+    test_a_counter_read_in_a_branch_after_its_bump_sees_the_inclusive_value()
     test_loop_to_reduce_lifts_a_guarded_scalar_tasklet_accumulator()
     test_lift_scans_lifts_a_guarded_scalar_counter_accumulator()
     test_a_counter_read_after_its_bump_sees_the_inclusive_value()
