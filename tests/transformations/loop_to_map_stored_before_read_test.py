@@ -1143,6 +1143,23 @@ def test_a_box_an_empty_sweep_emptied_is_not_swept_again():
     assert certain_sweep(box, "j", (0, 3, 1), symbolic.Facts.none()) is None
 
 
+# Reproducer (never remove): the end of a tile map is a ``SymExpr``, which the sweep put into ``subs`` and raised
+# SympifyError (icon_aes_graupel: lane maps of the microphysics nests)
+def test_a_sweep_to_the_symexpr_end_of_a_tile_map():
+    end = symbolic.SymExpr("Min(N, 3)", "3")
+    result = certain_sweep(POINT, "j", (0, end, 1), symbolic.Facts.none())
+    assert str(result) == "1:Min(3, N) + 2"
+
+
+# Reproducer (never remove): the lanes of a tile map stored nothing, so no write of a whole array was proven and no
+# buffer shared (icon_aes_graupel: 64 fields over all levels)
+@pytest.mark.parametrize("last, swept", [("K - 1", "0:K"), (6, "0:7")])
+def test_lanes_as_wide_as_their_step_are_one_box(last, swept):
+    lane = subsets.Range([(symbolic.pystr_to_symbolic("j"), symbolic.pystr_to_symbolic("j + 1"), 1)])
+    result = certain_sweep(lane, "j", (0, symbolic.pystr_to_symbolic(last), 2), symbolic.Facts.none())
+    assert result == subsets.Range.from_string(swept)
+
+
 def test_single_elements_join_to_the_box_that_holds_them_all():
     """36 single stores of a 6x6 table gave all 441 rectangles in it, and every read was compared with each."""
     elements = [subsets.Range([(i, i, 1), (j, j, 1)]) for i in range(6) for j in range(6)]
