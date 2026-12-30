@@ -598,8 +598,10 @@ def lower_container_memlet(statement: ast.Expr, state: LoweringState) -> bool:
     is_array_copy = not to_stream and not isinstance(source_descriptor, data.Stream)
     if is_array_copy and has_same_size is False and (len(annotations) == 2 or not source_access.is_scalar_access):
         raise DaceUsageError(None, statement, "The two sides of a memlet have different sizes")
-    is_reshape = has_same_size and nondegenerate_shape(source_access.subset) != nondegenerate_shape(target_access.subset)
-    if len(annotations) < 2 and is_array_copy and not is_reshape:
+    is_assignment = is_array_copy and len(annotations) < 2
+    if has_same_size:  # An assignment cannot change the shape
+        is_assignment &= nondegenerate_shape(source_access.subset) == nondegenerate_shape(target_access.subset)
+    if is_assignment:
         if not isinstance(target, ast.Subscript) and isinstance(target_descriptor, data.Array):
             target = ast.Subscript(target, ast.Slice(), ast.Store())
         assignment = ast.copy_location(ast.Assign(targets=[target], value=source), statement)

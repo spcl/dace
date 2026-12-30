@@ -80,11 +80,10 @@ def _names_in(code: pytypes.CodeType) -> set[str]:
 
 def _has_shift_statement(code: pytypes.CodeType) -> bool:
     """Whether a function has a statement such as ``tmp << A[i]``, which is a memlet between two containers."""
+    shifts = ("<<", ">>", "BINARY_LSHIFT", "BINARY_RSHIFT")  # Python 3.10 has one instruction for each operator
     instructions = list(dis.get_instructions(code))
     return any(
-        # Python 3.10 has one instruction for each operator
-        (first.opname in ("BINARY_LSHIFT", "BINARY_RSHIFT") or first.opname == "BINARY_OP" and first.argrepr in ("<<", ">>"))
-        and second.opname == "POP_TOP"
+        (first.argrepr if first.opname == "BINARY_OP" else first.opname) in shifts and second.opname == "POP_TOP"
         for first, second in zip(instructions, instructions[1:])
     )
 
