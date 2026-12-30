@@ -46,7 +46,7 @@ from dace.frontend.python.nextgen.common import (
 )
 from dace.frontend.python.nextgen.lowering import call_dispatch, fallback, parse_cache
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indirect_index_reads, resolve_access
-from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, kept_arrays, overlap, streams
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, kept_arrays, overlap
 from dace.frontend.python.nextgen.lowering.registry import (
     LoweringState,
     RecordedCall,
