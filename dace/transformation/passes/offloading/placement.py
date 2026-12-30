@@ -316,8 +316,10 @@ class Placement:
             elif use.first is None:  # The paths of the body differ: leave it where it is
                 if name in where:
                     changed[name] = where[name][-1]
-            else:
-                changed[name] = use.writes[0] if len(use.writes) == 1 else use.first
+            elif len(use.writes) == 1 and use.first not in where.get(name, ()):
+                changed[name] = use.writes[0]
+            else:  # The first use finds its value in place, and a write on the other side is copied back after it
+                changed[name] = use.first
         self.move(where, [*unchanged, *changed.items()], loop, before=True)
         loop.replace_meta_accesses(self.host_names(header))
         where |= {name: (side,) for name, side in changed.items()}
