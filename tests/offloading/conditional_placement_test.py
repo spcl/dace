@@ -187,6 +187,28 @@ def test_a_loop_that_only_reads_an_array_on_both_sides_does_not_copy_it():
     assert not inside, inside
 
 
+@dace.program
+def device_read_then_host_write(A: dace.float64[N], B: dace.float64[N]):
+    for i in dace.map[0:N]:
+        A[i] = A[i] * 2.0
+    for k in range(4):
+        for i in dace.map[0:N]:
+            B[i] = B[i] + A[i]
+        s = 1.0
+        for j in range(N):
+            s = s * 0.5 + j
+            A[j] = s
+
+
+# Reproducer (never remove): a loop that began on the side of its first use copied both ways in every iteration,
+# Placement.visit_loop (sigma in ls3df_scf, 6f3fe5ace1)
+def test_a_loop_that_reads_on_the_device_and_writes_on_the_host_copies_one_way_inside() -> None:
+    sdfg = offloaded(device_read_then_host_write.to_sdfg(simplify=True))
+    crossing = {("A", "A_gpu"), ("A_gpu", "A")}
+    inside = [copy[:2] for copy in host_device_copies(sdfg, only_in_loops=True).elements() if copy[:2] in crossing]
+    assert inside == [("A", "A_gpu")]
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("c", [0, 1, 2, 3])
 def test_the_loop_ending_in_a_conditional_computes_what_numpy_computes(c):
@@ -274,6 +296,7 @@ if __name__ == "__main__":
     test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data()
     test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once()
     test_a_loop_that_only_reads_an_array_on_both_sides_does_not_copy_it()
+    test_a_loop_that_reads_on_the_device_and_writes_on_the_host_copies_one_way_inside()
     test_a_loop_before_a_host_reading_edge_is_followed_by_its_copy_back()
     test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
