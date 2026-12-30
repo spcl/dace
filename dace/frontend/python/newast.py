@@ -212,10 +212,11 @@ def asserted_relations(test: ast.expr) -> list[symbolic.Relation] | None:
     return found
 
 
-def lift_divisibility(pv: "ProgramVisitor", sdfg: SDFG, mapping: dict[str, Any]) -> None:
-    """The callee ``sdfg``'s divisibility relations, over the caller's symbols through ``mapping``, become the caller's:
-    the call is valid only where they hold (a reshape of ``C`` into ``(2, C // 2)`` needs 2 | C), and inlining the
-    callee would otherwise drop them. Only for a call the caller always makes, over symbols it never reassigns."""
+def lift_premises(pv: "ProgramVisitor", sdfg: SDFG, mapping: dict[str, Any]) -> None:
+    """The premises of the callee ``sdfg``, over the caller's symbols through ``mapping``, become the caller's: the call
+    is valid only where they hold (a reshape of ``C`` into ``(2, C // 2)`` needs 2 | C, an array of extent ``H - K + 1``
+    needs K <= H), and Python checks them when it calls the program. Only for a call the caller always makes, over
+    symbols it never reassigns. Validation refuses the others unless the caller proves them."""
     # shortcut: a call under a branch or in a loop body may never run, so its relations stay the callee's own
     region = pv.cfg_target
     while region is not pv.sdfg:
@@ -223,11 +224,13 @@ def lift_divisibility(pv: "ProgramVisitor", sdfg: SDFG, mapping: dict[str, Any])
             return
         region = region.parent_graph
     stable = pv.sdfg.symbols.keys() - interstate_bound_names(pv.sdfg)
-    for relation in sdfg.symbol_repo.relations:
-        if relation.kind is not symbolic.RelationKind.DIVIDES:
+    values = {name: symbolic.provable_expression(value) for name, value in mapping.items()}
+    for relation in sdfg.symbol_repo.declared_relations():
+        if any(name in values and values[name] is None for name in symbolic.relation_names(relation)):
             continue
-        lifted = relation.replaced(mapping)
-        if symbolic.relation_names(lifted) <= stable:
+        lifted = relation.replaced(values)
+        names = symbolic.relation_names(lifted)
+        if names and names <= stable and not symbolic.holds(lifted, pv.sdfg.facts()):
             pv.sdfg.add_symbol_relation(lifted)
 
 
@@ -5185,7 +5188,7 @@ class ProgramVisitor(ExtNodeVisitor):
         except ValueError as ex:
             raise DaceSyntaxError(self, node, str(ex))
         check_extent_equalities(self, node, sdfg, mapping)
-        lift_divisibility(self, sdfg, mapping)
+        lift_premises(self, sdfg, {**{k: v for k, v in args if k in sdfg.symbols}, **mapping})
         # The check may have spelled an extent symbol out of the callee.
         symbols = sdfg.used_symbols(all_symbols=False)
         if len(mapping) == 0:  # Default to same-symbol mapping
