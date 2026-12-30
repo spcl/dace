@@ -7,7 +7,6 @@ from typing import Any
 import numpy as np
 
 from dace import data, dtypes, properties, symbolic, utils
-from dace.frontend.python import astutils
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
@@ -112,18 +111,17 @@ def literal_write(state: SDFGState, edge: MultiConnectorEdge) -> tuple[tuple[int
     tasklet = edge.src
     if (
         not isinstance(tasklet, nodes.Tasklet)
-        or tasklet.language != dtypes.Language.Python
         or state.in_degree(tasklet)
         or state.out_degree(tasklet) != 1
         or edge.data.wcr is not None
-        or len(tasklet.code.code) != 1
     ):
         return None
-    statement = tasklet.code.code[0]
-    if not isinstance(statement, ast.Assign) or astutils.rname(statement.targets[0]) != edge.src_conn:
+    # None for a tasklet that is not a single Python assignment
+    assignment = tasklet.as_assignment()
+    if assignment is None or assignment[0] != edge.src_conn:
         return None
     try:
-        value = ast.literal_eval(statement.value)
+        value = ast.literal_eval(assignment[1])
     except ValueError:
         return None
     desc = state.sdfg.arrays[edge.dst.data]

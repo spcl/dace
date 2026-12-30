@@ -9,19 +9,19 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes import FoldConstantTables
 
 
-def fill(state: dace.SDFGState, literals: list[str], name: str = "table", first: int = 0):
-    """One input-less tasklet per element, ``name[first + i] = literal``, as a Fortran ``DATA`` statement gives."""
+def fill(state: dace.SDFGState, literals: list[str], name: str = "table"):
+    """One input-less tasklet per element, ``name[i] = literal``, as a Fortran ``DATA`` statement gives."""
     table = state.add_write(name)
     for i, literal in enumerate(literals):
         tasklet = state.add_tasklet(f"fill_{i}", {}, {"o"}, f"o = {literal}")
-        state.add_edge(tasklet, "o", table, None, dace.Memlet(f"{name}[{first + i}]"))
+        state.add_edge(tasklet, "o", table, None, dace.Memlet(f"{name}[{i}]"))
 
 
-def filled_table(name: str, literals: list[str], dtype=dace.float64, table: str = "table", **descriptor):
+def filled_table(name: str, literals: list[str], dtype: dace.dtypes.typeclass, table: str):
     """An SDFG that fills ``table`` in its first state and copies it to ``out`` in the second one."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("out", [len(literals)], dtype)
-    sdfg.add_array(table, [len(literals)], dtype, transient=True, **descriptor)
+    sdfg.add_array(table, [len(literals)], dtype, transient=True)
     state = sdfg.add_state("fill", is_start_block=True)
     fill(state, literals, table)
     use = sdfg.add_state_after(state, "use")
