@@ -461,7 +461,7 @@ def replace_in_codeblock(
                 if name in tokenize_cpp.findall(new_text):
                     # Self-referential (``i`` -> ``i + b``): a shadowing declaration would read the
                     # new name in its own initializer, so substitute the name textually instead.
-                    codeblock.code = re.sub(rf"(?<![.>:])\b{name}\b", lambda m: f"({new_name})", code)
+                    code = re.sub(rf"(?<![.>:])\b{name}\b", lambda m: f"({new_name})", code)
                     continue
                 # Shadow with the declared type: ``auto`` deduces from the replacement expression,
                 # so ``i = 2`` would narrow an int64 symbol to int. A name the SDFG does not declare
@@ -473,8 +473,8 @@ def replace_in_codeblock(
                 prefix = replacement + prefix
                 active_replacements.add(name)
 
+            codeblock.code = prefix + code
             if prefix:
-                codeblock.code = prefix + code
                 if node and isinstance(node, dace.nodes.Tasklet):
                     # Ignore replaced symbols since they no longer exist as reads
                     node.ignored_symbols = node.ignored_symbols.union(active_replacements)

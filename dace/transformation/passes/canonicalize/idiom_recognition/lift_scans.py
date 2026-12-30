@@ -394,6 +394,9 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
     parent: ControlFlowRegion = loop.parent_graph
     begin = loop_analysis.get_init_assignment(loop)
     end = loop_analysis.get_loop_end(loop) + 1
+    # A loop with its bounds crossed runs no iteration and keeps its state: the states below still hold the seed
+    if not symbolic.provably_nonnegative(end - begin, SymbolResolver().facts_at(loop)):
+        end = sympy.Max(end, begin)
     dtype = (
         sdfg.arrays[found.symbol].dtype if found.symbol in sdfg.arrays else sdfg.symbols.get(found.symbol, dtypes.int64)
     )
@@ -3511,7 +3514,7 @@ class LiftScans(ppl.Pass):
             if any(counter in e.data.free_symbols for b in [block, *later] for e in region.out_edges(b)):
                 return True
             for blk in later:
-                states = [blk] if isinstance(blk, SDFGState) else list(blk.all_states())
+                states = [blk] if isinstance(blk, SDFGState) else list(blk.states())
                 if any(reads(st, n) for st in states for n in st.data_nodes()):
                     return True
                 if not isinstance(blk, SDFGState) and any(

@@ -5,6 +5,7 @@
 Imported by both the node and its expansions, so it must not import either.
 """
 
+import math
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -74,7 +75,7 @@ def c_literal(value, dtype: dace.dtypes.typeclass) -> str:
     """
     narrowed = numpy_scalar(value, dtype).item()
     if isinstance(narrowed, complex):
-        return f"{cpf_lowering.C_COMPLEX_BUILDERS[str(dtype)]}({narrowed.real!r}, {narrowed.imag!r})"
+        return f"{cpf_lowering.C_COMPLEX_BUILDERS[str(dtype)]}({c_float(narrowed.real)}, {c_float(narrowed.imag)})"
     return cpp_literal(value, dtype)
 
 
@@ -90,10 +91,18 @@ def cpp_literal(value, dtype: dace.dtypes.typeclass) -> str:
     if isinstance(narrowed, bool):
         return "true" if narrowed else "false"
     if isinstance(narrowed, complex):
-        return f"{ctype}({narrowed.real!r}, {narrowed.imag!r})"
+        return f"{ctype}({c_float(narrowed.real)}, {c_float(narrowed.imag)})"
     if isinstance(narrowed, float):
-        return f"{narrowed!r}f" if ctype == "float" else repr(narrowed)
+        literal = c_float(narrowed)
+        return f"{literal}f" if ctype == "float" and math.isfinite(narrowed) else literal
     return repr(narrowed)
+
+
+def c_float(number: float) -> str:
+    """``number`` as C spells it: an infinity or NaN is a macro of ``<math.h>``."""
+    if math.isfinite(number):
+        return repr(number)
+    return "NAN" if math.isnan(number) else ("INFINITY" if number > 0 else "-INFINITY")
 
 
 def python_literal(value, dtype: dace.dtypes.typeclass) -> str:

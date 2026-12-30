@@ -137,8 +137,9 @@ def test_the_extents_keep_their_types():
     """The nested SDFG of the queue declares the sizes of its arrays with the types around it, not the default type."""
     sdfg = spmv_sdfg("lower_dynamic_extent_types")
     for nested in sdfg.all_sdfgs_recursive():
-        for name in nested.symbols.keys() & {"H", "W", "nnz"}:
+        for name in list(nested.symbols):
             nested.set_symbol_type(name, dace.int64)
+    sdfg.validate()
     assert LowerDynamicThreadBlockMaps().apply_pass(sdfg, {}) == 1
     sdfg.validate()
 

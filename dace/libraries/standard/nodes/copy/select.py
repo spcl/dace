@@ -185,9 +185,11 @@ def _refine_cuda_impl_for_subsets(node: "CopyLibraryNode", parent_state: dace.SD
     out_shape_collapsed, out_strides_collapsed = collapse_shape_and_strides(out_subset, out.strides)
 
     src_rank, dst_rank = len(in_shape_collapsed), len(out_shape_collapsed)
-    common_row = src_rank == dst_rank and any(
-        a == 1 and b == 1 for a, b in zip(in_strides_collapsed, out_strides_collapsed)
+    # The pitched copies walk the source's box on both sides
+    same_box = src_rank == dst_rank and not any(
+        symbolic.equal(a, b) is False for a, b in zip(in_shape_collapsed, out_shape_collapsed)
     )
+    common_row = same_box and any(a == 1 and b == 1 for a, b in zip(in_strides_collapsed, out_strides_collapsed))
 
     # HIP refuses pitched copies of pooled memory whose rows end at the pitch; ``MemcpyCUDANDStrided`` copies its rows
     # one by one there.
@@ -195,7 +197,7 @@ def _refine_cuda_impl_for_subsets(node: "CopyLibraryNode", parent_state: dace.SD
     if crosses_boundary and pooled_hip and common_row and src_rank >= 2:
         return "MemcpyCUDANDStrided"
 
-    if src_rank == 2 and dst_rank == 2:
+    if same_box and src_rank == 2:
         # Shared with the expander so selector and expander cannot disagree.
         if cuda2d_pitch_params(in_shape_collapsed, in_strides_collapsed, out_strides_collapsed) is not None:
             return "MemcpyCUDA2D"

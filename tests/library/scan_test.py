@@ -19,6 +19,7 @@ from dace.codegen import cpf
 from dace.libraries.standard.nodes.scan import (
     INPUT_CONNECTOR_NAME,
     OUTPUT_CONNECTOR_NAME,
+    ExpandCUDA,
     Scan,
     ScanOp,
     coef_connector,
@@ -643,6 +644,16 @@ def test_an_identity_spelled_in_cpp(implementation: str, identity: str, n: int):
     np.testing.assert_array_equal(out, [first, 1, 1, 1, 1][:n])
 
 
+# Reproducer (never remove): the device lowerings scanned one chain after the other, and the second one read what the
+# first had written (review of Scan)
+@pytest.mark.parametrize("sources,targets", [("aa", "ab"), ("ab", "ba")])
+def test_the_device_scan_refuses_chains_overwriting_an_operand_of_another(sources: str, targets: str):
+    sdfg = two_chains(sources, targets)
+    state = sdfg.start_state
+    node = next(n for n in state.nodes() if isinstance(n, Scan))
+    assert ExpandCUDA.unsupported(node, state, sdfg) is not None
+
+
 if __name__ == "__main__":
     import sys
 
@@ -669,3 +680,4 @@ def test_scan_over_several_tiles_matches_numpy(op: ScanOp, exclusive: bool):
     sdfg(arr_in=arr, arr_out=out)
     expected = _numpy_exclusive(arr, op, identity) if exclusive else _numpy_inclusive(arr, op)
     np.testing.assert_array_equal(out, expected)
+    test_the_device_scan_refuses_chains_overwriting_an_operand_of_another("ab", "ba")
