@@ -44,6 +44,11 @@ def swept_range(sub: subsets.Range | None, ivar: str, lo, hi) -> subsets.Range |
     return subsets.Range(ranges)
 
 
+def moving_params(map_: nodes.Map) -> list[str]:
+    """The parameters of ``map_`` that take more than one value."""
+    return [param for param, size in zip(map_.params, map_.range.size()) if size != 1]
+
+
 @properties.make_properties
 class MapFusionVertical(transformation.SingleStateTransformation):
     """Fuse vertically adjacent Maps: ``MapExit -> AccessNode -> MapEntry``.
@@ -1779,7 +1784,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             if read_subsets is None or write_subsets is None:
                 return True
             all_subsets: list[subsets.Subset] = read_subsets + write_subsets
-            if not self.test_if_subsets_are_point_wise(all_subsets, facts, first_map_entry.map.params):
+            if not self.test_if_subsets_are_point_wise(all_subsets, facts, moving_params(first_map_entry.map)):
                 # Pointwise failure is allowed only if in-place fusion separates iterations.
                 second_reads = self.find_subsets(
                     node=read_map_2[data_to_inspect],
@@ -1820,7 +1825,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             all_subsets = read_subsets + write_subsets
             # Require pointwise subsets or that no other iteration writes the same elements.
             if not self.test_if_subsets_are_point_wise(
-                all_subsets, facts, first_map_entry.map.params
+                all_subsets, facts, moving_params(first_map_entry.map)
             ) and not self.other_iterations_miss(first_map_entry.map, write_subsets, read_subsets, facts):
                 return True
             del all_subsets
@@ -1991,7 +1996,7 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 for node, scope_node in ((reads[name], first_map_entry), (writes[name], first_map_exit))
             ]
             if None in accessed or not self.test_if_subsets_are_point_wise(
-                accessed[0] + accessed[1], facts, first_map_entry.map.params
+                accessed[0] + accessed[1], facts, moving_params(first_map_entry.map)
             ):
                 in_place.add(name)
         for edge in state.out_edges(first_map_exit):
@@ -2010,8 +2015,8 @@ class MapFusionVertical(transformation.SingleStateTransformation):
     def test_if_subsets_are_point_wise(
         self, subsets_to_check: list[subsets.Subset], facts: symbolic.Facts, params: Collection[str]
     ) -> bool:
-        """Whether all subsets describe the same pointwise access, with iteration-following subsets required
-        when parameters are present, and at least two subsets present."""
+        """Whether all subsets describe the same access, which follows every one of ``params``, and at least two
+        subsets are present. ``params`` are the parameters of more than one value (:func:`moving_params`)."""
         # Fewer than two subsets means not both sides were observed; pointwise safety is unproven.
         if len(subsets_to_check) < 2:
             return False
@@ -2025,10 +2030,10 @@ class MapFusionVertical(transformation.SingleStateTransformation):
             if not subset.covers(master_subset, facts):
                 return False
 
-        # Equal non-single subsets not following any parameter overlap every iteration.
+        # An element no parameter of a repeating axis moves is met by every iteration along that axis
         if isinstance(master_subset, subsets.Range):
-            single_element = all(begin == end for begin, end, step in master_subset.ranges)
-            if not single_element and {str(symbol) for symbol in master_subset.free_symbols}.isdisjoint(params):
+            followed = {str(symbol) for symbol in master_subset.free_symbols}
+            if not set(params) <= followed:
                 return False
 
         return True
