@@ -62,6 +62,7 @@ dependencies = [
     "sympy>=1.9",
     "pyyaml",
     "ply",
+    "nanobind>=2.0",
     "dill",
     "pyreadline; platform_system == 'Windows'",
     "packaging",

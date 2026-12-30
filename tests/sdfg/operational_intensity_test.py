@@ -136,6 +136,7 @@ test_cases: dict[str, tuple[DaceProgram, int, int, dict[str, int], SymbolicType]
 }
 
 
+@pytest.mark.timeout(900)
 @pytest.mark.parametrize("test_name", list(test_cases.keys()))
 def test_operational_intensity(test_name: str):
     test, c, l, assumptions, correct = test_cases[test_name]

@@ -317,6 +317,7 @@ class LocalStorageTests(unittest.TestCase):
         self.assertEqual(applied, 2)
         dace.propagate_memlets_sdfg(sdfg)
         sdfg(N=16, __return=output)
+        # Ensure that the end of the array has not been modified.
         self.assertTrue(np.array_equal(output[:16], np.arange(16, dtype=np.int32)))
         self.assertTrue(np.array_equal(output[16:], np.ones(4, np.int32)))
 
