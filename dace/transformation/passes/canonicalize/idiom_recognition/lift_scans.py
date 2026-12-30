@@ -395,7 +395,7 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
     begin = loop_analysis.get_init_assignment(loop)
     end = loop_analysis.get_loop_end(loop) + 1
     # A loop with its bounds crossed runs no iteration and keeps its state: the states below still hold the seed
-    if not symbolic.provably_nonnegative(end - begin, SymbolResolver().facts_at(loop)):
+    if not symbolic.provably_nonnegative(end - begin, SymbolResolver().facts_at(parent)):
         end = sympy.Max(end, begin)
     dtype = (
         sdfg.arrays[found.symbol].dtype if found.symbol in sdfg.arrays else sdfg.symbols.get(found.symbol, dtypes.int64)
