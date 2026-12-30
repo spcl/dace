@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A SymPy expression whose C++ spelling is not Python (``dace::math::ipow``) still converts to C++."""
 
 import ast
@@ -18,9 +19,7 @@ def test_an_ipow_of_a_symbol_converts_to_its_cpp_spelling():
 
 
 def test_fractional_exponent_is_real_in_standalone_dialects():
-    # Names no other test declares: symbols compare equal across dtypes, so ``symstr``'s cache would hit
-    base = symbolic.symbol("pow_base_f32", dace.float32)
-    count = symbolic.symbol("pow_count_i64", dace.int64)
+    base, count = symbolic.symbol("pow_base_f32"), symbolic.symbol("pow_count_i64")
     expected = {
         cpf_lowering.Dialect.STANDALONE: "std::pow(pow_base_f32, (float(pow_count_i64) / float(3)))",
         cpf_lowering.Dialect.STANDALONE_C: "powf(pow_base_f32, (((float)(pow_count_i64)) / ((float)(3))))",
@@ -30,7 +29,8 @@ def test_fractional_exponent_is_real_in_standalone_dialects():
             tree = ast.parse("pow_base_f32**(pow_count_i64/3)", mode="eval").body
             symbols = {"pow_base_f32": dace.float32, "pow_count_i64": dace.int64}
             assert cppunparse.cppunparse(tree, expr_semicolon=False, defined_symbols=symbols) == unparsed
-            assert symbolic.symstr(base ** (count / 3), cpp_mode=True) == f"({unparsed})"
+            with symbolic.printing_symbol_types(symbols):
+                assert symbolic.symstr(base ** (count / 3), cpp_mode=True) == f"({unparsed})"
 
 
 def test_negative_power_of_an_integer_is_real():

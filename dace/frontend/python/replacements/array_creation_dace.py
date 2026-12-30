@@ -46,7 +46,8 @@ def promote_size_scalars_in_shape(pv: ProgramVisitor, sdfg: SDFG, shape: Shape) 
 
     # sorted(): deterministic promotion states
     replacements = {symbolic.pystr_to_symbolic(n): pv.promote_scalar_to_symbol(n) for n in sorted(names)}
-    return [e.subs(replacements) if isinstance(e, sympy.Basic) else e for e in resolved]
+    # The cache of ``subs`` may hold an equal symbol of another program, with another declaration
+    return [e.xreplace(replacements) if isinstance(e, sympy.Basic) else e for e in resolved]
 
 
 def in_a_loop_body(region: ControlFlowRegion | None) -> bool:

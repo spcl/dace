@@ -942,17 +942,17 @@ def test_a_symbolic_stride_axis_is_renamed_at_its_own_32_bit_width():
     assert symbolic.simplify(parsed - symbolic.symbol(new_name, iterator_width(sdfg, new_name))) == 0
 
 
-def test_a_unit_stride_axis_is_renamed_at_the_64_bit_width_its_step_infers():
-    """The only shape this pass can match: the literal 1 in the update makes the axis int64 even
-    between two int32 bounds, so the phase copies are int64 by inference, not by assumption."""
+def test_a_unit_stride_axis_is_renamed_at_the_width_of_its_bounds():
+    """The only shape this pass can match: the literal 1 in the update adds no width to an axis between two int32
+    bounds, so the phase copies are int32 by inference."""
     sdfg, loop = stride_loop_sdfg("1")
     sut = LiftScans()
 
     dtype = sut.iterator_dtype(loop, sdfg, scopes.ScopedSymbolResolver())
     new_name = sut.rename_iterator(loop, sdfg, "probe")
 
-    assert dtype == dace.int64
-    assert iterator_width(sdfg, new_name) == dace.int64
+    assert dtype == dace.int32
+    assert iterator_width(sdfg, new_name) == dace.int32
 
 
 # ... and the width has to reach the SUBSET, not only the declaration.
@@ -1560,7 +1560,7 @@ if __name__ == "__main__":
     test_refuse_pinned_sequential_loop()
     test_pass_is_a_no_op_when_it_refuses()
     test_a_symbolic_stride_axis_is_renamed_at_its_own_32_bit_width()
-    test_a_unit_stride_axis_is_renamed_at_the_64_bit_width_its_step_infers()
+    test_a_unit_stride_axis_is_renamed_at_the_width_of_its_bounds()
     test_the_mask_point_subset_names_the_axis_at_its_declared_width()
     test_a_difference_over_the_mask_point_subset_axis_cancels()
     test_a_write_mixing_cursor_and_iterator_is_not_lifted()

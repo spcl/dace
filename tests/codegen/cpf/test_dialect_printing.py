@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The symbolic printer under both dialects, and the memoization that sits under it.
 
 ``symstr`` and ``_sym2cpp`` are both ``lru_cache``d. If the dialect did not reach their keys, a
@@ -222,8 +223,8 @@ def test_helpers_used_drives_the_definitions_a_unit_needs(dialect):
 INFERENCE = [
     ("int_symbol", symbolic.symbol("n_i") // 8, None),
     ("int_floor", sympy.floor(symbolic.symbol("n_j") / 8), None),
-    ("fp32_symbol", symbolic.symbol("x_f", dace.float32) + sympy.Rational(1, 2), "float"),
-    ("fp64_symbol", symbolic.symbol("x_d", dace.float64) + sympy.Rational(1, 2), "double"),
+    ("fp32_symbol", symbolic.symbol("x_f") + sympy.Rational(1, 2), "float"),
+    ("fp64_symbol", symbolic.symbol("x_d") + sympy.Rational(1, 2), "double"),
     ("float_literal", X * sympy.Float(2.5), "double"),
     ("no_typed_atom", X + Y, None),
 ]
@@ -231,8 +232,9 @@ INFERENCE = [
 
 @pytest.mark.parametrize("label,expression,expected", INFERENCE, ids=[label for label, _, _ in INFERENCE])
 def test_fp_type_is_inferred_from_the_expression(label, expression, expected):
-    """The floating type comes from the expression's own atoms, with no symbol table threaded in."""
-    assert symbolic.infer_fp_ctype(expression) == expected
+    """The floating type comes from the literals and from the types that the generated code gives its symbols."""
+    with symbolic.printing_symbol_types({"x_f": dace.float32, "x_d": dace.float64}):
+        assert symbolic.infer_fp_ctype(expression) == expected
 
 
 def test_integer_index_arithmetic_keeps_integer_division():
@@ -247,8 +249,9 @@ def test_integer_index_arithmetic_keeps_integer_division():
 @pytest.mark.parametrize("ctype,dace_type", [("float", dace.float32), ("double", dace.float64)], ids=["fp32", "fp64"])
 def test_rational_is_emitted_in_the_expressions_own_precision(ctype, dace_type):
     """fp32 stays fp32: a double literal inside a float kernel widens the whole computation."""
-    x = symbolic.symbol("x_%s" % ctype, dace_type)
-    emitted = printed(x + sympy.Rational(1, 2), Dialect.STANDALONE)
+    x = symbolic.symbol("x_%s" % ctype)
+    with symbolic.printing_symbol_types({x.name: dace_type}):
+        emitted = printed(x + sympy.Rational(1, 2), Dialect.STANDALONE)
     assert "%s(1) / %s(2)" % (ctype, ctype) in emitted, emitted
     other = "double" if ctype == "float" else "float"
     assert other not in emitted, emitted

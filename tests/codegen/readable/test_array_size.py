@@ -48,6 +48,8 @@ def heap_pipeline_1d(name: str, shape, rng: str) -> dace.SDFG:
     :return: The validated SDFG.
     """
     sdfg = dace.SDFG(name)
+    for size in sorted(str(s) for s in dace.symbolic.pystr_to_symbolic(shape).free_symbols):
+        sdfg.add_symbol(size, dace.int32)
     sdfg.add_array("A", [shape], dace.float64)
     sdfg.add_array("B", [shape], dace.float64)
     sdfg.add_transient("T", [shape], dace.float64, storage=StorageType.CPU_Heap)

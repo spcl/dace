@@ -84,6 +84,8 @@ def normalize_shape_entry(entry: Integral | str | symbolic.SymbolicType) -> int 
             return int(entry)
         except ValueError:
             pass
+    if isinstance(entry, symbolic.symbol):
+        return entry  # The parse cache may hold an equal symbol of another program, with another declaration
     return dace.symbolic.pystr_to_symbolic(entry)
 
 
@@ -2592,21 +2594,24 @@ class SDFG(ControlFlowRegion):
         if isinstance(dtype, type) and dtype in dtypes._CONSTANT_TYPES[:-1]:
             dtype = dtypes.typeclass(dtype)
 
-        desc = dt.Array(
-            dtype,
-            shape,
-            storage=storage,
-            location=location,
-            allow_conflicts=allow_conflicts,
-            transient=transient,
-            strides=strides,
-            offset=offset,
-            lifetime=lifetime,
-            alignment=alignment,
-            debuginfo=debuginfo,
-            total_size=total_size,
-            may_alias=may_alias,
-        )
+        # An extent of a declared floating-point symbol is an error
+        declared = self.symbols if any(symbolic.issymbolic(entry) for entry in shape) else {}
+        with symbolic.printing_symbol_types(declared) if declared else contextlib.nullcontext():
+            desc = dt.Array(
+                dtype,
+                shape,
+                storage=storage,
+                location=location,
+                allow_conflicts=allow_conflicts,
+                transient=transient,
+                strides=strides,
+                offset=offset,
+                lifetime=lifetime,
+                alignment=alignment,
+                debuginfo=debuginfo,
+                total_size=total_size,
+                may_alias=may_alias,
+            )
 
         name = self.add_datadesc(name, desc, find_new_name=find_new_name)
         for premise in premises:
