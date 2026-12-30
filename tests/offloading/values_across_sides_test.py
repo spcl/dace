@@ -21,6 +21,7 @@ from dace.transformation.auto.data_placement import ApplyGPUStorage
 from dace.transformation.interstate import StateFusion
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.offloading.device_data import refuse_host_data_the_device_writes
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 
@@ -601,7 +602,7 @@ def test_a_kernel_that_writes_host_memory_is_refused(scalar):
         external_edges=True,
     )
     with pytest.raises(ValueError, match="device code writes"):
-        OffloadToAccelerator().refuse_host_data_the_device_writes(sdfg)
+        refuse_host_data_the_device_writes(sdfg)
 
 
 if __name__ == "__main__":

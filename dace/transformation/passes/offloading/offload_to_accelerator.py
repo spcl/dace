@@ -2,124 +2,65 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Decide accelerator placement, propagate wanted CPU/GPU locations, then insert copies where they change."""
 
-from collections.abc import Iterator
-from collections.abc import Set as AbstractSet
-from copy import deepcopy
+import dataclasses
 from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import Memlet, data, dtypes, properties, subsets, symbolic
-from dace import graphlib as nx
-from dace.config import Config
-from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
-from dace.optionals import required
+from dace import dtypes, properties
 from dace.sdfg import SDFG, nodes
-from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
-from dace.sdfg.memlet_utils import can_memlet_be_turned_into_a_map, memlet_to_map
-from dace.sdfg.propagation import propagate_memlet
-from dace.sdfg.scope import is_devicelevel_gpu
-from dace.sdfg.state import (
-    BreakBlock,
-    ConditionalBlock,
-    ContinueBlock,
-    ControlFlowBlock,
-    ControlFlowRegion,
-    LoopRegion,
-    ReturnBlock,
-    SDFGState,
-    SymbolResolver,
-    is_read,
-    is_written,
-)
+from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import TrivialMapElimination
-from dace.transformation.helpers import isolate_nested_sdfg, nest_sdfg_subgraph
-from dace.transformation.interstate.map_loop_interchange import isolate_map
 from dace.transformation.passes import FuseMaps
-from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.passes.analysis.analysis import has_wcr_in_edge, writes_whole_array
-from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
-from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards
 from dace.transformation.passes.canonicalize.require_structured_control_flow import require_structured_control_flow
 from dace.transformation.passes.constant_tables import ConstantTables
-from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
-    data_derived,
-    sequential_reason,
-    short_loop,
-)
-from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import (
-    isolate_short_reduced_axes,
-    isolate_small_map_axes,
-)
+from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import sequential_reason
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertLengthOneArraysToScalars,
     ConvertScalarsToLengthOneArrays,
 )
-from dace.transformation.passes.offloading.host_maps import (
-    HostMapSpec,
-    holds_fallback_loop,
-    host_maps,
-    maps_pinned_by_host_loops,
-    maps_within,
+from dace.transformation.passes.offloading.device_data import (
+    data_written_by_device_code,
+    device_resident,
+    kernel_local_len1_arrays,
+    overwritten_before_any_read,
+    refuse_host_data_the_device_writes,
+    scalars_staging_device_data,
 )
+from dace.transformation.passes.offloading.device_tables import (
+    fill_device_constants,
+    initialize_device_tables_on_the_device,
+)
+from dace.transformation.passes.offloading.entry_copies import EntryCopies, read_arguments_from_host_copies
+from dace.transformation.passes.offloading.host_code import HostCode
+from dace.transformation.passes.offloading.host_maps import HostMapSpec, host_maps
+from dace.transformation.passes.offloading.host_scalars import split_off_host_scalar_tasklets
+from dace.transformation.passes.offloading.isolate_host_code import (
+    isolate_callbacks,
+    isolate_host_library_nodes,
+    lift_accumulating_copies,
+    perform_host_map_accumulations,
+)
+from dace.transformation.passes.offloading.locations import Locations
+from dace.transformation.passes.offloading.nested_bodies import inherit_binding_storage, stage_device_scalar_bindings
 from dace.transformation.passes.offloading.offloading_helpers import (
-    callback_symbol_names,
-    enclosing_kernel,
-    get_data_used_by_access_nodes,
     get_schedule,
     has_GPU_schedule,
-    host_connector_data,
-    is_array,
-    is_callback_tasklet,
     is_length1_array,
     is_scalar,
-    is_stream,
-    is_view,
 )
-from dace.transformation.passes.offloading.paths import (
-    in_sequential_specialization_arm,
-    runs_in_every_version,
-    runs_on_every_path,
+from dace.transformation.passes.offloading.placement import Placement, Side, join_connectors
+from dace.transformation.passes.offloading.prepare_kernels import (
+    hoist_kernel_guards,
+    isolate_small_kernel_axes,
+    lift_serial_loops_beside_kernels,
+    read_launch_ranges_on_host,
 )
-from dace.transformation.passes.offloading.placement import (
-    Placement,
-    Side,
-    declare_twin,
-    header_reads,
-    join_connectors,
-    rename_in_state,
-    twin_name,
-)
-from dace.transformation.passes.offloading.size1_wrappers import (
-    convex_pieces,
-    insert_access_between_adjacent_maps,
-    reads_host_pins_into_scalars,
-    remove_all_outer_access_nodes_from_group,
-    stage_host_pin_reads,
-    subgraphs_after_removing_partition_nodes,
-    wrap_region_in_size1_map,
-)
+from dace.transformation.passes.offloading.size1_wrappers import make_size1_map_wrappers
 from dace.transformation.passes.offloading.split_kernels import fission_kernels_over_maps
-from dace.transformation.passes.offloading.taskloop import (
-    encloses_device_wide_libnode,
-    is_device_work,
-    is_fixed_size_host_call,
-    taskloop_maps,
-)
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import explicit_cf_compatible
-
-
-def few_trips(loop: LoopRegion, facts: symbolic.Facts) -> bool:
-    """Whether ``loop`` runs few trips: a ``SMALL`` or short literal count (:func:`short_loop`), or a segment both
-    of whose ends are read from data (a CSR row ``indptr[j]:indptr[j + 1]``)."""
-    if short_loop(loop, facts):
-        return True
-    ends = (loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop))
-    names = [{str(s) for s in symbolic.free_symbols_and_functions(end)} for end in ends if end is not None]
-    return len(names) == 2 and all(names) and all(data_derived(loop.sdfg, used) for used in names)
 
 
 @properties.make_properties
@@ -130,28 +71,15 @@ class OffloadToAccelerator(ppl.Pass):
 
     CATEGORY: str = "Offload To Accelerator"
 
-    def __init__(self, host_maps: HostMapSpec = None):
-        self._host_maps = host_maps
-        self._host_map_entries: OrderedSet[nodes.MapEntry] = OrderedSet()
-        self._host_pinned: OrderedSet[nodes.MapEntry] = OrderedSet()
-        self._host_only_loops: dict = {}
-        #: Device arguments that host code reads from a copy made at entry (:meth:`read_arguments_from_host_copies`)
-        self._read_from_host_copy: OrderedSet[str] = OrderedSet()
-        #: Those copies that element loads name directly: they stay on the host in every state
-        self._entry_host_copies: OrderedSet[str] = OrderedSet()
-        #: The state at entry that loads those elements: the copies to the host made at entry join it
-        self._entry_copy_state: SDFGState | None = None
-        self._taskloops: OrderedSet[nodes.MapEntry] = OrderedSet()
-        #: Tasklets that call back into Python: host code that no kernel can hold.
-        self._callbacks: OrderedSet[nodes.Node] = OrderedSet()
-        #: Signature arrays whose entry value nothing reads, so staging them down is dead work.
-        self._no_copy_in_needed: OrderedSet[str] = OrderedSet()
+    def __init__(self, host_maps: HostMapSpec = None) -> None:
+        super().__init__()
+        self.host_maps: HostMapSpec = host_maps
+        self.host_code: HostCode = HostCode()
+        self.entry_copies: EntryCopies = EntryCopies()
+        #: Signature arrays whose entry value nothing reads, so staging them down is dead work
+        self.no_copy_in_needed: OrderedSet[str] = OrderedSet()
         #: Arguments of a nested SDFG that are overlapping parts of one container (:func:`~.placement.join_connectors`)
-        self._overlapping_arguments: OrderedSet[str] = OrderedSet()
-        #: States the current analysis round found touching one container from both sides.
-        self._hybrid_states: OrderedSet[SDFGState] = OrderedSet()
-        self._cached_scopes: dict[SDFGState, dict] = {}
-        self._cached_scope_children: dict[SDFGState, dict] = {}
+        self.overlapping_arguments: OrderedSet[str] = OrderedSet()
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -168,366 +96,47 @@ class OffloadToAccelerator(ppl.Pass):
         # The copy analysis reads each region as a line of blocks; callers run ControlFlowRaising first (depends_on).
         require_structured_control_flow(sdfg, "OffloadToAccelerator")
 
-        self.cache_scopes(sdfg)
+        self.host_code.cache_scopes(sdfg)
 
-        if self.lift_accumulating_copies(sdfg):
-            self.cache_scopes(sdfg)
+        if lift_accumulating_copies(self.host_code, sdfg):
+            self.host_code.cache_scopes(sdfg)
 
         # Heuristic schedule assignment for maps and library nodes.
-        self.find_taskloops(sdfg)
-        if self.perform_host_map_accumulations(sdfg):
-            self.cache_scopes(sdfg)
-        if self.isolate_small_kernel_axes(sdfg):
-            self.cache_scopes(sdfg)
-        if self.hoist_kernel_guards(sdfg):
-            self.cache_scopes(sdfg)
-        if fission_kernels_over_maps(self.kernel_maps(sdfg)):
-            self.cache_scopes(sdfg)
+        self.host_code.find_taskloops(sdfg, self.host_maps)
+        if perform_host_map_accumulations(self.host_code, sdfg):
+            self.host_code.cache_scopes(sdfg)
+        if isolate_small_kernel_axes(self.host_code, sdfg):
+            self.host_code.cache_scopes(sdfg)
+        if hoist_kernel_guards(self.host_code, sdfg):
+            self.host_code.cache_scopes(sdfg)
+        if fission_kernels_over_maps(self.host_code.kernel_maps(sdfg)):
+            self.host_code.cache_scopes(sdfg)
         self.assign_schedules(sdfg)
-        if self.lift_serial_loops_beside_kernels(sdfg):
-            self.cache_scopes(sdfg)
-        if self.isolate_callbacks(sdfg):
-            self.cache_scopes(sdfg)
-        if self.isolate_host_library_nodes(sdfg):
-            self.cache_scopes(sdfg)
-        if self.read_launch_ranges_on_host(sdfg):
-            self.cache_scopes(sdfg)
+        if lift_serial_loops_beside_kernels(self.host_code, sdfg):
+            self.host_code.cache_scopes(sdfg)
+        if isolate_callbacks(self.host_code, sdfg):
+            self.host_code.cache_scopes(sdfg)
+        if isolate_host_library_nodes(self.host_code, sdfg):
+            self.host_code.cache_scopes(sdfg)
+        if read_launch_ranges_on_host(self.host_code, sdfg):
+            self.host_code.cache_scopes(sdfg)
 
         # Before placement: the flags state is host code, so what it reads gets a host copy.
-        if self.split_off_host_scalar_tasklets(sdfg):
+        if split_off_host_scalar_tasklets(self.host_code, sdfg):
             self.fuse_adjacent_maps(sdfg)
-            self.cache_scopes(sdfg)
+            self.host_code.cache_scopes(sdfg)
 
         # Read before copy placement: staging renames the accesses this inspects.
-        self._no_copy_in_needed = self.overwritten_before_any_read(sdfg)
+        self.no_copy_in_needed = overwritten_before_any_read(sdfg)
 
-        self.read_arguments_from_host_copies(sdfg)
+        self.entry_copies = read_arguments_from_host_copies(self.host_code, sdfg)
         self.place_and_copy(sdfg)
         self.offload_host_level_bodies(sdfg)
         self.scalarize_locals_of_removed_trivial_maps(sdfg)
-        self.refuse_host_data_the_device_writes(sdfg)
-        self.fill_device_constants(sdfg)
+        refuse_host_data_the_device_writes(sdfg)
+        fill_device_constants(sdfg)
 
-        return self.device_resident(sdfg) or None
-
-    def read_launch_ranges_on_host(self, sdfg: SDFG) -> bool:
-        """Hoist host-launched kernel range connectors read from data into interstate reads, as a symbol.
-
-        A kernel under a host map keeps its connector since its range may name outer iterators.
-        :returns: whether any range was hoisted.
-        """
-        hoisted = False
-        for state, entry in self.kernel_maps(sdfg):
-            if self._cached_scopes[state][entry] is not None:
-                continue
-            owner = state.sdfg
-            for connector in [edge.dst_conn for edge in sdutil.dynamic_map_inputs(state, entry)]:
-                # The split below moves the map into a state of its own
-                state = next(block for block in owner.states() if entry in block.nodes())
-                edge = next(edge for edge in state.in_edges(entry) if edge.dst_conn == connector)
-                name = edge.data.data
-                desc = owner.arrays[name]
-                if isinstance(desc, data.Stream) or edge.data.subset.num_elements() != 1:
-                    continue
-                if self.written_before(state, entry, name):
-                    # What writes the data before the kernel runs in a state before the read
-                    state = isolate_map(state, entry)
-                    edge = next(edge for edge in state.in_edges(entry) if edge.dst_conn == connector)
-                    if self.written_before(state, entry, name):
-                        continue
-                if not isinstance(edge.src, nodes.AccessNode):
-                    continue
-                symbol = owner.find_new_symbol(connector)
-                owner.add_symbol(symbol, desc.dtype)
-                state.remove_edge(edge)
-                entry.remove_in_connector(connector)
-                if state.degree(edge.src) == 0:
-                    state.remove_node(edge.src)
-                if symbol != connector:
-                    state.scope_subgraph(entry).replace(connector, symbol)
-                read = name if isinstance(desc, data.Scalar) else f"{name}[{edge.data.subset}]"
-                region = state.parent_graph
-                region.add_state_before(
-                    state, f"range_{symbol}", is_start_block=region.start_block is state, assignments={symbol: read}
-                )
-                hoisted = True
-        return hoisted
-
-    @staticmethod
-    def written_before(state: SDFGState, entry: nodes.MapEntry, name: str) -> bool:
-        """Whether ``state`` writes ``name`` upstream of ``entry``."""
-        upstream = sdutil.find_upstream_nodes(node_to_start=entry, state=state, seen=set())
-        return any(
-            isinstance(node, nodes.AccessNode) and node.data == name and is_written(state, node) for node in upstream
-        )
-
-    def lift_accumulating_copies(self, sdfg: SDFG) -> bool:
-        """Turn a top-level WCR copy into a map: transfers do not accumulate; kernels do.
-
-        :returns: whether any state changed.
-        """
-        lifted = False
-        for state in sdfg.states():
-            top = self._cached_scope_children[state][None]
-            for edge in list(state.edges()):
-                if edge.data.wcr is None or edge.data.is_empty() or edge.src not in top or edge.dst not in top:
-                    continue
-                if can_memlet_be_turned_into_a_map(edge, state, sdfg):
-                    memlet_to_map(edge, state, sdfg)
-                    lifted = True
-        return lifted
-
-    def perform_host_map_accumulations(self, sdfg: SDFG) -> bool:
-        """Materialize each single-element host-map accumulation as an exit tasklet so it can wrap into a kernel.
-
-        :returns: whether any state changed.
-        """
-        changed = False
-        host_entries = self._taskloops | self._host_map_entries
-        for state in sdfg.states():
-            for entry in self._cached_scope_children[state]:
-                if entry not in host_entries:
-                    continue
-                exit_node = state.exit_node(entry)
-                for edge in list(state.in_edges(exit_node)):
-                    if edge.data.wcr is None or edge.data.is_empty() or not isinstance(edge.src, nodes.AccessNode):
-                        continue
-                    outer = state.memlet_path(edge)[-1].dst
-                    if not isinstance(outer, nodes.AccessNode):
-                        continue
-                    # A side the memlet does not name is the whole of its container
-                    src_subset = edge.data.get_src_subset(edge, state) or subsets.Range.from_array(
-                        edge.src.desc(state.sdfg)
-                    )
-                    dst_subset = edge.data.get_dst_subset(edge, state) or subsets.Range.from_array(
-                        outer.desc(state.sdfg)
-                    )
-                    # shortcut: one element only, the shape the frontend's scalar reductions take; a wider one
-                    # would need a mapped tasklet
-                    if src_subset.num_elements_exact() != 1 or dst_subset.num_elements_exact() != 1:
-                        continue
-                    tasklet = state.add_tasklet(f"accumulate_{edge.src.data}", {"__inp"}, {"__out"}, "__out = __inp")
-                    state.add_edge(
-                        edge.src,
-                        edge.src_conn,
-                        tasklet,
-                        "__inp",
-                        Memlet(data=edge.src.data, subset=deepcopy(src_subset)),
-                    )
-                    written = Memlet(data=outer.data, subset=deepcopy(dst_subset), wcr=edge.data.wcr)
-                    written.wcr_nonatomic = edge.data.wcr_nonatomic
-                    written.dynamic = edge.data.dynamic
-                    state.add_edge(tasklet, "__out", exit_node, edge.dst_conn, written)
-                    state.remove_edge(edge)
-                    # The boundary memlet named the access node the path now no longer starts at
-                    for outside in state.out_edges_by_connector(exit_node, "OUT_" + edge.dst_conn[len("IN_") :]):
-                        outside.data = propagate_memlet(state, written, exit_node, False)
-                    changed = True
-        return changed
-
-    @staticmethod
-    def fill_device_constants(sdfg: SDFG) -> None:
-        """Give a ``GPU_Global`` constant a host twin and fill its device copy at entry.
-
-        Code generation emits the constant as a host ``constexpr`` and never allocates it; the device copy is
-        allocated for the whole run so the entry fill reaches every kernel.
-        """
-        for name in list(sdfg.constants_prop):
-            desc = sdfg.arrays.get(name)
-            if type(desc) is not data.Array or desc.storage != dtypes.StorageType.GPU_Global:
-                continue
-            _, value = sdfg.constants_prop.pop(name)
-            host_desc = deepcopy(desc)
-            host_desc.storage = dtypes.StorageType.Default
-            host_desc.transient = True
-            host_name = sdfg.add_datadesc(f"{name}_host", host_desc, find_new_name=True)
-            sdfg.add_constant(host_name, value, host_desc)
-            desc.transient = True
-            desc.lifetime = dtypes.AllocationLifetime.SDFG
-            fill = sdfg.add_state_before(sdfg.start_block, f"fill_{name}", is_start_block=True)
-            fill.add_nedge(fill.add_read(host_name), fill.add_write(name), Memlet.from_array(host_name, host_desc))
-
-    def device_resident(self, sdfg: SDFG) -> OrderedSet[str]:
-        """Device-resident containers qualified by holding SDFG; a Pipeline reads nonempty result as a change."""
-        placed: OrderedSet[str] = OrderedSet()
-        for nested in sdfg.all_sdfgs_recursive():
-            for name, desc in nested.arrays.items():
-                if desc.storage in GPU_RESIDENT_STORAGES:
-                    placed.add(f"{nested.cfg_id}.{name}")
-        return placed
-
-    def overwritten_before_any_read(self, sdfg: SDFG) -> OrderedSet[str]:
-        """Signature arrays whose entry value is never read, so staging them down is dead work.
-
-        Dead only if a single device write covers the whole descriptor: a partial write would copy out
-        uninitialized device memory in place of the values the copy-in would have preserved.
-
-        :param sdfg: SDFG to analyse.
-        :returns: Names for which no host-to-device copy is needed.
-        """
-        dead: OrderedSet[str] = OrderedSet()
-        for name, desc in sdfg.arrays.items():
-            if desc.transient or isinstance(desc, (data.View, data.Stream)) or is_scalar(name, sdfg):
-                continue
-            if self.read_anywhere(sdfg, name) or not self.written_in_full(sdfg, name):
-                continue
-            dead.add(name)
-        return dead
-
-    def read_anywhere(self, sdfg: SDFG, name: str) -> bool:
-        """Whether anything reads ``name`` through an access-node out-edge, an interstate edge
-        (condition/assignment), a loop header or a branch condition, or a write that folds onto the prior value (:func:`~.analysis.has_wcr_in_edge`)."""
-        for nested in sdfg.all_sdfgs_recursive():
-            for state in nested.states():
-                if any(
-                    node.data == name and (is_read(state, node) or has_wcr_in_edge(state, node))
-                    for node in state.data_nodes()
-                ):
-                    return True
-            if any(name in edge.data.used_arrays(nested.arrays) for edge in nested.all_interstate_edges()):
-                return True
-            if any(
-                memlet.data == name
-                for region in nested.all_control_flow_regions()
-                for memlet in region.get_meta_read_memlets()
-            ):
-                return True
-        return False
-
-    def written_in_full(self, sdfg: SDFG, name: str) -> bool:
-        """Whether one write provably covers every element of ``name``.
-
-        A covering subset is not enough: an indirect write may carry the whole array as its subset
-        (:func:`~.analysis.writes_whole_array`). Decline when unsure; partial writes are not combined.
-        """
-        desc = sdfg.arrays[name]
-        # A write on only some paths leaves the others to copy out what the allocation held
-        return any(
-            node.data == name and any(writes_whole_array(state, edge, desc) for edge in state.in_edges(node))
-            for state in sdfg.states()
-            if runs_on_every_path(state)
-            for node in state.data_nodes()
-        )
-
-    def kernel_local_len1_arrays(self, sdfg: SDFG) -> OrderedSet[str]:
-        """Length-1 transients written inside a trivial sequential map that a kernel encloses.
-
-        Only that shape is device-local: a real-extent map has distinct writes, and a host or GPU-scheduled map
-        needs the array to avoid a by-value scalar losing the write.
-        """
-        found: OrderedSet[str] = OrderedSet()
-        for nested in sdfg.all_sdfgs_recursive():
-            for state in nested.states():
-                scopes = state.scope_dict()
-                for entry in state.nodes():
-                    if not isinstance(entry, nodes.MapEntry) or entry.map.schedule in dtypes.GPU_SCHEDULES:
-                        continue
-                    if not all(begin == end for begin, end, _ in entry.map.range):
-                        continue
-                    if not enclosing_kernel(scopes, entry):
-                        continue
-                    for node in state.scope_subgraph(entry).nodes():
-                        if not isinstance(node, nodes.AccessNode) or node.data not in nested.arrays:
-                            continue
-                        desc = nested.arrays[node.data]
-                        if (
-                            desc.transient
-                            and is_length1_array(node.data, nested)
-                            and desc.storage not in GPU_RESIDENT_STORAGES
-                        ):
-                            found.add(node.data)
-        return found
-
-    def data_written_by_device_code(self, sdfg: SDFG) -> OrderedSet[str]:
-        """Descriptors written by a GPU-scheduled scope whose value must outlive it.
-
-        Includes writes to accesses inside the scope (a size-1 wrapper may leave nothing at its exit) and to
-        accesses outside it. Whether an inside write counts is decided by whether anything outside that kernel
-        (same or another launch) accesses it; scope, not storage, separates kernel locals from escaping values.
-        """
-        through_the_exit: OrderedSet[str] = OrderedSet()
-        written_inside: OrderedSet[str] = OrderedSet()
-        kernels_per_data: dict[str, OrderedSet[nodes.MapEntry | None]] = {}
-        accumulations: list[tuple[str, nodes.Node]] = []
-        for state in sdfg.states():
-            scopes = state.scope_dict()
-            for node in state.nodes():
-                if isinstance(node, (nodes.MapExit, nodes.LibraryNode)) and has_GPU_schedule(node):
-                    # A device call writes the results on its host connectors from host code
-                    through_the_exit |= get_data_used_by_access_nodes(
-                        sdfg, state, node, downstream=True, include_scalars=True, ordering=False, through_copies=False
-                    ) - host_connector_data(state)
-                    # A kernel inside a host map writes through that map's exit to the scalar.
-                    for edge in state.out_edges(node):
-                        if isinstance(edge.dst, nodes.MapExit) and not edge.data.is_empty():
-                            through_the_exit |= get_data_used_by_access_nodes(
-                                sdfg,
-                                state,
-                                state.memlet_path(edge)[-1].dst,
-                                downstream=True,
-                                include_scalars=True,
-                                ordering=False,
-                                through_copies=False,
-                            )
-                if not isinstance(node, nodes.AccessNode) or node.data not in sdfg.arrays:
-                    continue
-                kernel = enclosing_kernel(scopes, node)
-                kernels_per_data.setdefault(node.data, OrderedSet()).add(kernel)
-                if kernel is not None and is_written(state, node):
-                    written_inside.add(node.data)
-                accumulations += [
-                    (node.data, state.memlet_path(edge)[-1].dst) for edge in state.out_edges(node) if edge.data.wcr
-                ]
-        written = through_the_exit | OrderedSet(name for name in written_inside if len(kernels_per_data[name]) > 1)
-        # No transfer accumulates (:meth:`lift_accumulating_copies`), nor does anything accumulating its data.
-        return written | OrderedSet(
-            dst.data for src, dst in accumulations if src in written and isinstance(dst, nodes.AccessNode)
-        )
-
-    def scalars_staging_device_data(self, sdfg: SDFG, gpu_written: OrderedSet[str]) -> OrderedSet[str]:
-        """Device-only scalars whose writes copy device data into them; staging on the device avoids an
-        asynchronous host copy-back and by-value kernel argument."""
-        host, device = self.data_sides(sdfg)[:2]
-        sources: dict[str, OrderedSet[str]] = {}
-        for state in sdfg.states():
-            for node in state.data_nodes():
-                if node.data in sdfg.arrays:
-                    sources.setdefault(node.data, OrderedSet()).update(
-                        edge.src.data if isinstance(edge.src, nodes.AccessNode) else ""
-                        for edge in state.in_edges(node)
-                        if not edge.data.is_empty()
-                    )
-
-        def on_device(name: str) -> bool:
-            return name in gpu_written or (
-                name in sdfg.arrays and sdfg.arrays[name].storage is dtypes.StorageType.GPU_Global
-            )
-
-        return OrderedSet(
-            name
-            for name in device - host
-            if isinstance(sdfg.arrays[name], data.Scalar)
-            and sdfg.arrays[name].transient
-            and sources.get(name)
-            and all(on_device(source) for source in sources[name])
-        )
-
-    def refuse_host_data_the_device_writes(self, sdfg: SDFG) -> None:
-        """Raise if device code writes a container in host memory. A kernel takes a host Scalar by value and drops the write.
-        A host Array of one element is no better: finalization turns it into such a Scalar. An Array that only kernels
-        access is no host data: code generation still chooses its storage."""
-        outside: OrderedSet[str] = OrderedSet()
-        for state in sdfg.states():
-            scopes = state.scope_dict()
-            outside |= OrderedSet(node.data for node in state.data_nodes() if enclosing_kernel(scopes, node) is None)
-        offenders = [
-            (name, sdfg.arrays[name].storage.name)
-            for name in self.data_written_by_device_code(sdfg)
-            if (isinstance(sdfg.arrays[name], data.Scalar) or (name in outside and is_array(name, sdfg)))
-            and sdfg.arrays[name].storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
-        ]
-        if offenders:
-            raise ValueError(f"device code writes {offenders} in host memory, so the writes would be lost")
+        return device_resident(sdfg) or None
 
     def scalarize_locals_of_removed_trivial_maps(self, sdfg: SDFG) -> None:
         """Drop single-iteration maps, then scalarize kernel locals that lost theirs.
@@ -535,245 +144,14 @@ class OffloadToAccelerator(ppl.Pass):
         Filter against maps actually removed, not the prior census: a declined map may keep its array live, and
         scalarizing that one would pass a kernel a by-value scalar that loses the write.
         """
-        before = self.kernel_local_len1_arrays(sdfg)
+        before = kernel_local_len1_arrays(sdfg)
         if not sdfg.apply_transformations_repeated(TrivialMapElimination, validate=False, validate_all=False):
             return
-        self.cache_scopes(sdfg)
-        freed = before - self.kernel_local_len1_arrays(sdfg)
+        self.host_code.cache_scopes(sdfg)
+        freed = before - kernel_local_len1_arrays(sdfg)
         if freed:
             ConvertLengthOneArraysToScalars(recursive=True, filter=freed).apply_pass(sdfg, {})
-            self.cache_scopes(sdfg)
-
-    def touches_device_code(self, scopes: dict, node: nodes.Node) -> bool:
-        """Whether ``node`` is device code, or the boundary of a scope that is."""
-        if isinstance(node, (nodes.MapEntry, nodes.MapExit)):
-            return get_schedule(node) in dtypes.GPU_SCHEDULES
-        # Nested SDFGs are treated as device unless under a pinned host map, keeping their containers out
-        # of host staging.
-        if isinstance(node, nodes.NestedSDFG):
-            return not self.under_pinned_map(scopes, node)
-        if isinstance(node, nodes.LibraryNode):
-            return has_GPU_schedule(node)
-        return enclosing_kernel(scopes, node) is not None
-
-    def in_host_only_loop(self, state: SDFGState) -> bool:
-        """Whether the innermost loop around ``state`` holds only serial host work (no device work), so arrays
-        are copied at its boundary rather than lifted into size-1 kernels."""
-        region = state.parent_graph
-        while region is not None and not isinstance(region, SDFG):
-            if isinstance(region, LoopRegion):
-                if region not in self._host_only_loops:
-                    self._host_only_loops[region] = not any(
-                        is_device_work(node) for body in region.states() for node in body.nodes()
-                    )
-                return self._host_only_loops[region]
-            region = region.parent_graph
-        return False
-
-    def under_pinned_map(self, scopes: dict[nodes.Node, nodes.EntryNode | None], node: nodes.Node) -> bool:
-        """Whether a map pinned to the host by :func:`maps_pinned_by_host_loops` encloses ``node``."""
-        scope = scopes[node]
-        while scope is not None:
-            if scope in self._host_pinned:
-                return True
-            scope = scopes[scope]
-        return False
-
-    def data_sides(self, sdfg: SDFG) -> tuple[OrderedSet[str], OrderedSet[str], OrderedSet[str]]:
-        """Which side touches each top-level container and what is written, read off the graph rather than the
-        IR (whose hybrid resolution has already rewritten the answer)."""
-        host: OrderedSet[str] = OrderedSet()
-        device: OrderedSet[str] = OrderedSet()
-        written: OrderedSet[str] = OrderedSet()
-        for state in sdfg.states():
-            scopes = state.scope_dict()
-            # A fallback arm's conditional host reads stay out: the arm copies inside itself and must not force
-            # a copy on every execution.
-            fallback = in_sequential_specialization_arm(state)
-            # Host means code that STAYS host; a free tasklet beside device code gets wrapped in a len-1 map,
-            # so its use does not make a container host-resident.
-            hybrid = any(self.touches_device_code(scopes, node) for node in state.nodes())
-            for node in state.data_nodes():
-                if node.data not in sdfg.arrays:
-                    continue
-                if is_written(state, node):
-                    written.add(node.data)
-                for edge in state.all_edges(node):
-                    other = edge.dst if edge.src is node else edge.src
-                    if self.touches_device_code(scopes, other):
-                        device.add(node.data)
-                    elif self.is_container_copy(sdfg, state, node, other):
-                        continue
-                    elif not fallback and not hybrid:
-                        host.add(node.data)
-        return host, device, written
-
-    @staticmethod
-    def is_container_copy(sdfg: SDFG, state: SDFGState, node: nodes.AccessNode, other: nodes.Node) -> bool:
-        """Whether the edge copies one container into another with no code on either side (a view is an alias)."""
-        seen, pending = {node}, [other]
-        while pending:
-            current = pending.pop()
-            if not isinstance(current, nodes.AccessNode):
-                return False
-            seen.add(current)
-            if isinstance(sdfg.arrays.get(current.data), data.View):
-                pending.extend(n for e in state.all_edges(current) for n in (e.src, e.dst) if n not in seen)
-        return True
-
-    def read_arguments_from_host_copies(self, sdfg: SDFG) -> None:
-        """Choose the device arguments that host code reads from a copy made at entry: those no kernel touches, and those
-        nothing writes. Host work on them stays on the host. Element loads (:meth:`entry_loads`) read that copy too, or
-        run once at entry."""
-        host, device, written = self.data_sides(sdfg)
-        # The level's own interstate edges run every time: what they index is host use as well
-        host |= OrderedSet(name for edge in sdfg.edges() for name in edge.data.used_arrays(sdfg.arrays))
-        candidates = OrderedSet(
-            name
-            for name, desc in sdfg.arrays.items()
-            if desc.storage == dtypes.StorageType.GPU_Global
-            and not (desc.transient or isinstance(desc, data.Stream))
-            and not (name in device and name in written)
-        )
-        loads = {name: edges for name, edges in self.entry_loads(sdfg, written).items() if name in candidates}
-        # Loads that each run exactly once transfer their own elements: a whole-container copy would move more
-        once = OrderedSet(
-            name
-            for name, edges in loads.items()
-            if name not in host and not any(self.load_shares_a_copy(state, edge) for state, edge in edges)
-        )
-        self._read_from_host_copy = (host & candidates) | (OrderedSet(loads) - once)
-        if not loads:
-            return
-        self._entry_copy_state = sdfg.add_state_before(sdfg.start_block, "copy_element_loads", is_start_block=True)
-        for name, edges in loads.items():
-            source = name if name in once else declare_twin(sdfg, name)
-            if source != name:
-                self._entry_host_copies.add(source)
-            for state, edge in edges:
-                self.load_from_host(sdfg, self._entry_copy_state, state, edge, source)
-        # The entry state is a new block, so later steps use the refreshed scope cache.
-        self.cache_scopes(sdfg)
-
-    def entry_loads(
-        self, sdfg: SDFG, written: AbstractSet[str]
-    ) -> dict[str, list[tuple[SDFGState, MultiConnectorEdge]]]:
-        """``{argument: outermost edges}`` of the host loads of single elements that can read a copy made at entry.
-
-        A kernel reads the argument itself, so a load inside one is not among them. The argument is one no code
-        writes, the element's index depends on arguments and constants only, and the argument is read on every run:
-        one that only a branch or a loop reads may be absent (an optional argument, a pointer guarded by
-        ``is_associated``) and is loaded where it is. The two versions of a specialized loop are no such branch.
-        """
-        arguments = {str(symbol) for symbol in sdfg.free_symbols} - loop_analysis.assigned_symbols(sdfg)
-        found: dict[str, list[tuple[SDFGState, MultiConnectorEdge]]] = {}
-        unconditional: OrderedSet[str] = OrderedSet()
-        for state in sdfg.states():
-            scopes = state.scope_dict()
-            for node in state.data_nodes():
-                name = node.data
-                desc = sdfg.arrays[name]
-                if desc.transient or state.in_degree(node) > 0 or name in written or desc.optional:
-                    continue
-                for edge in state.out_edges(node):
-                    # Every use the edge fans out to must be such a load, or it would move a kernel's read
-                    leaves = state.memlet_tree(edge).leaves()
-                    if any(enclosing_kernel(scopes, leaf.dst) is not None for leaf in leaves):
-                        continue
-                    loads = [self.loads_element(state, state.memlet_path(leaf), arguments) for leaf in leaves]
-                    if None not in loads:
-                        found.setdefault(name, []).append((state, edge))
-                        if runs_in_every_version(state) and any(loads):
-                            unconditional.add(name)
-        return {name: edges for name, edges in found.items() if name in unconditional}
-
-    def load_shares_a_copy(self, state: SDFGState, edge: MultiConnectorEdge) -> bool:
-        """Whether a load behind ``edge`` can run more than once (loop, map, nested SDFG) or sits under a guard, so
-        a copy made at entry serves it."""
-        region = state.parent_graph
-        while not isinstance(region, SDFG):
-            if isinstance(region, LoopRegion):
-                return True
-            region = region.parent_graph
-        scopes = state.scope_dict()
-        return not runs_on_every_path(state) or any(
-            scopes[leaf.dst] is not None or isinstance(leaf.dst, nodes.NestedSDFG)
-            for leaf in state.memlet_tree(edge).leaves()
-        )
-
-    def loads_element(
-        self, state: SDFGState, path: list[MultiConnectorEdge], arguments: AbstractSet[str]
-    ) -> bool | None:
-        """Whether ``path`` copies one element, indexed by ``arguments``, into a host scalar: directly, or inside
-        a nested SDFG that does nothing else with what it is handed. ``None`` if it does anything else, else
-        whether a load runs whenever ``state.sdfg`` does.
-        """
-        sdfg, source, target = state.sdfg, path[0].src, path[-1].dst
-        # The memlet may name the scalar (``a[0] <- table[i]``), so its own subset need not be the element read
-        subset = path[-1].data.get_src_subset(path[-1], state)
-        if subset is None or not {str(symbol) for symbol in subset.free_symbols} <= arguments:
-            return None
-        if isinstance(target, nodes.AccessNode):
-            desc = sdfg.arrays[target.data]
-            element = sdfg.arrays[source.data].total_size != 1 and desc.transient and desc.total_size == 1
-            # A value only device code takes is copied on the device: it is no reason to copy the argument to the host
-            element = element and not self.is_device_value(sdfg, target.data)
-            return runs_on_every_path(state) if element and subset.num_elements() == 1 else None
-        if not isinstance(target, nodes.NestedSDFG) or path[-1].dst_conn in target.out_connectors:
-            return None
-        body, name = target.sdfg, path[-1].dst_conn
-        inner = [
-            (body_state, body_state.memlet_path(edge))
-            for body_state in body.states()
-            for node in body_state.data_nodes()
-            if node.data == name
-            for edge in body_state.out_edges(node)
-        ]
-        if any(name in edge.data.free_symbols for edge in body.all_interstate_edges()):
-            return None
-        # The body's symbols are what the binding maps to the arguments of this level
-        bound = {
-            str(symbol)
-            for symbol, value in target.symbol_mapping.items()
-            if {str(free) for free in symbolic.pystr_to_symbolic(value).free_symbols} <= arguments
-        } - loop_analysis.assigned_symbols(body)
-        loads = [self.loads_element(body_state, inner_path, bound) for body_state, inner_path in inner]
-        if not loads or None in loads:
-            return None
-        return runs_in_every_version(state) and any(loads)
-
-    def load_from_host(
-        self, sdfg: SDFG, entry: SDFGState, state: SDFGState, edge: MultiConnectorEdge, host_name: str
-    ) -> None:
-        """Point the element loads behind ``edge`` (:meth:`entry_loads`) at ``host_name`` (the argument itself for one
-        that gets no host copy), and move a load into a scalar nothing else writes to ``entry``. A guarded load stays
-        where it is: the element it reads need not exist when its guard fails."""
-        tree = state.memlet_tree(edge)
-        nested = [path_edge for path_edge in tree if isinstance(path_edge.dst, nodes.NestedSDFG)]
-        source, target = edge.src, edge.dst
-        if source.data != host_name:
-            for path_edge in tree:
-                if path_edge.data.data == source.data:
-                    path_edge.data.data = host_name
-            state.remove_edge(edge)
-            source_name, source = source, state.add_access(host_name)
-            edge = state.add_edge(source, None, target, edge.dst_conn, edge.data)
-            if state.degree(source_name) == 0:
-                state.remove_node(source_name)
-        for path_edge in nested:
-            path_edge.dst.sdfg.arrays[path_edge.dst_conn].storage = sdfg.arrays[host_name].storage
-        if not isinstance(target, nodes.AccessNode) or state is entry or not runs_on_every_path(state):
-            return
-        writers = [s for s in sdfg.states() for n in s.data_nodes() if n.data == target.data and s.in_degree(n)]
-        if len(writers) != 1 or state.in_degree(target) != 1:
-            return
-        copies = [node for node in entry.data_nodes() if node.data == host_name]
-        copied = copies[0] if copies else entry.add_access(host_name)
-        entry.add_edge(copied, None, entry.add_access(target.data), None, edge.data)
-        state.remove_edge(edge)
-        for node in (source, target):
-            if state.degree(node) == 0:
-                state.remove_node(node)
+            self.host_code.cache_scopes(sdfg)
 
     @staticmethod
     def fuse_adjacent_maps(sdfg: SDFG) -> None:
@@ -792,23 +170,24 @@ class OffloadToAccelerator(ppl.Pass):
         # Names already converted; signature descriptors are staged beside the ABI array and copied, so
         # track attempts or they are requested forever.
         attempted: OrderedSet[str] = OrderedSet()
-        self.initialize_device_tables_on_the_device(sdfg)
+        initialize_device_tables_on_the_device(self.host_code, sdfg)
+        locations = Locations(self.host_code, self.entry_copies)
 
         # A round converts a name it has not tried (``attempted`` only grows) or wraps host work into kernels, which
         # exposes the containers they write: at most two changes per container, then a round that changes nothing.
         for _ in range(2 * len(sdfg.arrays) + 1):
             # step 2: on which side each state uses its containers
-            self._hybrid_states: OrderedSet[SDFGState] = OrderedSet()
+            locations.hybrid_states = OrderedSet()
             wants: dict[SDFGState, dict[str, Side]] = {}
             for state in sdfg.states():
-                on_device, on_host = self.get_data_locations_of_state(sdfg, state)
+                on_device, on_host = locations.of_state(sdfg, state)
                 wants[state] = dict.fromkeys(on_device, Side.DEVICE) | dict.fromkeys(on_host, Side.HOST)
 
             # step 3: resolve hybrid states
             new_maps: OrderedSet[tuple[nodes.MapEntry, nodes.MapExit]] = OrderedSet()
-            if self._hybrid_states:
-                for state in self._hybrid_states:
-                    new_maps |= self.make_size1_map_wrappers(sdfg, state)
+            if locations.hybrid_states:
+                for state in locations.hybrid_states:
+                    new_maps |= make_size1_map_wrappers(self.host_code, sdfg, state)
 
             if new_maps:
                 # No validation: host reads of device storage are renamed only by ``Placement``
@@ -822,17 +201,17 @@ class OffloadToAccelerator(ppl.Pass):
             all_len1arrays: OrderedSet[str] = OrderedSet(
                 data_name for data_name in sdfg.arrays if is_length1_array(data_name, sdfg)
             )
-            gpu_written = self.data_written_by_device_code(sdfg)
+            gpu_written = data_written_by_device_code(sdfg)
 
             to_len1_arrays = (
-                (all_scalars & gpu_written) | self.scalars_staging_device_data(sdfg, gpu_written)
+                (all_scalars & gpu_written) | scalars_staging_device_data(self.host_code, sdfg, gpu_written)
             ) - attempted
             # ``__return`` stays by reference: the caller reads the result back through it.
             to_scalars = {
                 name
                 for name in (all_len1arrays - gpu_written) - attempted
                 # An argument copied to the host is read there already: staging it as a scalar copies it twice
-                if not name.startswith("__return") and name not in self._read_from_host_copy
+                if not name.startswith("__return") and name not in self.entry_copies.arguments
             }
             attempted |= to_len1_arrays | to_scalars
             # Track what conversions REWROTE, not requests: declined descriptors stay declined each round,
@@ -849,8 +228,8 @@ class OffloadToAccelerator(ppl.Pass):
                 )
                 # The scalars of a body that launches kernels too: its host work can then run where its arrays are. Not
                 # those in a kernel, which each thread has for itself.
-                self.cache_scopes(sdfg)
-                for body in self.host_bodies(sdfg):
+                self.host_code.cache_scopes(sdfg)
+                for body in self.host_code.host_bodies(sdfg):
                     rewritten |= ConvertScalarsToLengthOneArrays(recursive=False).apply_pass(body, {}) or OrderedSet()
                 # Kernel-written scalars must be placed by location, not left pinned as a Register handed by value.
                 for name in to_len1_arrays & rewritten:
@@ -869,7 +248,7 @@ class OffloadToAccelerator(ppl.Pass):
 
             # Track wrappers BUILT, not requests: a declined partition is a fixed point, not progress.
             if rewritten or new_maps:  # sdfg has been changed
-                self.cache_scopes(sdfg)
+                self.host_code.cache_scopes(sdfg)
                 continue  # repeat phases 2 - 4
 
             break  # else the sides are right for the current SDFG
@@ -884,133 +263,11 @@ class OffloadToAccelerator(ppl.Pass):
         Placement(
             sdfg,
             wants,
-            self._no_copy_in_needed,
-            self._read_from_host_copy,
-            self._entry_copy_state,
-            self._overlapping_arguments,
+            self.no_copy_in_needed,
+            self.entry_copies.arguments,
+            self.entry_copies.state,
+            self.overlapping_arguments,
         ).apply()
-
-    def initialize_device_tables_on_the_device(self, sdfg: SDFG) -> None:
-        """Fill host-initialized tables with one size-1 kernel per state when a later kernel reads them.
-
-        A table also read on the host keeps its host fill and gets a device twin the kernels read instead. Fills with
-        work between them that waits for the first and precedes the second take a kernel on each side of it.
-        """
-        regions: dict[SDFGState, OrderedSet[nodes.Tasklet]] = {}
-        for name, (state, tasklets, twin_states) in self.device_tables(sdfg).items():
-            self.order_fills_directly(state, tasklets)
-            if twin_states is not None:
-                tasklets = self.fill_device_twin(sdfg, state, tasklets, name, twin_states)
-            regions.setdefault(state, OrderedSet()).update(tasklets)
-        for state, region in regions.items():
-            for piece in convex_pieces(state, region):
-                wrap_region_in_size1_map(state, piece)
-        if regions:
-            self.cache_scopes(sdfg)
-
-    def order_fills_directly(self, state: SDFGState, tasklets: OrderedSet[nodes.Tasklet]) -> None:
-        """Move each ordering edge ``write node -> fill`` between two fills of a table onto what the write node waits
-        for: the node stays outside the kernel of the fills, and a path through it would leave and re-enter it."""
-        written = OrderedSet(e.dst for tasklet in tasklets for e in state.out_edges(tasklet) if not e.data.is_empty())
-        for node in written:
-            for order in state.out_edges(node):
-                if order.data.is_empty() and order.dst in tasklets:
-                    for before in OrderedSet(e.src for e in state.in_edges(node)):
-                        state.add_nedge(before, order.dst, Memlet())
-                    state.remove_edge(order)
-
-    def device_tables(self, sdfg: SDFG) -> dict[str, tuple[SDFGState, OrderedSet[nodes.Tasklet], list | None]]:
-        """Tables to fill on the device: ``name -> (fill state, fill tasklets, device-side states or None)``.
-
-        Requires a transient array read by a kernel, written only by single-output scalar-input tasklets in
-        one top-level state, and never written by a kernel (host and device copies must agree). ``None`` means
-        move the fill; otherwise lists host-only states reading the twin. Tables read both ways stay untouched.
-        """
-        host_read: OrderedSet[str] = OrderedSet(
-            name for edge in sdfg.all_interstate_edges() for name in edge.data.used_arrays(sdfg.arrays)
-        )
-        for region in sdfg.all_control_flow_regions():
-            host_read |= OrderedSet(memlet.data for memlet in region.get_meta_read_memlets() if memlet.data is not None)
-        refused: OrderedSet[str] = OrderedSet()
-        fills: dict[str, dict[SDFGState, OrderedSet[nodes.Tasklet]]] = {}
-        #: Per table and state, the sides touching it there: True for device code, False for host code.
-        sides: dict[str, dict[SDFGState, set[bool]]] = {}
-        for state in sdfg.states():
-            scopes = self._cached_scopes[state]
-            looped = bool(enclosing_loops(state))
-            for node in state.data_nodes():
-                desc = sdfg.arrays.get(node.data)
-                if type(desc) is not data.Array or not desc.transient or is_length1_array(node.data, sdfg):
-                    continue
-                touched = sides.setdefault(node.data, {}).setdefault(state, set())
-                if enclosing_kernel(scopes, node):
-                    touched.add(True)
-                    if any(
-                        not isinstance(edge.src, nodes.EntryNode) and not edge.data.is_empty()
-                        for edge in state.in_edges(node)
-                    ):
-                        refused.add(node.data)
-                    continue
-                for edge in state.out_edges(node):
-                    if isinstance(edge.dst, nodes.MapEntry) and has_GPU_schedule(edge.dst):
-                        touched.add(True)
-                    elif not edge.data.is_empty():
-                        touched.add(False)
-                        host_read.add(node.data)
-                for edge in state.in_edges(node):
-                    if edge.data.is_empty():
-                        continue
-                    if not looped and self.fills_from_scalars(sdfg, state, scopes, edge.src):
-                        fills.setdefault(node.data, {}).setdefault(state, OrderedSet()).add(edge.src)
-                        touched.add(False)
-                    else:
-                        refused.add(node.data)
-        tables: dict[str, tuple[SDFGState, OrderedSet[nodes.Tasklet], list[SDFGState] | None]] = {}
-        for name, per_state in fills.items():
-            if name in refused or len(per_state) != 1 or not any(True in on for on in sides[name].values()):
-                continue
-            ((state, tasklets),) = per_state.items()
-            if name not in host_read:
-                tables[name] = (state, tasklets, None)
-            elif all(len(on) < 2 for on in sides[name].values()):
-                tables[name] = (state, tasklets, [other for other, on in sides[name].items() if True in on])
-        return tables
-
-    def fill_device_twin(
-        self, sdfg: SDFG, state: SDFGState, tasklets: OrderedSet[nodes.Tasklet], name: str, twin_states: list
-    ) -> OrderedSet[nodes.Tasklet]:
-        """Clone the fill of ``name`` onto a device twin, point ``twin_states`` at it, return the clones;
-        the twin takes the copy analysis's device name."""
-        twin = twin_name(name, "gpu")
-        desc = deepcopy(sdfg.arrays[name])
-        desc.storage = dtypes.StorageType.GPU_Global
-        sdfg.add_datadesc(twin, desc)
-        for other in twin_states:
-            rename_in_state(other, {name: twin})
-        target = state.add_access(twin)
-        clones: dict[nodes.Node, nodes.Tasklet] = {tasklet: deepcopy(tasklet) for tasklet in tasklets}
-        for tasklet, clone in clones.items():
-            state.add_node(clone)
-            for edge in state.in_edges(tasklet):
-                source = clones.get(edge.src, edge.src)
-                state.add_edge(source, edge.src_conn, clone, edge.dst_conn, deepcopy(edge.data))
-            (write,) = (edge for edge in state.out_edges(tasklet) if not edge.data.is_empty())
-            memlet = deepcopy(write.data)
-            memlet.data = twin
-            state.add_edge(clone, write.src_conn, target, None, memlet)
-        return OrderedSet(clones.values())
-
-    def fills_from_scalars(self, sdfg: SDFG, state: SDFGState, scopes: dict, node: nodes.Node) -> bool:
-        """A top-level tasklet with one output whose every input is a scalar, or that has none."""
-        return (
-            isinstance(node, nodes.Tasklet)
-            and scopes[node] is None
-            and state.out_degree(node) == 1
-            and all(
-                edge.data.is_empty() or (isinstance(edge.src, nodes.AccessNode) and is_scalar(edge.src.data, sdfg))
-                for edge in state.in_edges(node)
-            )
-        )
 
     def offload_host_level_bodies(self, sdfg: SDFG) -> None:
         """Place again inside every nested SDFG still host code: each body is its own level.
@@ -1019,314 +276,21 @@ class OffloadToAccelerator(ppl.Pass):
         device arrays, which the level's analysis does not place within.
         """
         # Copy states are new; cached scopes predate them.
-        self.cache_scopes(sdfg)
+        self.host_code.cache_scopes(sdfg)
         for state in sdfg.states():
-            for node in self.host_level_nested_sdfgs(state, None):
+            for node in self.host_code.host_level_nested_sdfgs(state, None):
                 overlapping = join_connectors(state, node)
-                self.stage_device_scalar_bindings(sdfg, state, node)
-                self.inherit_binding_storage(sdfg, state, node)
+                stage_device_scalar_bindings(sdfg, state, node)
+                inherit_binding_storage(sdfg, state, node)
                 body = type(self)()
-                body._overlapping_arguments = overlapping
+                body.overlapping_arguments = overlapping
                 # Found tree-wide by ``find_taskloops``: a host map or pinned map of the body is one of these.
-                body._taskloops = self._taskloops
-                body._host_map_entries = self._host_map_entries
-                body._host_pinned = self._host_pinned
-                body._callbacks = self._callbacks
+                body.host_code = dataclasses.replace(self.host_code, scopes={}, scope_children={})
                 # The body places its own level, so it needs the state ``apply_pass`` seeds.
-                body._no_copy_in_needed = body.overwritten_before_any_read(node.sdfg)
-                body.cache_scopes(node.sdfg)
+                body.no_copy_in_needed = overwritten_before_any_read(node.sdfg)
+                body.host_code.cache_scopes(node.sdfg)
                 body.place_and_copy(node.sdfg)
                 body.offload_host_level_bodies(node.sdfg)
-
-    def stage_device_scalar_bindings(self, sdfg: SDFG, state: SDFGState, nsdfg_node: nodes.NestedSDFG) -> None:
-        """Materialize on the host a device element bound to a scalar connector that host code reads.
-
-        Scalar connectors name one element by reference and have no copy-back; staging the element at the
-        binding site gives host code valid memory. Inputs only, and only when read outside a kernel. The copy
-        goes on the outermost one-element edge of the binding path, with a fresh memlet and a host path to
-        the connector through the same scopes; the old path is removed up to the first connector still read.
-        """
-        for edge in list(state.in_edges(nsdfg_node)):
-            if edge.data is None or edge.data.is_empty() or edge.dst_conn is None:
-                continue
-            body = nsdfg_node.sdfg
-            if edge.dst_conn not in body.arrays or not is_scalar(edge.dst_conn, body):
-                continue
-            if required(sdfg.arrays[required(edge.data.data)]).storage not in GPU_RESIDENT_STORAGES:
-                continue
-            if not self.read_outside_a_kernel(body, edge.dst_conn):
-                continue
-            desc = body.arrays[edge.dst_conn]
-            host_name, _ = sdfg.add_scalar(
-                f"{edge.dst_conn}_host",
-                desc.dtype,
-                transient=True,
-                storage=dtypes.StorageType.Default,
-                find_new_name=True,
-            )
-            staged = state.add_access(host_name)
-            path = state.memlet_path(edge)
-            # Memlets only widen outward, so the one-element edges are a suffix of the path.
-            top = len(path) - 1
-            while top > 0 and path[top - 1].data.num_elements() == 1:
-                top -= 1
-            # Stage from the path's own source/connector (a second access node would be orphaned) with a
-            # fresh memlet: the outer edge's volume counts map iterations, while the copy reads once.
-            element = Memlet(data=path[top].data.data, subset=deepcopy(path[top].data.subset))
-            state.add_edge(path[top].src, path[top].src_conn, staged, None, element)
-            state.add_memlet_path(
-                staged,
-                *(step.dst for step in path[top:-1]),
-                nsdfg_node,
-                dst_conn=edge.dst_conn,
-                memlet=Memlet.from_array(host_name, sdfg.arrays[host_name]),
-            )
-            state.remove_memlet_path(edge, remove_orphans=True)
-
-    def read_outside_a_kernel(self, sdfg: SDFG, name: str) -> bool:
-        """True if ``name`` is read anywhere in ``sdfg`` that a device schedule does not cover."""
-        for nested in sdfg.all_sdfgs_recursive():
-            for state in nested.states():
-                for node in state.data_nodes():
-                    if node.data == name and is_read(state, node) and not is_devicelevel_gpu(nested, state, node):
-                        return True
-            for edge in nested.all_interstate_edges():
-                if name in edge.data.used_arrays(nested.arrays):
-                    return True
-            # A branch or loop condition names a scalar bare, so it reaches no memlet.
-            if any(
-                name in region.used_symbols(all_symbols=False, with_contents=False)
-                for region in nested.all_control_flow_regions()
-            ):
-                return True
-        return False
-
-    def host_level_nested_sdfgs(self, state: SDFGState, entry: nodes.MapEntry | None):
-        """Nested SDFGs under ``entry`` reached through taskloops and host maps only; one below a kernel is
-        device code."""
-        for node in self._cached_scope_children[state].get(entry, ()):
-            if isinstance(node, nodes.NestedSDFG):
-                yield node
-            elif isinstance(node, nodes.MapEntry) and (
-                node in self._taskloops or node in self._host_map_entries or node in self._host_pinned
-            ):
-                yield from self.host_level_nested_sdfgs(state, node)
-
-    def host_bodies(self, sdfg: SDFG) -> Iterator[SDFG]:
-        """The nested SDFGs of ``sdfg`` that are host code, at any depth."""
-        for state in sdfg.states():
-            for node in self.host_level_nested_sdfgs(state, None):
-                yield node.sdfg
-                yield from self.host_bodies(node.sdfg)
-
-    def inherit_binding_storage(self, sdfg: SDFG, state: SDFGState, nsdfg_node: nodes.NestedSDFG) -> None:
-        """Bind inner descriptors to their outer storage: the body reads these as starting locations."""
-        for edge in state.in_edges(nsdfg_node) + state.out_edges(nsdfg_node):
-            if edge.data is None or edge.data.is_empty():
-                continue
-            connector = edge.dst_conn if edge.dst is nsdfg_node else edge.src_conn
-            if connector is None or connector not in nsdfg_node.sdfg.arrays:
-                continue
-            inner = nsdfg_node.sdfg.arrays[connector]
-            # Arrays only: a scalar connector binds one element by reference and has no own storage, so
-            # giving it device storage makes host reads of it invalid.
-            if isinstance(inner, data.Scalar):
-                continue
-            inner.storage = required(sdfg.arrays[required(edge.data.data)]).storage
-
-    def cache_scopes(self, sdfg):
-        # Nested SDFGs too: a taskloop body is a host level.
-        self._cached_scopes = {}
-        self._cached_scope_children = {}
-        for nested in sdfg.all_sdfgs_recursive():
-            for state in nested.states():
-                self._cached_scopes[state] = state.scope_dict()
-                self._cached_scope_children[state] = state.scope_children()
-
-    # STEP 1
-    def find_taskloops(self, sdfg: SDFG) -> None:
-        """Record maps belonging on the host (e.g. one enclosing a device-wide library node issued by host code)."""
-        self._taskloops = taskloop_maps(sdfg)
-        for nested in sdfg.all_sdfgs_recursive():
-            names = callback_symbol_names(nested)
-            self._callbacks |= OrderedSet(
-                node for state in nested.states() for node in state.nodes() if is_callback_tasklet(node, names)
-            )
-        # Keep host maps apart from taskloops: they do not become kernels and skip taskloop-specific handling.
-        self._host_map_entries = host_maps(sdfg, self._host_maps)
-        # A host map launches the kernels under it; a pinned map keeps its whole subtree host code.
-        self._host_pinned = maps_pinned_by_host_loops(sdfg)
-        # A map around a fixed-size call no kernel can run stays host code with its operands and calls.
-        host_calls = OrderedSet(
-            entry
-            for state, children in self._cached_scope_children.items()
-            for entry in children
-            if entry in self._taskloops
-            and encloses_device_wide_libnode(state, entry, children, is_fixed_size_host_call)
-        )
-        self._taskloops -= host_calls
-        self._host_pinned |= host_calls
-        # The experimental device code generator has no streams: a map pushing to or popping from one stays host code.
-        if Config.get("compiler", "cuda", "implementation") == "experimental":
-            self._host_pinned |= OrderedSet(
-                entry
-                for state, children in self._cached_scope_children.items()
-                for entry in children
-                if isinstance(entry, nodes.MapEntry)
-                and any(
-                    edge.data.data is not None and isinstance(state.sdfg.arrays[edge.data.data], data.Stream)
-                    for edge in state.scope_subgraph(entry).edges()
-                )
-            )
-        # What runs in a pinned map is host code, a library call too: nothing in it launches kernels (qe_vexx_k's band
-        # loop around an FFT, in the in-order arm of its run-time version)
-        inside = maps_within(sdfg, self._host_pinned)
-        self._taskloops -= inside
-        self._host_map_entries -= inside
-
-    def is_kernel(self, node: nodes.MapEntry, host_level: bool) -> bool:
-        """Whether the map ``node``, at a host level or not, is a kernel: see :meth:`assign_schedules`."""
-        return (
-            host_level
-            and node not in self._host_pinned
-            and node not in self._taskloops
-            and node not in self._host_map_entries
-        )
-
-    def isolate_small_kernel_axes(self, sdfg: SDFG) -> bool:
-        """Move ``SMALL`` axes of each kernel, and short axes it reduces over, off its grid into a nested sequential map.
-
-        Keeps larger axes as grid in original order; a kernel over only ``SMALL`` axes collapses to its
-        larger-axis map if possible. Returns whether any map changed.
-        """
-        # The root's too: a scale reaches a nested SDFG offloaded on its own through its symbol mapping.
-        root = sdfg
-        while root.parent_sdfg is not None:
-            root = root.parent_sdfg
-        small = any(nested.symbol_repo.small for nested in root.all_sdfgs_recursive())
-        resolver = SymbolResolver()
-        changed = False
-        for state, entry in self.kernel_maps(sdfg):
-            if small and isolate_small_map_axes(state, entry, resolver) is not None:
-                changed = True
-            else:
-                changed |= isolate_short_reduced_axes(state, entry)
-        return changed
-
-    def kernel_maps(self, sdfg: SDFG) -> list[tuple[SDFGState, nodes.MapEntry]]:
-        """Every map :meth:`assign_schedules` will make a kernel, with its state, nested SDFGs included."""
-        kernels: list[tuple[SDFGState, nodes.MapEntry]] = []
-
-        def walk(state: SDFGState, entry, host_level: bool) -> None:
-            for node in self._cached_scope_children[state].get(entry, ()):
-                if isinstance(node, nodes.MapEntry):
-                    is_kernel = self.is_kernel(node, host_level)
-                    if is_kernel:
-                        kernels.append((state, node))
-                    walk(state, node, host_level and not is_kernel and node not in self._host_pinned)
-                elif isinstance(node, nodes.NestedSDFG):
-                    for nested_state in node.sdfg.states():
-                        walk(nested_state, None, host_level)
-
-        for state in sdfg.states():
-            walk(state, None, True)
-        return kernels
-
-    def lift_serial_loops_beside_kernels(self, sdfg: SDFG) -> bool:
-        """Run a short map-free loop beside kernels as one size-1 kernel.
-
-        Wrapping it reads arrays where neighbouring kernels leave them instead of copying at each loop boundary;
-        long loops stay host code (:meth:`serial_loop_beside_kernels`). Returns whether any loop was wrapped.
-        """
-        lifted = False
-        for loop in list(sdfg.all_control_flow_regions()):
-            if not isinstance(loop, LoopRegion) or loop.sdfg is not sdfg or not self.serial_loop_beside_kernels(loop):
-                continue
-            state = nest_sdfg_subgraph(sdfg, SubgraphView(loop.parent_graph, [loop]))
-            body = OrderedSet(node for node in state.nodes() if isinstance(node, nodes.NestedSDFG))
-            wrap_region_in_size1_map(state, body)
-            lifted = True
-        return lifted
-
-    def serial_loop_beside_kernels(self, loop: LoopRegion) -> bool:
-        """Whether ``loop`` is map/library/nested-SDFG/callback/view/jump-free, touches an array, sits inside device work,
-        and either sweeps an array slice or its whole nest has few trips (:func:`few_trips`).
-
-        A view stays out because the ``views`` edge would be cut by the nested SDFG's connector; loops inside a
-        host-only loop stay host code.
-        """
-        body = list(loop.all_nodes_recursive())
-        if any(
-            isinstance(node, (nodes.MapEntry, nodes.LibraryNode, nodes.NestedSDFG)) or node in self._callbacks
-            for node, _ in body
-        ):
-            return False
-        if any(
-            isinstance(node, nodes.AccessNode) and isinstance(loop.sdfg.arrays[node.data], data.View)
-            for node, _ in body
-        ):
-            return False
-        if any(isinstance(block, (BreakBlock, ContinueBlock, ReturnBlock)) for block in loop.all_control_flow_blocks()):
-            return False
-        if not any(isinstance(node, nodes.AccessNode) and is_array(node.data, loop.sdfg) for node, _ in body):
-            return False
-        outer = loop.parent_graph
-        while not isinstance(outer, (LoopRegion, SDFG)):
-            outer = outer.parent_graph
-        if not isinstance(outer, LoopRegion) or not any(
-            is_device_work(node) for node, parent in outer.all_nodes_recursive()
-        ):
-            return False
-        # Cost rule: one thread for a short nest or direct array-slice sweep (copies move the whole array);
-        # other long nests and long gathers/scatters stay on the host.
-        levels = [region for region in loop.all_control_flow_regions(recursive=True) if isinstance(region, LoopRegion)]
-        gathers = any(
-            data_derived(loop.sdfg, set(map(str, symbolic.free_symbols_and_functions(value) | symbolic.arrays(value))))
-            for edge in loop.all_interstate_edges()
-            for value in map(symbolic.pystr_to_symbolic, edge.data.assignments.values())
-        )
-        if not gathers and any(
-            isinstance(node, nodes.AccessNode) and len(loop.sdfg.arrays[node.data].shape) > len(levels)
-            for node, parent in body
-        ):
-            return True
-        facts = SymbolResolver().facts_at(loop)
-        return all(few_trips(region, facts) for region in levels)
-
-    def hoist_kernel_guards(self, sdfg: SDFG) -> bool:
-        """Hoist a kernel-wide guard testing only symbols the kernel does not vary onto the host.
-
-        :returns: whether the SDFG changed.
-        """
-        changed = False
-        tried: OrderedSet[nodes.MapEntry] = OrderedSet()
-        while True:
-            for state, entry in self.kernel_maps(sdfg):
-                if entry in tried:
-                    continue
-                tried.add(entry)
-                inside = [
-                    node for node in self._cached_scope_children[state][entry] if not isinstance(node, nodes.MapExit)
-                ]
-                if len(inside) != 1 or not isinstance(inside[0], nodes.NestedSDFG):
-                    continue
-                body = inside[0].sdfg
-                guards = [block for block in body.nodes() if isinstance(block, ConditionalBlock)]
-                # A guard reading data would have the host read device data
-                if not guards or any(
-                    condition.get_free_symbols() & body.arrays.keys()
-                    for block in guards
-                    for condition, _ in block.branches
-                    if condition is not None
-                ):
-                    continue
-                # 0 is a state split that moved no guard: the cached scopes are stale all the same
-                if hoist_map_invariant_guards(state.sdfg, target=entry) is not None:
-                    changed = True
-                    self.cache_scopes(sdfg)
-                    break
-            else:
-                return changed
 
     def assign_schedules(self, sdfg: SDFG, host_level: bool = True) -> None:
         """``GPU_Device`` at a host level, ``Sequential`` below one; a taskloop keeps its body host-level.
@@ -1338,13 +302,13 @@ class OffloadToAccelerator(ppl.Pass):
         """
 
         def walk(state: SDFGState, entry, host_level: bool) -> None:
-            for node in self._cached_scope_children[state].get(entry, ()):
+            for node in self.host_code.scope_children[state].get(entry, ()):
                 if isinstance(node, nodes.MapEntry):
                     if host_level and node.map.schedule == dtypes.ScheduleType.GPU_Device:
                         # Already offloaded: its interior, including thread-block maps, is resolved.
                         continue
-                    pinned = node in self._host_pinned
-                    is_kernel = self.is_kernel(node, host_level)
+                    pinned = node in self.host_code.pinned
+                    is_kernel = self.host_code.is_kernel(node, host_level)
                     was_sequential = node.map.schedule == dtypes.ScheduleType.Sequential
                     self.set_schedule(
                         node, dtypes.ScheduleType.GPU_Device if is_kernel else dtypes.ScheduleType.Sequential
@@ -1359,7 +323,7 @@ class OffloadToAccelerator(ppl.Pass):
                         )
                         is None
                     ):
-                        inner = self.host_maps_under(state, node)
+                        inner = self.host_code.host_maps_under(state, node)
                         if inner is not None:
                             node.map.schedule = dtypes.ScheduleType.CPU_Multicore
                             for scope in inner:  # one parallel region: the outermost map is the threaded one
@@ -1377,88 +341,6 @@ class OffloadToAccelerator(ppl.Pass):
         for state in sdfg.states():
             walk(state, None, host_level)
 
-    def host_maps_under(self, state: SDFGState, entry: nodes.MapEntry) -> list[nodes.MapEntry] | None:
-        """The threaded maps in the scope of ``entry``, nested SDFGs included; None when the scope holds device work."""
-        threaded = []
-        pending = list(self._cached_scope_children[state].get(entry, ()))
-        while pending:
-            node = pending.pop()
-            if isinstance(node, (nodes.MapEntry, nodes.LibraryNode)) and has_GPU_schedule(node):
-                return None
-            if isinstance(node, nodes.MapEntry):
-                if node.map.schedule == dtypes.ScheduleType.CPU_Multicore:
-                    threaded.append(node)
-                pending += self._cached_scope_children[state].get(node, ())
-            elif isinstance(node, nodes.NestedSDFG):
-                for n, _ in node.sdfg.all_nodes_recursive():
-                    if isinstance(n, (nodes.MapEntry, nodes.LibraryNode)) and has_GPU_schedule(n):
-                        return None
-                    if isinstance(n, nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.CPU_Multicore:
-                        threaded.append(n)
-        return threaded
-
-    def isolate_host_library_nodes(self, sdfg: SDFG) -> bool:
-        """Give each host-kept library node its own state when its state has device work.
-
-        Otherwise hybrid resolution moves the state's arrays to the device and the host call reads device memory;
-        a pinned host map gets its own state the same way, also beside a host map that launches kernels. Returns whether
-        any state was split.
-        """
-        changed = False
-        launchers = self._taskloops | self._host_map_entries
-        pending = list(sdfg.states())
-        while pending:
-            state = pending.pop()
-            scopes = state.scope_dict()
-            top = [node for node in state.nodes() if scopes[node] is None]
-            for node in top:
-                pinned = node in self._host_pinned
-                if not (pinned or isinstance(node, nodes.LibraryNode)) or has_GPU_schedule(node):
-                    continue
-                if not any(is_device_work(other) or other in launchers for other in top if other is not node):
-                    continue
-                if pinned:
-                    isolated = isolate_map(state, node)
-                    # the split-off upstream state comes before; a loop or branch there was not split
-                    before = isolated.parent_graph.predecessors(isolated)
-                    pending += [state, *(block for block in before if isinstance(block, SDFGState))]
-                    changed = True
-                    break
-                if not isolate_nested_sdfg(state, node, test_if_applicable=True):
-                    continue
-                pre, _, post = isolate_nested_sdfg(state, node)
-                pending += [pre, post]
-                changed = True
-                break
-        return changed
-
-    def isolate_callbacks(self, sdfg: SDFG) -> bool:
-        """Give each callback its own state if its state holds other work, which can go to the device while the callback
-        reads the same data on the host. Returns whether any state was split."""
-        changed = False
-        pending = (
-            [state for nested in sdfg.all_sdfgs_recursive() for state in nested.states()] if self._callbacks else []
-        )
-        while pending:
-            state = pending.pop()
-            code = [node for node in state.scope_children()[None] if isinstance(node, nodes.CodeNode | nodes.EntryNode)]
-            callback = next((node for node in code if node in self._callbacks), None)
-            if callback is None or len(code) == 1:
-                continue
-            if isolate_nested_sdfg(state, callback, test_if_applicable=True):
-                pre, _, post = isolate_nested_sdfg(state, callback)
-                pending += [pre, post]
-                changed = True
-        return changed
-
-    def callback_arrays(self, sdfg: SDFG, state: SDFGState) -> OrderedSet[str]:
-        """The arrays that the callbacks of ``state`` read and write, on the host."""
-        arrays: OrderedSet[str] = OrderedSet()
-        for node in state.nodes():
-            if node in self._callbacks:
-                arrays |= self.get_arrays_used_by_node(sdfg, state, node)
-        return arrays
-
     def set_schedule(self, node, schedule: dtypes.ScheduleType) -> None:
         # Sequential specifically: Default can be lowered to CUDA in the wrong places.
         if schedule is dtypes.ScheduleType.Sequential and has_GPU_schedule(node):
@@ -1467,640 +349,6 @@ class OffloadToAccelerator(ppl.Pass):
                 f"schedule before pass. Node {node} has schedule type {get_schedule(node)}"
             )
         node.schedule = schedule
-
-    def get_arrays_used_by_edge(self, sdfg: SDFG, state: SDFGState, edge, is_out_edge: bool):
-        if edge.data and not edge.data.is_empty():
-            data_name = edge.data.data
-
-            if is_array(data_name, sdfg):  # array access on edge
-                return OrderedSet([data_name])
-
-            elif is_view(data_name, sdfg):  # view -> we need to find the corresponding view access node by iteration.
-                for n in state.data_nodes():
-                    if n.data == data_name:
-                        if is_out_edge:
-                            return get_data_used_by_access_nodes(sdfg, state, n, downstream=True)
-                        return get_data_used_by_access_nodes(sdfg, state, n, downstream=False)
-
-            elif is_scalar(data_name, sdfg):  # might be a scalar access of an array slice
-                if is_out_edge:
-                    if isinstance(edge.dst, nodes.AccessNode):
-                        return get_data_used_by_access_nodes(sdfg, state, edge.dst, downstream=True)
-                else:
-                    if isinstance(edge.src, nodes.AccessNode):
-                        return get_data_used_by_access_nodes(sdfg, state, edge.src, downstream=False)
-
-            elif is_stream(data_name, sdfg):
-                # A Stream has its own device push/pop protocol and codegen allocation; it is not placed or copied here.
-                return OrderedSet()
-
-            else:
-                raise RuntimeError(f"edge {edge} carries {edge.data}, which is neither an array, a scalar nor a view")
-
-        return OrderedSet()
-
-    def host_preferred_arrays(self, sdfg: SDFG, state: SDFGState, node: nodes.LibraryNode) -> OrderedSet[str]:
-        """Single-element INPUTS of a device library node that are cheaper kept on the host.
-
-        Only connectors declared in ``LibraryNode.host_or_device_connectors`` qualify: device map expansions
-        read operands inside the kernel and cannot take a host pointer; outputs are written by the call.
-        """
-        preferred: OrderedSet[str] = OrderedSet()
-        for edge in state.in_edges(node):
-            if edge.dst_conn not in node.host_or_device_connectors or edge.data is None or edge.data.is_empty():
-                continue
-            name = edge.data.data
-            # Length-1 arrays only: scalars are never placed, so naming one would violate the placement sets.
-            if name in sdfg.arrays and is_length1_array(name, sdfg):
-                preferred.add(name)
-        return preferred
-
-    def host_pinned_arrays_in_state(self, sdfg: SDFG, state: SDFGState) -> OrderedSet[str]:
-        """Every host-pinned array of library nodes at this state's own level (device code below a kernel excluded)."""
-        pinned: OrderedSet[str] = OrderedSet()
-        for node in self._cached_scope_children[state].get(None, ()):
-            if isinstance(node, nodes.LibraryNode):
-                pinned |= self.host_pinned_arrays(sdfg, state, node)
-        return pinned
-
-    def host_pinned_arrays(self, sdfg: SDFG, state: SDFGState, node: nodes.LibraryNode) -> OrderedSet[str]:
-        """Arrays this library node reaches through a host-resident connector
-        (``LibraryNode.host_connectors``); a device placement would dereference a device pointer in host code."""
-        if not node.host_connectors:
-            return OrderedSet()
-        pinned: OrderedSet[str] = OrderedSet()
-        for edge in state.in_edges(node):
-            if edge.dst_conn in node.host_connectors:
-                pinned |= self.get_arrays_used_by_edge(sdfg, state, edge, False)
-        for edge in state.out_edges(node):
-            if edge.src_conn in node.host_connectors:
-                pinned |= self.get_arrays_used_by_edge(sdfg, state, edge, True)
-        return pinned
-
-    def get_arrays_used_by_node(self, sdfg, state, node):
-        arrays: OrderedSet[str] = OrderedSet()
-
-        # edges
-        for e in state.in_edges(node):
-            arrays |= self.get_arrays_used_by_edge(sdfg, state, e, False)
-
-        for e in state.out_edges(node):
-            arrays |= self.get_arrays_used_by_edge(sdfg, state, e, True)
-
-        # neighbouring access nodes
-        arrays |= get_data_used_by_access_nodes(sdfg, state, node, downstream=False)
-        arrays |= get_data_used_by_access_nodes(sdfg, state, node, downstream=True)
-
-        return arrays
-
-    # Data Analysis: traverse the graph and sort all accessed arrays into gpu and cpu sets
-
-    def get_data_locations_of_map(self, sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry):
-        """Find arrays accessed by a map and classify them as GPU or CPU.
-
-        Arrays are GPU only when any enclosing parent map is GPU-scheduled; otherwise CPU. Returns
-        ``(gpu_set, cpu_set)``.
-        """
-
-        # helper to validate data and add it to correct set
-        def _add_data(
-            data_name: str, gpu_set: OrderedSet[str], cpu_set: OrderedSet[str], is_gpu: bool, host_level: bool = False
-        ) -> None:
-            # A launcher staging on the host for a kernel is a hybrid state, not an error.
-            if data_name in gpu_set and not is_gpu and not host_level:
-                raise RuntimeError(
-                    f"GPU->CPU inside a map ({data_name}): an inner sequential map still runs as a kernel, so "
-                    "data under a GPU map has to stay on the GPU"
-                )
-            (gpu_set if is_gpu else cpu_set).add(data_name)
-
-        # main work horse, can recurse to nested maps
-        def _recursive_helper(
-            sdfg: SDFG,
-            state: SDFGState,
-            map_entry: nodes.MapEntry,
-            gpu_set: OrderedSet[str],
-            cpu_set: OrderedSet[str],
-            is_gpu: bool,
-            host_level: bool = True,
-        ):
-            is_gpu = is_gpu or map_entry.map.schedule in dtypes.GPU_SCHEDULES  # TODO Q: how not to hardcode?
-            # A host map launches the kernels under it as a taskloop does, so its body says where its data lives
-            launcher = map_entry in self._taskloops or map_entry in self._host_map_entries
-            host_level = host_level and launcher
-
-            # get all nodes within this map's scope
-            map_nodes = [n for n, parent in self._cached_scopes[state].items() if parent is map_entry]
-
-            # input & output nodes
-            input_and_output = get_data_used_by_access_nodes(
-                sdfg, state, map_entry, downstream=False
-            ) | get_data_used_by_access_nodes(sdfg, state, state.exit_node(map_entry), downstream=True)
-            if launcher:
-                pass  # transparent for now, resolved below once the body has spoken
-            elif is_gpu:
-                gpu_set |= input_and_output
-            else:
-                cpu_set |= input_and_output
-
-            # internal nodes
-            for node in map_nodes:
-                if isinstance(node, nodes.MapEntry):  # recurse on inner map
-                    _recursive_helper(sdfg, state, node, gpu_set, cpu_set, is_gpu, host_level)
-
-                elif isinstance(node, nodes.AccessNode):  # find accessed arrays -> add
-                    # Staging between a launcher and a kernel says nothing about where data belongs.
-                    if not host_level:
-                        for name in get_data_used_by_access_nodes(sdfg, state, node, downstream=True):
-                            _add_data(name, gpu_set, cpu_set, is_gpu, host_level)
-
-                elif isinstance(node, nodes.Tasklet):  # find accessed arrays -> add
-                    for name in self.get_arrays_used_by_node(sdfg, state, node):
-                        _add_data(name, gpu_set, cpu_set, is_gpu, host_level)
-
-                elif isinstance(node, nodes.LibraryNode):
-                    # Launched from the host, reading device memory: the schedule around it says nothing.
-                    on_gpu = is_gpu or has_GPU_schedule(node)
-                    # Host pins matter only to host-issued calls; inside a kernel the expansion is device code.
-                    host_side = (
-                        OrderedSet()
-                        if is_gpu
-                        else (
-                            self.host_pinned_arrays(sdfg, state, node) | self.host_preferred_arrays(sdfg, state, node)
-                        )
-                    )
-                    for name in self.get_arrays_used_by_node(sdfg, state, node):
-                        _add_data(name, gpu_set, cpu_set, on_gpu and name not in host_side, host_level)
-
-                elif isinstance(node, nodes.NestedSDFG):
-                    if is_gpu:
-                        pass  # inside a kernel everything below is on the device already
-                    else:
-                        g, c = self.get_data_locations_of_nested_sdfg(sdfg, state, node)
-                        gpu_set |= g
-                        cpu_set |= c
-
-                elif isinstance(node, nodes.MapExit):
-                    pass
-
-                else:
-                    raise RuntimeError(
-                        f"unhandled node {node.label} of type {type(node).__name__} inside map "
-                        f"{map_entry} in state {state}"
-                    )
-
-            if launcher:
-                # Unclaimed by the body means device data, or every iteration pays for a copy of it. A callback claims
-                # its data also where the edge of its Python state keeps it out of the map's scope.
-                gpu_set |= input_and_output - cpu_set - self.callback_arrays(sdfg, state)
-
-        # function body, calls recursive helper
-        gpu_set: OrderedSet[str] = OrderedSet()
-        cpu_set: OrderedSet[str] = OrderedSet()
-        _recursive_helper(sdfg, state, map_entry, gpu_set, cpu_set, False)
-        return gpu_set, cpu_set
-
-    def get_data_locations_of_nested_sdfg(
-        self, sdfg: SDFG, state: SDFGState, node: nodes.NestedSDFG
-    ) -> tuple[OrderedSet[str], OrderedSet[str]]:
-        """Where a nested SDFG wants its bound arrays, in the OUTER SDFG's names."""
-        # Its hybrid states are resolved when the body is offloaded; wrapping them needs that SDFG.
-        outer_hybrid = self._hybrid_states
-        self._hybrid_states = OrderedSet()
-        inner_gpu, inner_cpu = self.get_data_locations_of_cfregion(node.sdfg, node.sdfg)
-        self._hybrid_states = outer_hybrid
-
-        gpu_set: OrderedSet[str] = OrderedSet()
-        cpu_set: OrderedSet[str] = OrderedSet()
-        for edge in state.in_edges(node) + state.out_edges(node):
-            if edge.data is None or edge.data.is_empty():
-                continue
-            connector = edge.dst_conn if edge.dst is node else edge.src_conn
-            name = edge.data.data
-            if connector is None or name not in sdfg.arrays:
-                continue
-            # A view bound to the body places its aliased array; a view itself has no storage.
-            if is_view(name, sdfg) and edge.dst is node and isinstance(edge.src, nodes.AccessNode):
-                names = get_data_used_by_access_nodes(sdfg, state, edge.src, downstream=False)
-            elif is_view(name, sdfg) and edge.src is node and isinstance(edge.dst, nodes.AccessNode):
-                names = get_data_used_by_access_nodes(sdfg, state, edge.dst, downstream=True)
-            elif is_array(name, sdfg):
-                names = OrderedSet([name])
-            else:
-                continue
-            if connector in inner_gpu:
-                gpu_set |= names
-            elif connector in inner_cpu:
-                cpu_set |= names
-        return gpu_set, cpu_set
-
-    def get_data_locations_of_state(self, sdfg: SDFG, state: SDFGState) -> tuple[OrderedSet[str], OrderedSet[str]]:
-        # Top-level nodes: maps recurse over everything inside, nested control flow recurses, other scopes are CPU.
-        gpu_set: OrderedSet[str] = OrderedSet()
-        cpu_set: OrderedSet[str] = OrderedSet()
-
-        # The analysis phase never mutates, so the scope map cached for this round is the current one.
-        top_level_nodes = self._cached_scope_children[state][None]
-        #: What a bare host tasklet touches, which is the one host use a size-1 map can lift.
-        free_tasklet_data: OrderedSet[str] = OrderedSet()
-
-        for node in top_level_nodes:
-            g: OrderedSet[str] = OrderedSet()
-            c: OrderedSet[str] = OrderedSet()
-
-            # process map and all nodes within -> may be on GPU
-            if isinstance(node, nodes.MapEntry):
-                g, c = self.get_data_locations_of_map(sdfg, state, node)
-
-            elif isinstance(node, nodes.MapExit):
-                pass
-
-            # a consume scope pops a host stream: everything it touches stays on the host
-            elif isinstance(node, nodes.ConsumeEntry):
-                for inner in state.scope_subgraph(node).nodes():
-                    c |= self.get_arrays_used_by_node(sdfg, state, inner)
-
-            elif isinstance(node, nodes.ConsumeExit):
-                pass
-
-            # library nodes are usually GPU, can be CPU
-            elif isinstance(node, nodes.LibraryNode):
-                host_side = self.host_pinned_arrays(sdfg, state, node) | self.host_preferred_arrays(sdfg, state, node)
-                if has_GPU_schedule(node):
-                    g = self.get_arrays_used_by_node(sdfg, state, node) - host_side
-                    c = host_side
-                else:
-                    c = self.get_arrays_used_by_node(sdfg, state, node)
-
-            # a nested SDFG at the top of a state is host code holding its own maps
-            elif isinstance(node, nodes.NestedSDFG):
-                g, c = self.get_data_locations_of_nested_sdfg(sdfg, state, node)
-
-            # all else is definitely on CPU
-            elif isinstance(node, nodes.Tasklet):  # outside a map scope (else handled by locations_of_map) -> cpu
-                c = self.get_arrays_used_by_node(sdfg, state, node)
-                if node not in self._callbacks:
-                    free_tasklet_data |= c
-
-            elif isinstance(node, nodes.AccessNode):
-                # A copy inside a serial host loop is host code: its containers copy once at the loop boundary,
-                # not per element. Elsewhere a copy says nothing about where either side lives.
-                if self.in_host_only_loop(state):
-                    c = OrderedSet(
-                        name
-                        for edge in state.all_edges(node)
-                        if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode)
-                        for name in (edge.src.data, edge.dst.data)
-                        if not is_scalar(name, sdfg)
-                    )
-
-            else:
-                raise RuntimeError(f"unhandled node {node} of type {node.__class__.__name__} in state {state}")
-
-            gpu_set |= g
-            cpu_set |= c
-
-        references = [name for name in gpu_set if isinstance(sdfg.arrays[name], data.Reference)]
-        if references:
-            raise NotImplementedError(
-                f"a kernel in state {state} accesses the references {references}: the offloading does not place what they "
-                "refer to, so access the containers themselves"
-            )
-
-        # A name a host-issued call reads BY VALUE cannot be moved, whatever the surrounding state does.
-        pinned = self.host_pinned_arrays_in_state(sdfg, state) | (self._entry_host_copies & (gpu_set | cpu_set))
-        if pinned:
-            cpu_set |= gpu_set & pinned
-            gpu_set -= pinned
-
-        # Hybrid states access arrays on both CPU and GPU, including a free host tasklet over device-resident
-        # data; resolve them unless this is the sequential arm of a guarded specialization.
-        resident: OrderedSet[str] = OrderedSet()
-        if not in_sequential_specialization_arm(state) and not self.in_host_only_loop(state):
-            resident = OrderedSet(
-                name
-                for name in free_tasklet_data
-                if name in sdfg.arrays
-                and sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global
-                and name not in self._read_from_host_copy
-            )
-        overlap = (gpu_set & cpu_set) | (resident - pinned)
-        if overlap:
-            called = self.callback_arrays(sdfg, state)
-            if called:
-                raise NotImplementedError(
-                    f"state {state} calls back into Python with {called} beside device work, and no state can be "
-                    "split around the callback"
-                )
-            self._hybrid_states.add(state)
-            gpu_set |= cpu_set - pinned
-            cpu_set &= pinned
-
-        return gpu_set, cpu_set
-
-    def get_data_locations_of_condblock(
-        self, sdfg: SDFG, block: ConditionalBlock
-    ) -> tuple[OrderedSet[str], OrderedSet[str]]:
-        gpu_set: OrderedSet[str] = OrderedSet()
-        cpu_set: OrderedSet[str] = OrderedSet()
-
-        cpu_set |= OrderedSet(name for name in header_reads(block) if is_array(name, sdfg))
-
-        # add array accesses in branches
-        sides = [(branch, *self.get_data_locations_of_cfregion(sdfg, branch)) for _, branch in block.branches]
-        for branch, g, c in sides:
-            if holds_fallback_loop(branch):
-                # A fallback arm copies inside itself, so data kept on device by other arms is device data here too,
-                # not a host round-trip for the rarely-taken arm.
-                device_elsewhere = OrderedSet(name for other, og, _oc in sides if other is not branch for name in og)
-                gpu_set |= g | (c & device_elsewhere)
-                cpu_set |= c - device_elsewhere
-            else:
-                gpu_set |= g
-                cpu_set |= c
-
-        return gpu_set, cpu_set
-
-    def get_data_locations_of_loop(self, sdfg: SDFG, loop: LoopRegion) -> tuple[OrderedSet[str], OrderedSet[str]]:
-        cpu_set: OrderedSet[str] = OrderedSet(name for name in header_reads(loop) if is_array(name, sdfg))
-
-        # add array accesses in loop body
-        gpu_set, c = self.get_data_locations_of_cfregion(sdfg, loop)
-        cpu_set |= c
-
-        return gpu_set, cpu_set
-
-    def get_data_locations_of_cfblock(
-        self, sdfg: SDFG, block: ControlFlowBlock
-    ) -> tuple[OrderedSet[str], OrderedSet[str]]:
-        if isinstance(block, SDFGState):
-            return self.get_data_locations_of_state(sdfg, block)
-
-        elif isinstance(block, ConditionalBlock):
-            return self.get_data_locations_of_condblock(sdfg, block)
-
-        elif isinstance(block, LoopRegion):
-            return self.get_data_locations_of_loop(sdfg, block)
-
-        elif isinstance(block, ControlFlowRegion):
-            return self.get_data_locations_of_cfregion(sdfg, block)
-
-        elif isinstance(block, (ReturnBlock, ContinueBlock, BreakBlock)):
-            return OrderedSet(), OrderedSet()
-
-        raise RuntimeError(f"Unknown block type: {block} of type {block.__class__.__name__}")
-
-    def get_data_locations_of_cfregion(
-        self, sdfg: SDFG, cfr: ControlFlowRegion
-    ) -> tuple[OrderedSet[str], OrderedSet[str]]:
-        gpu_set: OrderedSet[str] = OrderedSet()
-        cpu_set: OrderedSet[str] = OrderedSet()
-
-        # Plain state-to-state interstate assignments are host reads of arrays, not reported by the blocks
-        # below; a taskloop must not hand them down to its body as device memory.
-        for edge in cfr.edges():
-            for data_name in edge.data.used_arrays(sdfg.arrays):
-                if is_array(data_name, sdfg):
-                    cpu_set.add(data_name)
-
-        for block in cfr.bfs_nodes():
-            g, c = self.get_data_locations_of_cfblock(sdfg, block)
-            gpu_set |= g
-            cpu_set |= c
-
-        return gpu_set, cpu_set
-
-    # STEP 3: Intermediate Representation
-    # OPTIMIZATION: a size-1 map is cheaper than the copies around host work beside a kernel
-
-    def host_level_scopes(self, state: SDFGState, scope_children: dict) -> list:
-        """Every scope of ``state`` running as host code: the top level and the body of each taskloop and
-        host map (not below a kernel)."""
-        launchers = self._taskloops | self._host_map_entries
-        found: list[nodes.MapEntry | None] = [None]
-        for entry in found:  # grows as launchers are met; one under a kernel is never reached
-            found.extend(
-                node for node in scope_children[entry] if isinstance(node, nodes.MapEntry) and node in launchers
-            )
-        return found
-
-    def make_size1_map_wrappers(self, sdfg: SDFG, state: SDFGState):
-        # Wrapping never adds or removes a taskloop or host map, so the scope list is read once.
-        scopes = self.host_level_scopes(state, state.scope_children())
-        new_maps: OrderedSet[tuple[nodes.MapEntry, nodes.MapExit]] = OrderedSet()
-        for scope_entry in scopes:
-            new_maps |= self.wrap_free_computation(sdfg, state, scope_entry)
-        return new_maps
-
-    def split_off_host_scalar_tasklets(self, sdfg: SDFG) -> bool:
-        """Move the tasklets that only compute host scalars, such as the flags a kernel branches on, into a host
-        state before the one holding the kernels. Kernels take the scalar by value; left beside them, the tasklets
-        would be wrapped into a kernel themselves and the scalar would become a device array.
-
-        :returns: whether any tasklet moved.
-        """
-        split = False
-        device_written = self.data_written_by_device_code(sdfg)
-        for state in list(sdfg.states()):
-            top, scopes = state.scope_children()[None], state.scope_dict()
-            # A host map around kernels makes the state one of both sides as a kernel beside the tasklets does
-            if not any(self.touches_device_code(scopes, node) for node in state.nodes()):
-                continue
-            moved = self.host_scalar_tasklets(sdfg, state, top, device_written)
-            if not moved:
-                continue
-            split = True
-            region = state.parent_graph
-            first = region.add_state_before(state, f"{state.label}_flags", is_start_block=region.start_block is state)
-            accesses: dict[str, nodes.AccessNode] = {}
-
-            def access(name: str) -> nodes.AccessNode:
-                if name not in accesses:
-                    accesses[name] = first.add_access(name)
-                return accesses[name]
-
-            for tasklet in moved:
-                reads, writes = state.in_edges(tasklet), state.out_edges(tasklet)
-                first.add_node(tasklet)
-                for edge in reads:
-                    first.add_edge(access(edge.data.data), None, tasklet, edge.dst_conn, edge.data)
-                for edge in writes:
-                    first.add_edge(tasklet, edge.src_conn, access(edge.data.data), None, edge.data)
-                state.remove_node(tasklet)
-                for edge in (*reads, *writes):
-                    node = edge.src if edge.dst is tasklet else edge.dst
-                    if node in state.nodes() and state.degree(node) == 0:
-                        state.remove_node(node)
-        return split
-
-    def host_scalar_tasklets(
-        self, sdfg: SDFG, state: SDFGState, top: list[nodes.Node], device_written: AbstractSet[str]
-    ) -> OrderedSet[nodes.Tasklet]:
-        """Tasklets of ``state``'s top level that can run before it on the host, in dataflow order.
-
-        Each reads data and writes only scalars no device code writes; one that reads an array element and whose
-        scalar is copied into one device code writes stays (:meth:`seeds_device_scalar`). Each input is a single element of a container
-        neither device code nor ``state`` writes, or a scalar an earlier such tasklet writes. A value that a tasklet
-        outside every map computes an array from stays where it is (:meth:`feeds_array_computation`).
-        """
-        written: dict[str, list[nodes.AccessNode]] = {}
-        for node in state.data_nodes():
-            if state.in_degree(node) > 0:
-                written.setdefault(node.data, []).append(node)
-        found: OrderedSet[nodes.Tasklet] = OrderedSet()
-
-        def available(edge: MultiConnectorEdge) -> bool:
-            source = edge.src
-            if not isinstance(source, nodes.AccessNode) or edge.data.data != source.data:
-                return False
-            if source.data in device_written or edge.data.dynamic or edge.data.subset.num_elements() != 1:
-                return False
-            if state.in_degree(source) == 0:
-                return source.data not in written
-            return all(writer.src in found for writer in state.in_edges(source))
-
-        for node in nx.topological_sort(state.nx):
-            if node not in top or not isinstance(node, nodes.Tasklet):
-                continue
-            reads, writes = state.in_edges(node), state.out_edges(node)
-            if (
-                reads
-                and writes
-                and not any(edge.data.is_empty() for edge in (*reads, *writes))
-                and all(available(edge) for edge in reads)
-                and all(
-                    is_scalar(edge.data.data, sdfg)
-                    and edge.data.data not in device_written
-                    and written[edge.data.data] == [edge.dst]
-                    and state.in_degree(edge.dst) == 1
-                    for edge in writes
-                )
-                and not any(self.feeds_array_computation(sdfg, edge.data.data) for edge in writes)
-                and not (
-                    any(not is_scalar(edge.data.data, sdfg) for edge in reads)
-                    and any(self.seeds_device_scalar(state, edge.dst, device_written) for edge in writes)
-                )
-            ):
-                found.add(node)
-        return found
-
-    def feeds_array_computation(self, sdfg: SDFG, scalar: str) -> bool:
-        """Whether a tasklet outside every map computes an array element from ``scalar``, directly or through other
-        scalars. That tasklet becomes a kernel, so computing ``scalar`` beside it costs no launch, while on the host
-        it would cost a copy of every array ``scalar`` is computed from."""
-        pending, seen = [scalar], {scalar}
-        while pending:
-            name = pending.pop()
-            for state in sdfg.states():
-                top = state.scope_children()[None]
-                for edge in state.edges():
-                    reader = edge.dst
-                    if edge.data.data != name or reader not in top or not isinstance(reader, nodes.Tasklet):
-                        continue
-                    for written in (out.data.data for out in state.out_edges(reader) if not out.data.is_empty()):
-                        if not is_scalar(written, sdfg):
-                            return True
-                        if written not in seen:
-                            seen.add(written)
-                            pending.append(written)
-        return False
-
-    @staticmethod
-    def seeds_device_scalar(state: SDFGState, node: nodes.AccessNode, device_written: AbstractSet[str]) -> bool:
-        """Whether ``node``'s value is copied into a container device code writes, such as the first value of what
-        kernels accumulate into. Computed from an array element, it costs a launch on the device, and a copy of that
-        array to the host otherwise."""
-        return any(
-            isinstance(edge.dst, nodes.AccessNode) and edge.dst.data in device_written for edge in state.out_edges(node)
-        )
-
-    def is_device_value(self, sdfg: SDFG, scalar: str) -> bool:
-        """Whether device code writes ``scalar``, or is all that reads it: kernels, and tasklets outside every map
-        that compute an array from it and so become kernels. A branch, a range or a container copy reads it on the
-        host."""
-        if scalar in self.data_written_by_device_code(sdfg):
-            return True
-        if any(scalar in edge.data.used_arrays(sdfg.arrays) for edge in sdfg.all_interstate_edges()) or any(
-            memlet.data == scalar
-            for region in sdfg.all_control_flow_regions()
-            for memlet in region.get_meta_read_memlets()
-        ):
-            return False
-        readers = [
-            (state, edge)
-            for state in sdfg.states()
-            for node in state.data_nodes()
-            if node.data == scalar
-            for edge in state.out_edges(node)
-            if not edge.data.is_empty()
-        ]
-        computes = self.feeds_array_computation(sdfg, scalar)
-        return bool(readers) and all(
-            (isinstance(edge.dst, nodes.MapEntry) and has_GPU_schedule(edge.dst) and edge.dst_conn.startswith("IN_"))
-            or (computes and isinstance(edge.dst, nodes.Tasklet) and state.scope_dict()[edge.dst] is None)
-            for state, edge in readers
-        )
-
-    def wrap_free_computation(self, sdfg: SDFG, state: SDFGState, scope_entry=None):
-        """Lift the host work of one hybrid host scope into kernels (:func:`is_device_work`).
-
-        Taskloop/host maps, callbacks and caller-kept host library nodes are boundaries like device work so closing a
-        partition does not drag their whole body or run a host expansion in a one-thread kernel.
-        """
-        stage_host_pin_reads(sdfg, state, scope_entry)
-        scope_children = state.scope_children()
-        members = scope_children[scope_entry]
-        partition_nodes: OrderedSet[nodes.Node] = OrderedSet(
-            node
-            for node in members
-            if is_device_work(node)
-            or isinstance(node, nodes.LibraryNode)
-            or node in self._callbacks
-            or (
-                isinstance(node, nodes.MapEntry)
-                and (node in self._taskloops or node in self._host_map_entries or node in self._host_pinned)
-            )
-        )
-        partition_nodes |= OrderedSet(
-            required(state.exit_node(node)) for node in partition_nodes if isinstance(node, nodes.MapEntry)
-        )
-        if scope_entry is not None:
-            # The scope's own exit is its boundary, and scope_children lists it beside the body.
-            partition_nodes.add(required(state.exit_node(scope_entry)))
-
-        partitions = subgraphs_after_removing_partition_nodes(state, partition_nodes, scope_entry, scope_children)
-        new_maps: OrderedSet[tuple[nodes.MapEntry, nodes.MapExit]] = OrderedSet()
-
-        # each partition is wrapped into a map
-        for partition in partitions:
-            # Host work touching no array needs no kernel; inspect tasklet memlets since arrays go through entry/exit.
-            array_access = any(
-                edge.data.data and not is_scalar(edge.data.data, sdfg)
-                for node in partition
-                for edge in state.all_edges(node)
-            )
-            if not array_access:
-                continue
-
-            # Tasklets turning host-pinned data into scalars stay host work: wrapped, a kernel would dereference
-            # the host pointer, while the scalar reaches kernels by value.
-            pinned = host_connector_data(state)
-            partition -= OrderedSet(
-                node for node in partition if reads_host_pins_into_scalars(sdfg, state, node, pinned)
-            )
-
-            # reduce partition to nodes which need to go into wrap
-            remove_all_outer_access_nodes_from_group(state, partition)
-
-            # Wrap every piece before the fix-ups: two pieces of one partition can be adjacent.
-            wrappers = [required(wrap_region_in_size1_map(state, piece)) for piece in convex_pieces(state, partition)]
-            for map_entry, map_exit in wrappers:
-                new_maps.add((map_entry, map_exit))
-
-                # Avoid illegal direct map-to-map connections by routing through an access node.
-                insert_access_between_adjacent_maps(state, map_exit)
-
-        return new_maps
 
 
 def fold_constant_tables(sdfg: SDFG, host_maps_spec: HostMapSpec = None) -> None:

@@ -10,15 +10,18 @@ from copy import deepcopy
 from ordered_set import OrderedSet
 
 from dace import Memlet, dtypes
+from dace.optionals import required
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState
+from dace.transformation.passes.offloading.host_code import HostCode
 from dace.transformation.passes.offloading.offloading_helpers import (
     get_new_map_identifiers,
     host_connector_data,
     is_scalar,
 )
+from dace.transformation.passes.offloading.taskloop import is_device_work
 
 
 def wrap_region_in_size1_map(
@@ -248,3 +251,72 @@ def stage_host_pin_reads(sdfg: SDFG, state: SDFGState, scope_entry=None) -> None
             state.add_edge(edge.src, edge.src_conn, load, "__inp", deepcopy(edge.data))
             state.add_edge(load, "__out", staged, None, Memlet(data=scalar, subset="0"))
             state.add_edge(staged, None, node, edge.dst_conn, Memlet(data=scalar, subset="0"))
+
+
+def make_size1_map_wrappers(host_code: HostCode, sdfg: SDFG, state: SDFGState):
+    # Wrapping never adds or removes a taskloop or host map, so the scope list is read once.
+    scopes = host_code.host_level_scopes(state, state.scope_children())
+    new_maps: OrderedSet[tuple[nodes.MapEntry, nodes.MapExit]] = OrderedSet()
+    for scope_entry in scopes:
+        new_maps |= wrap_free_computation(host_code, sdfg, state, scope_entry)
+    return new_maps
+
+
+def wrap_free_computation(host_code: HostCode, sdfg: SDFG, state: SDFGState, scope_entry=None):
+    """Lift the host work of one hybrid host scope into kernels (:func:`is_device_work`).
+
+    Taskloop/host maps, callbacks and caller-kept host library nodes are boundaries like device work so closing a
+    partition does not drag their whole body or run a host expansion in a one-thread kernel.
+    """
+    stage_host_pin_reads(sdfg, state, scope_entry)
+    scope_children = state.scope_children()
+    members = scope_children[scope_entry]
+    partition_nodes: OrderedSet[nodes.Node] = OrderedSet(
+        node
+        for node in members
+        if is_device_work(node)
+        or isinstance(node, nodes.LibraryNode)
+        or node in host_code.callbacks
+        or (
+            isinstance(node, nodes.MapEntry)
+            and (node in host_code.taskloops or node in host_code.host_maps or node in host_code.pinned)
+        )
+    )
+    partition_nodes |= OrderedSet(
+        required(state.exit_node(node)) for node in partition_nodes if isinstance(node, nodes.MapEntry)
+    )
+    if scope_entry is not None:
+        # The scope's own exit is its boundary, and scope_children lists it beside the body.
+        partition_nodes.add(required(state.exit_node(scope_entry)))
+
+    partitions = subgraphs_after_removing_partition_nodes(state, partition_nodes, scope_entry, scope_children)
+    new_maps: OrderedSet[tuple[nodes.MapEntry, nodes.MapExit]] = OrderedSet()
+
+    # each partition is wrapped into a map
+    for partition in partitions:
+        # Host work touching no array needs no kernel; inspect tasklet memlets since arrays go through entry/exit.
+        array_access = any(
+            edge.data.data and not is_scalar(edge.data.data, sdfg)
+            for node in partition
+            for edge in state.all_edges(node)
+        )
+        if not array_access:
+            continue
+
+        # Tasklets turning host-pinned data into scalars stay host work: wrapped, a kernel would dereference
+        # the host pointer, while the scalar reaches kernels by value.
+        pinned = host_connector_data(state)
+        partition -= OrderedSet(node for node in partition if reads_host_pins_into_scalars(sdfg, state, node, pinned))
+
+        # reduce partition to nodes which need to go into wrap
+        remove_all_outer_access_nodes_from_group(state, partition)
+
+        # Wrap every piece before the fix-ups: two pieces of one partition can be adjacent.
+        wrappers = [required(wrap_region_in_size1_map(state, piece)) for piece in convex_pieces(state, partition)]
+        for map_entry, map_exit in wrappers:
+            new_maps.add((map_entry, map_exit))
+
+            # Avoid illegal direct map-to-map connections by routing through an access node.
+            insert_access_between_adjacent_maps(state, map_exit)
+
+    return new_maps

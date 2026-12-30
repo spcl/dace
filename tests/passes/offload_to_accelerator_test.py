@@ -43,6 +43,11 @@ from dace.transformation.passes.analysis.analysis import has_wcr_in_edge
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.loop_specialization import SPECIALIZATION_FALLBACK_PIN
+from dace.transformation.passes.offloading.device_data import (
+    data_written_by_device_code,
+)
+from dace.transformation.passes.offloading.host_code import HostCode
+from dace.transformation.passes.offloading.isolate_host_code import isolate_host_library_nodes
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.offloading.size1_wrappers import remove_all_outer_access_nodes_from_group
 from tests.corpus.tsvc import tsvc
@@ -505,7 +510,7 @@ def test_a_scalar_a_kernel_writes_and_the_host_reads_lives_on_the_device():
     sdfg = signed_diagonal_prefix.to_sdfg(simplify=False)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    written = OffloadToAccelerator().data_written_by_device_code(sdfg)
+    written = data_written_by_device_code(sdfg)
     pinned = [name for name in written if sdfg.arrays[name].storage == dtypes.StorageType.Register]
     assert written, "no kernel writes a value the host reads; the check below would be vacuous"
     assert not pinned, f"{pinned} are written by a kernel but pinned to host registers"
@@ -974,7 +979,7 @@ def kernel_with_a_one_iteration_inner_map() -> dace.SDFG:
 def eliminate_and_scalarize(sdfg: dace.SDFG) -> None:
     """The pass's post-offload cleanup, on a graph already in post-offload shape."""
     offloader = OffloadToAccelerator()
-    offloader.cache_scopes(sdfg)
+    offloader.host_code.cache_scopes(sdfg)
     offloader.scalarize_locals_of_removed_trivial_maps(sdfg)
 
 
@@ -1233,7 +1238,7 @@ def test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write():
     so it may stay by value (polybench durbin's ``alpha_host``)."""
     sdfg = kernel_then_host_staging_copy()
 
-    written = OffloadToAccelerator().data_written_by_device_code(sdfg)
+    written = data_written_by_device_code(sdfg)
 
     assert list(written) == ["A"]
 
@@ -1696,9 +1701,7 @@ def test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states():
         "device", {"k": "0:8"}, {}, "b = 2.0", {"b": dace.Memlet("B[k]")}, external_edges=True
     )[1]
     device_entry.map.schedule = dtypes.ScheduleType.GPU_Device
-    offload = OffloadToAccelerator()
-    offload._host_pinned = OrderedSet([host_entry])
-    assert offload.isolate_host_library_nodes(sdfg)
+    assert isolate_host_library_nodes(HostCode(pinned=OrderedSet([host_entry])), sdfg)
     (home,) = [s for s in sdfg.states() if host_entry in s.nodes()]
     assert all(not isinstance(n, nodes.MapEntry) or n is host_entry for n in home.nodes())
 

@@ -4,7 +4,7 @@
 
 import dace
 from dace.transformation.passes.cpu_specialization.recompute_oversized_intermediates import reader_counts
-from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
+from dace.transformation.passes.offloading.prepare_kernels import written_before
 
 
 def ordered_read() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.MapEntry]:
@@ -27,7 +27,7 @@ def ordered_read() -> tuple[dace.SDFG, dace.SDFGState, dace.nodes.MapEntry]:
 
 def test_an_ordering_edge_into_a_node_is_no_write_before_the_map():
     _, state, entry = ordered_read()
-    assert not OffloadToAccelerator.written_before(state, entry, "a")
+    assert not written_before(state, entry, "a")
 
 
 def test_an_ordering_edge_out_of_a_node_is_no_read():
