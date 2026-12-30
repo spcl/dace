@@ -1264,7 +1264,7 @@ def reduce_body(
             "    #pragma omp declare reduction(%s : %s : omp_out %s omp_in) initializer(omp_priv = %s)"
             % (clause, ctype, combine, complex_initial.format(identity=identity))
         ]
-    if parallel and operation in NAN_PROPAGATING_COMBINERS:
+    if (parallel or simd) and operation in NAN_PROPAGATING_COMBINERS:
         declare = [
             "    #pragma omp declare reduction(%s : %s : omp_out = %s) initializer(omp_priv = omp_orig)"
             % (clause, ctype, NAN_PROPAGATING_COMBINERS[operation])

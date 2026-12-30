@@ -266,7 +266,11 @@ def omp_reduction_writes(sdfg: SDFG, state: SDFGState, map_entry: nodes.MapEntry
                 continue
         redtype = operations.detect_reduction_type(iedge.data.wcr)
         op_str = REDUCTION_TO_OMP_OP.get(redtype)
-        if op_str is None or not clause_exists(op_str, desc.dtype):
+        # A map's clause declares a NaN fold itself in a standalone unit (:func:`nan_declare_reduction`)
+        if op_str is None or not (
+            clause_exists(op_str, desc.dtype)
+            or (op_str in NAN_PROPAGATING_NAMES.values() and desc.dtype in (dtypes.float32, dtypes.float64))
+        ):
             continue
         # A tasklet that reads the old value of its update needs the shared atomic, not a private partial
         producer = state.memlet_path(iedge)[0]
@@ -318,6 +322,16 @@ def complex_declare_reduction(op_str: str, ctype: str) -> tuple[str, str] | None
     return identifier, (
         f"#pragma omp declare reduction({identifier} : {ctype} : omp_out {combine} omp_in) "
         f"initializer(omp_priv = {initial})"
+    )
+
+
+def nan_declare_reduction(op_str: str, ctype: str) -> tuple[str, str]:
+    """``(identifier, declare line)`` for the clause of a NaN-keeping fold in a standalone unit, which has no
+    ``reduction.h``."""
+    identifier = f"cpf_{op_str}"
+    return identifier, (
+        f"#pragma omp declare reduction({identifier} : {ctype} : omp_out = "
+        f"{cpf_lowering.NAN_PROPAGATING_COMBINERS[op_str]}) initializer(omp_priv = omp_orig)"
     )
 
 
@@ -3866,6 +3880,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 if named is None:
                     continue
                 op_str, declare = named
+
+            elif op_str in NAN_PROPAGATING_NAMES.values() and cpf_lowering.standalone():
+                op_str, declare = nan_declare_reduction(op_str, desc.dtype.ctype)
 
             covered[iedge.data.data] += 1
             written_as[oedge.dst.data] = iedge.data.data
