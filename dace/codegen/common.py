@@ -574,15 +574,6 @@ def gpu_warp_size() -> int:
     return 64 if get_gpu_backend() == "hip" else 32
 
 
-def gpu_cache_line_bytes() -> int:
-    """
-    Returns the line size of the first-level data cache of the GPU backend: 128 bytes on CUDA, 64 on HIP.
-
-    :return: The line size in bytes.
-    """
-    return 64 if get_gpu_backend() == "hip" else 128
-
-
 def gpu_max_static_shared_memory() -> int:
     """
     Returns the number of bytes of shared memory a GPU thread-block may declare statically: the
