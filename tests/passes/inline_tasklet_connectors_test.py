@@ -239,7 +239,7 @@ def test_a_container_named_like_a_python_keyword_is_not_inlined():
 
 @readable_cpu_generator
 def test_the_writer_and_the_reader_of_a_transient_agree():
-    """A container is inlined in its reader only if its writer is inlined too, checked on the generated code."""
+    """The transient is declared although its writer keeps the copy of another connector."""
 
     sdfg = keyword_named_input_sdfg()
     code = [obj for obj in codegen.generate_code(sdfg) if obj.language == "cpp"][0].clean_code
@@ -290,10 +290,35 @@ def test_a_cpp_reader_keeps_no_copy_of_an_argument_in_other_tasklets():
 
 
 @readable_cpu_generator
-def test_a_cpp_reader_keeps_a_transient_classic_everywhere():
+def test_a_cpp_reader_keeps_no_copy_of_a_transient_in_other_tasklets():
     sdfg, double = argument_with_a_cpp_reader(transient=True)
     InlineTaskletConnectors().apply_pass(sdfg, {})
-    assert "A[" not in double.code.as_string, double.code.as_string
+    assert "A[i]" in double.code.as_string, double.code.as_string
+
+
+@pytest.mark.parametrize("python_writes", [False, True])
+def test_a_scalar_between_a_cpp_and_a_python_tasklet_is_declared_before_both(python_writes):
+    """The first tasklet declares the scalar whether it accesses it directly or through a copy."""
+    sdfg = dace.SDFG(f"scalar_between_languages_{python_writes}")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:8"})
+    s = state.add_access("s")
+    languages = [dace.Language.Python, dace.Language.CPP]
+    if not python_writes:
+        languages.reverse()
+    first = state.add_tasklet("first", {"a"}, {"o"}, "o = a + 1;", language=languages[0])
+    second = state.add_tasklet("second", {"p"}, {"b"}, "b = p * 2;", language=languages[1])
+    state.add_memlet_path(state.add_read("A"), entry, first, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(first, "o", s, None, dace.Memlet("s[0]"))
+    state.add_edge(s, None, second, "p", dace.Memlet("s[0]"))
+    state.add_memlet_path(second, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+    a, b = np.arange(8.0), np.zeros(8)
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        sdfg(A=a, B=b)
+    assert np.array_equal(b, 2 * (a + 1))
 
 
 @readable_cpu_generator
@@ -429,7 +454,9 @@ if __name__ == "__main__":
     test_a_read_that_precedes_the_aliased_write_is_inlined()
     test_a_read_after_the_aliased_write_inside_one_branch_keeps_its_copy()
     test_a_cpp_reader_keeps_no_copy_of_an_argument_in_other_tasklets()
-    test_a_cpp_reader_keeps_a_transient_classic_everywhere()
+    test_a_cpp_reader_keeps_no_copy_of_a_transient_in_other_tasklets()
+    test_a_scalar_between_a_cpp_and_a_python_tasklet_is_declared_before_both(False)
+    test_a_scalar_between_a_cpp_and_a_python_tasklet_is_declared_before_both(True)
     test_an_argument_inlined_next_to_a_cpp_reader_computes()
     test_a_value_read_before_a_cpp_tasklet_overwrites_its_element_stays_the_old_one()
     test_a_read_after_a_dynamic_write_of_its_element_keeps_its_copy()

@@ -4236,6 +4236,8 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
             return super().visit_Assign(node)
         # A bare-data target is never WCR. One statement, so the unparser does not declare the LHS ``auto``.
         value = self.visit(astutils.copy_tree(node.value))
+        if self.struct_initializer is not None:
+            value = self.struct_initializer.visit(value)  # printed below, ahead of the caller's own visit
         lhs = self._bare_access(target_node)
         if lhs is None:
             return self.generic_visit(node)

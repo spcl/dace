@@ -34,70 +34,24 @@ class InlineTaskletConnectors(ppl.Pass):
     def should_reapply(self, modified: Modifies) -> bool:
         return False
 
-    def plan(self, sdfg: SDFG) -> tuple[list[tuple[nodes.Tasklet, dict[str, tuple[str, list[str]]]]], set[str]]:
-        """The inlining plan and the containers it may be applied to.
-
-        The tasklet that writes a transient may also declare it, so a transient is inlined only if every tasklet
-        touching it can be inlined. An argument is declared by the signature, so each tasklet stands alone.
-
-        :param sdfg: the SDFG to plan over.
-        :returns: ``(plans, safe)``: the per-tasklet connector accesses, and the inlinable containers.
-        """
-        # Planning rewrites nothing, so one resolver and one facts memo serve every tasklet: the facts of a scope are
-        # derived once, not once per tasklet in it.
-        with memoize_facts(sdfg):
-            return self._plan(sdfg, SymbolResolver())
-
-    def _plan(
-        self, sdfg: SDFG, resolver: SymbolResolver
-    ) -> tuple[list[tuple[nodes.Tasklet, dict[str, tuple[str, list[str]]]]], set[str]]:
-        """:meth:`plan`, resolving the facts at each tasklet through ``resolver``."""
-        plans: list[tuple[nodes.Tasklet, dict[str, tuple[str, list[str]]]]] = []
-        named: set[str] = set()
-        touched: dict[str, int] = {}
-        inlinable: dict[str, int] = {}
-        for node, parent in sdfg.all_nodes_recursive():
-            if not isinstance(node, nodes.Tasklet):
-                continue
-            state = parent
-            for is_output, edges in ((False, state.in_edges(node)), (True, state.out_edges(node))):
-                for edge in edges:
-                    if edge.data is None or not edge.data.data:
-                        continue
-                    if binds_base_pointer(node, edge, is_output) or not is_transient(state.sdfg, edge.data.data):
-                        continue
-                    touched[edge.data.data] = touched.get(edge.data.data, 0) + 1
-            try:
-                accesses = self.plan_tasklet(state.sdfg, state, node, resolver)
-            except Exception as ex:  # noqa: BLE001
-                warnings.warn(
-                    f"InlineTaskletConnectors: left tasklet {node.label!r} in classic form: {type(ex).__name__}: {ex}"
-                )
-                accesses = {}
-            for data, _ in accesses.values():
-                named.add(data)
-                if is_transient(state.sdfg, data):
-                    inlinable[data] = inlinable.get(data, 0) + 1
-            if accesses:
-                plans.append((node, accesses))
-        return plans, {data for data in named if inlinable.get(data, 0) == touched.get(data, 0)}
-
     def apply_pass(self, sdfg: SDFG, pipeline_results) -> set[str] | None:
-        plans, safe = self.plan(sdfg)
-
-        inlined_tasklets: set[str] = set()
-        for node, accesses in plans:
-            accesses = {conn: acc for conn, acc in accesses.items() if acc[0] in safe}
-            if not accesses:
-                continue
-            try:
-                if self.apply_plan(node, accesses):
-                    inlined_tasklets.add(node.label)
-            except Exception as ex:  # noqa: BLE001
-                warnings.warn(
-                    f"InlineTaskletConnectors: left tasklet {node.label!r} in classic form: {type(ex).__name__}: {ex}"
-                )
-        return inlined_tasklets or None
+        """:returns: The labels of the rewritten tasklets, or None if there are none."""
+        tasklets = [(n, state) for n, state in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet)]
+        rewritten: set[str] = set()
+        # One resolver and one facts memo serve every tasklet: only tasklet bodies change
+        resolver = SymbolResolver()
+        with memoize_facts(sdfg):
+            for node, state in tasklets:
+                try:
+                    accesses = self.plan_tasklet(state.sdfg, state, node, resolver)
+                    if accesses and self.apply_plan(node, accesses):
+                        rewritten.add(node.label)
+                except Exception as ex:  # noqa: BLE001
+                    warnings.warn(
+                        f"InlineTaskletConnectors: left tasklet {node.label!r} in classic form: "
+                        f"{type(ex).__name__}: {ex}"
+                    )
+        return rewritten or None
 
     def connector_access(
         self, osdfg: SDFG, state, node: nodes.Tasklet, edge, is_output: bool
@@ -222,11 +176,6 @@ class InlineTaskletConnectors(ppl.Pass):
         return ast.unparse(new_tree), inliner.inlined
 
 
-def is_transient(sdfg: SDFG, data: str) -> bool:
-    """Whether ``data`` is a container that ``sdfg`` itself declares."""
-    return data in sdfg.arrays and sdfg.arrays[data].transient
-
-
 def is_store(name: ast.Name) -> bool:
     return isinstance(name.ctx, ast.Store)
 
@@ -250,18 +199,6 @@ def partly_inlined_updates(state, node: nodes.Tasklet, inlined: set[str]) -> set
     writes = [(edge.data.data, edge.src_conn) for edge in state.out_edges(node) if edge.data.data is not None]
     updated = {data for data, _ in reads} & {data for data, _ in writes}
     return {data for data, conn in reads + writes if data in updated and conn not in inlined}
-
-
-def binds_base_pointer(node: nodes.Tasklet, edge, is_output: bool) -> bool:
-    """Whether ``edge``'s connector is bound to the container's base pointer.
-
-    Such a connector is not inlined and does not block inlining the container in other tasklets.
-    """
-    conn = edge.src_conn if is_output else edge.dst_conn
-    if not conn:
-        return False
-    conntype = node.out_connectors.get(conn) if is_output else node.in_connectors.get(conn)
-    return isinstance(conntype, dtypes.pointer)
 
 
 def rebound_names(tree: ast.AST) -> set[str]:
