@@ -2050,7 +2050,7 @@ def test_a_copy_out_of_a_lifted_array_naming_only_its_output_reads_its_own_slice
 
 
 def test_slope_sign_of_a_max_min_and_sum_takes_the_sign_their_terms_share() -> None:
-    facts = symbolic.Facts([], frozenset(), frozenset(), frozenset(), frozenset())
+    facts = symbolic.Facts.none()
     assert slope_sign(sympy.Max(0, N + 1), N, facts) == 1
     assert slope_sign(sympy.Min(0, -N), N, facts) == -1
     assert slope_sign(N - B_I, N, facts) == 1

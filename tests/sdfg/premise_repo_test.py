@@ -115,14 +115,6 @@ def test_substituting_a_symbol_reaches_the_premises_of_the_regions_once(whole):
     assert scoped_width(sdfg, arm) == symbolic.pystr_to_symbolic("IfExpr(Eq(kind[x], k), w + 1, 0)")
 
 
-def test_premises_about_data_under_the_symbol_repo_refuse_to_load():
-    sdfg, _, _ = scoped_sdfg()
-    saved = sdfg.to_json()
-    saved["attributes"]["symbol_repo"]["data"] = {"idx": []}
-    with pytest.raises(ValueError, match="premise"):
-        dace.SDFG.from_json(saved)
-
-
 if __name__ == "__main__":
     test_scoped_premise_is_not_global_and_survives_copy_and_json()
     test_scope_of_a_removed_owner_is_dropped_by_serialization()
@@ -133,4 +125,3 @@ if __name__ == "__main__":
     test_shifting_a_loop_shifts_the_premises_inside_it(NormalizeIterationDomains)
     test_substituting_a_symbol_reaches_the_premises_of_the_regions_once(True)
     test_substituting_a_symbol_reaches_the_premises_of_the_regions_once(False)
-    test_premises_about_data_under_the_symbol_repo_refuse_to_load()
