@@ -1393,7 +1393,7 @@ class Structure(Data):
                 fields_and_types[k] = v
             elif isinstance(v, symbolic.symbol):
                 symbols |= v.free_symbols
-                fields_and_types[k] = v.declaration.dtype
+                fields_and_types[k] = v.declared_type
             elif isinstance(v, (int, np.integer)):
                 fields_and_types[k] = dtypes.typeclass(type(v))
             else:

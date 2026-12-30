@@ -199,6 +199,12 @@ class SymbolDeclaration(NamedTuple):
     explicit: bool = False
 
 
+#: The types of the names around the library node that is being expanded
+types_around_expansion: contextvars.ContextVar[Mapping[str, dtypes.typeclass | None]] = contextvars.ContextVar(
+    "types_around_expansion", default=types.MappingProxyType({})
+)
+
+
 def declared_predicates(name: str, assumptions: Mapping[str, bool]) -> frozenset[Predicate]:
     """The sign predicates that the keywords of a symbol declare. Accepts the redundant ``integer`` and ``real``.
 
@@ -236,6 +242,12 @@ class symbol(sympy.Symbol):
         self.declaration = SymbolDeclaration(dtype, declared_predicates(name, assumptions), explicit)
         self._constraints = []
         return self
+
+    @property
+    def declared_type(self) -> dtypes.typeclass:
+        """The given type, else the type of the name around the library node that is being expanded, else the default."""
+        around = None if self.declaration.explicit else types_around_expansion.get().get(self.name)
+        return self.declaration.dtype if around is None else around
 
     def __getstate__(self):
         return {"declaration": self.declaration, "_constraints": self._constraints}

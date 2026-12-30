@@ -946,17 +946,18 @@ class ExpandTransformation(PatternTransformation):
         enclosing = infer_types.enclosing_schedules(state, node)
         # Expansions build their graphs from strings and descriptors over the node's symbols: parse and declare those
         # at the dtypes they have at the node, scope symbols included.
-        token = delegated_expansion.set(None)
+        types = state.symbols_defined_at(node)
+        token, types_token = delegated_expansion.set(None), symbolic.types_around_expansion.set(types)
         try:
             with warnings.catch_warnings():
-                # The symbols of the expansion take the types of the parent below, not the default type
+                # The symbols of the expansion that the parent does not define may take the default type
                 warnings.filterwarnings("ignore", message='Symbol ".*" of data descriptor')
                 expansion = type(self).expansion(node, state, sdfg, *args, **kwargs)
             builder = delegated_expansion.get() or type(self)
         finally:
             delegated_expansion.reset(token)
+            symbolic.types_around_expansion.reset(types_token)
         if isinstance(expansion, SDFG):
-            types = state.symbols_defined_at(node)
             take_types_of_parent(expansion, types)
             # Connector names only: a type inferred for the library node (a scalar for a one-element
             # memlet) no longer holds once the connector stands for the whole container it is connected to

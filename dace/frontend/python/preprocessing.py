@@ -317,7 +317,7 @@ class ConditionalCodeResolver(ast.NodeTransformer):
                 if relation is not None:
                     values = [v for v in self.globals_and_locals.values() if isinstance(v, symbolic.symbol)]
                     declared = SymbolRepo(
-                        {v.name: v.declaration.dtype for v in values},
+                        {v.name: v.declared_type for v in values},
                         {v.name: v.declaration.predicates for v in values},
                     )
                     truth = symbolic.ask(relation, declared.facts())

@@ -957,7 +957,7 @@ def declare_program_symbol(sdfg: SDFG, declared: symbolic.symbol) -> None:
 def defined_type(defined: Any) -> dtypes.typeclass:
     """The type of a defined name. Supports symbol objects, data descriptors and typeclasses."""
     if isinstance(defined, symbolic.symbol):
-        return defined.declaration.dtype
+        return defined.declared_type
     if isinstance(defined, data.Data):
         return defined.dtype
     if isinstance(defined, dtypes.typeclass):
@@ -971,7 +971,7 @@ def types_in_scope(state: SDFGState, scope_symbols: dict[str, symbolic.symbol]) 
     return {
         **containers,
         **state.defined_symbols(),
-        **{name: symbol.declaration.dtype for name, symbol in scope_symbols.items()},
+        **{name: symbol.declared_type for name, symbol in scope_symbols.items()},
     }
 
 
@@ -1621,7 +1621,7 @@ class ProgramVisitor(ExtNodeVisitor):
             k for k, v in self.globals.items() if isinstance(v, symbolic.symbol)
         } | self.edge_bound_symbols().keys()
         resolved = {name: self.defined.get(name) for name in named}
-        types = {name: v.declaration.dtype for name, v in resolved.items() if isinstance(v, symbolic.symbol)}
+        types = {name: v.declared_type for name, v in resolved.items() if isinstance(v, symbolic.symbol)}
         types.update(self.sdfg.symbols)
         return types
 
