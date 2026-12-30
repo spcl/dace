@@ -231,6 +231,34 @@ def writers(state: SDFGState, containers: set[str] | frozenset[str]) -> set[node
     return keep
 
 
+def accumulates(states: list[SDFGState], containers: set[str]) -> bool:
+    """Whether a write in ``states`` of one of ``containers`` reads that container, directly or through others."""
+    reads: dict[str, set[str]] = {}
+    for state in states:
+        for node in state.data_nodes():
+            if node.data not in containers or not is_written(state, node):
+                continue
+            found = reads.setdefault(node.data, set())
+            found.update(node.data for edge in state.in_edges(node) if edge.data.wcr is not None)
+            stack = [edge.src for edge in state.in_edges(node)]
+            while stack:
+                source = stack.pop()
+                if isinstance(source, nodes.AccessNode):
+                    found.add(source.data)
+                stack.extend(edge.src for edge in state.in_edges(source))
+    for name in reads:
+        seen: set[str] = set()
+        stack = list(reads[name])
+        while stack:
+            source = stack.pop()
+            if source == name:
+                return True
+            if source not in seen:
+                seen.add(source)
+                stack.extend(reads.get(source, ()))
+    return False
+
+
 def attached(region: ControlFlowRegion, sdfg: SDFG) -> bool:
     """Whether ``region`` still hangs off ``sdfg``: an earlier lift in the sweep may have detached it."""
     current = region
@@ -366,6 +394,9 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
     parent: ControlFlowRegion = loop.parent_graph
     begin = loop_analysis.get_init_assignment(loop)
     end = loop_analysis.get_loop_end(loop) + 1
+    # A loop with its bounds crossed runs no iteration and keeps its state: the states below still hold the seed
+    if not symbolic.provably_nonnegative(end - begin, SymbolResolver().facts_at(loop)):
+        end = sympy.Max(end, begin)
     dtype = (
         sdfg.arrays[found.symbol].dtype if found.symbol in sdfg.arrays else sdfg.symbols.get(found.symbol, dtypes.int64)
     )
@@ -415,12 +446,16 @@ def lift_state_scan(loop: LoopRegion, node: StateScan, found: StepSlice, target:
     # Feed the final state directly to complete direct-state continuations so state fusion and GPU inlining
     # still apply; otherwise keep the interstate write-back.
     wired: list[tuple[SDFGState, list[nodes.Tasklet]]] = []
+    # Dropping the write-back needs every read of the symbol to be one of the readers wired below: a loop around this
+    # one carries the state into its next iteration, and code after ``parent`` reads it too
     if (
         target == "gpu"
         and node.kind is StateScanKind.FINITE
         and parent is not sdfg
         and found.symbol not in sdfg.arrays
         and found.symbol not in (sdfg.constants_prop or ())
+        and not loop_analysis.enclosing_loops(loop)
+        and not loop_analysis.read_outside(sdfg, parent, {found.symbol}, set())
     ):
         successors = list(dict.fromkeys(edge.dst for edge in parent.out_edges(loop)))
         continuation: set[ControlFlowBlock] = set()
@@ -3479,7 +3514,7 @@ class LiftScans(ppl.Pass):
             if any(counter in e.data.free_symbols for b in [block, *later] for e in region.out_edges(b)):
                 return True
             for blk in later:
-                states = [blk] if isinstance(blk, SDFGState) else list(blk.all_states())
+                states = [blk] if isinstance(blk, SDFGState) else list(blk.states())
                 if any(reads(st, n) for st in states for n in st.data_nodes()):
                     return True
                 if not isinstance(blk, SDFGState) and any(
@@ -3493,6 +3528,10 @@ class LiftScans(ppl.Pass):
         """The counter match for a scalar accumulator tasklet-updated in ``loop``, else ``None``."""
         from dace.transformation.passes.canonicalize.idiom_recognition.carried import carried_values
 
+        found_recurrences = self.counter_loop_recurrences(loop)
+        # The increments loop runs the body's assignments first: a symbol carried there would start the loop advanced
+        if found_recurrences is None or found_recurrences[2]:
+            return None
         for value in carried_values(loop):
             counter = value.container
             desc = sdfg.arrays.get(counter)
@@ -3521,17 +3560,23 @@ class LiftScans(ppl.Pass):
                 region = region.parent_graph
             if nested:
                 continue
-            kept = {
-                name for name in self.conditions_read(loop) if name in sdfg.arrays and scalar_like(sdfg.arrays[name])
+            addends = {
+                edge.data.data for edge in state.in_edges(tasklet) if edge is not acc_edge and not edge.data.is_empty()
             }
-            for edge in state.in_edges(tasklet):
-                if edge is acc_edge or edge.data is None or edge.data.is_empty():
-                    continue
-                if edge.data.data in sdfg.arrays and scalar_like(sdfg.arrays[edge.data.data]):
-                    kept.add(edge.data.data)
+            # Phase 1 runs what the tests and the addends read, from every state of the body that produces it
+            kept = self.control_slice(sdfg, loop, {counter}, addends)
+            if kept is None or counter in kept:
+                continue
             staging = tuple(
                 n.data for n in chain if isinstance(n, nodes.AccessNode) and n.data != counter and n.data in sdfg.arrays
             )
+            # The scan sums the update's steps alone: any other write of the counter, such as a reset, would be lost
+            if any(
+                node.data == counter and node not in chain and is_written(st, node)
+                for st in loop.states()
+                for node in st.data_nodes()
+            ):
+                continue
             # The lift drops the scalars that stage the update: another access of one would read the bumped counter
             if set(staging) & loop_analysis.control_reads(sdfg) or any(
                 node.data in staging and node not in chain for st in sdfg.states() for node in st.data_nodes()
@@ -3549,7 +3594,7 @@ class LiftScans(ppl.Pass):
                 True,
                 None,
                 False,
-                frozenset(kept),
+                kept,
                 False,
                 update_tasklet=tasklet,
                 update_state_label=state.label,
@@ -3832,14 +3877,18 @@ class LiftScans(ppl.Pass):
                         read |= {n.id for n in ast.walk(ast.parse(code.as_string)) if isinstance(n, ast.Name)}
         return read
 
-    def control_slice(self, sdfg: SDFG, loop: LoopRegion, moving: set[str]) -> frozenset[str] | None:
-        """Control slice of a body segment."""
+    def control_slice(
+        self, sdfg: SDFG, loop: LoopRegion, moving: set[str], also_read: set[str] | frozenset[str] = frozenset()
+    ) -> frozenset[str] | None:
+        """The containers that the loop writes and its tests, assignments or ``also_read`` read, with what their writers
+        read in turn; ``None`` when phase 1 cannot recompute them."""
         written = written_data(list(loop.nodes()))
         read = self.conditions_read(loop)
         for region in loop.all_control_flow_regions():
             for edge in region.edges():
                 for rhs in edge.data.assignments.values():
                     read |= names_in(rhs)
+        read |= also_read
         needed = read & written
         while True:
             reached: set[str] = set()
@@ -3859,7 +3908,8 @@ class LiftScans(ppl.Pass):
             if grown == needed:
                 break
             needed = grown
-        if any(not sdfg.arrays[name].transient for name in needed):
+        # Phase 1 and the loop both run these writers: one that builds on its own earlier value would apply it twice
+        if any(not sdfg.arrays[name].transient for name in needed) or accumulates(list(loop.states()), needed):
             return None
         return frozenset(needed)
 
@@ -4393,6 +4443,9 @@ class LiftScans(ppl.Pass):
                 if isinstance(blk, SDFGState) and self.writes_nontransient(blk, sdfg):
                     return None  # phase 1 and phase 3 both re-run the preamble
 
+        if not self.preamble_reruns_alike(loop, sdfg, levels):
+            return None  # phase 3 would start from what phase 1 left behind: ``t[i] += 1`` adds twice
+
         if not self.cursor_arrays_are_isolated(loop, cursor_name, sdfg):
             return None  # in-place compaction / the scatter would race its own input
 
@@ -4873,6 +4926,17 @@ class LiftScans(ppl.Pass):
             for blk in level.preamble
             for state in ([blk] if isinstance(blk, SDFGState) else blk.states())
         ]
+
+    def preamble_reruns_alike(self, loop: LoopRegion, sdfg: SDFG, levels: tuple[NestLevel, ...]) -> bool:
+        """Whether every container a preamble writes is rewritten by each iteration before the iteration reads it."""
+        written = OrderedSet(
+            node.data
+            for state in self.preamble_states(levels)
+            for node in state.data_nodes()
+            if is_written(state, node)
+        )
+        index, shapes = AccessIndex(sdfg), RegionShapes()
+        return not any(MustDefinition(Accesses(name), index, shapes).exposed(loop) for name in written)
 
     # match helpers
 

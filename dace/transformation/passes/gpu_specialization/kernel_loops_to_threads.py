@@ -30,7 +30,6 @@ The kernel launch count stays one; nothing turns device work into host work.
 """
 
 import ast
-import copy
 from typing import Any
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, subsets
@@ -38,6 +37,7 @@ from dace.frontend.python import astutils
 from dace.sdfg import nodes
 from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.state import LoopRegion, SymbolResolver
+from dace.sdfg.symbol_scopes import standalone_copy
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_collapse import MapCollapse
@@ -151,10 +151,7 @@ def thread_loop(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, resolver: S
         name for name in lane_private(sdfg, state, entry, nest) if one_element_accesses_through(state, nest, name)
     ]
     # Decide on a copy: a loop that stays a loop leaves the kernel untouched.
-    trial = copy.deepcopy(nest.sdfg)
-    # Detached: the trial is its own root
-    trial.parent, trial.parent_sdfg, trial.parent_nsdfg_node = None, None, None
-    trial.reset_cfg_list()
+    trial = standalone_copy(nest.sdfg)
     for name in private:
         for connector in connectors_of(state, nest, name):
             to_one_element(trial, connector, True)

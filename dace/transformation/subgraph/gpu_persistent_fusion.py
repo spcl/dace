@@ -293,6 +293,8 @@ class GPUPersistentKernel(SubgraphTransformation):
                 and all(self.reached_from_kernel(s, n) for s, n in accesses)
             ):
                 desc.storage = StorageType.GPU_Global
+            elif desc.transient and desc.storage == StorageType.Register and type(desc) is dace.data.Array:
+                desc.storage = StorageType.CPU_Pinned  # Host code reads it after the kernel
 
         # Kernel SDFG is complete at this point
         if self.validate:

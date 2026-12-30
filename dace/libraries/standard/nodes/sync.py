@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 from ordered_set import OrderedSet
 
 import dace
-from dace import dtypes, library, nodes, properties, symbolic
+from dace import dtypes, library, nodes, properties, subsets, symbolic
 from dace.codegen.common import get_gpu_backend
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.validation import InvalidSDFGError
@@ -348,11 +348,19 @@ def atomic_updates(state: dace.SDFGState, edges: list, operators: OrderedSet) ->
     return True
 
 
-def distance_zero_refusal(state: dace.SDFGState, entry: nodes.MapEntry, later: nodes.Node, name: str) -> str | None:
+def distance_zero_refusal(
+    state: dace.SDFGState,
+    entry: nodes.MapEntry,
+    later: nodes.Node,
+    name: str,
+    later_state: dace.SDFGState | None = None,
+) -> str | None:
     """Why ``later`` may touch ``name`` before every thread finished the worksharing loop ``entry``, or ``None``: both
     are static worksharing loops over the same range, each touching ``name`` at one element, the same one at the same
-    iteration. OpenMP then gives a thread the same iterations of both."""
-    if not is_worksharing(state, later):
+    iteration. OpenMP then gives a thread the same iterations of both. ``later`` is in ``later_state``, ``state`` by
+    default."""
+    later_state = later_state or state
+    if not is_worksharing(later_state, later):
         return f"{later.label} is no worksharing loop over the same iterations"
     first, then = entry.map, later.map
     static = dtypes.OMPScheduleType.Static
@@ -367,14 +375,29 @@ def distance_zero_refusal(state: dace.SDFGState, entry: nodes.MapEntry, later: n
     edges = [*state.out_edges(entry), *state.in_edges(state.exit_node(entry))]
     ours = OrderedSet(str(e.data.subset) for e in edges if e.data.data == name)
     theirs = OrderedSet()
-    for edge in [*state.out_edges(later), *state.in_edges(state.exit_node(later))]:
+    for edge in [*later_state.out_edges(later), *later_state.in_edges(later_state.exit_node(later))]:
         if edge.data.data == name:
             subset = copy.deepcopy(edge.data.subset)
             subset.replace(renamed)
             theirs.add(str(subset))
     if len(ours) != 1 or theirs != ours:
         return f"{then.label} touches {name}{list(theirs)}, {first.label} touches {name}{list(ours)}: not distance zero"
+    subset = next(e.data.subset for e in edges if e.data.data == name)
+    shared = [p for p, size in zip(first.params, first.range.size()) if size != 1 and not pins(subset, p, first.params)]
+    if shared:
+        return f"{name}{list(ours)} is the same element for other iterations of {shared} of {first.label}"
     return None
+
+
+def pins(subset: subsets.Subset, param: str, params: list[str]) -> bool:
+    """Whether ``subset`` differs from one iteration of ``param`` to the next: an index of it is one element,
+    ``param`` plus a term free of ``params``."""
+    for begin, end, _ in subset.ndrange():
+        index = symbolic.pystr_to_symbolic(begin)
+        own = [s for s in index.free_symbols if str(s) == param]
+        if begin == end and own and not {str(s) for s in symbolic.simplify(index - own[0]).free_symbols} & set(params):
+            return True
+    return False
 
 
 #: Lifetimes of a buffer every thread of a team shares; any other transient of a team body is each thread's own.
@@ -430,6 +453,74 @@ def nowait_violations(state: dace.SDFGState) -> list[tuple[nodes.MapEntry, nodes
     return found
 
 
+def cross_state_violations(sdfg: dace.SDFG) -> list[tuple[str, str, str, str]]:
+    """``(loop, later, container, why)`` where a worksharing loop of ``sdfg``, run by a team with explicit barriers, ends
+    its state with no barrier behind it and a later state or an inter-state edge, reached with no barrier in between,
+    shares ``container`` with it, by the rule of :func:`nowait_violations`.
+
+    A loop left open at the end of a nested SDFG of the team body is not followed into the outer state.
+    """
+    from dace.sdfg.utils import inline_control_flow_regions  # Avoid import loop
+
+    # The copy below is for a loop with no barrier behind it in its state; without one there is nothing to follow
+    if all(
+        any(is_team_barrier(n) for n in reached(state.exit_node(entry), state.successors))
+        for state in sdfg.states()
+        for entry in state.nodes()
+        if is_worksharing(state, entry)
+    ):
+        return []
+    flat = copy.deepcopy(sdfg)
+    inline_control_flow_regions(flat)
+    found = OrderedSet()
+    for state in flat.states():
+        for entry in [n for n in state.nodes() if is_worksharing(state, n)]:
+            if any(is_team_barrier(n) for n in reached(state.exit_node(entry), state.successors)):
+                continue
+            reads, writes = top_level_access(state, entry)
+            iterates = {str(s) for s in entry.map.range.free_symbols}
+            for edge in [*state.out_edges(entry), *state.in_edges(state.exit_node(entry))]:
+                if not edge.data.is_empty():
+                    iterates |= {str(s) for s in edge.data.subset.free_symbols}
+            # Each entry: an inter-state edge to follow, and whether a symbol the loop names changed on the way
+            pending = [(edge, False) for edge in flat.out_edges(state)]
+            seen = set()
+            while pending:
+                edge, moved = pending.pop()
+                if (edge, moved) in seen:
+                    continue
+                seen.add((edge, moved))
+                for name in sorted(writes & OrderedSet(str(s) for s in edge.data.free_symbols)):
+                    if name in flat.arrays and not thread_local(flat, name):
+                        found.add((entry.map.label, f"{edge.src.label} -> {edge.dst.label}", name, "read on an edge"))
+                moved = moved or bool(iterates & set(edge.data.assignments))
+                after = edge.dst
+                barriers = [n for n in after.nodes() if is_team_barrier(n)]
+                ordered = OrderedSet(n for b in barriers for n in reached(b, after.successors))
+                for later in after.nodes():
+                    if (
+                        later in ordered
+                        or after.entry_node(later) is not None
+                        or isinstance(later, (nodes.AccessNode, nodes.ExitNode))
+                        or is_team_barrier(later)
+                    ):
+                        continue
+                    their_reads, their_writes = top_level_access(after, later)
+                    shared = (writes & (their_reads | their_writes)) | (reads & their_writes)
+                    for name in sorted(n for n in shared if not thread_local(flat, n)):
+                        operator = atomic_fold(state, entry, name)
+                        if operator is not None and operator == atomic_fold(after, later, name):
+                            continue
+                        why = distance_zero_refusal(state, entry, later, name, after)
+                        if why is None and moved:
+                            why = f"a symbol of {entry.map.label} changes in between"
+                        if why is not None:
+                            found.add((entry.map.label, later.label, name, why))
+                if not barriers:
+                    pending.extend((next_edge, moved) for next_edge in flat.out_edges(after))
+    return list(found)
+
+
 def validate_explicit_barriers(state: dace.SDFGState, team: nodes.MapEntry) -> None:
     """Refuses a ``CPU_Persistent`` region with explicit barriers in which a worksharing loop, which then ends without
     its implicit barrier, races with later work of its state (:func:`nowait_violations`).
@@ -448,6 +539,14 @@ def validate_explicit_barriers(state: dace.SDFGState, team: nodes.MapEntry) -> N
                     st.parent_graph,
                     st.block_id,
                 )
+        for loop, later, name, why in cross_state_violations(sd):
+            raise InvalidSDFGError(
+                f"Worksharing loop {loop} ends without its barrier in the CPU_Persistent region {team.map.label}, "
+                f"whose producer placed every barrier, but {later} after it shares {name} with no barrier between "
+                f"them: {why}",
+                sd,
+                None,
+            )
 
 
 @library.register_expansion(Sync, "OpenMP")

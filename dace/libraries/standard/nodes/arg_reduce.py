@@ -58,11 +58,17 @@ from dace.libraries.standard.block_reduce import BLOCK_COLLECTIVE_THREADS as BLO
 from dace.libraries.standard.block_reduce import add_block_lane_map, block_allreduce_code, schedule_dispatch
 from dace.libraries.standard.environments.cub import BlockCollectives, DetectScratch
 from dace.libraries.standard.helper import free_parameters, single_core_expansion
-from dace.libraries.standard.pure_components import chain, counted_loop, element, operand_array, tasklet_state
+from dace.libraries.standard.pure_components import (
+    chain,
+    counted_loop,
+    element,
+    operand_array,
+    operand_view,
+    tasklet_state,
+)
 from dace.memlet import Memlet
 from dace.optionals import required
 from dace.sdfg import nodes
-from dace.subsets import as_range
 from dace.symbolic import as_expr
 from dace.transformation.transformation import ExpandTransformation
 
@@ -124,6 +130,20 @@ def _count(in_edge) -> symbolic.SymbolicType:
     return in_edge.data.volume
 
 
+def scan_stride(in_edge, sdfg: dace.SDFG) -> symbolic.SymbolicType:
+    """The distance between consecutive elements of the operand: that of the one dimension the slice keeps, whether the
+    subset steps or the array strides there (a column of a matrix). A slice that keeps several has to be packed."""
+    shape, strides = operand_view(in_edge, sdfg)
+    if len(shape) == 1:
+        return strides[0]
+    packed = 1
+    for extent, stride in zip(reversed(shape), reversed(strides)):
+        if symbolic.equal(stride, packed) is not True:
+            raise NotImplementedError(f"ArgReduce reads one dimension or a packed slice, not {in_edge.data}")
+        packed *= extent
+    return 1
+
+
 def _scan_context(
     node: "ArgReduce", parent_state: dace.SDFGState, parent_sdfg: dace.SDFG
 ) -> tuple[dace.dtypes.typeclass, str, str, Callable[[str], str], bool]:
@@ -140,13 +160,11 @@ def _scan_context(
 
     in_dtype = required(parent_sdfg.arrays[required(in_edge.data.data)]).dtype
     idx_dtype = required(parent_sdfg.arrays[required(idx_edge.data.data)]).dtype
-    sub = in_edge.data.subset
-
     # Stride of the (1-D) input slice. ``_in`` points at the slice base, so a strided slice
     # ``a[lo:hi:s]`` reads element ``j`` at ``_in[j*s]``. A unit-stride slice gets the bare
     # subscript rather than a multiply by one, so the common case reads as what it is; a
     # compile-time-constant stride folds away, a symbolic one stays a runtime multiply.
-    step = as_range(sub).ranges[0][2] if len(as_range(sub).ranges) == 1 else 1
+    step = scan_stride(in_edge, parent_sdfg)
     try:
         unit_stride = int(as_expr(symbolic.simplify(step))) == 1
     except (TypeError, ValueError):
@@ -311,8 +329,7 @@ class ExpandArgReduceCUDA(ExpandTransformation):
         # A raw pointer only when the read is PROVABLY contiguous and untransformed -- that is the
         # shape CUB can issue vectorised loads for. ``symbolic.equal`` is tri-valued, and a stride it
         # cannot decide (s318's ``inc``) has to take the iterator, which is correct either way.
-        sub = in_edge.data.subset
-        step = as_range(sub).ranges[0][2] if len(as_range(sub).ranges) == 1 else 1
+        step = scan_stride(in_edge, parent_sdfg)
         gathers = symbolic.equal(step, 1) is not True or bool(node.transform)
 
         idstr = global_code_id(parent_sdfg, parent_state, node)

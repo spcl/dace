@@ -9,7 +9,7 @@ import pytest
 import dace
 import dace.libraries.standard as std
 from dace import SDFG, Memlet, dtypes, nodes
-from dace.libraries.standard.nodes.reduce import ExpandReducePure, ExpandReducePureSequentialDim
+from dace.libraries.standard.nodes.reduce import ExpandReduceCUDADevice, ExpandReducePure, ExpandReducePureSequentialDim
 from dace.transformation.auto.auto_optimize import set_fast_implementations
 from dace.transformation.passes.finalize.finalize import refuse_silent_pure
 
@@ -307,6 +307,35 @@ def test_the_requested_cub_expansion_refuses_an_accumulating_reduce():
         sdfg.expand_library_nodes()
 
 
+# Reproducer (never remove): a fold over one element replaced the output's value instead of adding to it (review of
+# the Reduce expansions)
+def test_a_reduction_of_one_element_without_an_identity_keeps_the_output():
+    sdfg = dace.SDFG("reduce_one_element")
+    sdfg.add_array("a", [8], dace.float64)
+    sdfg.add_array("s", [1], dace.float64)
+    state = sdfg.add_state()
+    node = state.add_reduce("lambda x, y: x + y", [0], None)
+    node.implementation = "pure"
+    state.add_edge(state.add_read("a"), None, node, "_in", dace.Memlet("a[3:4]"))
+    state.add_edge(node, "_out", state.add_write("s"), None, dace.Memlet("s[0]"))
+    sdfg.validate()
+    s = np.full(1, 10.0)
+    sdfg(a=np.arange(8.0), s=s)
+    assert s[0] == 13.0
+
+
+# Reproducer (never remove): CUB read a column of a matrix as consecutive elements (review of the Reduce expansions)
+def test_the_cub_expansion_refuses_a_slice_with_gaps():
+    sdfg = dace.SDFG("reduce_column_cub")
+    sdfg.add_array("a", [8, 4], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("s", [1], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    node = state.add_reduce("lambda x, y: x + y", [0], 0)
+    state.add_edge(state.add_read("a"), None, node, "_in", dace.Memlet("a[0:8, 1]"))
+    state.add_edge(node, "_out", state.add_write("s"), None, dace.Memlet("s[0]"))
+    assert ExpandReduceCUDADevice.unsupported(node, state, sdfg) is not None
+
+
 if __name__ == "__main__":
     for params in multidim_cases:
         test_multidim_gpu(params[0], params[1])
@@ -321,3 +350,5 @@ if __name__ == "__main__":
     test_the_chooser_skips_the_openmp_expansion_for_a_struct_element()
     test_an_accumulating_device_reduce_takes_the_pure_lowering()
     test_the_requested_cub_expansion_refuses_an_accumulating_reduce()
+    test_a_reduction_of_one_element_without_an_identity_keeps_the_output()
+    test_the_cub_expansion_refuses_a_slice_with_gaps()

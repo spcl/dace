@@ -481,6 +481,24 @@ def test_copy_4d_to_2d_collapse_pair_dims_fortran():
     assert np.array_equal(dst, src.reshape(6, 20, order="F"))
 
 
+# Reproducer (never remove): a 1-D source, packed both ways, made the reshape walk a Fortran destination row by row
+# (copy MappedTasklet layout, B12 review)
+def test_copy_1d_to_2d_inflate_fortran_packed():
+    sdfg, libnode = _make_copy_sdfg(
+        _ArraySpec(shape=(6,), storage=dace.dtypes.StorageType.CPU_Heap),
+        _ArraySpec(shape=(2, 3), storage=dace.dtypes.StorageType.CPU_Heap, strides=(1, 2)),
+        name="copy_1d_to_2d_f",
+    )
+    sdfg.validate()
+    sdfg.expand_library_nodes()
+    assert libnode.implementation == "MappedTasklet"
+
+    src = np.arange(6, dtype=np.float64)
+    dst = np.zeros((2, 3), dtype=np.float64, order="F")
+    sdfg(src=src, dst=dst)
+    assert np.array_equal(dst, src.reshape(2, 3, order="F"))
+
+
 def test_copy_strided_step_2_cpu_same_rank():
     """Same-rank 1D copy with subset step=2 (every other element)."""
     sdfg, libnode = _make_copy_sdfg(
@@ -692,6 +710,18 @@ def test_a_pooled_window_across_the_boundary_is_pitched_on_cuda_and_moves_row_by
     with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
         expected = "MemcpyCUDA2D" if backend == "cuda" else "MemcpyCUDANDStrided"
         assert select_copy_implementation(node, sdfg.start_state) == expected
+
+
+# Reproducer (never remove): a pitched copy of a 2x6 box into a 3x4 box wrote the source's box into the destination
+# (copy selector, B12 review)
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+def test_a_reshaping_window_copy_across_the_boundary_is_not_one_pitched_copy(backend):
+    host = _ArraySpec(shape=(4, 8), storage=dace.dtypes.StorageType.CPU_Heap, subset="0:2, 0:6", name="H")
+    device = _ArraySpec(shape=(5, 8), storage=dace.dtypes.StorageType.GPU_Global, subset="0:3, 0:4", name="D")
+    sdfg, node = _make_copy_sdfg(host, device, name="copy_reshaped_window")
+    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
+        with pytest.raises(ValueError, match="strided cross-CPU/GPU copy"):
+            select_copy_implementation(node, sdfg.start_state)
 
 
 @pytest.mark.gpu

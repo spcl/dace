@@ -171,27 +171,6 @@ def loop_local_counter_loop(name: str, index: LoopCounterIndex) -> LoopRegion | 
 SIMD_REDUCTION_TYPES = dtypes.INT_TYPES | {dtypes.bool_, dtypes.float32, dtypes.float64}
 
 
-def replace_float_literals(expr: str) -> str:
-    """Replace floating-point literals with integer literals."""
-    float_literal = re.compile(
-        r"""
-        (?<![\w.])           # no letter before (avoid matching struct.field)
-        (                    # start capture group
-            \d+\.\d*         # 1.0, 2.   , 3.
-        | \d*\.\d+         # .5, 0.25
-        )
-        (?![\w.])            # no letter after
-        """,
-        re.VERBOSE,
-    )
-
-    def convert(m):
-        val = float(m.group(0))
-        return str(int(val))
-
-    return float_literal.sub(convert, expr)
-
-
 #: Complex element types an OpenMP array/scalar reduction can target -- only via a
 #: ``#pragma omp declare reduction`` (OpenMP has no built-in reduction for complex).
 COMPLEX_TYPES = (dtypes.complex64, dtypes.complex128)
@@ -616,19 +595,29 @@ def wide_index(index: sympy.Basic, wide: Callable[[str], bool]) -> bool:
     return True
 
 
+def prints_floating(index: sympy.Basic) -> bool:
+    """Whether ``index`` holds a power with a non-constant exponent that was not lowered to ``ipow``: it prints as
+    ``pow``, which is a ``double`` in C++."""
+    return any(not power.exp.is_Integer for power in index.atoms(sympy.Pow))
+
+
 def inline_offset(info: IndexAccess, indices: list[str | sympy.Basic]) -> str:
     """The flat offset the ``<array>_idx`` helper would return, written out: ``i * M + j``. The index leads each
-    product so the product computes in its 64-bit type; a narrow index is cast to ``int64_t`` first."""
+    product so the product computes in its 64-bit type; a narrow index is cast to ``int64_t`` first, and so is a
+    floating one, as the helper's parameter converted it."""
     terms: list[str] = []
     for position, stride in info.strides:
         index = symbolic.pystr_to_symbolic(indices[position])
         if index == 0:
             continue
         printed = sym2cpp(index)
+        floating = prints_floating(index)
+        if floating:
+            printed = f"(int64_t)({printed})"
         if stride == 1:
             terms.append(printed)
             continue
-        if not wide_index(index, info.wide):
+        if not floating and not wide_index(index, info.wide):
             printed = "(int64_t)" + (printed if index.is_Atom else f"({printed})")
         factors = sorted(sympy.Mul.make_args(stride), key=lambda f: (not f.is_Number, str(f)))
         terms.append(" * ".join([printed] + [sym2cpp(f) for f in factors if f != 1]))
@@ -2970,7 +2959,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                             # registration in :func:`emit_memlet_reference` ~line 337),
                             # so don't append a second one — gcc rejects duplicate
                             # cv-qualifiers.
-                            pruned_expr = replace_float_literals(expr)
                             restrict = restrict_qualifier(desc, ctypedef)
                             # A standalone unit gives its read-only parameters ``const`` pointees, so
                             # an alias of one has to carry it too: gcc rejects the assignment as
@@ -2981,7 +2969,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                             # A read-only parameter of an outlined nested body is already registered ``const``.
                             readonly = not output and self.standalone_readonly(sdfg, memlet.data)
                             qualifier = "const " if readonly and not ctypedef.startswith("const ") else ""
-                            result += f"{qualifier}{ctypedef} {restrict}{local_name} = {pruned_expr};"
+                            result += f"{qualifier}{ctypedef} {restrict}{local_name} = {expr};"
                 else:
                     # Variable number of reads: get a const reference that can
                     # be read if necessary.
@@ -3211,7 +3199,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 except KeyError:
                     defined_type, _ = self._dispatcher.defined_vars.get(ptrname, is_global=is_global)
                 base_ptr = cpp.cpp_ptr_expr(sdfg, edge.data, defined_type, codegen=self)
-                base_ptr = replace_float_literals(base_ptr)
                 # ``may_alias`` data is deliberately reachable through a second pointer, so promising
                 # no-alias on this out-connector alias is a miscompile -- same guard as
                 # ``generate_nsdfg_header`` and ``ExperimentalCPUCodeGen.array_pointer_declarator``.

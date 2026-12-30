@@ -136,3 +136,22 @@ if __name__ == "__main__":
     test_cpp_shadow_of_a_map_parameter_deduces()
     test_cpp_same_name_rebind_emits_no_shadow()
     test_cpp_name_that_is_shadowed_already_is_not_renamed_again()
+
+
+# Reproducer (never remove): of two names renamed to expressions of themselves in a C++ tasklet only the last was
+# renamed (review of dace-extended 1.2.1)
+def test_cpp_two_self_referential_renames_both_apply():
+    sdfg = dace.SDFG("cpp_two_self_renames")
+    sdfg.add_symbol("i", dace.int64)
+    sdfg.add_symbol("j", dace.int64)
+    sdfg.add_array("out", [1], dace.int64)
+
+    state = sdfg.add_state("s", is_start_block=True)
+    tasklet = state.add_tasklet("w", {}, {"o"}, "o = i * 10 + j;", language=dace.Language.CPP)
+    state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+
+    state.replace_dict({"i": "i + 1", "j": "j + 2"})
+
+    out = np.zeros(1, dtype=np.int64)
+    sdfg(out=out, i=1, j=2)
+    assert out[0] == 24
