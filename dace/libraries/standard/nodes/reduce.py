@@ -306,7 +306,12 @@ class ExpandReducePure(pm.ExpandTransformation):
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
-        if not degenerate_reduction(node, state):  # a copy: every thread would store the same value
+        # A reduction of single elements is a plain copy, unless it has to take in the output's value (no identity) or
+        # an initial value that is not the operator's neutral one
+        folds = node.identity is None or node.identity != dtypes.reduction_identity(
+            sdfg.arrays[node.output_edge(state).data.data].dtype, detect_reduction_type(node.wcr)
+        )
+        if folds or not degenerate_reduction(node, state):  # a copy: every thread would store the same value
             refuse_fold_on_every_thread(node, state)
         stage_reduce_output_wcr(node, state)
         outer_schedule, inner_schedule = ExpandReducePure.map_schedules(node, state, sdfg)
@@ -380,7 +385,7 @@ class ExpandReducePure(pm.ExpandTransformation):
             storage=output_data.storage,
         )
 
-        if len(axes) == 0:
+        if len(axes) == 0 and not folds:
             # Degenerate reduction, do nothing
             nstate = nsdfg.add_state()
             r = nstate.add_read("_in")
@@ -416,6 +421,21 @@ class ExpandReducePure(pm.ExpandTransformation):
         else:
             nstate = nsdfg.add_state()
         # END OF INIT
+
+        if len(axes) == 0:
+            nstate.add_edge(
+                nstate.add_read("_in"),
+                None,
+                nstate.add_write("_out"),
+                None,
+                dace.Memlet(
+                    data="_out",
+                    subset=dace.subsets.Range.from_array(nsdfg.arrays["_out"]),
+                    other_subset=dace.subsets.Range.from_array(nsdfg.arrays["_in"]),
+                    wcr=node.wcr,
+                ),
+            )
+            return nsdfg
 
         # (If axes != all) Add outer map, which corresponds to the output range
         if len(axes) != input_dims:
