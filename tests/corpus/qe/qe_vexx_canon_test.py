@@ -43,7 +43,9 @@ REGION_ENTRIES = 262
 #: like the two above. No other loop may join them: a map over such a range that turns into a loop shows only here.
 OPEN_LOOPS = {
     "loop_ii_1018": (0.952, 202),
-    "loop_ii_567": (0.978, 17),
+    # 18 regions with both branches of ``if noncolin`` counted, one of which runs: they were one map that also read the
+    # array of the other mode, which is not allocated.
+    "loop_ii_567": (0.978, 18),
     "loop_ijt_562": (0.0, 0),
     "while_1101": (0.0, 0),
     "while_390": (0.0, 0),
