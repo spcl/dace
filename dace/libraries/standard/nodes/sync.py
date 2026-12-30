@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable
 from ordered_set import OrderedSet
 
 import dace
-from dace import dtypes, library, nodes, properties, symbolic
+from dace import dtypes, library, nodes, properties, subsets, symbolic
 from dace.codegen.common import get_gpu_backend
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.validation import InvalidSDFGError
@@ -374,7 +374,22 @@ def distance_zero_refusal(state: dace.SDFGState, entry: nodes.MapEntry, later: n
             theirs.add(str(subset))
     if len(ours) != 1 or theirs != ours:
         return f"{then.label} touches {name}{list(theirs)}, {first.label} touches {name}{list(ours)}: not distance zero"
+    subset = next(e.data.subset for e in edges if e.data.data == name)
+    shared = [p for p, size in zip(first.params, first.range.size()) if size != 1 and not pins(subset, p, first.params)]
+    if shared:
+        return f"{name}{list(ours)} is the same element for other iterations of {shared} of {first.label}"
     return None
+
+
+def pins(subset: subsets.Subset, param: str, params: list[str]) -> bool:
+    """Whether ``subset`` differs from one iteration of ``param`` to the next: an index of it is one element,
+    ``param`` plus a term free of ``params``."""
+    for begin, end, _ in subset.ndrange():
+        index = symbolic.pystr_to_symbolic(begin)
+        own = [s for s in index.free_symbols if str(s) == param]
+        if begin == end and own and not {str(s) for s in symbolic.simplify(index - own[0]).free_symbols} & set(params):
+            return True
+    return False
 
 
 #: Lifetimes of a buffer every thread of a team shares; any other transient of a team body is each thread's own.
