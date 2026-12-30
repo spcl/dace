@@ -151,6 +151,20 @@ def test_a_tiny_tensor_transpose_under_a_parallel_map_is_the_inlined_map():
     assert np.allclose(b, a.transpose(0, 2, 1, 3))
 
 
+# Reproducer (never remove): sides of at most 25 made a product of a 625 x 25 matrix small, by a proof Z3 did not find in
+# every run, so the code of ls3df_scf changed from run to run
+def test_an_operand_of_three_axes_is_as_large_as_the_matrix_it_stands_for():
+    transpose = TensorTranspose("transpose", axes=[1, 0, 2])
+    sdfg = library_node_per_row(
+        "transpose_of_bounded_sides",
+        transpose,
+        {"_inp_tensor": ("a", (N, K, K, K), "r, 0:K, 0:K, 0:K")},
+        ("_out_tensor", ("b", (N, K, K, K), "r, 0:K, 0:K, 0:K")),
+    )
+    sdfg.add_symbol_relation(symbolic.Relation(symbolic.RelationKind.LE, K, 25))
+    assert SpecializeSmallGemms(dtypes.DeviceType.CPU).apply_pass(sdfg, {}) is None
+
+
 if __name__ == "__main__":
     test_a_small_product_per_map_iteration_is_one_rowwise_sequential_loop_on_the_cpu()
     test_a_small_product_under_a_parallel_map_runs_inside_the_kernel_on_the_gpu()
@@ -159,3 +173,4 @@ if __name__ == "__main__":
     test_a_small_scale_alone_bounds_no_extent()
     test_a_tiny_einsum_under_a_parallel_map_lowers_to_the_rowwise_gemm()
     test_a_tiny_tensor_transpose_under_a_parallel_map_is_the_inlined_map()
+    test_an_operand_of_three_axes_is_as_large_as_the_matrix_it_stands_for()

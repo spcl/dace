@@ -637,6 +637,18 @@ def test_arithmetic_on_a_read_element_of_an_int64_table_stays_int64():
     np.testing.assert_array_equal(res, [10**10])
 
 
+# Reproducer (never remove): a symbolic extent beside a constant total size stopped canonicalization with TypeError
+# (ICON solve_nh)
+def test_a_table_with_a_symbolic_extent_and_a_constant_size_stays_a_container():
+    sdfg = dace.SDFG("table_of_symbolic_extent")
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_transient("table", ["K"], dace.float64, total_size=4)
+    state = sdfg.add_state()
+    literal = state.add_tasklet("literal", {}, {"o"}, "o = 1.0")
+    state.add_edge(literal, "o", state.add_write("table"), None, dace.Memlet("table[0]"))
+    assert not fold_literal_fills(sdfg)
+
+
 if __name__ == "__main__":
     test_a_literal_table_becomes_a_constant_and_computes_the_same(False)
     test_a_literal_table_becomes_a_constant_and_computes_the_same(True)
@@ -677,3 +689,4 @@ if __name__ == "__main__":
     test_a_map_reading_a_short_table_at_its_parameter_unrolls_that_dimension()
     test_an_affine_table_is_its_line()
     test_arithmetic_on_a_read_element_of_an_int64_table_stays_int64()
+    test_a_table_with_a_symbolic_extent_and_a_constant_size_stays_a_container()
