@@ -347,7 +347,7 @@ def freshen_copied_loops(sdfg: dace.SDFG, copies: list[LoopRegion]) -> bool:
     return True
 
 
-def exit_value(loop: LoopRegion) -> symbolic.SymbolicType | None:
+def exit_value(loop: LoopRegion, resolver: SymbolResolver | None = None) -> symbolic.SymbolicType | None:
     """
     The iterator value after a counted loop: one step past the last value it takes, ``init`` if it runs no iteration.
     ``None`` if the header does not tell, as with a bound that is no integer or a loop a ``break`` may leave.
@@ -359,7 +359,7 @@ def exit_value(loop: LoopRegion) -> symbolic.SymbolicType | None:
         return None
     step = loop_analysis.get_loop_stride(loop)
     init = loop_analysis.get_init_assignment(loop)
-    resolver = SymbolResolver()
+    resolver = SymbolResolver() if resolver is None else resolver
     if (
         loop_analysis.iterator_range(loop, resolver.symbols_at_block(loop), resolver.facts_at(loop.parent_graph))
         is None
@@ -484,26 +484,32 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
                 if isinstance(region, LoopRegion)
             }
             named = [loop for loop in loops if loop in inside]
-        for loop in named:
-            old = self.original[loop]
-            owner = loop.sdfg
-            if id(owner) not in indexes:
-                indexes[id(owner)] = scope_index(owner)
-            non_symbol, symbol_sites = indexes[id(owner)]
-            conflict = loop_name_conflicts(loop, old, counts, non_symbol, symbol_sites)
-            conflict = conflict and not shares_a_container_ambiguously(loop, old)
-            # A value the header does not tell is in the counter alone, and no other name can be read behind its loop
-            if conflict and old not in owner.arrays and exit_value(loop) is None and self.read_after(loop, old):
-                conflict = False
-            new = fresh_loop_name(old, taken) if conflict else old
-            plan.append((loop, old, new))
-            if new != old:
-                renamed.add(new)
+        # Planning edits nothing, so one resolver and one memo of the facts serve every loop of it
+        resolver = SymbolResolver()
+        with memoize_facts(sdfg):
+            for loop in named:
+                old = self.original[loop]
+                owner = loop.sdfg
+                if id(owner) not in indexes:
+                    indexes[id(owner)] = scope_index(owner)
+                non_symbol, symbol_sites = indexes[id(owner)]
+                conflict = loop_name_conflicts(loop, old, counts, non_symbol, symbol_sites)
+                conflict = conflict and not shares_a_container_ambiguously(loop, old)
+                # A value the header does not tell is in the counter alone, and no other name can be read behind its
+                # loop. Asked in this order: the value needs the SDFG's facts, few names are read behind their loop
+                if conflict and old not in owner.arrays and self.read_after(loop, old):
+                    conflict = exit_value(loop, resolver) is not None
+                new = fresh_loop_name(old, taken) if conflict else old
+                plan.append((loop, old, new))
+                if new != old:
+                    renamed.add(new)
         for loop, old, new in reversed(plan):
             if new != old:
                 rename_shadowing_maps(loop, old, taken)
                 rename_iterator(loop, old, new)
         done = bool(renamed)
+        # The renames above changed the graph, so a new resolver. Every value is read before the first state is added
+        resolver = SymbolResolver()
         with memoize_facts(sdfg):
             values = []
             for loop, old, new in plan:
@@ -511,7 +517,7 @@ class UniqueLoopIterators(ppl.Pass):  # type: ignore[type-var]  # typed for inst
                 clash = old in loop.sdfg.arrays
                 value = None
                 if not clash and self.read_after(loop, old):
-                    value = exit_value(loop)
+                    value = exit_value(loop, resolver)
                 values.append(
                     f"({symbolic.symstr(value, arrayexprs=frozenset(sdfg.arrays))})" if value is not None else None
                 )

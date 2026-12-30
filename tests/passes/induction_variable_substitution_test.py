@@ -2,11 +2,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for ``ClosedFormSubstitution``."""
 
+from unittest import mock
+
 import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow.trivial_tasklet_elimination import TrivialTaskletElimination
+from dace.transformation.passes.canonicalize import induction_variable_substitution
 from dace.transformation.passes.canonicalize.induction_variable_substitution import ClosedFormSubstitution
 from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepeated
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
@@ -760,6 +763,22 @@ def test_a_derived_symbol_of_a_loop_that_does_not_run_keeps_its_entry_value():
         assert out[0] == expected
 
 
+def test_the_facts_are_dropped_before_the_values_behind_the_loop_are_proven():
+    """The pass keeps each SDFG's facts while it scans. It has removed the symbol's assignment when it proves the value
+    behind the loop, so that proof must derive the facts again."""
+    sdfg = counter_after_loop_sdfg("derived_zero_trip_facts", "5", "0", "i")
+    memos = []
+    materialize = induction_variable_substitution.materialize_derived_value
+
+    def observed(*args):
+        memos.append(sdfg._facts_memo)
+        materialize(*args)
+
+    with mock.patch.object(induction_variable_substitution, "materialize_derived_value", observed):
+        assert ClosedFormSubstitution().apply_pass(sdfg, {})
+    assert memos == [None]
+
+
 # Reproducer: QE ylmr2 / qvan_init counters in a nested SDFG kept their loops sequential
 def test_iedge_iv_inside_a_nested_sdfg_is_substituted():
     """The counter ``k`` is a symbol of the nested SDFG only: the pass must judge it against that SDFG, not the
@@ -1024,3 +1043,4 @@ if __name__ == "__main__":
     test_a_counter_exit_value_counts_each_trip_once()
     test_a_loop_left_by_break_keeps_its_counted_exit_value()
     test_a_loop_whose_body_moves_its_bound_keeps_its_counted_exit_value()
+    test_the_facts_are_dropped_before_the_values_behind_the_loop_are_proven()
