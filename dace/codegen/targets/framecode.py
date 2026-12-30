@@ -1536,10 +1536,13 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         # Analyze allocation lifetime of SDFG and all nested SDFGs
         if is_top_level:
             self.determine_allocation_lifetime(sdfg)
-            resized = {
+            # Arrays allocated anew ahead of their use: resized ones, and VLAs a loop iteration declares
+            sized_anew = {
                 (tsdfg.cfg_id, node.data) for entries in self.to_reallocate.values() for tsdfg, _, node in entries
+            } | {
+                (tsdfg.cfg_id, node.data) for entries in self.allocated_ahead.values() for tsdfg, _, node, *_ in entries
             }
-            self.growth = GrowthChecks(sdfg, resized)
+            self.growth = GrowthChecks(sdfg, sized_anew)
             self.statestruct.extend(self.growth.members())
 
         # Generate code

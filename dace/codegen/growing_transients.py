@@ -51,7 +51,7 @@ def written_from(block: ControlFlowBlock, name: str) -> bool:
 class GrowthChecks:
     """The capacities the program keeps, and the checks against them."""
 
-    def __init__(self, top_sdfg: SDFG, reallocated: set[tuple[int, str]]):
+    def __init__(self, top_sdfg: SDFG, sized_anew: set[tuple[int, str]]):
         #: ``(cfg_id, name)`` of each transient an assignment may outgrow, to its SDFG
         self.watched: dict[tuple[int, str], SDFG] = {}
         for sdfg in top_sdfg.all_sdfgs_recursive():
@@ -65,7 +65,7 @@ class GrowthChecks:
                     and isinstance(desc, data.Array)
                     and not isinstance(desc, (data.View, data.Reference))
                     and desc.lifetime != dtypes.AllocationLifetime.External
-                    and (sdfg.cfg_id, name) not in reallocated
+                    and (sdfg.cfg_id, name) not in sized_anew
                     and size_symbols(desc) & assigned
                 ):
                     self.watched[(sdfg.cfg_id, name)] = sdfg
