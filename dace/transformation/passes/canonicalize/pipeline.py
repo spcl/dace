@@ -357,8 +357,8 @@ HOIST_GUARDS = "hoist_guards"
 NORMALIZE_ROUNDS = 3
 NORMALIZE_DRIVERS = ("LoopInvariantCodeMotion",)
 #: Round caps of the inner (collapse x fuse x fuse states) and outer (permute, inner, condition fusion) fixpoints.
-FUSION_INNER_ROUNDS = 4
-FUSION_OUTER_ROUNDS = 3
+FUSION_INNER_ROUNDS = 5
+FUSION_OUTER_ROUNDS = 4
 
 
 def prepared(units: list[ppl.Pass]) -> list[ppl.Pass]:
