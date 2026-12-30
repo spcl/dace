@@ -349,9 +349,9 @@ def test_a_value_is_a_fact_only_if_its_name_can_hold_it(target, source, value, i
     assert (exact_value(value, target, {"S": source}) is not None) == is_exact
 
 
-# Reproducer: the premise of the callee was lost if simplification inlined it, so only one mode reported it
+# Reproducer: the premise of the callee was lost if simplification inlined it, so only one mode kept it
 @pytest.mark.parametrize("simplify", [False, True])
-def test_a_caller_declares_the_premises_of_its_callee(simplify: bool):
+def test_a_premise_of_the_callee_becomes_the_callers(simplify: bool):
     N, M = dace.symbol("N", positive=True), dace.symbol("M")
 
     @dace.program
@@ -362,8 +362,9 @@ def test_a_caller_declares_the_premises_of_its_callee(simplify: bool):
     def caller(A: dace.float64[M]):
         callee(A)
 
-    with pytest.raises(ValueError, match=r'callee needs 0 < M.*dace.symbol\("M", positive=True\)'):
-        caller.to_sdfg(simplify=simplify)
+    # The call of the program checks it
+    positive = symbolic.predicate_relation(symbolic.Predicate.POSITIVE, symbolic.symbol("M"))
+    assert symbolic.holds(positive, caller.to_sdfg(simplify=simplify).facts())
     M = dace.symbol("M", positive=True)
 
     @dace.program
@@ -734,8 +735,8 @@ if __name__ == "__main__":
     test_a_truncated_start_bounds_no_iterator("loop", "N / 2 * 2")
     test_a_truncated_start_bounds_no_iterator("map", "N / 2")
     test_a_value_is_a_fact_only_if_its_name_can_hold_it(dace.int32, dace.int64, "S", False)
-    test_a_caller_declares_the_premises_of_its_callee(False)
-    test_a_caller_declares_the_premises_of_its_callee(True)
+    test_a_premise_of_the_callee_becomes_the_callers(False)
+    test_a_premise_of_the_callee_becomes_the_callers(True)
     test_an_assignment_is_a_fact_if_its_value_is_a_constant_integer()
     test_loop_body_knows_the_iterator_range()
     test_loop_header_does_not_know_the_iterator_range()
