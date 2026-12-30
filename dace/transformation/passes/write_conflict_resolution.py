@@ -241,7 +241,17 @@ def _scopes_around(state: SDFGState, node: nodes.Node, until: nodes.EntryNode | 
 
 def _concurrent(scopes: Sequence[nodes.EntryNode]) -> list[nodes.EntryNode]:
     """The scopes whose iterations may run at the same time."""
-    return [scope for scope in scopes if scope.schedule != dtypes.ScheduleType.Sequential]
+    return [
+        scope
+        for scope in scopes
+        if scope.schedule != dtypes.ScheduleType.Sequential
+        and not (isinstance(scope, nodes.MapEntry) and all(_is_single(each) for each in scope.map.range))
+    ]
+
+
+def _is_single(dimension: tuple) -> bool:
+    """Whether a range has one element."""
+    return symbolic.is_zero(dimension[1] - dimension[0])
 
 
 def _run_in_order(scopes: Sequence[nodes.EntryNode], conflict: Callable[[list[nodes.EntryNode]], bool]) -> bool:
@@ -287,7 +297,7 @@ class _Conflict:
         # The parameters of sequential maps around all concurrent ones do not vary
         for scope in self.scopes[: max(self.scopes.index(each) for each in concurrent) + 1]:
             if isinstance(scope, nodes.MapEntry):
-                own = dict(zip(scope.map.params, scope.map.range))
+                own = {name: each for name, each in zip(scope.map.params, scope.map.range) if not _is_single(each)}
             else:
                 # The number of processing elements is only known at runtime
                 own = {scope.consume.pe_index: None} if scope.consume.pe_index else {}
@@ -339,7 +349,7 @@ def _conflicting_writes(state: SDFGState, sdfg: SDFG) -> list[_Conflict]:
                 continue
             # A write arriving from a view carries the view's whole window, so
             # the per-iteration subset has to be read off the writes into it.
-            conflict = _Conflict(state, inner, [(subset, {}) for subset in _write_subsets(inner, state)], scopes)
+            conflict = _Conflict(state, inner, _written_elements(state, inner), scopes)
             if not conflict.subsets:
                 continue
             if conflict.collides(_concurrent(scopes)) is False:
@@ -465,7 +475,9 @@ def _writes_to(state: SDFGState, access: nodes.AccessNode) -> list[_Access]:
             continue
         scopes = _scopes_around(state, inner.src)[::-1]
         nested = _writes_in_nested_sdfg(state, inner, scopes) if isinstance(inner.src, nodes.NestedSDFG) else []
-        result += nested or [_Access(state, inner, each, scopes, {}) for each in _write_subsets(inner, state)]
+        result += nested or [
+            _Access(state, inner, subset, scopes, bounds) for subset, bounds in _written_elements(state, inner)
+        ]
     return result
 
 
@@ -780,7 +792,10 @@ def _iterations_collide(
     }
     for index, (name, scope) in enumerate(parameters):
         if isinstance(scope, nodes.MapEntry):
-            start, _, step = scope.map.range[scope.map.params.index(name)]
+            dimension = scope.map.range[scope.map.params.index(name)]
+            if _is_single(dimension):
+                continue
+            start, _, step = dimension
         else:
             start, step = 0, 1
         symbol = symbolic.pystr_to_symbolic(name)
@@ -1283,64 +1298,61 @@ def _separates(dimension: tuple, params: set[str], ranges: dict[str, tuple | Non
     return True
 
 
-def _write_subsets(edge: MultiConnectorEdge[Memlet], state: SDFGState) -> list:
+def _written_elements(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> list[tuple[Subset, Ranges]]:
     """
-    The subsets one write edge actually touches, in the written container's
-    coordinates.
+    The subsets one write edge actually touches, with the bounds of the parameters of scopes that do not surround it.
 
     Normally that is just the edge's own destination subset. The exception is a
     write arriving from a VIEW: the edge out of a view carries the view's whole
     window (``y -> a`` is ``a[0:10]`` no matter which element was written), so
-    the per-iteration subset lives on the writes INTO the view and has to be
-    composed back through the window to be comparable.
+    the per-iteration subset lives on the writes INTO the view. Views may chain.
     """
-    if isinstance(edge.src, nodes.AccessNode) and isinstance(state.sdfg.arrays.get(edge.src.data), data.View):
-        through_view = _view_write_subsets(state, edge.src)
-        if through_view:
-            return through_view
-    subset = edge.data.get_dst_subset(edge, state) or edge.data.subset
-    return [subset] if subset is not None else []
-
-
-def _view_write_subsets(state: SDFGState, view: nodes.AccessNode) -> list:
-    """
-    The subsets written through a view, expressed in the viewed container's
-    coordinates.
-
-    A view node has two kinds of incoming edge: the one naming another
-    container is the window it looks through, and the ones naming the view
-    itself are the writes into it. Composing the second through the first gives
-    the element the write really lands on (``y[__i0]`` through ``a[0:10]`` is
-    ``a[__i0]``). Views may chain, so a window that is itself a view recurses.
-    """
-    window = None
-    writes = []
-    for edge in state.in_edges(view):
-        if edge.data.is_empty():
-            continue
-        if edge.data.data is not None and edge.data.data != view.data:
-            window = edge.data.get_src_subset(edge, state) or edge.data.subset
-            if isinstance(edge.src, nodes.AccessNode) and isinstance(state.sdfg.arrays.get(edge.src.data), data.View):
-                # A chained view: resolve this window in ITS source first.
-                outer = _view_write_subsets(state, edge.src)
-                if len(outer) == 1:
-                    window = outer[0]
-        else:
-            subset = edge.data.get_dst_subset(edge, state) or edge.data.subset
-            if subset is not None:
-                writes.append(subset)
+    window = edge.data.get_dst_subset(edge, state) or edge.data.subset
     if window is None:
-        return writes
-    result = []
-    for subset in writes:
-        try:
-            result.append(window.compose(subset))
-        except (TypeError, ValueError, NotImplementedError):
-            # Not composable (mismatched dimensionality, a non-Range subset):
-            # the write subset alone still names every symbol the composition
-            # would, which is all the partition test reads.
-            result.append(subset)
-    return result
+        return []
+    view = edge.src
+    if not isinstance(view, nodes.AccessNode) or not isinstance(state.sdfg.arrays.get(view.data), data.View):
+        return [(window, {})]
+    result: list[tuple[Subset, Ranges]] = []
+    for into_view in state.in_edges(view):
+        if into_view.data.is_empty() or into_view.data.data != view.data:
+            continue  # The viewed container
+        inner = state.memlet_path(into_view)[0]
+        if isinstance(inner.src, nodes.EntryNode):
+            continue
+        around_view = _scopes_around(state, view)
+        bounds: Ranges = {}
+        for scope in _scopes_around(state, inner.src):
+            if scope not in around_view:
+                bounds.update(_scope_bounds(scope))
+        written = []
+        if isinstance(inner.src, nodes.NestedSDFG):
+            written = [(write.subset, write.local_ranges) for write in _writes_in_nested_sdfg(state, inner, [])]
+        for subset, inner_bounds in written or _written_elements(state, inner):
+            result.append((_in_window(state.sdfg, edge.data.data, window, view.data, subset), bounds | inner_bounds))
+    return result or [(window, {})]
+
+
+def _in_window(sdfg: SDFG, viewed_name: str, window: Subset, view_name: str, subset: Subset) -> Subset:
+    """
+    The elements of a viewed container behind a subset of the view. If the view has another layout than its window, this
+    is the window followed by the subset, which still tells apart different elements.
+    """
+    view, viewed = sdfg.arrays[view_name], sdfg.arrays[viewed_name]
+    ranges = window.ndrange()
+    if isinstance(viewed, data.Array) and view.dtype == viewed.dtype:
+        extended = [dim for dim, (begin, end, _) in enumerate(ranges) if symbolic.as_number(end - begin) != 0]
+        dimensions = list(range(len(ranges))) if len(view.shape) == len(ranges) else extended
+        if len(view.shape) == len(dimensions) == subset.dims() and all(
+            symbolic.is_zero(stride - viewed.strides[dim] * ranges[dim][2]) or symbolic.is_zero(size - 1)
+            for stride, size, dim in zip(view.strides, view.shape, dimensions)
+        ):
+            elements = [(begin, begin, 1) for begin, _, _ in ranges]
+            for dim, (begin, end, step) in zip(dimensions, subset.ndrange()):
+                start, _, stride = ranges[dim]
+                elements[dim] = (start + stride * begin, start + stride * end, stride * step)
+            return Range(elements)
+    return Range([*ranges, *subset.ndrange()])
 
 
 def _writes_somewhere_in(edge: MultiConnectorEdge[Memlet], state: SDFGState) -> bool:

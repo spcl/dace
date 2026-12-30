@@ -300,6 +300,83 @@ def test_map_without_conflict_is_unchanged(function):
     assert "Sequential" not in schedules and not resolutions
 
 
+# Writes through views
+
+
+def _halve(x):
+    x[:] = x * 0.5 + 1
+
+
+def _called_with_column(A, b):
+    for i in dace.map[0:6]:
+        _halve(A[:, i])
+
+
+def _view_of_row(A, b):
+    for i in dace.map[0:6]:
+        row = A[i]
+        row[:] = row * 0.5 + b
+
+
+def _element_of_view(A, b):
+    for i in dace.map[0:6]:
+        part = A[i, 2:5]
+        part[1] = b[i]
+
+
+def _part_of_transpose(A, b):
+    A.T[0:3][1] = 5.0
+
+
+def _part_of_flat(A, b):
+    A.reshape(-1)[10:15][0:2] += 5
+
+
+def _row_of_all_iterations(A, b):
+    for i in dace.map[0:6]:
+        row = A[3]
+        row[:] = b[i]
+
+
+@pytest.mark.parametrize(
+    "function, conflicts",
+    [
+        (_called_with_column, False),
+        (_view_of_row, False),
+        (_element_of_view, False),
+        (_part_of_transpose, False),
+        (_part_of_flat, False),
+        (_row_of_all_iterations, True),
+    ],
+)
+def test_writes_through_views(function, conflicts):
+    generator = np.random.default_rng(0)
+    A, b = generator.random((6, 6)), generator.random(6)
+    expected = A.copy()
+    function(expected, b)
+    function.__annotations__ = {"A": dace.float64[6, 6], "b": dace.float64[6]}
+    program = dace.program(function)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sdfg = program.to_sdfg(simplify=True)
+    assert any("write conflict" in str(warning.message) for warning in caught) == conflicts
+    sdfg(A=A, b=b)
+    assert np.allclose(A, expected)
+
+
+def test_index_array_with_new_axis():
+    """The new axis adds a map parameter with a single iteration, which the subset does not contain."""
+
+    @dace.program
+    def program(A: dace.float64[6, 6], rows: dace.int64[3]):
+        return A[rows[:, None]]
+
+    A, rows = np.random.default_rng(0).random((6, 6)), np.array([4, 0, 2])
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*write conflict.*")
+        assert np.array_equal(program(A, rows), A[rows[:, None]])
+
+
 def test_symbolic_blocks_do_not_conflict():
     M, K = dace.symbol("M", positive=True), dace.symbol("K", positive=True)
 
