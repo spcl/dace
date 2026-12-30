@@ -1524,7 +1524,6 @@ def unparse_tasklet(
     # The outputs with a write-conflict resolution that the tasklet reads: their old value (see DaCeKeywordRemover)
     wcr_outputs = {conn for conn, (_, _, wcr, _) in memlets.items() if conn is not None and wcr is not None}
     old_value_reads = wcr_old_value_reads(body, wcr_outputs)
-    token = cppunparse.KERNEL_TASKLET.set(is_devicelevel_gpu(sdfg, state_dfg, node))
     for stmt in body:
         # The visitors rewrite in place; the tasklet keeps its own AST.
         stmt = astutils.copy_tree(stmt)
@@ -1555,7 +1554,6 @@ def unparse_tasklet(
                 data_names |= set(remover.operand_dtypes)
             cppunparse.CPPUnparser(rk, ldepth + 1, locals, result, defined_symbols=symbols, data_names=data_names)
             callsite_stream.write(result.getvalue(), cfg, state_id, node)
-    cppunparse.KERNEL_TASKLET.reset(token)
 
 
 def shape_to_strides(shape):

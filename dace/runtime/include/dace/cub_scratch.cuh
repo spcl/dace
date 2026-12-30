@@ -85,9 +85,6 @@ namespace dace {
         /// Tag for the ``Scan`` libnode's CUB scratch pool.
         struct ScanTag {};
 
-        /// Tag for the first values that a min or max ``Scan`` keeps aside (``dace/cuda/scan.cuh``).
-        struct ScanStartTag {};
-
         /// Tag for the ``Reduce`` libnode's CUB scratch pool
         /// (``gpucub::DeviceReduce`` / ``gpucub::DeviceSegmentedReduce``).
         struct ReduceTag {};

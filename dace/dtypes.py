@@ -153,7 +153,9 @@ GPU_STORAGES = [
 
 
 class ReductionType(Enum):
-    """Reduction types natively supported by the SDFG compiler."""
+    """Reduction types natively supported by the SDFG compiler.
+
+    If the data of a minimum or maximum holds a NaN, the result is undefined."""
 
     Custom = auto()  #: Defined by an arbitrary lambda function
     Min = auto()  #: Minimum value
@@ -173,10 +175,6 @@ class ReductionType(Enum):
     # Only supported in OpenMP
     Sub = auto()  #: Subtraction (only supported in OpenMP)
     Div = auto()  #: Division (only supported in OpenMP)
-
-    # What numpy.minimum and numpy.maximum compute. ``Min`` and ``Max`` are Python's: a NaN element never wins there
-    Min_Or_NaN = auto()  #: Minimum value, or NaN if there is one
-    Max_Or_NaN = auto()  #: Maximum value, or NaN if there is one
 
 
 class AllocationLifetime(ExtensibleAttributeEnum):
@@ -616,8 +614,6 @@ def reduction_identity(dtype: typeclass, red: ReductionType) -> Any:
         ReductionType.Custom: lambda x: None,
         ReductionType.Min: max_value,
         ReductionType.Max: min_value,
-        ReductionType.Min_Or_NaN: max_value,
-        ReductionType.Max_Or_NaN: min_value,
         ReductionType.Sum: lambda x: x(0),
         ReductionType.Product: lambda x: x(1),
         ReductionType.Logical_And: lambda x: x(True),

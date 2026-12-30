@@ -57,8 +57,6 @@ REDUCTIONS = {
     dtypes.ReductionType.Product: "prod",
     dtypes.ReductionType.Min: "min",
     dtypes.ReductionType.Max: "max",
-    dtypes.ReductionType.Min_Or_NaN: "min",
-    dtypes.ReductionType.Max_Or_NaN: "max",
     dtypes.ReductionType.Logical_And: "all",
     dtypes.ReductionType.Logical_Or: "any",
 }

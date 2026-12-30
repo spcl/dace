@@ -61,8 +61,6 @@ _ASSOCIATIVE_REDUCTIONS: tuple[ReductionType, ...] = (
     ReductionType.Product,
     ReductionType.Min,
     ReductionType.Max,
-    ReductionType.Min_Or_NaN,
-    ReductionType.Max_Or_NaN,
     ReductionType.Bitwise_And,
     ReductionType.Bitwise_Or,
     ReductionType.Bitwise_Xor,
