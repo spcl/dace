@@ -136,6 +136,10 @@ COMPLEX_TYPES = (dtypes.complex64, dtypes.complex128)
 #: The most axes one cuFFT / hipFFT plan transforms.
 MAX_GPU_FFT_RANK = 3
 
+#: Points of one execute per FFTW thread: a smaller transform runs on fewer threads, a 2048-point one on one, since the
+#: threads' wake-up and synchronization outweigh the work (FFTW's manual: threads pay off for large transforms only).
+FFT_POINTS_PER_THREAD = 16384
+
 
 class FFTTransform(NamedTuple):
     """One vendor call: ``out`` is the transform of ``src`` over ``axes``."""
@@ -353,10 +357,18 @@ def fftw3_call(transform: FFTTransform, threaded: bool | None = None) -> nodes.T
         else ""
     )
     threaded = fftw3.threaded(transform.double) if threaded is None else threaded
-    # A threaded FFTW plans for the program's OpenMP team, or for one thread inside a parallel region. Only a new
-    # plan, under the cache's lock, initializes the threads, which FFTW allows repeatedly.
+    # A threaded FFTW plans for as much of the program's OpenMP team as its size pays for, or for one thread inside a
+    # parallel region. Only a new plan, under the cache's lock, initializes the threads, which FFTW allows repeatedly.
     team = f"{prefix}_init_threads();\n{pin}{prefix}_plan_with_nthreads(__threads);" if threaded else ""
-    threads = "omp_in_parallel() ? 1 : omp_get_max_threads()" if threaded else "1"
+    # One execute's points: the transformed extents times the planned batch
+    points = " * ".join(f"(long long)({entry[0]})" for entry in dims + howmany) or "1"
+    share = f"({points}) / {FFT_POINTS_PER_THREAD}"
+    threads = (
+        f"omp_in_parallel() ? 1 : (int)({share} < 1 ? 1 : ({share} < omp_get_max_threads() ? {share} "
+        ": omp_get_max_threads()))"
+        if threaded
+        else "1"
+    )
     # The cache is shared by every transform of this precision, so the key names the transform kind too.
     kind_key = (
         f"{['dft', 'dft_r2c', 'dft_c2r'].index(kind)}, {int(transform.inverse)}, {int(bool(looped))}, {len(dims)}"
