@@ -266,6 +266,26 @@ def test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output():
     sdfg.validate()
 
 
+# Reproducer (never remove): GPUTransformSDFG failed with a TypeError on a tasklet with an ordering edge (#2259)
+def test_a_free_tasklet_keeps_its_ordering_edges():
+    sdfg = dace.SDFG("ordered_free_tasklet")
+    sdfg.add_array("A", [1], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    first, second = state.add_access("A"), state.add_access("A")
+    set_one = state.add_tasklet("set_one", {}, {"o"}, "o = 1.0")
+    set_two = state.add_tasklet("set_two", {}, {"o"}, "o = 2.0")
+    state.add_edge(set_one, "o", first, None, dace.Memlet("A[0]"))
+    state.add_nedge(first, set_two, dace.Memlet())
+    state.add_edge(set_two, "o", second, None, dace.Memlet("A[0]"))
+    sdfg.apply_transformations(GPUTransformSDFG, options=dict(simplify=False))
+    sdfg.validate()
+
+    kernel = next(
+        n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry) and state.out_edges(n)[0].dst is set_two
+    )
+    assert [(e.src, e.dst_conn, e.data.is_empty()) for e in state.in_edges(kernel)] == [(first, None, True)]
+
+
 def partial_write_sdfg(case: str) -> dace.SDFG:
     """A state that writes only a part of the 16 elements of ``A``, or adds to them."""
     sdfg = dace.SDFG(f"partial_write_{case}")
@@ -323,5 +343,6 @@ if __name__ == "__main__":
             test_free_tasklet(transient, scalar)
     test_gpu_local_storage_of_a_nested_sdfg_row()
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()
+    test_a_free_tasklet_keeps_its_ordering_edges()
     for case in ("nested_sdfg", "reduction", "gaps"):
         test_a_partial_write_keeps_the_other_elements(case)
