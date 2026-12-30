@@ -2021,7 +2021,7 @@ class StatePropagation(ppl.ControlFlowRegionPass):
                     block.executions = 0
                     block.dynamic_executions = True
                 else:
-                    block.executions = sympy.Max(block.executions, proposed_executions).doit()
+                    block.executions = sympy.Max(block.executions, proposed_executions)
                     block.dynamic_executions = block.dynamic_executions or proposed_dynamic
             elif proposed_dynamic and proposed_executions == 0:
                 # We're propagating a dynamic unbounded number of executions, which always gets propagated
@@ -2131,7 +2131,10 @@ class StatePropagation(ppl.ControlFlowRegionPass):
                         exec_repl = loop_executions.subs({outer_itvar: (outer_itvar * outer_stride + outer_start)})
                         sum_rng = (outer_itvar, 0, symbolic.ceil_div(outer_stop - outer_start, outer_stride))
                         loop_executions = sympy.Sum(exec_repl, sum_rng)
-                    starting_execs = loop_executions.doit()
+                        # A sum over a rounding has no closed form, and SymPy does not stop looking for one
+                        if exec_repl.is_polynomial(outer_itvar) and not exec_repl.has(sympy.Sum):
+                            loop_executions = loop_executions.doit()
+                    starting_execs = loop_executions if loop_executions.free_symbols else loop_executions.doit()
                     starting_dynamic = region.dynamic_executions
                 else:
                     starting_execs = 0
