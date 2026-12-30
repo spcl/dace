@@ -73,8 +73,10 @@ def interstate_bound_names(region: AbstractControlFlowRegion, own_loop: LoopRegi
     for inner in region.all_control_flow_regions():
         for edge in inner.edges():
             names.update(edge.data.assignments)
-        modified = _modified_symbols_in_region(inner)
-        names |= modified - {inner.loop_variable} if inner is own_loop else modified
+        # Only a loop's statements assign, and this walk is too frequent to ask every region
+        if isinstance(inner, LoopRegion):
+            modified = _modified_symbols_in_region(inner)
+            names |= modified - {inner.loop_variable} if inner is own_loop else modified
     return names
 
 
