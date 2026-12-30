@@ -66,3 +66,46 @@ file this pull request itself adds. WP12, and only WP12, may edit that one file;
 21. Slice bounds follow the treatment of negative indices: the frontend tries to prove that a bound is in range and
     nonnegative; if it cannot, it uses the `pyindex` function (the fast negative offset) for the bound. No run-time
     clamping with `min`/`max`.
+
+## Rulings of 2026-12-30
+
+22. Legacy memlet syntax (`a << A`, `b >> B`, and the forms with write-conflict resolution) is DaCe syntax ONLY inside a
+    `with dace.tasklet` region (and the other explicit-dataflow regions that are tasklets). Outside such a region the
+    operators behave as in Python (shifts). Streams have methods (`push`, `pop`, ...) for reads and writes. No
+    `DaceUsageError` for the old forms.
+23. Slices whose bounds are out of range: a compile-time error when the frontend can prove it statically. When it can
+    be neither proven in range nor proven out of range, a run-time check is wanted if it is not added too often
+    (the maintainer asked how often it would be added: measure before deciding the default).
+24. A power whose integrality cannot be proven is floating point (ruling 19). A symbol has an integer dtype and
+    assumptions (positive, nonnegative), which count as proof. A scalar of unknown sign gives a floating-point value,
+    and using it where an integer is required (a size, an index, a range bound) is an error whose message offers the
+    outlets: an explicit cast (`int(...)`, `dace.int32(...)`, `np.int64(...)`) or assignment to a variable declared
+    integral (`a: dace.int64 = ...`). Model: "expecting integer, got float. If integer either use an explicit cast
+    (int(...), dace.int32(...), np.int64(...)) or assign to another variable that is integral (a: dace.int64 = ...)",
+    less verbose.
+25. The remaining questions of the second phase go with the lead's recommendations (review doc, "Questions waiting for
+    the maintainer"): "nonnegative" in ruling 19 applies to the exponent only; `A **= n` on an integer array with an
+    exponent of unknown sign is a `DaceUsageError` (a lossy store), with the outlets of ruling 24 in the message;
+    `Optional` of one numeric type is treated as that type (not a Python object); `argmin`/`argmax` keep returning
+    `int64` as in NumPy (the lead's decision); parallel sums of floating-point numbers may differ from the Python loop
+    in the last bits, documented; `-` and `/` stay parallel reductions; `A.flat[...]` slices are copies as in NumPy;
+    a constant too wide for a narrow scalar raises NumPy's `OverflowError`; `(1, 2)` without a hint stays as it is
+    until the pull request on mixed types; WP14's element-type rule for return hints and both remedies for kept
+    arrays stay; the tests and probes where the new frontend generates more callbacks than the classic one get a
+    small package.
+26. Addition to ruling 22: the classic frontend's treatment of `tmp << A` outside a tasklet is wrong and stays as it
+    is; the tests were adapted adequately in the pull request. An object that implements the shift methods
+    (`__lshift__`, `__rshift__`, `__rlshift__`, `__rrshift__`, and the in-place forms) with side effects must have
+    them called: outside a tasklet the new frontend lowers `A >> x` to the call `A.__rshift__(x)` as Python does.
+27. Addition to ruling 24: another pull request adds `positive=True` to symbols wherever that is known, so exponents
+    will usually be annotated. When the exponent of a power is an external symbol (a free symbol or a symbolic
+    argument of the program) without assumptions, the frontend warns that the expression becomes floating point
+    because no assumptions were given, and says how to give them.
+28. Accepted as built (2026-12-30): `None` for an `Optional` number is a compile-time value (WP21); the two places
+    where a too-wide value wraps instead of raising (`a[0] = 200` on `int8`, an `int8` argument plus 200) stay and are
+    documented; WP19 as delivered. Stream arrays (`streams[0].push(x)`) are deferred to a separate pull request.
+29. Run-time slice checks (ruling 23): the default stays ON, and checks that do not depend on the loop variable are
+    hoisted out of the loop so that they do not prevent `LoopToMap` (the "middle way"). `A[-3:]` on an array of two
+    elements (a negative bound beyond the start) is an error like any other out-of-range bound: "DaCe programs are
+    more restricted and it's ok". A floating-point value such as `N / 2` cannot be used as a size: that is exactly
+    right, and it is an error with the outlets of ruling 24.

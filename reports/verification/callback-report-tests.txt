@@ -158,13 +158,13 @@ tests/python_frontend/callback_autodetect_test.py::test_disallowed_callback_slic
 tests/python_frontend/identifiers_and_keywords_test.py::test_keyword_assert
     identifiers_and_keywords_test_keyword_assert: rejected by the classic frontend
 tests/python_frontend/preparse_test.py::test_generic_type_alias_is_rejected_in_dace_program
-    dace_preparse_typealias_b4668cdf67f14afdad7969bd08667f08_prog: rejected by the classic frontend
+    dace_preparse_typealias_b1182853ec1b474bb824cfd9cc8342d3_prog: rejected by the classic frontend
 tests/python_frontend/preparse_test.py::test_generic_type_alias_is_rejected_in_dace_program
-    dace_preparse_typealias_9854c0fd2e0d493887288a63a626acc2_prog: rejected by the new frontend
+    dace_preparse_typealias_a378bdba84a24661b6e54dac6046bf69_prog: rejected by the new frontend
 tests/python_frontend/preparse_test.py::test_type_var_tuple_alias_is_rejected_in_dace_program
-    dace_preparse_typealias_d323a0634db543809100f7b191e26a47_prog: rejected by the classic frontend
+    dace_preparse_typealias_a3441d99229648df9613cc015b72b8ce_prog: rejected by the classic frontend
 tests/python_frontend/preparse_test.py::test_type_var_tuple_alias_is_rejected_in_dace_program
-    dace_preparse_typealias_4d3dc5bf17964bf8b0e9572e005c7be9_prog: rejected by the new frontend
+    dace_preparse_typealias_84ee135b295b48ca947c6d25bc6d10b7_prog: rejected by the new frontend
 tests/python_frontend/reassign_test.py::test_reassign_retval
     reassign_test_shouldfail_retval: rejected by the classic frontend
 tests/python_frontend/sdfg_callback_replacement_test.py::test_reject_non_callable
@@ -182,10 +182,7 @@ tests/python_frontend/union_type_hints_test.py::test_multiple_types_unsupported[
 tests/python_frontend/union_type_hints_test.py::test_multiple_types_unsupported[python_types]
     union_type_hints_test_tester: rejected by the classic frontend
 
-=== Programs with MORE callbacks in the new frontend, both frontends pass: 5 ===
-tests/python_frontend/unroll_test.py::test_objects
-    unroll_test_program: classic 0 (passed), new 3 (passed)
-        new: 3 x [rebound-value] checks that a function call does not replace values that the program uses
+=== Programs with MORE callbacks in the new frontend, both frontends pass: 3 ===
 tests/python_frontend/bitwise_symbol_test.py::test_wide_constant_with_narrow_scalar
     bitwise_symbol_test_tagged: classic 0 (passed), new 1 (passed)
         new: [operator] The Python integer 7696581394432 is out of bounds for int (in File "tests/python_frontend/bitwise_symbol_test.py", line 83)
@@ -199,9 +196,6 @@ tests/python_frontend/callback_autodetect_test.py::test_custom_generator_with_br
 tests/python_frontend/parallel_schedule_tree_test.py::test_parallel_path_object_attribute_assignment
     parallel_schedule_tree_test_prog: classic 0 (passed), new 1 (passed)
         new: [structure-member] Assignment to unsupported attribute "attr_holder.arr" (in File "tests/python_frontend/parallel_schedule_tree_test.py", line 23); [rebound-value] "attr_holde...
-tests/python_frontend/sdfg_callback_replacement_test.py::test_inline_lambda_invokes_captured_program
-    sdfg_callback_replacement_test_parent: classic 0 (passed), new 1 (passed)
-        new: [rebound-value] checks that a function call does not replace values that the program uses
 
 === Programs with MORE callbacks in the new frontend, at least one does not pass: none ===
 
@@ -328,8 +322,8 @@ tests/python_frontend/constant_and_keyword_args_test.py::test_constant_field
 === Totals ===
 Tests compared:                                                                       1700
 ... of which use a program:                                                           1526
-Tests with equal numbers of callbacks:                                                1674
-Tests with MORE callbacks in the new frontend, both frontends pass:                      5
+Tests with equal numbers of callbacks:                                                1676
+Tests with MORE callbacks in the new frontend, both frontends pass:                      3
 Tests with MORE callbacks in the new frontend, at least one does not pass:               0
 Tests with FEWER callbacks in the new frontend, both frontends pass:                    21
 Tests with FEWER callbacks in the new frontend, at least one does not pass:              0
@@ -337,6 +331,6 @@ Tests that pass with one frontend and fail with the other:                      
 Tests that only one frontend can run (not compared):                                    59
 Programs that only one frontend compiles (not compared):                                28
 Callbacks of the classic frontend:                                                     164
-Callbacks of the new frontend:                                                          98
+Callbacks of the new frontend:                                                          94
 Programs that run entirely in Python, classic frontend:                                  0
 Programs that run entirely in Python, new frontend:                                      0

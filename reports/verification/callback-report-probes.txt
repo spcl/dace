@@ -1,6 +1,6 @@
 Python callbacks: classic frontend compared with the new frontend
 
-=== Tests that pass with one frontend and fail with the other: 392 ===
+=== Tests that pass with one frontend and fail with the other: 391 ===
 callback_mutates_array_then_native_reads
     classic wrong, new ok
 native_writes_then_callback_reads
@@ -95,6 +95,10 @@ toplevel_frontend_f3_local_import_value
     classic rejected, new ok
 non_frontend_f4_combiner_in_tasklet
     classic wrong, new ok
+tests_f1_stream_shift
+    classic wrong, new ok
+tests_f1_array_shift
+    classic wrong, new ok
 tests_f7_recursive_program
     classic rejected, new ok
 architecture_f7_option_changed_between_calls
@@ -147,6 +151,8 @@ callback_with_text_hint
     classic wrong, new ok
 callback_with_text_hint_returned
     classic wrong, new ok
+blocks_with_incomplete_last_block
+    classic ok, new rejected
 negative_and_step_slices
     classic rejected, new ok
 ellipsis_newaxis
@@ -161,8 +167,6 @@ out_of_bounds_read
     classic exc-mismatch, new ok
 out_of_bounds_write
     classic exc-mismatch, new ok
-out_of_bounds_slice_clamps
-    classic rejected, new ok
 runtime_negative_index
     classic wrong, new ok
 integer_array_read
@@ -469,12 +473,6 @@ ellipsis_newaxis__3
     classic rejected, new ok
 name_alias_is_same_array__2
     classic wrong, new ok
-out_of_bounds_slice_clamps__0
-    classic wrong, new ok
-out_of_bounds_slice_clamps__1
-    classic wrong, new ok
-out_of_bounds_slice_clamps__2
-    classic rejected, new ok
 boolean_mask_read__0
     classic rejected, new ok
 boolean_mask_read__1
@@ -786,7 +784,15 @@ slices_and_objects__3
 slices_and_objects__4
     classic rejected, new ok
 
-=== Tests with other differences between the outcomes: none ===
+=== Tests with other differences between the outcomes: 4 ===
+lowering_core_f4_slice_clamp
+    classic wrong, new rejected
+runtime_slice_bounds_clamp
+    classic wrong, new rejected
+out_of_bounds_slice_clamps__0
+    classic wrong, new rejected
+out_of_bounds_slice_clamps__1
+    classic wrong, new rejected
 
 === Programs that only one frontend compiles: none ===
 
@@ -839,7 +845,12 @@ linalg_solvers__7
         new: [detected-callback] call to Python callback "numpy_linalg_eigvalsh" | numpy.linalg.eigvalsh(S)
         new: [detected-callback] call to Python callback "numpy_linalg_matrix_rank" | numpy.linalg.matrix_rank(S)
 
-=== Programs with MORE callbacks in the new frontend, at least one does not pass: 21 ===
+=== Programs with MORE callbacks in the new frontend, at least one does not pass: 22 ===
+tests_f1_stream_shift
+    tests_f1_stream_shift: classic 0 (wrong), new 3 (ok)
+        new: [unknown-call:ostream] no lowering for call "ostream" | ostream(-1)
+        new: [pyobject-propagation] the type of "ostream(-1)" is not known | A[i] >> ostream(-1)
+        new: [stream-operator] Streams have methods instead of operators (in File "tests/python_fro | ostream >> oarray
 exception_in_nested_native_call
     exception_in_nested_native_call: classic 0 (wrong), new 2 (ok)
         new: [opaque-syntax:FunctionDef] Unsupported statement: def inner(k): | def inner(k):
@@ -931,17 +942,17 @@ declared_variable_kept
         new: [detected-callback] call to Python callback "KEPT_append" | KEPT.append(x)
 
 === Totals ===
-Tests compared:                                                                        214
-... of which use a program:                                                            214
-Tests with equal numbers of callbacks:                                                 185
+Tests compared:                                                                        211
+... of which use a program:                                                            211
+Tests with equal numbers of callbacks:                                                 181
 Tests with MORE callbacks in the new frontend, both frontends pass:                      7
-Tests with MORE callbacks in the new frontend, at least one does not pass:              21
+Tests with MORE callbacks in the new frontend, at least one does not pass:              22
 Tests with FEWER callbacks in the new frontend, both frontends pass:                     0
 Tests with FEWER callbacks in the new frontend, at least one does not pass:              1
-Tests that pass with one frontend and fail with the other:                             392
-Tests that only one frontend can run (not compared):                                   318
+Tests that pass with one frontend and fail with the other:                             391
+Tests that only one frontend can run (not compared):                                   321
 Programs that only one frontend compiles (not compared):                                 0
 Callbacks of the classic frontend:                                                      81
-Callbacks of the new frontend:                                                         123
+Callbacks of the new frontend:                                                         126
 Programs that run entirely in Python, classic frontend:                                  0
 Programs that run entirely in Python, new frontend:                                      0
