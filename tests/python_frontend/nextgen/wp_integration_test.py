@@ -1493,6 +1493,81 @@ def test_numpy_rules_and_objects(function):
     np.testing.assert_equal(actual, expected)
 
 
+# WP11, WP16 and WP18: sequences in arguments
+
+
+def sequence_named_like_keyword(double, A: dace.float64[6]):
+    log(double[1], A)
+    return A * double[0]
+
+
+def hinted_sequence_named_like_keyword(double: list[float], A: dace.float64[6]):
+    log(double[1], A)
+    return A * double[0]
+
+
+def union_named_like_keyword(double: list[int | float], A: dace.float64[6]):
+    log(double[1], A)
+    return A * double[0]
+
+
+@pytest.mark.parametrize("sequence", [[1.5, 2.5], [1, 2.5], (1, 2.5)], ids=str)
+@pytest.mark.parametrize(
+    "function", [sequence_named_like_keyword, hinted_sequence_named_like_keyword, union_named_like_keyword]
+)
+def test_sequence_arguments(function, sequence):
+    """The elements are Python numbers in callbacks, and the memory of converted sequences stays valid."""
+
+    def run(program):
+        CALLS.clear()
+        array = np.arange(6.0)
+        return copy.deepcopy([_plain(program(sequence, array)), _plain(program(sequence, array)), CALLS])
+
+    expected = run(function)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        actual = run(dace.program(function))
+    np.testing.assert_equal(actual, expected)
+
+
+# WP10 and WP12: updates whose operator is not a conflict resolution
+
+
+def updates_of_selected_elements(A: dace.int64[6], indices: dace.int64[3], values: dace.int64[3]):
+    A[A > 20] //= 3
+    A[A < 12] %= -5
+    A[A > 25] **= 2
+    A[A > 90] >>= 1
+    A[A < 0] <<= 2
+    A[indices] //= values
+    A[indices] **= 2
+
+
+def test_updates_with_ordered_operators():
+    """WP12 removed these operators from the table of conflict resolutions, which the updates of WP10 used as well."""
+    arguments = np.array([10, 13, 17, 24, 77, 100]), np.array([1, 4, 4]), np.array([1, 2, 3])
+    expected, actual = copy.deepcopy(arguments), copy.deepcopy(arguments)
+    updates_of_selected_elements(*expected)
+    sdfg = dace.program(updates_of_selected_elements).to_sdfg()
+    assert not sdfg.callback_mapping
+    sdfg(**dict(zip(("A", "indices", "values"), actual)))
+    np.testing.assert_equal(actual, expected)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+def test_type_of_update_with_ordered_operator(masked):
+    @dace.program
+    def with_mask(A: dace.int64[4], indices: dace.int64[2]):
+        A[A > 1] //= 2.5
+
+    @dace.program
+    def with_indices(A: dace.int64[4], indices: dace.int64[2]):
+        A[indices] //= 2.5
+
+    with pytest.raises(TypeError):
+        (with_mask if masked else with_indices)(np.arange(4), np.array([1, 2]))
+
+
 if __name__ == "__main__":
     for each in PROGRAMS:
         test_program(*each.values)

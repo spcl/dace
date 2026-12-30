@@ -39,6 +39,9 @@ from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import LoopRegion
 
+#: Operators that can update the elements of a mask. Every element is written once, so that their order does not matter
+UPDATE_OPERATORS = {**WCR_OPERATORS, ast.FloorDiv: "//", ast.Mod: "%", ast.Pow: "**", ast.LShift: "<<", ast.RShift: ">>"}
+
 
 @dataclass(frozen=True)
 class AdvancedIndex:
@@ -322,7 +325,7 @@ def emit_masked_write(
     mask_subset = _mask_element(mask_container, target_shape, parameters, state)
 
     operator = getattr(statement, "augmented_op", None)
-    symbol = WCR_OPERATORS.get(type(operator)) if operator is not None else None
+    symbol = UPDATE_OPERATORS.get(type(operator))
     code, operands = substitute_masked_operands(value, state)
     if any(not operand.is_scalar_access for _, operand in operands) and not state.emitter.in_dataflow_scope:
         rank = len(_selected_shape(node, expr, mask_container, None, state.context))

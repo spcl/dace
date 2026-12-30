@@ -706,9 +706,8 @@ def _lower_advanced_index_write(
     if not expr.arrdims:
         return False
     operator = getattr(statement, "augmented_op", None)
-    symbol = conflict.WCR_OPERATORS.get(type(operator)) if operator is not None else None
     # An accumulation has the form ``t = t op v`` here
-    is_accumulation = symbol is not None and isinstance(value, ast.BinOp)
+    is_accumulation = type(operator) in advanced_indexing.UPDATE_OPERATORS and isinstance(value, ast.BinOp)
     other = value
     if is_accumulation:
         other = value.left if getattr(statement, "accumulator_side", "left") == "right" else value.right
@@ -721,9 +720,9 @@ def _lower_advanced_index_write(
         advanced_indexing.emit_masked_write(target, expr, base.container, base.descriptor, other, statement, state)
         return True
     wcr = None
-    if is_accumulation and state.emitter.in_dataflow_scope:
+    if type(operator) in conflict.WCR_OPERATORS and is_accumulation and state.emitter.in_dataflow_scope:
         # Other iterations of the map can write the same elements
-        value, wcr = other, f"lambda x, y: x {symbol} y"
+        value, wcr = other, f"lambda x, y: x {conflict.WCR_OPERATORS[type(operator)]} y"
     # If an index array contains an element twice, all but the last value are lost, even in ``A[[0, 0]] += 1``. The order
     # does not matter if they are the same.
     is_ordered = wcr is None and _is_array(other, state)
