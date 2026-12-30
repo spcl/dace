@@ -36,6 +36,11 @@ def opaque():
     return eval("FUNCTIONS['opaque']()")
 
 
+def unknown_decorator(function):
+    """Prevents DaCe from compiling a function."""
+    return function
+
+
 # Checks that are not necessary
 
 
@@ -252,20 +257,27 @@ def test_swapped_attributes_are_the_same_objects():
 def test_unpacked_result_with_python_hints():
     """Python hints of local variables do not convert the values that a function returns."""
 
-    def next_value():
-        return 0.5, False
+    @unknown_decorator
+    def next_value(values):
+        try:
+            return next(values), False
+        except StopIteration:
+            return 0, True
 
     @dace.program
     def program(A: dace.float64[4]):
-        value: int = 0
-        stop: bool = True
-        value, stop = next_value()
-        if not stop:
-            A[0] = value
+        values = iter([0.5, 1.5])
+        for i in range(4):
+            value: int = 0
+            stop: bool = True
+            value, stop = next_value(values)
+            if stop:
+                break
+            A[i] = value
 
     A = np.zeros(4)
     program(A)
-    assert A[0] == 0.5
+    assert np.array_equal(A, [0.5, 1.5, 0, 0])
 
 
 def test_unused_result_can_raise():
