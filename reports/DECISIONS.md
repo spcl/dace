@@ -119,5 +119,10 @@ are the rulings each rule comes from. Where this file and a report or the fix pl
 ## Open
 
 - [30a] SpMV and `LoopToMap`, see above and `reports/HANDOFF.md`.
-- [30b] With `frontend.function_call_regions=False`, a function with a callback and a `return` inside a loop gives wrong
-  results. It must be fixed. See `reports/HANDOFF.md`.
+
+## Closed after the handoff
+
+- [30b] With `frontend.function_call_regions=False`, a function with a callback and a `return` inside a loop gave wrong
+  results. Fixed in the tree-to-SDFG converter (`59b962b7db`): a called SDFG stays nested if inlining it would lose a
+  return in a loop. The cause is in shared code (`inline_control_flow_regions`, `ControlFlowRaising`), also occurs on
+  `main` for SDFGs built with the API, and is not fixed there; see `reports/HANDOFF.md`.

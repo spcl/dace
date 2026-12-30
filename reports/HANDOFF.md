@@ -95,7 +95,9 @@ Things that cost time in the cloud workspace:
 - Tests and probes run in strict mode (`tests/conftest.py`). A program that "works" only with the whole-program
   fallback is not fixed; check with strict mode.
 
-## Remaining work: two items, then the work counts as done
+## Remaining work: one item, then the work counts as done
+
+Item 2 is done (see below). Item 1 waits for a decision of the maintainer.
 
 ### 1. A run-time slice check must not prevent `LoopToMap` (SpMV)
 
@@ -125,24 +127,32 @@ the checks are simple to do."
   `tests/transformations/interstate/loop_to_map_test.py` and WP20's tests (`wp20_slices_and_integers_test.py`) pass;
   the count in `reports/wp20.md` ("13 slices keep a check inside a loop; `LoopToMap` prevented for two") is updated.
 
-### 2. Wrong result with `frontend.function_call_regions=False`
+### 2. Wrong result with `frontend.function_call_regions=False`: done (`59b962b7db`)
 
-- Reproduction: `python reports/handoff/fcr_false_repro.py` (exit status 1 while the defect exists). A function with a
-  callback and a `return` inside a loop, called through one more function, runs the loop three times instead of once
-  when `frontend.function_call_regions` is `False`. The default (`True`) is correct.
-- Cause, as found by the agent of WP22 (confirmed only by monkeypatching, on this one script): the SDFG is correct
-  before simplification. The inner function's nested SDFG is marked `no_inline`, the middle one is not; the middle one
-  has a return block (the exit after a failed callback), so `InlineMultistateSDFG.apply` calls
-  `inline_control_flow_regions` (`dace/sdfg/utils.py`), which recurses into the inner SDFG, flattens it despite
-  `no_inline`, and simplification then loses the return.
-- Two fixes made the script pass: (a) `_returns_from_loop` in `dace/sdfg/analysis/schedule_tree/frontend_nodes.py`
-  also looks into nested SDFGs, so the middle function is marked `no_inline` too: the smaller change, frontend side;
-  (b) `inline_control_flow_regions` skips nested SDFGs marked `no_inline`: closer to the root cause, but shared code
-  used by every SDFG. Neither is under `dace/transformation`. Decide with tests: (b) fixes it for every producer of
-  such SDFGs but needs the shared suites and `tests/sdfg`; if you choose (b), say so to the maintainer.
-- Acceptance: the script exits 0; a regression test with one, two and three call levels, with the `return` in a
-  `for` and in a `while` loop, with and without a returned value, under both settings of `function_call_regions`;
-  the `nextgen` directory and the shared suites keep their reference failures.
+- Was: `python reports/handoff/fcr_false_repro.py` exited with 1. A function with a callback and a `return` inside a
+  loop, called through one more function, ran the loop three times instead of once when
+  `frontend.function_call_regions` is `False`. The script exits with 0 now.
+- Cause, found by applying the steps of simplification one at a time: the SDFG of the frontend is valid and correct
+  without simplification. The result is wrong after the first step, `InlineSDFGs`. The middle function has a return
+  of its own (the exit after a failed callback), so `InlineMultistateSDFG.apply` calls
+  `inline_control_flow_regions(nsdfg, lower_returns=True)` (`dace/sdfg/utils.py`). That function collects the regions
+  with `all_nodes_recursive()` and so also replaces the loop of the inner SDFG by states, in which the return is a
+  state whose only edge has the condition `False`. `ControlFlowRaising` then raises loops before returns, the state
+  ends up inside a `LoopRegion`, where it only ends the body, and the loop continues. This is a defect of shared code:
+  `reports/handoff/inline_return_core.py` shows it with the SDFG API alone, also on `main`.
+- The callback is not needed (any return in the middle function has the same effect), the `return` in a loop is.
+  The default setting was wrong as well for functions with `@dace.program(inline=False)`.
+- Fix, in the converter (`dace/sdfg/analysis/schedule_tree/frontend_nodes.py`): a called SDFG is marked `no_inline`
+  if it has a return and it, or an SDFG nested in it, returns from a loop (`_inlining_loses_returns`). Functions
+  without a return of their own are inlined as before. A call that is marked this way in a map or consume scope no
+  longer starts a new state, which failed with `StopIteration` (also before, for a direct call in a map).
+- Tests: `tests/python_frontend/nextgen/nested_return_test.py`, 31 cases (one to three call levels, `for` and `while`,
+  with and without a value, both settings; `inline=False`; a return without a callback; calls in a map). 11 of them
+  fail with the old marking.
+- Not fixed, for a pull request against `main`: `inline_control_flow_regions` with `lower_returns=True` should only
+  lower the regions of the SDFG it is called for (`blocks = [b for b in blocks if b.sdfg is sdfg]` before the loop).
+  Tried without the frontend fix: the tests above pass with it. The shared suites did not run with it. It does not
+  repair `ControlFlowRaising`, which also loses returns in loops of SDFGs without structured control flow.
 
 When both are done: run the probe suite and every suite of "Verified state" once, compare with the reference lists,
 update the reference lists and this file, and report to the maintainer.
@@ -173,6 +183,11 @@ list; none blocks "done". They belong in the description of the pull request or 
 | Arrays on GPUs that Python keeps have no handle | Untested, no GPU | `integration-step6.md` |
 | `InlineSDFG` can lose the order of writes between outputs of one node (frontend works around it) | Core; separate pull request | `wp2.md` |
 | A function defined through `exec` (no source file) fails in preprocessing with `AttributeError: 'Import' object has no attribute 'body'` | Unhelpful error | seen once by the lead |
+| Inlining an SDFG that has a return replaces the loops of the SDFGs nested in it by states, and a return in such a loop is lost (shared code, also on `main`; the frontend avoids it since `59b962b7db`) | Silently wrong for SDFGs built with the API | `handoff/inline_return_core.py`, reproduced |
+| `@dace.program(use_explicit_cf=False)` (a debug mode) with a `return` in a loop: the loop does not run | Silently wrong; the same cause in `ControlFlowRaising` | `handoff/known_defects_repro.py` (1), reproduced |
+| With `frontend.function_call_regions=False`, a function with a callback that is called in a `dace.map` fails in `_release_connectors` with `AttributeError: 'tuple' object has no attribute 'discard'` | Error | `handoff/known_defects_repro.py` (2), reproduced |
+| `np.linalg.solve(S, b)` with a vector `b` fails in `Getrs.validate` (`shape_rhs[1]`) on a machine with LAPACK, with both frontends. Without LAPACK it is a callback, which is why the cloud machine did not show it | Error; probes `linalg_solvers` and `linalg_solvers__0` | `handoff/known_defects_repro.py` (3), reproduced |
+| An index array of an unsigned type (`x[cols]`, `cols` of `uint32`) is tested for negative indices in the gather tasklet, and the performance warning recommends an unsigned type. The compiler removes the test | Needless code and warning | `handoff/known_defects_repro.py` (4), reproduced |
 
 Differences between the frontends that stay by decision: the classic frontend copies for `tmp << A` outside a
 tasklet, truncates `A **= n`, and supports only some of the integer outlets.
