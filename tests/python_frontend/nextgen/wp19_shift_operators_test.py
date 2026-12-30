@@ -209,6 +209,18 @@ def test_integer_stream():
         program(np.arange(4))
 
 
+def test_other_use_of_stream_in_callback():
+    """Python cannot access the elements of a stream. Waiting for one would never end."""
+
+    @dace.program
+    def program(A: dace.float64[4]):
+        stream = dace.define_stream(dace.float64, 4)
+        print(stream)
+
+    with set_temporary("frontend", "strict_fallback", value=True), pytest.raises(Exception, match='stream "stream"'):
+        program(np.zeros(4))
+
+
 # Objects
 
 
