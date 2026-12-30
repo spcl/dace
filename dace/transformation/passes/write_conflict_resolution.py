@@ -1098,6 +1098,8 @@ def _self_reads(
                     read_subset = in_edge.data.get_src_subset(in_edge, state) or in_edge.data.subset
                     if read_subset is not None and str(read_subset) == subset:
                         reads.append(in_edge)
+                elif isinstance(source, nodes.AccessNode) and state.entry_node(source) is not None:
+                    frontier.append(source)  # Computed by another map in the same scope
                 continue
             if isinstance(in_edge.src, nodes.AccessNode):
                 if in_edge.src.data == data_name:

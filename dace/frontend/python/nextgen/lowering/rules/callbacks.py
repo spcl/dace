@@ -945,7 +945,7 @@ class _CallbackInputs:
                 self.values[name] = ast.Name(id=constant, ctx=ast.Load())
         elif name in self.flow.bound:
             self.values[name] = ast.Constant(value=None)
-        elif name in ("Min", "Max"):  # Functions in symbolic expressions, such as the size of ``A[:n]``
+        elif name in ("Min", "Max"):  # Functions in symbolic expressions, such as the size of ``A[:n] + A[:m]``
             function = _constant_reference(min if name == "Min" else max, self.state)
             self.values[name] = ast.Name(id=function, ctx=ast.Load())
         elif name in context.symbols:  # For example, the loop variable of a caller in an argument

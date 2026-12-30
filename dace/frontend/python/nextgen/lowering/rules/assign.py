@@ -789,6 +789,12 @@ def lower_ufunc_at(call: ast.Call, statement: ast.stmt, state: LoweringState) ->
         return False
     if function in (numpy.bitwise_and, numpy.bitwise_or, numpy.bitwise_xor) and dtype not in dtypes.INTEGER_TYPES:
         return False
+    # Conflict resolution converts the values first, which changes the results of comparisons if it loses digits. Rounding
+    # does not change the order of floating-point numbers
+    is_order = function in (numpy.minimum, numpy.maximum) and dtype in dtypes.INTEGER_TYPES
+    is_comparison = is_order or function in (numpy.logical_and, numpy.logical_or)
+    if is_comparison and not numpy.can_cast(dtype.type, base.descriptor.dtype.type, casting="safe"):
+        return False
 
     if not state.inference.accesses.parse_access(target).arrdims:
         if function not in _UPDATE_OPERATORS:

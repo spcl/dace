@@ -1405,19 +1405,21 @@ def test_types_in_callbacks(function):
 # WP10 with the objects and kept arrays of the other packages
 
 
-def sizes_of_clamped_slices(A: dace.float64[6]):
-    """The sizes contain a minimum and maximum, which are no functions of the interpreter."""
-    n = int(A[5]) + 4
+def sizes_of_slices(A: dace.float64[6]):
+    """The sizes contain functions that the interpreter does not have (``pyindex``, and the maximum of a broadcast)."""
+    n = int(A[5]) - 7
     v = A[1:n]
     CALLS.append((len(v), v.tolist()))
     s = v.shape
     CALLS.append(s)
     CALLS.append(A[1:n][::-1].tolist())
-    return A * v.shape[0]
+    w = A[: int(A[3])] + A[: int(A[1])]
+    CALLS.append(len(w))
+    return A * v.shape[0] + np.mean(v) + float(len(v))
 
 
-def error_with_clamped_size(A: dace.float64[6]):
-    n = int(A[5]) + 4
+def error_with_size(A: dace.float64[6]):
+    n = int(A[5])
     v = A[1:n]
     if v.shape[0] < 100:
         raise ValueError(f"{v.shape[0]} elements")
@@ -1466,8 +1468,8 @@ def numpy_integer_overflow(A: dace.float64[6]):
 @pytest.mark.parametrize(
     "function",
     [
-        sizes_of_clamped_slices,
-        error_with_clamped_size,
+        sizes_of_slices,
+        error_with_size,
         absolute_boolean,
         kept_part_of_split,
         reductions_of_small_integers,
@@ -1566,6 +1568,94 @@ def test_type_of_update_with_ordered_operator(masked):
 
     with pytest.raises(TypeError):
         (with_mask if masked else with_indices)(np.arange(4), np.array([1, 2]))
+
+
+# WP12 and WP17: updates that count every occurrence, next to other updates of the same elements
+
+
+def _add_in_map(A, indices, values):
+    for i in dace.map[0:30]:
+        np.add.at(A, indices, values[i])
+
+
+def _add_and_multiply(A, indices, values):
+    for i in dace.map[0:30]:
+        np.add.at(A, indices, values[i])
+        np.multiply.at(A, indices, 3)
+
+
+def _add_and_read(A, indices, values):
+    for i in dace.map[0:30]:
+        np.add.at(A, indices, values[i])
+        values[i] = A[1]
+
+
+def _add_and_reset(A, indices, values):
+    for i in dace.map[0:30]:
+        A[1] = 0
+        np.add.at(A, indices, values[i])
+
+
+def _ordered_update(A, indices, values):
+    """WP12 only found out that the new value depends on ``A`` if the same map reads it."""
+    for i in dace.map[0:30]:
+        A[indices] //= values[i]
+
+
+@pytest.mark.parametrize(
+    "function, is_sequential",
+    [
+        (_add_in_map, False),
+        (_add_and_multiply, True),
+        (_add_and_read, True),
+        (_add_and_reset, True),
+        (_ordered_update, True),
+    ],
+)
+def test_updates_at_indices_in_map(function, is_sequential):
+    arguments = np.arange(5) + 10**15, np.array([0, 1, 1, 3]), np.arange(30) % 4 + 1
+    expected = copy.deepcopy(arguments)
+    function(*expected)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        sdfg = dace.program(function).to_sdfg(*arguments)
+    assert not sdfg.callback_mapping
+    schedules = [
+        node.map.schedule
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.params == ["i"]
+    ]
+    assert (dace.ScheduleType.Sequential in schedules) == is_sequential
+    compiled = sdfg.compile()
+    for _ in range(5):
+        actual = copy.deepcopy(arguments)
+        compiled(**dict(zip(("A", "indices", "values"), actual)))
+        np.testing.assert_equal(actual, expected)
+
+
+@pytest.mark.parametrize("function", [np.minimum, np.maximum, np.logical_and, np.logical_or])
+def test_updates_with_values_of_wider_type(function):
+    """The type of the array cannot represent the values, which only matters for comparisons."""
+    name = function.__name__
+
+    @dace.program
+    def update(A, indices, values):
+        if name == "minimum":
+            np.minimum.at(A, indices, values)
+        elif name == "maximum":
+            np.maximum.at(A, indices, values)
+        elif name == "logical_and":
+            np.logical_and.at(A, indices, values)
+        else:
+            np.logical_or.at(A, indices, values)
+
+    expected = np.array([10, 20, 0], dtype=np.int8)
+    actual, indices, values = expected.copy(), np.array([0, 1, 2]), np.array([200, -200, 256])
+    function.at(expected, indices, values)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        update(actual, indices, values)
+    np.testing.assert_equal(actual, expected)
 
 
 if __name__ == "__main__":

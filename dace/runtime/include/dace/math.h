@@ -356,6 +356,12 @@ static DACE_CONSTEXPR DACE_HDFI auto py_floor(const T1 &numerator, const T2 &den
     using T = decltype(numerator + denominator);
     return py_floor<T>((T)numerator, (T)denominator);
 }
+
+// The position of a Python index, which counts from the end of the array if it is negative
+template <typename T1, typename T2>
+static DACE_CONSTEXPR DACE_HDFI auto pyindex(const T1 &index, const T2 &size) -> decltype(index + size) {
+    return index < 0 ? index + size : index;
+}
 #ifndef DACE_SYNTHESIS
 
 template <typename T>
