@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Thread ownership of megakernel stage iterations: a later stage needs no grid barrier after an earlier one where
 every element both touch is touched by the same thread in both, whatever range each stage covers.
 
@@ -19,6 +20,7 @@ import itertools
 from dataclasses import dataclass, field
 
 import sympy
+from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, data, dtypes, subsets, symbolic
 from dace.sdfg import nodes
@@ -68,7 +70,7 @@ def leaf_edges(state: SDFGState, scope_nodes) -> list:
     """The edges of ``state`` with a memlet that touch one of ``scope_nodes`` other than a scope entry or exit or a
     nested SDFG: their memlets say which elements one iteration accesses."""
     leaves = [n for n in scope_nodes if not isinstance(n, (nodes.EntryNode, nodes.ExitNode, nodes.NestedSDFG))]
-    edges = {e for n in leaves for e in state.all_edges(n)}
+    edges = OrderedSet(e for n in leaves for e in state.all_edges(n))
     return [
         e
         for e in edges

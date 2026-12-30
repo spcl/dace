@@ -19,6 +19,9 @@ from dace.symbolic_facts import Relation, RelationKind
 #: The deterministic amount of work Z3 may spend on one question. Z3 answers "unknown" beyond it.
 RESOURCE_LIMIT = 2_000_000
 
+#: The work Z3 may spend in the shared context before the question moves to a context of its own
+SHARED_LIMIT = RESOURCE_LIMIT // 10
+
 #: The largest constant exponent that becomes a product.
 MAX_EXPANDED_EXPONENT = 8
 
@@ -133,12 +136,19 @@ class Translator:
         self.unknowns: dict[sympy.Basic, z3.ArithRef] = {}
         #: What holds for the unknowns. The solver assumes it.
         self.axioms: list[z3.BoolRef] = []
+        self.named = 0
 
     def copy(self) -> "Translator":
         """A translator that knows the same unknowns. New ones stay in the copy."""
         other = Translator(self.integers)
         other.unknowns, other.axioms = dict(self.unknowns), list(self.axioms)
+        other.named = self.named
         return other
+
+    def new_name(self, kind: str) -> str:
+        """A name no symbol has. ``z3.FreshInt`` counts for the whole process, so its names depend on earlier questions."""
+        self.named += 1
+        return f"{kind}:{self.named}"
 
     def expression(self, expr: sympy.Basic) -> z3.ArithRef:
         """Translates an expression."""
@@ -160,7 +170,7 @@ class Translator:
     def name(self, name: sympy.Symbol) -> z3.ArithRef:
         """Translates a symbol. Every undefined symbol is a different unknown."""
         if isinstance(name, symbolic.UndefinedSymbol):
-            return z3.FreshReal("undefined")
+            return z3.Real(self.new_name("undefined"))
         return z3.Int(name.name) if name.name in self.integers else z3.Real(name.name)
 
     def number(self, number: sympy.Number) -> z3.ArithRef:
@@ -206,7 +216,8 @@ class Translator:
     def unknown(self, expr: sympy.Basic, is_integer: bool) -> z3.ArithRef:
         """The unknown that stands for ``expr``. A new one gets the sign that SymPy knows."""
         if expr not in self.unknowns:
-            unknown = z3.FreshInt("unknown") if is_integer else z3.FreshReal("unknown")
+            name = self.new_name("unknown")
+            unknown = z3.Int(name) if is_integer else z3.Real(name)
             self.unknowns[expr] = unknown
             if expr.is_positive:
                 self.axioms.append(unknown > 0)
@@ -255,7 +266,7 @@ class Translator:
         if relation.kind is not RelationKind.DIVIDES:
             return translated
         divisor, multiple = same_sort([self.expression(relation.lhs), self.expression(relation.rhs)])
-        quotient = z3.FreshInt("quotient")
+        quotient = z3.Int(self.new_name("quotient"))
         return z3.And(translated, multiple == divisor * (quotient if divisor.is_int() else z3.ToReal(quotient)))
 
 
@@ -265,10 +276,29 @@ def divides(divisor: z3.ArithRef, multiple: z3.ArithRef) -> z3.BoolRef:
     return z3.If(divisor == 0, multiple == 0, is_multiple)
 
 
-def new_solver() -> z3.Solver:
-    solver = z3.Solver()
-    solver.set("rlimit", RESOURCE_LIMIT)
+def limited_solver(limit: int, context: z3.Context) -> z3.Solver:
+    """A solver in ``context`` that may spend ``limit`` units on a question."""
+    solver = z3.Solver(ctx=context)
+    solver.set("rlimit", limit)
     return solver
+
+
+def contradictory(terms: list[z3.BoolRef]) -> bool:
+    """Whether Z3 proves that ``terms`` contradict each other.
+
+    The work for a question in the shared context depends on the questions before it. A hard question therefore moves
+    to a context of its own, where the work is always the same. A new context for every question would cost more than
+    most questions do.
+    """
+    solver = limited_solver(SHARED_LIMIT, z3.main_ctx())
+    solver.add(*terms)
+    answer = solver.check()
+    if answer == z3.unknown:
+        context = z3.Context()
+        solver = limited_solver(RESOURCE_LIMIT, context)
+        solver.add(*(term.translate(context) for term in terms))
+        answer = solver.check()
+    return answer == z3.unsat
 
 
 class RelationSolver:
@@ -286,9 +316,7 @@ class RelationSolver:
 
     def excludes(self, condition: z3.BoolRef, translator: Translator) -> bool:
         """Whether Z3 proves that the relations and ``condition``, translated by ``translator``, contradict each other."""
-        solver = new_solver()
-        solver.add(*self.assumed, *translator.axioms, condition)
-        return solver.check() == z3.unsat
+        return contradictory([*self.assumed, *translator.axioms, condition])
 
     def proves(self, query: Relation) -> bool:
         """Whether the relations imply ``query``."""
@@ -305,12 +333,13 @@ class RelationSolver:
     def conflict(self) -> list[Relation]:
         """Relations that contradict each other. Empty if the relations are consistent."""
         with Z3_LOCK:
-            solver = new_solver()
+            context = z3.Context()
+            solver = limited_solver(RESOURCE_LIMIT, context)
             solver.set("core.minimize", True)
-            labels = [z3.Bool(f"relation:{index}") for index in range(len(self.relations))]
-            solver.add(*self.translator.axioms)
+            labels = [z3.Bool(f"relation:{index}", context) for index in range(len(self.relations))]
+            solver.add(*(axiom.translate(context) for axiom in self.translator.axioms))
             for label, assumed in zip(labels, self.assumed):
-                solver.add(z3.Implies(label, assumed))
+                solver.add(z3.Implies(label, assumed.translate(context)))
             if solver.check(*labels) != z3.unsat:
                 return list(self.relations)
             core = set(solver.unsat_core())

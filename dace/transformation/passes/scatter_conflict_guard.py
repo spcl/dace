@@ -25,6 +25,7 @@ from typing import NamedTuple
 
 import numpy as np
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
@@ -334,9 +335,10 @@ def index_definitions(sdfg: SDFG, idx_name: str) -> MustDefinition | None:
     return MustDefinition(IndexWrites(idx_name, sdfg.facts()), AccessIndex(sdfg))
 
 
-def definers(sdfg: SDFG, region: ControlFlowRegion, idx_name: str) -> set[ControlFlowBlock]:
+def definers(sdfg: SDFG, region: ControlFlowRegion, idx_name: str) -> OrderedSet[ControlFlowBlock]:
     """The blocks of ``region`` itself that write ``idx_name``, at any depth."""
-    return {top_level_block(state, region) for state in _find_definition_states(sdfg, idx_name) & set(region.states())}
+    defining = _find_definition_states(sdfg, idx_name)
+    return OrderedSet(top_level_block(state, region) for state in region.states() if state in defining)
 
 
 def guard_region(
@@ -416,8 +418,8 @@ def aborts_on(block: ControlFlowBlock, symbol: str) -> bool:
 
 
 def split_definitions_from_readers(
-    region: SDFG, idx_name: str, def_states: set[ControlFlowBlock]
-) -> set[ControlFlowBlock]:
+    region: SDFG, idx_name: str, def_states: Iterable[ControlFlowBlock]
+) -> OrderedSet[ControlFlowBlock]:
     """``def_states`` with every state of ``region`` that reads ``idx_name`` after writing it split in two: the
     writes and what they depend on move to a new state before it, which replaces it in the result.
 
@@ -425,7 +427,7 @@ def split_definitions_from_readers(
     and read its flag unassigned: a map whose body scatters through ``idx_name``, once ``LoopToMap`` mapped the loop
     around the scatter into the state that computes the index array.
     """
-    split: set[ControlFlowBlock] = set()
+    split: OrderedSet[ControlFlowBlock] = OrderedSet()
     for block in def_states:
         writers = (
             [n for n in block.data_nodes() if n.data == idx_name and is_written(block, n)]

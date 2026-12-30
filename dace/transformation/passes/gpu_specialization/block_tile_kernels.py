@@ -304,7 +304,7 @@ def per_thread_allocation(sdfg: SDFG, name: str) -> bool:
 
 def lane_private_containers(state: SDFGState, kernel: nodes.MapEntry) -> LanePrivate:
     """Register and default-storage transients, and the kernel's per-thread allocations."""
-    inside = set(state.scope_subgraph(kernel).nodes())
+    inside = OrderedSet(state.scope_subgraph(kernel).nodes())
     accessed_outside = OrderedSet(
         node.data for st in state.sdfg.states() for node in st.data_nodes() if node not in inside
     )

@@ -1511,6 +1511,29 @@ def test_a_copy_competing_with_another_write_is_lifted_and_ordered_before_it():
     np.testing.assert_array_equal(b, [2.0, 2.0, 3.0, 4.0])
 
 
+# Reproducer (never remove): the order "read B, then overwrite it" ran through the tasklet's own write into the target,
+# and the lifted copy lost it (order check of 1.2.2, InsertExplicitCopies on jfnk_bratu)
+def test_a_lifted_copy_follows_a_read_that_reaches_its_target_through_another_writer():
+    sdfg = dace.SDFG("copy_after_an_earlier_read")
+    sdfg.add_array("A", [2], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    state = sdfg.add_state("main", is_start_block=True)
+    old, new = state.add_access("B"), state.add_access("B")
+    keep = state.add_tasklet("keep", {"i"}, {"o"}, "o = i + 1.0")
+    state.add_edge(old, None, keep, "i", Memlet("B[0]"))
+    state.add_edge(keep, "o", new, None, Memlet("B[3]"))
+    state.add_nedge(state.add_access("A"), new, Memlet("A[0:2] -> [0:2]"))
+    sdfg.validate()
+
+    assert InsertExplicitCopies().apply_pass(sdfg, {}) == 1
+
+    (copied,) = [n for n in state.nodes() if isinstance(n, CopyLibraryNode)]
+    assert [e.src for e in state.in_edges(copied) if e.data.is_empty()] == [keep]
+    b = np.arange(4.0) + 10.0
+    sdfg(A=np.array([1.0, 2.0]), B=b)
+    np.testing.assert_array_equal(b, [1.0, 2.0, 12.0, 11.0])
+
+
 def test_a_stage_in_copy_competing_with_a_write_is_lifted_and_ordered_before_it():
     """The staged-in tile lands before the scope's own write to the same element, as the implicit copy did."""
     sdfg = competing_stage_in_sdfg()
@@ -1888,4 +1911,5 @@ if __name__ == "__main__":
     test_freeing_a_copy_connector_name_renames_the_nested_connector_too()
     test_a_one_element_copy_is_an_assignment_tasklet()
     test_insert_self_copy_subset_is_src_side()
+    test_a_lifted_copy_follows_a_read_that_reaches_its_target_through_another_writer()
     test_a_stage_in_of_a_container_into_itself_is_not_a_copy()

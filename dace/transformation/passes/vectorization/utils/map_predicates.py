@@ -3,7 +3,6 @@
 """Boolean predicates and defensive assertions on maps / SDFGs."""
 
 import ast
-import itertools
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -23,7 +22,6 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.symbolic import as_expr
 from dace.transformation.passes.analysis import map_scope
-from dace.transformation.passes.lift_trivial_if import relaxed_bounds
 from dace.transformation.passes.vectorization.utils.tile_access import (
     PerDimKind,
     build_symbol_definition_map,
@@ -256,8 +254,7 @@ def clamped_to_one_iteration(lb: sympy.Basic | int | str, ub: sympy.Basic | int 
     lb, ub = sympy.sympify(lb), sympy.sympify(ub)
     if not (lb.has(sympy.Max) or ub.has(sympy.Min)):
         return False
-    widest = itertools.product(relaxed_bounds(lb, sympy.Max), relaxed_bounds(ub, sympy.Min))
-    return any((high - low).is_number and high - low <= 0 for low, high in widest)
+    return symbolic.provably_le(ub, lb, symbolic.Facts.none())
 
 
 def is_tile_eligible(state: SDFGState, map_entry: dace.nodes.MapEntry, K: int | None = None) -> bool:

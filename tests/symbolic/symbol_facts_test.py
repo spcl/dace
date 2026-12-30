@@ -4,9 +4,10 @@ from typing import cast
 
 import pytest
 import sympy
+import z3
 
 import dace
-from dace import dtypes, subsets, symbolic
+from dace import dtypes, subsets, symbolic, symbolic_solver
 from dace.symbolic_facts import (
     Facts,
     InconsistentPremisesError,
@@ -270,6 +271,42 @@ def test_a_question_leaves_nothing_in_the_solver():
     assert (len(solver.translator.unknowns), len(solver.translator.axioms)) == before
 
 
+# Reproducer (never remove): the generated code of ls3df_scf changed between equal runs, because the work for a question
+# in the shared Z3 context depends on the questions before it
+def test_a_hard_question_costs_the_same_after_any_history(monkeypatch: pytest.MonkeyPatch):
+    solvers: list[z3.Solver] = []
+    limited_solver = symbolic_solver.limited_solver
+
+    def recorded_solver(limit: int, context: z3.Context) -> z3.Solver:
+        solvers.append(limited_solver(limit, context))
+        return solvers[-1]
+
+    monkeypatch.setattr(symbolic_solver, "SHARED_LIMIT", 1)
+    monkeypatch.setattr(symbolic_solver, "limited_solver", recorded_solver)
+    row, column = symbolic.symbol("r"), symbolic.symbol("c")
+    relations = tuple(as_relation(fact) for fact in ("0 <= r", "r < N", "0 <= c", "c < M"))
+    query = Relation(RelationKind.LT, row * M + column, N * M)
+    earlier, seen = [], []
+    for count in (0, 1, 5, 37):
+        earlier += [z3.Int(f"earlier_{count}_{k}") * z3.Int(f"term_{count}_{k}") > k for k in range(count)]
+        solver = symbolic_solver.RelationSolver(relations, INTEGERS | {"r", "c"})
+        solvers.clear()
+        proven = solver.proves(query)
+        seen.append((proven, len(solvers), solvers[-1].statistics().get_key_value("rlimit count")))
+    assert seen[0][:2] == (True, 2)
+    assert len(set(seen)) == 1, seen
+
+
+def test_the_names_of_unknowns_do_not_depend_on_earlier_questions():
+    relations = (Relation(RelationKind.LE, sympy.log(N) + N**K, M), Relation(RelationKind.DIVIDES, K, M))
+
+    def terms() -> list[str]:
+        solver = symbolic_solver.RelationSolver(relations, INTEGERS)
+        return [term.sexpr() for term in (*solver.assumed, *solver.translator.axioms)]
+
+    assert terms() == terms()
+
+
 def test_a_ceiling_of_a_quotient_is_exact():
     """``ceiling(x/4)`` is bounded by ``x/4 + 1`` for any sign of ``x``."""
     x = symbolic.symbol("x", dace.int64)
@@ -428,6 +465,9 @@ if __name__ == "__main__":
     test_a_rounded_floating_point_symbol_keeps_its_rounding()
     test_a_floating_point_divisor_keeps_the_floor_division()
     test_a_question_leaves_nothing_in_the_solver()
+    with pytest.MonkeyPatch.context() as patch:
+        test_a_hard_question_costs_the_same_after_any_history(patch)
+    test_the_names_of_unknowns_do_not_depend_on_earlier_questions()
     test_ipow_of_integers_is_an_integer_and_positive_for_a_positive_base()
     test_nonzero_facts_answer_inequality()
     test_strictness_needs_declared_integers()
