@@ -11,8 +11,7 @@ A connector keeps its copy only if a direct access is no equivalent:
 - the tasklet reads the element after it stored to it, or a nested scope of the body reuses the connector's name,
 - a local of the body has the name of the container or of an index symbol,
 - the container's name is no Python name,
-- the container is a constant of the SDFG, which may have another C++ type or be a bare value, or shared memory of a
-  GPU kernel, which the CUDA generator renames later,
+- the container is a constant of the SDFG, which may have another C++ type or be a bare value,
 - the body asks for the type of the connector: ``decltype`` of an element is a reference,
 - the body is not Python, or belongs to the SVE generator, which has its own printer.
 """
@@ -29,7 +28,6 @@ from dace.sdfg.scope import is_in_scope
 from dace.sdfg.sdfg import SDFG, memoize_facts
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.gpu_shared_memory import is_shared_container
 
 
 class InlineTaskletConnectors(ppl.Pass):
@@ -111,7 +109,7 @@ def is_direct_access(state: SDFGState, node: nodes.Tasklet, edge: MultiConnector
     desc = state.sdfg.arrays.get(memlet.data)
     if not isinstance(desc, (dt.Array, dt.Scalar)) or isinstance(desc, dt.ContainerArray):
         return False
-    if memlet.data in state.sdfg.constants or is_shared_container(desc):
+    if memlet.data in state.sdfg.constants:
         return False
     if not memlet.data.isidentifier() or keyword.iskeyword(memlet.data):
         return False

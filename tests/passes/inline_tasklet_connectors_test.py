@@ -407,6 +407,28 @@ def test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(language, th
     assert (x[0], y[0]) == (4.0, 6.0)
 
 
+@readable_cpu_generator
+def test_a_direct_access_has_the_index_that_code_generation_lowered():
+    """Powers and divisions of a memlet become integer operations before the body names the element."""
+    sdfg = dace.SDFG("direct_access_lowered_index")
+    sdfg.add_array("A", [16], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "read",
+        {"k": "0:4"},
+        {"a": dace.Memlet("A[2**k + k // 2]")},
+        "b = a",
+        {"b": dace.Memlet("B[k]")},
+        external_edges=True,
+    )
+    code = next(o for o in codegen.generate_code(copy.deepcopy(sdfg)) if o.language == "cpp").clean_code
+    line = next(line for line in code.splitlines() if "B[" in line and "=" in line)
+    assert "ipow(" in line and "py_floor" not in line, line
+    a, b, k = np.arange(16.0), np.zeros(4), np.arange(4)
+    sdfg(A=a, B=b)
+    assert np.array_equal(b, a[2**k + k // 2])
+
+
 def test_a_conditional_store_through_a_dynamic_memlet_is_direct():
     """The store stays where the body makes it: an element the condition skips keeps its value."""
     sdfg = dace.SDFG("direct_dynamic_store")
@@ -516,6 +538,7 @@ if __name__ == "__main__":
     for through_view in (False, True):
         test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(dace.Language.Python, through_view)
         test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(dace.Language.CPP, through_view)
+    test_a_direct_access_has_the_index_that_code_generation_lowered()
     test_a_conditional_store_through_a_dynamic_memlet_is_direct()
     test_an_element_read_through_a_reference_is_direct("A")
     test_an_element_read_through_a_reference_is_direct("B")
