@@ -916,8 +916,10 @@ class _CallbackInputs:
         kinds = {slot.axis: slot.kind for slot in view.plan.slots}
         # The first index selects the elements, and the second one defines the order of the axes
         elements = [
-            str(begin) if kinds[axis] is AxisKind.DROP else f"({begin}):({end}) + 1:({step})"
-            for axis, (begin, end, step) in enumerate(view.subset.ranges)
+            begin if kinds[axis] is AxisKind.DROP else f"({begin}):({end}) + 1:({step})"
+            for axis, (begin, end, step) in enumerate(
+                [astutils.unparse(astutils.symbolic_ast(each)) for each in bounds] for bounds in view.subset.ranges
+            )
         ]
         layout = [
             "None" if entry.kind == NEWAXIS else "::-1" if entry.axis in view.reversed_axes else ":"
@@ -943,6 +945,9 @@ class _CallbackInputs:
                 self.values[name] = ast.Name(id=constant, ctx=ast.Load())
         elif name in self.flow.bound:
             self.values[name] = ast.Constant(value=None)
+        elif name in ("Min", "Max"):  # Functions in symbolic expressions, such as the size of ``A[:n]``
+            function = _constant_reference(min if name == "Min" else max, self.state)
+            self.values[name] = ast.Name(id=function, ctx=ast.Load())
         elif name in context.symbols:  # For example, the loop variable of a caller in an argument
             self.symbols[name] = name
         elif name in context.constants:  # An object that ``_constant_reference`` added

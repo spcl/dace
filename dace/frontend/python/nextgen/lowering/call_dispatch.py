@@ -263,6 +263,12 @@ def _lower_registry_call(
     # Operations on scalars that also have to work in dataflow scopes, where replacements cannot be used
     if target is not None and not call.keywords:
         if qualname == "abs" and len(call.args) == 1:
+            operand = call.args[0]
+            is_boolean = inferred.is_data and inferred.descriptor.dtype in (dtypes.bool, dtypes.bool_)
+            if is_boolean and state.inference.is_python_number(operand):
+                result = ast.Assign(targets=[target], value=ast.UnaryOp(op=ast.UAdd(), operand=operand))  # An integer
+                lower_statement(ast.fix_missing_locations(ast.copy_location(result, statement)), state)
+                return True
             with assigned(target, call, inferred, statement, state) as (target_access, call):
                 elementwise.emit_ufunc(target_access, "absolute", call.args, statement, state)
             return True

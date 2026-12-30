@@ -1316,7 +1316,7 @@ class _Recorder:
     """Has the name of a replacement below, and stores the types and values of its arguments."""
 
     def __call__(self, scalar, array):
-        CALLS.append((type(scalar).__name__, float(scalar), type(array).__name__, np.array(array).tolist()))
+        CALLS.append((type(scalar).__name__, float(scalar), type(array).__name__, array.tolist()))
 
 
 class _Timer:
@@ -1393,6 +1393,97 @@ def test_types_in_callbacks(function):
         arguments = [[1.5, 2.5], array] if function is list_named_like_keyword else [array]
         for _ in range(2):
             outcome.append(_plain(program(*arguments)))
+        return copy.deepcopy([outcome, array, CALLS, KEPT])
+
+    expected = run(function)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        actual = run(dace.program(function))
+    np.testing.assert_equal(actual, expected)
+
+
+# WP10 with the objects and kept arrays of the other packages
+
+
+def sizes_of_clamped_slices(A: dace.float64[6]):
+    """The sizes contain a minimum and maximum, which are no functions of the interpreter."""
+    n = int(A[5]) + 4
+    v = A[1:n]
+    CALLS.append((len(v), v.tolist()))
+    s = v.shape
+    CALLS.append(s)
+    CALLS.append(A[1:n][::-1].tolist())
+    return A * v.shape[0]
+
+
+def error_with_clamped_size(A: dace.float64[6]):
+    n = int(A[5]) + 4
+    v = A[1:n]
+    if v.shape[0] < 100:
+        raise ValueError(f"{v.shape[0]} elements")
+
+
+def absolute_boolean(A: dace.float64[6]):
+    flag = True
+    CALLS.append(abs(flag))
+    CALLS.append(-flag)
+    CALLS.append(flag + flag + 1)
+    return A * abs(flag)
+
+
+def kept_part_of_split(A: dace.float64[6]):
+    B = A * 2
+    for i in range(3):
+        parts = np.split(B, 2)
+        KEPT.append(parts[1])
+        parts[1][0] += i
+        log(parts[1][0], parts[0])
+        first, second = np.split(A * i, [2])
+        KEPT.append(second)
+        second[0] = -i
+    B[5] = 50
+    return B
+
+
+def reductions_of_small_integers(A: dace.float64[6]):
+    small = (A * 100).astype(np.uint8)
+    n = int(A[1])
+    row = (A * 100).astype(np.int32).reshape(1, 6)
+    CALLS.append((np.sum(n).item(), np.sum(row, axis=0).tolist(), row.sum(axis=0, dtype=np.uint8).tolist()))
+    log(small.sum(dtype=np.uint8), small)
+    log(A.sum(dtype=np.uint8), np.sum(row, axis=0))
+    log(np.sum(small[1]), A)
+    return A * 1
+
+
+def numpy_integer_overflow(A: dace.float64[6]):
+    """NumPy raises an error for the integer, so that the statement must receive a NumPy scalar."""
+    s = A.astype(np.int8)[2]
+    s * 2**30
+    return A * 1
+
+
+@pytest.mark.parametrize(
+    "function",
+    [
+        sizes_of_clamped_slices,
+        error_with_clamped_size,
+        absolute_boolean,
+        kept_part_of_split,
+        reductions_of_small_integers,
+        numpy_integer_overflow,
+    ],
+)
+def test_numpy_rules_and_objects(function):
+    def run(program):
+        CALLS.clear()
+        KEPT.clear()
+        array, outcome = np.arange(6.0), []
+        for _ in range(2):
+            try:
+                outcome.append(_plain(program(array)))
+            except (ValueError, OverflowError) as error:
+                outcome.append([type(error).__name__, str(error)])
         return copy.deepcopy([outcome, array, CALLS, KEPT])
 
     expected = run(function)
