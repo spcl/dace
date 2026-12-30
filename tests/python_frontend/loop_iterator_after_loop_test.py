@@ -296,6 +296,28 @@ def test_an_iterator_hides_a_symbol_of_the_same_name():
     assert np.array_equal(B, [0, 1, 2, 3, 3])
 
 
+# Reproducer (never remove): the argument of a map function counted as a read, so loops kept their iterators and stayed
+# sequential (polybench deriche)
+def test_an_argument_with_the_name_of_the_iterator_is_no_read_after_the_loop():
+
+    @dace.program
+    def rows(A: dace.float64[N], B: dace.float64[N]):
+        for i in range(N):
+            A[i] = i
+
+        @dace.map
+        def double(i: _[0:N]):
+            a << A[i]
+            b >> B[i]
+            b = 2 * a
+
+    sdfg = rows.to_sdfg(simplify=False)
+    assert not [state.label for state in sdfg.states() if state.label.startswith("keep_")]
+    A, B = np.zeros(5), np.zeros(5)
+    sdfg(A=A, B=B, N=5)
+    assert np.array_equal(B, 2 * np.arange(5))
+
+
 if __name__ == "__main__":
     test_iterator_after_loop_holds_last_value()
     test_iterator_of_every_loop_that_bound_the_name_is_read()
@@ -311,3 +333,4 @@ if __name__ == "__main__":
     test_a_variable_too_narrow_for_the_iterator_is_an_error()
     test_an_iterator_hides_a_symbol_of_the_same_name()
     test_an_iterator_in_a_branch_does_not_replace_a_variable()
+    test_an_argument_with_the_name_of_the_iterator_is_no_read_after_the_loop()

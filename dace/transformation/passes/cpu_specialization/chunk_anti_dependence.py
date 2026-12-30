@@ -224,6 +224,9 @@ def run_behind_sweep(
     first = inner.add_state("sweep", is_start_block=True)
     blocks = (first, inner.add_state_after(first, "boundary"))
     symbols = SymbolResolver().defined_at(state, state.out_edges(sweep)[0].dst)
+    # Before the descriptors, which would declare them with the default type
+    for size in sorted({str(s) for name in own for s in sdfg.arrays[name].free_symbols}):
+        inner.add_symbol(size, symbols[size])
     for name in own:
         inner.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]))
     reads: dict[str, list[Memlet]] = {}
@@ -248,6 +251,9 @@ def run_behind_sweep(
     for name in dict.fromkeys([*reads, *writes]):
         desc = copy.deepcopy(sdfg.arrays[name])
         desc.transient = False
+        for size in sorted(str(s) for s in desc.free_symbols):
+            if size not in inner.symbols:
+                inner.add_symbol(size, symbols[size])
         inner.add_datadesc(name, desc)
     for name in inner.free_symbols:
         if name not in inner.symbols:

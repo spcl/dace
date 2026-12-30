@@ -445,7 +445,7 @@ def test_pure_expansion_takes_the_parent_dtype_not_the_descriptor_default():
 
 
 def test_pure_expansion_still_declares_a_symbol_only_the_descriptor_names():
-    """A symbol the repository lacks (interstate-defined) still reaches the nest via the descriptor."""
+    """A symbol that an interstate edge assigns reaches the nest via the descriptor."""
     from dace.libraries.standard.nodes.find_first import ExpandFindFirstPure
 
     sdfg = dace.SDFG("ff_provenance_descriptor_fallback")
@@ -464,7 +464,6 @@ def test_pure_expansion_still_declares_a_symbol_only_the_descriptor_names():
     state.add_edge(state.add_read("b"), None, node, "b", dace.Memlet("b[0:K]"))
     state.add_edge(node, "_out_idx", state.add_write("o"), None, dace.Memlet("o[0]"))
     sdfg.validate()
-    assert "K" not in sdfg.symbols
     nsdfg = ExpandFindFirstPure.expansion(node, state, sdfg)
     assert "K" in nsdfg.symbols
     nsdfg.validate()

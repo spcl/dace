@@ -4927,7 +4927,9 @@ class LoopRegion(ControlFlowRegion):
             val = f"{itervar} * {step}"
 
         # Replace each occurrence of the old iteration variable with the new one in the loop body, but not in the loop header
-        new_iter = self.sdfg.find_new_symbol(f"{itervar}_norm")
+        # It holds the values of the old iterator, so it has the same type
+        iterator_type = self.new_symbols(SymbolResolver().symbols_at_block(self))[itervar]
+        new_iter = self.sdfg.add_symbol(f"{itervar}_norm", iterator_type, find_new_name=True)
         old_loop_init = copy.deepcopy(self.init_statement)
         old_loop_cond = copy.deepcopy(self.loop_condition)
         old_loop_step = copy.deepcopy(self.update_statement)

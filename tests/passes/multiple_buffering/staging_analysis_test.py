@@ -58,7 +58,7 @@ def test_codegen_lowers_pipeline_depth():
     """Compiling an SDFG with a pipelined loop lowers it without calling the pass."""
     sdfg = tiled_add("staged_codegen", 3, 28)
     code = sdfg.generate_code()[0].clean_code
-    assert ", 3)" in code  # the slot index, py_mod(..., 3)
+    assert " % 3)" in code  # the slot index
     A = np.random.rand(28)
     B = np.zeros(28)
     sdfg(A=A, B=B)
@@ -81,7 +81,7 @@ def test_python_frontend():
     staged, rejected = find_staged_buffers(loop, loop.sdfg)
     assert [buffer.name for buffer in staged] == ["buf"], rejected
     loop.pipeline_depth = 3
-    assert ", 3)" in sdfg.generate_code()[0].clean_code
+    assert " % 3)" in sdfg.generate_code()[0].clean_code
     A = np.random.rand(24)
     B = np.zeros(24)
     sdfg(A=A, B=B, N=24)

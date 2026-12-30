@@ -560,6 +560,8 @@ def test_one_thread_updates_the_target_itself_from_a_scalar():
     sdfg.add_array("src", [N], dace.float64)
     sdfg.add_array("bins", [M], dace.float64)
     body = dace.SDFG("body")
+    for name in ("N", "M"):
+        body.add_symbol(name, dace.int64)
     body.add_array("ip", [N], dace.int64)
     body.add_array("src", [N], dace.float64)
     body.add_scalar("value", dace.float64, transient=True)

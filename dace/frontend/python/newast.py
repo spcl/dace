@@ -1822,14 +1822,24 @@ class ProgramVisitor(ExtNodeVisitor):
         return self.resolver.facts_at(self.cfg_target)
 
     def is_read_outside_loops(self, name: str) -> bool:
-        """Whether the program reads ``name`` outside the ``for`` loops that iterate over it."""
-        pending: list[ast.AST] = [self.program_ast]
+        """Whether the program reads ``name`` outside the ``for`` loops that iterate over it, and outside the functions
+        and comprehensions that have a ``name`` of their own."""
+        pending: list[ast.AST] = list(ast.iter_child_nodes(self.program_ast))
         while pending:
             node = pending.pop()
             if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load):
                 return True
-            if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == name:
+            if isinstance(node, ast.For) and name in bound_names(node.target):
                 pending += [node.iter, *node.orelse]
+            elif isinstance(node, (ast.FunctionDef, ast.Lambda)) and name in {
+                a.arg for a in ast.walk(node.args) if isinstance(a, ast.arg)
+            }:
+                # The ranges of a map function are the annotations of its arguments
+                pending += [node.args, *(node.decorator_list if isinstance(node, ast.FunctionDef) else [])]
+            elif isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)) and any(
+                name in bound_names(generator.target) for generator in node.generators
+            ):
+                pending += [generator.iter for generator in node.generators]
             else:
                 pending += ast.iter_child_nodes(node)
         return False

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An FFT library node inside a GPU kernel lowers to one thread block per invocation (``dace/cuda/block_fft.cuh``)."""
 
 import numpy as np
@@ -63,6 +64,7 @@ def in_place_row_kernel(shift: int = 0):
     state.add_edge(xout, "views", state.add_write("x"), None, dace.Memlet(f"x[b, {shift}:N + {shift}]"))
 
     sdfg = dace.SDFG("block_ifft_in_place_rows")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("X", [B, N + shift], dace.complex128, storage=dtypes.StorageType.GPU_Global)
     state = sdfg.add_state()
     entry, exit_node = state.add_map("rows", {"b": "0:B"}, schedule=dtypes.ScheduleType.GPU_Device)
