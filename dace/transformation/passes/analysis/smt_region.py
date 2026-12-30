@@ -181,7 +181,8 @@ class RegionEncoder:
         view = self.slices[state]
         for node in sdutil.dfs_topological_sort(view):
             if isinstance(node, nodes.AccessNode):
-                if not scalar_like(self.arrays[node.data]) and view.in_degree(node) > 0:
+                desc = self.arrays.get(node.data)
+                if (desc is None or not scalar_like(desc)) and view.in_degree(node) > 0:
                     return None
                 for edge in view.in_edges(node):
                     if isinstance(edge.src, nodes.AccessNode):

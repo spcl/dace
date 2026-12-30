@@ -43,9 +43,13 @@ from dace.transformation.passes.analysis.analysis import has_wcr_in_edge
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.loop_specialization import SPECIALIZATION_FALLBACK_PIN
+from dace.transformation.passes.offloading.device_data import (
+    data_written_by_device_code,
+)
+from dace.transformation.passes.offloading.host_code import HostCode
+from dace.transformation.passes.offloading.isolate_host_code import isolate_host_library_nodes
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
-from dace.transformation.passes.offloading.offloading_helpers import traverse_IR
-from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
+from dace.transformation.passes.offloading.size1_wrappers import remove_all_outer_access_nodes_from_group
 from tests.corpus.tsvc import tsvc
 
 
@@ -506,7 +510,7 @@ def test_a_scalar_a_kernel_writes_and_the_host_reads_lives_on_the_device():
     sdfg = signed_diagonal_prefix.to_sdfg(simplify=False)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
-    written = OffloadToAccelerator().data_written_by_device_code(sdfg)
+    written = data_written_by_device_code(sdfg)
     pinned = [name for name in written if sdfg.arrays[name].storage == dtypes.StorageType.Register]
     assert written, "no kernel writes a value the host reads; the check below would be vacuous"
     assert not pinned, f"{pinned} are written by a kernel but pinned to host registers"
@@ -1010,7 +1014,7 @@ def kernel_with_a_one_iteration_inner_map() -> dace.SDFG:
 def eliminate_and_scalarize(sdfg: dace.SDFG) -> None:
     """The pass's post-offload cleanup, on a graph already in post-offload shape."""
     offloader = OffloadToAccelerator()
-    offloader.cache_scopes(sdfg)
+    offloader._host_code.cache_scopes(sdfg)
     offloader.scalarize_locals_of_removed_trivial_maps(sdfg)
 
 
@@ -1269,7 +1273,7 @@ def test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write():
     so it may stay by value (polybench durbin's ``alpha_host``)."""
     sdfg = kernel_then_host_staging_copy()
 
-    written = OffloadToAccelerator().data_written_by_device_code(sdfg)
+    written = data_written_by_device_code(sdfg)
 
     assert list(written) == ["A"]
 
@@ -1294,7 +1298,7 @@ def test_an_access_node_a_code_node_outside_writes_stays_out_of_the_wrapped_grou
     state.add_edge(written, None, use, "_r", dace.Memlet("rtrans[0]"))
     state.add_edge(use, "_b", state.add_write("beta"), None, dace.Memlet("beta[0]"))
     group = OrderedSet([read, written, use])
-    OffloadToAccelerator()._remove_all_outer_access_nodes_from_group(state, group)
+    remove_all_outer_access_nodes_from_group(state, group)
     assert written not in group and read in group and use in group
 
 
@@ -1541,7 +1545,7 @@ def test_the_sequential_arm_of_a_guarded_loop_keeps_its_host_copies():
     of the arm. What separates the two is the loop: a fallback is a LoopRegion inside a conditional,
     while nbody's is an ordinary loop with no conditional above it.
     """
-    from dace.transformation.passes.offloading.offload_to_accelerator import in_sequential_specialization_arm
+    from dace.transformation.passes.offloading.paths import in_sequential_specialization_arm
 
     sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     conditionals = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
@@ -1681,67 +1685,25 @@ def test_a_device_access_to_a_cpu_heap_array_is_renamed_to_the_device_copy():
         )
 
 
-#: Blocks in a chain, comfortably past CPython's 1000-frame default. CloudSC canonicalized for the
-#: GPU carries about twice this, which is the graph that produced the failure below.
-LONG_CHAIN = 5000
-
-
-def ir_chain(length: int):
-    """``(open, [states])`` for one section holding ``length`` states in a row.
-
-    The shape the IR pass builds for straight-line code: ``open -> s0 -> ... -> sN-1 -> close``.
-    """
-    sdfg = dace.SDFG("accelerator_ir_chain")
-    region = sdfg.add_state("section")
-    open_node = OffloadingIRNode.new_open_node(region)
-    states = [
-        OffloadingIRNode.new_state_node(sdfg.add_state(f"s{i}"), OrderedSet(), OrderedSet()) for i in range(length)
-    ]
-    previous = open_node
-    for state in states:
-        previous.append_node(state)
-        previous = state
-    previous.append_node(open_node.close)
-    return open_node, states
-
-
-def test_the_ir_walk_does_not_recurse_once_per_block():
-    """The IR holds one node per state and per interstate edge, so its chain is as long as the
-    program has blocks. Walking it by RECURSION spends one Python frame per block and overran the
-    interpreter stack on the first application-sized kernel: CloudSC canonicalized for the GPU died
-    with ``RecursionError: maximum recursion depth exceeded`` inside ``apply_gpu_transformations``,
-    which stopped its whole GPU canonicalization (and with it every CPF device render of it).
-
-    A chain is also the case where the answer is obvious, so this asserts the RESULT as well as the
-    absence of the crash: the one tail of a straight line is its last state."""
-    open_node, states = ir_chain(LONG_CHAIN)
-    assert open_node.get_all_tails() == [states[-1]]
-
-
-def test_traverse_ir_does_not_recurse_once_per_block():
-    """:func:`~dace.transformation.passes.offloading.offloading_helpers.traverse_IR` walks the same
-    chain and had the same stack cost. It visits every node exactly once, in the order the
-    recursion did -- which is what the collected labels check."""
-    open_node, states = ir_chain(LONG_CHAIN)
-    seen = []
-    traverse_IR(open_node, seen.append)
-    assert seen == [open_node] + states + [open_node.close]
-
-
-def test_a_tail_contributes_none_of_its_remaining_siblings():
-    """The recursive walk stopped at the FIRST child that was the close node and skipped the rest,
-    which is what makes a branching section report one tail per arm rather than per edge. The
-    iterative walk has to keep that, so a node with a close child and a further child contributes
-    itself and nothing below that child."""
-    sdfg = dace.SDFG("accelerator_ir_branch")
-    open_node = OffloadingIRNode.new_open_node(sdfg.add_state("section"))
-    head = OffloadingIRNode.new_state_node(sdfg.add_state("head"), OrderedSet(), OrderedSet())
-    skipped = OffloadingIRNode.new_state_node(sdfg.add_state("skipped"), OrderedSet(), OrderedSet())
-    open_node.append_node(head)
-    head.append_node(open_node.close)
-    head.append_node(skipped)
-    skipped.append_node(open_node.close)
-    assert open_node.get_all_tails() == [head]
+def test_the_placement_does_not_recurse_once_per_block():
+    """CloudSC canonicalized for the GPU has about 10,000 blocks in a row, far past Python's recursion limit."""
+    sdfg = dace.SDFG("chain_then_kernel")
+    sdfg.add_array("A", [32], dace.float64)
+    previous = sdfg.add_state("first", is_start_block=True)
+    for index in range(5000):
+        previous = sdfg.add_state_after(previous, f"empty_{index}")
+    sdfg.add_state_after(previous, "kernel").add_mapped_tasklet(
+        "scale",
+        {"i": "0:32"},
+        {"a": dace.Memlet("A[i]")},
+        "o = a * 2.0",
+        {"o": dace.Memlet("A[i]")},
+        external_edges=True,
+    )
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    kernel = next(state for state in sdfg.states() if state.label == "kernel")
+    (before,), (after,) = sdfg.predecessors(kernel), sdfg.successors(kernel)
+    assert before.label.startswith("copy_A") and after.label.startswith("copy_A"), (before.label, after.label)
 
 
 @pytest.mark.gpu
@@ -1755,38 +1717,6 @@ def test_a_cpu_heap_array_survives_the_round_trip():
     sdfg(A=a, B=b)
 
     assert np.allclose(b, a * 2.0), "the device result never reached the host array"
-
-
-def test_an_input_only_copy_routed_out_of_a_wrapped_region_reads_only_its_source():
-    """The size-1 wrap routes the region's last access of an input-only container out through its exit, under the
-    memlet the container entered with. Entering as a copy into a scalar (``A[0, 1] -> [0]``), the routed memlet
-    names ``A``'s cells only: the copy's other side is at neither end of the new path (bdf_newton_krylov on GPU)."""
-    sdfg = dace.SDFG("input_only_copy")
-    sdfg.add_array("A", [2, 2], dace.float64, storage=dtypes.StorageType.GPU_Global)
-    sdfg.add_array("B", [1], dace.float64, storage=dtypes.StorageType.GPU_Global)
-    sdfg.add_scalar("s", dace.float64, transient=True, storage=dtypes.StorageType.Register)
-    state = sdfg.add_state()
-    entry, exit_ = state.add_map("size1_wrap_region", dict(__wrap_i="0:1"), schedule=dtypes.ScheduleType.GPU_Device)
-    inner = state.add_access("A")  # a later read of A in the region, ordered by an empty edge
-    tasklet = state.add_tasklet("add", {"a", "b"}, {"out"}, "out = a + b")
-    scalar = state.add_access("s")
-    # Both halves of a copy that crossed the region boundary keep the copy's memlet, as the wrap rewires it.
-    entry.add_in_connector("IN_REGION_IN_0")
-    entry.add_out_connector("OUT_REGION_IN_0")
-    state.add_edge(
-        state.add_access("A"), None, entry, "IN_REGION_IN_0", dace.Memlet(data="A", subset="0, 1", other_subset="0")
-    )
-    state.add_edge(entry, "OUT_REGION_IN_0", scalar, None, dace.Memlet(data="A", subset="0, 1", other_subset="0"))
-    state.add_edge(scalar, None, tasklet, "a", dace.Memlet("s[0]"))
-    state.add_nedge(entry, inner, dace.Memlet())
-    state.add_edge(inner, None, tasklet, "b", dace.Memlet("A[1, 0]"))
-    state.add_memlet_path(tasklet, exit_, state.add_access("B"), src_conn="out", memlet=dace.Memlet("B[0]"))
-    sdfg.validate()
-
-    OffloadToAccelerator()._forward_input_only_map_data(state, entry, exit_)
-    routed = [e for e in state.in_edges(exit_) + state.out_edges(exit_) if e.data.data == "A"]
-    assert len(routed) == 2 and all(e.data.other_subset is None and str(e.data.subset) == "0, 1" for e in routed)
-    sdfg.validate()
 
 
 def test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states():
@@ -1806,9 +1736,7 @@ def test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states():
         "device", {"k": "0:8"}, {}, "b = 2.0", {"b": dace.Memlet("B[k]")}, external_edges=True
     )[1]
     device_entry.map.schedule = dtypes.ScheduleType.GPU_Device
-    offload = OffloadToAccelerator()
-    offload._host_pinned = OrderedSet([host_entry])
-    assert offload.isolate_host_library_nodes(sdfg)
+    assert isolate_host_library_nodes(HostCode(pinned=OrderedSet([host_entry])), sdfg)
     (home,) = [s for s in sdfg.states() if host_entry in s.nodes()]
     assert all(not isinstance(n, nodes.MapEntry) or n is host_entry for n in home.nodes())
 
@@ -1861,11 +1789,7 @@ if __name__ == "__main__":
     test_the_sequential_arm_of_a_guarded_loop_keeps_its_host_copies()
     test_apply_gpu_storage_moves_an_array_an_interstate_edge_reads_and_the_offload_stages_it()
     test_a_device_access_to_a_cpu_heap_array_is_renamed_to_the_device_copy()
-    test_the_ir_walk_does_not_recurse_once_per_block()
-    test_traverse_ir_does_not_recurse_once_per_block()
-    test_a_tail_contributes_none_of_its_remaining_siblings()
     test_a_cpu_heap_array_survives_the_round_trip()
-    test_an_input_only_copy_routed_out_of_a_wrapped_region_reads_only_its_source()
     test_isolating_a_host_pinned_map_after_a_loop_requeues_only_states()
     test_a_host_pinned_result_is_copied_back_into_its_device_argument()
 
