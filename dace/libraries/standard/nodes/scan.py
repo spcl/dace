@@ -1897,6 +1897,23 @@ class ExpandCUDA(ExpandTransformation):
             )
             prototype = f"DACE_EXPORTED gpuError_t {wrapper}({params});"
             args = f"{scan_input}, __sc_out, {op_cub}{extra}, __sc_n, __sc_stream"
+            # A floating-point min or max that starts with a NaN keeps it. An identity cannot be one
+            nan_start = None
+            if node.op in (ScanOp.MIN, ScanOp.MAX) and (_has_init(node, chain) or not node.exclusive):
+                if not _has_init(node, chain):
+                    nan_start = "__sc_in, false"  # unseeded, so it does not widen
+                elif node.exclusive:
+                    nan_start = "&__sc_seed, true"
+                elif on_device:
+                    nan_start = "__sc_init, false"
+                else:
+                    nan_start = "&__sc_init, true"
+            run = f"    return ::gpucub::DeviceScan::{call}(_sc_scratch, _sc_needed, {args});\n"
+            if nan_start is not None:
+                run = (
+                    f"    return ::dace::cuda_scan::keep_nan_start({nan_start}, __sc_n, 1L, 0L, __sc_out, __sc_stream,"
+                    f" [&] {{\n    {run}    }});\n"
+                )
             sdfg.append_global_code(prototype + "\n")
             sdfg.append_global_code(
                 f"{prototype}\n"
@@ -1912,7 +1929,7 @@ class ExpandCUDA(ExpandTransformation):
                 # that was silently never scanned.
                 f"    if (_sc_scratch == nullptr) return _sc_status != gpuSuccess ? _sc_status : "
                 f"gpuErrorMemoryAllocation;\n"
-                f"    return ::gpucub::DeviceScan::{call}(_sc_scratch, _sc_needed, {args});\n"
+                f"{run}"
                 f"}}\n",
                 "cuda",
             )

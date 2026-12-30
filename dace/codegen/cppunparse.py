@@ -71,6 +71,7 @@
 ### END OF astunparse LICENSES
 
 import ast
+import contextvars
 import inspect
 import operator
 import re
@@ -274,6 +275,10 @@ class LocalScheme:
 
     def clear_scope(self, from_indentation):
         raise NotImplementedError("Abstract class")
+
+
+#: Set while a Python tasklet of a GPU kernel prints.
+KERNEL_TASKLET = contextvars.ContextVar("kernel_tasklet", default=False)
 
 
 class CPPLocals(LocalScheme):
@@ -1901,6 +1906,10 @@ class CPPUnparser:
 
         if isinstance(t.func, ast.Name) and t.func.id in self.modulo_calls:
             self.write(self.modulo_calls[t.func.id])
+        elif KERNEL_TASKLET.get() and isinstance(t.func, ast.Name) and t.func.id in ("min", "max"):
+            # CUDA and HIP declare ``float max(float, float)``, which drops a NaN that the host keeps, and a plain call
+            # picks it over the runtime's template. An empty argument list admits templates only.
+            self.write(f"{t.func.id}<>")
         else:
             self.dispatch(t.func)
         self.write("(")
