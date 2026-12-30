@@ -24,6 +24,7 @@ from dace.libraries.standard.helper import (
     map_ranges,
 )
 from dace.libraries.standard.nodes.reduce import Reduce
+from dace.libraries.standard.pure_components import element
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
 from dace.utils import prod
