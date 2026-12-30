@@ -177,8 +177,12 @@ def _type_from_hint(hint: Any, value: Any) -> Any | None:
         if value is None and _element_types(types[0]) is not None:
             return data.Scalar(dtypes.pyobject())
         if _element_types(types[0]) is None:
-            is_object = not _is_empty(value) and _scalar_type(types[0]) is not None
-            return data.Scalar(dtypes.pyobject()) if is_object else None
+            scalar_type = _scalar_type(types[0])
+            if scalar_type is None or _is_empty(value):
+                return None
+            if scalar_type == dtypes.string:
+                return data.Scalar(dtypes.pyobject())
+            return create_datadescriptor(None) if value is None else None  # None is a compile-time value
         hint = types[0]
     elements = _element_types(hint)
     if elements is None or _is_empty(value):

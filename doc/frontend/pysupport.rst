@@ -89,8 +89,9 @@ DaCe does not support sequences with mixed types. If the elements of an argument
 (``list[int]``, ``tuple[float, ...]``, ``dace.float64[N]``), the argument becomes an array of this type without any
 check, so that the behavior is undefined if the elements do not match. All other sequences are Python objects, which
 only callbacks can use: those with elements that are not numbers, and tuples of numbers with one type. The same applies
-to arguments with a union as their type hint (``int | str``, ``list[int | float]``, ``int | None``), except for optional
-arrays. Better support for mixed types is left to a later pull request.
+to arguments with a union as their type hint (``int | str``, ``list[int | float]``). Optional numbers and arrays
+(``int | None``) have the type of the number or array, and an argument that is None is a compile-time value. Better
+support for mixed types is left to a later pull request.
 
 6 Expressions
 -------------

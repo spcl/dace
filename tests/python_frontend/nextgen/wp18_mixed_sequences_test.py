@@ -115,7 +115,7 @@ def test_modified_list_with_hint():
         (List[Union[int, float]], ([1, 2.5], [1, 2])),  # noqa: UP006, UP007
         (list[int | str], ([1, "a"],)),
         (list[int] | str, ([1, 2], "a")),
-        (Optional[int], (3, None)),  # noqa: UP045
+        (Optional[str], ("a", None)),  # noqa: UP045
         (Optional[list[float]], (None,)),  # noqa: UP045
     ],
 )
@@ -128,6 +128,90 @@ def test_union_is_object(hint, values):
         descriptor, _ = descriptor_of(program, value)
         assert isinstance(descriptor, data.Scalar) and isinstance(descriptor.dtype, dace.pyobject)
         assert program(value) == describe(value)
+
+
+def none_test(A, value):
+    if value is None:
+        return A + 1
+    return A + value
+
+
+def none_test_with_name(A, value):
+    is_given = value is not None
+    if is_given:
+        return A * value
+    return A
+
+
+def replaced_none(A, value=None):
+    if value is None:
+        value = 3
+    return A * value
+
+
+@pytest.mark.parametrize("function", [none_test, none_test_with_name, replaced_none])
+@pytest.mark.parametrize(
+    "hint",
+    [
+        Optional[float],  # noqa: UP045
+        Optional[int],  # noqa: UP045
+        Optional[dace.float64],  # noqa: UP045
+        float | None,
+        Union[float, None],  # noqa: UP007
+        dace.float32 | None,
+    ],
+)
+def test_optional_number(function, hint):
+    function.__annotations__ = {"value": hint}
+    program = dace.program(function)
+    given = [(2,), (None,), (3,), (None,)]
+    for arguments in given + [()] * (function is replaced_none):
+        A = np.arange(3.0)
+        np.testing.assert_array_equal(program(A, *arguments), function(A, *arguments))
+        assert not program.to_sdfg(A, *arguments, simplify=False).callback_sources
+
+
+def local_hint(A):
+    y: Optional[float] = A[0] * 2  # noqa: UP045
+    return A + y
+
+
+def local_none(A):
+    y: float | None = None
+    if y is None:
+        return A + 1
+    return A
+
+
+def local_none_replaced(A):
+    y: Optional[dace.float64] = None  # noqa: UP045
+    y = A[1]
+    return A + y
+
+
+def local_array(A):
+    y: dace.float64[3] | None = A * 2
+    return A + y
+
+
+def local_union(A):
+    y: int | str = 3
+    return A + y
+
+
+def local_declaration(A):
+    y: dace.float64 | None = 1
+    return A + y / 4
+
+
+@pytest.mark.parametrize(
+    "function", [local_hint, local_none, local_none_replaced, local_array, local_union, local_declaration]
+)
+def test_optional_local(function):
+    A = np.arange(3.0) + 1
+    program = dace.program(function)
+    np.testing.assert_array_equal(program(A), function(A))
+    assert not program.to_sdfg(A, simplify=False).callback_sources
 
 
 @pytest.mark.parametrize("value", [["a", 1], (1, None), [None], ["a", "b"], [[1], [2, 3]], [(1,), (2,)], [{}, 1], (1, 2)])

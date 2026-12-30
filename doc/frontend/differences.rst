@@ -179,6 +179,16 @@ What still differs from Python
 - Functions that a program calls can assign new numbers to attributes and global variables, but if they replace an array or
   another object that the program uses afterwards, there is an error (see :ref:`rebound-values`).
 - Integers have a fixed size, so that large values overflow as they do in NumPy.
+- An operation on an element of an integer array and a constant that does not fit into its type raises an
+  ``OverflowError``, as in NumPy: ``a[0] + 200`` if ``a`` has the type ``int8``. In contrast to NumPy, the assignment
+  ``a[0] = 200`` wraps around, and an argument that is a NumPy scalar can behave like a Python number.
+- Parallel sums of floating-point numbers can differ from the Python loop in the last bits, because the threads add the
+  numbers in another order. Updates with ``-=`` and ``/=`` in parallel maps are reductions as well.
+- ``argmin`` and ``argmax`` return ``int64``, as in NumPy. If you call the SDFG of such a program with an array for the
+  result, the array must have this type: DaCe does not convert it, and writes beyond the end of a smaller type.
+- Slices of ``a.flat`` are copies, as in NumPy: assigning to elements of ``b = a.flat[1:3]`` does not change ``a``.
+- A tuple of numbers with different types becomes an array if it is an argument without a type hint (``(1, 2.5)``), but
+  ``(1, 2)`` is a Python object. A later pull request on mixed types will unify this.
 - The type of ``a ** b`` cannot depend on the value of ``b``. The power of two integers is a floating-point number, unless
   the frontend can prove that ``b`` is not negative: a literal, a value with an unsigned type, the variable of a loop with
   a known range, a symbol with this assumption, or a value after ``assert b >= 0``. In Python, ``2 ** b`` is an integer for
