@@ -30,7 +30,7 @@ from dace.frontend.python import astutils
 from dace.frontend.python.memlet_parser import MemletExpr
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indexed_subset, resolve_access
-from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, overlap, runtime_checks
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, overlap, runtime_checks, slice_bounds
 from dace.frontend.python.nextgen.lowering.mechanisms.conflict import WCR_OPERATORS
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import CHUNK, IndexPlan, build_plan, reverse_normalized
@@ -142,6 +142,7 @@ def analyze(node: ast.Subscript, base: DataAccess, state: LoweringState) -> Adva
             "advanced-indexing",
         )
 
+    slice_bounds.check_slices(expr, node, base.descriptor, state)
     ndrange = expr.subset.ndrange()
     # One map parameter for each dimension with more than one element. Those of index arrays are replaced below.
     iteration = [symbolic.symbol(f"__i{i}") if start != end else 0 for i, (start, end, _) in enumerate(ndrange)]
@@ -309,6 +310,7 @@ def emit_masked_write(
         target, or if the value is an array and the statement is in a map.
     """
     mask_container = resolve_single_boolean_mask(node, expr, container, state.context, state.inference)
+    slice_bounds.check_slices(expr, node, descriptor, state)
     target_shape = list(expr.subset.size())
     region = DataAccess(container, expr.subset, descriptor)
     mask = DataAccess.whole(mask_container, state.context.containers[mask_container])
@@ -489,6 +491,7 @@ def emit_boolean_gather(
     :param state: The active lowering state.
     :return: An access to the new container.
     """
+    slice_bounds.check_slices(expr, node, base.descriptor, state)
     dtype, region = base.descriptor.dtype, expr.subset
     base = DataAccess(base.container, region, base.descriptor)
 

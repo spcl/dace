@@ -13,20 +13,27 @@ int_factorial_overflow                               wrong        none
 
 # probes_numpy
 
+out_of_bounds_slice_clamps                           rejected     none  # documented difference (ruling 23): slices that are always outside of the array are errors
+
 # probes_callbacks
 
 # probes_reviewers
-runtime_slice_bounds_clamp                           wrong        none  # documented difference (ruling 21): run-time bounds of slices are not clamped
+runtime_slice_bounds_clamp                           rejected     none  # documented difference (ruling 23): slices that are not in the array raise an IndexError instead of ending with it
 
 # probes_findings
 non_frontend_f6_exception_in_map                     flaky        none  # documented difference: other threads complete their iterations; found since the harness compares arguments after exceptions
-lowering_core_f4_slice_clamp                         wrong        none  # documented difference (ruling 21): run-time bounds of slices are not clamped
+lowering_core_f4_slice_clamp                         rejected     none  # documented difference (ruling 23): slices that are not in the array raise an IndexError instead of ending with it
 semantics_f8_callback_return_hint                    rejected     none  # documented difference: a callback's return hint is checked
 
 # probes_split_python
 
 # probes_split_numpy
 
+out_of_bounds_slice_clamps__0                        rejected     none  # documented difference (ruling 23): slices that are always outside of the array are errors
+out_of_bounds_slice_clamps__1                        rejected     none  # documented difference (ruling 23): slices that are always outside of the array are errors
+out_of_bounds_slice_clamps__2                        rejected     none  # documented difference (ruling 23): slices that are always outside of the array are errors
+
 # probes_split_callbacks
 
 # probes_integration
+blocks_with_incomplete_last_block                    rejected     none  # documented difference (ruling 23): slices that are not in the array raise an IndexError instead of ending with it

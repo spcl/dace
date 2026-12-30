@@ -57,6 +57,7 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
         reason = f'"frontend.force_callbacks" contains "{state.context.describe_expression(call.func)}"'
         fallback.fallback_to_callback(statement, state, reason, category="forced-callback")
         return
+    creation.check_sizes(call, qualname, state)
     if calls.is_sdfg_convertible(callee):
         calls.lower_nested_call(target, call, callee, statement, state)
         return

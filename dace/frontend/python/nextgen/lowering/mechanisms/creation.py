@@ -36,6 +36,32 @@ CREATION_CALLS = frozenset(
 )
 
 
+#: The positions and names of arguments that are sizes or counts, by qualified name
+_SIZE_ARGUMENTS = {
+    **{f"numpy.{name}": ({0}, {"shape"}) for name in ("zeros", "ones", "empty", "full", "ndarray")},
+    "dace.ndarray": ({0}, {"shape"}),
+    "numpy.eye": ({0, 1}, {"N", "M"}),
+    "numpy.identity": ({0}, {"n"}),
+    "numpy.reshape": ({1}, {"shape", "newshape"}),
+    "numpy.repeat": ({1}, {"repeats"}),
+    "numpy.tile": ({1}, {"reps"}),
+}
+
+
+def check_sizes(call: ast.Call, qualname: str, state: LoweringState) -> None:
+    """
+    Checks that the sizes in the arguments of a call are not floating-point numbers.
+
+    :raises DaceUsageError: If one is.
+    """
+    positions, names = _SIZE_ARGUMENTS.get(qualname, ((), ()))
+    arguments = [each for position, each in enumerate(call.args) if position in positions]
+    arguments += [each.value for each in call.keywords if each.arg in names]
+    purpose = "a number of repetitions" if qualname in ("numpy.repeat", "numpy.tile") else "the size of an array"
+    for argument in arguments:
+        state.inference.require_integer(argument, purpose)
+
+
 def lower_creation(
     qualname: str, target: DataAccess, call: ast.Call, statement: ast.stmt, state: LoweringState
 ) -> None:

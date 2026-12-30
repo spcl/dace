@@ -136,7 +136,8 @@ performance warning reports the number of such indices in a program. There are t
   negative. Indices that are always negative, such as ``A[-1]``, still count from the end
 
 This also applies to indices in the Python code of explicit tasklets, which count from the end of the memlet, but not to
-tasklets in other languages. As opposed to Python, an index outside of the array does not raise an ``IndexError``.
+tasklets in other languages. As opposed to Python, an index outside of the array does not raise an ``IndexError``,
+but a slice outside of the array does (see :ref:`frontend-differences`).
 
 6.4 Await expression
 ^^^^^^^^^^^^^^^^^^^^

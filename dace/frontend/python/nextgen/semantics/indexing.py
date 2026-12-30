@@ -20,6 +20,7 @@ from typing import Any
 
 from dace.config import Config
 from dace.frontend.python import astutils
+from dace.frontend.python.common import DaceUsageError
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 
 
@@ -197,6 +198,22 @@ def array_index_slots(slice_node: ast.expr, describe: Callable[[ast.expr], Any |
     return described
 
 
+def slice_error(text: str, bound: Any, size: Any, node: ast.AST) -> DaceUsageError:
+    """
+    Creates the error for a slice that is always out of range.
+
+    :param text: The source code of the subscript or slice.
+    :param bound: The bound that is not in the dimension.
+    :param size: The size of the dimension.
+    """
+    return DaceUsageError(
+        None,
+        node,
+        f'The slice "{text.strip()}" is out of range: the bound {bound} is not in a dimension of size {size}. DaCe does '
+        "not shorten slices as Python does.",
+    )
+
+
 def reverse_normalized(
     node: ast.Subscript,
     shape: Sequence[Any],
@@ -255,6 +272,7 @@ def _forward_slice(
     are always after its end.
 
     :raises UnsupportedFeatureError: If the slice has no elements.
+    :raises DaceUsageError: If the slice is always out of range.
     """
     stride = -step
     lower, upper = (None if bound is None else constant_of(bound) for bound in (element.lower, element.upper))
@@ -269,8 +287,11 @@ def _forward_slice(
         start = length - 1 if lower is None else lower
         stop = -1 if upper is None else upper
         if length is not None:
-            start = start + length if start < 0 else min(start, length - 1)
-            stop = max(upper + length, -1) if upper is not None and upper < 0 else stop
+            for bound in (lower, upper):
+                if bound is not None and not -length <= bound <= length:
+                    raise slice_error(ast.unparse(element), bound, length, element)
+            start = start + length if start < 0 else start - (start == length)
+            stop = upper + length if upper is not None and upper < 0 else stop
         if start <= stop:
             raise UnsupportedFeatureError(
                 f'The slice "{astutils.unparse(element).strip()}" has no elements', node=element, category="empty-slice"

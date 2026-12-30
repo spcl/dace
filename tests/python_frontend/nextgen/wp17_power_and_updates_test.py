@@ -171,7 +171,8 @@ def test_power_in_place():
         A **= n
         A[1:] **= 2
 
-    _compare(program, np.arange(4), 3)
+    _compare(program, np.arange(4), np.uint32(3))
+    _compare(program, np.arange(4.0), 3)
 
 
 if __name__ == "__main__":

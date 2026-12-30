@@ -22,7 +22,7 @@ import sympy
 
 from dace import data, dtypes, symbolic
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError, InvalidOperandTypes
+from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, InvalidOperandTypes
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import CallerVisibleError, UnsupportedFeatureError
@@ -37,6 +37,7 @@ from dace.frontend.python.nextgen.lowering.access import (
 )
 from dace.frontend.python.nextgen.lowering.mechanisms import (
     advanced_indexing,
+    branch_facts,
     conflict,
     elementwise,
     numpy_scalars,
@@ -67,6 +68,8 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     _lower_assign(statement, state)
     if isinstance(target, ast.Name):
         numpy_scalars.record_assignment(target.id, is_numpy, state)
+        if _is_foldable(target.id, state):
+            branch_facts.record_sign(target.id, statement.value, state)
 
 
 def _lower_assign(statement: ast.Assign, state: LoweringState) -> None:
@@ -481,12 +484,19 @@ def _lower_name_assign(
         statement.value = value
         # Record compile-time values for use in shapes and subsets (``C[k]`` after ``k = i * N + j``). This is only
         # correct for temporaries and names in ``foldable_scalar_names``, which are assigned once.
-        facts = state.context.name_facts
-        is_temporary = target.id.startswith(("__anf", "__unpack")) and target.id not in facts.reassigned
-        is_foldable = is_temporary or target.id in facts.foldable
-        compile_time_value = _compile_time_scalar_value(inferred) if is_foldable else None
+        compile_time_value = _compile_time_scalar_value(inferred) if _is_foldable(target.id, state) else None
+        if target_access.descriptor.dtype in dtypes.INTEGER_TYPES:
+            if state.inference.dtype_of(inferred) not in dtypes.INTEGER_TYPES:
+                compile_time_value = None  # The declared type of the target converts the value
         state.context.record_value(target_access.container, compile_time_value)
         dispatch.lower_computation(target_access, value, statement, state)
+
+
+def _is_foldable(name: str, state: LoweringState) -> bool:
+    """Whether a name is a temporary that is assigned once, or in ``foldable_scalar_names``."""
+    facts = state.context.name_facts
+    is_temporary = name.startswith(("__anf", "__unpack")) and name not in facts.reassigned
+    return is_temporary or name in facts.foldable
 
 
 def _compile_time_scalar_value(inferred: Inferred) -> Any | None:
@@ -637,6 +647,10 @@ def _reject_unbound_target(target: ast.expr, statement: ast.stmt, state: Lowerin
 def _lower_subscript_assign(
     target: ast.Subscript, value: ast.expr, statement: ast.Assign, state: LoweringState
 ) -> None:
+    if isinstance(getattr(statement, "augmented_op", None), ast.Pow):
+        base = resolve_access(target.value, state)
+        if base is not None:
+            _check_power_of_update(base.descriptor, statement, state)
     if _lower_advanced_index_write(target, value, statement, state):
         return
     # ``resolve_access`` treats a scalar container in an index as a symbol, so check for indirection first
@@ -1040,6 +1054,7 @@ def prepare_name_target(
     # A declared type takes precedence over the types of assigned values: ``total: float32 = 0`` is not an integer
     if binding is not None and binding.kind == "container" and binding.declared:
         declared = state.context.containers[binding.container]
+        _check_power_of_update(declared, statement, state)
         if _writable_as(declared, result_descriptor) and not _is_scalar_for_array(declared, inferred, statement):
             if _can_overwrite(target.id, statement, state):
                 return DataAccess.whole(binding.container, declared)
@@ -1100,6 +1115,7 @@ def _check_type_of_update(existing: data.Data, inferred: Inferred, statement: as
 
     :raises InvalidOperandTypes: If it cannot, for example in ``indices += 0.5``.
     """
+    _check_power_of_update(existing, statement, state)
     if inferred.descriptor is None or not isinstance(inferred.descriptor.dtype, dtypes.typeclass):
         return
     result, target = inferred.descriptor.dtype, existing.dtype
@@ -1107,13 +1123,34 @@ def _check_type_of_update(existing: data.Data, inferred: Inferred, statement: as
         return  # NumPy checks the type when the callback runs
     if not all(issubclass(each.type, numpy.generic) for each in (result, target)):
         return
-    if target in dtypes.INTEGER_TYPES and state.inference.is_integer_power(statement.value):
-        return  # Has a floating-point type if the sign of the exponent is not known, but the array keeps its type
     if not numpy.can_cast(result.type, target.type, casting="same_kind"):
         raise InvalidOperandTypes(
             f'Cannot store the result of "{astutils.unparse(statement.value)}" ({result}) in an array of type {target}. '
             "Use an array of another type, or convert the result."
         )
+
+
+def _check_power_of_update(existing: data.Data, statement: ast.Assign, state: LoweringState) -> None:
+    """
+    Checks that a container of integers can store the result of ``a **= b``, which is a floating-point number if the sign
+    of ``b`` is not known.
+
+    :raises DaceUsageError: If it cannot.
+    """
+    value = statement.value
+    if not isinstance(getattr(statement, "augmented_op", None), ast.Pow) or existing.dtype not in dtypes.INTEGER_TYPES:
+        return
+    if not state.inference.is_integer_power(value) or state.inference.has_nonnegative_exponent(value):
+        return
+    target, exponent = (state.context.describe_expression(each) for each in (value.left, value.right))
+    dtype = existing.dtype.to_string()
+    raise DaceUsageError(
+        None,
+        statement,
+        f'Cannot store "{target} ** {exponent}" as {dtype}: it is a floating-point number, as "{exponent}" may be '
+        "negative.\nDeclare the exponent as nonnegative (assumption of a symbol, unsigned type, or assertion), use a "
+        f"floating-point type, or convert the result (dace.{dtype}(...), or .astype(dace.{dtype}) for arrays).",
+    )
 
 
 def _is_scalar_for_array(existing: data.Data, inferred: Inferred, statement: ast.Assign) -> bool:

@@ -30,7 +30,7 @@ OPERANDS = {
 }
 OPERATORS = ("+", "-", "*", "/", "//", "%", "**", "<", "<=", "==", "!=", "&", "|", "^", "<<", ">>")
 #: Integers whose sign the frontend does not know, as opposed to the size of an array
-UNKNOWN_SIGN = ("k", "np.int32(5)")
+UNKNOWN_SIGN = ("k",)
 VALUES = {"N": np.int64(4), "k": np.int64(3), "x": np.float32(0.5), "z": np.complex128(1 - 1j)}
 
 

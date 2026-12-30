@@ -264,6 +264,8 @@ def _lower_range_loop(statement: ast.For, state: LoweringState) -> None:
         astutils.unparse(resolve_symbol_names(_fold_symbolic_temporaries(argument, state), state))
         for argument in statement.iter.args
     )
+    for argument in statement.iter.args:
+        state.inference.require_integer(argument, "a bound of a range")
     is_forward = _is_forward(step, state)
     comparator = ">" if is_forward is False else "<"
     if is_forward is None:
@@ -333,6 +335,8 @@ def _iteration_bounds(
         symbolic.replace_symbols(symbolic.pystr_to_symbolic(each), state.context.symbols)
         for each in (first, last, step)
     )
+    if (last - first).is_Integer and step.is_Integer and step != 0:  # The last iteration may be before the bound
+        last = first + max(int(last - first) // int(step), 0) * step
     if step.is_negative:
         first, last = last, first
     low, high = (
@@ -434,6 +438,7 @@ def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScope
     """
     if node is None:
         return default
+    state.inference.require_integer(node, "a bound of a dace.map")
     # Sizes such as ``A.shape[0]`` are compile-time values, but would be lowered as reads of ``A``
     node = static_values.fold_descriptor_properties(node, state)
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):

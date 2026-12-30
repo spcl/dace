@@ -17,7 +17,7 @@ from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.memlet_parser import wrap_scalar_index
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
-from dace.frontend.python.nextgen.lowering.mechanisms import branch_facts
+from dace.frontend.python.nextgen.lowering.mechanisms import branch_facts, slice_bounds
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.indexing import (
     SOURCE,
@@ -129,7 +129,7 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
             base_descriptor = member.descriptor
         else:
             return None
-        node = promote_index_reads(node, state, ndim=len(base_descriptor.shape))
+        node = source = promote_index_reads(node, state, ndim=len(base_descriptor.shape))
         inference = state.inference
         node, reversed_axes = reverse_normalized(
             node, base_descriptor.shape, inference.constant_int, inference.is_nonnegative
@@ -143,7 +143,7 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
                 node,
                 "data-dependent-subscript",
             )
-        expr = state.inference.accesses.parse_access(node)
+        expr = inference.accesses.parse_access(node)
         subset = expr.subset
         if expr.arrdims:
             raise state.context.unsupported(
@@ -157,6 +157,7 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
                 node,
                 "data-dependent-subscript",
             )
+        slice_bounds.check_slices(expr, source, base_descriptor, state)
         _reject_out_of_range(node, subset, base_descriptor)
         plan = build_plan(node.slice, len(subset.ranges))
         access = DataAccess(
@@ -170,6 +171,39 @@ def resolve_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
         )
         return translate(access, state)
     return None
+
+
+def _check_types_of_indices(node: ast.Subscript, state: LoweringState) -> None:
+    """
+    Checks that indices and bounds of slices are not floating-point numbers.
+
+    :raises DaceUsageError: If one is.
+    """
+    base = resolve_access(node.value, state)
+    if base is None or isinstance(base.descriptor.dtype, dtypes.pyobject):  # For example, a dictionary
+        return
+    for element in index_slots(node.slice):
+        if not isinstance(element, ast.Slice):
+            state.inference.require_integer(element, "an index")
+            continue
+        for bound in (element.lower, element.upper, element.step):
+            if bound is not None:
+                state.inference.require_integer(bound, "a bound of a slice")
+
+
+def _with_integer_powers(index: ast.expr, state: LoweringState) -> ast.expr:
+    """Copies an index for generated code, which computes other powers than ``ipow`` in double precision."""
+
+    class Powers(ast.NodeTransformer):
+        def visit_BinOp(self, node: ast.BinOp) -> ast.expr:
+            is_integer = state.inference.is_integer_power(node) and not isinstance(node.right, ast.Constant)
+            self.generic_visit(node)
+            if not is_integer:
+                return node
+            call = ast.Call(func=ast.Name(id="ipow", ctx=ast.Load()), args=[node.left, node.right], keywords=[])
+            return ast.copy_location(call, node)
+
+    return ast.fix_missing_locations(Powers().visit(astutils.copy_tree(index)))
 
 
 def translate(access: DataAccess, state: LoweringState) -> DataAccess:
@@ -323,6 +357,7 @@ def promote_index_reads(
     :param ndim: The number of dimensions of the container, if it is known.
     :raises UnsupportedFeatureError: If a value that has to become a symbol is not a single integer.
     """
+    _check_types_of_indices(node, state)
     elements = index_slots(node.slice)
     ranged = force_elements or keeps_range(node, state, ndim)
     sources: list[ast.expr] = []
@@ -411,6 +446,7 @@ def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
     symbol_name = state.context.fresh_name(f"__idx_{access.container.lstrip('_').replace('.', '_')}_")
     # Containers with this size cannot be returned. The description is part of the error message
     state.context.deferred_symbols[symbol_name] = f'the value of "{astutils.unparse(read)}"'
+    state.context.expression_sources[symbol_name] = read
     state.emitter.define_symbol(symbol_name, expression, dtype)
     state.record_index_symbol(expression, symbol_name, (access.container,))
     if expression == access.container:
@@ -792,7 +828,8 @@ def substitute_data_operands(
                 )
                 seen[base_key] = connector
             connector = seen[base_key]
-            index_node = self.visit(astutils.copy_tree(node.slice))
+            _check_types_of_indices(node, state)
+            index_node = self.visit(_with_integer_powers(node.slice, state))
             index_node = wrap_negative_indices(node.slice, index_node, base_access.subset.size(), state)
             # The source code of an index tuple contains parentheses, and ``base[(i, 1:3)]`` is not valid in Python
             replacement = ast.Subscript(value=ast.Name(id=connector, ctx=ast.Load()), slice=index_node, ctx=ast.Load())
@@ -864,7 +901,8 @@ def lower_indirect_write(
         index_names[astutils.unparse(read)] = connector
 
     write_subset = _indirect_write_subset(target, reads, base_access, state)
-    substituted_index = substitute_index_reads(target.slice, index_names)
+    _check_types_of_indices(target, state)
+    substituted_index = substitute_index_reads(_with_integer_powers(target.slice, state), index_names)
     substituted_index = wrap_negative_indices(target.slice, substituted_index, base_access.descriptor.shape, state)
     substituted_index = _squeeze_index_to_memlet(substituted_index, write_subset)
     index_code = astutils.unparse(

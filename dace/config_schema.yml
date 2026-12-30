@@ -865,6 +865,20 @@ required:
                     only indices that are always negative count from the end.
                     Only applies to the new Python frontend.
 
+            runtime_slice_checks:
+                type: bool
+                title: Runtime checks of slice bounds
+                default: true
+                description: >
+                    If enabled, a program raises an ``IndexError`` before it uses
+                    a slice whose bounds are outside of the array. Only bounds
+                    that may be out of range according to the surrounding loops
+                    and maps, conditions, and assertions are checked, once for
+                    each evaluation of the slice. If disabled, such slices access
+                    memory outside of the array. Slices that are always out of
+                    range are errors in both cases. Only applies to the new
+                    Python frontend.
+
             verbose_errors:
                 type: bool
                 title: Show preprocessed AST on parsing errors
