@@ -616,19 +616,29 @@ def wide_index(index: sympy.Basic, wide: Callable[[str], bool]) -> bool:
     return True
 
 
+def prints_floating(index: sympy.Basic) -> bool:
+    """Whether ``index`` holds a power with a non-constant exponent that was not lowered to ``ipow``: it prints as
+    ``pow``, which is a ``double`` in C++."""
+    return any(not power.exp.is_Integer for power in index.atoms(sympy.Pow))
+
+
 def inline_offset(info: IndexAccess, indices: list[str | sympy.Basic]) -> str:
     """The flat offset the ``<array>_idx`` helper would return, written out: ``i * M + j``. The index leads each
-    product so the product computes in its 64-bit type; a narrow index is cast to ``int64_t`` first."""
+    product so the product computes in its 64-bit type; a narrow index is cast to ``int64_t`` first, and so is a
+    floating one, as the helper's parameter converted it."""
     terms: list[str] = []
     for position, stride in info.strides:
         index = symbolic.pystr_to_symbolic(indices[position])
         if index == 0:
             continue
         printed = sym2cpp(index)
+        floating = prints_floating(index)
+        if floating:
+            printed = f"(int64_t)({printed})"
         if stride == 1:
             terms.append(printed)
             continue
-        if not wide_index(index, info.wide):
+        if not floating and not wide_index(index, info.wide):
             printed = "(int64_t)" + (printed if index.is_Atom else f"({printed})")
         factors = sorted(sympy.Mul.make_args(stride), key=lambda f: (not f.is_Number, str(f)))
         terms.append(" * ".join([printed] + [sym2cpp(f) for f in factors if f != 1]))

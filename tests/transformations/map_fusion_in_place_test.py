@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``MapFusionVertical`` fuses an intermediate the first Map reads and writes other than point-wise (a row recurrence)
 in place, without privatizing it, when no other iteration of the first Map writes what the second reads."""
 
@@ -328,6 +329,30 @@ def test_pieces_that_tile_no_box_fuse_in_place():
     assert np.allclose(array, expected)
 
 
+@dace.program
+def scaled_by_the_old_sum(x: dace.float64[N], s: dace.float64[1], t: dace.float64[N]):
+    part = np.empty((N,), dtype=np.float64)
+    for i in dace.map[0:N]:
+        part[i] = x[i] * s[0]
+    for i in dace.map[0:N]:
+        t[i] = part[i]
+        with dace.tasklet:
+            v << part[i]
+            o >> s(1, lambda a, b: a + b)[0]
+            o = v
+
+
+# Reproducer (never remove): the reader of one element fused with the map that adds into it, and read partial sums
+# (review of MapFusionVertical)
+def test_a_reader_of_an_element_the_second_map_accumulates_stays_apart():
+    sdfg = scaled_by_the_old_sum.to_sdfg(simplify=True)
+    sdfg.apply_transformations_repeated(MapFusionVertical)
+    x, s, t = np.arange(SIZE, dtype=np.float64), np.ones(1), np.zeros(SIZE)
+    sdfg(x=x, s=s, t=t, N=SIZE)
+    np.testing.assert_array_equal(t, x)
+    assert s[0] == 1.0 + x.sum()
+
+
 if __name__ == "__main__":
     test_a_row_recurrence_and_its_reader_fuse_in_place()
     test_a_reader_of_elements_another_map_wrote_fuses_in_place()
@@ -340,3 +365,4 @@ if __name__ == "__main__":
     test_a_third_map_fuses_into_two_updates_fused_in_place()
     test_a_third_map_reading_another_iteration_stays_apart()
     test_pieces_that_tile_no_box_fuse_in_place()
+    test_a_reader_of_an_element_the_second_map_accumulates_stays_apart()

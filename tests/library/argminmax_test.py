@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 
 import dace
@@ -70,7 +71,37 @@ def test_argmax_skips_masked_elements_and_takes_the_last_tie():
     assert idx[0] == 1  # x[0] is the largest unmasked element
 
 
+# Reproducer (never remove): an array whose extreme is infinite found no element, and the index was out of range
+# (review of ArgMin / ArgMax)
+def test_argmin_finds_an_infinite_extreme():
+    for node_cls, value in ((ArgMin, np.inf), (ArgMax, -np.inf)):
+        x = np.full(3, value)
+        sdfg = _build_whole(node_cls, x.shape, dace.float64)
+        idx = np.zeros(1, dtype=np.int32)
+        sdfg(v=x, idx=idx)
+        assert idx[0] == 1
+
+
+# Reproducer (never remove): a mask that selects nothing gave the first or last subscript (review of ArgMin / ArgMax)
+def test_argmax_of_a_mask_that_selects_nothing_is_zero():
+    for back in (False, True):
+        sdfg = dace.SDFG(f"argmax_empty_mask_{int(back)}")
+        sdfg.add_array("v", [5], dace.float64)
+        sdfg.add_array("m", [5], dace.int32)
+        sdfg.add_array("idx", [1], dace.int32)
+        state = sdfg.add_state()
+        node = ArgMax("argmax", back=back, mask=True)
+        state.add_edge(state.add_read("v"), None, node, "_x", dace.Memlet("v[0:5]"))
+        state.add_edge(state.add_read("m"), None, node, "_mask", dace.Memlet("m[0:5]"))
+        state.add_edge(node, "_idx", state.add_write("idx"), None, dace.Memlet("idx[0]"))
+        idx = np.full(1, 7, dtype=np.int32)
+        sdfg(v=np.arange(5.0), m=np.zeros(5, dtype=np.int32), idx=idx)
+        assert idx[0] == 0
+
+
 if __name__ == "__main__":
     test_argmax_3d_whole_array_returns_subscript()
     test_argmin_2d_dim2()
     test_argmax_skips_masked_elements_and_takes_the_last_tie()
+    test_argmin_finds_an_infinite_extreme()
+    test_argmax_of_a_mask_that_selects_nothing_is_zero()
