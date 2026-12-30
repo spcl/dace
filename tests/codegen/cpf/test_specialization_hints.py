@@ -343,6 +343,31 @@ def test_a_reduction_map_names_its_operator_and_accumulator_not_independence():
     assert "independent" not in first.split(";")[0]
 
 
+# Reproducer (never remove): the outer map of a nest was called independent although its inner map's parameter lets
+# two iterations add into one element (review of AnnotateLoopKinds)
+def test_a_map_over_a_nest_that_adds_along_a_diagonal_is_a_reduction():
+    sdfg = dace.SDFG("diagonal_sum")
+    sdfg.add_array("a", [8, 8], dace.float64)
+    sdfg.add_array("out", [15], dace.float64)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("rows", {"i": "0:8"})
+    inner_entry, inner_exit = state.add_map("cols", {"j": "0:8"})
+    add = state.add_tasklet("add", {"v"}, {"o"}, "o = v")
+    state.add_memlet_path(
+        state.add_read("a"), outer_entry, inner_entry, add, dst_conn="v", memlet=dace.Memlet("a[i, j]")
+    )
+    state.add_memlet_path(
+        add,
+        inner_exit,
+        outer_exit,
+        state.add_write("out"),
+        src_conn="o",
+        memlet=dace.Memlet("out[i + j]", wcr="lambda x, y: x + y"),
+    )
+    sdfg.validate()
+    assert "+ into out" in parallel_hint(state, outer_entry, [])
+
+
 def test_a_witness_skips_a_nested_argument_that_is_the_callers_scratch():
     """TSVC ``s118`` after the CPU team is hoisted: the outer loop sits in a nested SDFG, and the accumulator ``s`` the
     loop privatized is the caller's transient, passed in as an argument. Every iteration writes ``s`` before it reads
@@ -1372,3 +1397,4 @@ if __name__ == "__main__":
     for guarded in (False, True):
         test_a_counter_is_a_proven_carry_never_unknown(guarded)
     test_the_none_rendering_has_no_loop_comment_and_the_same_code()
+    test_a_map_over_a_nest_that_adds_along_a_diagonal_is_a_reduction()

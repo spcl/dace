@@ -1611,6 +1611,7 @@ def map_reductions(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
     """``+ into s`` for every container the map accumulates into, through a WCR edge leaving its exit or a WCR write inside a nested SDFG in its scope, in name order; not where every write provably lands on a different element per iteration."""
     found: OrderedSet[str] = OrderedSet()
     params = list(entry.map.params)
+    moving = names_bound_inside(state, entry)
     # Marked non-atomic where the CPU axes split proved the scatter distinct per iteration of this map
     distinct = {e.data.data for e in state.out_edges(state.exit_node(entry)) if e.data.wcr_nonatomic}
     for edge in state.out_edges(state.exit_node(entry)):
@@ -1618,16 +1619,35 @@ def map_reductions(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
             continue
         leaves = state.memlet_tree(edge).leaves()
         subsets = [leaf.data.get_dst_subset(leaf, state) or leaf.data.subset for leaf in leaves]
-        if not all(distinct_per_iteration(subset, params) for subset in subsets):
+        if not all(distinct_per_iteration(subset, params, moving) for subset in subsets):
             found.add(reduction_text(edge.data.wcr, edge.data.data))
     for call in nested_outputs(state, entry):
         if (
             call.wcr is not None
             and call.container not in distinct
-            and not all(subset is not None and distinct_per_iteration(subset, params) for subset in call.subsets)
+            and not all(
+                subset is not None and distinct_per_iteration(subset, params, moving) for subset in call.subsets
+            )
         ):
             found.add(reduction_text(call.wcr, call.container))
     return sorted(found)
+
+
+def names_bound_inside(state: SDFGState, entry: nodes.MapEntry) -> list[str]:
+    """The names that change within one iteration of ``entry``: inner map parameters, and in nested SDFGs the loop
+    counters and interstate assignments too."""
+    names: OrderedSet[str] = OrderedSet()
+    for node in state.scope_subgraph(entry).nodes():
+        if isinstance(node, nodes.MapEntry) and node is not entry:
+            names.update(node.map.params)
+        elif isinstance(node, nodes.NestedSDFG):
+            for inner in node.sdfg.all_sdfgs_recursive():
+                names.update(name for edge in inner.all_interstate_edges() for name in edge.data.assignments)
+                names.update(r.loop_variable for r in inner.all_control_flow_regions() if isinstance(r, LoopRegion))
+            for child, _ in node.sdfg.all_nodes_recursive():
+                if isinstance(child, nodes.MapEntry):
+                    names.update(child.map.params)
+    return [name for name in names if name]
 
 
 class NestedOutput(NamedTuple):
