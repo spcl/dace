@@ -465,7 +465,7 @@ def cross_state_violations(sdfg: dace.SDFG) -> list[tuple[str, str, str, str]]:
     # The copy below is for a loop with no barrier behind it in its state; without one there is nothing to follow
     if all(
         any(is_team_barrier(n) for n in reached(state.exit_node(entry), state.successors))
-        for state in sdfg.all_states()
+        for state in sdfg.states()
         for entry in state.nodes()
         if is_worksharing(state, entry)
     ):

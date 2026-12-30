@@ -35,8 +35,10 @@ pytestmark = [pytest.mark.long, pytest.mark.llvm22]
 
 #: The size every extent gets for the numbers below, which are of the canonical form with 116 maps (e94b88fc79).
 SIZE = 8
-#: The share of the work inside parallel regions: may go up, never down.
-COVERAGE = 0.998
+#: The share of the work inside parallel regions: may go up, never down. Measured 2026-12-30: 46617 of 46716. The map over
+#: ``lmaxq**2 x dfftt_ngm`` is parallel as before, but its size is read from data now, so its 4096 iterations no longer
+#: count (50713 of 50811 before).
+COVERAGE = 0.9978
 #: How often a parallel region is entered: may go down, never up.
 REGION_ENTRIES = 262
 #: The sequential loops whose length comes from data, with the coverage and the region entries of one iteration, bound
