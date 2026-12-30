@@ -108,6 +108,29 @@ def test_a_scalar_gf2_state_lifts_to_a_state_scan():
     assert out[0] == c
 
 
+@dace.program
+def gf2_state_past_the_first_two(data: dace.uint8[N], out: dace.int64[1]):
+    c = 0x5A
+    for i in range(2, N):
+        if (c & 1) ^ (data[i] & 1):
+            c = (c >> 1) ^ 0x8408
+        else:
+            c = c >> 1
+    out[0] = c
+
+
+# Reproducer (never remove): a lifted state scan sized its states end - begin + 1, negative for crossed loop bounds
+# (lift_state_scan, B12 review)
+@pytest.mark.usefixtures("scan_on_every_team")
+def test_a_state_scan_over_crossed_bounds_keeps_the_seed():
+    sdfg = gf2_state_past_the_first_two.to_sdfg(simplify=True)
+    canonicalize(sdfg, target="cpu", validate=True)
+    assert any(isinstance(node, StateScan) for node, _ in sdfg.all_nodes_recursive())
+    out = np.zeros(1, dtype=np.int64)
+    sdfg(data=np.zeros(0, dtype=np.uint8), out=out, N=0)
+    assert out[0] == 0x5A
+
+
 # Reproducer: the scan's run seeded a scalar state with a tasklet that had no output, so no edge ordered or kept it.
 def test_a_scalar_state_scan_seeds_its_state_through_an_edge():
     sdfg = scalar_gf2_state.to_sdfg(simplify=True)
