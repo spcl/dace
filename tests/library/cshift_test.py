@@ -55,6 +55,19 @@ def test_dim_out_of_range_is_refused():
         cshift_sdfg((5,), 2, 1).validate()
 
 
+# Reproducer (never remove): a rotation in place read elements its own map had already overwritten
+# (ExpandCShiftPure, B12 review)
+def test_a_rotation_in_place_is_refused():
+    sdfg = dace.SDFG("cshift_in_place")
+    sdfg.add_array("v", [5], dace.float64)
+    state = sdfg.add_state()
+    node = CShift("cshift", shift=1)
+    state.add_edge(state.add_read("v"), None, node, "_x", dace.Memlet("v[0:5]"))
+    state.add_edge(node, "_out", state.add_write("v"), None, dace.Memlet("v[0:5]"))
+    with pytest.raises(ValueError, match="in place"):
+        sdfg.expand_library_nodes()
+
+
 if __name__ == "__main__":
     test_cshift_rotates_left(2)
     test_cshift_rotates_left(-1)
