@@ -10,6 +10,7 @@ from dace.libraries import blas
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
+from dace.transformation.passes import FoldConstantTables
 
 N = dace.symbol("N")
 
@@ -283,6 +284,14 @@ def test_host_tasklets_on_both_sides_of_device_work_stay_apart():
     sdfg.validate()
 
 
+# Reproducer (never remove): one literal written to an array of symbolic size crashed the folding (#2553)
+def test_an_array_of_symbolic_size_is_no_constant_table():
+    sdfg = dace.SDFG("symbolic_size")
+    sdfg.add_transient("table", [N], dace.float64)
+    add_host_copy(sdfg.add_state(), "3.0", "table[0]")
+    assert FoldConstantTables().apply_pass(sdfg, {}) is None
+
+
 if __name__ == "__main__":
     test_an_argument_named_as_a_twin_is_left_alone()
     test_a_return_keeps_a_length_one_result()
@@ -299,3 +308,4 @@ if __name__ == "__main__":
     test_a_tile_shared_by_the_blocks_in_two_nested_sdfgs_is_no_register()
     test_a_reference_to_what_a_kernel_writes_is_refused()
     test_host_tasklets_on_both_sides_of_device_work_stay_apart()
+    test_an_array_of_symbolic_size_is_no_constant_table()

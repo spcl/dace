@@ -12,7 +12,7 @@ from dace.sdfg.memlet_utils import memlet_to_map
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import isolate_nested_sdfg, nest_state_subgraph
-from dace.transformation.passes import FullMapFusion
+from dace.transformation.passes import FoldConstantTables, FullMapFusion
 from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 from dace.transformation.passes.offloading.locations import Locations, Wants
 from dace.transformation.passes.offloading.placement import Placement
@@ -84,6 +84,7 @@ class OffloadToAccelerator(ppl.Pass):
     def schedule_level(self, sdfg: SDFG, host_data: OrderedSet[str], callbacks: OrderedSet[str]) -> None:
         """Schedules the maps and library nodes of a host level ``GPU_Device`` unless they stay on the host, those below
         them ``Sequential``, then does the same in every nested SDFG at it. Host code that stays gets states of its own."""
+        FoldConstantTables().apply_pass(sdfg, {})
         accumulating_copies_to_code(sdfg)
         host_nodes = self.nodes_kept_on_host(sdfg, host_data, callbacks)
         for state in sdfg.states():
