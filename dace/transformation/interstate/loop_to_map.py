@@ -894,7 +894,7 @@ def smt_injective_verdict(key: SmtWriteKey, facts: Any = None) -> bool:
             r = smt_dependence.prove_injective_write(lo, *args, guard=symbolic.pystr_to_symbolic(guard), **kwargs)
         else:
             # Range writes need disjoint iteration intervals (chunked forms may not be affine ``a*i+b``).
-            r = smt_dependence.prove_disjoint_write_ranges(lo, hi, *args, **kwargs)
+            r = smt_dependence.prove_disjoint_access_boxes([(lo, hi)], [(lo, hi)], *args, **kwargs)
     except Exception:
         return False
     return r is True

@@ -463,56 +463,6 @@ def prove_injective_write(
     return prove_assuming(antecedent, w1 != w2, facts, [w1, w2, *bounds], rlimit)
 
 
-def prove_disjoint_write_ranges(
-    lo_expr: sp.Basic,
-    hi_expr: sp.Basic,
-    itervar: str,
-    start: Any,
-    end: Any,
-    step: Any = 1,
-    rlimit: int = DEFAULT_RLIMIT,
-    facts: Any = None,
-) -> bool | None:
-    """Prove that distinct iterations write to non-overlapping RANGES.
-
-    The range form of :func:`prove_injective_write`: an iteration writes the inclusive interval
-    ``[lo(i), hi(i)]`` rather than the single element ``write_expr(i)``, and the property that
-    makes the loop parallel is that two distinct iterations' intervals never intersect. Chunked
-    rewrites produce exactly this shape -- anti-dependence chunking writes
-    ``[i, Min(N - 2, i + 4095)]`` with ``step = 4096``, where the tail clamp defeats the affine
-    ``a*i+b`` matcher even though the chunks are plainly disjoint.
-
-    Two inclusive intervals intersect iff ``lo1 <= hi2 and lo2 <= hi1``; an empty interval
-    (``lo > hi``) makes that conjunction false, so an iteration that writes nothing is handled by
-    the same formula.
-
-    :param lo_expr: Lower bound of the written interval, in terms of ``itervar``.
-    :param hi_expr: Upper (inclusive) bound of the written interval, in terms of ``itervar``.
-    :returns: ``True`` if z3 proves disjointness; ``False``/``None`` otherwise.
-    """
-    sym_cache: dict[str, Any] = {}
-    arr_cache: dict[str, Any] = {}
-
-    i1 = iteration_copy(itervar, "1")
-    i2 = iteration_copy(itervar, "2")
-    sym_cache[itervar] = i1
-    lo1 = _sympy_to_z3(lo_expr, sym_cache, arr_cache)
-    hi1 = _sympy_to_z3(hi_expr, sym_cache, arr_cache)
-    sym_cache[itervar] = i2
-    lo2 = _sympy_to_z3(lo_expr, sym_cache, arr_cache)
-    hi2 = _sympy_to_z3(hi_expr, sym_cache, arr_cache)
-    if lo1 is None or hi1 is None or lo2 is None or hi2 is None:
-        return None
-
-    bounds = _iter_bounds(i1, start, end, step, widen=True) + _iter_bounds(i2, start, end, step, widen=True)
-    if not bounds:
-        return None
-
-    antecedent = z3.And(i1 != i2, *bounds)
-    consequent = z3.Not(z3.And(lo1 <= hi2, lo2 <= hi1))
-    return prove_assuming(antecedent, consequent, facts, [lo1, hi1, lo2, hi2, *bounds], rlimit)
-
-
 def prove_disjoint_access_boxes(
     box1: list[Any],
     box2: list[Any],
@@ -525,10 +475,9 @@ def prove_disjoint_access_boxes(
     """Prove that two MULTI-DIMENSIONAL range accesses never touch the same element on
     two different iterations.
 
-    The multi-dimensional generalization of :func:`prove_disjoint_write_ranges`, which compares one
-    interval expression against itself. Here each access is its own box -- a list of one inclusive
-    ``(lo, hi)`` interval per dimension, both in terms of ``itervar`` -- so the two can index the
-    iteration variable in DIFFERENT dimensions. That is the shape a mirrored triangular access has:
+    Each access is its own box -- a list of one inclusive ``(lo, hi)`` interval per dimension, both in
+    terms of ``itervar`` -- so the two can index the iteration variable in DIFFERENT dimensions. One write
+    against itself is the same box twice: chunks ``[i, Min(N - 2, i + 4095)]`` with ``step = 4096`` are apart. That is the shape a mirrored triangular access has:
     polybench covariance writes ``cov[i, i:M]`` and ``cov[i:M, i]`` and reads the first back, and
     those boxes intersect only on the diagonal of a single iteration. No dimension is disjoint on
     its own and neither box is a point, so the per-dimension and affine-certificate tests both
@@ -1219,7 +1168,7 @@ def conflicts_for_every(
 __all__ = [
     "find_conflict_witness",
     "prove_injective_write",
-    "prove_disjoint_write_ranges",
+    "prove_disjoint_access_boxes",
     "prove_read_ahead",
     "prove_no_write_after_read",
     "classify_read_write_pair",

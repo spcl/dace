@@ -28,7 +28,7 @@ from dace.transformation.dataflow.wcr_conversion import (
     read_only_outward,
 )
 from dace.transformation.passes.analysis.element_ranges import segment_owned_params
-from dace.transformation.passes.analysis.smt_dependence import prove_disjoint_write_ranges
+from dace.transformation.passes.analysis.smt_dependence import prove_disjoint_access_boxes
 
 
 def writes_meet(state: SDFGState, entry: nodes.MapEntry, name: str, params: set[str]) -> bool:
@@ -210,7 +210,7 @@ def injective_scatter_params(
                     continue
                 lo, hi = lo + offset, hi + offset
             p_begin, p_end, p_step = own_ranges[p]
-            if prove_disjoint_write_ranges(lo, hi, p, p_begin, p_end, p_step) is True:
+            if prove_disjoint_access_boxes([(lo, hi)], [(lo, hi)], p, p_begin, p_end, p_step) is True:
                 axes.add((p, dim, array, lo, hi))
         found = axes if found is None else found & axes
     if found:
