@@ -10,6 +10,7 @@ import sympy
 import dace
 from dace import symbolic
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SymbolResolver, exact_value
+from dace.sdfg.symbol_scopes import standalone_copy
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 
 ZERO = symbolic.pystr_to_symbolic("0")
@@ -122,6 +123,27 @@ def test_nested_sdfg_premise_provable_from_the_mapping_is_valid():
 def test_nested_sdfg_premise_unprovable_from_the_mapping_is_invalid():
     with pytest.raises(dace.sdfg.InvalidSDFGError, match="assumed_inner needs 0 < j. Declare it on the caller"):
         nested_with_positive_k("j").validate()
+
+
+def test_a_standalone_copy_keeps_the_facts_of_every_scope_around():
+    """``k`` is ``M`` of the SDFG in between, which is ``N`` of the program, and ``i`` is the parameter of a map."""
+    outer, middle, inner = (dace.SDFG(f"standalone_{name}") for name in ("outer", "middle", "inner"))
+    outer.add_symbol("N", dace.int64, predicates=frozenset({symbolic.Predicate.POSITIVE}))
+    middle.add_symbol("M", dace.int64)
+    for name in ("k", "i"):
+        inner.add_symbol(name, dace.int64)
+    inner.add_state(is_start_block=True)
+    state = middle.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("m", {"i": "0:M"})
+    node = state.add_nested_sdfg(inner, {}, {}, symbol_mapping={"k": "M", "i": "i"})
+    state.add_nedge(entry, node, dace.Memlet())
+    state.add_nedge(node, exit_node, dace.Memlet())
+    outer.add_state(is_start_block=True).add_nested_sdfg(middle, {}, {}, symbol_mapping={"M": "N"})
+    copied = standalone_copy(inner)
+    assert copied.parent_sdfg is None and copied.parent_nsdfg_node is None and copied.cfg_list[0] is copied
+    assert symbolic.ask(le("1", "k"), copied.facts()) is symbolic.Truth.TRUE
+    assert symbolic.ask(le("i + 1", "k"), copied.facts()) is symbolic.Truth.TRUE
+    assert not inner.symbol_repo.relations
 
 
 def test_unsigned_symbol_is_nonnegative():
@@ -809,3 +831,4 @@ if __name__ == "__main__":
         test_a_truncated_range_bound_is_no_fact(scope_kind, "N / 2", "N", ("N", "2 * i"))
         test_a_truncated_range_bound_is_no_fact(scope_kind, "-4", "N / 2", ("2 * i + 2", "N"))
     test_the_facts_at_a_node_do_not_copy_the_scopes_of_its_state()
+    test_a_standalone_copy_keeps_the_facts_of_every_scope_around()

@@ -109,7 +109,41 @@ def test_a_kernel_whose_levels_carry_a_value_keeps_its_loop():
     assert entry.map.params == ["i"] and "acc" in sdfg.arrays
 
 
+# Reproducer (never remove): the trial copy of the kernel body lost the facts around it, so the copy rows stayed a loop in
+# each thread (conv_2d on the GPU, 1.2.1 against b6e22440ae)
+def test_a_loop_that_is_parallel_by_the_facts_around_the_kernel_goes_to_the_threads():
+    """``A[k] = A[R]; A[N + R + k] = A[N + R - 1]`` for ``k < R``: no row is read and written only because ``N >= 1``,
+    which the program declares and the nested SDFG does not."""
+    nest = dace.SDFG("padding")
+    for name in ("i", "N", "R"):
+        nest.add_symbol(name, dace.int64)
+    nest.add_array("A", ["N + 2 * R", "N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    loop = LoopRegion("rows", "k < R", "k", "k = 0", "k = k + 1")
+    nest.add_node(loop, is_start_block=True)
+    body = loop.add_state("copy_rows", is_start_block=True)
+    read, write = body.add_read("A"), body.add_write("A")
+    for name, source, target in (("top", "R", "k"), ("bottom", "N + R - 1", "N + R + k")):
+        tasklet = body.add_tasklet(name, {"x"}, {"z"}, "z = x")
+        body.add_edge(read, None, tasklet, "x", dace.Memlet(f"A[{source}, i]"))
+        body.add_edge(tasklet, "z", write, None, dace.Memlet(f"A[{target}, i]"))
+    sdfg = dace.SDFG("kernel_pads_rows")
+    sdfg.add_symbol("N", dace.int64, predicates=frozenset({dace.symbolic.Predicate.POSITIVE}))
+    sdfg.add_symbol("R", dace.int64)
+    sdfg.add_array("A", ["N + 2 * R", "N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("columns", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    call = state.add_nested_sdfg(nest, {"A"}, {"A"}, {"i": "i", "N": "N", "R": "R"})
+    whole = dace.Memlet("A[0:N + 2 * R, 0:N]")
+    state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="A", memlet=whole)
+    state.add_memlet_path(call, exit_node, state.add_write("A"), src_conn="A", memlet=whole)
+    sdfg.validate()
+    assert KernelLoopsToThreads().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert not any(isinstance(region, LoopRegion) for region in sdfg.all_control_flow_regions(recursive=True))
+
+
 if __name__ == "__main__":
     test_a_kernel_walking_independent_levels_gives_them_to_the_threads()
     test_a_value_a_condition_and_an_assignment_read_becomes_one_element_there_too()
     test_a_kernel_whose_levels_carry_a_value_keeps_its_loop()
+    test_a_loop_that_is_parallel_by_the_facts_around_the_kernel_goes_to_the_threads()
