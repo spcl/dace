@@ -57,7 +57,7 @@ class LowerPersistentGPUMaps(ppl.Pass):
         blocks = ComputePersistentKernelRange(kernel)         # host, a state before the kernel
         map blk in [0:blocks] (GPU_Persistent):               # one iteration per block
             nested SDFG (nblk = blocks):
-                tid, nthr = threadIdx.x, blockDim.x
+                tid, nthr = thread in the block, threads per block
                 map i in [b + (blk * nthr + tid) * s : e : nblk * nthr * s] (Sequential):
                     body(i)
 

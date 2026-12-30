@@ -6,13 +6,13 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import Memlet, data, dtypes, properties, symbolic
-from dace.libraries.standard.environments.cuda import QueueReset
+from dace.libraries.standard.environments.cuda import BlockBarrier, BlockCollective, QueueReset
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import StateSubgraphView
 from dace.sdfg.utils import concurrent_subgraphs
 from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import TASKLET_EFFECTS
+from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import declares
 from dace.transformation.passes.gpu_strided_maps import _wrap_in_map
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols, guard_block
 from dace.transformation.passes.lower_persistent_gpu_maps import is_spread_over_threads
@@ -37,7 +37,7 @@ def run_in_one_thread(state: SDFGState, component: OrderedSet, one_block: bool) 
         forward_symbols(state, guarded, [BLOCK])
 
 
-def edges_written(state: SDFGState, node: nodes.CodeNode) -> set[str]:
+def written_containers(state: SDFGState, node: nodes.CodeNode) -> set[str]:
     return {edge.data.data for edge in state.out_edges(node) if not edge.data.is_empty()}
 
 
@@ -47,7 +47,10 @@ def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bo
     if dtypes.StorageType.Register in storages:
         return False  # Every thread needs the value
     inside = StateSubgraphView(state, list(component)).all_nodes_recursive()
-    if any(isinstance(node, nodes.Tasklet) and node.environments & TASKLET_EFFECTS.keys() for node, _ in inside):
+    if any(
+        isinstance(node, nodes.Tasklet) and declares(node, BlockBarrier, BlockCollective, QueueReset)
+        for node, _ in inside
+    ):
         return False  # The threads of a block run it together
     if dtypes.StorageType.GPU_Shared in storages:
         run_in_one_thread(state, component, one_block=False)
@@ -128,10 +131,10 @@ class RunSerialWorkOnce(ppl.Pass):
                             forward_symbols(state, call, [BLOCK])
                             changed += self.run_once(call.sdfg)
                         elif state.entry_node(call) is None:
-                            changed += guard_part(state, OrderedSet([call]), edges_written(state, call))
+                            changed += guard_part(state, OrderedSet([call]), written_containers(state, call))
                     for tasklet in [node for node in component if isinstance(node, nodes.Tasklet)]:
                         if state.entry_node(tasklet) is None:
-                            changed += guard_part(state, OrderedSet([tasklet]), edges_written(state, tasklet))
+                            changed += guard_part(state, OrderedSet([tasklet]), written_containers(state, tasklet))
                     continue
                 changed += guard_part(state, component, view.read_and_write_sets()[1])
             changed += reset_streams(state)

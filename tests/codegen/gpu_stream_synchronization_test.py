@@ -17,8 +17,7 @@ import pytest
 
 import dace
 
-# The old GPU codegen's per-state stream synchronization; new_gpu_stream_model_test.py covers the
-# new GPU codegen
+# How the old code generator synchronizes its streams per state. tests/gpu_specialization covers the new one
 pytestmark = pytest.mark.old_gpu_codegen_only
 
 

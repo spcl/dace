@@ -13,7 +13,7 @@ from dace.sdfg import SDFG, infer_types
 from dace.sdfg.state import SDFGState
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
-from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import leave_barriers_to_pass
+from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import expand_but_barriers
 from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
@@ -269,11 +269,13 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     LowerMemletAccessPolicies().apply_pass(sdfg, {})
 
-    if unselected_cuda_target() == "cuda":
-        leave_barriers_to_pass(sdfg)
-
     # Recursively expand library nodes that have not yet been expanded
-    sdfg.expand_library_nodes()
+    expand = (
+        expand_but_barriers
+        if config.Config.get("compiler", "cuda", "implementation") == "new"
+        else SDFG.expand_library_nodes
+    )
+    expand(sdfg)
 
     # After expansion, run another pass of connector/type inference
     infer_types.infer_connector_types(sdfg)
@@ -284,7 +286,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # Persistent kernels get their occupancy-sized grid and grid-stride loops
     persistent = LowerPersistentGPUMaps().apply_pass(sdfg, {})
     if nested is not None or persistent is not None:
-        sdfg.expand_library_nodes()  # The nodes that size persistent kernels
+        expand(sdfg)  # The nodes that size persistent kernels
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
 

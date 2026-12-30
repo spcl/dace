@@ -6,6 +6,7 @@ import pytest
 import dace
 from dace import SDFG, dtypes
 from dace.memlet import Memlet
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import allocate_stream_array
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     is_stream_wiring_applied,
@@ -67,7 +68,15 @@ def test_a_node_may_only_ask_for_stream_0(stream):
         wire_gpu_stream(sdfg)
 
 
+def test_an_array_of_the_user_may_not_have_the_name_of_the_streams():
+    sdfg = SDFG("reserved_name_collision")
+    sdfg.add_array(GPU_STREAM_ARRAY, [4], dace.float64)
+    with pytest.raises(NameError):
+        allocate_stream_array(sdfg)
+
+
 if __name__ == "__main__":
+    test_an_array_of_the_user_may_not_have_the_name_of_the_streams()
     test_pipeline_idempotent_on_simple_sdfg()
     for stream_id in (None, 0, 1):
         test_a_node_may_only_ask_for_stream_0(stream_id)

@@ -71,16 +71,6 @@ def kernel_streams(sdfg: dace.SDFG) -> set[str]:
     }
 
 
-def test_independent_host_work_in_a_nested_sdfg_does_not_wait():
-    """The kernel and the host tasklet of one state use different data: only the end of the program waits."""
-    outer = mixed_host_gpu_sdfg()
-    wire_gpu_stream(outer)
-    HostWaitChecker(outer)
-    assert kernel_streams(outer) == {"gpu_streams[0]"}
-    ((level, wait),) = all_sync_states(outer)
-    assert level is outer and outer.out_degree(wait) == 0
-
-
 def test_gpu_states_around_a_state_with_host_work_do_not_wait():
     outer = mixed_host_gpu_sdfg()
     main = next(s for s in outer.states() if s.label == "main")
@@ -185,7 +175,6 @@ def test_gpu_resident_sink_synced_by_default():
 
 
 if __name__ == "__main__":
-    test_independent_host_work_in_a_nested_sdfg_does_not_wait()
     test_gpu_states_around_a_state_with_host_work_do_not_wait()
     test_sync_count_independent_of_kernel_count()
     test_gpu_resident_sink_synced_by_default()

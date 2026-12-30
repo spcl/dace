@@ -208,6 +208,12 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
             # Consume scopes are currently unsupported
             if isinstance(node, (nodes.ConsumeEntry, nodes.ConsumeExit)):
                 return False
+        # The queue of a stream argument cannot be copied to the device and back like an array
+        if any(
+            isinstance(desc, data.Stream) and not desc.transient and desc.storage != dtypes.StorageType.GPU_Global
+            for desc in sdfg.arrays.values()
+        ):
+            return False
 
         for state in sdfg.states():
             schildren = state.scope_children()

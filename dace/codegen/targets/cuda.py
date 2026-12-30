@@ -2772,7 +2772,6 @@ gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), d
 
         kernelmap_entry: nodes.MapEntry = dfg_scope.source_nodes()[0]
         is_persistent = kernelmap_entry.map.schedule == dtypes.ScheduleType.GPU_Persistent
-        int_ceil = symbolic.int_ceil
 
         dims = gpu_helpers.kernel_dimensions(kernelmap_entry, dfg_scope.scope_subgraph(kernelmap_entry))
         grid_size, block_size = dims.grid_size, dims.block_size
@@ -3651,7 +3650,7 @@ def persistent_blocks_function(
     """The host function :func:`persistent_blocks_name` names for a persistent kernel: the configured share of the
     device (``persistent_map_SM_fraction`` x ``persistent_map_occupancy`` blocks, or as many as fit for a grid-strided
     map), clamped to the blocks resident at once, which a grid barrier needs. A kernel that does not fit even once is an error, never a one-block launch."""
-    threads = functools.reduce(lambda a, b: a * b, block_dims, 1)
+    threads = prod(block_dims)
     if symbolic.issymbolic(threads):
         raise CodegenError(f"Persistent kernel {kernel_name}: the block size {block_dims} must be a constant")
     sm_attribute = "hipDeviceAttributeMultiprocessorCount" if backend == "hip" else "cudaDevAttrMultiProcessorCount"

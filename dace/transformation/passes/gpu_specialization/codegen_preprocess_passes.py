@@ -6,27 +6,28 @@ from typing import Any
 
 from dace import SDFG, dtypes, nodes, properties
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
-from dace.libraries.standard.nodes.sync import Sync
 from dace.sdfg import SDFGState, infer_types
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap, to_3d_dims, validate_block_size_limits
+from dace.transformation.passes.gpu_specialization.insert_kernel_barriers import is_barrier
 from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
 
 
-def leave_barriers_to_pass(sdfg: SDFG) -> None:
-    """Makes the copies in kernels expand without barriers, which ``InsertKernelBarriers`` places where they are needed."""
+def expand_but_barriers(sdfg: SDFG) -> None:
+    """Expands all library nodes but the barriers in kernels, which ``InsertKernelBarriers`` counts. Copies in kernels
+    expand without barriers: that pass places them where they are needed."""
     for node, state in sdfg.all_nodes_recursive():
         if isinstance(node, CopyLibraryNode) and is_devicelevel_gpu(state.sdfg, state, node):
             node.sync = False
+    sdutil.expand_nodes(sdfg, lambda node: not is_barrier(node))
 
 
 @properties.make_properties
 class ExpandForKernelBarriers(ppl.Pass):
-    """Expands all library nodes but ``Sync``, which
-    :class:`~dace.transformation.passes.gpu_specialization.insert_kernel_barriers.InsertKernelBarriers` counts."""
+    """See :func:`expand_but_barriers`."""
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -35,8 +36,7 @@ class ExpandForKernelBarriers(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool:
-        leave_barriers_to_pass(sdfg)
-        sdutil.expand_nodes(sdfg, lambda node: not isinstance(node, Sync))
+        expand_but_barriers(sdfg)
         # Sets the schedules of the ``Default``-scheduled maps the expansions add
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
         return True

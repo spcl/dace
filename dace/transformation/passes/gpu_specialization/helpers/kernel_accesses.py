@@ -52,23 +52,9 @@ PARAMETER_LEVELS = {
 }
 
 
-@dataclass(frozen=True)
-class Effects:
-    """What a tasklet does beyond its memlets, by the environment that declares it."""
-
-    #: It contains a barrier of the block, and shared memory of its own
-    block_barrier: bool = False
-    #: The threads of the block run it together, with a barrier before it, and get the same outputs, which are complete
-    block_collective: bool = False
-    #: It empties the queues it writes to
-    queue_reset: bool = False
-
-
-TASKLET_EFFECTS: dict[str, Effects] = {
-    BlockBarrier.full_class_path(): Effects(block_barrier=True),
-    BlockCollective.full_class_path(): Effects(block_collective=True),
-    QueueReset.full_class_path(): Effects(queue_reset=True),
-}
+def declares(node: nodes.CodeNode, *environments: type) -> bool:
+    """Whether ``node`` has one of the ``environments`` that tell what a tasklet does beyond its memlets."""
+    return any(environment.full_class_path() in node.environments for environment in environments)
 
 
 @dataclass(frozen=True)
@@ -136,7 +122,7 @@ class Fact:
     once: bool = False
 
 
-def spread(facts: Iterable[Fact]) -> OrderedSet:
+def changing_targets(facts: Iterable[Fact]) -> OrderedSet:
     """What changes, or takes its value from what changes."""
     facts = list(facts)
     changing = OrderedSet(fact.target for fact in facts if fact.changes)
@@ -169,7 +155,7 @@ class KernelAccesses:
         self.learn_map(state, kernel, (), {})
         self.levels, self.changing = self.solve()
         #: The names with several values in one iteration of the kernel
-        self.varying = spread(fact for fact in self.facts if not fact.once)
+        self.varying = changing_targets(fact for fact in self.facts if not fact.once)
 
     # Which threads agree on a value
 
@@ -206,7 +192,7 @@ class KernelAccesses:
                 if fact.target not in common:
                     sources = [levels.get(source, Level.GRID) for source in fact.sources]
                     levels[fact.target] = min([levels[fact.target], fact.limit, *sources])
-        return levels, spread(self.facts) | common
+        return levels, changing_targets(self.facts) | common
 
     def learn_scope(self, state: SDFGState, scope: nodes.EntryNode | None, controls: tuple, maps: dict) -> None:
         self.maps[(state, scope)] = maps
@@ -396,34 +382,25 @@ class KernelAccesses:
                 found |= self.reads(state.sdfg, edge.data.free_symbols, node.data, state)
                 found |= self.access(state, node, source.data, READ) | self.access(state, node, target.data, kind)
             return found
-        effects = self.effects(node)
+        resets = declares(node, QueueReset)
         for edge in state.all_edges(node):
             if edge.data.is_empty():
                 continue
             found |= self.reads(state.sdfg, edge.data.free_symbols, node.label, state)
             kind = READ if edge.dst is node else self.write_kind(state, edge)
             for access in self.access(state, node, edge.data.data, kind, edge.data.subset):
-                kind = WRITE if effects.queue_reset else access.kind
+                kind = WRITE if resets else access.kind
                 found.add(replace(access, kind=kind))
-        if effects.block_barrier:
+        if declares(node, BlockBarrier):  # With shared memory of its own
             found.add(
                 Access((state.sdfg, f"scratch memory of {node.guid}"), WRITE, node.label, Level.BLOCK, collective=True)
             )
         return found
 
-    @staticmethod
-    def effects(node: nodes.Node) -> Effects:
-        declared = [TASKLET_EFFECTS[e] for e in node.environments if e in TASKLET_EFFECTS]
-        return Effects(
-            block_barrier=any(e.block_barrier for e in declared),
-            block_collective=any(e.block_collective for e in declared),
-            queue_reset=any(e.queue_reset for e in declared),
-        )
-
     def is_block_collective(self, state: SDFGState, node: nodes.Node) -> bool:
         """Whether a tasklet declares it, or ``node`` is a queue that the block pops into its shared memory."""
         if isinstance(node, nodes.CodeNode):
-            return self.effects(node).block_collective
+            return declares(node, BlockCollective)
         return (
             isinstance(node, nodes.AccessNode)
             and isinstance(node.desc(state), data.Stream)
@@ -439,7 +416,7 @@ class KernelAccesses:
         inside = [node]
         if isinstance(node, nodes.EntryNode):
             inside = [n for n, _ in state.scope_subgraph(node).all_nodes_recursive()]
-        return any(isinstance(n, nodes.CodeNode) and self.effects(n).block_barrier for n in inside)
+        return any(isinstance(n, nodes.CodeNode) and declares(n, BlockBarrier) for n in inside)
 
     @staticmethod
     def write_kind(state: SDFGState, edge: Any) -> str:

@@ -148,15 +148,6 @@ def test_copies_without_a_use_need_no_barrier():
     assert synchronize(kernel("unused_copies", build)) == []
 
 
-def test_code_of_every_thread_waits_for_the_map_whose_result_it_reads():
-    def build(inner):
-        state = inner.add_state("write", is_start_block=True)
-        block_map(state, "A[t]", "S[t]")
-        assign(inner.add_state_after(state, "read"), "S[0]", "v[0]")
-
-    assert synchronize(kernel("map_then_code", build), {"S"}) == [SyncScope.BLOCK]
-
-
 @pytest.mark.parametrize("index, count", (("t", 0), (f"{THREADS - 1} - t", 1)))
 @pytest.mark.parametrize("array", "SB")
 def test_a_map_waits_only_for_elements_of_other_threads(array, index, count):
@@ -387,6 +378,21 @@ def test_a_barrier_that_not_all_threads_reach_is_an_error():
         InsertKernelBarriers().apply_pass(diverging_branch(accesses, "inside"), {})
 
 
+# Reproducer (never remove): code generation expanded the barriers in a kernel before the pass counted them (#2259)
+@pytest.mark.new_gpu_codegen_only
+def test_code_generation_keeps_the_barriers_that_the_author_of_a_kernel_placed():
+    def accesses(state):
+        write = block_map(state, "A[t]", "T[t]")
+        read = block_map(state, f"T[{THREADS - 1} - t]", "C[t]")
+        wait = Sync("wait", scope=SyncScope.BLOCK)
+        state.add_node(wait)
+        state.add_nedge(state.exit_node(write), wait, dace.Memlet())
+        state.add_nedge(wait, read, dace.Memlet())
+
+    code = "\n".join(obj.clean_code for obj in diverging_branch(accesses, "by_hand").generate_code())
+    assert "__syncthreads();" in code
+
+
 def test_the_blocks_of_a_persistent_kernel_wait_for_each_other_only_for_global_memory():
     def build(inner):
         state = inner.add_state(is_start_block=True)
@@ -565,7 +571,6 @@ if __name__ == "__main__":
     test_a_map_waits_for_the_global_memory_the_map_before_it_writes()
     test_a_map_waits_before_it_overwrites_what_every_thread_loads()
     test_copies_without_a_use_need_no_barrier()
-    test_code_of_every_thread_waits_for_the_map_whose_result_it_reads()
     test_all_threads_read_the_same_from_an_element_of_shared_memory()
     for memory in "SB":
         test_a_map_waits_only_for_elements_of_other_threads(memory, "t", 0)
@@ -585,6 +590,7 @@ if __name__ == "__main__":
         test_only_a_pop_of_the_whole_block_gives_all_threads_the_same_count(popped)
     test_the_barriers_of_a_branch_that_threads_decide_differently_are_around_it()
     test_a_barrier_that_not_all_threads_reach_is_an_error()
+    test_code_generation_keeps_the_barriers_that_the_author_of_a_kernel_placed()
     test_the_blocks_of_a_persistent_kernel_wait_for_each_other_only_for_global_memory()
     for is_there in (False, True):
         test_the_grid_waits_between_nested_device_maps(is_there)

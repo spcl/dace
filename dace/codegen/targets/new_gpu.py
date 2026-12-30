@@ -42,7 +42,7 @@ NEW_GPU_SCHEDULES = [
 UNSUPPORTED_GPU_SCHEDULES = [schedule for schedule in dtypes.GPU_SCHEDULES if schedule not in NEW_GPU_SCHEDULES]
 
 #: The one stream that runs all GPU work of a program
-GPU_STREAM = common.gpu_stream_expr(0)
+GPU_STREAM_EXPR = common.gpu_stream_expr(0)
 
 #: The stream parameter of a kernel wrapper
 KERNEL_STREAM_ARG = "gpu_stream"
@@ -60,7 +60,7 @@ class NewGPUCodeGen(CUDACodeGen):
         self._current_kernel_spec: KernelSpec | None = None
 
     def allocation_stream_expr(self, node: nodes.AccessNode) -> str:
-        return GPU_STREAM
+        return GPU_STREAM_EXPR
 
     def _emits_grid_barrier(self, state: SDFGState, scope_entry: nodes.EntryNode) -> bool:
         return False  # The barriers are nodes
@@ -336,6 +336,15 @@ class NewGPUCodeGen(CUDACodeGen):
             and isinstance(dst_node.desc(sdfg), dt.Reference)
             and edge.dst_conn == "set"
         )
+        if (
+            isinstance(src_node, nodes.AccessNode)
+            and isinstance(dst_node, nodes.AccessNode)
+            and src_node.desc(sdfg).storage == dtypes.StorageType.GPU_Global
+            and isinstance(src_node.desc(sdfg), dt.Stream)
+            and isinstance(dst_node.desc(sdfg), dt.Array)
+            and not self._in_device_code
+        ):
+            return  # The queue lies over the array, which already holds the elements
         # Supports device-side copies only: InsertExplicitCopies turns host-side GPU copies into CopyLibraryNodes
         if (
             not self._in_device_code
@@ -434,7 +443,7 @@ class NewGPUCodeGen(CUDACodeGen):
 
     def pool_free_statement(self, ptrname: str) -> str:
         # The kernels of the state may still run, so the release goes to their stream
-        return f"DACE_GPU_CHECK({self.backend}FreeAsync({ptrname}, {GPU_STREAM}));\n"
+        return f"DACE_GPU_CHECK({self.backend}FreeAsync({ptrname}, {GPU_STREAM_EXPR}));\n"
 
     def generate_node(
         self,

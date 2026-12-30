@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Unit tests for the GPU to-device transformation."""
 
+import re
+
 import numpy as np
 import pytest
 
@@ -284,6 +286,39 @@ def test_a_free_tasklet_keeps_its_ordering_edges():
     assert [(e.src, e.dst_conn, e.data.is_empty()) for e in state.in_edges(kernel)] == [(first, None, True)]
 
 
+def filter_into(stream_is_argument: bool) -> dace.SDFG:
+    """A map pushes elements of ``A`` onto a stream, which is an argument or goes on into the array ``out``."""
+    sdfg = dace.SDFG("filter_into_argument" if stream_is_argument else "filter_into_array")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_stream("S", dace.float64, buffer_size=20, transient=not stream_is_argument)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("select", {"i": "0:20"})
+    push = state.add_tasklet("push", {"a"}, {"s"}, "if a > 0.5:\n    s = a")
+    queue = state.add_access("S")
+    state.add_memlet_path(state.add_read("A"), entry, push, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(push, exit_node, queue, src_conn="s", memlet=dace.Memlet("S[0]", dynamic=True))
+    if not stream_is_argument:
+        sdfg.add_array("out", [20], dace.float64)
+        state.add_nedge(queue, state.add_write("out"), dace.Memlet("out[0:20]"))
+    return sdfg
+
+
+# Reproducer (never remove): the queue of a stream argument was copied to the device like an array (#2259, sample
+# explicit/fibonacci.py)
+def test_a_stream_argument_stays_on_the_host():
+    assert filter_into(stream_is_argument=True).apply_transformations(GPUTransformSDFG) == 0
+
+
+# Reproducer (never remove): the new generator refused a queue that lies over an array (#2259, sample explicit/filter.py)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_stream_into_an_array_is_not_copied(implementation: str):
+    sdfg = filter_into(stream_is_argument=False)
+    assert sdfg.apply_transformations(GPUTransformSDFG) == 1
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    assert re.search(r"__dace_alloc_\w+\(gpu_out", code), "the queue has memory of its own"
+
+
 if __name__ == "__main__":
     test_toplevel_transient_lifetime()
     test_scalar_to_symbol_in_nested_sdfg()
@@ -300,3 +335,6 @@ if __name__ == "__main__":
     test_gpu_local_storage_of_a_nested_sdfg_row()
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()
     test_a_free_tasklet_keeps_its_ordering_edges()
+    test_a_stream_argument_stays_on_the_host()
+    for implementation in ("old", "new"):
+        test_a_stream_into_an_array_is_not_copied(implementation)
