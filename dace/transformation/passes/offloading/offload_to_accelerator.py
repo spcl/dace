@@ -1898,12 +1898,13 @@ class OffloadToAccelerator(ppl.Pass):
     def host_preferred_arrays(self, sdfg: SDFG, state: SDFGState, node: nodes.LibraryNode) -> OrderedSet[str]:
         """Single-element INPUTS of a device library node that are cheaper kept on the host.
 
-        Only connectors declared in ``LibraryNode.host_or_device_connectors`` qualify: device map expansions
-        read operands inside the kernel and cannot take a host pointer; outputs are written by the call.
+        Only the ``LibraryNode.coefficient_properties`` connectors qualify, whose values the host supplies. Device map
+        expansions read operands inside the kernel and cannot take a host pointer. Another operand that may come from
+        either memory, like a scan seed, stays where the program computes it.
         """
         preferred: OrderedSet[str] = OrderedSet()
         for edge in state.in_edges(node):
-            if edge.dst_conn not in node.host_or_device_connectors or edge.data is None or edge.data.is_empty():
+            if edge.dst_conn not in node.coefficient_properties or edge.data is None or edge.data.is_empty():
                 continue
             name = edge.data.data
             # Length-1 arrays only: scalars are never placed, so naming one would violate the placement sets.
