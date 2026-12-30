@@ -144,6 +144,34 @@ def test_every_iteration_of_a_parallel_scope_is_added(staged, consume_pes, imple
     assert result[0] == n * (n - 1) / 2
 
 
+# Reproducer (never remove): the output WCR of a body that reduces into its array connector was refused, codegen
+# stopped (tests/autodiff/torch_backward/test_pytorch.py::test_layernorm)
+@pytest.mark.parametrize("implementation", ["legacy", "experimental_readable"])
+def test_a_resolution_on_the_output_of_a_reducing_body_accumulates(implementation):
+    body = dace.SDFG("body")
+    body.add_array("x", [2, 3], dace.float64)
+    body.add_array("o", [3], dace.float64)
+    state = body.add_state()
+    reduce = state.add_reduce(ADD, [0], identity=0)
+    state.add_edge(state.add_read("x"), None, reduce, "_in", dace.Memlet("x[0:2, 0:3]"))
+    state.add_edge(reduce, "_out", state.add_write("o"), None, dace.Memlet("o[0:3]"))
+
+    sdfg = dace.SDFG("nested_output_wcr_reducing_body")
+    sdfg.add_array("X", [2, 3], dace.float64)
+    sdfg.add_array("B", [3], dace.float64)
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(body, {"x"}, {"o"})
+    state.add_edge(state.add_read("X"), None, node, "x", dace.Memlet("X[0:2, 0:3]"))
+    state.add_edge(node, "o", state.add_write("B"), None, dace.Memlet("B[0:3]", wcr=ADD))
+    sdfg.validate()
+
+    values = np.arange(6, dtype=np.float64).reshape(2, 3)
+    result = np.full(3, 10.0)
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value=implementation):
+        sdfg(X=values, B=result)
+    assert np.array_equal(result, 10.0 + values.sum(axis=0))
+
+
 def test_an_iteration_that_writes_nothing_adds_nothing():
     n = 100
     sdfg = nest_over(n, body_of("if v < 10:\n    o = v"), "sum_below_ten")
@@ -180,6 +208,7 @@ if __name__ == "__main__":
     for implementation in ("legacy", "experimental_readable"):
         test_a_resolution_on_the_output_edge_alone_accumulates(False, 12.0, implementation)
         test_a_resolution_on_the_output_edge_alone_accumulates(True, 16.0, implementation)
+        test_a_resolution_on_the_output_of_a_reducing_body_accumulates(implementation)
         for consume_pes in (0, 4):
             test_every_iteration_of_a_parallel_scope_is_added(False, consume_pes, implementation)
             test_every_iteration_of_a_parallel_scope_is_added(True, consume_pes, implementation)

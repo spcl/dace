@@ -640,7 +640,12 @@ class NormalizeWCR(ppl.Pass):
             # one-element edge (CloudSC's ``tendency_loc_t[jk, jl]`` under a jm map) would overflow the target.
             if symbolic.equal(priv_desc.total_size, e.data.subset.num_elements()) is not True:
                 continue
-            if isinstance(src, nodes.NestedSDFG) and self.folds_into_multi_element_connector(src, src_conn, priv_desc):
+            # A lost resolution's private is whole and starts at the identity, so a body may fold into it
+            if (
+                lost is None
+                and isinstance(src, nodes.NestedSDFG)
+                and self.folds_into_multi_element_connector(src, src_conn, priv_desc)
+            ):
                 continue
             # A partial sized by a symbol this SDFG does not define (a triangular ``i + 1`` extent) would leak it.
             if {str(sym) for sym in priv_desc.free_symbols} - set(sdfg.symbols.keys()):
