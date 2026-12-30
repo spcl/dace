@@ -76,7 +76,7 @@ def test_one_element_shared_by_all_iterations_is_not_distance_zero():
     sdfg.add_array("seen", [8], dace.float64)
     state = sdfg.add_state()
     out = state.add_access("out")
-    state.add_mapped_tasklet(
+    _, first, _ = state.add_mapped_tasklet(
         "first",
         {"i": "0:8"},
         {},
@@ -86,7 +86,7 @@ def test_one_element_shared_by_all_iterations_is_not_distance_zero():
         output_nodes={"out": out},
         external_edges=True,
     )
-    state.add_mapped_tasklet(
+    _, then, _ = state.add_mapped_tasklet(
         "then",
         {"i": "0:8"},
         {"__in": dace.Memlet("out[0]")},
@@ -96,6 +96,8 @@ def test_one_element_shared_by_all_iterations_is_not_distance_zero():
         input_nodes={"out": out},
         external_edges=True,
     )
+    for entry in (first, then):
+        entry.map.omp_schedule = dtypes.OMPScheduleType.Static
 
     assert [name for _, _, name, _ in nowait_violations(state)] == ["out"]
 
