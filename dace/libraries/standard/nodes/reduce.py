@@ -1564,9 +1564,13 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
 
         input = input_memlet.data + " + " + cpp_array_expr(sdfg, input_memlet, with_brackets=False)
         output = cpp_array_expr(sdfg, output_memlet)
+        total = f"BlockReduce_{idstr}(temp_storage_{idstr}).Reduce({input_memlet.data}, {redop})"
+        if node.identity != dtypes.reduction_identity(output_data.dtype, redtype):
+            # CUB folds the threads' values only: an initial value of its own goes on top of the total
+            total = f"{redop}(static_cast<{output_type}>({sym2cpp(node.identity)}), {total})"
         localcode.write(
             f"""
-            {output} = BlockReduce_{idstr}(temp_storage_{idstr}).Reduce({input_memlet.data}, {redop});
+            {output} = {total};
             """
         )
 
