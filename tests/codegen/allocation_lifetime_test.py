@@ -1245,7 +1245,7 @@ def _loop_sdfg(
 def _allocates_in_loop(sdfg: dace.SDFG) -> bool:
     code = sdfg.generate_code()[0].clean_code
     allocation = re.search(r"tmp\s*=\s*(dace::aligned_new_array|new)", code)
-    return allocation.start() > re.search(r"for \((?:int |auto |int64_t )?t = 0", code).start()
+    return allocation.start() > re.search(r"for \((?:int |auto |int64_t )?t = ", code).start()
 
 
 @pytest.mark.parametrize("size", ("4", "n + 4"))

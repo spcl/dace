@@ -620,7 +620,9 @@ def test_state_machine_if_else():
     _roundtrip_and_compare(sdfg, tn.GBlock, dict(A=np.zeros(2), N=1), dict(A=np.zeros(2), N=-1))
 
 
-def test_state_machine_loop():
+@pytest.mark.parametrize("after_code, raised", [("out = i + 100", False), ("out = 100", True)])
+def test_state_machine_loop(after_code: str, raised: bool):
+    """A loop region binds its iterator, so only a loop whose iterator is not read afterwards can be raised."""
     sdfg = dace.SDFG("tester")
     sdfg.add_symbol("i", dace.int64)
     sdfg.add_symbol("N", dace.int64)
@@ -630,7 +632,7 @@ def test_state_machine_loop():
     body = sdfg.add_state("body")
     after = sdfg.add_state("after")
     _write_tasklet(body, "out = i", {}, "A[i]")
-    _write_tasklet(after, "out = i + 100", {}, "A[9]")
+    _write_tasklet(after, after_code, {}, "A[9]")
     sdfg.add_edge(init, guard, dace.InterstateEdge(assignments={"i": "0"}))
     sdfg.add_edge(guard, body, dace.InterstateEdge("i < N"))
     sdfg.add_edge(guard, after, dace.InterstateEdge("i >= N"))
@@ -638,11 +640,12 @@ def test_state_machine_loop():
 
     new_sdfg = _roundtrip_and_compare(sdfg, tn.GBlock, dict(A=np.zeros(10), N=5), dict(A=np.zeros(10), N=0))
 
-    # The loop can be raised again after the conversion
+    # Whether the loop can be raised again after the conversion
     if not dace.config.Config.get_bool("optimizer", "automatic_simplification"):
         dace.sdfg.utils.inline_control_flow_regions(new_sdfg)
         FixedPointPipeline([ControlFlowRaising()]).apply_pass(new_sdfg, {})
-        assert any(isinstance(block, LoopRegion) for block in new_sdfg.all_control_flow_blocks(recursive=True))
+        loops = [b for b in new_sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, LoopRegion)]
+        assert bool(loops) is raised
 
 
 def test_state_machine_in_loop():
@@ -1403,7 +1406,8 @@ if __name__ == "__main__":
             test_nested_sdfg_return(in_map, in_loop)
     test_break_in_conditional()
     test_state_machine_if_else()
-    test_state_machine_loop()
+    test_state_machine_loop("out = i + 100", False)
+    test_state_machine_loop("out = 100", True)
     test_state_machine_in_loop()
     test_consume_fibonacci(False)
     test_consume_fibonacci(True)
