@@ -47,7 +47,7 @@ def kernel(name: str, build: Callable[[dace.SDFG], None], schedule: Schedule = S
 def block_map(state: dace.SDFGState, source: str, target: str, wcr: str | None = None) -> nodes.MapEntry:
     """Thread ``t`` computes ``target`` from ``source``, two memlets."""
     _, entry, _ = state.add_mapped_tasklet(
-        f"{source}_to_{target}",
+        f"{source[0]}_to_{target[0]}",
         {"t": f"0:{THREADS}"},
         {"i": dace.Memlet(source)},
         "o = i",
@@ -101,8 +101,8 @@ def test_one_barrier_after_several_copies_to_shared_memory():
         tasklet, entry, _ = state.add_mapped_tasklet(
             "use",
             {"t": f"0:{THREADS}"},
-            {array: dace.Memlet(f"{array}[{THREADS - 1} - t]") for array in "RST"},
-            "o = R + S + T",
+            {f"from_{array}": dace.Memlet(f"{array}[{THREADS - 1} - t]") for array in "RST"},
+            "o = from_R + from_S + from_T",
             {"o": dace.Memlet("A[t]")},
             schedule=Schedule.GPU_ThreadBlock,
             external_edges=True,
@@ -114,6 +114,30 @@ def test_one_barrier_after_several_copies_to_shared_memory():
             state.remove_node(edge.src)
 
     assert synchronize(kernel("three_copies", build), set("RST")) == [SyncScope.BLOCK]
+
+
+# Reproducer (never remove): a map read what another thread of the previous map had not yet written (#2259 review, F8)
+def test_a_map_waits_for_the_global_memory_the_map_before_it_writes():
+    def build(inner):
+        state = inner.add_state()
+        write = block_map(state, "A[t]", "B[t]")
+        read = block_map(state, f"B[{THREADS - 1} - t]", "C[t]")
+        (written,) = state.successors(state.exit_node(write))
+        (edge,) = state.in_edges(read)
+        state.add_edge(written, None, read, edge.dst_conn, edge.data)
+        state.remove_node(edge.src)
+
+    assert synchronize(kernel("global_between_maps", build), {"B"}) == [SyncScope.BLOCK]
+
+
+# Reproducer (never remove): a thread overwrote a global element that a late thread had yet to load (#2259 review)
+def test_a_map_waits_before_it_overwrites_what_every_thread_loads():
+    def build(inner):
+        load = inner.add_state("load", is_start_block=True)
+        load.add_nedge(load.add_read("A"), load.add_write("v"), dace.Memlet("A[0]"))
+        block_map(inner.add_state_after(load, "overwrite"), "v[0]", "A[t]")
+
+    assert synchronize(kernel("load_then_overwrite", build)) == [SyncScope.BLOCK]
 
 
 def test_copies_without_a_use_need_no_barrier():
@@ -257,13 +281,48 @@ def test_a_barrier_inside_of_a_tasklet_counts():
         state = inner.add_state(is_start_block=True)
         block_map(state, "A[t]", "S[t]")
         state = inner.add_state_after(state, "collective")
-        collective = state.add_tasklet("collective", {}, {}, "reduce_block();", side_effects=True)
-        collective.language = dtypes.Language.CPP
+        collective = state.add_tasklet(
+            "collective", {}, {}, "reduce_block();", language=dtypes.Language.CPP, side_effects=True
+        )
         collective.environments = {BlockBarrier.full_class_path()}
         assign(inner.add_state_after(state, "read"), "S[0]", "v[0]")
 
     sdfg = kernel("hidden", build)
     assert InsertKernelBarriers().apply_pass(sdfg, {}) is None
+
+
+# Reproducer (never remove): all threads were taken to pop the same from a queue (#2259, consume scopes)
+@pytest.mark.parametrize("chunk", ("v", "R"))
+def test_only_a_pop_of_the_whole_block_gives_all_threads_the_same_count(chunk):
+    """A barrier may go into a branch on the count only if the block popped together, into shared memory."""
+
+    def build(inner):
+        inner.add_stream("queue", dace.int32, buffer_size=64, storage=GLOBAL, transient=True)
+        inner.add_scalar("count", dace.int32, storage=REGISTER, transient=True)
+        pop = inner.add_state(is_start_block=True)
+        queue = pop.add_read("queue")
+        queue.add_out_connector(dace.data.Stream.NUM_POPPED_CONNECTOR)
+        size = 1 if chunk == "v" else THREADS
+        pop.add_nedge(queue, pop.add_write(chunk), dace.Memlet("queue[0]", other_subset=f"0:{size}", dynamic=True))
+        pop.add_edge(
+            queue, dace.data.Stream.NUM_POPPED_CONNECTOR, pop.add_write("count"), None, dace.Memlet("count[0]")
+        )
+        block = ConditionalBlock("has_work")
+        inner.add_node(block)
+        inner.add_edge(pop, block, dace.InterstateEdge())
+        arm = ControlFlowRegion("arm", sdfg=inner)
+        block.add_branch(CodeBlock("count > 0"), arm)
+        write = arm.add_state("write", is_start_block=True)
+        block_map(write, "A[t]", "S[t]")
+        block_map(arm.add_state_after(write, "read"), f"S[{THREADS - 1} - t]", "B[t]")
+
+    sdfg = kernel(f"pop_{chunk}", build)
+    if chunk == "v":
+        with pytest.raises(ValueError, match="differ in the condition of has_work"):
+            InsertKernelBarriers().apply_pass(sdfg, {})
+        return
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert barriers(sdfg) == [SyncScope.BLOCK]
 
 
 def diverging_branch(accesses: Callable[[dace.SDFGState], None], label: str) -> dace.SDFG:
@@ -301,7 +360,7 @@ def test_a_barrier_that_not_all_threads_reach_is_an_error():
         read = block_map(state, f"T[{THREADS - 1} - t]", "C[t]")
         state.add_nedge(state.exit_node(write), read, dace.Memlet())
 
-    with pytest.raises(ValueError, match="T_3 - t_|differ in the condition of only_one"):
+    with pytest.raises(ValueError, match="T_to_C.*differ in the condition of only_one"):
         InsertKernelBarriers().apply_pass(diverging_branch(accesses, "inside"), {})
 
 
@@ -363,15 +422,22 @@ def test_the_grid_waits_between_nested_device_maps(present):
     assert barriers(sdfg) == [SyncScope.GRID]
 
 
-@pytest.mark.parametrize(
-    "threads, index, scope", ((64, "w * 32 + 31 - t % 32", "warp"), (64, "63 - t", "block"), (40, "39 - t", None))
+WARP_MAPS = (
+    (64, 64, "w * 32 + 31 - t % 32", "warp"),
+    (64, 64, "63 - t", "block"),
+    (40, 40, "39 - t", "warp"),  # Only one warp runs the maps
+    (40, 64, "39 - t", None),
 )
-def test_a_warp_map_waits_for_its_warp_or_the_block(threads, index, scope):
+
+
+@pytest.mark.parametrize("threads, block_size, index, scope", WARP_MAPS)
+def test_a_warp_map_waits_for_its_warp_or_the_block(threads, block_size, index, scope):
     sdfg = dace.SDFG(f"warps_{threads}_{scope}")
     sdfg.add_array("A", [threads], dace.int32, storage=GLOBAL)
     sdfg.add_transient("S", [2, threads], dace.int32, storage=SHARED)
     state = sdfg.add_state()
     entry, exit_node = state.add_map("kernel", {"b": "0:2"}, schedule=Schedule.GPU_Device)
+    entry.map.gpu_block_size = [block_size, 1, 1]
     block, block_exit = state.add_map("threads", {"t": f"0:{threads}"}, schedule=Schedule.GPU_ThreadBlock)
     previous = None
     state.add_nedge(entry, block, dace.Memlet())
@@ -475,6 +541,8 @@ def test_random_kernels_have_no_race(seed):
 
 if __name__ == "__main__":
     test_one_barrier_after_several_copies_to_shared_memory()
+    test_a_map_waits_for_the_global_memory_the_map_before_it_writes()
+    test_a_map_waits_before_it_overwrites_what_every_thread_loads()
     test_copies_without_a_use_need_no_barrier()
     test_code_of_every_thread_waits_for_the_map_whose_result_it_reads()
     for memory in "SB":
@@ -491,13 +559,15 @@ if __name__ == "__main__":
     for barrier, number in ((SyncScope.BLOCK, 1), (SyncScope.GRID, 1), (SyncScope.WARP, 2)):
         test_a_barrier_that_is_there_counts_and_stays(barrier, number)
     test_a_barrier_inside_of_a_tasklet_counts()
+    for popped in "vR":
+        test_only_a_pop_of_the_whole_block_gives_all_threads_the_same_count(popped)
     test_the_barriers_of_a_branch_that_threads_decide_differently_are_around_it()
     test_a_barrier_that_not_all_threads_reach_is_an_error()
     test_work_that_completes_by_its_own_event_waits_only_before_its_memory_is_reused()
     test_the_blocks_of_a_persistent_kernel_wait_for_each_other_only_for_global_memory()
     for is_there in (False, True):
         test_the_grid_waits_between_nested_device_maps(is_there)
-    for example in ((64, "w * 32 + 31 - t % 32", "warp"), (64, "63 - t", "block"), (40, "39 - t", None)):
+    for example in WARP_MAPS:
         test_a_warp_map_waits_for_its_warp_or_the_block(*example)
     for number in range(60):
         test_random_kernels_have_no_race(number)

@@ -109,6 +109,34 @@ def test_the_host_waits_for_an_offset(launch):
     assert stream_syncs(next(iter(sdfg.successors(first))))
 
 
+# Reproducer (never remove): the host evaluated the arguments of a nested SDFG that a kernel still wrote (#2259 reuse review)
+@pytest.mark.parametrize("argument", ("offset", "symbol"))
+def test_the_host_waits_for_the_arguments_of_a_nested_sdfg(argument):
+    sdfg = program(f"nested_{argument}", host="A")
+    sdfg.add_scalar("chosen", dace.int64, storage=PINNED)
+    first, second = sdfg.add_state("first"), sdfg.add_state("second")
+    sdfg.add_edge(first, second, dace.InterstateEdge())
+    first.add_mapped_tasklet(
+        "choose",
+        {"i": "0:1"},
+        {},
+        "o = 3",
+        {"o": dace.Memlet("chosen[0]")},
+        schedule=dtypes.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    inner = dace.SDFG("inner")
+    inner.add_array("a", [8], dace.float64, storage=dace.StorageType.CPU_Heap)
+    inner.add_symbol("n", dace.int64)
+    body = inner.add_state()
+    body.add_edge(body.add_tasklet("set", {}, {"o"}, "o = n"), "o", body.add_write("a"), None, dace.Memlet("a[0]"))
+    call = second.add_nested_sdfg(inner, {}, {"a"}, {"n": "chosen" if argument == "symbol" else "3"})
+    offset = "chosen" if argument == "offset" else "0"
+    second.add_edge(call, "a", second.add_write("A"), None, dace.Memlet(f"A[{offset}]"))
+    place_waits(sdfg)
+    assert stream_syncs(next(iter(sdfg.successors(first))))
+
+
 def test_the_checker_finds_a_missing_wait():
     sdfg = program("missing_wait", pinned="PQR")
     state = sdfg.add_state()
@@ -303,6 +331,8 @@ if __name__ == "__main__":
         test_a_host_call_that_takes_the_stream_waits_for_its_operands(written)
     for run_offset in (on_host, kernel):
         test_the_host_waits_for_an_offset(run_offset)
+    for passed in ("offset", "symbol"):
+        test_the_host_waits_for_the_arguments_of_a_nested_sdfg(passed)
     test_the_checker_finds_a_missing_wait()
     test_a_state_waits_between_its_kernel_and_its_host_work()
     test_kernels_in_host_maps_wait_once_at_the_end()

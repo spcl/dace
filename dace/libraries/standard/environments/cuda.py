@@ -65,3 +65,24 @@ class BlockBarrier:
     init_code = ""
     finalize_code = ""
     dependencies = [CUDA]
+
+
+@dace.library.environment
+class BlockCollective:
+    """Of a tasklet that the threads of a block run together: it waits for all of them before it starts, and gives all of
+    them the same outputs, complete when it ends."""
+
+    cmake_minimum_version = None
+    cmake_packages = []
+    cmake_variables = {}
+    cmake_includes = []
+    cmake_libraries = []
+    cmake_compile_flags = []
+    cmake_link_flags = []
+    cmake_files = []
+
+    headers = []
+    state_fields = []
+    init_code = ""
+    finalize_code = ""
+    dependencies = [CUDA]

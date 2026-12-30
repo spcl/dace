@@ -13,8 +13,11 @@ from dace.sdfg import SDFG, infer_types
 from dace.sdfg.state import SDFGState
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
+from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
+from dace.transformation.passes.lower_nested_gpu_device_maps import LowerNestedGPUDeviceMaps
+from dace.transformation.passes.lower_persistent_gpu_maps import LowerPersistentGPUMaps
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
@@ -252,6 +255,15 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # The nodes just inserted carry no inferred connector types, and the expansion below reads
         # them to decide pointer vs. value. Storage defaults above already hold.
         infer_types.infer_connector_types(sdfg)
+
+    # Maps that stride over the thread block or the grid become loops in thread-block maps or in persistent kernels,
+    # which LowerPersistentGPUMaps sizes
+    LowerStridedGPUMaps().apply_pass(sdfg, {})
+    # GPU device maps nested in a kernel become guarded parts of it
+    LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
+    # Persistent kernels get their occupancy-sized grid and grid-stride loops; after the nested lowering, which leaves
+    # them alone, and before library expansion, which expands their sizing nodes
+    LowerPersistentGPUMaps().apply_pass(sdfg, {})
 
     # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this
     # code-generation copy of the SDFG. This is a no-op unless a memlet carries a non-default policy. It must

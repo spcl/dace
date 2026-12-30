@@ -16,20 +16,22 @@ from dace.codegen import common, compiler_family, cppunparse
 from dace.codegen.codeobject import CodeObject
 from dace.codegen.common import update_persistent_desc
 from dace.codegen.dispatcher import DefinedType, VariableType
+from dace.codegen.exceptions import CodegenError
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import IllegalCopy, TargetCodeGenerator, make_absolute
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import (
     codeblock_to_cpp,
+    cpp_array_expr,
     mangle_dace_state_struct_name,
     memlet_copy_to_absolute_strides,
     sym2cpp,
     synchronize_streams,
     unparse_cr,
 )
-from dace.codegen.targets.gpu_data_streams import allocate_data_stream, deallocate_data_stream, mark_device_queues
 from dace.config import Config
 from dace.frontend import operations
+from dace.libraries.standard.nodes.compute_persistent_kernel_range import persistent_blocks_name
 from dace.libraries.standard.nodes.sync import SyncScope, sync_code
 from dace.sdfg import (
     SDFG,
@@ -37,6 +39,7 @@ from dace.sdfg import (
     SDFGState,
     has_dynamic_map_inputs,
     infer_types,
+    is_array_stream_view,
     is_devicelevel_gpu,
     memlet_utils,
     nodes,
@@ -51,12 +54,10 @@ from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory, move_array_out_of_kernel
-from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 
 if TYPE_CHECKING:
     from dace.codegen.targets.cpu import CPUCodeGen
     from dace.codegen.targets.framecode import DaCeCodeGenerator
-    from dace.codegen.targets.new_gpu import NewGPUCodeGen
 
 #: Host flags a device compiler must not be handed: warnings that only fire inside the CUDA headers,
 #: and position-independent code, which CMake already adds itself for a shared library.
@@ -81,6 +82,60 @@ def _expr(val):
     if isinstance(val, symbolic.SymExpr):
         return val.expr
     return val
+
+
+def _stream_aliases(sdfg: SDFG, name: str) -> tuple[list[dt.Stream], bool]:
+    """The descriptors stream ``name`` of ``sdfg`` is known by, through the connectors of nested SDFGs it
+    is passed to, and whether device code pops it with a dynamic (non-blocking) copy."""
+    worklist = [(sdfg, name)]
+    seen = set()
+    aliases = []
+    popped = False
+    while worklist:
+        current, data_name = worklist.pop()
+        if (id(current), data_name) in seen:
+            continue
+        seen.add((id(current), data_name))
+        aliases.append(current.arrays[data_name])
+        for state in current.states():
+            for node in state.data_nodes():
+                if node.data != data_name:
+                    continue
+                for edge in state.out_edges(node):
+                    if (
+                        edge.data.dynamic
+                        and edge.src_conn is None
+                        and isinstance(edge.dst, nodes.AccessNode)
+                        and not isinstance(current.arrays[edge.dst.data], dt.Stream)
+                        and is_devicelevel_gpu(current, state, node)
+                    ):
+                        popped = True
+                for edge in state.all_edges(node):
+                    for leaf in state.memlet_tree(edge).leaves():
+                        for nsdfg_node, conn in ((leaf.dst, leaf.dst_conn), (leaf.src, leaf.src_conn)):
+                            if isinstance(nsdfg_node, nodes.NestedSDFG) and conn in nsdfg_node.sdfg.arrays:
+                                worklist.append((nsdfg_node.sdfg, conn))
+    return aliases, popped
+
+
+def mark_device_queues(sdfg: SDFG) -> None:
+    """Marks the global-memory streams that device code pops while tasks may push to them.
+
+    Such a stream needs a queue in which every push is visible on its own (``dace::GPUQueue``); every
+    descriptor of the stream, in every nested SDFG, gets the same runtime representation.
+    """
+    for owner in sdfg.all_sdfgs_recursive():
+        for name, desc in owner.arrays.items():
+            if not (
+                isinstance(desc, dt.Stream)
+                and desc.transient
+                and desc.storage in (dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared)
+            ):
+                continue
+            aliases, popped = _stream_aliases(owner, name)
+            if popped:
+                for alias in aliases:
+                    alias._use_gpu_queue = True
 
 
 def runs_once_in_every_call(state: SDFGState) -> bool:
@@ -206,6 +261,10 @@ class CUDACodeGen(TargetCodeGenerator):
         # End of dispatcher registration
         ######################################
 
+    def allocation_stream_expr(self, node: nodes.AccessNode) -> str:
+        """The stream that orders the allocation, initialization and release of the array of ``node``."""
+        return common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
+
     def _emit_sync(self, codestream: CodeIOStream):
         if Config.get_bool("compiler", "cuda", "syncdebug"):
             codestream.write(
@@ -213,22 +272,20 @@ class CUDACodeGen(TargetCodeGenerator):
             DACE_GPU_CHECK({self.backend}DeviceSynchronize());"""
             )
 
-    def preprocess(self, sdfg: SDFG) -> None:
+    def create_code_object(self, sdfg: SDFG) -> None:
         # Determine GPU backend
         self.backend = common.get_gpu_backend()
         self.language = "cu" if self.backend == "cuda" else "cpp"
+        target_type = "" if self.backend == "cuda" else self.backend
+        self._codeobject = CodeObject(
+            sdfg.name + "_" + "cuda", "", self.language, type(self), "CUDA", target_type=target_type
+        )
+
+    def preprocess(self, sdfg: SDFG) -> None:
+        self.create_code_object(sdfg)
 
         # Streams popped on the device become work queues, which every use must agree on
         mark_device_queues(sdfg)
-        target_type = "" if self.backend == "cuda" else self.backend
-        self._codeobject = CodeObject(
-            sdfg.name + "_" + "cuda", "", self.language, CUDACodeGen, "CUDA", target_type=target_type
-        )
-
-        # Maps that run in strides of the thread block or the grid become loops in maps of the block or grid. Before
-        # arrays move out of the kernel, so that they get a slice per thread rather than one per iteration, whose number
-        # may be unknown at launch.
-        LowerStridedGPUMaps().apply_pass(sdfg, {})
 
         # A kernel allocates neither GPU_Global memory nor dynamically sized registers. Before thread-block maps are
         # added, so that a lifted size names no tile symbol.
@@ -255,14 +312,7 @@ class CUDACodeGen(TargetCodeGenerator):
             n for n in new_nodes if isinstance(n, nodes.MapEntry) and n.schedule == dtypes.ScheduleType.GPU_Device
         }
 
-        # Place the shared memory of every kernel in static or dynamic shared memory. Dynamic shared memory is a flat
-        # buffer per kernel, which every function of the file refers to through one declaration.
-        shared_memory_plans = gpu_shared_memory.plan_gpu_shared_memory(sdfg)
-        if any(plan.levels for plan in shared_memory_plans.values()):
-            self._globalcode.write(
-                f"extern __shared__ __align__({gpu_shared_memory.DYNAMIC_SHARED_MEMORY_ALIGNMENT}) "
-                f"uint8_t {_DYNAMIC_SHARED_MEMORY_SYMBOL}[];\n"
-            )
+        self.plan_shared_memory(sdfg)
 
         # Find GPU<->GPU strided copies that cannot be represented by a single copy command
         for e, state in list(sdfg.all_edges_recursive()):
@@ -348,13 +398,33 @@ class CUDACodeGen(TargetCodeGenerator):
         # (`new T()` in framecode) instead, which DACE_GPU_CHECK relies on.
         self._frame.statestruct.append("dace::cuda::Context *gpu_context;")
 
+        self.collect_kernel_arguments(sdfg)
+
+    def collect_kernel_arguments(self, sdfg: SDFG) -> None:
         # Collect all defined symbols and argument lists with one traversal
         shared_transients = {}
         for state, node, defined_syms in sdutil.traverse_sdfg_with_defined_symbols(sdfg, recursive=True):
             if isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_KERNEL_SCHEDULES:
                 if state.parent not in shared_transients:
                     shared_transients[state.parent] = state.parent.shared_transients()
-                self._arglists[node] = state.scope_subgraph(node).arglist(defined_syms, shared_transients[state.parent])
+                arglist = state.scope_subgraph(node).arglist(defined_syms, shared_transients[state.parent])
+                if node.map.schedule == dtypes.ScheduleType.GPU_Persistent:
+                    # The launcher sizes the grid from the map range, whose ``__dace`` block-count symbol
+                    # ``arglist`` skips as internal.
+                    for symbol in map(str, node.map.range.free_symbols):
+                        if symbol not in state.sdfg.constants:
+                            arglist.setdefault(symbol, dt.Scalar(defined_syms[symbol]))
+                self._arglists[node] = arglist
+
+    def plan_shared_memory(self, sdfg: SDFG) -> None:
+        # Place the shared memory of every kernel in static or dynamic shared memory. Dynamic shared memory is a flat
+        # buffer per kernel, which every function of the file refers to through one declaration.
+        shared_memory_plans = gpu_shared_memory.plan_gpu_shared_memory(sdfg)
+        if any(plan.levels for plan in shared_memory_plans.values()):
+            self._globalcode.write(
+                f"extern __shared__ __align__({gpu_shared_memory.DYNAMIC_SHARED_MEMORY_ALIGNMENT}) "
+                f"uint8_t {_DYNAMIC_SHARED_MEMORY_SYMBOL}[];\n"
+            )
 
     def _compute_pool_release(self, top_sdfg: SDFG):
         """
@@ -440,67 +510,55 @@ class CUDACodeGen(TargetCodeGenerator):
 
     # Generate final code
     def get_generated_codeobjects(self):
-        self._codeobject.code = self.runtime_code(
-            self, "cuda", self.has_pool, max(1, self._cuda_streams), max(1, self._cuda_events)
-        )
-        return [self._codeobject]
-
-    @staticmethod
-    def runtime_code(
-        codegen: "CUDACodeGen | NewGPUCodeGen", target: str, has_pool: bool, nstreams: int, nevents: int
-    ) -> str:
-        """The file with the kernels of ``codegen`` and what sets up and closes the GPU around them."""
         fileheader = CodeIOStream()
 
-        codegen._frame.generate_fileheader(codegen._global_sdfg, fileheader, "cuda")
+        self._frame.generate_fileheader(self._global_sdfg, fileheader, "cuda")
 
         initcode = CodeIOStream()
-        for sd in codegen._global_sdfg.all_sdfgs_recursive():
+        for sd in self._global_sdfg.all_sdfgs_recursive():
             if None in sd.init_code:
                 initcode.write(codeblock_to_cpp(sd.init_code[None]), sd)
             if "cuda" in sd.init_code:
                 initcode.write(codeblock_to_cpp(sd.init_code["cuda"]), sd)
-        initcode.write(codegen._initcode.getvalue())
+        initcode.write(self._initcode.getvalue())
 
         exitcode = CodeIOStream()
-        for sd in codegen._global_sdfg.all_sdfgs_recursive():
+        for sd in self._global_sdfg.all_sdfgs_recursive():
             if None in sd.exit_code:
                 exitcode.write(codeblock_to_cpp(sd.exit_code[None]), sd)
             if "cuda" in sd.exit_code:
                 exitcode.write(codeblock_to_cpp(sd.exit_code["cuda"]), sd)
-        exitcode.write(codegen._exitcode.getvalue())
+        exitcode.write(self._exitcode.getvalue())
 
-        if codegen.backend == "cuda":
+        if self.backend == "cuda":
             backend_header = "cuda_runtime.h"
-        elif codegen.backend == "hip":
+        elif self.backend == "hip":
             backend_header = "hip/hip_runtime.h"
         else:
-            raise NameError(f'GPU backend "{codegen.backend}" not recognized')
+            raise NameError(f'GPU backend "{self.backend}" not recognized')
 
-        params_comma = codegen._global_sdfg.init_signature(
-            free_symbols=codegen._frame.free_symbols(codegen._global_sdfg)
-        )
+        params_comma = self._global_sdfg.init_signature(free_symbols=self._frame.free_symbols(self._global_sdfg))
         if params_comma:
             params_comma = ", " + params_comma
 
         pool_header = ""
-        if has_pool:
+        if self.has_pool:
             poolcfg = int(Config.get("compiler", "cuda", "mempool_release_threshold"))
             pool_header = """
     {backend}MemPool_t mempool;
     DACE_GPU_CHECK({backend}DeviceGetDefaultMemPool(&mempool, __dace_device));
     uint64_t threshold = {poolcfg_threshold};
     DACE_GPU_CHECK({backend}MemPoolSetAttribute(mempool, {backend}MemPoolAttrReleaseThreshold, &threshold));
-""".format(backend=codegen.backend, poolcfg_threshold=("UINT64_MAX" if poolcfg == -1 else poolcfg))
+""".format(backend=self.backend, poolcfg_threshold=("UINT64_MAX" if poolcfg == -1 else poolcfg))
 
-        return """
+        self._codeobject.code = """
 #include <{backend_header}>
 #include <dace/dace.h>
 
 {file_header}
 
-DACE_EXPORTED int __dace_init_{target}({sdfg_state_name} *__state{params});
-DACE_EXPORTED int __dace_exit_{target}({sdfg_state_name} *__state);
+DACE_EXPORTED int __dace_init_cuda({sdfg_state_name} *__state{params});
+DACE_EXPORTED int __dace_exit_cuda({sdfg_state_name} *__state);
 DACE_EXPORTED int __dace_gpu_last_error({sdfg_state_name} *__state);
 DACE_EXPORTED void __dace_gpu_drain_error({sdfg_state_name} *__state);
 DACE_EXPORTED bool __dace_gpu_set_stream({sdfg_state_name} *__state, int streamid, gpuStream_t stream);
@@ -508,7 +566,7 @@ DACE_EXPORTED void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStr
 
 {other_globalcode}
 
-int __dace_init_{target}({sdfg_state_name} *__state{params}) {{
+int __dace_init_cuda({sdfg_state_name} *__state{params}) {{
     int count;
 
     // Check that we are able to run {backend} code
@@ -561,7 +619,7 @@ int __dace_init_{target}({sdfg_state_name} *__state{params}) {{
     return 0;
 }}
 
-int __dace_exit_{target}({sdfg_state_name} *__state) {{
+int __dace_exit_cuda({sdfg_state_name} *__state) {{
     {exitcode}
 
     // Synchronize and check for CUDA errors
@@ -620,19 +678,20 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
 {localcode}
 """.format(
             params=params_comma,
-            sdfg_state_name=mangle_dace_state_struct_name(codegen._global_sdfg),
+            sdfg_state_name=mangle_dace_state_struct_name(self._global_sdfg),
             initcode=initcode.getvalue(),
             exitcode=exitcode.getvalue(),
-            other_globalcode=codegen._globalcode.getvalue(),
-            localcode=codegen._localcode.getvalue(),
+            other_globalcode=self._globalcode.getvalue(),
+            localcode=self._localcode.getvalue(),
             file_header=fileheader.getvalue(),
-            nstreams=nstreams,
-            nevents=nevents,
-            backend=codegen.backend,
+            nstreams=max(1, self._cuda_streams),
+            nevents=max(1, self._cuda_events),
+            backend=self.backend,
             backend_header=backend_header,
             pool_header=pool_header,
-            target=target,
         )
+
+        return [self._codeobject]
 
     def node_dispatch_predicate(self, sdfg, state, node):
         # NOTE: Works on nodes and scopes
@@ -747,7 +806,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
 
         result_decl = StringIO()
         ctypedef = dtypes.pointer(nodedesc.dtype)
-        dataname = node.data
+        dataname = ptrname
 
         # Different types of GPU arrays
         if nodedesc.storage == dtypes.StorageType.GPU_Global or nodedesc.storage == dtypes.StorageType.CPU_Pinned:
@@ -823,18 +882,8 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
             pass
 
         if isinstance(nodedesc, dace.data.Stream):
-            return allocate_data_stream(
-                self,
-                self._globalcode,
-                sdfg,
-                cfg,
-                dfg,
-                state_id,
-                node,
-                nodedesc,
-                function_stream,
-                declaration_stream,
-                allocation_stream,
+            return self.allocate_stream(
+                sdfg, cfg, dfg, state_id, node, nodedesc, function_stream, declaration_stream, allocation_stream
             )
         elif isinstance(nodedesc, dace.data.View):
             self._cpu_codegen.allocate_view(
@@ -866,7 +915,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
             self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, ctypedef)
 
             if nodedesc.pool:
-                cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
+                cudastream = self.allocation_stream_expr(node)
                 result_alloc.write(
                     f"DACE_GPU_CHECK({self.backend}MallocAsync((void**)&{dataname}, {arrsize_malloc}, {cudastream}));\n"
                 )
@@ -876,7 +925,11 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
                 result_alloc.write(f"DACE_GPU_CHECK({self.backend}Malloc((void**)&{dataname}, {arrsize_malloc}));\n")
 
             if node.setzero:
-                result_alloc.write(f"DACE_GPU_CHECK({self.backend}Memset({dataname}, 0, {arrsize_malloc}));\n")
+                # On the non-blocking stream of the kernels, which the default stream is not ordered with
+                result_alloc.write(
+                    f"DACE_GPU_CHECK({self.backend}MemsetAsync({dataname}, 0, {arrsize_malloc}, "
+                    f"{self.allocation_stream_expr(node)}));\n"
+                )
             if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
                 result_alloc.write(f"{dataname} += {cpp.sym2cpp(nodedesc.start_offset)};\n")
         elif nodedesc.storage == dtypes.StorageType.CPU_Pinned:
@@ -927,6 +980,180 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
         declaration_stream.write(result_decl.getvalue(), cfg, state_id, node)
         allocation_stream.write(result_alloc.getvalue(), cfg, state_id, node)
 
+    def allocate_stream(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        node: nodes.AccessNode,
+        nodedesc: dt.Data,
+        function_stream: CodeIOStream,
+        declaration_stream: CodeIOStream,
+        allocation_stream: CodeIOStream,
+    ) -> None:
+        dataname = node.data
+        allocname = self.ptr(dataname, nodedesc, sdfg)
+        if nodedesc.storage == dtypes.StorageType.GPU_Shared and nodedesc._use_gpu_queue:
+            # A work queue of the thread block, in shared memory, set up by the whole block
+            capacity = nodedesc.buffer_size
+            if symbolic.issymbolic(capacity, sdfg.constants):
+                raise NotImplementedError(
+                    f'Shared-memory stream "{dataname}" needs a constant buffer size, not {capacity}'
+                )
+            capacity = max(32, 1 << (int(capacity) - 1).bit_length())
+            ctype = nodedesc.dtype.ctype
+            ctypedef = f"dace::GPUQueue<{ctype}, true>"
+            self._dispatcher.defined_vars.add(
+                allocname, DefinedType.Stream, dtypes.opaque(ctypedef), allow_shadowing=True
+            )
+            declaration_stream.write(
+                f"__shared__ {ctype} {allocname}_data[{capacity}];\n"
+                f"__shared__ uint32_t {allocname}_seq[{capacity}];\n"
+                f"__shared__ uint32_t {allocname}_counters[{ctypedef}::NUM_COUNTERS * {ctypedef}::COUNTER_STRIDE];\n"
+                f"{ctypedef} {allocname};",
+                cfg,
+                state_id,
+                node,
+            )
+            allocation_stream.write(
+                f"{allocname}.init_block({allocname}_data, {allocname}_seq, {allocname}_counters, {capacity});",
+                cfg,
+                state_id,
+                node,
+            )
+            return
+        if nodedesc.storage == dtypes.StorageType.GPU_Global:
+            fmtargs = {
+                "name": allocname,  # TODO: Handle persistent streams
+                "allocname": allocname,
+                "type": nodedesc.dtype.ctype,
+                "is_pow2": sym2cpp(sympy.log(nodedesc.buffer_size, 2).is_Integer),
+                "location": f"{cfg.cfg_id}_{state_id}_{dfg.node_id(node)}",
+            }
+
+            ctypedef = "dace::GPUStream<{type}, {is_pow2}>".format(**fmtargs)
+            self._dispatcher.defined_vars.add(allocname, DefinedType.Stream, dtypes.opaque(ctypedef))
+
+            if is_array_stream_view(sdfg, dfg, node):
+                edges = dfg.out_edges(node)
+                if len(edges) > 1:
+                    raise NotImplementedError("Cannot handle streams writing to multiple arrays.")
+
+                fmtargs["ptr"] = (
+                    nodedesc.sink + " + " + cpp_array_expr(sdfg, edges[0].data, with_brackets=False, codegen=self)
+                )
+
+                # Assuming 1D subset of sink/src
+                # sym2cpp(edges[0].data.subset[-1])
+                fmtargs["size"] = sym2cpp(nodedesc.buffer_size)
+
+                # (important) Ensure GPU array is allocated before the stream
+                datanode = dfg.out_edges(node)[0].dst
+                sinkdesc = sdfg.arrays[datanode.data]
+                self._dispatcher.dispatch_allocate(
+                    sdfg, cfg, dfg, state_id, datanode, sinkdesc, function_stream, allocation_stream
+                )
+
+                function_stream.write(
+                    "DACE_EXPORTED void __dace_alloc_{location}({type} *ptr, uint32_t size, dace::GPUStream<{type}, {is_pow2}>& result);".format(
+                        **fmtargs
+                    ),
+                    cfg,
+                    state_id,
+                    node,
+                )
+                self._globalcode.write(
+                    """
+DACE_EXPORTED void __dace_alloc_{location}({type} *ptr, uint32_t size, dace::GPUStream<{type}, {is_pow2}>& result);
+void __dace_alloc_{location}({type} *ptr, uint32_t size, dace::GPUStream<{type}, {is_pow2}>& result) {{
+    result = dace::AllocGPUArrayStreamView<{type}, {is_pow2}>(ptr, size);
+}}""".format(**fmtargs),
+                    cfg,
+                    state_id,
+                    node,
+                )
+                declaration_stream.write(
+                    "dace::GPUStream<{type}, {is_pow2}> {name};".format(**fmtargs), cfg, state_id, node
+                )
+                allocation_stream.write(
+                    "__dace_alloc_{location}({ptr}, {size}, {allocname});".format(**fmtargs), cfg, state_id, node
+                )
+            elif nodedesc._use_gpu_queue:
+                # Popped on the device while tasks push: a queue whose every push is visible on its own
+                fmtargs["size"] = sym2cpp(nodedesc.buffer_size)
+                ctypedef = "dace::GPUQueue<{type}>".format(**fmtargs)
+                self._dispatcher.defined_vars.add(
+                    allocname, DefinedType.Stream, dtypes.opaque(ctypedef), allow_shadowing=True
+                )
+                function_stream.write(
+                    "DACE_EXPORTED void __dace_alloc_{location}(uint32_t size, dace::GPUQueue<{type}>& result);".format(
+                        **fmtargs
+                    ),
+                    cfg,
+                    state_id,
+                    node,
+                )
+                self._globalcode.write(
+                    """
+DACE_EXPORTED void __dace_alloc_{location}(uint32_t size, dace::GPUQueue<{type}>& result);
+void __dace_alloc_{location}(uint32_t size, dace::GPUQueue<{type}>& result) {{
+    result = dace::AllocGPUQueue<{type}>(size);
+}}""".format(**fmtargs),
+                    cfg,
+                    state_id,
+                    node,
+                )
+                declaration_stream.write("dace::GPUQueue<{type}> {name};".format(**fmtargs), cfg, state_id, node)
+                allocation_stream.write(
+                    "__dace_alloc_{location}({size}, {allocname});".format(**fmtargs), cfg, state_id, node
+                )
+            else:
+                fmtargs["size"] = sym2cpp(nodedesc.buffer_size)
+
+                function_stream.write(
+                    "DACE_EXPORTED void __dace_alloc_{location}(uint32_t size, dace::GPUStream<{type}, {is_pow2}>& result);".format(
+                        **fmtargs
+                    ),
+                    cfg,
+                    state_id,
+                    node,
+                )
+                self._globalcode.write(
+                    """
+DACE_EXPORTED void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>& result);
+void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>& result) {{
+    result = dace::AllocGPUStream<{type}, {is_pow2}>({size});
+}}""".format(**fmtargs),
+                    cfg,
+                    state_id,
+                    node,
+                )
+                declaration_stream.write(
+                    "dace::GPUStream<{type}, {is_pow2}> {name};".format(**fmtargs), cfg, state_id, node
+                )
+                allocation_stream.write(
+                    "__dace_alloc_{location}({size}, {allocname});".format(**fmtargs), cfg, state_id, node
+                )
+
+    def deallocate_stream(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        dfg: StateSubgraphView,
+        state_id: int,
+        node: nodes.AccessNode,
+        nodedesc: dt.Data,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ) -> None:
+        dataname = self.ptr(node.data, nodedesc, sdfg)
+        if nodedesc.storage == dtypes.StorageType.GPU_Global:
+            if is_array_stream_view(sdfg, dfg, node):
+                callsite_stream.write(f"dace::FreeGPUArrayStreamView({dataname});", cfg, state_id, node)
+            else:
+                callsite_stream.write(f"dace::FreeGPUStream({dataname});", cfg, state_id, node)
+
     def deallocate_array(
         self,
         sdfg: SDFG,
@@ -939,17 +1166,15 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
         callsite_stream: CodeIOStream,
     ) -> None:
         dataname = self.ptr(node.data, nodedesc, sdfg)
-        if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
-            dataname = f"({dataname} - {cpp.sym2cpp(nodedesc.start_offset)})"
-
         if self._dispatcher.declared_arrays.has(dataname):
             is_global = nodedesc.lifetime.outlives_sdfg
             self._dispatcher.declared_arrays.remove(dataname, is_global=is_global)
 
+        if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
+            dataname = f"({dataname} - {cpp.sym2cpp(nodedesc.start_offset)})"
+
         if isinstance(nodedesc, dace.data.Stream):
-            return deallocate_data_stream(
-                self, sdfg, cfg, dfg, state_id, node, nodedesc, function_stream, callsite_stream
-            )
+            return self.deallocate_stream(sdfg, cfg, dfg, state_id, node, nodedesc, function_stream, callsite_stream)
         elif isinstance(nodedesc, (dace.data.View, dace.data.Reference)):
             # Views and references do not own their memory.
             return
@@ -957,7 +1182,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if nodedesc.pool:
                 if (sdfg, node.data) not in self.pool_released_early:
-                    cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
+                    cudastream = self.allocation_stream_expr(node)
                     callsite_stream.write(
                         "DACE_GPU_CHECK(%sFreeAsync(%s, %s));\n" % (self.backend, dataname, cudastream),
                         cfg,
@@ -1836,9 +2061,10 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
             # them. An SDFG that is one lone state has no state transition to order, so below the
             # kernel's own SDFG it emits no barrier -- it may run inside a single-thread-guarded
             # component, where a barrier is reached by one thread and never releases. Its writes
-            # are ordered by the enclosing state's own barrier instead.
+            # are ordered by the enclosing state's own barrier instead. The kernel of a grid-strided
+            # map runs only that map, so it has nothing to synchronize.
             lone_state = sdfg.number_of_nodes() == 1 and isinstance(sdfg.nodes()[0], SDFGState)
-            can_sync = not (self._below_toplevel_sdfg and lone_state)
+            can_sync = not (self._kernel_map.map.gpu_grid_strided or (self._below_toplevel_sdfg and lone_state))
 
             for stream in streams_to_reset:
                 ptrname = self.ptr(stream.data, stream.desc(sdfg), sdfg)
@@ -1875,10 +2101,16 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
 
                     if write_scope == "grid":
                         callsite_stream.write(
-                            "if (blockIdx.x == 0 && threadIdx.x == 0) {  // sub-graph begin", cfg, state.block_id
+                            "if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {  // sub-graph begin",
+                            cfg,
+                            state.block_id,
                         )
                     elif write_scope == "block":
-                        callsite_stream.write("if (threadIdx.x == 0) {  // sub-graph begin", cfg, state.block_id)
+                        callsite_stream.write(
+                            "if (threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {  // sub-graph begin",
+                            cfg,
+                            state.block_id,
+                        )
                     else:
                         callsite_stream.write("{  // subgraph begin", cfg, state.block_id)
                 else:
@@ -2142,26 +2374,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
 
         node = dfg_scope.source_nodes()[0]
 
-        # Set maxnreg and launch bounds
-        assert node.gpu_maxnreg is not None and node.gpu_maxnreg >= 0
-        if node.gpu_maxnreg == 0:
-            maxnreg_str = ""
-            gpu_min_warps_per_eu = ""
-            if node.gpu_min_warps_per_eu is not None and node.gpu_min_warps_per_eu > 0:
-                gpu_min_warps_per_eu = f",{node.gpu_min_warps_per_eu}"
-            # Set kernel launch bounds
-            if node.gpu_launch_bounds == "-1":
-                launch_bounds = ""
-            elif node.gpu_launch_bounds == "0":
-                if any(symbolic.issymbolic(b) for b in block_dims):
-                    launch_bounds = ""
-                else:
-                    launch_bounds = f"__launch_bounds__({_topy(prod(block_dims))}{gpu_min_warps_per_eu})"
-            else:
-                launch_bounds = f"__launch_bounds__({node.gpu_launch_bounds}{gpu_min_warps_per_eu})"
-        else:
-            maxnreg_str = f"__maxnreg__({node.gpu_maxnreg})"
-            launch_bounds = ""
+        maxnreg_str, launch_bounds = kernel_launch_qualifiers(node, block_dims)
 
         # Write kernel prototype
         self._localcode.write(
@@ -2206,46 +2419,6 @@ void __dace_runkernel_{fname}({fargs})
         dynsmem_size = getattr(scope_entry, "_cuda_dynamic_shared_memory", 0)
         static_smem_size = getattr(scope_entry, "_cuda_static_shared_memory", 0)
 
-        if is_persistent and scope_entry.map.gpu_grid_strided:
-            # A grid-strided map (see ``LowerStridedGPUMaps``): as many blocks as fit on the device at once
-            self._localcode.write(
-                f"""
-int dace_number_SMs, dace_blocks_per_SM;
-DACE_GPU_CHECK({self.backend}DeviceGetAttribute(&dace_number_SMs, {
-                    "hipDeviceAttributeMultiprocessorCount"
-                    if self.backend == "hip"
-                    else "cudaDevAttrMultiProcessorCount"
-                }, 0));
-DACE_GPU_CHECK({self.backend}OccupancyMaxActiveBlocksPerMultiprocessor(&dace_blocks_per_SM, {kernel_name}, {
-                    _topy(functools.reduce(sympy.Mul, block_dims, 1))
-                }, {_topy(dynsmem_size)}));
-int dace_number_blocks = ((int) ceil({
-                    Config.get("compiler", "cuda", "persistent_map_SM_fraction")
-                } * dace_number_SMs)) *
-                         (dace_blocks_per_SM > 0 ? dace_blocks_per_SM : 1);
-"""
-            )
-        elif is_persistent:
-            # NOTE: The number of blocks assumes they are all resident at once, which a grid barrier requires. Static
-            #       or dynamic shared memory can lower how many blocks fit on a multiprocessor below the configured
-            #       occupancy, and the cooperative launch of a kernel with a grid barrier then fails.
-            self._localcode.write(
-                """
-int dace_number_SMs;
-DACE_GPU_CHECK({backend}DeviceGetAttribute(&dace_number_SMs, {sm_count}, 0));
-int dace_number_blocks = ((int) ceil({fraction} * dace_number_SMs)) * {occupancy};
-                """.format(
-                    fraction=Config.get("compiler", "cuda", "persistent_map_SM_fraction"),
-                    occupancy=Config.get("compiler", "cuda", "persistent_map_occupancy"),
-                    backend=self.backend,
-                    sm_count=(
-                        "hipDeviceAttributeMultiprocessorCount"
-                        if self.backend == "hip"
-                        else "cudaDevAttrMultiProcessorCount"
-                    ),
-                )
-            )
-
         max_streams = int(Config.get("compiler", "cuda", "max_concurrent_streams"))
         if max_streams >= 0:
             cudastream = common.gpu_stream_expr(scope_entry._cuda_stream)
@@ -2269,14 +2442,16 @@ int dace_number_blocks = ((int) ceil({fraction} * dace_number_SMs)) * {occupancy
                 scope_entry,
             )
 
-        gdims = "dace_number_blocks, 1, 1" if is_persistent else ", ".join(_topy(grid_dims))
+        # A persistent kernel's map ranges over its blocks (sized by ``ComputePersistentKernelRange``)
+        persistent_blocks = _topy(scope_entry.map.range.size()[0]) if is_persistent else None
+        gdims = f"{persistent_blocks}, 1, 1" if is_persistent else ", ".join(_topy(grid_dims))
         bdims = ", ".join(_topy(block_dims))
 
         # Ensure that an empty or negative sized iteration space does not causes an
         #  error. It is important that we check for `== 0` and `< 0`, this is for
         #  compatibility with the CPU backend, which considers these as a no-ops.
         if is_persistent:
-            dimcheck = "dace_number_blocks <= 0"
+            dimcheck = f"(({persistent_blocks}) <= 0)"
         else:
             # We only issue a check if we can known at code generation time, that
             #  the size is positive we omit the test.
@@ -2301,16 +2476,9 @@ int dace_number_blocks = ((int) ceil({fraction} * dace_number_SMs)) * {occupancy
                 scope_entry,
             )
 
-        # Beyond the limit (of static and dynamic shared memory together), devices only grant dynamic shared memory
-        # to kernels that opt in
-        limit = common.gpu_max_static_shared_memory()
-        if (static_smem_size + dynsmem_size > limit) != False:
-            request = (
-                f'DACE_KERNEL_REQUEST_DYNAMIC_SHARED_MEMORY({kernel_name}, "{kernel_name}", {_topy(dynsmem_size)});'
-            )
-            if symbolic.issymbolic(dynsmem_size):
-                request = f"if (({_topy(dynsmem_size)}) > {limit - static_smem_size}) {{\n{request}\n}}"
-            self._localcode.write(request, cfg, state_id, scope_entry)
+        self._localcode.write(
+            dynamic_shared_memory_request(kernel_name, static_smem_size, dynsmem_size), cfg, state_id, scope_entry
+        )
 
         self._localcode.write(
             """
@@ -2339,6 +2507,8 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 
         # Close the runkernel function
         self._localcode.write("}")
+        if is_persistent:
+            self.write_persistent_blocks_function(kernel_name, scope_entry, block_dims, cfg, state_id, function_stream)
         #######################
         # Add invocation to calling code (in another file)
         function_stream.write(
@@ -2402,6 +2572,28 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         if instr is not None:
             callsite_stream.write(outer_stream.getvalue())
 
+    def write_persistent_blocks_function(
+        self,
+        kernel_name: str,
+        kernel_entry: nodes.MapEntry,
+        block_dims: list,
+        cfg: ControlFlowRegion,
+        state_id: int,
+        function_stream: CodeIOStream,
+    ) -> None:
+        """Writes the host function that sizes a persistent kernel, and its declaration."""
+        state_param = f"{mangle_dace_state_struct_name(self._global_sdfg)} *__state"
+        dynsmem_size = getattr(kernel_entry, "_cuda_dynamic_shared_memory", 0)
+        self._localcode.write(
+            persistent_blocks_function(kernel_name, kernel_entry, block_dims, dynsmem_size, self.backend, state_param)
+        )
+        function_stream.write(
+            f"DACE_EXPORTED int {persistent_blocks_name(kernel_entry.map.label)}({state_param});\n",
+            cfg,
+            state_id,
+            kernel_entry,
+        )
+
     def detected_chiplet_count(self) -> int:
         """
         Returns the number of chiplets of the GPU of this machine, or 1 if it cannot be determined.
@@ -2427,6 +2619,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         kernelmap_entry: nodes.MapEntry,
         is_persistent: bool,
         extra_grid_dims: list[symbolic.SymbolicType],
+        syncs_grid: bool = False,
     ) -> int:
         """
         Returns the number of chiplets (XCDs on AMD GPUs) the grid of the given kernel is distributed over,
@@ -2444,6 +2637,8 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         :param kernelmap_entry: Entry node of the kernel map.
         :param is_persistent: Whether the kernel uses a persistent grid.
         :param extra_grid_dims: Grid dimensions contributed by nested device maps, if any.
+        :param syncs_grid: Whether the blocks of the kernel wait for each other. Then all of them must reside on the
+                           device at once, and none may skip the work.
         """
         chiplets = int(Config.get("compiler", "cuda", "chiplet_number"))
         if chiplets < 0:
@@ -2476,6 +2671,8 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             skip_reason = "it uses a persistent grid"
         elif extra_grid_dims:
             skip_reason = "it contains nested device maps"
+        elif syncs_grid:
+            skip_reason = "its thread-blocks wait for each other"
 
         if skip_reason is not None:
             warnings.warn(
@@ -2485,6 +2682,37 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             return 1
 
         return chiplets
+
+    def distribute_over_chiplets(
+        self,
+        kernelmap_entry: nodes.MapEntry,
+        is_persistent: bool,
+        extra_grid_dims: list[symbolic.SymbolicType],
+        grid_size: list[symbolic.SymbolicType],
+        syncs_grid: bool = False,
+    ) -> list[symbolic.SymbolicType]:
+        """Distributes the thread-blocks of the first grid dimension over the chiplets of the GPU; returns the padded
+        grid (see :meth:`chiplet_count` for the arguments)."""
+        self._kernel_chiplet_count = self.chiplet_count(kernelmap_entry, is_persistent, extra_grid_dims, syncs_grid)
+        if self._kernel_chiplet_count > 1:
+            # The hardware dispatches thread-block ``f`` to chiplet ``f % chiplets`` in a round-robin
+            # fashion, and the flattened block index is ``blockIdx.x + blockIdx.y * gridDim.x +
+            # blockIdx.z * gridDim.x * gridDim.y``. Padding ``gridDim.x`` to a multiple of the number of
+            # chiplets makes the two trailing terms vanish modulo that number, so the chiplet of a block
+            # is ``blockIdx.x % chiplets`` regardless of ``blockIdx.y`` and ``blockIdx.z``, which the
+            # distribution therefore leaves untouched. Each chiplet receives a contiguous chunk of
+            # ``ceil(grid_size[0] / chiplets)`` blocks of the first dimension (see the block index
+            # computed in ``generate_kernel_scope``), together with the whole of the other dimensions.
+            self._kernel_chiplet_chunk = symbolic.int_ceil(grid_size[0], self._kernel_chiplet_count)
+            original_grid_size = grid_size
+            grid_size = [self._kernel_chiplet_chunk * self._kernel_chiplet_count] + grid_size[1:]
+            if Config.get_bool("debugprint"):
+                print(
+                    f'Distributing the grid of kernel "{kernelmap_entry.map.label}" over '
+                    f"{self._kernel_chiplet_count} chiplets, adjusting its size from {original_grid_size} to "
+                    f"{grid_size}."
+                )
+        return grid_size
 
     def get_kernel_dimensions(self, dfg_scope):
         """
@@ -2599,26 +2827,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 "`compiler.cuda.block_size_lastdim_limit` configuration entry."
             )
 
-        # Distribute the thread-blocks of the first grid dimension over the chiplets of the GPU
-        self._kernel_chiplet_count = self.chiplet_count(kernelmap_entry, is_persistent, extra_grid_dims)
-        if self._kernel_chiplet_count > 1:
-            # The hardware dispatches thread-block ``f`` to chiplet ``f % chiplets`` in a round-robin
-            # fashion, and the flattened block index is ``blockIdx.x + blockIdx.y * gridDim.x +
-            # blockIdx.z * gridDim.x * gridDim.y``. Padding ``gridDim.x`` to a multiple of the number of
-            # chiplets makes the two trailing terms vanish modulo that number, so the chiplet of a block
-            # is ``blockIdx.x % chiplets`` regardless of ``blockIdx.y`` and ``blockIdx.z``, which the
-            # distribution therefore leaves untouched. Each chiplet receives a contiguous chunk of
-            # ``ceil(grid_size[0] / chiplets)`` blocks of the first dimension (see the block index
-            # computed in ``generate_kernel_scope``), together with the whole of the other dimensions.
-            self._kernel_chiplet_chunk = int_ceil(grid_size[0], self._kernel_chiplet_count)
-            original_grid_size = grid_size
-            grid_size = [self._kernel_chiplet_chunk * self._kernel_chiplet_count] + grid_size[1:]
-            if Config.get_bool("debugprint"):
-                print(
-                    f'Distributing the grid of kernel "{kernelmap_entry.map.label}" over '
-                    f"{self._kernel_chiplet_count} chiplets, adjusting its size from {original_grid_size} to "
-                    f"{grid_size}."
-                )
+        grid_size = self.distribute_over_chiplets(kernelmap_entry, is_persistent, extra_grid_dims, grid_size)
 
         return grid_size, block_size, dims.has_tbmap, extra_dim_offsets
 
@@ -2688,16 +2897,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 
                 bidx_x = _widen_register("blockIdx.x", index_type)
                 if chiplet_count > 1 and i == 0:
-                    # Contiguous partitioning: the chiplet of a block is ``blockIdx.x % chiplets`` and its
-                    # slot within that chiplet is ``blockIdx.x / chiplets``, so chiplet k owns the blocks
-                    # [k * chunk .. (k + 1) * chunk - 1] of this dimension (see ``get_kernel_dimensions``)
-                    block_expr = "((%s %% %d) * %s + %s / %d)" % (
-                        bidx_x,
-                        chiplet_count,
-                        _topy(chiplet_chunk),
-                        bidx_x,
-                        chiplet_count,
-                    )
+                    block_expr = chiplet_block_index(bidx_x, chiplet_count, chiplet_chunk)
                 elif i == 0:
                     block_expr = bidx_x
                 else:
@@ -2882,138 +3082,11 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             dfg_kernel = self._kernel_state.scope_subgraph(self._kernel_map)
             grid_dims, block_dims, has_tbmap, extra_gdim_offsets = self.get_kernel_dimensions(dfg_kernel)
 
-            if self._kernel_map.map == dtypes.ScheduleType.GPU_Persistent and len(scope_map.params) > 1:
-                raise ValueError(
-                    "Only one-dimensional device maps are currently supported for persistent kernel maps (got %d)"
-                )
-
             if self._kernel_map.schedule == dtypes.ScheduleType.GPU_Persistent:
-                is_persistent = True
-                block_dims = self._block_dims
-                node = dfg_scope.source_nodes()[0]
-
-                device_map_range = subsets.Range(scope_map.range[::-1])
-                device_map_dims = device_map_range.size()
-                dsym = [
-                    symbolic.symbol("__DAPB%d" % i, nonnegative=True, integer=True)
-                    for i in range(len(device_map_range))
-                ]
-                bidx = device_map_range.coord_at(dsym)
-
-                # handle dynamic map inputs
-                for e in dace.sdfg.dynamic_map_inputs(dfg, scope_entry):
-                    if e.data is not None and e.data.data == e.dst_conn:
-                        warnings.warn(
-                            f"Dynamic map input name {e.data.data} is same as the dst connector. Will result in a name clash, omitting of code for this assignment is skipped."
-                        )
-                        comment_out_str = "// Omitted name clash on dynamic map input\n//"
-                    else:
-                        comment_out_str = ""
-                    callsite_stream.write(
-                        comment_out_str
-                        + self._cpu_codegen.memlet_definition(
-                            sdfg, e.data, False, e.dst_conn, e.dst.in_connectors[e.dst_conn]
-                        ),
-                        cfg,
-                        state_id,
-                        scope_entry,
-                    )
-
-                # variables that need to be declared + the value they need to be initialized with
-                declarations = []
-
-                for i in range(min(len(device_map_range), 3)):
-                    varname = scope_map.params[-i - 1]
-
-                    # Delinearize third dimension if necessary
-                    if i == 2 and len(device_map_range) > 3:
-                        block_expr = "({} / ({}))".format(
-                            _widen_register("blockIdx.z", index_types[varname]),
-                            _topy(functools.reduce(sympy.Mul, device_map_dims[3:], 1)),
-                        )
-                    else:
-                        block_expr = _widen_register(f"blockIdx.{_named_idx(i)}", index_types[varname])
-                        # If we defaulted to 32 threads per block, offset by thread ID
-                        if not has_tbmap:
-                            block_expr = f"({block_expr} * {_topy(block_dims[i])} + threadIdx.{_named_idx(i)})"
-
-                    expr = _topy(bidx[i]).replace("__DAPB%d" % i, block_expr)
-
-                    declarations.append((varname, expr))
-
-                    self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname])
-
-                # Delinearize beyond the third dimension
-                if len(device_map_range) > 3:
-                    for i in range(3, len(device_map_range)):
-                        varname = scope_map.params[-i - 1]
-                        # true dim i = z / ('*'.join(kdims[i+1:])) % kdims[i]
-                        block_expr = "({} / ({})) % ({})".format(
-                            _widen_register("blockIdx.z", index_types[varname]),
-                            _topy(functools.reduce(sympy.Mul, device_map_dims[i + 1 :], 1)),
-                            _topy(device_map_dims[i]),
-                        )
-
-                        expr = _topy(bidx[i]).replace("__DAPB%d" % i, block_expr)
-
-                        declarations.append((varname, expr))
-
-                        self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname])
-
-                kmap_min = subsets.Range(self._kernel_map.range[::-1]).min_element()
-                kmap_max = subsets.Range(self._kernel_map.range[::-1]).max_element()
-
-                dsym_end = [d + bs - 1 for d, bs in zip(dsym, self._block_dims)]
-                minels = device_map_range.min_element()
-                maxels = device_map_range.max_element()
-                for i, (v, minel, maxel) in enumerate(zip(scope_map.params[::-1], minels, maxels)):
-                    condition = ""
-
-                    # Optimize conditions if they are always true
-                    if i >= 3 or (dsym[i] >= minel) != True:
-                        condition += f"{v} >= {_topy(minel)}"
-                    if (
-                        i >= 3
-                        or (
-                            (dsym_end[i] < maxel) != False
-                            and not symbolic.is_multiple(dsym_end[i], self._block_dims[i])
-                        )
-                        or (self._block_dims[i] > maxel) == True
-                    ):
-                        if len(condition) > 0:
-                            condition += " && "
-                        condition += f"{v} < {_topy(maxel + 1)}"
-
-                    if is_persistent and not has_tbmap:
-                        stride = "{} * {}".format(_widen_register("gridDim.x", index_types[v]), _topy(block_dims[i]))
-                    elif is_persistent and has_tbmap:
-                        stride = "{} * {}".format(
-                            _widen_register("gridDim.x", index_types[v]), _topy(device_map_range[i][2])
-                        )
-                    else:
-                        stride = self._grid_dims[i] if has_tbmap else (kmap_max[i] + 1 - kmap_min[i])
-
-                    if len(condition) > 0:
-                        varname, expr = declarations.pop(0)
-                        callsite_stream.write(
-                            f"for ({index_types[varname].ctype} {varname} = {expr}; {condition}; {varname} += {stride}) {{",
-                            cfg,
-                            state_id,
-                            node,
-                        )
-                    else:
-                        # will only be entered once
-                        varname, expr = declarations.pop(0)
-                        callsite_stream.write(
-                            f"{index_types[varname].ctype} {varname} = {expr};\n{{",
-                            cfg,
-                            state_id,
-                            node,
-                        )
-
-                # Emit internal array allocation here for GPU_ThreadBlock (deallocation handled at MapExit)
-                self._frame.allocate_arrays_in_scope(sdfg, cfg, scope_entry, function_stream, callsite_stream)
-
+                raise CodegenError(
+                    f'GPU_Device map "{scope_map.label}" is in the persistent kernel "{self._kernel_map.label}": '
+                    "LowerPersistentGPUMaps must lower it to a grid-stride loop before GPU code generation"
+                )
             else:  # Device map in Device map
                 brange = subsets.Range(scope_map.range[::-1])
                 kdims = brange.size()
@@ -3462,6 +3535,44 @@ def _topy(arr):
 _DYNAMIC_SHARED_MEMORY_SYMBOL = "__dace_dynsmem_extern"
 
 
+def chiplet_block_index(register: str, chiplets: int, chunk: symbolic.SymbolicType) -> str:
+    """The block of the first grid dimension that ``blockIdx.x``, given as ``register``, stands for.
+
+    Contiguous partitioning: the chiplet of a block is ``blockIdx.x % chiplets`` and its slot within that chiplet is
+    ``blockIdx.x / chiplets``, so chiplet k owns the blocks ``[k * chunk .. (k + 1) * chunk - 1]`` (see
+    ``CUDACodeGen.distribute_over_chiplets``).
+    """
+    return f"(({register} % {chiplets}) * {_topy(chunk)} + {register} / {chiplets})"
+
+
+def kernel_launch_qualifiers(node: nodes.MapEntry, block_dims) -> tuple[str, str]:
+    """The ``__maxnreg__`` and ``__launch_bounds__`` qualifiers of a kernel; a register cap excludes bounds."""
+    assert node.gpu_maxnreg is not None and node.gpu_maxnreg >= 0
+    if node.gpu_maxnreg != 0:
+        return f"__maxnreg__({node.gpu_maxnreg})", ""
+    min_warps = ""
+    if node.gpu_min_warps_per_eu is not None and node.gpu_min_warps_per_eu > 0:
+        min_warps = f",{node.gpu_min_warps_per_eu}"
+    if node.gpu_launch_bounds == "-1":
+        return "", ""
+    if node.gpu_launch_bounds != "0":
+        return "", f"__launch_bounds__({node.gpu_launch_bounds}{min_warps})"
+    if any(symbolic.issymbolic(b) for b in block_dims):
+        return "", ""
+    return "", f"__launch_bounds__({_topy(prod(block_dims))}{min_warps})"
+
+
+def dynamic_shared_memory_request(kernel_name: str, static_bytes: int, dynsmem_size) -> str:
+    """The opt-in to dynamic shared memory beyond the limit of static and dynamic shared memory together, if any."""
+    limit = common.gpu_max_static_shared_memory()
+    if (static_bytes + dynsmem_size > limit) == False:
+        return ""
+    request = f'DACE_KERNEL_REQUEST_DYNAMIC_SHARED_MEMORY({kernel_name}, "{kernel_name}", {_topy(dynsmem_size)});'
+    if symbolic.issymbolic(dynsmem_size):
+        request = f"if (({_topy(dynsmem_size)}) > {limit - static_bytes}) {{\n{request}\n}}"
+    return request
+
+
 def _widen_register(register: str, dtype: dtypes.typeclass) -> str:
     """
     Casts a hardware index or dimension register (e.g., ``blockIdx.x``, ``gridDim.x``) to an index type wider than
@@ -3505,3 +3616,41 @@ def _get_const_params(dfg_scope):
     }
     dynamic_inputs = {e.data.data for e in dace.sdfg.dynamic_map_inputs(state, scope_entry)}
     return input_params - (output_params | toplevel_params | dynamic_inputs)
+
+
+def persistent_blocks_function(
+    kernel_name: str, kernel_entry: nodes.MapEntry, block_dims: list, dynsmem_size, backend: str, state_param: str
+) -> str:
+    """The host function :func:`persistent_blocks_name` names for a persistent kernel: the configured share of the
+    device (``persistent_map_SM_fraction`` x ``persistent_map_occupancy`` blocks, or as many as fit for a grid-strided
+    map), clamped to the blocks resident at once, which a grid barrier needs. A kernel that does not fit even once is an error, never a one-block launch."""
+    threads = functools.reduce(lambda a, b: a * b, block_dims, 1)
+    if symbolic.issymbolic(threads):
+        raise CodegenError(f"Persistent kernel {kernel_name}: the block size {block_dims} must be a constant")
+    sm_attribute = "hipDeviceAttributeMultiprocessorCount" if backend == "hip" else "cudaDevAttrMultiProcessorCount"
+    fraction = Config.get("compiler", "cuda", "persistent_map_SM_fraction")
+    if kernel_entry.map.gpu_grid_strided:
+        occupancy = "per_sm"
+    else:
+        occupancy = Config.get("compiler", "cuda", "persistent_map_occupancy")
+    name = persistent_blocks_name(kernel_entry.map.label)
+    return f"""
+DACE_EXPORTED int {name}({state_param});
+int {name}({state_param})
+{{
+    int device;
+    DACE_GPU_CHECK({backend}GetDevice(&device));
+    int sms;
+    DACE_GPU_CHECK({backend}DeviceGetAttribute(&sms, {sm_attribute}, device));
+    int per_sm = 0;
+    gpuError_t query = {backend}OccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, {kernel_name}, {_topy(threads)}, {_topy(dynsmem_size)});
+    if (query != (gpuError_t)0) {{
+        throw std::runtime_error(std::string("Persistent kernel {kernel_name}: occupancy query failed: ") + gpuGetErrorString(query));
+    }}
+    if (per_sm <= 0) {{
+        throw std::runtime_error("Persistent kernel {kernel_name} does not fit a multiprocessor even once");
+    }}
+    int requested = ((int) ceil({fraction} * sms)) * {occupancy};
+    return std::min(std::max(1, requested), per_sm * sms);
+}}
+"""

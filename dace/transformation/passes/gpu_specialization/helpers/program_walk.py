@@ -12,10 +12,11 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, SDFGState, data
+from dace import SDFG, Memlet, SDFGState, data
 from dace.libraries.standard.nodes.sync import SyncScope
 from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -25,6 +26,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
+from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
 
 #: A container by the SDFG that owns it, or ``UNKNOWN``, which may be any container
 Container = tuple[SDFG, str] | None
@@ -66,8 +68,7 @@ class Containers:
         if desc.transient or sdfg.parent_nsdfg_node is None:
             return (sdfg, name)
         call = sdfg.parent_nsdfg_node
-        outer = [e.data.data for e in sdfg.parent.in_edges(call) if e.dst_conn == name]
-        outer += [e.data.data for e in sdfg.parent.out_edges(call) if e.src_conn == name]
+        outer = [e.data.data for e in sdfg.parent.edges_by_connector(call, name)]
         return self(sdfg.parent_sdfg, outer[0], sdfg.parent) if outer else UNKNOWN
 
 
@@ -125,7 +126,7 @@ class ProgramWalk(ABC):
     def walk_block(self, block: ControlFlowBlock, pending: Pending) -> Pending:
         """What is pending after ``block`` if ``pending`` is before it."""
         if isinstance(block, (BreakBlock, ContinueBlock, ReturnBlock)):
-            target = block.sdfg if isinstance(block, ReturnBlock) else enclosing_loop(block)
+            target = block.sdfg if isinstance(block, ReturnBlock) else enclosing_loops(block)[0]
             jump = (type(block), target)
             self.at_jumps[jump] = self.at_jumps.get(jump, OrderedSet()) | pending
             return OrderedSet()
@@ -199,6 +200,20 @@ def control_names(block: ControlFlowBlock) -> OrderedSet:
     return OrderedSet(str(s) for code in block.get_meta_codeblocks() for s in code.get_free_symbols())
 
 
+def access_node_edges(
+    state: SDFGState, node: nodes.AccessNode
+) -> Iterable[tuple[MultiConnectorEdge[Memlet], nodes.AccessNode, nodes.AccessNode]]:
+    """The edges of ``node`` that copy between two access nodes, such as reductions and casts, with these two."""
+    for edge in state.all_edges(node):
+        path = state.memlet_path(edge)
+        source, target = path[0].src, path[-1].dst
+        if edge.data.is_empty() or not (isinstance(source, nodes.AccessNode) and isinstance(target, nodes.AccessNode)):
+            continue
+        views = [end for end in (source, target) if isinstance(end.desc(state), data.View)]
+        if path[-1].dst_conn != "set" and not any(sdutil.get_view_edge(state, view) in path for view in views):
+            yield edge, source, target
+
+
 def children(state: SDFGState, scope: nodes.EntryNode | None) -> list[nodes.Node]:
     return [node for node in state.scope_children()[scope] if not isinstance(node, nodes.ExitNode)]
 
@@ -206,13 +221,6 @@ def children(state: SDFGState, scope: nodes.EntryNode | None) -> list[nodes.Node
 def last_node(state: SDFGState, node: nodes.Node) -> nodes.Node:
     """The node after which ``node``, with its scope, is done."""
     return state.exit_node(node) if isinstance(node, nodes.EntryNode) else node
-
-
-def enclosing_loop(block: ControlFlowBlock) -> LoopRegion:
-    region = block.parent_graph
-    while not isinstance(region, LoopRegion):
-        region = region.parent_graph
-    return region
 
 
 def add_region_waits(
@@ -226,12 +234,7 @@ def add_region_waits(
         region.add_edge(edge.src, state, edge.data)
         region.add_edge(state, edge.dst, InterstateEdge())
     for block, scope in waits.after.items():
-        state = region.add_state(f"__gpu_sync_after_{block.label}")
-        add_wait(state, scope)
-        for edge in region.out_edges(block):
-            region.remove_edge(edge)
-            region.add_edge(state, edge.dst, edge.data)
-        region.add_edge(block, state, InterstateEdge())
+        add_wait(region.add_state_after(block, f"__gpu_sync_after_{block.label}"), scope)
     if waits.at_start is not None:
         start = region.start_block
         state = region.add_state(f"__gpu_sync_before_{start.label}", is_start_block=True)

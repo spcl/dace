@@ -226,13 +226,12 @@ def is_cuda_codegen_in_device(framecode) -> bool:
     Check the state of the CUDA code generator, whether it is inside device code.
     """
     from dace.codegen.targets.cuda import CUDACodeGen
-    from dace.codegen.targets.new_gpu import NewGPUCodeGen
 
     if framecode is None:
         cuda_codegen_in_device = False
     else:
         for codegen in framecode.targets:
-            if isinstance(codegen, (CUDACodeGen, NewGPUCodeGen)):
+            if isinstance(codegen, CUDACodeGen):
                 cuda_codegen_in_device = codegen._in_device_code
                 break
         else:

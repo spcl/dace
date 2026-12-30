@@ -80,8 +80,6 @@ def _generate(program, chiplets=None, allow_distribution=None):
     with dace.config.temporary_config():
         # Set explicitly, so that the test does not depend on the GPU of the machine it runs on
         dace.config.Config.set("compiler", "cuda", "backend", value="hip")
-        # Only the old GPU code generator distributes thread-blocks over chiplets
-        dace.config.Config.set("compiler", "cuda", "implementation", value="old")
         if chiplets is not None:
             dace.config.Config.set("compiler", "cuda", "chiplet_number", value=chiplets)
 
@@ -120,6 +118,7 @@ def test_chiplet_distribution():
     assert re.search(r"if \(\w+ < %d\)" % M, code)
 
 
+@pytest.mark.old_gpu_codegen_only  # The new generator takes kernels with thread-block maps only
 def test_chiplet_distribution_without_threadblock_map(monkeypatch):
     # Kernels without an inner thread-block map offset the block index by the thread index
     # themselves. `AddThreadBlockMap` inserts such a map into every simple kernel, so it is
@@ -167,7 +166,6 @@ def test_detected_chiplet_number_is_written_back(monkeypatch):
 
     with dace.config.temporary_config():
         dace.config.Config.set("compiler", "cuda", "backend", value="hip")
-        dace.config.Config.set("compiler", "cuda", "implementation", value="old")
         common.get_gpu_backend.cache_clear()
         common.get_gpu_chiplet_count.cache_clear()
         try:
@@ -242,6 +240,7 @@ def test_chiplet_distribution_disabled_per_map():
     assert not [w for w in caught if re.search(r"chiplets?[ ,.]|chiplet_number", str(w.message))]
 
 
+@pytest.mark.old_gpu_codegen_only  # The new generator takes kernels with thread-block maps only
 def test_chiplet_distribution_disabled_per_map_without_threadblock_map(monkeypatch):
     # Same, for a kernel whose map is the kernel map itself (see the test above)
     monkeypatch.setattr(AddThreadBlockMap, "can_be_applied", lambda *args, **kwargs: False)

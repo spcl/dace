@@ -5,6 +5,7 @@ import copy
 from typing import Any
 
 from dace import data, dtypes, nodes, subsets
+from dace.libraries.standard.environments.cuda import BlockCollective
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState
@@ -390,6 +391,8 @@ def _build_pe_loop(
             f"__pending = __stream.{method}pending();",
             language=dtypes.Language.CPP,
         )
+        if block_pes:
+            tasklet.environments = {BlockCollective.full_class_path()}
         poll.add_edge(poll.add_read(stream), None, tasklet, "__stream", Memlet(data=stream, subset="0", dynamic=True))
         poll.add_edge(tasklet, "__pending", poll.add_write(pending), None, Memlet(data=pending, subset="0"))
     task.add_node(body_state, is_start_block=True)
@@ -403,6 +406,8 @@ def _build_pe_loop(
         f"__stream.{method}task_done(__count);",
         language=dtypes.Language.CPP,
     )
+    if block_pes:
+        tasklet.environments = {BlockCollective.full_class_path()}
     done.add_edge(done.add_read(count), None, tasklet, "__count", Memlet(data=count, subset="0"))
     done.add_edge(tasklet, "__stream", done.add_write(stream), None, Memlet(data=stream, subset="0", dynamic=True))
     nsdfg.reset_cfg_list()

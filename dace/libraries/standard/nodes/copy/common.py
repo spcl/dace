@@ -414,13 +414,14 @@ def _build_shmem_collective_copy_code(
     ):
         bdims = ", ".join(sym2cpp(b) for b in block_dims)
         args = f"{inp.dtype.ctype}, {bdims}, {sym2cpp(copy_shape[0])}"
+        is_async = "false" if node.sync else "true"
         if out.storage == dtypes.StorageType.GPU_Shared:
             return (
-                f"dace::GlobalToShared1D<{args}, {sym2cpp(dst_strides[0])}, false>"
+                f"dace::GlobalToShared1D<{args}, {sym2cpp(dst_strides[0])}, {is_async}>"
                 f"({in_conn}, {sym2cpp(src_strides[0])}, {out_conn});"
             )
         return (
-            f"dace::SharedToGlobal1D<{args}, false>::Copy"
+            f"dace::SharedToGlobal1D<{args}, {is_async}>::Copy"
             f"({in_conn}, {sym2cpp(src_strides[0])}, {out_conn}, {sym2cpp(dst_strides[0])});"
         )
 

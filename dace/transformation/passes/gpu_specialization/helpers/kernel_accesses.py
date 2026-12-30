@@ -9,8 +9,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, data, dtypes, subsets, symbolic
-from dace.codegen.targets.cpp import is_write_conflicted
-from dace.libraries.standard.environments.cuda import BlockBarrier
+from dace.libraries.standard.environments.cuda import BlockBarrier, BlockCollective
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import scope_contains_scope
@@ -26,13 +25,12 @@ from dace.sdfg.state import (
 from dace.transformation.passes.gpu_specialization.helpers.program_walk import (
     UNKNOWN,
     Containers,
+    access_node_edges,
     children,
     control_names,
 )
 
 READ, WRITE = "read", "write"
-
-COMMON_STORAGES = (dtypes.StorageType.GPU_Shared, dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned)
 
 
 class Level(IntEnum):
@@ -59,11 +57,16 @@ class Effects:
 
     #: It contains a barrier of the block, and shared memory of its own
     block_barrier: bool = False
+    #: The threads of the block run it together, with a barrier before it, and get the same outputs, which are complete
+    block_collective: bool = False
     #: Its writes complete by an event that their readers wait for, so a barrier does not make them visible
     own_event: bool = False
 
 
-TASKLET_EFFECTS: dict[str, Effects] = {BlockBarrier.full_class_path(): Effects(block_barrier=True)}
+TASKLET_EFFECTS: dict[str, Effects] = {
+    BlockBarrier.full_class_path(): Effects(block_barrier=True),
+    BlockCollective.full_class_path(): Effects(block_collective=True),
+}
 
 
 @dataclass(frozen=True)
@@ -162,7 +165,11 @@ class KernelAccesses:
         if container is UNKNOWN:
             return True
         owner, name = container
-        return name in owner.arrays and owner.arrays[name].storage in COMMON_STORAGES
+        return name in owner.arrays and owner.arrays[name].storage in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
+
+    @staticmethod
+    def is_queue(container: Any) -> bool:
+        return container is not UNKNOWN and isinstance(container[0].arrays[container[1]], data.Stream)
 
     def level(self, names: Iterable[Any]) -> Level:
         """The widest group of threads that agree on all of ``names``."""
@@ -181,8 +188,8 @@ class KernelAccesses:
                 if any(source in changing for source in fact.sources):
                     changing.add(fact.target)
             for container in common:
-                # All threads that read one element of it get the same value
-                levels[container] = self.widest
+                # All threads that read one element of it get the same value, but each pops its own from a queue
+                levels[container] = Level.THREAD if self.is_queue(container) else self.widest
         return levels, changing | common
 
     def learn_scope(self, state: SDFGState, scope: nodes.EntryNode | None, controls: tuple, maps: dict) -> None:
@@ -202,17 +209,22 @@ class KernelAccesses:
                 used = self.names(state.sdfg, node.free_symbols, state)
                 for edge in state.in_edges(node):
                     used += self.names(state.sdfg, used_names(edge), state)
+                limit = Level.GRID if same_code and not node.location else Level.THREAD
+                if self.is_block_collective(state, node):
+                    used, limit = (), Level.BLOCK
                 for edge in state.out_edges(node):
                     if not edge.data.is_empty():
                         offsets = self.names(state.sdfg, edge.data.free_symbols, state)
-                        limit = Level.GRID if same_code and not node.location else Level.THREAD
                         target = self.container(state.sdfg, edge.data.data, state)
                         self.facts.append(Fact(target, used + offsets + controls, limit, changes=True))
             elif isinstance(node, nodes.AccessNode):
                 for edge, source, target in direct_copies(state, node):
-                    sources = self.names(state.sdfg, [source.data, *edge.data.free_symbols], state)
+                    is_collective = self.is_block_collective(state, source)
+                    values = [] if is_collective else [source.data]
+                    sources = self.names(state.sdfg, [*values, *edge.data.free_symbols], state)
+                    limit = Level.BLOCK if is_collective else Level.GRID
                     target = self.container(state.sdfg, target.data, state)
-                    self.facts.append(Fact(target, sources + controls, changes=True))
+                    self.facts.append(Fact(target, sources + controls, limit, changes=True))
 
     def learn_map(self, state: SDFGState, entry: nodes.EntryNode, controls: tuple, maps: dict) -> None:
         inputs = OrderedSet()
@@ -366,7 +378,25 @@ class KernelAccesses:
     @staticmethod
     def effects(node: nodes.Node) -> Effects:
         declared = [TASKLET_EFFECTS[e] for e in node.environments if e in TASKLET_EFFECTS]
-        return Effects(any(e.block_barrier for e in declared), any(e.own_event for e in declared))
+        return Effects(
+            block_barrier=any(e.block_barrier for e in declared),
+            block_collective=any(e.block_collective for e in declared),
+            own_event=any(e.own_event for e in declared),
+        )
+
+    def is_block_collective(self, state: SDFGState, node: nodes.Node) -> bool:
+        """Whether a tasklet declares it, or ``node`` is a queue that the block pops into its shared memory."""
+        if isinstance(node, nodes.CodeNode):
+            return self.effects(node).block_collective
+        return (
+            isinstance(node, nodes.AccessNode)
+            and isinstance(node.desc(state), data.Stream)
+            and any(
+                target.desc(state).storage == dtypes.StorageType.GPU_Shared
+                for _, source, target in access_node_edges(state, node)
+                if source is node and not isinstance(target.desc(state), data.Stream)
+            )
+        )
 
     def has_barrier(self, state: SDFGState, node: nodes.Node) -> bool:
         """Whether a tasklet in ``node`` contains a barrier of the block."""
@@ -377,6 +407,8 @@ class KernelAccesses:
 
     @staticmethod
     def write_kind(state: SDFGState, edge: Any) -> str:
+        from dace.codegen.targets.cpp import is_write_conflicted  # The code generators import this module
+
         return f"update {edge.data.wcr}" if edge.data.wcr and is_write_conflicted(state, edge) else WRITE
 
     def access(
@@ -385,7 +417,9 @@ class KernelAccesses:
         """The access of ``node`` to ``subset`` of ``name``, or to unknown elements; empty for private memory."""
         container = self.container(state.sdfg, name, state)
         desc = state.sdfg.arrays[name]
-        if not self.is_common(container) or (container is UNKNOWN and desc.storage not in COMMON_STORAGES):
+        if not self.is_common(container) or (
+            container is UNKNOWN and desc.storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
+        ):
             return OrderedSet()
         if isinstance(desc, data.Stream):
             kind = "queue operation"  # Atomic: a queue orders its elements itself
@@ -432,8 +466,7 @@ class KernelAccesses:
                 or (sdfg.parent, sdfg.parent.entry_node(call)) not in self.maps
             ):
                 return True
-            edges = [e for e in sdfg.parent.in_edges(call) if e.dst_conn == name]
-            edges += [e for e in sdfg.parent.out_edges(call) if e.src_conn == name]
+            edges = list(sdfg.parent.edges_by_connector(call, name))
             symbols = [(sdfg.parent_sdfg, str(s)) for e in edges for s in e.data.free_symbols]
             if not edges or any(s in self.changing or s in self.axes for s in symbols):
                 return False
@@ -472,16 +505,9 @@ def used_names(edge: Any) -> OrderedSet:
 
 
 def direct_copies(state: SDFGState, node: nodes.AccessNode) -> Iterable[tuple[Any, nodes.AccessNode, nodes.AccessNode]]:
-    """The edges between access nodes that run where ``node`` is, such as reductions and casts, with their two ends."""
+    """The :func:`access_node_edges` that run where ``node`` is, not at their other end."""
     scopes = state.scope_dict()
-    for edge in state.all_edges(node):
-        path = state.memlet_path(edge)
-        source, target = path[0].src, path[-1].dst
-        if edge.data.is_empty() or not (isinstance(source, nodes.AccessNode) and isinstance(target, nodes.AccessNode)):
-            continue
-        views = [end for end in (source, target) if isinstance(end.desc(state), data.View)]
-        if path[-1].dst_conn == "set" or any(sdutil.get_view_edge(state, view) in path for view in views):
-            continue
+    for edge, source, target in access_node_edges(state, node):
         is_staged_in = scopes[source] is not scopes[target] and scope_contains_scope(scopes, source, target)
         if node is (target if is_staged_in else source):
             yield edge, source, target

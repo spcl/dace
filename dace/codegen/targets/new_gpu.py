@@ -1,42 +1,20 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""New GPU code generator: emits kernels, streams, and host glue for GPU SDFGs."""
+"""New GPU code generator: emits kernels and their launches for SDFGs whose copies, stream and waits are explicit."""
 
 from dataclasses import replace
 from typing import TYPE_CHECKING
-
-from ordered_set import OrderedSet
 
 import dace
 from dace import Memlet, dtypes, registry, symbolic
 from dace import data as dt
 from dace.codegen import common
-from dace.codegen.codeobject import CodeObject
-from dace.codegen.common import update_persistent_desc
-from dace.codegen.dispatcher import DefinedType, TargetDispatcher, VariableType
+from dace.codegen.dispatcher import TargetDispatcher, VariableType
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.prettycode import CodeIOStream
-from dace.codegen.target import TargetCodeGenerator
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
-from dace.codegen.targets.cuda import _DYNAMIC_SHARED_MEMORY_SYMBOL, CUDACodeGen
-from dace.codegen.targets.gpu_data_streams import allocate_data_stream, deallocate_data_stream, mark_device_queues
-from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
-    dynamic_map_input_args,
-    dynamic_shared_memory_request,
-    location_condition,
-    location_index_exprs,
-    plan_shared_memory,
-    pool_release_states,
-    pooled_transients,
-    reset_shared_code,
-)
-from dace.codegen.targets.new_gpu_helpers.scope_strategies import (
-    KernelScopeGenerator,
-    ScopeManager,
-    ThreadBlockScopeGenerator,
-    WarpScopeGenerator,
-)
-from dace.config import Config
+from dace.codegen.targets.cuda import CUDACodeGen, dynamic_shared_memory_request, mark_device_queues
+from dace.codegen.targets.new_gpu_scopes import KernelScopeGenerator, WarpScopeGenerator
 from dace.frontend import operations
 from dace.libraries.standard.environments.cuda import CooperativeLaunch
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
@@ -46,31 +24,22 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import is_in_scope, scope_contains_scope
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation import gpu_helpers
-from dace.transformation.passes import gpu_shared_memory
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
-from dace.transformation.passes.gpu_specialization.insert_block_barriers import InsertBlockBarriers
+from dace.transformation.passes.gpu_specialization.insert_kernel_barriers import InsertKernelBarriers
 
 if TYPE_CHECKING:
-    from dace.codegen.targets.cpu import CPUCodeGen
     from dace.codegen.targets.framecode import DaCeCodeGenerator
 
 #: The schedules this code generator emits
 NEW_GPU_SCHEDULES = [
     dtypes.ScheduleType.GPU_Device,
+    dtypes.ScheduleType.GPU_Persistent,
     dtypes.ScheduleType.GPU_ThreadBlock,
     dtypes.ScheduleType.GPU_Warp,
 ]
 
 #: GPU schedules this code generator refuses
 UNSUPPORTED_GPU_SCHEDULES = [schedule for schedule in dtypes.GPU_SCHEDULES if schedule not in NEW_GPU_SCHEDULES]
-
-#: The values this code generator implements of the options that it cannot honor in full
-SUPPORTED_OPTIONS = {
-    "chiplet_number": (0, 1),
-    "syncdebug": (False,),
-    "gpu_stream_scheduler": ("auto",),
-    "synchronize_on_exit": (True,),
-}
 
 #: The one stream that runs all GPU work of a program
 GPU_STREAM = common.gpu_stream_expr(0)
@@ -85,70 +54,24 @@ def copy_site(state: SDFGState, src_node: nodes.Node, dst_node: nodes.Node) -> n
 
 
 @registry.autoregister_params(name="new_gpu")
-class NewGPUCodeGen(TargetCodeGenerator):
-    """New GPU code generator."""
-
-    target_name = "new_gpu"
-    title = "CUDA"
+class NewGPUCodeGen(CUDACodeGen):
+    """Emits what the passes before it made explicit. Arrays, nested SDFGs, tasklets, thread-block maps and the runtime
+    code are those of :class:`CUDACodeGen`. Kernels, their launches, warp maps and copies are its own, and it places no
+    copy, stream or wait itself."""
 
     def __init__(self, frame_codegen: "DaCeCodeGenerator", sdfg: SDFG):
-
-        self._frame: DaCeCodeGenerator = frame_codegen
-        self._dispatcher: TargetDispatcher = frame_codegen.dispatcher
-
-        self._in_device_code = False
-        self._cpu_codegen: CPUCodeGen | None = None
-
-        self.backend: str = common.get_gpu_backend()
-        self.language = "cu" if self.backend == "cuda" else "cpp"
-        target_type = "" if self.backend == "cuda" else self.backend
-        self._codeobject = CodeObject(
-            sdfg.name + "_" + "cuda", "", self.language, NewGPUCodeGen, "CUDA", target_type=target_type
-        )
-
-        self._localcode = CodeIOStream()
-        self._globalcode = CodeIOStream()
-        self._initcode = CodeIOStream()
-        self._exitcode = CodeIOStream()
-
-        self._global_sdfg: SDFG = sdfg
-
-        # The state after which each pooled array is released early. The end of its lifetime must not free it again
-        self.pool_release: dict[tuple[SDFG, str], SDFGState] = {}
-        # Read by the CPU codegen of a calling codegen; this one passes no extra nested-SDFG arguments
-        self.extra_nsdfg_args: list[tuple[str, str, str]] = []
-
-        self._cpu_codegen = self._dispatcher.get_generic_node_dispatcher()
-        # Unsupported schedules are dispatched here too, so they are refused by name
-        self._dispatcher.register_map_dispatcher(NEW_GPU_SCHEDULES + UNSUPPORTED_GPU_SCHEDULES, self)
-        self._dispatcher.register_node_dispatcher(self, self.node_dispatch_predicate)
-        self._dispatcher.register_state_dispatcher(self, self.state_dispatch_predicate)
-
-        gpu_storage = dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
-        self._dispatcher.register_array_dispatcher(gpu_storage, self)
-        self._dispatcher.register_array_dispatcher(dtypes.StorageType.CPU_Pinned, self)
-        for storage in gpu_storage:
-            for other_storage in dtypes.StorageType:
-                self._dispatcher.register_copy_dispatcher(storage, other_storage, None, self)
-                self._dispatcher.register_copy_dispatcher(other_storage, storage, None, self)
-
+        super().__init__(frame_codegen, sdfg)
+        self._cuda_streams = 1
         self._current_kernel_spec: KernelSpec | None = None
-        self._kernel_arglists: dict[nodes.MapEntry, dict[str, dt.Data]] = {}
+
+    def allocation_stream_expr(self, node: nodes.AccessNode) -> str:
+        return GPU_STREAM
+
+    def _emits_grid_barrier(self, state: SDFGState, scope_entry: nodes.EntryNode) -> bool:
+        return False  # The barriers are nodes
 
     def preprocess(self, sdfg: SDFG):
-        """Prepare the SDFG for GPU code generation.
-
-        All SDFG-level transformation lives in :class:`GPUCodegenPreprocessPipeline`;
-        this method only does framecode-target bookkeeping (statestruct entry, cache
-        rebuild, stream manager, pool-release, per-kernel arglists).
-        """
-        for option, supported in SUPPORTED_OPTIONS.items():
-            value = Config.get("compiler", "cuda", option)
-            if value not in supported:
-                raise NotImplementedError(
-                    f"The new GPU code generator does not implement `compiler.cuda.{option}` = {value}. Set it to "
-                    f"{supported[0]}, or `compiler.cuda.implementation` to old."
-                )
+        self.create_code_object(sdfg)
         self._frame.statestruct.append("dace::cuda::Context *gpu_context;")
         self._dispatcher._used_targets.add(self)
 
@@ -160,39 +83,34 @@ class NewGPUCodeGen(TargetCodeGenerator):
                 raise NotImplementedError(
                     f"The new GPU code generator does not implement {schedule.name} maps ({node.map.label}) yet"
                 )
+            node.map.gpu_force_syncthreads = False  # InsertKernelBarriers knows where the threads must wait
         # Streams popped on the device become work queues, which every use must agree on
         mark_device_queues(sdfg)
         GPUCodegenPreprocessPipeline().apply_pass(sdfg, {})
-        self._globalcode.write(plan_shared_memory(sdfg))
+        self.plan_shared_memory(sdfg)
 
         # Library-node expansion adds new nested SDFGs with new cfg_ids; re-seed
         # the framecode's symbol/constant cache so lookups succeed for them.
         self._frame.resolve_symbols_and_constants(sdfg)
 
-        InsertBlockBarriers().apply_pass(sdfg, {})
-        # Its barriers come after the pipeline expanded the library nodes
+        InsertKernelBarriers().apply_pass(sdfg, {})
+        # The barriers are the only library nodes left
         sdfg.expand_library_nodes(recursive=True)
 
-        self.pool_release = pool_release_states(sdfg)
+        self._compute_pool_release(sdfg)
+        self.pool_released_early = set(self.pool_release)
 
-        shared_transients = {}
-        for state, node, defined_syms in sdutil.traverse_sdfg_with_defined_symbols(sdfg, recursive=True):
-            if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device:
-                if state.parent not in shared_transients:
-                    shared_transients[state.parent] = state.parent.shared_transients()
-                # A constant array is declared in the device code, so it is not an argument as well
-                constants = state.sdfg.constants
-                arglist = state.scope_subgraph(node).arglist(defined_syms, shared_transients[state.parent])
-                self._kernel_arglists[node] = {name: desc for name, desc in arglist.items() if name not in constants}
-                self._kernel_arglists[node].update(dynamic_map_input_args(state, node))
-
-    @property
-    def has_initializer(self) -> bool:
-        return True
-
-    @property
-    def has_finalizer(self) -> bool:
-        return True
+        self.collect_kernel_arguments(sdfg)
+        for kernel_sdfg, state, kernel in gpu_helpers.gpu_kernels(sdfg):
+            arguments = self._arglists[kernel]
+            # A constant array is declared in the device code, so it is not an argument as well
+            for name in arguments.keys() & kernel_sdfg.constants.keys():
+                del arguments[name]
+            # The stream travels separately
+            for edge in dace.sdfg.dynamic_map_inputs(state, kernel):
+                desc = kernel_sdfg.arrays[edge.data.data]
+                if desc.dtype != dtypes.gpuStream_t:
+                    arguments[edge.data.data] = desc
 
     def generate_scope(
         self,
@@ -206,8 +124,8 @@ class NewGPUCodeGen(TargetCodeGenerator):
         scope_entry = dfg_scope.source_nodes()[0]
         schedule = scope_entry.map.schedule
         if not self._in_device_code:
-            if schedule != dtypes.ScheduleType.GPU_Device:
-                raise ValueError(f"The outermost GPU map {scope_entry.map.label} must be a GPU_Device map")
+            if schedule not in dtypes.GPU_KERNEL_SCHEDULES:
+                raise ValueError(f"The outermost GPU map {scope_entry.map.label} must be a kernel, not {schedule.name}")
             state = cfg.state(state_id)
             scope_exit = dfg_scope.sink_nodes()[0]
             scope_entry_stream = CodeIOStream()
@@ -225,6 +143,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
             kernel_spec = KernelSpec(cudaCodeGen=self, sdfg=sdfg, cfg=cfg, dfg_scope=dfg_scope, state_id=state_id)
             self._current_kernel_spec = kernel_spec
+            self._grid_dims, self._block_dims = kernel_spec.grid_dims, kernel_spec.block_dims
 
             self.define_variables_in_kernel_scope(sdfg, self._dispatcher)
             self.declare_and_invoke_kernel_wrapper(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
@@ -245,6 +164,10 @@ class NewGPUCodeGen(TargetCodeGenerator):
             self._in_device_code = False
 
             self.generate_kernel_wrapper(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
+            if schedule == dtypes.ScheduleType.GPU_Persistent:
+                self.write_persistent_blocks_function(
+                    kernel_spec.kernel_name, scope_entry, kernel_spec.block_dims, cfg, state_id, function_stream
+                )
 
             self._dispatcher.defined_vars.exit_scope(scope_entry)
 
@@ -253,13 +176,15 @@ class NewGPUCodeGen(TargetCodeGenerator):
 
             return
 
-        for strategy in (ThreadBlockScopeGenerator, WarpScopeGenerator):
-            if strategy.SCHEDULE == schedule:
-                strategy(codegen=self).generate(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
-                return
-        raise NotImplementedError(
-            f"GPU code generation does not implement {schedule.name} maps nested in a kernel ({scope_entry.map.label})"
-        )
+        if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            self.generate_devicelevel_scope(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
+        elif schedule == dtypes.ScheduleType.GPU_Warp:
+            WarpScopeGenerator(codegen=self).generate(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
+        else:
+            raise NotImplementedError(
+                f"GPU code generation does not implement {schedule.name} maps nested in a kernel "
+                f"({scope_entry.map.label})"
+            )
 
     def define_variables_in_kernel_scope(self, sdfg: SDFG, dispatcher: TargetDispatcher):
         """Register every kernel argument in the dispatcher under its device-side pointer name.
@@ -303,7 +228,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ):
-
         scope_entry = dfg_scope.source_nodes()[0]
 
         kernel_spec: KernelSpec = self._current_kernel_spec
@@ -370,7 +294,6 @@ class NewGPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ):
-
         scope_entry = dfg_scope.source_nodes()[0]
 
         kernel_spec: KernelSpec = self._current_kernel_spec
@@ -499,7 +422,8 @@ class NewGPUCodeGen(TargetCodeGenerator):
         src_node: nodes.AccessNode,
         dst_node: nodes.AccessNode,
     ) -> str:
-        """A block-level reduction copy through ``dace::SharedToGlobal1D``.
+        """A block-level reduction copy through ``dace::SharedToGlobal1D``, without its barrier:
+        :class:`InsertKernelBarriers` places one if it is needed.
 
         :raises NotImplementedError: The copy is not a static 1-D shared-to-global one.
         """
@@ -524,7 +448,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
             accum, custom = f"::template Accum<dace::ReductionType::{redtype.name}>", []
         bdims = ", ".join(sym2cpp(b) for b in self._current_kernel_spec.block_dims)
         args = ", ".join([src_expr, sym2cpp(src_strides[0]), dst_expr, sym2cpp(dst_strides[0])] + custom)
-        return f"dace::SharedToGlobal1D<{dst.dtype.ctype}, {bdims}, {sym2cpp(copy_shape[0])}, false>{accum}({args});"
+        return f"dace::SharedToGlobal1D<{dst.dtype.ctype}, {bdims}, {sym2cpp(copy_shape[0])}, true>{accum}({args});"
 
     def state_dispatch_predicate(self, sdfg, state):
         """Return True iff this codegen should drive code emission for ``state``.
@@ -532,7 +456,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
         A state is claimed when it holds a pooled allocation that still needs to be released,
         or when code generation is already inside a device-side kernel.
         """
-        return state in self.pool_release.values() or self._in_device_code
+        return any(state is last for last, _ in self.pool_release.values()) or self._in_device_code
 
     def node_dispatch_predicate(self, sdfg, state, node):
         """Return True iff ``node`` should be emitted by this codegen.
@@ -552,13 +476,12 @@ class NewGPUCodeGen(TargetCodeGenerator):
         callsite_stream: CodeIOStream,
         generate_state_footer: bool = False,
     ):
-
         self._frame.generate_state(sdfg, cfg, state, function_stream, callsite_stream)
 
         # Release the pooled arrays this state uses last. Its kernels may still run, so the release goes to the stream.
         if not self._in_device_code:
             backend = self.backend
-            for (pool_sdfg, name), pool_state in self.pool_release.items():
+            for (pool_sdfg, name), (pool_state, _) in self.pool_release.items():
                 if (pool_sdfg is not sdfg) or (pool_state is not state):
                     continue
 
@@ -569,6 +492,7 @@ class NewGPUCodeGen(TargetCodeGenerator):
                     ptrname = f"({ptrname} - {sym2cpp(data_descriptor.start_offset)})"
 
                 callsite_stream.write(f"DACE_GPU_CHECK({backend}FreeAsync({ptrname}, {GPU_STREAM}));\n", pool_sdfg)
+                self._emit_sync(callsite_stream)
 
         for instr in self._frame._dispatcher.instrumentation.values():
             if instr is not None:
@@ -584,419 +508,17 @@ class NewGPUCodeGen(TargetCodeGenerator):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ):
-
-        # Exact type, not isinstance: subclasses (e.g. RTLTasklet) belong to the CPU codegen
-        if type(node) is nodes.NestedSDFG and self._in_device_code:
-            self._generate_NestedSDFG(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
-        elif type(node) is nodes.Tasklet and self._in_device_code:
-            self._generate_Tasklet(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
-        elif type(node) is nodes.MapExit and node.schedule in NEW_GPU_SCHEDULES:
-            # A GPU MapExit is closed by the kernel's scope manager; suppress the CPU fallback.
-            return
-        elif isinstance(node, nodes.LibraryNode) and self._in_device_code:
+        if type(node) is nodes.MapExit and node.schedule in (
+            *dtypes.GPU_KERNEL_SCHEDULES,
+            dtypes.ScheduleType.GPU_Warp,
+        ):
+            return  # Closed by the scope manager of the map
+        if isinstance(node, nodes.LibraryNode) and self._in_device_code:
             raise NotImplementedError(
                 f"Library node {node.label} ({type(node).__name__}) in a kernel is not expanded: "
-                "GPUCodegenPreprocessPipeline's ExpandLibraryNodes must expand it before GPU code generation"
+                "GPUCodegenPreprocessPipeline's ExpandForKernelBarriers must expand it before GPU code generation"
             )
-        else:
-            self._cpu_codegen.generate_node(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
-
-    def runs_on_whole_warps(self, scope_entry: nodes.EntryNode) -> bool:
-        return scope_entry in self._current_kernel_spec.whole_warp_maps
-
-    def generate_nsdfg_header(self, sdfg, cfg, state, state_id, node, memlet_references, sdfg_label):
-        # As the kernel's own parameters: another thread may write global memory that this function reads
-        may_alias = OrderedSet(
-            name
-            for name, desc in node.sdfg.arrays.items()
-            if desc.storage not in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register)
-        )
-        return "DACE_DFI " + self._cpu_codegen.generate_nsdfg_header(
-            sdfg,
-            cfg,
-            state,
-            state_id,
-            node,
-            memlet_references,
-            sdfg_label,
-            state_struct=False,
-            may_alias=may_alias,
-        )
-
-    def generate_nsdfg_call(self, sdfg, cfg, state, node, memlet_references, sdfg_label):
-        return self._cpu_codegen.generate_nsdfg_call(
-            sdfg, cfg, state, node, memlet_references, sdfg_label, state_struct=False
-        )
-
-    def generate_nsdfg_arguments(self, sdfg, cfg, dfg, state, node):
-        return self._cpu_codegen.generate_nsdfg_arguments(sdfg, cfg, dfg, state, node)
-
-    def _generate_NestedSDFG(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
-        state_id: int,
-        node: nodes.NestedSDFG,
-        function_stream: CodeIOStream,
-        callsite_stream: CodeIOStream,
-    ):
-        old_codegen = self._cpu_codegen.calling_codegen
-        self._cpu_codegen.calling_codegen = self
-
-        dispatcher: TargetDispatcher = self._dispatcher
-        dispatcher.defined_vars.enter_scope(node)
-
-        self._cpu_codegen._generate_NestedSDFG(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
-
-        dispatcher.defined_vars.exit_scope(node)
-
-        self._cpu_codegen.calling_codegen = old_codegen
-
-    def _generate_Tasklet(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
-        state_id: int,
-        node: nodes.Tasklet,
-        function_stream: CodeIOStream,
-        callsite_stream: CodeIOStream,
-    ):
-
-        tasklet: nodes.Tasklet = node
-        kernel_spec = self._current_kernel_spec
-        with ScopeManager(cfg, dfg, state_id, callsite_stream) as scope_manager:
-            # ``location`` guards run the tasklet on a specific slice of threads/warps/blocks.
-            for name, index_expr in location_index_exprs(kernel_spec.grid_dims, kernel_spec.block_dims):
-                if name in tasklet.location:
-                    scope_manager.open(condition=location_condition(name, index_expr, tasklet.location[name]))
-
-            old_codegen = self._cpu_codegen.calling_codegen
-            self._cpu_codegen.calling_codegen = self
-            self._cpu_codegen._generate_Tasklet(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
-            self._cpu_codegen.calling_codegen = old_codegen
-
-    def declare_array(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
-        state_id: int,
-        node: nodes.AccessNode,
-        nodedesc: dt.Data,
-        function_stream: CodeIOStream,
-        declaration_stream: CodeIOStream,
-    ):
-
-        ptrname = ptr(node.data, nodedesc, sdfg, self._frame)
-        fsymbols = self._frame.symbols_and_constants(sdfg)
-
-        # ``dfg`` is None iff ``nodedesc`` is non-free-symbol dependent (see
-        # DaCeCodeGenerator.determine_allocation_lifetime); skip the
-        # ``is_nonfree_sym_dependent`` check when dfg is None and ``nodedesc`` is a View.
-        if dfg and not sdutil.is_nonfree_sym_dependent(node, nodedesc, dfg, fsymbols):
-            raise NotImplementedError(
-                "declare_array is only for variables that require separate declaration and allocation."
-            )
-
-        dynamic_shared = gpu_shared_memory.is_dynamic_shared_memory_buffer(nodedesc)
-        if nodedesc.storage == dtypes.StorageType.GPU_Shared and not dynamic_shared:
-            raise NotImplementedError(
-                f'Shared memory container "{node.data}" is placed in static shared memory, '
-                "which requires a size known before the kernel starts"
-            )
-
-        if nodedesc.storage == dtypes.StorageType.Register:
-            raise ValueError("Dynamic allocation of registers is not allowed")
-
-        if (
-            nodedesc.storage not in {dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned}
-            and not dynamic_shared
-        ):
-            raise NotImplementedError(f"CUDA: Unimplemented storage type {nodedesc.storage.name}.")
-
-        if self._dispatcher.declared_arrays.has(ptrname):
-            return
-
-        array_type = dtypes.pointer(nodedesc.dtype)
-        declaration_stream.write(f"{VariableType(array_type).declare(ptrname)};\n", cfg, state_id, node)
-        self._dispatcher.declared_arrays.add(ptrname, DefinedType.Pointer, array_type)
-
-    def allocate_array(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
-        state_id: int,
-        node: nodes.AccessNode,
-        nodedesc: dt.Data,
-        function_stream: CodeIOStream,
-        declaration_stream: CodeIOStream,
-        allocation_stream: CodeIOStream,
-    ):
-        """Declare and allocate a data container, dispatching on its storage type.
-
-        Views and references fall through to the CPU codegen.  The actual allocation for
-        GPU/CPU-pinned/shared arrays is delegated to ``_prepare_<storage>_array``.
-        """
-        dataname = ptr(node.data, nodedesc, sdfg, self._frame)
-
-        if self._dispatcher.defined_vars.has(dataname):
-            return
-
-        if isinstance(nodedesc, dace.data.Stream):
-            return allocate_data_stream(
-                self,
-                self._globalcode,
-                sdfg,
-                cfg,
-                dfg,
-                state_id,
-                node,
-                nodedesc,
-                function_stream,
-                declaration_stream,
-                allocation_stream,
-            )
-
-        elif isinstance(nodedesc, dace.data.View):
-            self._cpu_codegen.allocate_view(
-                sdfg, cfg, dfg, state_id, node, function_stream, declaration_stream, allocation_stream
-            )
-            if node.setzero and nodedesc.storage == dtypes.StorageType.GPU_Shared:
-                # A container placed in dynamic shared memory is a view, zeroed where it is allocated
-                allocation_stream.write(
-                    reset_shared_code(dataname, nodedesc, self._current_kernel_spec.block_dims), cfg, state_id, node
-                )
-            return
-        elif isinstance(nodedesc, dace.data.Reference):
-            return self._cpu_codegen.allocate_reference(
-                sdfg, cfg, dfg, state_id, node, function_stream, declaration_stream, allocation_stream
-            )
-
-        if nodedesc.lifetime.outlives_call:
-            nodedesc = update_persistent_desc(nodedesc, sdfg)
-
-        # gpuStream_t handles are materialised by the GPU stream manager, not here.
-        if nodedesc.dtype == dtypes.gpuStream_t:
-            return
-
-        if nodedesc.storage == dtypes.StorageType.GPU_Global:
-            self.prepare_GPU_Global_array(
-                sdfg, cfg, dfg, state_id, node, nodedesc, function_stream, declaration_stream, allocation_stream
-            )
-        elif nodedesc.storage == dtypes.StorageType.CPU_Pinned:
-            self.prepare_CPU_Pinned_array(
-                sdfg, cfg, dfg, state_id, node, nodedesc, function_stream, declaration_stream, allocation_stream
-            )
-        elif nodedesc.storage == dtypes.StorageType.GPU_Shared:
-            self.prepare_GPU_Shared_array(
-                sdfg, cfg, dfg, state_id, node, nodedesc, function_stream, declaration_stream, allocation_stream
-            )
-        else:
-            raise NotImplementedError(f"CUDA: Unimplemented storage type {nodedesc.storage}")
-
-    def declare_pointer_if_needed(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        state_id: int,
-        node: nodes.AccessNode,
-        nodedesc: dt.Data,
-        declaration_stream: CodeIOStream,
-    ) -> str:
-        """Emit ``T* {name};`` once and register the host pointer in ``defined_vars``.
-
-        Hoist the binding above ``SDFGState`` scopes (which are popped between
-        states) so a Scope-lifetime transient declared at SDFG scope and
-        allocated at first-state scope stays visible to the consuming state.
-        Stay at the current scope when it is already an ``SDFG`` (nested SDFG
-        codegen) -- its ``can_access_parent=False`` blocks the outer frame.
-        """
-        dataname = ptr(node.data, nodedesc, sdfg, self._frame)
-        array_type = dtypes.pointer(nodedesc.dtype)
-        if not self._dispatcher.declared_arrays.has(dataname):
-            declaration_stream.write(f"{VariableType(array_type).declare(dataname)};\n", cfg, state_id, node)
-        if not self._dispatcher.defined_vars.has(dataname):
-            topmost_parent, _, _ = self._dispatcher.defined_vars._scopes[-1]
-            ancestor = 1 if isinstance(topmost_parent, SDFGState) else 0
-            self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, array_type, ancestor=ancestor)
-        return dataname
-
-    def prepare_GPU_Global_array(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
-        state_id: int,
-        node: nodes.AccessNode,
-        nodedesc: dt.Data,
-        function_stream: CodeIOStream,
-        declaration_stream: CodeIOStream,
-        allocation_stream: CodeIOStream,
-    ):
-        dataname = self.declare_pointer_if_needed(sdfg, cfg, state_id, node, nodedesc, declaration_stream)
-        arrsize_malloc = f"{sym2cpp(nodedesc.total_size)} * sizeof({nodedesc.dtype.ctype})"
-
-        if nodedesc.pool:
-            allocation_stream.write(
-                f"DACE_GPU_CHECK({self.backend}MallocAsync((void**)&{dataname}, {arrsize_malloc}, {GPU_STREAM}));\n",
-                cfg,
-                state_id,
-                node,
-            )
-        else:
-            allocation_stream.write(
-                f"DACE_GPU_CHECK({self.backend}Malloc((void**)&{dataname}, {arrsize_malloc}));\n", cfg, state_id, node
-            )
-
-        if node.setzero:
-            # On the stream of the kernels: the default stream does not order it before them
-            allocation_stream.write(
-                f"DACE_GPU_CHECK({self.backend}MemsetAsync({dataname}, 0, {arrsize_malloc}, {GPU_STREAM}));\n",
-                cfg,
-                state_id,
-                node,
-            )
-        if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
-            allocation_stream.write(f"{dataname} += {sym2cpp(nodedesc.start_offset)};\n", cfg, state_id, node)
-
-    def prepare_CPU_Pinned_array(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
-        state_id: int,
-        node: nodes.AccessNode,
-        nodedesc: dt.Data,
-        function_stream: CodeIOStream,
-        declaration_stream: CodeIOStream,
-        allocation_stream: CodeIOStream,
-    ):
-        dataname = self.declare_pointer_if_needed(sdfg, cfg, state_id, node, nodedesc, declaration_stream)
-        arrsize_malloc = f"{sym2cpp(nodedesc.total_size)} * sizeof({nodedesc.dtype.ctype})"
-
-        allocation_stream.write(
-            f"DACE_GPU_CHECK({self.backend}MallocHost((void**)&{dataname}, {arrsize_malloc}));\n", cfg, state_id, node
-        )
-        if node.setzero:
-            allocation_stream.write(f"memset({dataname}, 0, {arrsize_malloc});\n", cfg, state_id, node)
-        if nodedesc.start_offset != 0:
-            allocation_stream.write(f"{dataname} += {sym2cpp(nodedesc.start_offset)};\n", cfg, state_id, node)
-
-    def prepare_GPU_Shared_array(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
-        state_id: int,
-        node: nodes.AccessNode,
-        nodedesc: dt.Data,
-        function_stream: CodeIOStream,
-        declaration_stream: CodeIOStream,
-        allocation_stream: CodeIOStream,
-    ):
-
-        if gpu_shared_memory.is_dynamic_shared_memory_buffer(nodedesc):
-            # The flat buffer of dynamic shared memory that the kernel's dynamic containers view
-            dataname = self.declare_pointer_if_needed(sdfg, cfg, state_id, node, nodedesc, declaration_stream)
-            allocation_stream.write(f"{dataname} = {_DYNAMIC_SHARED_MEMORY_SYMBOL};\n", cfg, state_id, node)
-            return
-        dataname = ptr(node.data, nodedesc, sdfg, self._frame)
-        arrsize = nodedesc.total_size
-        if nodedesc.start_offset != 0:
-            raise NotImplementedError("Start offset unsupported for shared memory")
-
-        declaration_stream.write(
-            f"__shared__ __align__({gpu_shared_memory.DYNAMIC_SHARED_MEMORY_ALIGNMENT}) {nodedesc.dtype.ctype} "
-            f"{dataname}[{sym2cpp(arrsize)}];\n",
-            cfg,
-            state_id,
-            node,
-        )
-
-        self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, dtypes.pointer(nodedesc.dtype))
-
-        if node.setzero:
-            allocation_stream.write(
-                reset_shared_code(dataname, nodedesc, self._current_kernel_spec.block_dims), cfg, state_id, node
-            )
-
-    def deallocate_array(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg: StateSubgraphView,
-        state_id: int,
-        node: nodes.AccessNode,
-        nodedesc: dt.Data,
-        function_stream: CodeIOStream,
-        callsite_stream: CodeIOStream,
-    ):
-
-        dataname = ptr(node.data, nodedesc, sdfg, self._frame)
-
-        if self._dispatcher.declared_arrays.has(dataname):
-            is_global = nodedesc.lifetime.outlives_sdfg
-            self._dispatcher.declared_arrays.remove(dataname, is_global=is_global)
-
-        if isinstance(nodedesc, dt.Array) and nodedesc.start_offset != 0:
-            dataname = f"({dataname} - {sym2cpp(nodedesc.start_offset)})"
-
-        if isinstance(nodedesc, dace.data.Stream):
-            return deallocate_data_stream(
-                self, sdfg, cfg, dfg, state_id, node, nodedesc, function_stream, callsite_stream
-            )
-
-        if isinstance(nodedesc, (dace.data.View, dace.data.Reference)):
-            return
-
-        if nodedesc.storage == dtypes.StorageType.GPU_Global:
-            if nodedesc.pool:
-                if (sdfg, node.data) not in self.pool_release:  # generate_state frees the others
-                    callsite_stream.write(
-                        f"DACE_GPU_CHECK({self.backend}FreeAsync({dataname}, {GPU_STREAM}));\n", cfg, state_id, node
-                    )
-            else:
-                callsite_stream.write(f"DACE_GPU_CHECK({self.backend}Free({dataname}));\n", cfg, state_id, node)
-
-        elif nodedesc.storage == dtypes.StorageType.CPU_Pinned:
-            callsite_stream.write(f"DACE_GPU_CHECK({self.backend}FreeHost({dataname}));\n", cfg, state_id, node)
-
-        elif nodedesc.storage in {dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register}:
-            return
-
-        else:
-            raise NotImplementedError(f"Deallocation not implemented for storage type: {nodedesc.storage.name}")
-
-    def get_generated_codeobjects(self):
-        has_pool = any(pooled_transients(nested) for nested in self._global_sdfg.all_sdfgs_recursive())
-        self._codeobject.code = CUDACodeGen.runtime_code(self, self.target_name, has_pool, nstreams=1, nevents=0)
-        return [self._codeobject]
-
-    @staticmethod
-    def cmake_options():
-        return CUDACodeGen.cmake_options()
-
-    def define_out_memlet(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        state_dfg: StateSubgraphView,
-        state_id: int,
-        src_node: nodes.Node,
-        dst_node: nodes.Node,
-        edge: MultiConnectorEdge[Memlet],
-        function_stream: CodeIOStream,
-        callsite_stream: CodeIOStream,
-    ):
-        self._cpu_codegen.define_out_memlet(
-            sdfg, cfg, state_dfg, state_id, src_node, dst_node, edge, function_stream, callsite_stream
-        )
-
-    def process_out_memlets(self, *args, **kwargs):
-        self._cpu_codegen.process_out_memlets(*args, codegen=self, **kwargs)
+        super().generate_node(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
 
 
 class KernelSpec:
@@ -1012,7 +534,6 @@ class KernelSpec:
         dfg_scope: ScopeSubgraphView,
         state_id: int,
     ):
-
         kernel_map_entry: nodes.MapEntry = dfg_scope.source_nodes()[0]
         kernel_parent_state: SDFGState = cfg.state(state_id)
 
@@ -1020,7 +541,7 @@ class KernelSpec:
         self.kernel_map: nodes.Map = kernel_map_entry.map
         self.kernel_name: str = f"{kernel_map_entry.map.label}_{cfg.cfg_id}_{kernel_parent_state.block_id}_{kernel_parent_state.node_id(kernel_map_entry)}"
 
-        self.arglist: dict[str, dt.Data] = cudaCodeGen._kernel_arglists[kernel_map_entry]
+        self.arglist: dict[str, dt.Data] = cudaCodeGen._arglists[kernel_map_entry]
 
         kernel_const_data = sdutil.get_constant_data(kernel_map_entry, kernel_parent_state)
         kernel_const_symbols = sdutil.get_constant_symbols(kernel_map_entry, kernel_parent_state)
@@ -1092,13 +613,21 @@ class KernelSpec:
             kernel_map_entry, kernel_parent_state.scope_subgraph(kernel_map_entry)
         )
         self.grid_dims, self.block_dims = dimensions.grid_size, dimensions.block_size
+        if kernel_map_entry.map.schedule == dtypes.ScheduleType.GPU_Persistent:
+            self.grid_dims = [self.kernel_map.range.size()[0], 1, 1]  # Its map ranges over the blocks
         #: Whether the blocks of the grid wait for each other. Then the device must hold all of them.
         self.synchronizes_grid: bool = any(
             isinstance(node, nodes.Tasklet) and CooperativeLaunch.full_class_path() in node.environments
             for node, _ in kernel_parent_state.scope_subgraph(kernel_map_entry).all_nodes_recursive()
         )
+        # Pads the grid if the blocks go to the chiplets in contiguous parts
+        self.grid_dims = cudaCodeGen.distribute_over_chiplets(
+            kernel_map_entry,
+            kernel_map_entry.map.schedule == dtypes.ScheduleType.GPU_Persistent,
+            [],
+            list(self.grid_dims),
+            syncs_grid=self.synchronizes_grid,
+        )
         self.index_types: dict[str, dtypes.typeclass] = common.gpu_map_index_types(
             sdfg, kernel_parent_state, kernel_map_entry
         )
-        #: Thread-block maps every thread of the block takes part in
-        self.whole_warp_maps: set[nodes.MapEntry] = OrderedSet()

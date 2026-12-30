@@ -22,11 +22,7 @@ def build_gpu_sdfg():
 
 
 def gpu_codegen_classes(sdfg):
-    return {
-        code_object.target
-        for code_object in sdfg.generate_code()
-        if code_object.target.target_name in ("cuda", "new_gpu")
-    }
+    return {code_object.target for code_object in sdfg.generate_code() if code_object.target.target_name == "cuda"}
 
 
 def test_config_selects_active_gpu_codegen_at_runtime():

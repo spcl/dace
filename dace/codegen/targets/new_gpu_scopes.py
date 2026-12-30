@@ -9,11 +9,13 @@ from dace.codegen import common
 from dace.codegen.dispatcher import DefinedType, TargetDispatcher
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.targets.cpp import sym2cpp
-from dace.codegen.targets.cuda import _named_idx
-from dace.codegen.targets.new_gpu_helpers.kernel_codegen import (
-    flat_thread_id,
-    index_definitions,
+from dace.codegen.targets.cuda import (
+    _named_idx,
+    _topy,
+    _widen_register,
+    chiplet_block_index,
     kernel_launch_qualifiers,
+    prod,
 )
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg.scope import is_in_scope
@@ -45,21 +47,6 @@ class ScopeGenerationStrategy(ABC):
         callsite_stream: CodeIOStream,
     ):
         raise NotImplementedError("Abstract class")
-
-    def define_indices(
-        self,
-        entry: nodes.MapEntry,
-        axis: str,
-        index_types: dict[str, dtypes.typeclass],
-        stream: CodeIOStream,
-        cfg: ControlFlowRegion,
-        state_id: int,
-    ) -> None:
-        """Defines the parameters of the map of ``entry`` from the registers ``axis``."""
-        for param, expression in index_definitions(entry.map, axis, index_types):
-            dtype = index_types[param]
-            stream.write(f"{dtype.ctype} {param} = {expression};", cfg, state_id, entry)
-            self._dispatcher.defined_vars.add(param, DefinedType.Scalar, dtype)
 
     def dispatch_and_deallocate(
         self,
@@ -101,9 +88,18 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
             kernel_entry_node = kernel_spec.kernel_map_entry  # == dfg_scope.source_nodes()[0]
             self.codegen.define_range_inputs(sdfg, cfg, state_id, kernel_entry_node, callsite_stream)
 
-            self.define_indices(kernel_entry_node, "blockIdx", kernel_spec.index_types, callsite_stream, cfg, state_id)
+            index_types = kernel_spec.index_types
+            chiplets, chunk = self.codegen._kernel_chiplet_count, self.codegen._kernel_chiplet_chunk
+            for param, expression in block_index_definitions(kernel_entry_node.map, index_types, chiplets, chunk):
+                dtype = index_types[param]
+                definition = f"{dtype.ctype} {param} = {expression};"
+                callsite_stream.write(definition, cfg, state_id, kernel_entry_node)
+                self._dispatcher.defined_vars.add(param, DefinedType.Scalar, dtype)
 
             self.codegen._frame.allocate_arrays_in_scope(sdfg, cfg, kernel_entry_node, function_stream, callsite_stream)
+            if chiplets > 1:  # Leaves out the blocks that pad the grid
+                last = kernel_entry_node.map.range[-1][1]
+                scope_manager.open(condition=f"{kernel_entry_node.map.params[-1]} < {sym2cpp(last + 1)}")
 
             self.dispatch_and_deallocate(
                 sdfg, cfg, dfg_scope, state_id, kernel_entry_node, function_stream, callsite_stream
@@ -118,78 +114,6 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
         maxnreg, launch_bounds = kernel_launch_qualifiers(node, block_dims)
 
         return f"__global__ void {maxnreg} {launch_bounds} {kernel_name}({', '.join(kernel_args)}) "
-
-
-class ThreadBlockScopeGenerator(ScopeGenerationStrategy):
-    SCHEDULE = dtypes.ScheduleType.GPU_ThreadBlock
-
-    def generate(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg_scope: ScopeSubgraphView,
-        state_id: int,
-        function_stream: CodeIOStream,
-        callsite_stream: CodeIOStream,
-    ):
-
-        with ScopeManager(cfg, dfg_scope, state_id, callsite_stream) as scope_manager:
-            scope_manager.open()
-            node = dfg_scope.source_nodes()[0]
-            scope_map = node.map
-            kernel_block_dims = self._current_kernel_spec.block_dims
-
-            state = cfg.state(state_id)
-            index_types = common.gpu_map_index_types(sdfg, state, node)
-            self.define_indices(node, "threadIdx", index_types, callsite_stream, cfg, state_id)
-
-            map_range = subsets.Range(scope_map.range[::-1])
-            symbolic_indices = [
-                symbolic.symbol(f"__SYM_IDX{dim}", nonnegative=True, integer=True) for dim in range(len(map_range))
-            ]
-
-            symbolic_index_bounds = [
-                idx + (block_dim * rng[2]) - 1
-                for idx, block_dim, rng in zip(symbolic_indices, kernel_block_dims, map_range)
-            ]
-
-            self.codegen._frame.allocate_arrays_in_scope(sdfg, cfg, node, function_stream, callsite_stream)
-
-            # Guard each dim so out-of-bounds threads in a trailing block are skipped.
-            minels = map_range.min_element()
-            maxels = map_range.max_element()
-            guarded = False
-            for dim, (var_name, start, end) in enumerate(zip(scope_map.params[::-1], minels, maxels)):
-                # Emit only the bounds that are not provably always-true.
-                condition = ""
-
-                if dim >= 3 or (symbolic_indices[dim] >= start) != True:
-                    condition += f"{var_name} >= {sym2cpp(start)}"
-
-                # Special case: block size is exactly the range of the map (0:b)
-                if dim >= 3:
-                    skipcond = False
-                else:
-                    skipcond = symbolic_index_bounds[dim].subs({symbolic_indices[dim]: start}) == end
-
-                if dim >= 3 or (not skipcond and (symbolic_index_bounds[dim] < end) != True):
-                    if len(condition) > 0:
-                        condition += " && "
-                    condition += f"{var_name} < {sym2cpp(end + 1)}"
-
-                if len(condition) > 0:
-                    scope_manager.open(condition=condition)
-                    guarded = True
-
-            # A map with fewer dimensions than the thread block runs on the first threads of the others
-            for dim in range(len(map_range), 3):
-                if kernel_block_dims[dim] != 1:
-                    scope_manager.open(condition=f"threadIdx.{_named_idx(dim)} == 0")
-                    guarded = True
-            if not guarded:
-                self._current_kernel_spec.whole_warp_maps.add(node)
-
-            self.dispatch_and_deallocate(sdfg, cfg, dfg_scope, state_id, node, function_stream, callsite_stream)
 
 
 class WarpScopeGenerator(ScopeGenerationStrategy):
@@ -227,7 +151,7 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
 
             check_warp_map(sdfg, state_dfg, node, num_warps, num_threads_in_block, warpSize)
 
-            flat_thread_idx_expr = flat_thread_id(block_dims)
+            flat_thread_idx_expr = self.codegen._get_thread_id()
             threadID_name = "ThreadId_%s_%d_%d_%d" % (
                 scope_map.label,
                 cfg.cfg_id,
@@ -333,3 +257,29 @@ def strided_range_guard(var_name: str, start, stride) -> str:
         expr = var_name if start == 0 else f"({var_name} - ({sym2cpp(start)}))"
         terms.append(f"{expr} % ({sym2cpp(stride)}) == 0")
     return " && ".join(terms)
+
+
+def block_index_definitions(
+    gpu_map: nodes.Map, index_types: dict[str, dtypes.typeclass], chiplets: int, chunk: symbolic.SymbolicType
+) -> list[tuple[str, str]]:
+    """``(parameter, expression)`` for every parameter of a kernel map.
+
+    The last parameter runs over ``x``. Those past the third share ``z``.
+    """
+    ranges = gpu_map.range.ranges[::-1]
+    sizes = gpu_map.range.size()[::-1]
+    result = []
+    for dim, (param, (begin, _, step)) in enumerate(zip(gpu_map.params[::-1], ranges)):
+        index = _widen_register(f"blockIdx.{_named_idx(min(dim, 2))}", index_types[param])
+        if dim == 0 and chiplets > 1:
+            index = chiplet_block_index(index, chiplets, chunk)
+        if dim >= 2 and len(ranges) > 3:
+            index = f"({index} / ({_topy(prod(sizes[dim + 1 :]))}))"
+        if dim > 2:
+            index = f"({index} % ({_topy(sizes[dim])}))"
+        if step != 1:
+            index = f"({_topy(step)} * {index})"
+        if begin != 0:
+            index = f"({index} + {_topy(begin)})"
+        result.append((param, index))
+    return result

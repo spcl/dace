@@ -1,5 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``wire_gpu_stream`` idempotency and ``is_inside_gpu_device_kernel`` across nesting shapes."""
+"""The pass order of the preprocessing pipeline, and ``wire_gpu_stream`` run twice."""
+
+import pytest
 
 import dace
 from dace import SDFG, dtypes
@@ -8,7 +10,6 @@ from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
-    is_inside_gpu_device_kernel,
     is_stream_wiring_applied,
 )
 from tests.utils import wire_gpu_stream
@@ -56,60 +57,15 @@ def test_pipeline_idempotent_on_simple_sdfg():
     assert sum(1 for k in sdfg.arrays if k == GPU_STREAM_ARRAY) == 1
 
 
-def trivial_inner_sdfg(name: str) -> SDFG:
-    """Empty NestedSDFG with one state."""
-    inner = SDFG(name)
-    inner.add_state("s0")
-    return inner
-
-
-def wrap_with_outer_map(inner: SDFG, schedule: dtypes.ScheduleType) -> SDFG:
-    """Wrap ``inner`` inside an outer SDFG with a single map of the given schedule."""
-    outer = SDFG(f"outer_{schedule.name}")
-    state = outer.add_state("s0")
-    nsdfg_node = state.add_nested_sdfg(inner, set(), set())
-    me, mx = state.add_map("m", dict(i="0:1"), schedule=schedule)
-    state.add_edge(me, None, nsdfg_node, None, Memlet())
-    state.add_edge(nsdfg_node, None, mx, None, Memlet())
-    return outer
-
-
-def test_is_inside_gpu_device_kernel_true_for_inside_gpu_device_map():
-    inner = trivial_inner_sdfg("inner_gpu")
-    wrap_with_outer_map(inner, dtypes.ScheduleType.GPU_Device)
-    assert is_inside_gpu_device_kernel(inner) is True
-
-
-def test_is_inside_gpu_device_kernel_false_for_inside_sequential_map():
-    inner = trivial_inner_sdfg("inner_seq")
-    wrap_with_outer_map(inner, dtypes.ScheduleType.Sequential)
-    assert is_inside_gpu_device_kernel(inner) is False
-
-
-def test_is_inside_gpu_device_kernel_false_for_sibling_consumer():
-    """Sibling-scope NSDFG consuming a kernel's output is not nested in the GPU_Device scope, so the
-    answer is ``False`` (a naive data-flow predecessor walk would get this wrong)."""
-    outer = SDFG("sibling")
-    outer.add_array("G", [16], dace.float32, storage=dtypes.StorageType.GPU_Global, transient=True)
-    state = outer.add_state("s0")
-
-    # Kernel scope writing into G.
-    g_in = state.add_access("G")
-    me, mx = state.add_map("k", dict(i="0:16"), schedule=dtypes.ScheduleType.GPU_Device)
-    tasklet = state.add_tasklet("w", set(), {"g": None}, "g = 1.0f;", language=dtypes.Language.CPP)
-    state.add_edge(me, None, tasklet, None, Memlet())
-    mx.add_in_connector("IN_G")
-    mx.add_out_connector("OUT_G")
-    state.add_edge(tasklet, "g", mx, "IN_G", Memlet("G[i]"))
-    state.add_edge(mx, "OUT_G", g_in, None, Memlet("G[0:16]"))
-
-    # Sibling NSDFG that reads G.
-    inner = trivial_inner_sdfg("sibling_inner")
-    inner.add_array("g_in", [16], dace.float32, storage=dtypes.StorageType.GPU_Global)
-    nsdfg_node = state.add_nested_sdfg(inner, {"g_in": None}, set())
-    state.add_edge(g_in, None, nsdfg_node, "g_in", Memlet("G[0:16]"))
-
-    assert is_inside_gpu_device_kernel(inner) is False
+@pytest.mark.parametrize("stream", (None, 0, 1))
+def test_a_node_may_only_ask_for_stream_0(stream):
+    sdfg = build_simple_gpu_copy_sdfg()
+    next(iter(next(iter(sdfg.states())).data_nodes())).gpu_stream_id = stream
+    if stream:
+        with pytest.raises(NotImplementedError, match="gpu_stream_id"):
+            wire_gpu_stream(sdfg)
+    else:
+        wire_gpu_stream(sdfg)
 
 
 def test_preprocess_pipeline_lists_its_passes_in_execution_order():
@@ -125,6 +81,5 @@ def test_preprocess_pipeline_lists_its_passes_in_execution_order():
 if __name__ == "__main__":
     test_preprocess_pipeline_lists_its_passes_in_execution_order()
     test_pipeline_idempotent_on_simple_sdfg()
-    test_is_inside_gpu_device_kernel_true_for_inside_gpu_device_map()
-    test_is_inside_gpu_device_kernel_false_for_inside_sequential_map()
-    test_is_inside_gpu_device_kernel_false_for_sibling_consumer()
+    for stream_id in (None, 0, 1):
+        test_a_node_may_only_ask_for_stream_0(stream_id)

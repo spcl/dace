@@ -5,19 +5,17 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-import dace
 from dace import SDFG, SDFGState, dtypes
 from dace.memlet import Memlet
 from dace.sdfg import nodes
+from dace.sdfg.scope import is_in_scope
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
-    enclosing_map_chain,
     has_stream_connector,
     is_gpu_stream_consumer,
-    is_inside_gpu_device_kernel,
     is_stream_wiring_applied,
 )
 from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
@@ -43,6 +41,13 @@ class GPUStreamWiring(ppl.Pass):
             raise ValueError(
                 f"GPUStreamWiring: must run on the root SDFG. Got nested SDFG "
                 f"'{sdfg.name}' (parent '{sdfg.parent_sdfg.name}')."
+            )
+        elsewhere = [
+            node.label for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.Node) and node.gpu_stream_id
+        ]
+        if elsewhere:
+            raise NotImplementedError(
+                f"All GPU work runs on stream 0, but `gpu_stream_id` asks for another one: {', '.join(elsewhere)}"
             )
         consumers = [(state, node) for state, node in host_level_consumers(sdfg) if not has_stream_connector(node)]
         if is_stream_wiring_applied(sdfg) and sdfg.arrays[GPU_STREAM_ARRAY].dtype == dtypes.gpuStream_t:
@@ -76,11 +81,10 @@ def host_level_consumers(sdfg: SDFG) -> list[tuple[SDFGState, nodes.Node]]:
     return [
         (state, node)
         for nested in sdfg.all_sdfgs_recursive()
-        if not is_inside_gpu_device_kernel(nested)
         for state in nested.states()
         for node in dfs_topological_sort(state, sources=state.source_nodes())
         if is_gpu_stream_consumer(node, nested, state)
-        and not any(enclosing_map_chain(state, node, kernel) for kernel in dtypes.GPU_KERNEL_SCHEDULES)
+        and not is_in_scope(nested, state, node, dtypes.GPU_KERNEL_SCHEDULES)
     ]
 
 
@@ -100,10 +104,7 @@ def allocate_stream_array(sdfg: SDFG) -> None:
 
 
 def add_stream_array(sdfg: SDFG, *, transient: bool) -> None:
-    desc = dace.data.Array(
-        dtype=dtypes.gpuStream_t, shape=(1,), transient=transient, storage=dtypes.StorageType.Register
-    )
-    sdfg.add_datadesc(GPU_STREAM_ARRAY, desc)
+    sdfg.add_array(GPU_STREAM_ARRAY, [1], dtypes.gpuStream_t, storage=dtypes.StorageType.Register, transient=transient)
 
 
 def connect_through_scopes(state: SDFGState, node: nodes.Node, connector: str) -> None:

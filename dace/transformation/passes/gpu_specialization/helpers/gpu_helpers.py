@@ -13,7 +13,7 @@ from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
+from dace.sdfg.scope import is_devicelevel_gpu
 
 #: The stream connector: the legacy codegen's ambient stream name, which expanded code uses under both codegens
 STREAM_CONNECTOR = CURRENT_STREAM_NAME
@@ -26,25 +26,6 @@ GPU_STREAM_ARRAY = "gpu_streams"
 def is_stream_wiring_applied(sdfg: SDFG) -> bool:
     """Whether ``sdfg`` has ``gpu_streams``, which :class:`GPUStreamWiring` adds."""
     return GPU_STREAM_ARRAY in sdfg.arrays
-
-
-def enclosing_map_chain(state: SDFGState, node: nodes.Node, schedule: dtypes.ScheduleType) -> list[nodes.MapEntry]:
-    """Outermost-first chain of the ``schedule`` maps enclosing ``node`` in ``state``."""
-    scope = state.scope_dict()
-    chain = []
-    entry = scope[node]
-    while entry is not None:
-        if isinstance(entry, nodes.MapEntry) and entry.map.schedule == schedule:
-            chain.append(entry)
-        entry = scope[entry]
-    return chain[::-1]
-
-
-def is_inside_gpu_device_kernel(sub_sdfg: SDFG) -> bool:
-    """Whether ``sub_sdfg`` is, transitively, the body of a GPU_Device map."""
-    return is_in_scope(
-        sub_sdfg.parent_sdfg, sub_sdfg.parent, sub_sdfg.parent_nsdfg_node, [dtypes.ScheduleType.GPU_Device]
-    )
 
 
 def is_gpu_copy_or_fill_libnode(node, sdfg: SDFG, state: SDFGState) -> bool:
@@ -143,11 +124,11 @@ def has_stream_connector(node) -> bool:
     return dtypes.gpuStream_t in node.in_connectors.values()
 
 
-def insert_sync_after(state: SDFGState, node: nodes.Node, label: str, scope: SyncScope) -> None:
-    """Places a :class:`~dace.libraries.standard.nodes.sync.Sync` of ``scope`` between ``node`` and its successors."""
-    successors = OrderedSet(state.successors(node))
-    sync = Sync(label, scope=scope)
+def wait_for_device_after(state: SDFGState, node: nodes.Node, label: str) -> None:
+    """Makes the host wait for all work of the device between ``node``, with its scope, and what follows it."""
+    last = state.exit_node(node) if isinstance(node, nodes.EntryNode) else node
+    sync = Sync(label, scope=SyncScope.DEVICE)
     state.add_node(sync)
-    for successor in successors:
+    for successor in OrderedSet(state.successors(last)):
         state.add_nedge(sync, successor, Memlet())
-    state.add_nedge(node, sync, Memlet())
+    state.add_nedge(last, sync, Memlet())

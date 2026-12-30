@@ -23,6 +23,7 @@ from dace.sdfg.state import (
 from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.add_threadblock_map import to_3d_dims
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import (
     KernelAccesses,
     Level,
@@ -33,9 +34,9 @@ from dace.transformation.passes.gpu_specialization.helpers.program_walk import (
     ProgramWalk,
     add_region_waits,
     children,
-    enclosing_loop,
     last_node,
 )
+from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
 
 BARRIERS = {Level.WARP: SyncScope.WARP, Level.BLOCK: SyncScope.BLOCK, Level.GRID: SyncScope.GRID}
 LEVELS = {scope: level for level, scope in BARRIERS.items()}
@@ -92,7 +93,7 @@ class KernelWalk(ProgramWalk):
 
     def needs(self, block: ControlFlowBlock) -> OrderedSet:
         if isinstance(block, ContinueBlock):
-            return self.control_code(enclosing_loop(block))
+            return self.control_code(enclosing_loops(block)[0])
         if isinstance(block, AbstractControlFlowRegion) and self.level_of(block) < self.accesses.widest:
             # Some barriers cannot go inside
             return self.accesses.in_region(block)
@@ -155,6 +156,9 @@ class KernelWalk(ProgramWalk):
             if not everything and not enters:
                 continue
             order.append(node)
+            is_collective = self.accesses.is_block_collective(state, node)
+            if is_collective:
+                pending = self.after_wait(pending, SyncScope.BLOCK)
             needs = everything
             if enters:
                 needs = self.accesses.to_enter(state, node) | self.accesses.zeroed(state, node)
@@ -171,7 +175,7 @@ class KernelWalk(ProgramWalk):
                 self.walk_block_map(state, node)
             if self.accesses.has_barrier(state, node):
                 pending = self.after_wait(pending, SyncScope.BLOCK)
-            pending = pending | everything
+            pending = pending | (self.after_wait(everything, SyncScope.BLOCK) if is_collective else everything)
         return pending
 
     @staticmethod
@@ -204,8 +208,7 @@ class KernelWalk(ProgramWalk):
 
     def threads_in(self, entry: nodes.MapEntry) -> Level:
         """Whether whole blocks or whole warps run a thread-block map."""
-        sizes = list(entry.map.range.size())[::-1]
-        sizes += [1] * (3 - len(sizes))
+        sizes = to_3d_dims(list(entry.map.range.size())[::-1])
         if all((size == dim) == True for size, dim in zip(sizes, self.block_size)):
             return Level.BLOCK
         return Level.WARP if (sizes[0] % common.gpu_warp_size() == 0) == True else Level.THREAD

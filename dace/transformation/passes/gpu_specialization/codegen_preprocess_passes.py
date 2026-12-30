@@ -5,8 +5,11 @@ import warnings
 from typing import Any
 
 from dace import SDFG, dtypes, nodes, properties
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
+from dace.libraries.standard.nodes.sync import Sync
 from dace.sdfg import SDFGState, infer_types
-from dace.transformation import gpu_helpers
+from dace.sdfg.scope import is_devicelevel_gpu
+from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap, to_3d_dims, validate_block_size_limits
 from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
@@ -23,39 +26,28 @@ class InferDefaultSchedulesAndStorages(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> None:
-
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
 
 @properties.make_properties
-class ExpandLibraryNodes(ppl.Pass):
-    """Recursive :meth:`SDFG.expand_library_nodes`."""
+class ExpandForKernelBarriers(ppl.Pass):
+    """Expands all library nodes but ``Sync``, and leaves the barriers around copies in kernels to
+    :class:`~dace.transformation.passes.gpu_specialization.insert_kernel_barriers.InsertKernelBarriers`."""
 
     def modifies(self) -> ppl.Modifies:
-        return (
-            ppl.Modifies.States
-            | ppl.Modifies.Nodes
-            | ppl.Modifies.Edges
-            | ppl.Modifies.Descriptors
-            | ppl.Modifies.Symbols
-        )
+        return ppl.Modifies.Everything
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool | None:
-
-        sdfg.expand_library_nodes(recursive=True)
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool:
+        for node, state in sdfg.all_nodes_recursive():
+            if isinstance(node, CopyLibraryNode) and is_devicelevel_gpu(state.sdfg, state, node):
+                node.sync = False
+        sdfg.expand_library_nodes(skip=(Sync,))
         # Sets the schedules of the ``Default``-scheduled maps the expansions add
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
         return True
-
-
-def has_thread_block_map(state: SDFGState, kernel: nodes.MapEntry) -> bool:
-    return any(
-        inner.schedule == dtypes.ScheduleType.GPU_ThreadBlock
-        for inner, _ in gpu_helpers.gpu_scope_maps(state.scope_subgraph(kernel))
-    )
 
 
 def check_block_size(state: SDFGState, kernel: nodes.MapEntry) -> None:
@@ -99,12 +91,6 @@ class AddThreadBlockMaps(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """:returns: the number of kernels tiled, or ``None``."""
         for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
-            if kernel.map.schedule != dtypes.ScheduleType.GPU_Device:
-                # A grid-strided device map becomes one (see ``LowerStridedGPUMaps``)
-                raise NotImplementedError(
-                    f"Kernel {kernel.map.label} has schedule {kernel.map.schedule.name}: LowerPersistentGPUMaps must "
-                    "lower it before GPU code generation"
-                )
             nested = [
                 inner.label
                 for inner, _ in gpu_helpers.gpu_scope_maps(state.scope_subgraph(kernel))
@@ -112,14 +98,15 @@ class AddThreadBlockMaps(ppl.Pass):
             ]
             if nested:
                 raise NotImplementedError(
-                    f"GPU_Device map {nested[0]} is nested in a kernel: LowerNestedGPUDeviceMaps must lower it before "
-                    "GPU code generation"
+                    f"GPU_Device map {nested[0]} is still nested in kernel {kernel.map.label}: LowerNestedGPUDeviceMaps "
+                    "can neither merge nor split the kernel. Split it by hand, or set `compiler.cuda.implementation` to old"
                 )
-            if has_thread_block_map(state, kernel):
+            if helpers.gpu_map_has_explicit_threadblocks(state, kernel):
                 check_block_size(state, kernel)
         tiled = sdfg.apply_transformations_once_everywhere(AddThreadBlockMap)
         for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
-            if not has_thread_block_map(state, kernel):
+            is_persistent = kernel.map.schedule == dtypes.ScheduleType.GPU_Persistent  # Its loops stride by thread
+            if not is_persistent and not helpers.gpu_map_has_explicit_threadblocks(state, kernel):
                 raise NotImplementedError(f"Kernel {kernel.map.label} has GPU maps but no thread-block map around them")
         return tiled or None
 

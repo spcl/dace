@@ -11,10 +11,8 @@ from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 
 
-def names_in(expr: symbolic.SymbolicType) -> set[str]:
-    """The symbols and data containers that ``expr`` reads."""
-    expr = symbolic.pystr_to_symbolic(expr)
-    return {str(sym) for sym in expr.free_symbols} | symbolic.arrays(expr)
+def names_read_by(expr: symbolic.SymbolicType) -> set[str]:
+    return symbolic.free_symbols_and_functions(expr) | symbolic.arrays(expr)
 
 
 @properties.make_properties
@@ -48,13 +46,13 @@ class StrideUnsizedThreadBlockMaps(ppl.Pass):
         for node in found:
             if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
                 sizes = [symbolic.overapproximate(size) for size in node.map.range.size()]
-                if any(names_in(size) - known for size in sizes):
+                if any(names_read_by(size) - known for size in sizes):
                     self.strided += not node.map.gpu_grid_strided
                     node.map.gpu_grid_strided = True
             elif isinstance(node, nodes.NestedSDFG):
                 inner = node.sdfg
                 assigned = {name for edge in inner.all_interstate_edges() for name in edge.data.assignments}
                 assigned |= {r.loop_variable for r in inner.all_control_flow_regions() if isinstance(r, LoopRegion)}
-                passed = {name for name, value in node.symbol_mapping.items() if not names_in(value) - known}
+                passed = {name for name, value in node.symbol_mapping.items() if not names_read_by(value) - known}
                 for state in inner.states():
                     self.visit(state.nodes(), (passed - assigned) | inner.constants.keys())

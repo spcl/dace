@@ -69,10 +69,12 @@ class Thread:
                     self.region(branch, names, symbols)
                     break
         elif isinstance(block, LoopRegion):
-            exec(block.init_statement.as_string, {}, symbols)
+            if block.init_statement is not None:
+                exec(block.init_statement.as_string, {}, symbols)
             while self.condition(block.loop_condition, names, symbols):
                 self.region(block, names, symbols)
-                exec(block.update_statement.as_string, {}, symbols)
+                if block.update_statement is not None:
+                    exec(block.update_statement.as_string, {}, symbols)
         else:
             self.region(block, names, symbols)
 

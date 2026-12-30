@@ -3289,13 +3289,14 @@ class SDFG(ControlFlowRegion):
             states=states,
         )
 
-    def expand_library_nodes(self, recursive=True):
+    def expand_library_nodes(self, recursive=True, skip: tuple[type[nd.LibraryNode], ...] = ()):
         """
         Recursively expand all unexpanded library nodes in the SDFG,
         resulting in a "pure" SDFG that the code generator can handle.
 
         :param recursive: If True, expands all library nodes recursively,
                           including library nodes that expand to library nodes.
+        :param skip: The types of library nodes that stay.
         """
 
         states = list(self.states())
@@ -3304,8 +3305,8 @@ class SDFG(ControlFlowRegion):
             expanded_something = False
             for node in list(state.nodes()):  # Make sure we have a copy
                 if isinstance(node, nd.NestedSDFG):
-                    node.sdfg.expand_library_nodes(recursive=recursive)  # Call recursively
-                elif isinstance(node, nd.LibraryNode):
+                    node.sdfg.expand_library_nodes(recursive=recursive, skip=skip)  # Call recursively
+                elif isinstance(node, nd.LibraryNode) and not isinstance(node, skip):
                     impl_name = node.expand(state)
                     if Config.get_bool("debugprint"):
                         print(f'Automatically expanded library node "{str(node)}" with implementation "{impl_name}".')

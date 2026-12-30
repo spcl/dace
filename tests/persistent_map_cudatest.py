@@ -43,7 +43,6 @@ def use_persistent_dynamic_schedules(sdfg: dace.SDFG) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.old_gpu_codegen_only  # GPU_Persistent maps wait for LowerPersistentGPUMaps (#2534)
 def test_persistent_dynamic_map():
     sdfg = spmv.to_sdfg()
     sdfg.apply_gpu_transformations()
@@ -52,7 +51,6 @@ def test_persistent_dynamic_map():
 
 
 @pytest.mark.gpu
-@pytest.mark.old_gpu_codegen_only  # GPU_Persistent maps wait for LowerPersistentGPUMaps (#2534)
 def test_persistent_dynamic_map_with_step():
     @dace.program
     def stepped(a: dace.float32[H, W]):
@@ -72,7 +70,6 @@ def test_persistent_dynamic_map_with_step():
 
 
 @pytest.mark.gpu
-@pytest.mark.old_gpu_codegen_only  # GPU_Persistent maps wait for LowerPersistentGPUMaps (#2534)
 def test_persistent_default():
     sdfg = spmv.to_sdfg()
     sdfg.apply_gpu_transformations()

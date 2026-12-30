@@ -127,8 +127,6 @@ def test_cloudsc_tidy_branch_gpu_chiplet_distribution():
         args, expected = _setup()
 
         with dace.config.temporary_config():
-            # Only the old GPU code generator distributes thread-blocks over chiplets
-            dace.config.Config.set("compiler", "cuda", "implementation", value="old")
             dace.config.Config.set("compiler", "cuda", "chiplet_number", value=chiplets)
 
             sdfg = cloudsc_tidy_branch.to_sdfg(simplify=True)

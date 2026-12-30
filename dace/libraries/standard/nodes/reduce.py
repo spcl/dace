@@ -14,7 +14,7 @@ from dace import dtypes, subsets
 from dace.frontend.operations import detect_reduction_type
 from dace.frontend.python.astutils import unparse
 from dace.libraries.standard import reduction_planner as red_planner
-from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.environments.cuda import CUDA, BlockBarrier
 from dace.properties import LambdaProperty, ListProperty, Property
 from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, propagation, scope
 from dace.sdfg import utils as sdutil
@@ -683,7 +683,7 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
     GPU implementation of the reduce node across a thread-block (uses CUB).
     """
 
-    environments = [CUDA]
+    environments = [CUDA, BlockBarrier]
 
     _SPECIAL_RTYPES = {
         dtypes.ReductionType.Min_Location: "ArgMin",
@@ -692,6 +692,7 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
 
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
+        from dace.codegen import common
         from dace.codegen.prettycode import CodeIOStream
         from dace.codegen.targets.cpp import cpp_array_expr, unparse_cr_split
 
@@ -773,9 +774,10 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
             redop = f"dace::_wcr_fixed<{credtype}, {output_type}>()"
 
         # Allocate shared memory for block reduce
+        cub_ns = "hipcub" if common.get_gpu_backend() == "hip" else "cub"
         localcode.write(
             f"""
-        typedef cub::BlockReduce<{output_data.dtype.ctype}, {block_threads}> BlockReduce_{idstr};
+        typedef {cub_ns}::BlockReduce<{output_data.dtype.ctype}, {block_threads}> BlockReduce_{idstr};
         __shared__ typename BlockReduce_{idstr}::TempStorage temp_storage_{idstr};
             """
         )
