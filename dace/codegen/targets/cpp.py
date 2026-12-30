@@ -891,6 +891,7 @@ def connected_to_gpu_memory(node: nodes.Node, state: SDFGState, sdfg: SDFG):
 def unparse_tasklet(
     sdfg, cfg, state_id, dfg, node, function_stream, callsite_stream, locals, ldepth, toplevel_schedule, codegen
 ):
+
     if node.label is None or node.label == "":
         return ""
 
