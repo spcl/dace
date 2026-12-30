@@ -701,8 +701,8 @@ def overwritten_chains(node: "Scan", state: dace.SDFGState) -> list[tuple[int, i
 
 def device_chains_refusal(node: "Scan", state: dace.SDFGState) -> str | None:
     """Why the device lowerings, which scan one chain after the other, cannot take the chains of ``node``."""
-    for reader, writer, _read, written in overwritten_chains(node, state):
-        return f"chain {reader} would read what chain {writer} wrote to {written.data}"
+    for reader, writer, read, written in overwritten_chains(node, state):
+        return f"chain {reader} would read through {read} what chain {writer} wrote to {written.data}"
     return None
 
 
