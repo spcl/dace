@@ -59,7 +59,7 @@ def loop_local_names(loop: LoopRegion, sdfg: SDFG) -> OrderedSet[str]:
     :param sdfg: The SDFG holding ``loop``.
     :returns: The descriptor names safe to uniquify per unrolled copy.
     """
-    body = set(loop.states())
+    body = OrderedSet(loop.states())
     names: OrderedSet[str] = OrderedSet()
     outside_map: set[str] = set()
     for state in body:

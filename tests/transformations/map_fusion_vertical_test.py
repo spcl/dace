@@ -5017,3 +5017,16 @@ def test_a_read_through_the_enclosing_scope_is_not_overtaken_by_the_fusion():
     T = np.zeros((4, 5))
     sdfg(A=A, T=T)
     np.testing.assert_allclose(T, 11.0 * (A + 1.0))
+
+
+def test_the_accesses_of_a_map_come_in_edge_order():
+    """A container read through several nodes is judged by its last one: in memory order, equal runs fused differently."""
+    sdfg = dace.SDFG("accesses_in_edge_order")
+    sdfg.add_array("A", [20], dace.float64)
+    state = sdfg.add_state()
+    entry, _ = state.add_map("m", {"i": "0:20"})
+    reads = [state.add_access("A") for _ in range(12)]
+    for index, read in enumerate(reads):
+        entry.add_in_connector(f"IN_{index}")
+        state.add_edge(read, None, entry, f"IN_{index}", dace.Memlet("A[0:20]"))
+    assert list(MapFusionVertical().get_access_set(entry, state)) == reads

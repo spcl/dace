@@ -482,6 +482,15 @@ def test_iteration_range_reads_a_clamped_bound():
     assert _num_conditionals(kept) == 1
 
 
+@pytest.mark.parametrize("guard, left", [("i >= ptr[0]", 0), ("i < ptr[1]", 0), ("i == ptr[1]", 0), ("i > ptr[0]", 1)])
+def test_a_range_read_from_a_container_decides_a_guard_on_the_same_elements(guard: str, left: int):
+    """A CSR row ``ptr[0]:ptr[1]``: the facts of a scope leave out a range that reads a container."""
+    sdfg = _get_loop_with_conditional(guard, init="i = ptr[0]", cond="i < ptr[1]")
+    sdfg.add_array("ptr", [2], dace.int64)
+    LiftTrivialIf().apply_pass(sdfg, {})
+    assert _num_conditionals(sdfg) == left
+
+
 def test_iteration_range_no_enclosing_loop_is_not_folded():
     """Without an enclosing loop there is no iteration range, so ``i == 0`` is a
     free-symbol condition the pass must leave alone."""
@@ -641,3 +650,5 @@ def test_simplify_keeps_a_branch_on_infinity():
     out = np.zeros(1)
     kept_or_other.to_sdfg(simplify=True)(x=-np.inf, out=out)
     assert out[0] == 1.0
+    for row_guard, kept in (("i >= ptr[0]", 0), ("i < ptr[1]", 0), ("i == ptr[1]", 0), ("i > ptr[0]", 1)):
+        test_a_range_read_from_a_container_decides_a_guard_on_the_same_elements(row_guard, kept)

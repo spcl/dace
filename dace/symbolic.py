@@ -1847,96 +1847,54 @@ def term_sign(expr: sympy.Basic) -> int | None:
     return None
 
 
-def fast_nonnegative(expr: sympy.Basic) -> bool:
-    """Whether ``expr`` is provably nonnegative, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
+#: Per sign: the answers of :func:`term_sign` that prove it, the sign of the negated expression, and SymPy's own answer
+FAST_SIGNS: dict[Predicate, tuple[tuple[int, ...], Predicate, Callable[[sympy.Basic], bool | None]]] = {
+    Predicate.NONNEGATIVE: ((0, 1, 2), Predicate.NONPOSITIVE, lambda expr: expr.is_nonnegative),
+    Predicate.NONPOSITIVE: ((0, -1, -2), Predicate.NONNEGATIVE, lambda expr: expr.is_nonpositive),
+    Predicate.POSITIVE: ((2,), Predicate.NEGATIVE, lambda expr: expr.is_positive),
+    Predicate.NEGATIVE: ((-2,), Predicate.POSITIVE, lambda expr: expr.is_negative),
+}
+
+
+def fast_sign(expr: sympy.Basic, predicate: Predicate) -> bool:
+    """Whether ``expr`` provably has the sign ``predicate``, without triggering SymPy's ``_monotonic_sign`` on multi-var
+    sums. No question for Z3: SymPy asks this for every division it builds, in microseconds where Z3 takes 4 ms."""
+    proving, negated, sympy_answer = FAST_SIGNS[predicate]
     sign = term_sign(expr)
     if sign is not None:
-        return sign >= 0
+        return sign in proving
     if isinstance(expr, sympy.Mul):
         coeff, rest = expr.as_coeff_Mul()
         if coeff != 1:
             if coeff.is_positive:
-                return fast_nonnegative(rest)
+                return fast_sign(rest, predicate)
             if coeff.is_negative:
-                return fast_nonpositive(rest)
+                return fast_sign(rest, negated)
         if any(
             isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
         ):
             return False
     if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
         const, rest = expr.as_coeff_Add()
-        if const.is_zero or term_sign(rest) not in (0, 1, 2):
+        if const.is_zero or term_sign(rest) not in ((0, 1, 2) if proving[-1] > 0 else (0, -1, -2)):
             return False
-    return expr.is_nonnegative is True
+    return sympy_answer(expr) is True
+
+
+def fast_nonnegative(expr: sympy.Basic) -> bool:
+    return fast_sign(expr, Predicate.NONNEGATIVE)
 
 
 def fast_nonpositive(expr: sympy.Basic) -> bool:
-    """Whether ``expr`` is provably nonpositive, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
-    sign = term_sign(expr)
-    if sign is not None:
-        return sign <= 0
-    if isinstance(expr, sympy.Mul):
-        coeff, rest = expr.as_coeff_Mul()
-        if coeff != 1:
-            if coeff.is_positive:
-                return fast_nonpositive(rest)
-            if coeff.is_negative:
-                return fast_nonnegative(rest)
-        if any(
-            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
-        ):
-            return False
-    if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
-        const, rest = expr.as_coeff_Add()
-        if const.is_zero or term_sign(rest) not in (0, -1, -2):
-            return False
-    return expr.is_nonpositive is True
+    return fast_sign(expr, Predicate.NONPOSITIVE)
 
 
 def fast_positive(expr: sympy.Basic) -> bool:
-    """Whether ``expr`` is provably positive, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
-    sign = term_sign(expr)
-    if sign is not None:
-        return sign == 2
-    if isinstance(expr, sympy.Mul):
-        coeff, rest = expr.as_coeff_Mul()
-        if coeff != 1:
-            if coeff.is_positive:
-                return fast_positive(rest)
-            if coeff.is_negative:
-                return fast_negative(rest)
-        if any(
-            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
-        ):
-            return False
-    if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
-        const, rest = expr.as_coeff_Add()
-        if const.is_zero or term_sign(rest) not in (0, 1, 2):
-            return False
-    return expr.is_positive is True
+    return fast_sign(expr, Predicate.POSITIVE)
 
 
 def fast_negative(expr: sympy.Basic) -> bool:
-    """Whether ``expr`` is provably negative, without triggering SymPy's ``_monotonic_sign`` on multi-var sums."""
-    sign = term_sign(expr)
-    if sign is not None:
-        return sign == -2
-    if isinstance(expr, sympy.Mul):
-        coeff, rest = expr.as_coeff_Mul()
-        if coeff != 1:
-            if coeff.is_positive:
-                return fast_negative(rest)
-            if coeff.is_negative:
-                return fast_positive(rest)
-        if any(
-            isinstance(arg, sympy.Add) and len(arg.free_symbols) >= 2 and term_sign(arg) is None for arg in expr.args
-        ):
-            return False
-    if isinstance(expr, sympy.Add) and len(expr.free_symbols) >= 2:
-        const, rest = expr.as_coeff_Add()
-        if const.is_zero or term_sign(rest) not in (0, -1, -2):
-            return False
-    return expr.is_negative is True
+    return fast_sign(expr, Predicate.NEGATIVE)
 
 
 def rounds_like_flooring(x, y, remainder) -> bool:

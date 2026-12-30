@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -297,10 +298,82 @@ def test_states_of_one_loop_body_share_one_buffer():
 
     assert renamed == {sdfg.cfg_id: {"T2": "T1"}}
     assert buffers(sdfg) == ["T1"]
+    even = N_VALUE - 1  # whole lanes only
+    A = np.random.rand(even)
+    B, C = np.zeros(even), np.zeros(even)
+    run(sdfg, A=A, B=B, C=C, K=K_VALUE)
+    assert np.allclose(C, 3 * (2 * A + 1) - 1)
+
+
+def increment_two() -> dace.SDFG:
+    """One lane of a tile: ``out[lo:lo + 2] = inp[lo:lo + 2] + 1``, on the whole arrays."""
+    inner = dace.SDFG("reuse_increment_two")
+    inner.add_symbol("lo", dace.int64)
+    inner.add_array("inp", ["N"], dace.float64)
+    inner.add_array("out", ["N"], dace.float64)
+    state = inner.add_state("body", is_start_block=True)
+    elementwise(state, state.add_read("inp"), state.add_write("out"), "x + 1", "2", "lo + i", "lo + i")
+    return inner
+
+
+# Reproducer (never remove): a transient that the nests of a tile map store whole was live all around the loop holding it,
+# so no buffer was shared (icon_aes_graupel: 64 fields over all levels)
+def test_a_store_through_the_nests_of_a_tile_map_ends_the_value_of_the_last_iteration():
+    sdfg = new_sdfg("reuse_nest_store", ["A", "B", "C"], ["T1", "T2"])
+    sdfg.add_symbol("K", dace.int64)
+    loop = add_loop(sdfg)
+    state = loop.add_state("first", is_start_block=True)
+    for source, transient, target in [("A", "T1", "B"), ("B", "T2", "C")]:
+        body = state.add_nested_sdfg(increment_two(), {"inp": None}, {"out": None}, {"lo": "i", "N": "N"})
+        entry, exit_node = state.add_map(f"fill_{transient}", {"i": "0:N:2"})
+        state.add_memlet_path(state.add_access(source), entry, body, dst_conn="inp", memlet=Memlet(f"{source}[0:N]"))
+        written = state.add_access(transient)
+        state.add_memlet_path(body, exit_node, written, src_conn="out", memlet=Memlet(f"{transient}[0:N]"))
+        state = loop.add_state_after(state, f"use_{transient}")
+        chain(state, transient, "2 * x", target)
+        state = loop.add_state_after(state, f"after_{transient}")
+
+    renamed = reuse(sdfg)
+
+    assert renamed == {sdfg.cfg_id: {"T2": "T1"}}
+    even = N_VALUE - 1  # whole lanes only
+    A = np.random.rand(even)
+    B, C = np.zeros(even), np.zeros(even)
+    sdfg.validate()
+    sdfg(A=A, B=B, C=C, K=K_VALUE, N=even)
+    assert np.allclose(C, 2 * (2 * (A + 1) + 1))
+
+
+# Reproducer (never remove): a per-column scratch hoisted out of its kernel was live all around the loop holding it
+# (icon_aes_graupel: 21 fields over all levels that one kernel writes and reads itself)
+@pytest.mark.parametrize("filled, shared", [("0:2", True), ("0:1", False)])
+def test_a_scratch_each_map_iteration_fills_for_itself_is_dead_between_two_runs(filled, shared):
+    sdfg = new_sdfg("reuse_scoped_scratch", ["A", "B", "C"], [])
+    sdfg.add_symbol("K", dace.int64)
+    loop = add_loop(sdfg)
+    state = loop.add_state("first", is_start_block=True)
+    for source, transient, target in [("A", "T1", "B"), ("B", "T2", "C")]:
+        sdfg.add_array(transient, ["N", 2], dace.float64, transient=True, lifetime=dtypes.AllocationLifetime.SDFG)
+        entry, exit_node = state.add_map(f"rows_{transient}", {"i": "0:N"})
+        fill_entry, fill_exit = state.add_map(f"fill_{transient}", {"j": filled})
+        add = state.add_tasklet("add", {"x"}, {"y"}, "y = x + 1")
+        scratch = state.add_access(transient)
+        double = state.add_tasklet("double", {"x"}, {"y"}, "y = 2 * x")
+        state.add_memlet_path(
+            state.add_access(source), entry, fill_entry, add, dst_conn="x", memlet=Memlet(f"{source}[i]")
+        )
+        state.add_memlet_path(add, fill_exit, scratch, src_conn="y", memlet=Memlet(f"{transient}[i, j]"))
+        state.add_edge(scratch, None, double, "x", Memlet(f"{transient}[i, 0]"))
+        state.add_memlet_path(double, exit_node, state.add_access(target), src_conn="y", memlet=Memlet(f"{target}[i]"))
+        state = loop.add_state_after(state, f"after_{transient}")
+
+    renamed = reuse(sdfg)
+
+    assert renamed == ({sdfg.cfg_id: {"T2": "T1"}} if shared else None)
     A = np.random.rand(N_VALUE)
     B, C = np.zeros(N_VALUE), np.zeros(N_VALUE)
     run(sdfg, A=A, B=B, C=C, K=K_VALUE)
-    assert np.allclose(C, 3 * (2 * A + 1) - 1)
+    assert np.allclose(C, 2 * (2 * (A + 1) + 1))
 
 
 def test_buffer_written_again_shares_the_gap_between_its_live_ranges():
@@ -397,8 +470,9 @@ def test_transient_live_across_loop_is_not_shared_with_the_loop_body():
 
     assert reuse(sdfg) is None
     assert buffers(sdfg) == ["T1", "T2"]
-    A = np.random.rand(N_VALUE)
-    B, C = np.zeros(N_VALUE), np.zeros(N_VALUE)
+    even = N_VALUE - 1  # whole lanes only
+    A = np.random.rand(even)
+    B, C = np.zeros(even), np.zeros(even)
     run(sdfg, A=A, B=B, C=C, K=K_VALUE)
     assert np.allclose(B, 3 * A + 1)
     assert np.allclose(C, 2 * A - 1)
@@ -547,6 +621,7 @@ if __name__ == "__main__":
     test_viewed_transient_is_not_shared()
     test_wcr_accumulator_is_not_shared()
     test_states_of_one_loop_body_share_one_buffer()
+    test_a_store_through_the_nests_of_a_tile_map_ends_the_value_of_the_last_iteration()
     test_buffer_written_again_shares_the_gap_between_its_live_ranges()
     test_whole_copy_between_arrays_goes_with_their_shared_buffer()
     test_indirect_write_does_not_end_a_live_range()

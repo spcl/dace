@@ -308,8 +308,9 @@ class ExpandReducePure(pm.ExpandTransformation):
         node.validate(sdfg, state)
         # A reduction of single elements is a plain copy, unless it has to take in the output's value (no identity) or
         # an initial value that is not the operator's neutral one
+        dtype = sdfg.arrays[node.output_edge(state).data.data].dtype
         folds = node.identity is None or node.identity != dtypes.reduction_identity(
-            sdfg.arrays[node.output_edge(state).data.data].dtype, detect_reduction_type(node.wcr)
+            dtype, detect_reduction_type(node.wcr)
         )
         if folds or not degenerate_reduction(node, state):  # a copy: every thread would store the same value
             refuse_fold_on_every_thread(node, state)

@@ -2069,11 +2069,14 @@ def certain_sweep(box: subsets.Range, name: str, bounds: tuple, facts: symbolic.
     """The union of ``box`` over ``name`` in ``bounds`` (first, last, step) if it is a box without gaps.
 
     None if a sweep of no trips would get a box that is not empty: ``box`` does not move with ``name``, or its moving
-    axis spans more than one element and neither the sweep nor that axis is proven non-empty.
+    axis spans more than one element and neither the sweep nor that axis is proven non-empty. A step other than 1 is
+    taken for an axis as wide as the step, and the union is then cut to ``first``..``last``.
     """
     first, last, step = bounds
-    if first is None or last is None or step != 1:
+    if first is None or last is None or step is None:
         return None
+    # A tile map's end is a ``SymExpr``, which ``subs`` does not take
+    first, last = symbolic.as_basic(first), symbolic.as_basic(last)
     moved = [k for k, axis in enumerate(box.ranges) if name in subsets.Range([axis]).free_symbols]
     if len(moved) != 1:
         return None
@@ -2084,6 +2087,13 @@ def certain_sweep(box: subsets.Range, name: str, bounds: tuple, facts: symbolic.
     shift, shift_high = (symbolic.simplify(bound.subs(symbol, symbol + 1) - bound) for bound in (low, high))
     if shift != shift_high or symbol in shift.free_symbols:
         return None
+    ranges = list(box.ranges)
+    if step != 1:
+        # Lanes of a tile map: the last one ends at ``last`` or beyond, and no trip leaves ``first``..``last`` empty
+        if shift != 1 or symbolic.simplify(high - low + 1 - step) != 0:
+            return None
+        ranges[moved[0]] = (low.subs(symbol, first), low.subs(symbol, last), stride)
+        return subsets.Range(ranges)
     if shift != 1:
         # Blocks side by side, each as wide as the step to the next one: ``x[i * n + j]`` for all ``j`` in ``0:n``
         if symbolic.simplify(high - low + 1 - shift) != 0 or not provably_nonnegative(shift, facts):
@@ -2092,7 +2102,6 @@ def certain_sweep(box: subsets.Range, name: str, bounds: tuple, facts: symbolic.
         provably_nonnegative(sp.sympify(last - first), facts) and provably_nonnegative(high - low, facts)
     ):
         return None
-    ranges = list(box.ranges)
     ranges[moved[0]] = (low.subs(symbol, first), high.subs(symbol, last), stride)
     return subsets.Range(ranges)
 

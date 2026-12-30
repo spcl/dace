@@ -4065,7 +4065,7 @@ class AbstractControlFlowRegion(
         parent = self.parent_graph
         if parent:
             # Add all region states and make sure to keep track of all the ones that need to be connected in the end.
-            to_connect: set[ControlFlowBlock] = set()
+            to_connect: OrderedSet[ControlFlowBlock] = OrderedSet()
             ends_context: set[ControlFlowBlock] = set()
             block_to_state_map: dict[ControlFlowBlock, SDFGState] = dict()
             for node in self.nodes():
