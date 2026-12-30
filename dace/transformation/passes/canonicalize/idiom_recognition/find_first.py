@@ -221,42 +221,14 @@ def substituted(code: str, values: dict[str, str]) -> str | None:
     return ast.unparse(Replace().visit(ast.parse(code, mode="eval")))
 
 
-def never_holds(
-    expr: Any, counter: Any, begin: symbolic.SymbolicType, end: symbolic.SymbolicType, facts: symbolic.Facts
-) -> bool:
-    """Whether ``expr`` is false for every ``counter`` in ``[begin, end]``."""
+def never_holds(expr: Any, facts: symbolic.Facts) -> bool:
+    """Whether ``facts`` prove ``expr`` false."""
     if expr is sympy.false or expr is False:
         return True
     if isinstance(expr, sympy.And):
-        return any(never_holds(term, counter, begin, end, facts) for term in expr.args)
-    if not isinstance(expr, sympy.core.relational.Relational):
-        return False
-    difference = sympy.expand(expr.lhs - expr.rhs)
-    slope = difference.diff(counter)
-    if not slope.is_number:
-        return False
-    at_begin, at_end = difference.subs(counter, begin), difference.subs(counter, end)
-
-    # An affine difference takes its least value at one end of the range, chosen by its slope
-    def at_least(bound: int) -> bool:
-        lowest = at_begin if slope >= 0 else at_end
-        return symbolic.provably_le(sympy.Integer(bound), lowest, facts)
-
-    def at_most(bound: int) -> bool:
-        highest = at_end if slope >= 0 else at_begin
-        return symbolic.provably_le(highest, sympy.Integer(bound), facts)
-
-    if isinstance(expr, sympy.StrictLessThan):
-        return at_least(0)
-    if isinstance(expr, sympy.LessThan):
-        return at_least(1)
-    if isinstance(expr, sympy.StrictGreaterThan):
-        return at_most(0)
-    if isinstance(expr, sympy.GreaterThan):
-        return at_most(-1)
-    if isinstance(expr, sympy.Equality):
-        return at_least(1) or at_most(-1)
-    return False
+        return any(never_holds(term, facts) for term in expr.args)
+    relation = symbolic.comparison_relation(expr)
+    return relation is not None and symbolic.ask(relation, facts) is symbolic.Truth.FALSE
 
 
 SAFE_PREDICATE_CALLS = frozenset({"abs", "fabs", "min", "max", "sqrt", "sin", "cos", "exp", "log", "floor", "ceil"})
@@ -503,11 +475,10 @@ class FindFirstLift:
             expr = symbolic.pystr_to_symbolic(closed)
         except (TypeError, ValueError, SyntaxError):
             return False
-        counter = symbolic.pystr_to_symbolic(loop.loop_variable)
-        expr, counter, begin, end = symbolic.equalize_symbols_across(
-            expr, counter, get_init_assignment(loop), get_loop_end(loop)
-        )
-        return never_holds(expr, counter, begin, end, sdfg.facts())
+        counter = symbolic.symbol(loop.loop_variable)
+        within = [(get_init_assignment(loop), counter), (counter, get_loop_end(loop))]
+        ranged = (symbolic.Relation(symbolic.RelationKind.LE, low, high) for low, high in within)
+        return never_holds(expr, sdfg.facts().with_relations(ranged))
 
     def reads_stay_in_bounds(self, sdfg: SDFG, match: Match) -> bool:
         """Whether every element the test reads through the counter exists at every index of the range."""

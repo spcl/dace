@@ -238,7 +238,7 @@ def nested_covers_reads(leaf: MultiConnectorEdge[Memlet], desc: data.Array, read
         if not any(
             all(
                 any(
-                    at_least(guard, low, facts) or at_least(guard, extent - 1 - high, facts)
+                    symbolic.provably_le(low, guard, facts) or symbolic.provably_le(extent - 1 - high, guard, facts)
                     for (low, high, _step), extent in zip(read.ranges, child_desc.shape)
                 )
                 for guard in guards
@@ -246,8 +246,8 @@ def nested_covers_reads(leaf: MultiConnectorEdge[Memlet], desc: data.Array, read
             and all(
                 axis in external
                 or (
-                    at_least(read.ranges[axis][0], subset.ranges[axis][0], facts)
-                    and at_least(subset.ranges[axis][1], read.ranges[axis][1], facts)
+                    symbolic.provably_le(subset.ranges[axis][0], read.ranges[axis][0], facts)
+                    and symbolic.provably_le(read.ranges[axis][1], subset.ranges[axis][1], facts)
                 )
                 for axis in range(len(child_desc.shape))
             )
@@ -1853,52 +1853,24 @@ def whole_of(desc: data.Array) -> subsets.Range:
 Rows = tuple[Any, Any]
 
 
-def lower_bound(expr: Any, facts: symbolic.Facts) -> sympy.Expr | None:
-    """A bound ``expr`` never falls below: each ``floor(x / c)`` and ``ceiling(x / c)`` (``c`` a positive integer)
-    becomes the bound on the side that lowers ``expr``, and each symbol carries the sign and integrality ``facts``
-    prove (an array extent is nonnegative by the canonical contract); ``None`` when a rounding is not of that form."""
-    expr = sympy.expand(symbolic.relax_int_floor(sympy.sympify(expr)))
-    for term in expr.atoms(sympy.floor, sympy.ceiling):
-        numerator, denominator = term.args[0].as_numer_denom()
-        scale = expr.coeff(term)
-        if not denominator.is_Integer or denominator <= 0 or not scale.is_Number or term.args[0].has(sympy.floor):
-            return None
-        rounding_up = isinstance(term, sympy.ceiling)
-        low = (numerator + (0 if rounding_up else 1 - denominator)) / denominator
-        high = (numerator + (denominator - 1 if rounding_up else 0)) / denominator
-        expr = sympy.expand(expr.subs(term, low if scale > 0 else high))
-    return expr.xreplace({s: sympy.Symbol(s.name, **facts.assumptions(s.name)) for s in expr.free_symbols})
+def least(first: Any, second: Any, facts: symbolic.Facts) -> Any | None:
+    """The smaller of two bounds, or ``None`` when ``facts`` prove no order."""
+    if symbolic.provably_le(first, second, facts):
+        return first
+    return second if symbolic.provably_le(second, first, facts) else None
 
 
-def positive(expr: Any, facts: symbolic.Facts | None = None) -> bool:
-    """Whether ``expr`` is provably positive: a positive constant, or positive under ``facts``."""
-    value = symbolic.simplify(expr)
-    if not symbolic.issymbolic(value):
-        return value > 0
-    bound = None if facts is None else lower_bound(value, facts)
-    return bound is not None and bound.is_positive is True
-
-
-def at_least(expr: Any, other: Any, facts: symbolic.Facts | None = None) -> bool:
-    """Whether ``expr >= other`` provably: their difference is a non-negative constant, or non-negative under
-    ``facts``."""
-    expr = sympy.sympify(expr)
-    # A Min is at least ``other`` when every argument is, a Max when one is: sympy cannot decide it through the sum
-    if isinstance(expr, sympy.Min):
-        return all(at_least(arg, other, facts) for arg in expr.args)
-    if isinstance(expr, sympy.Max):
-        return any(at_least(arg, other, facts) for arg in expr.args)
-    value = symbolic.simplify(expr - other)
-    if not symbolic.issymbolic(value):
-        return value >= 0
-    bound = None if facts is None else lower_bound(value, facts)
-    return bound is not None and bound.is_nonnegative is True
+def greatest(first: Any, second: Any, facts: symbolic.Facts) -> Any | None:
+    """The larger of two bounds, or ``None`` when ``facts`` prove no order."""
+    if symbolic.provably_le(second, first, facts):
+        return first
+    return second if symbolic.provably_le(first, second, facts) else None
 
 
 def hull(rows: Rows, begin: Any, end: Any, facts: symbolic.Facts) -> Rows | None:
     """The smallest range holding ``rows`` and ``[begin, end]``, or ``None`` when the bounds do not compare."""
-    lo = rows[0] if at_least(begin, rows[0], facts) else begin if at_least(rows[0], begin, facts) else None
-    hi = rows[1] if at_least(rows[1], end, facts) else end if at_least(end, rows[1], facts) else None
+    lo = least(rows[0], begin, facts)
+    hi = greatest(rows[1], end, facts)
     return None if lo is None or hi is None else (lo, hi)
 
 
@@ -2008,14 +1980,14 @@ def live_rows(
 
 def inside(rows: Rows, extent: Any, facts: symbolic.Facts) -> bool:
     """Whether ``rows`` lie strictly inside ``[0, extent - 1]``."""
-    if positive(rows[0], facts) or positive(extent - 1 - rows[1], facts):
+    if symbolic.provably_positive(rows[0], facts) or symbolic.provably_positive(extent - 1 - rows[1], facts):
         return True
-    return not (at_least(0, rows[0], facts) and at_least(rows[1], extent - 1, facts))
+    return not (symbolic.provably_le(rows[0], 0, facts) and symbolic.provably_le(extent - 1, rows[1], facts))
 
 
 def outside(begin: Any, end: Any, rows: Rows, facts: symbolic.Facts) -> bool:
     """Whether ``[begin, end]`` provably misses ``rows``: a positive gap on either side."""
-    return positive(begin - rows[1], facts) or positive(rows[0] - end, facts)
+    return symbolic.provably_positive(begin - rows[1], facts) or symbolic.provably_positive(rows[0] - end, facts)
 
 
 def single_row_store_state(state: SDFGState, name: str, axis: int) -> Any | None:
@@ -2204,8 +2176,8 @@ def affine_row_bounds(
     first = rows[0] - offset if scale == 1 else symbolic.int_ceil(rows[0] - offset, scale)
     last = rows[1] - offset if scale == 1 else symbolic.py_floor(rows[1] - offset, scale)
     facts = sdfg.facts()
-    new_begin = begin if at_least(begin, first, facts) else first if at_least(first, begin, facts) else None
-    new_end = end if at_least(last, end, facts) else last if at_least(end, last, facts) else None
+    new_begin = greatest(begin, first, facts)
+    new_end = least(end, last, facts)
     # A map writing the whole axis holds the live rows by the reads' in-bounds contract: they are its new range
     extent = sdfg.arrays[edge.dst.data].shape[axis]
     if new_begin is None and symbolic.equal(scale * begin + offset, 0, is_length=False) is True:
@@ -2270,8 +2242,8 @@ def intersect_rows(axis: int, subset: subsets.Range, rows: Rows, facts: symbolic
     """``subset`` narrowed to the live ``rows`` along ``axis``; ``None`` when a narrowed bound is not decidable."""
     begin, end, step = subset.ranges[axis]
     low, high = rows
-    new_begin = begin if at_least(begin, low, facts) else low if at_least(low, begin, facts) else None
-    new_end = end if at_least(high, end, facts) else high if at_least(end, high, facts) else None
+    new_begin = greatest(begin, low, facts)
+    new_end = least(end, high, facts)
     if new_begin is None or new_end is None:
         return None
     dims = list(subset.ranges)
@@ -2380,7 +2352,7 @@ def nested_store_liveness(
             continue
         if {str(s) for s in symbolic.pystr_to_symbolic(str(row)).free_symbols} & enclosing:
             continue
-        if at_least(row, rows[0], inner_facts) and at_least(rows[1], row, inner_facts):
+        if symbolic.provably_le(rows[0], row, inner_facts) and symbolic.provably_le(row, rows[1], inner_facts):
             continue
         guarded[id(inner_state)] = f"(({rows[0]}) <= ({row})) and (({row}) <= ({rows[1]}))"
     for inner_state in inner_sdfg.states():
