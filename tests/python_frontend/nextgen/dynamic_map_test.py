@@ -19,10 +19,12 @@ the placement SDFG-derived schedule trees use -- see ``sdfg_to_tree.py`` and
 """
 
 import numpy as np
+import pytest
 import scipy.sparse as sp
 
 import dace
 from dace.frontend.python import nextgen
+from dace.frontend.python.common import DaceUsageError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 H = dace.symbol("H")
@@ -173,10 +175,9 @@ def test_dynamic_map_plain_python_loop():
 
 def test_dynamic_bound_unsupported_form():
     """
-    Map bounds that are data-dependent but not a scalar-integer container
-    (a whole array, or a floating-point scalar) must fall back to a Python
-    callback for the enclosing loop rather than crash or silently emit an
-    invalid range referencing an unregistered symbol.
+    Map bounds that are whole arrays must fall back to a Python callback for
+    the enclosing loop rather than crash or silently emit an invalid range
+    referencing an unregistered symbol. Floating-point scalars are errors.
     """
 
     @dace.program
@@ -202,9 +203,8 @@ def test_dynamic_bound_unsupported_form():
                 out >> b[j]
                 out = 1.0
 
-    tree2 = nextgen.parse_program(float_scalar_bound)
-    callbacks2 = _nodes_of_type(tree2, tn.PythonCallbackNode)
-    assert len(callbacks2) == 1
+    with pytest.raises(DaceUsageError, match='a bound of a dace.map, but "fbound" has type float64'):
+        nextgen.parse_program(float_scalar_bound)
 
 
 def test_dynamic_map_mapscope_execution():

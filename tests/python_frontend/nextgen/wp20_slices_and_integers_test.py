@@ -121,7 +121,10 @@ def test_incomplete_last_block():
     _compare(_blocks, np.arange(12.0), np.zeros(12), 12, 4)
     program = dace.program(_blocks)
     A, B = np.arange(10.0), np.zeros(10)
-    with _options(), pytest.raises(IndexError, match=r'"[AB]\[i:i \+ k\]" is out of range: 8:12 in dimension 0 of size 10'):
+    with (
+        _options(),
+        pytest.raises(IndexError, match=r'"[AB]\[i:i \+ k\]" is out of range: 8:12 in dimension 0 of size 10'),
+    ):
         program(A, B, 10, 4)
     assert np.array_equal(B, [*range(0, 16, 2), 0, 0])  # The blocks before it
 
@@ -355,7 +358,7 @@ def test_power_in_place():
 
     for function in (array, part, element, variable):
         message = _error(function, np.arange(4), 3)
-        assert "as int64: it is a floating-point number, as \"n\" may be negative" in message
+        assert 'as int64: it is a floating-point number, as "n" may be negative' in message
         assert "Declare the exponent as nonnegative" in message
         _compare(function, np.arange(4), np.uint32(3))
         if function is not variable:
@@ -375,7 +378,9 @@ def test_warning_about_symbol_without_assumptions():
             A[i] = 2 ** (P + i)
 
     (message,) = _power_warnings(program)
-    assert 'The result of "2 ** (P + i)" is a floating-point number, because the symbol "P" has no assumptions' in message
+    assert (
+        'The result of "2 ** (P + i)" is a floating-point number, because the symbol "P" has no assumptions' in message
+    )
     assert 'dace.symbol("P", positive=True) or nonnegative=True' in message
     assert f"{__file__}:" in message
 

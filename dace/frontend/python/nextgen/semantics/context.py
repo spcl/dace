@@ -1071,7 +1071,9 @@ class ProgramContext(Observed):
         position = self._position(index)
         return None if position is None else self._sign(position, symbolic.pystr_to_symbolic(extent))
 
-    def is_in_range(self, bound: symbolic.SymbolicType, extent: symbolic.SymbolicType) -> tuple[bool | None, bool | None]:
+    def is_in_range(
+        self, bound: symbolic.SymbolicType, extent: symbolic.SymbolicType
+    ) -> tuple[bool | None, bool | None]:
         """
         Finds out whether the bound of a slice is in a dimension, whose size is a valid bound.
 

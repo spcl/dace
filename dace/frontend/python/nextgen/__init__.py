@@ -35,7 +35,10 @@ from dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays import (
     connect_reachable_arrays,
 )
 from dace.frontend.python.nextgen.lowering.mechanisms.return_elision import elide_return_copies
-from dace.frontend.python.nextgen.lowering.mechanisms.runtime_indices import warn_about_powers, warn_about_runtime_indices
+from dace.frontend.python.nextgen.lowering.mechanisms.runtime_indices import (
+    warn_about_powers,
+    warn_about_runtime_indices,
+)
 from dace.frontend.python.nextgen.lowering.mechanisms.thread_local import serialize_thread_local_scopes
 from dace.frontend.python.nextgen.lowering.parallel_calls import parse_callees
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
