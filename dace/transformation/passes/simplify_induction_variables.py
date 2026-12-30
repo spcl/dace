@@ -563,6 +563,14 @@ def symbol_is_dead_outside_loop(loop: LoopRegion, name: str) -> bool:
         # read of the loop-carried value (e.g. the pre-loop initializer), so it
         # does not make the symbol live here.
 
+    # Branch conditions and loop headers read by name too
+    inside = OrderedSet([loop, *loop.all_control_flow_blocks()])
+    for block in sdfg.all_control_flow_blocks():
+        if block in inside or not isinstance(block, (LoopRegion, ConditionalBlock)):
+            continue
+        if any(name in code.get_free_symbols() for code in header_code(block)):
+            return False
+
     return not any(state_reads_symbol(state, name) for state in sdfg.states() if state not in loop_states)
 
 
