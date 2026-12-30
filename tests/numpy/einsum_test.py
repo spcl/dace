@@ -574,16 +574,16 @@ def test_einsum_shape_check_equalizes_symbols():
     from dace.libraries.blas.nodes.einsum import Einsum
 
     rows, cols = 4, 6
-    wide = dace.symbol("ESN", dace.int32)
-    narrow = dace.symbol("ESN", dace.int64)
+    plain = dace.symbol("ESN")
+    positive = dace.symbol("ESN", positive=True)
     # a symbol is its name: the two spellings are one symbol
-    assert not symbolic.inequal_symbols(wide, narrow)
+    assert not symbolic.inequal_symbols(plain, positive)
 
     sdfg = dace.SDFG("einsum_symbol_instances")
     # Hand-built omission: shapes use ESN but the fixture never declares it; declare with actual provenance.
-    sdfg.add_symbol(wide)
-    sdfg.add_array("A", [rows, wide], dace.float64)
-    sdfg.add_array("v", [narrow], dace.float64)
+    sdfg.add_symbol(plain)
+    sdfg.add_array("A", [rows, plain], dace.float64)
+    sdfg.add_array("v", [positive], dace.float64)
     sdfg.add_array("out", [rows], dace.float64)
     state = sdfg.add_state()
     enode = Einsum("einsum")

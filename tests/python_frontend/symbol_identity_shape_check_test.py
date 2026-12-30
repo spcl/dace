@@ -23,6 +23,7 @@ class _FakeVisitor:
     def __init__(self, sdfg):
         self.sdfg = sdfg
         self.views = {}
+        self.ended_iterators = {}
         self._counter = 0
 
     def get_target_name(self, output_index=None, default=None):

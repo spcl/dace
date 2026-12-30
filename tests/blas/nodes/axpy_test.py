@@ -80,15 +80,15 @@ def pure_graph(veclen, dtype, implementation, test_case):
 
 
 def test_validate_accepts_reparsed_symbol_instances():
-    """Same-named ``n`` reaching Axpy.validate at two dtypes (a shape's dace.int32
-    instance vs another array's dace.int64 instance) must compare equal by name --
+    """Same-named ``n`` reaching Axpy.validate as two symbol objects, one of them
+    declared positive, must compare equal by name --
     and a genuine size mismatch must still be rejected."""
-    N32 = dace.symbol("N", dace.int32)
-    N64 = dace.symbol("N", dace.int64)
+    plain = dace.symbol("N")
+    positive = dace.symbol("N", positive=True)
     sdfg = dace.SDFG("axpy_validate_symbol_identity")
-    sdfg.add_array("x", [N32], dace.float64)
-    sdfg.add_array("y", [N64], dace.float64)
-    sdfg.add_array("res", [N32], dace.float64)
+    sdfg.add_array("x", [plain], dace.float64)
+    sdfg.add_array("y", [positive], dace.float64)
+    sdfg.add_array("res", [plain], dace.float64)
     state = sdfg.add_state()
     node = blas.axpy.Axpy("axpy")
     state.add_node(node)
@@ -97,7 +97,7 @@ def test_validate_accepts_reparsed_symbol_instances():
     state.add_edge(node, "_res", state.add_write("res"), None, Memlet.from_array("res", sdfg.arrays["res"]))
     node.validate(sdfg, state)  # must not raise
 
-    sdfg.arrays["y"].shape = (dace.symbol("P", dace.int32),)
+    sdfg.arrays["y"].shape = (dace.symbol("P"),)
     y_edge = next(e for e in state.in_edges(node) if e.dst_conn == "_y")
     y_edge.data = Memlet.from_array("y", sdfg.arrays["y"])
     with pytest.raises(ValueError):

@@ -947,7 +947,10 @@ class ExpandTransformation(PatternTransformation):
         # at the dtypes they have at the node, scope symbols included.
         token = delegated_expansion.set(None)
         try:
-            expansion = type(self).expansion(node, state, sdfg, *args, **kwargs)
+            with warnings.catch_warnings():
+                # The symbols of the expansion take the types of the parent below, not the default type
+                warnings.filterwarnings("ignore", message='Symbol ".*" of data descriptor')
+                expansion = type(self).expansion(node, state, sdfg, *args, **kwargs)
             builder = delegated_expansion.get() or type(self)
         finally:
             delegated_expansion.reset(token)
