@@ -1,7 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Compares the types and values of all binary operators with NumPy 2, for all pairs of kinds of operands: literals, NumPy
-scalars, symbols, and scalar arguments of each type.
+scalars, symbols, and scalar arguments of each type. Powers of integers have a floating-point type if the sign of the
+exponent is not known.
 """
 
 import linecache
@@ -28,6 +29,8 @@ OPERANDS = {
     "complex128 argument": "z",
 }
 OPERATORS = ("+", "-", "*", "/", "//", "%", "**", "<", "<=", "==", "!=", "&", "|", "^", "<<", ">>")
+#: Integers whose sign the frontend does not know, as opposed to the size of an array
+UNKNOWN_SIGN = ("k", "np.int32(5)")
 VALUES = {"N": np.int64(4), "k": np.int64(3), "x": np.float32(0.5), "z": np.complex128(1 - 1j)}
 
 
@@ -40,9 +43,12 @@ def _valid_operations(left: str) -> dict[str, np.generic]:
                 continue  # Python cannot order complex numbers
             expression = f"({left}) {operator} ({right})"
             try:
-                results[expression] = np.asarray(eval(expression, {"np": np}, dict(VALUES)))[()]
+                result = np.asarray(eval(expression, {"np": np}, dict(VALUES)))[()]
             except TypeError:
-                pass  # Not defined for these types
+                continue  # Not defined for these types
+            if operator == "**" and right in UNKNOWN_SIGN and result.dtype.kind in "biu":
+                result = np.float64(result)
+            results[expression] = result
     return results
 
 
