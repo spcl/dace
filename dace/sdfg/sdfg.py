@@ -614,9 +614,11 @@ class InterstateEdge:
         if not repl:
             return
 
-        if replace_keys:
-            # As for the SDFG's own keys, an expression replaces uses only and never becomes an assignment target
-            _replace_dict_keys(self.assignments, {k: v for k, v in repl.items() if validate_name(str(v))})
+        if replace_keys and self.assignments:
+            # As for the SDFG's own keys, an expression replaces uses only and never becomes an assignment target.
+            # Only the assigned names are asked about: ``str(v)`` prints an expression, for every edge of the tree
+            renames = {k: v for k, v in repl.items() if str(k) in self.assignments and validate_name(str(v))}
+            _replace_dict_keys(self.assignments, renames)
 
         # Rewrite only what names a key: re-spelling the rest would drop the parsed condition and its caches.
         for k, v in self.assignments.items():

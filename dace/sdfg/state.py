@@ -1383,8 +1383,9 @@ class ControlGraphView(BlockGraphView, abc.ABC):
                 symbolic.symbol(k): symbolic.pystr_to_symbolic(v) if isinstance(k, str) else v for k, v in repl.items()
             }
 
-        # What a run-time check states inside this region names the same symbols and containers as its blocks
-        if self.sdfg is not None:
+        # What a run-time check states inside this region names the same symbols and containers as its blocks.
+        # Asked first: the two maps below print every replacement, for each region of the tree
+        if self.sdfg is not None and self in self.sdfg.premise_repo.scopes:
             self.sdfg.premise_repo.replace_at(
                 self,
                 {str(k): v for k, v in symrepl.items()},
