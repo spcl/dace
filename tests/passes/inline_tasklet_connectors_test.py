@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import dace
+import dace.sdfg.infer_types
 from dace.codegen import codegen
 from dace.sdfg import nodes as dnodes
 from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
@@ -406,6 +407,58 @@ def test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(language, th
     assert (x[0], y[0]) == (4.0, 6.0)
 
 
+def test_a_conditional_store_through_a_dynamic_memlet_is_direct():
+    """The store stays where the body makes it: an element the condition skips keeps its value."""
+    sdfg = dace.SDFG("direct_dynamic_store")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    tasklet, _, _ = sdfg.add_state().add_mapped_tasklet(
+        "store",
+        {"i": "0:8"},
+        {"a": dace.Memlet("A[i]")},
+        "if a > 3:\n    b = a",
+        {"b": dace.Memlet("B[i]", dynamic=True)},
+        external_edges=True,
+    )
+    dace.sdfg.infer_types.infer_connector_types(sdfg)
+    direct = copy.deepcopy(sdfg)
+    InlineTaskletConnectors().apply_pass(direct, {})
+    body = next(t for t in tasklets(direct) if t.label == tasklet.label).code.as_string
+    assert "B[i] = A[i]" in body, body
+    a, b = np.arange(8.0), np.full(8, -1.0)
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        sdfg(A=a, B=b)
+    assert np.array_equal(b, np.where(a > 3, a, -1.0))
+
+
+@pytest.mark.parametrize("second", ["A", "B"])
+def test_an_element_read_through_a_reference_is_direct(second):
+    """The reference points to ``A`` or to ``B``, which only the generated code knows."""
+    sdfg = dace.SDFG(f"direct_reference_{second}")
+    for name in ("A", "B", "C"):
+        sdfg.add_array(name, [8], dace.float64)
+    sdfg.add_reference("ref", [8], dace.float64)
+    bind = sdfg.add_state()
+    bind.add_edge(bind.add_read(second), None, bind.add_write("ref"), "set", dace.Memlet(f"{second}[0:8]"))
+    use = sdfg.add_state_after(bind)
+    tasklet, _, _ = use.add_mapped_tasklet(
+        "use",
+        {"i": "0:8"},
+        {"r": dace.Memlet("ref[i]")},
+        "c = r + 1",
+        {"c": dace.Memlet("C[i]")},
+        external_edges=True,
+    )
+    direct = copy.deepcopy(sdfg)
+    InlineTaskletConnectors().apply_pass(direct, {})
+    body = next(t for t in tasklets(direct) if t.label == tasklet.label).code.as_string
+    assert "ref[i]" in body, body
+    a, b, c = np.arange(8.0), np.arange(8.0) * 10, np.zeros(8)
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        sdfg(A=a, B=b, C=c)
+    assert np.array_equal(c, (a if second == "A" else b) + 1)
+
+
 @pytest.mark.parametrize("may_alias", [False, True])
 def test_a_read_after_a_store_to_an_array_that_may_alias_keeps_its_copy(may_alias):
     sdfg = dace.SDFG("stored_then_read_alias")
@@ -463,6 +516,9 @@ if __name__ == "__main__":
     for through_view in (False, True):
         test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(dace.Language.Python, through_view)
         test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(dace.Language.CPP, through_view)
+    test_a_conditional_store_through_a_dynamic_memlet_is_direct()
+    test_an_element_read_through_a_reference_is_direct("A")
+    test_an_element_read_through_a_reference_is_direct("B")
     test_a_read_after_a_store_to_an_array_that_may_alias_keeps_its_copy(False)
     test_a_read_after_a_store_to_an_array_that_may_alias_keeps_its_copy(True)
     test_a_local_named_like_the_container_keeps_the_copy()
