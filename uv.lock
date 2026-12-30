@@ -834,7 +834,7 @@ provides-extras = ["ml", "mpi", "gpu", "agent-anthropic", "agent-openai", "agent
 dev = [
     { name = "click" },
     { name = "coverage" },
-    { name = "dace-fortran", specifier = ">=2.0.0a10" },
+    { name = "dace-fortran", specifier = ">=2.0.0a11" },
     { name = "ipykernel" },
     { name = "jinja2", specifier = "<3.2.0" },
     { name = "matplotlib" },
@@ -873,7 +873,7 @@ ml-testing = [
 testing = [
     { name = "click" },
     { name = "coverage" },
-    { name = "dace-fortran", specifier = ">=2.0.0a10" },
+    { name = "dace-fortran", specifier = ">=2.0.0a11" },
     { name = "ipykernel" },
     { name = "matplotlib" },
     { name = "nbconvert" },
@@ -887,7 +887,7 @@ testing = [
 
 [[package]]
 name = "dace-fortran"
-version = "2.0.0a10"
+version = "2.0.0a11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "fparser" },
@@ -896,9 +896,9 @@ dependencies = [
     { name = "numpy" },
     { name = "ordered-set" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/74/83/c2efb08c0de96b5be9938917a2eedfcccf242eeb421788c96e4e273d19ca/dace_fortran-2.0.0a10.tar.gz", hash = "sha256:0584e208ef80e56d2e19487c3c576a348321c11c32c85210b4a63549a24bb529", size = 843633, upload-time = "2026-12-28T09:31:19.204Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/bf/af/df6465a7b4e321428bd39e2205e196bf5119f8125703b38ad39b6fe699d1/dace_fortran-2.0.0a11.tar.gz", hash = "sha256:7d6b8e799c898ea1daa475c01634478435ac11862c0adc56fa0db34a097d95ab", size = 845037, upload-time = "2026-12-29T23:16:41.351Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/85/28/b11eb676d1bb8b383bb57ef7c94273f43434331dfa154022bc87c5670609/dace_fortran-2.0.0a10-py3-none-any.whl", hash = "sha256:1ef7c2da949d3aa24856d175952aaa483d95cd671638ca0330e9cf15e6d991e6", size = 910462, upload-time = "2026-12-28T09:31:16.238Z" },
+    { url = "https://files.pythonhosted.org/packages/fa/3e/c62fdd302c7b56ede6d1d05e18684b69ef4d6344a4aa2035add3b277132b/dace_fortran-2.0.0a11-py3-none-any.whl", hash = "sha256:fb937c8cbd00675c48017183901fd2abb64387106380f4194f8dbf01d413a513", size = 911988, upload-time = "2026-12-29T23:16:39.598Z" },
 ]
 
 [[package]]
