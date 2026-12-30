@@ -45,6 +45,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
 )
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
 from dace.frontend.python.nextgen.semantics import structures as structure_support
+from dace.frontend.python.nextgen.semantics.indexing import index_slots
 from dace.frontend.python.nextgen.semantics.inferred import Inferred, is_none_literal
 from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
 from dace.frontend.python.nextgen.semantics.liveness import live_after
@@ -739,6 +740,77 @@ def _lower_advanced_index_write(
     return True
 
 
+#: NumPy functions for which the order of updates does not matter, and their conflict resolution
+_UPDATES = {
+    numpy.add: "x + y",
+    numpy.multiply: "x * y",
+    numpy.minimum: "min(x, y)",
+    numpy.maximum: "max(x, y)",
+    numpy.bitwise_and: "x & y",
+    numpy.bitwise_or: "x | y",
+    numpy.bitwise_xor: "x ^ y",
+    numpy.logical_and: "1 if x != 0 and y != 0 else 0",
+    numpy.logical_or: "1 if x != 0 or y != 0 else 0",
+}
+#: The operators of these functions, which update a single element or slice
+_UPDATE_OPERATORS = {
+    numpy.add: ast.Add,
+    numpy.multiply: ast.Mult,
+    numpy.bitwise_and: ast.BitAnd,
+    numpy.bitwise_or: ast.BitOr,
+    numpy.bitwise_xor: ast.BitXor,
+}
+
+
+def lower_ufunc_at(call: ast.Call, statement: ast.stmt, state: LoweringState) -> bool:
+    """
+    Lowers ``numpy.add.at(A, indices, v)``, which updates an element once for each time that the indices contain it, as
+    opposed to ``A[indices] += v``. The updates run in parallel with conflict resolution.
+
+    :return: False if this is another call, or has no native form.
+    """
+    if not isinstance(call.func, ast.Attribute) or call.func.attr != "at" or call.keywords or len(call.args) != 3:
+        return False
+    _, function = state.inference.calls.resolve_callee(call.func.value)
+    if not isinstance(function, numpy.ufunc) or function not in _UPDATES:
+        return False
+    array, indices, value = call.args
+    if not isinstance(array, (ast.Name, ast.Attribute)):
+        return False
+    target = ast.Subscript(value=array, slice=indices, ctx=ast.Store())
+    update = ast.Assign(targets=[target], value=value)
+    update = state.inference.accesses.replace_index_objects(ast.fix_missing_locations(ast.copy_location(update, call)))
+    target = normalize.materialize_array_indices(update.targets[0], state)
+    base = resolve_access(array, state)
+    if base is None or isinstance(base.descriptor.dtype, dtypes.pyobject):
+        return False
+
+    # The function computes in the common type of the operands. NumPy converts the result of every update to another kind
+    element = ast.Subscript(value=array, slice=target.slice, ctx=ast.Load())
+    dtype = state.inference.binary_operation_dtype(ast.BinOp(left=element, op=ast.Add(), right=value))
+    if dtype is None or not numpy.can_cast(dtype.type, base.descriptor.dtype.type, casting="same_kind"):
+        return False
+    if function in (numpy.bitwise_and, numpy.bitwise_or, numpy.bitwise_xor) and dtype not in dtypes.INTEGER_TYPES:
+        return False
+
+    if not state.inference.accesses.parse_access(target).arrdims:
+        if function not in _UPDATE_OPERATORS:
+            return False
+        operator = _UPDATE_OPERATORS[function]()
+        update = ast.Assign(targets=[target], value=ast.BinOp(left=element, op=operator, right=value))
+        update.augmented_op = operator
+        lower_statement(ast.fix_missing_locations(ast.copy_location(update, call)), state)
+        return True
+    for each in (value, *index_slots(target.slice)):  # NumPy reads such operands again after each update
+        operand = resolve_access(each, state) if isinstance(each, (ast.Name, ast.Subscript, ast.Attribute)) else None
+        if operand is not None and overlap.may_overlap(operand, base, state):
+            return False
+    access = advanced_indexing.analyze(target, base, state)  # Not for masks, which contain an element only once
+    value = normalize.materialize_advanced_index_reads(value, statement, state)
+    advanced_indexing.emit_scatter(access, value, statement, state, wcr=f"lambda x, y: {_UPDATES[function]}")
+    return True
+
+
 def _is_array(value: ast.expr, state: LoweringState) -> bool:
     """Whether a value has several elements, which can differ."""
     inferred = state.inference.infer(value)
@@ -1019,9 +1091,7 @@ def _updates_in_place(statement: ast.Assign) -> bool:
     return getattr(statement, "augmented_op", None) is not None and not hasattr(statement, "accumulator_side")
 
 
-def _check_type_of_update(
-    existing: data.Data, inferred: Inferred, statement: ast.Assign, state: LoweringState
-) -> None:
+def _check_type_of_update(existing: data.Data, inferred: Inferred, statement: ast.Assign, state: LoweringState) -> None:
     """
     Checks that an array can contain the result of an augmented assignment, which does not change its type in NumPy.
 

@@ -22,8 +22,10 @@ scalar_extraction_types                              rejected     WP11
 # probes_callbacks
 
 # probes_reviewers
+runtime_slice_bounds_clamp                           wrong        none  # documented difference (ruling 21): run-time bounds of slices are not clamped
 
 # probes_findings
+lowering_core_f4_slice_clamp                         flaky        none  # documented difference (ruling 21): run-time bounds of slices are not clamped
 non_frontend_f4_combiner_in_tasklet                  wrong        WP12
 non_frontend_f5_schedule_tree_roundtrip              wrong        WP12
 semantics_f8_callback_return_hint                    rejected     none  # documented difference: a callback's return hint is checked

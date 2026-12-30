@@ -37,7 +37,7 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
 
     :param target: The assignment target expression, or None for a bare call.
     """
-    from dace.frontend.python.nextgen.lowering.rules import calls  # Deferred: rules import this module
+    from dace.frontend.python.nextgen.lowering.rules import assign, calls  # Deferred: rules import this module
 
     qualname, callee = state.inference.calls.resolve_callee(call.func)
     if hasattr(call.func, "rebound_value"):
@@ -61,6 +61,8 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
         calls.lower_nested_call(target, call, callee, statement, state)
         return
     with state.attempt(statement, keep_type=True) as attempt:
+        if target is None and assign.lower_ufunc_at(call, statement, state):
+            return
         if _lower_registry_call(target, call, qualname, statement, state):
             return
         attempt.rollback()

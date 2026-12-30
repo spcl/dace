@@ -23,7 +23,7 @@ from dace.frontend.python.nextgen.lowering.access import (
     translate,
 )
 from dace.frontend.python.nextgen.lowering.mechanisms import overlap, runtime_checks
-from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
+from dace.frontend.python.nextgen.lowering.registry import LoweringState
 from dace.frontend.python.nextgen.semantics.inferred import broadcast_shapes
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn

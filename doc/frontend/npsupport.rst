@@ -58,7 +58,7 @@ The following operations have changed:
      - signed type that contains both, e.g., ``int64`` for ``int32`` and ``uint32``
    * - ``a ** b`` of integers
      - ``float64``
-     - type of the integers
+     - type of the integers if ``b`` is known to be nonnegative, for example because it has an unsigned type
    * - ``-a`` of unsigned integers
      - signed type of the same size
      - type of ``a``
@@ -82,10 +82,9 @@ new Python frontend, the same applies to operators with variables that only refe
 hint ``int`` or ``float``, is a Python number if the program is called with one. Other arguments have the type of their
 annotation or of the NumPy scalar that is passed.
 
-In the classic frontend, there are two differences to NumPy, for which the new Python frontend raises the errors of NumPy:
+There are two differences to NumPy:
 
 - An integer literal that does not fit the type of the other operand, e.g., ``a + 300`` for 8-bit integers, is a 64-bit
-  integer.
-- A negative power of an integer is a ``float64`` value if the exponent is a literal, e.g., ``a ** -1``. The classic
-  frontend does not check whether the exponent is negative if it is only known when the program runs, in which case the
-  result is undefined.
+  integer in the classic frontend. The new Python frontend raises the error of NumPy.
+- A power of integers is a ``float64`` value if the sign of the exponent is not known, or if it is negative. NumPy raises
+  an error for negative exponents. See :ref:`frontend-differences`.
