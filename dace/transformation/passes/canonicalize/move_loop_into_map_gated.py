@@ -12,7 +12,6 @@ from dace.sdfg import propagation
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap, analyze_lanes, lane_maps
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -113,7 +112,6 @@ def interchange_pays_on_gpu(loop: LoopRegion, sdfg: SDFG) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MoveLoopIntoMapGated(ppl.Pass):
     """Apply :class:`MoveLoopIntoMap` only where the cost model approves."""
 

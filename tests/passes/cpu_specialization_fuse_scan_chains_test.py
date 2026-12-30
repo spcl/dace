@@ -15,6 +15,7 @@ from dace.libraries.standard.nodes.scan import (
     ScanOp,
 )
 from dace.transformation.passes.cpu_specialization.fuse_scan_chains import FuseScanChains
+from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
 
 N = dace.symbol("N")
 
@@ -65,6 +66,14 @@ def chain_sdfg(name: str, op: ScanOp, seeded: bool, buffer_readers: int = 1, sha
     return sdfg
 
 
+def check_blocks(sdfg: dace.SDFG) -> None:
+    """No buffer as long as the scan is left, each scan runs in one thread's block, and all code is Python."""
+    assert all(name != "tmp" for _, name, _ in sdfg.arrays_recursive())
+    for node, _ in sdfg.all_nodes_recursive():
+        assert not isinstance(node, Scan) or node.schedule == dtypes.ScheduleType.Sequential
+        assert not isinstance(node, dace.nodes.Tasklet) or node.language == dtypes.Language.Python
+
+
 def reference(c: np.ndarray, d: np.ndarray, e: np.ndarray, b0: float, op: ScanOp) -> np.ndarray:
     values = c[1:] * d[1:] + c[1:] * e[1:]
     out = np.empty_like(c)
@@ -78,8 +87,7 @@ def reference(c: np.ndarray, d: np.ndarray, e: np.ndarray, b0: float, op: ScanOp
 def test_a_seeded_producer_chain_fuses_into_one_scan_over_several_tiles(op: ScanOp):
     sdfg = chain_sdfg(f"fuse_{op.value}", op, seeded=True)
     assert FuseScanChains().apply_pass(sdfg, {}) == 1
-    assert not any(isinstance(n, Scan) for n, _ in sdfg.all_nodes_recursive())
-    assert "tmp" not in sdfg.arrays
+    check_blocks(sdfg)
     sdfg.validate()
     n = 3 * 65536 * 4 + 17  # several tiles of four 512 KB blocks
     rng = np.random.default_rng(1)
@@ -96,7 +104,7 @@ def test_a_chain_sharing_one_merged_read_still_fuses():
     """A scalar temporary two chain tasklets read (EliminateCommonSubexpressions' one ``c[i]`` copy) blocked the fusion."""
     sdfg = chain_sdfg("fuse_merged_read", ScanOp.SUM, seeded=True, shared_read=True)
     assert FuseScanChains().apply_pass(sdfg, {}) == 1
-    assert not any(isinstance(n, Scan) for n, parent in sdfg.all_nodes_recursive())
+    check_blocks(sdfg)
     sdfg.validate()
     n = 1000
     rng = np.random.default_rng(2)
@@ -105,6 +113,14 @@ def test_a_chain_sharing_one_merged_read_still_fuses():
     b[0] = 1.5
     sdfg(c=c, d=d, e=e, b=b, N=n)
     np.testing.assert_allclose(b, reference(c, d, e, 1.5, ScanOp.SUM), rtol=1e-9)
+
+
+def test_the_blocks_run_in_parallel_after_the_cpu_specialization():
+    """A map with one iteration per thread was sequentialized as a small one, whatever each iteration did."""
+    sdfg = chain_sdfg("fuse_parallel_blocks", ScanOp.SUM, seeded=True)
+    cpu_specialize(sdfg)
+    maps = {n.map.label: n.map.schedule for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)}
+    assert maps["totals"] == maps["blocks"] == dtypes.ScheduleType.CPU_Multicore, maps
 
 
 def test_an_unseeded_min_scan_without_identity_is_left_alone():
@@ -206,6 +222,21 @@ def test_a_producer_that_reads_only_its_position_scans_the_position(n: int):
     sdfg(b=b, N=n)
     values = 2 * np.arange(n)
     assert np.array_equal(b, np.cumsum(values) - values)
+
+
+# Reproducer (never remove): a prefix sum over max(0, N - 1) elements lost its Scan to block loops (tsvc_2 s323)
+def test_a_scan_of_clamped_length_is_left_alone():
+    sdfg = chain_sdfg("fuse_clamped_length", ScanOp.SUM, seeded=True)
+    length = "Max(0, N - 1)"
+    state = sdfg.start_state
+    scan = next(node for node in state.nodes() if isinstance(node, Scan))
+    next(iter(state.in_edges_by_connector(scan, INPUT_CONNECTOR_NAME))).data.subset = dace.subsets.Range.from_string(
+        f"0:{length}"
+    )
+    state.out_edges(scan)[0].data.subset = dace.subsets.Range.from_string(f"1:1 + {length}")
+
+    assert FuseScanChains().apply_pass(sdfg, {}) is None
+    assert any(isinstance(node, Scan) for node, _ in sdfg.all_nodes_recursive())
 
 
 if __name__ == "__main__":

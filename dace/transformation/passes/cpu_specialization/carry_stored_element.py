@@ -32,7 +32,6 @@ from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 
 #: The most iterations back a value is carried. Further back, that many independent chains hide the store's latency.
@@ -211,7 +210,6 @@ def load_before(loop: LoopRegion, scalar: str, carry: Carry, distance: int, firs
     )
 
 
-@transformation.explicit_cf_compatible
 class CarryStoredElement(ppl.Pass):
     """Hold the elements a sequential loop stores and reads in later iterations in scalars (module docstring)."""
 

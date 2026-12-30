@@ -3369,6 +3369,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         for _, _, _, vconn, in_memlet in sorted(state.in_edges(node), key=lambda e: e.dst_conn or ""):
             if vconn in inout or in_memlet.data is None:
                 continue
+            in_desc = sdfg.arrays[in_memlet.data]
             memlet_references.append(
                 cpp.emit_memlet_reference(
                     self._dispatcher,
@@ -3377,7 +3378,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     vconn,
                     codegen=self,
                     is_write=vconn in node.out_connectors,
-                    const_read_only_array=vconn not in written_inside,
+                    # ``const T**`` would make what the pointers name constant, not the pointers
+                    const_read_only_array=vconn not in written_inside and not isinstance(in_desc.dtype, dtypes.pointer),
                     conntype=node.in_connectors[vconn],
                 )
             )

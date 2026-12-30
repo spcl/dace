@@ -60,11 +60,9 @@ from dace.transformation.passes.offloading.prepare_kernels import (
 from dace.transformation.passes.offloading.size1_wrappers import make_size1_map_wrappers
 from dace.transformation.passes.offloading.split_kernels import fission_kernels_over_maps
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class OffloadToAccelerator(ppl.Pass):
     """Move accelerator-capable work to it and insert the copies the placement implies; what
     ``SDFG.apply_gpu_transformations`` runs."""

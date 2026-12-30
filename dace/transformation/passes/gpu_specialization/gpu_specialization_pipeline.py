@@ -25,7 +25,6 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
 )
 from dace.transformation.passes.gpu_specialization.column_lane_kernels import ColumnLaneKernels
 from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import ContiguousAxisToThreads
-from dace.transformation.passes.gpu_specialization.dynamic_row_kernels import DynamicRowKernels
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import AutoGPUStreamScheduler
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.grid_stride_kernels import GridStrideKernels
@@ -55,11 +54,9 @@ class GPUSpecializationOptions:
     """The choices of :func:`gpu_specialize_offloaded`.
 
     :param auto_specialize: run ``AutoSpecializeKernels`` (each thread 16 bytes of every unit-stride array).
-    :param dynamic_maps: load-balance a row whose range is read from memory (CSR) at run time.
     """
 
     auto_specialize: bool = True
-    dynamic_maps: bool = False
 
 
 def gpu_specialize_offloaded(sdfg: SDFG, options: GPUSpecializationOptions = GPUSpecializationOptions()) -> SDFG:
@@ -88,9 +85,6 @@ def gpu_specialize_offloaded(sdfg: SDFG, options: GPUSpecializationOptions = GPU
     # A column kernel (a level loop around maps over one column axis) runs a block per outer iteration, a lane per
     # column, before the general tiling below would stride its columns over a fixed block.
     ColumnLaneKernels().apply_pass(sdfg, {})
-    # A row whose range is read from memory (CSR) is load-balanced at run time
-    if options.dynamic_maps:
-        DynamicRowKernels().apply_pass(sdfg, {})
     # What stays nested gets a block per outer iteration and its inner maps across the lanes, where
     # running the body once per lane is sound; the rest is pinned sequential below.
     BlockTileKernels().apply_pass(sdfg, {})

@@ -7,7 +7,6 @@ from typing import Any
 from dace import SDFG, InterstateEdge, properties, symbolic
 from dace.sdfg.state import BreakBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.unique_loop_iterators import exit_value, symbol_readers
 
@@ -35,7 +34,6 @@ def value_left(loop: LoopRegion) -> Any | None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class EmptyLoopElimination(ppl.Pass):
     """
     Removes all loops with empty bodies. A counter that is read outside its loop is assigned the value the loop leaves

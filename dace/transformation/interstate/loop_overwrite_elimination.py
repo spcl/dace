@@ -14,7 +14,6 @@ from dace.transformation import helpers, transformation
 from dace.transformation.passes.analysis import loop_analysis
 
 
-@transformation.explicit_cf_compatible
 class LoopOverwriteElimination(transformation.MultiStateTransformation):
     """
     Eliminates loops which write to the same location in each iteration by replacing the loop with the last iteration.
@@ -59,7 +58,8 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
         stride = loop_analysis.get_loop_stride(self.loop)
-        facts = SymbolResolver().facts_at(graph)
+        resolver = SymbolResolver()
+        facts = resolver.facts_at(graph)
         if not any(
             symbolic.provably_nonnegative(sign * stride, facts)
             and symbolic.provably_le(sign * start, sign * end, facts)
@@ -139,7 +139,7 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
                     if e.data.dynamic or e.data.wcr is not None:
                         return False
                     write_subsets.add(e.data.get_dst_subset(e, state))
-                facts = SymbolResolver().facts_at(state, dn)
+                facts = resolver.facts_at(state, dn)
                 if any(
                     intersects(rs, ws, facts) is not symbolic.Truth.TRUE for rs in read_subsets for ws in write_subsets
                 ):
@@ -185,7 +185,7 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
                     src_subset.replace({self.loop.loop_variable: last_iteration})
                     # None of write_subsets may lie within the new subset: refuses unless the facts prove them disjoint.
                     # The loop's facts, not the read's: a write in a sibling loop may rebind a name the read's loops bound
-                    facts = SymbolResolver().facts_at(self.loop)
+                    facts = resolver.facts_at(self.loop)
                     if any(
                         intersects(ws_ss, src_subset, facts) is not symbolic.Truth.FALSE
                         for ws_ss in write_subsets[dn.data]

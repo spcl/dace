@@ -2604,6 +2604,8 @@ def test_symbolic_extent_expansions_keep_their_ranges_symbolic():
     extent = R**K
 
     sdfg = dace.SDFG("symbolic_extent_copy")
+    sdfg.add_symbol(R)
+    sdfg.add_symbol(K)
     sdfg.add_array("src", [extent], dace.float64)
     sdfg.add_array("dst", [extent], dace.float64)
     state = sdfg.add_state("main")
@@ -2620,6 +2622,8 @@ def test_symbolic_extent_expansions_keep_their_ranges_symbolic():
     sdfg.validate()
 
     fill_sdfg = dace.SDFG("symbolic_extent_fill")
+    fill_sdfg.add_symbol(R)
+    fill_sdfg.add_symbol(K)
     fill_sdfg.add_array("out", [extent], dace.float64)
     fill_state = fill_sdfg.add_state("main")
     fill = FillLibraryNode("zero")

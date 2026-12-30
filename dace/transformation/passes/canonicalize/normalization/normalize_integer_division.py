@@ -12,7 +12,6 @@ from dace.sdfg import nodes
 from dace.subsets import Range, Subset
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.simplification.truncate_integer_divisions import truncate_divisions
 
 
@@ -75,7 +74,6 @@ def normalize_descriptor(desc: dt.Data) -> int:
     return count
 
 
-@transformation.explicit_cf_compatible
 class NormalizeIntegerDivision(ppl.Pass):
     """Replace ``sympy.floor(a / b)`` with ``py_floor(a, b)`` wherever it can reach codegen, and a ``/`` between integers in control flow with the truncation C computes."""
 

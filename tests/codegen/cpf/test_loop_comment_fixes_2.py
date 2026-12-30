@@ -268,7 +268,10 @@ def test_an_inline_fused_scan_names_the_scan_not_the_kernel_function():
         line.strip() for line in code.splitlines() if "library loop (" in line or "implementation loop of" in line
     ]
     assert labels and not [line for line in labels if "function cpf_review2_s323" in line], labels
-    assert "// parallel -- implementation loop of scan: vectorized (omp simd)" in labels, labels
+    assert (
+        "// parallel -- implementation loop of helper cpf_scan_incl_sum_float64_float64_float64: vectorized (omp simd)"
+        in labels
+    ), labels
 
 
 def test_a_carried_counter_is_named_without_a_stray_space():

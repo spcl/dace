@@ -7,7 +7,7 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, Memlet, dtypes, nodes, properties, symbolic
+from dace import SDFG, Memlet, dtypes, nodes, properties
 from dace.codegen.tile_kernels import expand_outside_tile_kernels
 from dace.config import Config
 from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
@@ -41,7 +41,6 @@ def stream_unaware_gpu_callbacks(top_sdfg: SDFG) -> list[tuple[SDFGState, nodes.
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class InferDefaultSchedulesAndStorages(ppl.Pass):
     """:func:`~dace.sdfg.infer_types.set_default_schedule_and_storage_types`: the GPU passes read final schedules."""
 
@@ -57,7 +56,6 @@ class InferDefaultSchedulesAndStorages(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ExpandLibraryNodesOutsideTileKernels(ppl.Pass):
     """Recursive :meth:`SDFG.expand_library_nodes`."""
 
@@ -117,8 +115,7 @@ def apply_thread_block_maps(sdfg: SDFG, xform: transformation.SingleStateTransfo
                             owner, cfg_ids.cfg_id(cfr), state_id, {type(xform).map_entry: node_id}, 0, options=None
                         )
                         xform._pipeline_results = {}
-                        with symbolic.serialization_symbol_dtypes(owner.symbols, inherit=True):
-                            found = xform.can_be_applied(state, 0, owner, permissive=False)
+                        found = xform.can_be_applied(state, 0, owner, permissive=False)
                     except Exception as e:
                         if Config.get_bool("optimizer", "match_exception"):
                             raise
@@ -139,8 +136,7 @@ def apply_thread_block_maps(sdfg: SDFG, xform: transformation.SingleStateTransfo
         owner, state = match
         xform._pipeline_results = {}
         xform.permissive = False
-        with symbolic.serialization_symbol_dtypes(owner.symbols, inherit=True):
-            xform.apply(state, owner)
+        xform.apply(state, owner)
         applied += 1
         last = xform
     if applied and validate:
@@ -171,7 +167,6 @@ def maps_below(kernel: nodes.MapEntry, state: SDFGState) -> list[nodes.MapEntry]
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SequentialMegakernelBodies(ppl.Pass):
     """Keep the body of a kernel whose grid is final (one with a grid barrier, a megakernel) per thread.
 
@@ -205,7 +200,6 @@ class SequentialMegakernelBodies(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AddThreadBlockMaps(ppl.Pass):
     """Tile every ``GPU_Device`` map without a ``GPU_ThreadBlock`` map and infer the ``(grid, block)`` dimensions.
 
@@ -224,11 +218,7 @@ class AddThreadBlockMaps(ppl.Pass):
         from dace.transformation.passes.analysis.infer_gpu_grid_and_block_size import InferGPUGridAndBlockSize
 
         old_nodes = {node for node, _ in sdfg.all_nodes_recursive()}
-        if sdfg.root_sdfg.using_explicit_control_flow and not AddThreadBlockMap.__explicit_cf_compatible__:
-            # The matcher's own refusal; it warns and applies nothing.
-            sdfg.apply_transformations_once_everywhere(AddThreadBlockMap)
-        else:
-            apply_thread_block_maps(sdfg, AddThreadBlockMap())
+        apply_thread_block_maps(sdfg, AddThreadBlockMap())
         new_nodes = {node for node, _ in sdfg.all_nodes_recursive()} - old_nodes
         # The tiling's new node is the GPU_Device map; the thread-block map is the one it wraps
         blocks = [
@@ -283,7 +273,6 @@ def hoist_block_uniform_reduction_loop(state, block_entry: nodes.MapEntry) -> bo
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ReinferConnectorTypes(ppl.Pass):
     """Re-derive NestedSDFG connector types from their inner descriptors.
 
@@ -336,7 +325,6 @@ DEVICE_SYNC_TASKLET_LABEL = "gpu_callback_device_synchronization"
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
     """Fence host callbacks that touch GPU memory without being stream-aware.
 

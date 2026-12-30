@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 import copy
-from typing import TYPE_CHECKING
 
 import dace.autodiff.utils as ad_utils
 from dace import config, symbolic
@@ -70,10 +69,6 @@ def _check_mapped_output(node: nodes.NestedSDFG, name: str, path: list[dgraph.Mu
             f"Cannot forward nested SDFG output '{name}': "
             "map iterations may overwrite the value needed by the backward pass"
         )
-
-
-if TYPE_CHECKING:
-    from dace.autodiff.backward_pass_generator import BackwardPassGenerator
 
 
 class DataForwardingManager:
@@ -362,24 +357,24 @@ class DataForwardingManager:
 
         if not overwritten:
             # There is no overwrite so far
-            # Any enclosing loop repeats this state, so a write anywhere in the outermost one may overwrite the value
-            outermost_loop = None
+            # Check if this state is within a loop
             is_in_loop, loop = ad_utils.state_within_loop(forward_state)
-            while is_in_loop:
-                outermost_loop = loop
-                is_in_loop, loop = ad_utils.state_within_loop(loop)
-            if outermost_loop is not None:
-                writes = [
+            if is_in_loop:
+                # Check if there is any write to this access node within the outermost enclosing loop
+                write_matches = [
                     (nd, parent)
-                    for nd, parent in outermost_loop.all_nodes_recursive()
-                    if isinstance(nd, nodes.AccessNode) and nd.data == node.data and len(parent.in_edges(nd)) > 0
+                    for nd, parent in loop.all_nodes_recursive()
+                    if isinstance(nd, nodes.AccessNode) and nd.data == node.data and parent.in_degree(nd) > 0
                 ]
-                # A single write that stores the same value in each iteration does not require storing
-                overwritten = len(writes) > 0 and not (
-                    len(matches) == 1
-                    and len(writes) == 1
-                    and self.is_repeated_constant_write(*writes[0], read_state=forward_state)
-                )
+                if write_matches:
+                    overwritten = True
+
+                if overwritten and len(matches) == 1 and len(write_matches) == 1:
+                    # Check if the overwrite is from constant arrays
+                    # This means that the same value will be assigned at each iteration of the loop
+                    # And no storing is necessary
+                    if self.is_repeated_constant_write(*write_matches[0], read_state=forward_state):
+                        overwritten = False
 
         # Iterate through all the predecessor occurrences
         for nd, parent in matches[: index + 1]:

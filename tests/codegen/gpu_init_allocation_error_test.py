@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A device allocation the initializer cannot satisfy fails the call, instead of handing a kernel a null buffer."""
 
 import pytest
@@ -13,7 +14,7 @@ def persistent_device_buffer() -> dace.SDFG:
     """A kernel writing one element of a persistent device buffer of ``N`` doubles, which the initializer
     allocates."""
     sdfg = dace.SDFG("gpu_init_allocation_error")
-    sdfg.add_symbol(N.name, N.dtype)
+    sdfg.add_symbol(N.name, N.declaration.dtype)
     sdfg.add_array(
         "big",
         [N],

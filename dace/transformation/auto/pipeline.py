@@ -10,7 +10,6 @@ import sympy
 
 from dace import SDFG, config, dtypes, properties
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.auto.data_placement import (
     ApplyGPUStorage,
     MakeTransientsPersistent,
@@ -30,7 +29,6 @@ from dace.transformation.auto.wcr_tiling import TileWCRs
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DisableOpenMPSections(ppl.Pass):
     """
     Disables OpenMP parallel sections in an SDFG and its nested SDFGs. This usually increases performance at the
@@ -60,7 +58,6 @@ class DisableOpenMPSections(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SpecializeSymbols(ppl.Pass):
     """Specializes an SDFG for known values of its free symbols."""
 
@@ -114,7 +111,6 @@ def _contained_passes(pipeline: ppl.Pipeline) -> Iterator[ppl.Pass]:
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AutoOptimizePass(ppl.Pipeline):
     """
     A pipeline of heuristics that optimizes an SDFG to decent performance on a device. In order, it:

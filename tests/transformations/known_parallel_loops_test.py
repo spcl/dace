@@ -71,7 +71,7 @@ def lowered(program) -> tuple[dace.SDFG, list[LoopRegion]]:
 # Reproducer: a lowered map over a SMALL symbol stays sequential; the SMALL-scale rule has no bypass
 def test_a_lowered_map_over_a_small_symbol_stays_sequential():
     sdfg, loops = lowered(small_scatter)
-    sdfg.set_symbol_scale("K", dace.symbolic.Scale.SMALL)
+    sdfg.add_premise("K", dace.PremiseKind.SMALL)
     options = {"keep_small_loops_sequential": True}
     assert len(loops) == 1
     assert not LoopToMap.can_be_applied_to(loops[0].sdfg, options=options, loop=loops[0])

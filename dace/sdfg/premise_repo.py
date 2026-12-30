@@ -11,8 +11,8 @@ from typing import TYPE_CHECKING, Any
 from ordered_set import OrderedSet
 
 from dace import symbolic
-from dace.sdfg.state import ControlFlowRegion
-from dace.sdfg.symbol_repo import ScopeOwner, as_expr, bound_names, saved_scopes, scope_owners
+from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowRegion
+from dace.sdfg.symbol_scopes import binding_elements
 from dace.sdfg.validation import InvalidSDFGError
 from dace.symbolic_facts import DistinctGroup, FactKind, Premise, PremiseSource
 
@@ -20,6 +20,20 @@ if TYPE_CHECKING:
     from dace.sdfg.sdfg import SDFG
 
 Premises = dict[str, OrderedSet[Premise]]
+
+
+def premise_scopes(sdfg: "SDFG") -> list[AbstractControlFlowRegion]:
+    """The control-flow regions of an SDFG (not of its nested SDFGs), in a fixed order: a saved scope names its region by
+    its index here."""
+    return [region for region in sdfg.all_control_flow_regions() if region is not sdfg]
+
+
+def move_premises(source: "SDFG", target: "SDFG") -> None:
+    """Moves the premises that ``source`` records for regions that are now in ``target`` (not in its nested SDFGs)."""
+    if source.premise_repo.scopes:
+        for region in premise_scopes(target):
+            if region in source.premise_repo.scopes:
+                target.premise_repo.scopes[region] = source.premise_repo.scopes.pop(region)
 
 
 def premise_to_json(fact: Premise) -> dict[str, Any]:
@@ -50,10 +64,11 @@ def premise_to_json(fact: Premise) -> dict[str, Any]:
 
 def premise_from_json(obj: dict[str, Any]) -> Premise:
     lo, hi, width = (
-        as_expr(symbolic.deserialize_symbolic(obj[key])) if key in obj else None for key in ("lo", "hi", "width")
+        symbolic.as_expr(symbolic.deserialize_symbolic(obj[key])) if key in obj else None
+        for key in ("lo", "hi", "width")
     )
     partners = tuple(obj["partners"]) if "partners" in obj else None
-    grid = tuple(as_expr(symbolic.deserialize_symbolic(e)) for e in obj["grid"]) if "grid" in obj else None
+    grid = tuple(symbolic.as_expr(symbolic.deserialize_symbolic(e)) for e in obj["grid"]) if "grid" in obj else None
     return Premise(
         FactKind[obj["kind"]],
         lo,
@@ -102,7 +117,7 @@ def validate_premise(
     missing = fact.missing_fields()
     if missing:
         raise InvalidSDFGError(f'{fact.kind.name} of "{name}" needs {", ".join(missing)}', sdfg, None)
-    visible = sdfg.symbol_repo.params.types.keys() if visible is None else visible
+    visible = sdfg.symbols.keys() if visible is None else visible
     if not fact.names() <= visible:
         raise InvalidSDFGError(
             f'Data facts of "{name}" name undeclared symbols {sorted(fact.names() - set(visible))}', sdfg, None
@@ -122,18 +137,18 @@ class PremiseRepo:
     """
 
     data: Premises = field(default_factory=dict)
-    scopes: dict[ScopeOwner, Premises] = field(default_factory=dict)
+    scopes: dict[ControlFlowRegion, Premises] = field(default_factory=dict)
 
-    def add(self, name: str, fact: Premise, at: ScopeOwner | None = None) -> None:
+    def add(self, name: str, fact: Premise, at: ControlFlowRegion | None = None) -> None:
         """Assumes ``fact`` of the contents of container ``name`` on entry (``at`` is None), or inside the region
         ``at`` opens; adding a known fact again does nothing."""
         self.premises(at).setdefault(name, OrderedSet([])).add(fact)
 
-    def set(self, name: str, facts: Iterable[Premise], at: ScopeOwner | None = None) -> None:
+    def set(self, name: str, facts: Iterable[Premise], at: ControlFlowRegion | None = None) -> None:
         """Replaces the facts assumed of container ``name`` on entry, or inside the region ``at`` opens."""
         self.premises(at)[name] = OrderedSet(facts)
 
-    def get(self, name: str, at: ScopeOwner | None = None) -> tuple[Premise, ...]:
+    def get(self, name: str, at: ControlFlowRegion | None = None) -> tuple[Premise, ...]:
         """The facts assumed of container ``name`` on entry, or inside the region ``at`` opens."""
         premises = self.data if at is None else self.scopes.get(at, {})
         return tuple(premises.get(name, ()))
@@ -147,7 +162,7 @@ class PremiseRepo:
                 for fact in [f for f in facts if name in f.containers()]:
                     facts.discard(fact)
 
-    def premises(self, at: ScopeOwner | None) -> Premises:
+    def premises(self, at: ControlFlowRegion | None) -> Premises:
         """The premises of ``at`` (``None``: on entry), the scope's created empty on first use."""
         if at is None:
             return self.data
@@ -165,7 +180,7 @@ class PremiseRepo:
             self.replace_at(owner, replacements, renames)
 
     def replace_at(
-        self, owner: ScopeOwner, replacements: Mapping[str, symbolic.SymbolicType], renames: dict[str, str]
+        self, owner: ControlFlowRegion, replacements: Mapping[str, symbolic.SymbolicType], renames: dict[str, str]
     ) -> None:
         """Renames containers and substitutes symbols in the premises of the scope ``owner`` opens."""
         if premises := self.scopes.get(owner):
@@ -173,8 +188,8 @@ class PremiseRepo:
 
     def validate(self, sdfg: "SDFG") -> None:
         """Raises ``InvalidSDFGError`` if a premise names a container the SDFG does not take, or cannot hold for it."""
-        owners = OrderedSet(scope_owners(sdfg))
-        visible = sdfg.symbol_repo.params.types.keys() | {name for owner in owners for name in bound_names(owner)}
+        owners = premise_scopes(sdfg)
+        visible = sdfg.symbols.keys() | {name for element in binding_elements(sdfg) for name in element.bound_names()}
         for owner, premises in self.scopes.items():
             if owner not in owners:
                 continue  # A transformation removed the owner; serialization drops the scope
@@ -196,12 +211,12 @@ class PremiseRepo:
                 validate_premise(sdfg, name, desc, fact)
 
     def to_json(self, sdfg: "SDFG") -> dict[str, Any]:
-        """Serializes the repository, each scope with the number of its owner (``scope_owners``). A scope whose
+        """Serializes the repository, each scope with the number of its owner (``premise_scopes``). A scope whose
         owner is no longer in ``sdfg`` is left out; validation reports it."""
         result: dict[str, Any] = {}
         if data := premises_to_json(self.data):
             result["data"] = data
-        numbers = {owner: index for index, owner in enumerate(scope_owners(sdfg))} if self.scopes else {}
+        numbers = {owner: index for index, owner in enumerate(premise_scopes(sdfg))} if self.scopes else {}
         live = [
             (numbers[owner], premises_to_json(premises)) for owner, premises in self.scopes.items() if owner in numbers
         ]
@@ -212,7 +227,9 @@ class PremiseRepo:
     @classmethod
     def from_json(cls, obj: dict[str, Any], sdfg: "SDFG") -> "PremiseRepo":
         """Loads the repository of ``sdfg``, whose graph is already loaded."""
+        scopes = obj.get("scopes", [])
+        owners = premise_scopes(sdfg) if scopes else []
         return cls(
             premises_from_json(obj.get("data", {})),
-            {owner: premises_from_json(scope["data"]) for owner, scope in saved_scopes(obj, sdfg)},
+            {owners[scope["owner"]]: premises_from_json(scope["data"]) for scope in scopes},
         )

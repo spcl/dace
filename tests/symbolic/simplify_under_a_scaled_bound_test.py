@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""``simplify_under`` leaves no division behind that the expression did not have."""
+"""``simplify`` leaves no division behind that the expression did not have."""
 
 import itertools
 
@@ -25,7 +25,7 @@ def test_a_bound_on_a_multiple_of_a_symbol_keeps_the_value(expression: str):
     relations.append(Relation(RelationKind.DIVIDES, parsed("c"), parsed("d")))
     relations.append(Relation(RelationKind.LE, parsed("3 * a"), parsed("d + 1")))
 
-    simplified = symbolic.simplify_under(parsed(expression), Facts(relations, frozenset(NAMES)))
+    simplified = symbolic.simplify(parsed(expression), Facts(relations, frozenset(NAMES)))
 
     # As generated code computes them: every value here is nonnegative, where ``//`` is C's division
     before, after = (symbolic.symstr(side, cpp_mode=True) for side in (parsed(expression), simplified))

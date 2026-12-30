@@ -129,13 +129,14 @@ def test_a_derived_iv_sizing_a_loop_local_container_folds_into_it_and_converges(
     """mixed_precision_ir's backward solve sizes a row slice by the derived index. The fold rewrites that size too,
     so the assignment stays only if read after the loop, and a rerun reports no change (simplify spun forever)."""
     sdfg, loop = build_derived_iv_sdfg(f"derived_iv_sizes_container_{live_after}")
+    if live_after:
+        # Read after the loop that assigns it: the SDFG declares it, since a loop's assignments do not reach past it
+        sdfg.add_symbol("j", dace.int64)
     sdfg.add_transient("row", ["j"], dace.float64)
     use_state = next(s for s in loop.states() if s.label == "use")
     fill = use_state.add_tasklet("fill", {}, {"o"}, "o = 1.0")
     use_state.add_edge(fill, "o", use_state.add_write("row"), None, dace.Memlet("row[0]"))
     if live_after:
-        # Read after the loop that assigns it: the SDFG declares it, since a loop's assignments do not reach past it
-        sdfg.add_symbol("j", dace.int64)
         sdfg.add_edge(loop, sdfg.add_state("post"), dace.InterstateEdge(assignments={"out": "j"}))
 
     p = SimplifyInductionVariables()
@@ -664,7 +665,7 @@ def test_counter_reseeded_without_reading_itself_is_not_folded():
     """``k = m + 1`` re-seeds ``k`` every iteration; it is not a ``k := k + step`` counter."""
     sdfg = dace.SDFG("reseeded_counter")
     for name in ("N", "m"):
-        sdfg.add_symbol(name, dace.symbol(name).dtype)
+        sdfg.add_symbol(name, dace.symbolic.DEFAULT_SYMBOL_TYPE)
     sdfg.add_array("A", [100], dace.float64)
     loop = LoopRegion(
         "L", condition_expr="i < N", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1", sdfg=sdfg
@@ -834,6 +835,32 @@ def test_a_nested_sdfg_after_the_loop_reads_the_last_value():
     assert A[0] == 3
 
 
+# Reproducer (never remove): the last value of a loop was dropped if only the condition of a branch after the loop read
+# it, so the branch tested the value before the loop (SimplifyInductionVariables, loop_to_map_test, 1.2.1)
+def test_a_branch_after_the_loop_reads_the_last_value():
+    sdfg = dace.SDFG("last_value_in_a_branch")
+    sdfg.add_array("A", [1], dace.int64)
+    sdfg.add_symbol("last", dace.int64)
+    loop = LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(sdfg.add_state(is_start_block=True), loop, dace.InterstateEdge(assignments={"last": "0"}))
+    first, second = loop.add_state(is_start_block=True), loop.add_state()
+    loop.add_edge(first, second, dace.InterstateEdge(assignments={"last": "i"}))
+    branch = ConditionalBlock("reads_last")
+    sdfg.add_node(branch)
+    sdfg.add_edge(loop, branch, dace.InterstateEdge())
+    body = ControlFlowRegion("body", sdfg=sdfg)
+    branch.add_branch(CodeBlock("last > 2"), body)
+    store = body.add_state(is_start_block=True)
+    store.add_edge(store.add_tasklet("t", {}, {"o"}, "o = 1"), "o", store.add_write("A"), None, dace.Memlet("A[0]"))
+
+    SimplifyInductionVariables().apply_pass(sdfg, {})
+
+    A = np.zeros(1, np.int64)
+    sdfg(A=A)
+    assert A[0] == 1
+
+
 if __name__ == "__main__":
     test_folds_memlet_subset_and_removes_dead_assignment()
     test_no_action_when_no_derived_iv()
@@ -865,3 +892,4 @@ if __name__ == "__main__":
     test_a_closed_form_that_reads_an_array_is_not_folded()
     test_a_kernel_in_a_loop_over_rows_at_offsets_computes_the_same_values()
     test_a_nested_sdfg_after_the_loop_reads_the_last_value()
+    test_a_branch_after_the_loop_reads_the_last_value()

@@ -15,12 +15,12 @@ FLAT_INDEX = "__mk_g"
 
 def is_small(extent: symbolic.SymbolicType, small_symbols: set[str]) -> bool:
     """Whether a map dimension of ``extent`` iterations is too short to spread over the grid: a literal below
-    :data:`~dace.symbolic_facts.SMALL_CONSTANT_EXTENT`, or ``SMALL`` (:func:`~dace.symbolic_facts.scale_of`) with
-    ``small_symbols`` the ``SMALL`` symbols."""
+    :data:`~dace.symbolic_facts.SMALL_CONSTANT_EXTENT`, or a small sum
+    (:func:`~dace.symbolic_facts.is_small_sum`) over ``small_symbols``."""
     extent = symbolic.pystr_to_symbolic(extent)
     if extent.is_Number:
         return int(extent) < SMALL_CONSTANT_EXTENT
-    return symbolic.scale_of(extent, small_symbols) is symbolic.Scale.SMALL
+    return symbolic.is_small_sum(extent, small_symbols)
 
 
 def to_grid_stride(state: SDFGState, entry: nodes.MapEntry, tid: str, nthreads: str) -> None:

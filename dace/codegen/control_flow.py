@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Functions for generating C++ code for control flow in SDFGs using control flow regions.
 """
@@ -79,6 +80,7 @@ def _generate_interstate_edge_code(
             ]
             + [""]
         )
+        expr += codegen.growth.checks(edge.dst, edge.data.assignments)
 
     if not assignments_only:
         dst: ControlFlowBlock = edge.dst

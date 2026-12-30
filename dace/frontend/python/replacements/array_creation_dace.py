@@ -24,8 +24,18 @@ def promote_size_scalars_in_shape(pv: ProgramVisitor, sdfg: SDFG, shape: Shape) 
     """Reads each size-1 descriptor an extent names (``nt = Nt + 1; np.empty(nt)``) into a symbol.
 
     :return: The shape with those extents replaced by symbols.
+    :raise DaceSyntaxError: If an extent uses a loop iterator after its loop.
     """
     resolved = [symbolic.pystr_to_symbolic(e) if isinstance(e, str) else e for e in shape]
+    # A later loop over the same name would change the size
+    for name in symbolic.symlist(resolved):
+        if name in pv.ended_iterators and name not in pv.globals and name not in sdfg.arrays:
+            raise DaceSyntaxError(
+                pv,
+                None,
+                f'Data-dependent shape {shape} uses the iterator "{name}" after its loop. Assign it to a variable first, '
+                f'such as "n = {name}", and use the variable.',
+            )
     names = [
         n
         for n in symbolic.symlist(resolved)
@@ -36,7 +46,8 @@ def promote_size_scalars_in_shape(pv: ProgramVisitor, sdfg: SDFG, shape: Shape) 
 
     # sorted(): deterministic promotion states
     replacements = {symbolic.pystr_to_symbolic(n): pv.promote_scalar_to_symbol(n) for n in sorted(names)}
-    return [e.subs(replacements) if isinstance(e, sympy.Basic) else e for e in resolved]
+    # The cache of ``subs`` may hold an equal symbol of another program, with another declaration
+    return [e.xreplace(replacements) if isinstance(e, sympy.Basic) else e for e in resolved]
 
 
 def in_a_loop_body(region: ControlFlowRegion | None) -> bool:

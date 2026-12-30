@@ -41,7 +41,6 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.symbolic import as_expr, simplified
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.helpers import nest_state_subgraph
 from dace.transformation.interstate.loop_to_map import Refusal, control_flow_reads, symbols_assigned_before_use
 from dace.transformation.passes.analysis import canon_stats, loop_analysis
@@ -108,12 +107,6 @@ TILE_I, TILE_J, TILE_NI, TILE_NJ = "_wf_ti", "_wf_tj", "_wf_ni", "_wf_nj"
 
 def sym(name: str) -> sympy.Expr:
     return as_expr(name)
-
-
-def declare_iterators(*names: str) -> None:
-    """Mint the pass's new iterators at int64; loops bind them, so the SDFG does not declare them."""
-    for name in names:
-        symbolic.declare_symbol_dtype(name, dace.int64)
 
 
 def params_of(cons: list[sympy.Expr], dims: list[str]) -> list[str]:
@@ -263,7 +256,6 @@ def label_enclosing_recurrences(outer: LoopRegion) -> None:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class WavefrontSkew(ppl.Pass):
     """Skew genuine wavefront nests so every statement of the outer body runs as a parallel map per diagonal."""
 
@@ -290,8 +282,7 @@ class WavefrontSkew(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Skew every eligible nest; the count, or ``None``. After :class:`ParallelizeLoops` in a pipeline, only the
         loops it refused on a carried dependence are candidates."""
-        with symbolic.serialization_symbol_dtypes({}, inherit=True):
-            return self.skew_all(sdfg, pipeline_results.get(REFUSALS), probes_of(pipeline_results))
+        return self.skew_all(sdfg, pipeline_results.get(REFUSALS), probes_of(pipeline_results))
 
     def skew_all(self, sdfg: SDFG, refusals: dict | None = None, session: ProbeSession | None = None) -> int | None:
         """:param refusals: ``{loop: LoopRefusal}`` of the loops :class:`ParallelizeLoops` kept, or ``None`` to try
@@ -489,7 +480,6 @@ class WavefrontSkew(ppl.Pass):
         nid = lowest_free_suffix(sdfg, (SKEW_T_PREFIX, SKEW_P_PREFIX))
         t_var = f"{SKEW_T_PREFIX}{nid}"
         p_vars = [f"{SKEW_P_PREFIX}{nid}" if i == 0 else f"{SKEW_P_PREFIX}{nid}_{i}" for i in range(count)]
-        declare_iterators(t_var, *p_vars)
         return t_var, p_vars
 
     def rewrite_diagonal(self, plan: Plan, sdfg: SDFG) -> None:
@@ -626,7 +616,6 @@ class WavefrontSkew(ppl.Pass):
         nid = lowest_free_suffix(sdfg, (SKEW_T_PREFIX, SKEW_P_PREFIX))
         d_var = f"{SKEW_T_PREFIX}{nid}"
         k_vars = [f"{SKEW_P_PREFIX}{nid}" if i == 0 else f"{SKEW_P_PREFIX}{nid}_{i}" for i in range(len(fronts))]
-        declare_iterators(d_var, *k_vars)
         set_header(i_loop, d_var, symbolic.symstr(d_lo), symbolic.symstr(d_hi))
         i_loop.pinned_by = WAVEFRONT_PIN
         i_loop.specialization_hint = WAVEFRONT_DIAGONAL.format(skew=skew_label(1, 1, d_var) + " within the tile")

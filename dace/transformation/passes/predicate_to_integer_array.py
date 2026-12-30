@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pass that stores transient boolean arrays used as predicates in loops as integers.
 
 A 1-byte ``bool`` array that selects between floating-point values in a loop (``mask[i] ? a : b``) keeps compilers
@@ -18,7 +19,6 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 def _output_assignments(tasklet: nodes.Tasklet, connector: str) -> list[ast.Assign] | None:
@@ -149,7 +149,6 @@ def _predicate_containers(sdfg: SDFG) -> set[str]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PredicateToIntegerArray(ppl.Pass):
     """
     Store transient boolean arrays that act as predicates in loops as integers (``dtype``), so that vectorized loops

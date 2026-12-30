@@ -16,7 +16,8 @@ def dots_per_row(length: int | str):
     """``map b (GPU_Device) { r[b] = dot(x[b, :], x[b, :]) }``."""
     sdfg = dace.SDFG(f"dots_per_row_{length}")
     if isinstance(length, str):
-        sdfg.add_symbol(length, dace.int64, scale=dace.symbolic.Scale.SMALL)
+        sdfg.add_symbol(length, dace.int64)
+        sdfg.add_premise(length, dace.PremiseKind.SMALL)
     sdfg.add_array("x", [1000, length], dace.float64, dace.StorageType.GPU_Global)
     sdfg.add_array("r", [1000], dace.float64, dace.StorageType.GPU_Global)
     state = sdfg.add_state()

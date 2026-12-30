@@ -225,6 +225,37 @@ def test_a_widened_block_spans_the_elements_the_unwidened_one_did(program, scala
     assert kernel.map.gpu_block_size == widened
 
 
+# Reproducer (never remove): finalize changed a gpu_block_size the caller had set, [8, 8, 1] to [4, 16, 1] on HIP (1.2.1)
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("chosen", [[8, 8, 1], [16, 4, 1], [64, 1, 1]], ids=str)
+def test_a_block_the_caller_sets_is_the_block_its_kernel_launches_with(backend: str, chosen: list[int]):
+    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
+        sdfg = offloaded(short_rows, f"auto_caller_{backend}_{chosen[0]}")
+        (kernel,) = [
+            node
+            for node, _ in sdfg.all_nodes_recursive()
+            if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
+        ]
+        kernel.map.gpu_block_size = list(chosen)
+        finalize_for_target(sdfg, target="gpu")
+    assert kernel_steps(sdfg) == [2]
+    assert kernel.map.gpu_block_size == chosen
+
+
+# Reproducer (never remove): HIP narrowed the block DaCe picked, which no run on an AMD GPU had timed (1.2.1)
+def test_the_picked_block_of_a_widened_kernel_stays_on_hip():
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="hip"):
+        sdfg = offloaded(short_rows, "auto_picked_hip")
+        finalize_for_target(sdfg, target="gpu")
+    assert kernel_steps(sdfg) == [2]
+    blocks = [
+        node.map.gpu_block_size
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
+    ]
+    assert blocks == [[64, 1, 1]]
+
+
 def test_a_coarsened_kernel_is_reported():
     # Reproducer: a kernel CoarsenKernelThreads had tiled (bounds ``Min(NPROMA - 1, c_jc + 2)``, a SymExpr) crashed
     # finalize_for_target with "'SymExpr' object has no attribute 'free_symbols'".
@@ -526,6 +557,57 @@ def test_a_kernel_with_a_branch_every_lane_takes_alike_computes_what_numpy_does(
     np.testing.assert_allclose(cupy.asnumpy(actual), expected, rtol=1e-14)
 
 
+def kernel_updating_an_array_from_inside_its_scope(name: str) -> dace.SDFG:
+    """``a[i, j] = c[i, j] + 1; b[i, j] = b[i, j] * 2``, where the access nodes of ``b`` are in the scope of the map."""
+    sdfg = dace.SDFG(name)
+    for array in "abc":
+        sdfg.add_array(array, [NPROMA_EVEN, NLEV], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map(
+        "update", {"i": f"0:{NPROMA_EVEN}", "j": f"0:{NLEV}"}, schedule=dace.ScheduleType.GPU_Device
+    )
+    add = state.add_tasklet("add", {"x"}, {"y"}, "y = x + 1.0")
+    state.add_memlet_path(state.add_read("c"), entry, add, dst_conn="x", memlet=dace.Memlet("c[i, j]"))
+    state.add_memlet_path(add, exit_node, state.add_write("a"), src_conn="y", memlet=dace.Memlet("a[i, j]"))
+    double = state.add_tasklet("double", {"x"}, {"y"}, "y = x * 2.0")
+    read, written = state.add_read("b"), state.add_write("b")
+    state.add_nedge(entry, read, dace.Memlet())
+    state.add_edge(read, None, double, "x", dace.Memlet("b[i, j]"))
+    state.add_edge(double, "y", written, None, dace.Memlet("b[i, j]"))
+    state.add_nedge(written, exit_node, dace.Memlet())
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): cp2k_density_matrix_trs4 without the premise that its blocks are small
+def test_a_kernel_that_cannot_be_inlined_back_stays_in_its_nested_sdfg():
+    """The nested SDFG of the kernel has no access node of ``b`` outside the map, which ``InlineSDFG`` refuses."""
+    sdfg = kernel_updating_an_array_from_inside_its_scope("auto_specialize_not_inlined")
+
+    report = AutoSpecializeKernels().apply_pass(sdfg, {})
+
+    assert report and list(report.values()) == ["vectorized, 2 elements per thread"], report
+    assert kernel_steps(sdfg) == [2]
+    sdfg.validate()
+    assert any("__global__" in o.clean_code or "DACE_KERNEL" in o.clean_code for o in sdfg.generate_code())
+
+
+@pytest.mark.gpu
+def test_a_kernel_that_stays_in_its_nested_sdfg_computes_what_numpy_does():
+    import cupy  # Only present on GPU runners.
+
+    sdfg = kernel_updating_an_array_from_inside_its_scope("auto_specialize_not_inlined_run")
+    AutoSpecializeKernels().apply_pass(sdfg, {})
+    rng = np.random.default_rng(3)
+    b, c = rng.random((NPROMA_EVEN, NLEV)), rng.random((NPROMA_EVEN, NLEV))
+    a_out, b_out = cupy.zeros((NPROMA_EVEN, NLEV)), cupy.asarray(b)
+
+    sdfg(a=a_out, b=b_out, c=cupy.asarray(c))
+
+    np.testing.assert_array_equal(cupy.asnumpy(a_out), c + 1.0)
+    np.testing.assert_array_equal(cupy.asnumpy(b_out), b * 2.0)
+
+
 if __name__ == "__main__":
     for t in (dace.float64, dace.float32, dace.float16):
         test_each_thread_takes_one_16_byte_word_of_the_unit_stride_axis(t)
@@ -541,6 +623,10 @@ if __name__ == "__main__":
     test_a_widened_block_spans_the_elements_the_unwidened_one_did(short_rows, [64, 1, 1], [32, 2, 1])
     test_a_widened_block_spans_the_elements_the_unwidened_one_did(line, [256, 1, 1], [128, 1, 1])
     test_a_widened_block_spans_the_elements_the_unwidened_one_did(single_plane, [16, 16, 1], [16, 16, 1])
+    for tested_backend in ("cuda", "hip"):
+        for tested_block in ([8, 8, 1], [16, 4, 1], [64, 1, 1]):
+            test_a_block_the_caller_sets_is_the_block_its_kernel_launches_with(tested_backend, tested_block)
+    test_the_picked_block_of_a_widened_kernel_stays_on_hip()
     test_a_coarsened_kernel_is_reported()
     test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()
     test_a_copy_inside_one_array_is_out_of_scope()
@@ -556,3 +642,5 @@ if __name__ == "__main__":
     test_a_branch_every_lane_takes_alike_stays_a_branch()
     for value in range(3):
         test_a_kernel_with_a_branch_every_lane_takes_alike_computes_what_numpy_does(value)
+    test_a_kernel_that_cannot_be_inlined_back_stays_in_its_nested_sdfg()
+    test_a_kernel_that_stays_in_its_nested_sdfg_computes_what_numpy_does()

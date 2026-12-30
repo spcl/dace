@@ -16,7 +16,6 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 Write = tuple[SDFGState, MultiConnectorEdge]
 
@@ -38,7 +37,6 @@ LIBC_FILE_SCOPE_NAMES = frozenset(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PromoteConstantTransients(ppl.Pass):
     """Turns a host transient into an SDFG constant (emitted as ``constexpr``) when every write stores a literal
     to a constant subset and no two writes overlap. Supports writes by a data-free tasklet and by a map filling

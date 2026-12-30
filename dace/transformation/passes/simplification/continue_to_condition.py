@@ -10,7 +10,6 @@ from dace import sdfg as sd
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.interstate import move_loop_invariant_if_up
 from dace.transformation.passes.analysis import loop_analysis
 
@@ -87,7 +86,6 @@ def drop_zero_trip_guard(guard: ConditionalBlock) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ContinueToCondition(ppl.Pass):
     """
     Converts all continue statements in a loop to a condition in the loop.

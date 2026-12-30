@@ -14,7 +14,6 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.cpu_specialization.hoist_parallel_region import expand_in_place
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.remove_views import RemoveViews
@@ -89,7 +88,6 @@ def expand_transfer_nodes(sdfg: SDFG, admits: Callable[[Any, SDFGState], bool] =
     return len(found)
 
 
-@transformation.explicit_cf_compatible
 class ExpandFillCopy(ppl.Pass):
     """Make every multi-element copy edge a copy node, then :func:`expand_transfer_nodes`."""
 

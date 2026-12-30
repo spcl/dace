@@ -1,5 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A ``SymExpr`` (exact form plus over-approximation) must not be handed to sympy."""
+
+import sympy
 
 from dace import symbolic
 from dace.symbolic import SymExpr
@@ -7,7 +10,8 @@ from dace.transformation.passes.move_array_out_of_kernel import slot
 
 
 def _facts() -> symbolic.Facts:
-    return symbolic.Facts((), frozenset({"N", "M"}), frozenset({"N"}))
+    bound = symbolic.Relation(symbolic.RelationKind.LT, symbolic.symbol("N"), sympy.Integer(64))
+    return symbolic.Facts((bound,), frozenset({"N", "M"}))
 
 
 def test_is_small_reads_a_symexpr_by_its_exact_form():

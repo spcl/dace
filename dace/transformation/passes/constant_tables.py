@@ -48,7 +48,6 @@ from dace.transformation.passes.constant_table_reads import (
 )
 from dace.transformation.passes.parallelization_prep import DEFAULT_UNROLL_LIMIT, ShortLoopUnroll
 from dace.transformation.passes.undefined_stores import drop_undefined_store
-from dace.transformation.transformation import explicit_cf_compatible
 
 #: Per table: the state that fills it, and the fill tasklets with the index and value each writes.
 Fill = tuple[SDFGState, dict[nodes.Tasklet, tuple[int, object]]]
@@ -60,7 +59,6 @@ def lookup_tables(sdfg: SDFG) -> OrderedSet[str]:
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class ConstantTables(ppl.Pass):
     """Fold the tables filled once with literals (module docstring), then, when ``expand`` is set, read every constant
     table as its values."""

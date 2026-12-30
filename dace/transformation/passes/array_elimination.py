@@ -16,7 +16,6 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.sdfg import forget_all_facts, memoize_facts
 from dace.sdfg.validation import InvalidSDFGNodeError
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow import (
     RedundantArray,
     RedundantReadSlice,
@@ -119,7 +118,6 @@ def _view_fold_breaks_anti_dependence(state: SDFGState, view: nodes.AccessNode) 
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ArrayElimination(ppl.Pass):
     """Merge duplicate accesses and eliminate redundant arrays, copies, and views."""
 

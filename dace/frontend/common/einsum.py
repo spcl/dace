@@ -15,6 +15,7 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, dealias
 from dace.sdfg.nodes import AccessNode
 from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.symbol_scopes import widen_mapped_symbols
 from dace.utils import prod
 
 
@@ -948,6 +949,7 @@ def _create_einsum_internal(
                 if str(s) not in sym_mapping:
                     sym_mapping[str(s)] = s
         nsdfg_node = state.add_nested_sdfg(nsdfg, {"X": None, "Y": None}, {"Z": None}, sym_mapping)
+        widen_mapped_symbols(state)
 
         state.add_edge(a, None, nsdfg_node, "X", Memlet.from_array(a.data, a.desc(sdfg)))
         state.add_edge(b, None, nsdfg_node, "Y", Memlet.from_array(b.data, b.desc(sdfg)))

@@ -51,13 +51,13 @@ def folded_symbol_with_parent_fact(reassigned: bool) -> dace.SDFG:
 def test_fold_symbol_mapping_keeps_the_parents_facts():
     """The folded symbol carries the sign the parent declares for it."""
     nested = folded_symbol_with_parent_fact(reassigned=False)
-    assert nested.symbol_repo.params.predicates["N"] == {dace.symbolic.Predicate.POSITIVE}
+    assert dace.symbolic.provably_positive(dace.symbol("N"), nested.start_block.facts_at())
 
 
 def test_fold_symbol_mapping_drops_facts_of_a_reassigned_symbol():
     """The parent's fact holds for the value on entry, not for the one an interstate edge assigns before the call."""
     nested = folded_symbol_with_parent_fact(reassigned=True)
-    assert "N" not in nested.symbol_repo.params.predicates
+    assert not dace.symbolic.provably_positive(dace.symbol("N"), nested.start_block.facts_at())
 
 
 def test_fold_symbol_mapping_does_not_create_spurious_view():

@@ -146,7 +146,9 @@ def test_a_single_launch_loop_is_not_worth_a_kernel_of_its_own():
 def loop_over_block_maps(name: str, small: bool) -> dace.SDFG:
     """A level loop over two maps that span only the blocks, ``0:NB``; ``small`` declares ``NB`` SMALL."""
     sdfg = dace.SDFG(name)
-    sdfg.add_symbol("NB", dace.int64, scale=dace.symbolic.Scale.SMALL if small else None)
+    sdfg.add_symbol("NB", dace.int64)
+    if small:
+        sdfg.add_premise("NB", dace.PremiseKind.SMALL)
     sdfg.add_symbol("K", dace.int64)
     sdfg.add_array("a", ("K", "NB"), dace.float64)
     loop = LoopRegion("kloop", "k < K", "k", "k = 0", "k = k + 1")

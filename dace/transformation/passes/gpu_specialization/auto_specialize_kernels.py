@@ -9,7 +9,7 @@ of it (``e`` the widest element so indexed) as one register tile
 (:class:`~dace.transformation.passes.vectorization.vectorize_multi_dim.VectorizeGPUMultiDim`). An access is one
 16-byte word only where its alignment is proven; elsewhere (a row stride that is a runtime symbol, a neighbor
 at an odd offset) the tile is loaded and stored one element at a time, and only the index arithmetic is shared.
-A kernel with a block size keeps the elements its block spans along ``x`` where they fill a cache line
+On CUDA, a kernel whose block DaCe picked keeps the elements that block spans along ``x`` where they fill a cache line
 (:func:`~dace.transformation.passes.gpu_block_size_selection.widened_block`)::
 
     GPU_Device map (jc, jk):                    GPU_Device map (jc, jk = 0:N:w):
@@ -33,7 +33,7 @@ is never rounded up. A kernel stays unchanged, with the reason in the pass resul
   only the vectorization shows).
 
 The vectorizer normalizes every map and write-conflict resolution of the SDFG it runs on, so each chosen kernel is
-vectorized alone in a nested SDFG, inlined back after: no other kernel changes. A kernel that passes the test and is
+vectorized alone in a nested SDFG, inlined back after where that is possible: no other kernel changes. A kernel that passes the test and is
 then not vectorized stays scalar, with a warning.
 """
 
@@ -43,6 +43,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, dtypes, properties, symbolic
+from dace.codegen.common import get_gpu_backend
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.subsets import as_range
@@ -51,6 +52,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import sdfg_nesting
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import label_loops_around
 from dace.transformation.passes.gpu_block_size_selection import (
+    PickedBlock,
     map_is_tree_reduction,
     scope_contains_threadblock_map,
     widened_block,
@@ -215,7 +217,9 @@ class AutoSpecializeKernels(ppl.Pass):
                 report[key] = "it shares a temporary with another scope, and a value may pass between them through it"
             else:
                 refusal = vectorize(state, kernel, width, key)
-                if refusal is None and kernel.map.gpu_block_size is not None:
+                # Timed on CUDA only: on HIP the block stays as picked
+                picked = isinstance(kernel.map.gpu_block_size, PickedBlock)
+                if refusal is None and picked and get_gpu_backend() == "cuda":
                     kernel.map.gpu_block_size = widened_block(kernel.map, width, WORD_BYTES)
                 report[key] = refusal or f"vectorized, {width} elements per thread"
         return report or None
@@ -226,7 +230,7 @@ def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) ->
     deliberately leaves scalar (:data:`NO_VECTORIZE_MARKER`, with a warning): that decision falls out of body
     flattening, after the scope test, so it is read back here and the kernel stays scalar. The vectorizer
     normalizes every map and WCR of the SDFG it runs on, so it runs on a nested SDFG that holds the kernel alone,
-    inlined back after."""
+    inlined back after where :class:`InlineSDFG` can."""
     # The vectorizer imports canonicalization, which the codegen (and so this module) is imported under
     from dace.transformation.passes.vectorization.config import TileGroup, VectorizeConfig
     from dace.transformation.passes.vectorization.vectorize_multi_dim import VectorizeGPUMultiDim, vectorize_alone
@@ -242,5 +246,7 @@ def vectorize(state: SDFGState, kernel: nodes.MapEntry, width: int, key: str) ->
         # The scope test missed this body; the vectorizer gave the map its unit step back
         refusal = "the vectorizer built no tile for its body"
         warnings.warn(f"AutoSpecializeKernels: leaving kernel {key} scalar: {refusal}", stacklevel=2)
-    sdfg_nesting.InlineSDFG.apply_to(state.sdfg, nested_sdfg=nested, save=False)
+    # A kernel that reads or writes an array only through access nodes in its scope cannot go back: it runs from the nest
+    if sdfg_nesting.InlineSDFG.can_be_applied_to(state.sdfg, nested_sdfg=nested):
+        sdfg_nesting.InlineSDFG.apply_to(state.sdfg, nested_sdfg=nested, verify=False, save=False)
     return refusal

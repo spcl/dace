@@ -17,9 +17,10 @@ from dace.properties import CodeBlock, make_properties
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge, MultiConnectorEdge
+from dace.sdfg.premise_repo import move_premises
 from dace.sdfg.replace import replace_datadesc_names, replace_dict, replace_properties_dict
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowBlock, LoopRegion, ReturnBlock, cfg_tree_list
-from dace.sdfg.symbol_repo import move_scopes, scope_bound_names
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.sdfg.tasklet_utils import tasklet_replace_code, token_replace_dict
 from dace.transformation import helpers, transformation
 
@@ -95,7 +96,7 @@ def outer_names(sdfg: SDFG) -> tuple[dict[str, Any], set[str], set[str]]:
 
 
 class OuterNames:
-    """What :func:`outer_names`, :func:`tasklet_connector_names` and ``is_scope_bound_name`` read off an SDFG, counted
+    """What :func:`outer_names`, :func:`tasklet_connector_names` and ``scope_bound_names`` read off an SDFG, counted
     per use. A sweep that inlines into one SDFG again and again walks it once: whoever changes a block discards it before
     the change and adds it after, and counts the interstate edges it replaces."""
 
@@ -300,7 +301,6 @@ def holds_constant(sdfg: SDFG, name: str, dtype: data.Data, value: Any) -> bool:
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class InlineMultistateSDFG(transformation.SingleStateTransformation):
     """
     Inlines a multi-state nested SDFG into a top-level SDFG. This only happens
@@ -549,7 +549,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
             name = sym_replacements.get(inner, inner)
             dtype = nsdfg.symbols.get(name, nsdfg.symbols.get(inner))
             if dtype is not None and name not in sdfg.symbols:
-                sdfg.add_symbol(name, dtype, scope_bound=None if names is None else names.scoped)
+                sdfg.add_symbol(name, dtype)
 
         #######################################################
         # Collect and modify access nodes as necessary
@@ -653,7 +653,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         outer_state.parent_graph.add_nodes_from(nsdfg.nodes())
         for ise in nsdfg.edges():
             outer_state.parent_graph.add_edge(ise.src, ise.dst, ise.data)
-        move_scopes(nsdfg, sdfg)
+        move_premises(nsdfg, sdfg)
         # The entry edge binds the mapped symbols: what is assumed of one is checked of the value it is mapped to
         mapped = {
             sym_replacements.get(name, name): symbolic.pystr_to_symbolic(value)

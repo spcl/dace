@@ -2090,5 +2090,15 @@ class Scan(nodes.LibraryNode):
         _validate_inputs_and_outputs(self, state, sdfg)
 
 
+def _either_memory_seeds(node: Scan) -> frozenset[str]:
+    """The seed connectors of a contiguous scan: ``ExpandCUDA`` takes each as a host value or a device pointer."""
+    if not symbolic.equal_valued(1, node.stride) or segmented(node):
+        return frozenset()
+    return frozenset(init_connector(chain) for chain in range(node.chains))
+
+
+# Set after the class: ``LibraryNode.__init_subclass__`` overwrites the attribute, and the names follow ``chains``
+Scan.host_or_device_connectors = property(_either_memory_seeds)
+
 block_reduce.BLOCK_REFUSALS[Scan] = block_refusal
 block_reduce.LANE_MAP_NODES.append(Scan)

@@ -143,6 +143,10 @@ _CTYPE_NAMES = frozenset(typeclass.ctype for typeclass in dtypes.TYPECLASS_TO_ST
 _IMPLICITLY_CONVERTING_TYPES = frozenset(dtypes.FLOAT_TYPES - {dtypes.float32, dtypes.float64})
 
 
+def _is_int_literal(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int
+
+
 def _is_str_constant(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
@@ -358,6 +362,18 @@ def fold_integer_literals(node: ast.expr) -> tuple[int, bool] | None:
             return None
         value = LITERAL_OPERATORS[type(node.op)](left, right)
     return value, differs or not -(2**31) <= value < 2**31
+
+
+def declared_width(node: ast.expr) -> str:
+    """``"int64"`` if ``node`` names a symbol the SDFG being generated declares with 64 bits, else ``""``."""
+    # Avoid import loop
+    from dace import symbolic
+
+    for name in ast.walk(node):
+        if isinstance(name, ast.Name):
+            if symbolic.printing_types.get()[0].get(name.id) in (dtypes.int64, dtypes.uint64):
+                return "int64"
+    return ""
 
 
 def quotient_exponent(node: ast.expr) -> tuple[ast.expr, ast.expr, bool] | None:
@@ -1472,8 +1488,52 @@ class CPPUnparser:
             self.dispatch(ast.Constant(value))
         return True
 
+    def widen_shifted_literal(self, t: ast.BinOp) -> bool:
+        """Print ``1 << s`` with the literal in the type of a 64-bit ``s``, as NumPy computes it. A narrower count is
+        left to the plain operator. ``sym2cpp`` text (``c_operators``) types only the symbols the generated SDFG
+        declares."""
+        if not isinstance(t.op, ast.LShift) or not _is_int_literal(t.left) or _is_int_literal(t.right):
+            return False
+        width = declared_width(t.right) if self.c_operators else self.count_width(t.right)
+        if width == "":
+            return False
+        literal, count = self.render(t.left), self.render(t.right)
+        if width is not None:
+            literal = self.typecast(dtypes.dtype_to_typeclass(np.dtype(width).type).ctype, literal)
+        elif cpf_lowering.standalone_c():
+            literal = f"((__typeof__(1 + ({count})))({literal}))"
+        else:
+            literal = f"decltype(1 + ({count}))({literal})"
+        self.write(f"({literal} << {count})")
+        return True
+
+    def count_width(self, node: ast.AST) -> str | None:
+        """``"int64"``/``"uint64"`` for a 64-bit integer expression, ``""`` for a narrower one, None where a type is
+        unknown. Reads the declared types, which :meth:`c_type` widens for symbols."""
+        if isinstance(node, ast.Name):
+            name = self.locals.c_types.get(node.id) or self.c_scalar_type(self.c_name_dtype(node.id))
+        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            pointer = self.c_name_dtype(node.value.id)
+            name = self.c_scalar_type(pointer.base_type) if isinstance(pointer, dtypes.pointer) else None
+        elif isinstance(node, (ast.BinOp, ast.UnaryOp, ast.IfExp)):
+            if isinstance(node, ast.BinOp):
+                parts = [node.left] if isinstance(node.op, (ast.LShift, ast.RShift)) else [node.left, node.right]
+            else:
+                parts = [node.operand] if isinstance(node, ast.UnaryOp) else [node.body, node.orelse]
+            widths = [self.count_width(part) for part in parts]
+            if None in widths:
+                return None
+            return "uint64" if "uint64" in widths else "int64" if "int64" in widths else ""
+        else:
+            name = self.c_type(node)
+        if name is None:
+            return None
+        return name if name in ("int64", "uint64") else ""
+
     def _BinOp(self, t):
         if self.write_integer_literals(t) or self._complex_literal_fold(t):
+            return
+        if self.widen_shifted_literal(t):
             return
         if self._is_floored(t.op):
             self._modulo_call(self.floored_functions[type(t.op)], t.left, t.right)
@@ -2148,8 +2208,8 @@ def py2cpp(code, expr_semicolon=True, defined_symbols=None, c_operators=False):
 
 
 @lru_cache(maxsize=16384, typed=True)
-def pyexpr2cpp_cached(expr, dialect, c_operators):
-    # ``dialect`` is unread here and is a parameter only so that it reaches this memoization key.
+def pyexpr2cpp_cached(expr, dialect, c_operators, symbol_types):
+    # ``dialect`` and ``symbol_types`` are unread here and are parameters only so that they reach this memoization key.
     # Without it the first spelling of an expression wins for the life of the process, and a
     # standalone-C rendering reads back the C++ text an earlier RUNTIME call cached.
     return py2cpp(expr, expr_semicolon=False, c_operators=c_operators)
@@ -2158,4 +2218,8 @@ def pyexpr2cpp_cached(expr, dialect, c_operators):
 def pyexpr2cpp(expr, c_operators=False):
     """The C++ (or standalone C) spelling of a Python expression, memoized per dialect. ``c_operators`` is set for
     the output of ``symstr(..., cpp_mode=True)``, where a ``%`` is already C's."""
-    return pyexpr2cpp_cached(expr, cpf_lowering.active_dialect(), c_operators)
+    # Avoid import loop
+    from dace import symbolic
+
+    symbol_types = symbolic.printing_context()[0] if c_operators else None
+    return pyexpr2cpp_cached(expr, cpf_lowering.active_dialect(), c_operators, symbol_types)

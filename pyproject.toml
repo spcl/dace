@@ -35,7 +35,7 @@ testing = [
     "nbformat",
     "nbconvert",
     # Fortran-input SDFGs for tests/corpus (cloudsc, qe, velocity); its Fortran sources come from DACE_FORTRAN_ROOT.
-    "dace-fortran>=2.0.0a10",
+    "dace-fortran>=2.0.0a12",
     # Plotting the corpus perf results; analysis only, never imported by dace itself.
     "matplotlib",
 ]
@@ -74,10 +74,10 @@ dependencies = [
     "opt-einsum>=3.0",
     # Curve fits of dace.sdfg.performance_evaluation.operational_intensity.
     "scipy",
-    # SMT-backed dependence oracle. Not optional: LoopToMap and the canonicalize
+    # Prover of the symbol facts and SMT-backed dependence oracle. Not optional: LoopToMap and the canonicalize
     # parallelization band query it, so an install without it silently refuses
     # loops the shipped analysis can otherwise prove parallel.
-    "z3-solver",
+    "z3-solver>=5.5",
     # Exact-integer polyhedral engine. Not optional for the same reason: WavefrontSkew is a silent
     # no-op without it, so a wavefront nest (polybench nussinov, seidel_2d, the fdtd family) keeps
     # its sequential loops and the canonical form an install produces depends on which extras were

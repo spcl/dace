@@ -33,7 +33,6 @@ from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.utils import data_in_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import array_facts, loop_analysis
 from dace.transformation.passes.move_array_out_of_kernel import THREAD_CAPACITY
 from dace.transformation.passes.scope_write_through import copy_map_input
@@ -538,7 +537,6 @@ def resize_plan(sdfg: SDFG, name: str, shape: list) -> list[tuple[SDFG, str, lis
     return plan
 
 
-@transformation.explicit_cf_compatible
 class BoundDataDependentExtents(ppl.Pass):
     """Give each transient sized by a data-read symbol the extent that bounds it (module docstring)."""
 

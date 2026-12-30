@@ -9,7 +9,6 @@ from dace import SDFG
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import WCRToAugAssign
 
 #: ``{PatternNode: node}`` binding for one candidate.
@@ -88,7 +87,6 @@ def apply_at_candidates(sdfg: SDFG, xform_type: type, candidates: CandidateFn) -
     return applied
 
 
-@transformation.explicit_cf_compatible
 class RevertNonReductionWCR(ppl.Pass):
     """Apply ``WCRToAugAssign`` at every WCR site it accepts, to a fixpoint."""
 

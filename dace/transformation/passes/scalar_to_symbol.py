@@ -24,11 +24,11 @@ from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutils
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import is_written
+from dace.sdfg.symbol_scopes import widen_mapped_symbols
 from dace.sdfg.type_inference import truncate_integer_divisions
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
 from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import structural_scalars
-from dace.transformation.transformation import explicit_cf_compatible
 
 # Every ``aname[subexpr]`` occurrence in C++ tasklet code.
 CPP_SUBSCRIPT_RE = re.compile(r"([a-zA-Z_][a-zA-Z_0-9]*?)\[(.*?)\]")
@@ -929,7 +929,6 @@ def translate_cpp_tasklet_to_python(code: str):
 
 @dataclass(unsafe_hash=True)
 @props.make_properties
-@explicit_cf_compatible
 class ScalarToSymbolPromotion(passes.Pass):
     CATEGORY: str = "Simplification"
 
@@ -1069,6 +1068,7 @@ class ScalarToSymbolPromotion(passes.Pass):
 
         # Step 5: Data descriptor management
         new_local_symbols: set[str] = set()
+        widened = False
         for scalar in [name for name in sdfg.arrays if name in to_promote]:
             desc = sdfg.arrays[scalar]
             # A scalar argument its caller declared nonnegative carries that fact on as a symbol
@@ -1078,6 +1078,7 @@ class ScalarToSymbolPromotion(passes.Pass):
             # do not re-add the symbol
             if scalar not in sdfg.symbols:
                 sdfg.add_symbol(scalar, dtypes.symbol_type_of_scalar(desc.dtype))
+                widened |= sdfg.symbols[scalar] != desc.dtype
                 if desc.transient:
                     new_local_symbols.add(scalar)
                 if declared:
@@ -1127,6 +1128,11 @@ class ScalarToSymbolPromotion(passes.Pass):
                     is_start_block=True,
                     assignments=dict.fromkeys(sorted(unassigned), "0"),
                 )
+
+        # Step 9: The symbol of an unsigned scalar is wider than the scalar, and so are the iterators over it
+        if widened:
+            for state in sdfg.states():
+                widen_mapped_symbols(state)
 
         return to_promote or None
 

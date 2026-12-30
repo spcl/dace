@@ -5,7 +5,7 @@ Various analyses concerning LopoRegions, and utility functions to get informatio
 """
 
 import ast
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -15,7 +15,7 @@ from ordered_set import OrderedSet
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.sdfg import nodes
-from dace.sdfg.sdfg import SDFG, interstate_bound_names
+from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -28,6 +28,7 @@ from dace.sdfg.state import (
     SDFGState,
     is_written,
 )
+from dace.sdfg.symbol_scopes import interstate_bound_names
 from dace.sdfg.type_inference import truncated_code
 
 if TYPE_CHECKING:
@@ -270,71 +271,44 @@ def get_loop_end(loop: LoopRegion) -> symbolic.SymbolicType | None:
     return end
 
 
-def integer_range(loop: LoopRegion, bounds: tuple, sdfg: "SDFG") -> bool:
+def iterator_range(
+    loop: LoopRegion, types: Mapping[str, dtypes.typeclass], facts: symbolic.Facts = symbolic.Facts.none()
+) -> tuple[sympy.Expr, sympy.Expr, sympy.Expr] | None:
+    """The first value, inclusive last value and step of the iterator, or None if it may leave this range. A bound may
+    read integer containers that the loop does not write (``range(ptr[r], ptr[r + 1])``).
+
+    :param loop: The loop.
+    :param types: The types of the names visible around the loop.
+    :param facts: What is known around the loop. Decides the direction of a symbolic step.
     """
-    Whether the ``(start, end, step)`` of ``loop`` are integers that nothing in the loop changes, so that ``end`` is the
-    last value of an integer iterator. ``get_loop_end`` of ``i < n / 2`` is ``n / 2 - 1``, which is no such value.
-    A bound may read integer containers the loop does not write (``range(ptr[r], ptr[r + 1])``).
-    """
+    if loop.inverted:
+        return None
     iterator = loop.loop_variable
-    start, end, step = (sympy.sympify(bound) for bound in bounds)
+    values = (get_init_assignment(loop), get_loop_end(loop), get_loop_stride(loop))
+    start, end, step = (None if value is None else symbolic.provable_expression(value, reads=True) for value in values)
+    if start is None or end is None or step is None:
+        return None
     reads = read_names((start, end, step))
-    if iterator in symbolic.free_symbols_and_functions(start):
-        return False
-    containers = {name for name in reads if name in sdfg.arrays}
+    containers = reads & loop.sdfg.arrays.keys()
     if containers and any(
         dn.data in containers and is_written(st, dn) for st in loop.states() for dn in st.data_nodes()
     ):
-        return False
-    if interstate_bound_names(loop, loop) & (reads | {iterator}):
-        return False
-    # An enclosing loop binds its iterator with a type of its own, which may be no integer one
-    enclosing = []
-    region = loop.parent_graph
-    while region is not None and region is not sdfg:
-        if isinstance(region, LoopRegion) and region.loop_variable:
-            enclosing.append(region)
-        region = region.parent_graph
-    types = dict(sdfg.symbols)
-    for outer in reversed(enclosing):
-        types.update(outer.new_symbols(types))
-    if loop.new_symbols(types).get(iterator) not in dtypes.INTEGER_TYPES:
-        return False
-    return integer_valued((start, end, step), sdfg, types)
-
-
-def integer_valued(expressions: tuple, sdfg: "SDFG", types: dict) -> bool:
-    """Whether every number, container and symbol in ``expressions`` is an integer; ``types`` types the symbols."""
-    if any(not n.is_integer for e in expressions for n in sympy.sympify(e).atoms(sympy.Number)):
-        return False
-    return all(
-        (sdfg.arrays[name].dtype if name in sdfg.arrays else types.get(name, dtypes.int64)) in dtypes.INTEGER_TYPES
-        for name in read_names(expressions)
-    )
+        return None
+    known = {**{name: loop.sdfg.arrays[name].dtype for name in containers}, **types, **loop.new_symbols(types)}
+    if not all(known.get(name) in dtypes.INTEGER_TYPES for name in {iterator} | reads):
+        return None
+    # The body may change a bound or the iterator
+    if iterator in read_names((start,)) or interstate_bound_names(loop, loop) & (reads | {iterator}):
+        return None
+    ascends = "<" in symbolic.pystr_to_symbolic(loop.loop_condition.as_string).rel_op
+    along = symbolic.provably_positive(step, facts) if ascends else symbolic.provably_negative(step, facts)
+    return (start, end, step) if along else None
 
 
 def read_names(bounds: tuple) -> set[str]:
     """The symbols and containers that the expressions in ``bounds`` read."""
     names = {name for bound in bounds for name in symbolic.free_symbols_and_functions(bound)}
     return names | {name for bound in bounds for name in symbolic.arrays(bound)}
-
-
-def range_holds(loop: LoopRegion, bounds: tuple, sdfg: "SDFG", facts: symbolic.Facts | None = None) -> bool:
-    """
-    Whether the ``(start, end, step)`` of ``loop`` describe its iterator in every iteration: an :func:`integer_range`
-    reached in the direction of ``step``. A symbolic step's direction is what ``facts`` prove of it.
-    """
-    if not integer_range(loop, bounds, sdfg):
-        return False
-    step = sympy.sympify(bounds[2])
-    forward = step.is_positive
-    if forward is None and facts is not None:
-        truths = (
-            symbolic.ask(symbolic.predicate_relation(predicate, step), facts)
-            for predicate in (symbolic.Predicate.POSITIVE, symbolic.Predicate.NEGATIVE)
-        )
-        forward = {(True, False): True, (False, True): False}.get(tuple(t is symbolic.Truth.TRUE for t in truths))
-    return forward == ("<" in symbolic.pystr_to_symbolic(loop.loop_condition.as_string).rel_op)
 
 
 def get_assignments(statement) -> dict[str, str]:
@@ -424,7 +398,7 @@ def _provably_le(a: symbolic.SymbolicType, b: symbolic.SymbolicType, facts: symb
     return symbolic.provably_le(sympy.sympify(a), sympy.sympify(b), facts)
 
 
-def loop_provably_at_most_one_iteration(loop: LoopRegion, facts: symbolic.Facts | None = None) -> bool:
+def loop_provably_at_most_one_iteration(loop: LoopRegion, facts: symbolic.Facts) -> bool:
     """Whether ``loop`` provably runs at most once (zero or one iterations).
 
     Such a loop carries no cross-iteration dependence by construction, so it is trivially DOALL --
@@ -432,16 +406,16 @@ def loop_provably_at_most_one_iteration(loop: LoopRegion, facts: symbolic.Facts 
     stride so the inclusive trip count is exactly ``end - start + 1``; the loop runs at most once iff
     ``end <= start``. Conservative: returns ``False`` whenever the bound cannot be proven.
 
-    :param facts: ``loop.sdfg.facts()``, when the caller holds it.
+    :param facts: What is known around the loop.
     """
     start = get_init_assignment(loop)
     end = get_loop_end(loop)  # inclusive
     step = get_loop_stride(loop)
-    if start is None or end is None or step is None:
+    if start is None or end is None or step is None or not symbolic.is_integral(start - end):
         return False
-    if facts is None:
-        # A loop not yet placed in an SDFG has no facts beyond its own bounds
-        facts = loop.sdfg.facts() if loop.sdfg is not None else symbolic.Facts.none()
+    # An ascending loop with a lower bound does not end
+    if "<" not in symbolic.pystr_to_symbolic(loop.loop_condition.as_string).rel_op:
+        return False
     if symbolic.simplify(step, facts) != 1:
         return False
     return _provably_le(symbolic.simplify(end, facts), symbolic.simplify(start, facts), facts)
@@ -756,6 +730,8 @@ def detect_induction_variables(loop: LoopRegion) -> dict[str, InductionVariable]
 def without_names(boxes: Iterable[subsets.Range], names: set[str]) -> list[subsets.Range]:
     """The ``boxes`` that name none of ``names``, neither as a symbol nor as a container their bounds read. A box over a
     name stands for other elements once the name is assigned again."""
+    if not names:
+        return list(boxes)  # Most callers have assigned nothing: do not collect the names of every box
     return [
         box
         for box in boxes

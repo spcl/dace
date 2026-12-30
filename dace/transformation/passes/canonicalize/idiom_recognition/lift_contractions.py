@@ -107,7 +107,6 @@ from dace.transformation.passes.canonicalize.loop_iteration_value import (
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import with_wcr
 from dace.transformation.passes.canonicalize.zero_prior import fold_zero_beta, fold_zero_store, zero_before_scope
 from dace.transformation.passes.scalar_fission import edge_subset
-from dace.transformation.transformation import explicit_cf_compatible
 from dace.utils import find_new_name
 
 if TYPE_CHECKING:
@@ -676,7 +675,6 @@ def operand_code(op: str, mask: str) -> str:
     return f"__out = {value} if ({mask}) else 0" if mask else f"__out = {value}"
 
 
-@explicit_cf_compatible
 def prepared_copy(
     state: SDFGState,
     source: nodes.AccessNode,
@@ -1253,7 +1251,6 @@ def nest_transient_escapes(
     return False
 
 
-@explicit_cf_compatible
 class LiftContractions(ppl.Pass):
     """Lift a contraction nest to its library node.
 

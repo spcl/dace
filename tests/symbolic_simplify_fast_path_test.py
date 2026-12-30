@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``dace.symbolic.simplify`` answers numbers, plain symbols, integer linear forms and integer monomials
 without running ``sympy.simplify``; the answer must be exactly what ``sympy.simplify`` returns."""
 
@@ -40,7 +41,7 @@ def spy_on_sympy_simplify(monkeypatch: pytest.MonkeyPatch) -> list[object]:
         return REFERENCE_SIMPLIFY(expr, **kwargs)
 
     monkeypatch.setattr(sympy, "simplify", recording_simplify)
-    dace.symbolic.simplify_under.cache_clear()
+    dace.symbolic.simplify.cache_clear()
     # the reference answer reads SymPy's global cache too, which earlier tests in the worker filled
     sympy.core.cache.clear_cache()
     return calls
@@ -172,7 +173,7 @@ def test_shapes_outside_the_proven_rules_are_handed_to_sympy(
 
     result = dace.symbolic.simplify(expr)
 
-    # ``simplify_under`` hands sympy the expression over the facts' symbols, which are names only
+    # ``simplify`` hands sympy the expression over the facts' symbols, which are names only
     assert len(calls) == 1
     assert result == REFERENCE_SIMPLIFY(expr)
 

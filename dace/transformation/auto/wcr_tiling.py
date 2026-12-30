@@ -42,7 +42,6 @@ def make_small_map_sequential(state: SDFGState, map_entry: nodes.MapEntry) -> No
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class TileWCRs(ppl.Pass):
     """
     Reduces the number of atomic operations in maps with parallel write-conflict resolution (WCR), by extracting the

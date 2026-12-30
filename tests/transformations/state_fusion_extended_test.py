@@ -2713,7 +2713,7 @@ def test_a_reassigned_symbol_keeps_no_fact_of_its_old_value(first: str, second: 
 
 def test_a_copy_that_may_overwrite_the_first_state_runs_after_it():
     """Reproducer (s353_scatter_unroll_17): ``B[p] = A[0] + 1; t = A[1] + 1``, then ``B[q] = t``. The write of ``B[p]``
-    was ordered before the node of the second one, but the copy into that node runs with ``t``."""
+    has to come first, which the edge into the target of the copy says."""
     sdfg = SDFG("copy_after_an_overlapping_write")
     for name, size in (("A", 2), ("B", 8)):
         sdfg.add_array(name, [size], dtypes.float64)
@@ -2737,7 +2737,7 @@ def test_a_copy_that_may_overwrite_the_first_state_runs_after_it():
     (copy_edge,) = [
         e for e in state.edges() if e.src in state.data_nodes() and e.dst in state.data_nodes() and e.data.data
     ]
-    assert nx.has_path(state.nx, written, copy_edge.src)
+    assert nx.has_path(state.nx, written, copy_edge.dst)
     for p, q in ((3, 3), (3, 4)):
         a, b = np.array([1.0, 5.0]), np.zeros(8)
         expected = np.zeros(8)
@@ -2781,6 +2781,24 @@ def test_an_ordered_write_waits_for_the_writer_of_a_container_it_may_alias():
     entries = {n.map.label: n for n in state.nodes() if isinstance(n, dnodes.MapEntry)}
     writer = state.exit_node(entries["write_A_Y_map"])
     assert nx.has_path(state.nx, writer, entries["read_B_map"])
+
+
+# Reproducer (never remove): the first state's ``i == 0`` proved a map over ``i`` apart from its write (#2673)
+def test_facts_of_the_first_state_do_not_hold_for_a_map_that_hides_the_name():
+    sdfg = SDFG("hidden_name")
+    sdfg.add_array("A", [10], dtypes.float64)
+    start, first, second = sdfg.add_state(is_start_block=True), sdfg.add_state(), sdfg.add_state()
+    sdfg.add_edge(start, first, InterstateEdge(assignments={"i": "0"}))
+    sdfg.add_edge(first, second, InterstateEdge())
+    first.add_edge(first.add_tasklet("set", {}, {"o"}, "o = 5"), "o", first.add_write("A"), None, Memlet("A[1]"))
+    entry, exit_ = second.add_map("accumulate", {"i": "0:10"})
+    tasklet, write = second.add_tasklet("one", {}, {"o"}, "o = 1"), second.add_write("A")
+    second.add_nedge(entry, tasklet, Memlet())
+    second.add_edge(tasklet, "o", write, None, Memlet("A[i]", wcr="lambda x, y: x + y"))
+    second.add_nedge(write, exit_, Memlet())
+    sdfg.validate()
+
+    assert not StateFusionExtended.can_be_applied_to(sdfg, first_state=first, second_state=second)
 
 
 if __name__ == "__main__":
@@ -2847,3 +2865,4 @@ if __name__ == "__main__":
     test_a_read_inside_a_scope_is_ordered_after_the_first_state_write_or_not_fused()
     test_a_read_held_by_an_ordering_edge_in_its_own_state_reads_the_last_instance()
     test_a_copy_that_may_overwrite_the_first_state_runs_after_it()
+    test_facts_of_the_first_state_do_not_hold_for_a_map_that_hides_the_name()

@@ -175,7 +175,7 @@ def test_a_premise_of_a_container_is_a_declared_fact_of_the_premise_repository(n
     sdfg = stated_sdfg()
     sdfg.add_premise(name, premise)
     assert [str(fact) for fact in sdfg.premises(name)] == [str(fact) for fact in facts]
-    assert not sdfg.symbol_repo.params.relations and not sdfg.symbol_repo.params.predicates
+    assert not sdfg.symbol_repo.relations and not sdfg.symbol_repo.predicates
 
 
 def test_a_premise_the_subject_cannot_have_is_refused():

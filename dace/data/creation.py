@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Data descriptor creation functions.
 
@@ -134,8 +135,7 @@ def create_datadescriptor(obj, no_custom_desc=False):
         itemsize = obj.itemsize
         return Array(dtype=dtype, shape=obj.shape, strides=tuple(s // itemsize for s in obj.strides), storage=storage)
     elif isinstance(obj, symbolic.symbol):
-        # Types a symbol object by its declaration
-        return Scalar(obj.declaration.dtype)
+        return Scalar(obj.declared_type)
     elif symbolic.issymbolic(obj):
         raise TypeError(
             f'Cannot create a data descriptor for the symbolic expression "{obj}" without the types of '

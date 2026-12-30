@@ -13,8 +13,8 @@ from dace import SDFG, dtypes, properties, symbolic
 from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
-from dace.sdfg.symbol_repo import interstate_bound_names
-from dace.transformation import gpu_helpers, transformation
+from dace.sdfg.symbol_scopes import interstate_bound_names
+from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import to_3d_dims
 from dace.transformation.dataflow.tiling import MapTiling
@@ -114,7 +114,6 @@ def shrink_joint_block(maps: list[tuple[SDFGState, nodes.MapEntry]]) -> int:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class TileUnsizedThreadBlockMaps(ppl.Pass):
     """Tile each ``GPU_ThreadBlock`` map whose size the launch of its kernel cannot evaluate, and those of a kernel whose
     joint block exceeds the device limit (:func:`shrink_joint_block`).

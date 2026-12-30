@@ -18,7 +18,6 @@ from dace.sdfg import SDFGState, nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.canonicalize.privatize_reduction_accumulator import (
     privatize_reduction_accumulator,
@@ -34,7 +33,6 @@ _FOLDABLE_OPS: tuple[ReductionType, ...] = (
 )
 
 
-@xf.explicit_cf_compatible
 class PrepareReductionForWidening(ppl.Pass):  # type: ignore[type-var]  # decorator is typed for instances
     """Scalar-localize array-slot WCR reductions that would otherwise block the tile widener.
 

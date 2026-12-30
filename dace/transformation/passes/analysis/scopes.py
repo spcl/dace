@@ -15,9 +15,8 @@ from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.sdfg import SDFG, InterstateEdge
-from dace.sdfg.state import SDFGState, sdfg_scope_symbols
+from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis.analysis import StateReachability
 
 #: The scopes of one state mapped to the symbols visible there; ``None`` keys the state's own top level.
@@ -52,7 +51,7 @@ def state_scope_symbol_tables(
 
     :param sdfg: The SDFG owning ``state``.
     :param state: The state to tabulate.
-    :param base: :func:`~dace.sdfg.state.sdfg_scope_symbols` of ``sdfg``, which is per-SDFG invariant
+    :param base: The symbols of ``sdfg``, which are per-SDFG invariant
                  and therefore worth hoisting out of a loop over states.
     :param region_tables: Optional memo of :func:`enclosing_region_symbols`, keyed by
                           ``id(state.parent_graph)``. That table depends only on ``base`` and the region
@@ -86,7 +85,6 @@ def state_scope_symbol_tables(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AllocationScopes(ppl.Pass):
     """Lookup tables for :meth:`DaCeCodeGenerator.determine_allocation_lifetime`, replacing its per-descriptor scans."""
 
@@ -147,7 +145,6 @@ def map_parameters_around(scope: dict[nodes.Node, nodes.EntryNode | None], node:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AccessInstances(ppl.Pass):
     """Per container, the states using it in block-topological order, plus each SDFG's shared transients."""
 
@@ -303,7 +300,7 @@ class ScopedSymbolResolver:
     The shared scoped-symbol and dtype oracle for canonicalization, vectorization and tileops.
 
     :meth:`defined_at` answers :meth:`~dace.sdfg.state.SDFGState.symbols_defined_at` without paying for it per node:
-    that call rebuilds :func:`~dace.sdfg.state.sdfg_scope_symbols`, :func:`enclosing_region_symbols`
+    that call rebuilds the symbols of the SDFG, :func:`enclosing_region_symbols`
     and ``scope_dict()`` before reaching the cheap scope walk, and all three are invariant per ``(sdfg, state)``.
     :meth:`resolve_dtype` puts the dtype ladder behind one entry point. Construct one per pass run; tabulation is
     lazy, so a pass touching three states of four hundred pays for three.
@@ -341,7 +338,7 @@ class ScopedSymbolResolver:
         sdfg = state.sdfg
         base = self.sdfg_bases.get(sdfg)
         if base is None:
-            base = sdfg_scope_symbols(sdfg)
+            base = dict(sdfg.symbols)
             self.sdfg_bases[sdfg] = base
         tables = state_scope_symbol_tables(sdfg, state, base)
         self.state_tables[state] = tables
@@ -401,7 +398,7 @@ class ScopedSymbolResolver:
             if bound is not None:
                 return bound
 
-        # Ahead of ``sdfg.symbols`` though dearer: the scoped table is seeded from ``sdfg_scope_symbols``, so it is
+        # Ahead of ``sdfg.symbols`` though dearer: the scoped table is seeded from ``sdfg.symbols``, so it is
         # a superset, and on a shadowed name it is the right answer. Correctness orders this rung, not cost.
         if state is not None and node is not None:
             scoped = self.defined_at(state, node).get(name)

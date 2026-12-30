@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared memory declared in nested SDFGs of a kernel, at several depths and in sibling nested SDFGs, placed
 statically or dynamically by ``gpu_shared_memory.PlanSharedMemory``."""
 
@@ -29,6 +30,8 @@ def pass_through(name: str, size, depth: int, total, offset) -> dace.SDFG:
     """``depth`` nested SDFGs over whole ``total``-element arrays, as a nested connector takes its container's
     descriptor; the innermost stages the ``size`` elements from ``offset`` through its own shared array."""
     sdfg = dace.SDFG(name)
+    if size is M:
+        sdfg.add_symbol("M", dace.int64)
     for arr in ("inp", "out"):
         sdfg.add_array(arr, [total], dace.float32, storage=dtypes.StorageType.GPU_Global)
     if depth == 1:
@@ -46,6 +49,8 @@ def pass_through(name: str, size, depth: int, total, offset) -> dace.SDFG:
 
 def kernel_of_siblings(name: str, size, depth: int, siblings: int) -> dace.SDFG:
     sdfg = dace.SDFG(name)
+    if size is M:
+        sdfg.add_symbol("M", dace.int64)
     for arr in ("A", "B"):
         sdfg.add_array(arr, [size * siblings], dace.float32, storage=dtypes.StorageType.GPU_Global)
     state = sdfg.add_state()

@@ -10,7 +10,6 @@ from dace import SDFG, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 
 
@@ -152,9 +151,9 @@ def convert(loop: LoopRegion) -> bool:
         if read_outside(loop, name, skip_body=True):
             last = exit_value(bounded, name, start, found[1])
             # The count holds for integers only: ``i < n / 2`` runs ceil(n / 2) times
-            if last is not None and not loop_analysis.integer_valued(
-                (start, bounded.rhs), loop.sdfg, loop.sdfg.symbols
-            ):
+            if last is not None and None in [
+                symbolic.provable_expression(value, reads=True) for value in (start, bounded.rhs)
+            ]:
                 last = None
             # The exit value is evaluated after the loop: the body must not change what it reads
             if last is not None and (
@@ -238,7 +237,6 @@ def rewrite(loop: LoopRegion, cond, cond_symbol: str | None, name: str, edge, st
         loop.sdfg.remove_symbol(name)
 
 
-@xf.explicit_cf_compatible
 class WhileToFor(ppl.Pass):
     """Give every while loop whose condition rests on a constant-step counter that counter as its loop variable."""
 

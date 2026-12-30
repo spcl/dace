@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A map whose body is one matrix-vector product or dot becomes one ``BatchedMatMul`` over stacks of vectors."""
 
 import numpy as np
@@ -27,6 +28,7 @@ def map_of_gemv(name: str, case: str, storage: dace.StorageType) -> dace.SDFG:
     shape_a, subset_a, shared_x, _ = GEMVS[case]
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", shape_a, dace.float64, storage=storage)
+    sdfg.add_symbol("K", dace.int32)
     sdfg.add_array("x", [K] if shared_x else [NB, K], dace.float64, storage=storage)
     sdfg.add_array("y", [NB, M], dace.float64, storage=storage)
     state = sdfg.add_state()

@@ -54,7 +54,7 @@ def blocked_levels(A: dace.float64[NB, K], B: dace.float64[NB, K]):
 def levels_offloaded(small: bool) -> dace.SDFG:
     sdfg = blocked_levels.to_sdfg(simplify=True)
     if small:
-        sdfg.set_symbol_scale("NB", symbolic.Scale.SMALL)
+        sdfg.add_premise("NB", dace.PremiseKind.SMALL)
     canonicalize(sdfg, target="gpu")
     return offloaded(sdfg)
 
@@ -108,7 +108,7 @@ def canonical(blocks: str, constants: dict[str, int] | None = None, small: bool 
         # Configuration constants, as dace-fortran's VT pipeline bakes ICON's block counts
         specialize_symbols(sdfg, constants)
     if small:
-        sdfg.set_symbol_scale(blocks, symbolic.Scale.SMALL)
+        sdfg.add_premise(blocks, dace.PremiseKind.SMALL)
     canonicalize(sdfg, target="gpu")
     return sdfg
 
@@ -277,7 +277,7 @@ def atom_phases() -> tuple[dace.SDFG, dace.nodes.MapEntry]:
     3-vector dot product into a scalar the atom's own tasklet then reads."""
     sdfg = dace.SDFG("atom_phases")
     sdfg.add_symbol("NB", dace.int64)
-    sdfg.set_symbol_scale("NB", symbolic.Scale.SMALL)
+    sdfg.add_premise("NB", dace.PremiseKind.SMALL)
     sdfg.add_array("tau", [NB, 3], dace.float64)
     sdfg.add_array("out", [NB], dace.float64)
     sdfg.add_scalar("arg", dace.float64, transient=True)

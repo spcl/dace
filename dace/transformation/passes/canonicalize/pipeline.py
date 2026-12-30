@@ -9,11 +9,10 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, nodes, properties, symbolic
+from dace import SDFG, nodes, properties
 from dace.libraries.fft.hermitian import MarkHermitianInputs
 from dace.sdfg.state import ControlFlowRegion, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop, proven_beyond_loops
@@ -87,7 +86,6 @@ from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowEli
 from dace.transformation.passes.dead_state_elimination import DeadStateElimination
 from dace.transformation.passes.detach_disjoint_reads import DetachDisjointReads
 from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
-from dace.transformation.passes.equalize_symbol_dtypes import EqualizeSymbolDtypes, equalize
 from dace.transformation.passes.fusion_inline import FuseStates, InlineControlFlowRegions
 from dace.transformation.passes.hoist_interstate_assignments import HoistInterstateAssignments
 from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
@@ -147,7 +145,6 @@ def disable_openmp_sections(sdfg: SDFG) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PropagateSymbols(ppl.Pass):
     """``SymbolPropagation`` then ``ConstantPropagation``, the order the recipe always wants them in, as one unit."""
 
@@ -174,7 +171,6 @@ def symbol_phase() -> list[ppl.Pass]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PropagateAndPrune(ppl.Pass):
     """Fold symbols and constants, then drop the dataflow that folding made dead -- TWICE."""
 
@@ -207,7 +203,6 @@ class PropagateAndPrune(ppl.Pass):
 
 # Kept because DeadStateElimination does not recurse into nested SDFGs.
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DeadStateEliminationEverywhere(ppl.Pass):
     """``DeadStateElimination`` in every nested SDFG: the symbol phase folds their guards too."""
 
@@ -228,7 +223,6 @@ class DeadStateEliminationEverywhere(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LowerMaps(PatternApplyOnceEverywhere):
     """Turns every map whose parallelism can be proven again on a loop into that loop."""
 
@@ -251,7 +245,6 @@ class LowerMaps(PatternApplyOnceEverywhere):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ExpandLoweredMaps(ppl.Pass):
     """One map per dimension for every map the lowering takes, so each dimension lowers to its own loop; a map whose
     proof no loop redoes (:func:`proven_beyond_loops`) stays whole."""
@@ -304,7 +297,6 @@ class StructuralCleanup(ppl.Pass):
         walk_fuse = FuseStates(aggressive_merges=True)
         walk_fuse.progress = False
         return [
-            EqualizeSymbolDtypes(),
             *symbol_phase(),
             SymbolDedup(),
             ForwardValues(scopes=False),
@@ -327,8 +319,7 @@ class StructuralCleanup(ppl.Pass):
                 continue
             unit_changed = changed_the_graph(unit, unit.apply_pass(sdfg, {}))
             settled.record(unit, unit_changed)
-            # A symbol is its name: giving its occurrences the declared dtype leaves nothing to rewrite again
-            changed += unit_changed and not isinstance(unit, EqualizeSymbolDtypes)
+            changed += unit_changed
         return changed or None
 
 
@@ -365,8 +356,9 @@ HOIST_GUARDS = "hoist_guards"
 NORMALIZE_ROUNDS = 3
 NORMALIZE_DRIVERS = ("LoopInvariantCodeMotion",)
 #: Round caps of the inner (collapse x fuse x fuse states) and outer (permute, inner, condition fusion) fixpoints.
-FUSION_INNER_ROUNDS = 4
-FUSION_OUTER_ROUNDS = 3
+#: cloudsc_monolith makes progress until inner round 4 (counted from 0), and round 5 confirms it.
+FUSION_INNER_ROUNDS = 6
+FUSION_OUTER_ROUNDS = 4
 
 
 def prepared(units: list[ppl.Pass]) -> list[ppl.Pass]:
@@ -378,7 +370,6 @@ def prepared(units: list[ppl.Pass]) -> list[ppl.Pass]:
     return units
 
 
-@transformation.explicit_cf_compatible
 class PhaseFixpoint(ppl.Pass):
     """Run fresh units in order until a round changes nothing, at most ``max_rounds``."""
 
@@ -687,8 +678,9 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             MoveLoopIntoMapGated(target=target),
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),
             PhaseFixpoint("fusion", inner_round, FUSION_INNER_ROUNDS),
-            # Conditionals whose neighbours became maps move into maps for the next round.
-            NormalizeGuards(final_distribute=True),
+            # Conditionals whose neighbours became maps move into maps for the next round. Not around a sole map: the
+            # next unit puts that guard back outside, and the two would undo each other in every round.
+            NormalizeGuards(final_distribute=True, keep_unswitched=True),
             NormalizeGuards(),
             NormalizeMapBody(),
             *(after() if after is not None else []),
@@ -898,7 +890,6 @@ class Settled:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class CanonicalizationPipeline(ppl.Pass):
     """Rewrite an SDFG into its canonical form."""
 
@@ -1012,7 +1003,6 @@ class CanonicalizationPipeline(ppl.Pass):
             if self.validate_all and result is not None and not is_pipeline:
                 sdfg.validate()
         disable_openmp_sections(sdfg)
-        equalize(sdfg)
         FloatToDiscreteFlow().apply_pass(sdfg, {})
         if self.validate:
             sdfg.validate()
@@ -1043,10 +1033,7 @@ def canonicalize(
     recording = recorder.recording(sdfg) if recorder is not None else contextlib.nullcontext()
     with recording:
         InferPremises().apply_pass(sdfg, {})
-        # Loop bounds are string-backed; re-parse them under the SDFG's symbol dtypes.
-        authority = {name: dtype for nested in sdfg.all_sdfgs_recursive() for name, dtype in nested.symbols.items()}
-        with symbolic.serialization_symbol_dtypes(authority):
-            canonicalize_under_authority(sdfg, pipeline)
+        run_pipeline(sdfg, pipeline)
     if recorder is None:
         return sdfg
     recorder.finish(sdfg)
@@ -1057,8 +1044,8 @@ def canonicalize(
     return sdfg
 
 
-def canonicalize_under_authority(sdfg: SDFG, pipeline: CanonicalizationPipeline) -> None:
-    """The body of :func:`canonicalize`, run with the SDFG's symbol dtypes already in scope."""
+def run_pipeline(sdfg: SDFG, pipeline: CanonicalizationPipeline) -> None:
+    """The body of :func:`canonicalize`."""
     with private_large_fills(pipeline.target == "cpu"):
         pipeline.apply_pass(sdfg, {})
     # Outside the recipe: both run for every choice of ``stages``, and canon_stats does not record them.

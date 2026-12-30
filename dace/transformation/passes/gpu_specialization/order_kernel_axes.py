@@ -34,7 +34,6 @@ from dace.libraries.standard.nodes.state_scan import StateScan
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import permute_map
 from dace.transformation.passes.gpu_block_size_selection import (
     constant_extent,
@@ -120,7 +119,6 @@ def order_kernel_axes(state: SDFGState, kernel: nodes.MapEntry) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class OrderKernelAxes(ppl.Pass):
     """Order the parameters of every kernel by stride, the contiguous one last (module docstring)."""
 

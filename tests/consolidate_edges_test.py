@@ -9,7 +9,6 @@ import pytest
 import dace
 from dace import subsets as dace_sbs
 from dace.sdfg import nodes as dace_nodes
-from dace.sdfg.state import SymbolResolver, sdfg_scope_symbols
 from dace.sdfg.utils import consolidate_edges
 
 from .transformations import utility
@@ -643,43 +642,17 @@ def _make_symbolic_two_scope_sdfg() -> dace.SDFG:
 def test_consolidate_edges_does_not_move_sdfg_scope_symbols():
     """The symbol table consolidation propagates against is fixed for the whole call.
 
-    consolidate_edges derives sdfg_scope_symbols ONCE and hands the same table to every scope it
+    consolidate_edges derives the symbol table ONCE and hands the same table to every scope it
     propagates, which is only sound while consolidation adds no symbol, descriptor or interstate
     edge. Pin that, or the hoist silently propagates against a stale table.
     """
     sdfg = _make_symbolic_two_scope_sdfg()
-    before = dict(sdfg_scope_symbols(sdfg))
+    before = sdfg.start_block.sdfg_symbols()
     assert "N" in before, "test setup: expected the descriptor extent to reach the table"
 
     assert consolidate_edges(sdfg) > 0, "test setup: expected something to consolidate"
 
-    assert dict(sdfg_scope_symbols(sdfg)) == before
-
-
-def test_propagated_memlets_ignore_who_built_the_symbol_table():
-    """A precomputed scope-symbol table propagates to the same subsets as a per-scope rebuild."""
-    from dace.sdfg.propagation import propagate_memlets_scope
-
-    rebuilt = _make_symbolic_two_scope_sdfg()
-    precomputed = _make_symbolic_two_scope_sdfg()
-    table = sdfg_scope_symbols(precomputed)
-
-    for state in rebuilt.states():
-        propagate_memlets_scope(rebuilt, state, state.scope_leaves())
-    for state in precomputed.states():
-        propagate_memlets_scope(precomputed, state, state.scope_leaves(), symbols=SymbolResolver(precomputed, table))
-
-    def outer_subsets(sdfg: dace.SDFG) -> list:
-        return [
-            (state.label, edge.data.data, str(edge.data.subset))
-            for state in sdfg.states()
-            for node in state.nodes()
-            if isinstance(node, (dace_nodes.MapEntry, dace_nodes.MapExit))
-            for edge in state.in_edges(node) + state.out_edges(node)
-            if edge.data.data is not None
-        ]
-
-    assert outer_subsets(rebuilt) == outer_subsets(precomputed)
+    assert sdfg.start_block.sdfg_symbols() == before
 
 
 def test_consolidate_edges_refuses_writes_to_two_access_nodes_when_one_is_read():

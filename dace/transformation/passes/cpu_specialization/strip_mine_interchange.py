@@ -114,9 +114,9 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlet
 from dace.sdfg.sdfg import memlets_in_ast
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, LoopRegion, SDFGState, SymbolResolver
+from dace.sdfg.symbol_scopes import widen_mapped_symbols
 from dace.symbolic import as_basic
 from dace.symbolic_facts import is_small_extent
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.owner_axes import (
     injective_scatter_params,
@@ -1396,7 +1396,6 @@ def reach(sdfg: SDFG, symbol: symbolic.symbol) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class StripMineInterchange(HoistParallelRegion):
     """Strip-mine the parallel axis of a carried loop nest and share the tiles out around the carry: one
     barrier for the nest, not one per trip.
@@ -1521,6 +1520,12 @@ class StripMineInterchange(HoistParallelRegion):
                 node.symbol_mapping[TILE_PARAM] = TILE_SYMBOL
                 if TILE_PARAM not in node.sdfg.symbols:
                     node.sdfg.add_symbol(TILE_PARAM, NUM_THREADS_DTYPE)
+                else:
+                    # The outlining met the tile before its map existed
+                    node.sdfg.set_symbol_type(TILE_PARAM, NUM_THREADS_DTYPE)
+                # The cut maps read the tile and the thread count now, which may be wider than their old bounds
+                for inner_state in node.sdfg.states():
+                    widen_mapped_symbols(inner_state)
 
 
 def target_state(statement: Statement, target: Target) -> SDFGState:

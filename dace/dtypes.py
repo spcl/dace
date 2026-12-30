@@ -153,7 +153,9 @@ GPU_STORAGES = [
 
 
 class ReductionType(Enum):
-    """Reduction types natively supported by the SDFG compiler."""
+    """Reduction types natively supported by the SDFG compiler.
+
+    If the data of a minimum or maximum holds a NaN, the result is undefined."""
 
     Custom = auto()  #: Defined by an arbitrary lambda function
     Min = auto()  #: Minimum value
@@ -659,7 +661,7 @@ def result_type_of(lhs, *rhs):
 
     def type_of(operand: Any) -> Any:
         if type(operand).__name__ == "symbol":
-            return operand.declaration.dtype  # A user's symbol object: the type it was declared with
+            return operand.declared_type  # A user's symbol object: the type it was declared with
         if is_symbol_leaf(operand) or isinstance(operand, Data):
             return operand.dtype  # A native backend's symbol carries its type
         return operand

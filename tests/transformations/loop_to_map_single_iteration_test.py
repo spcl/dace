@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A loop that provably runs at most once carries no cross-iteration dependence, so ``LoopToMap``
 maps it without dependence analysis (``loop_analysis.loop_provably_at_most_one_iteration``). This is
 what lets the single-iteration ``Max``/``Min``-clamped middle segment a range split leaves behind
@@ -14,6 +15,7 @@ from dace.transformation.interstate.loop_to_map import LoopToMap
 from dace.transformation.passes.analysis.loop_analysis import loop_provably_at_most_one_iteration
 
 N = dace.symbol("N", nonnegative=True)
+NO_FACTS = dace.symbolic.Facts.none()
 
 
 def _mk(init, cond, upd):
@@ -33,14 +35,14 @@ def _mk(init, cond, upd):
     ],
 )
 def test_at_most_one_iteration_is_sound(init, cond, upd, expected):
-    assert loop_provably_at_most_one_iteration(_mk(init, cond, upd)) is expected
+    assert loop_provably_at_most_one_iteration(_mk(init, cond, upd), NO_FACTS) is expected
 
 
 def test_clamped_min_max_singleton_is_at_most_one():
     """The clamp shape a range split emits: ``max(x, 0) .. min(x, N-1)``. Whatever ``x`` is, this runs
     at most once (in-range -> 1 iteration; out-of-range -> 0), and must be provable."""
     lp = _mk("i = max(py_floor(N, 2), 0)", "i < (min(py_floor(N, 2), N - 1) + 1)", "i = i + 1")
-    assert loop_provably_at_most_one_iteration(lp) is True
+    assert loop_provably_at_most_one_iteration(lp, NO_FACTS) is True
 
 
 def test_single_iteration_loop_maps_and_is_bit_exact():

@@ -8,12 +8,10 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.transformation import explicit_cf_compatible
 from dace.utils import find_new_name
 
 
 @make_properties
-@explicit_cf_compatible
 class LoopTiling(xf.MultiStateTransformation):
     """``for i in range(lo, hi)`` becomes ``for tile_i in range(lo, hi, K): for i in range(tile_i, min(hi, tile_i + K))``:
     the same iterations in the same order, so it is legal for every unit-stride loop. A tile size need not divide the

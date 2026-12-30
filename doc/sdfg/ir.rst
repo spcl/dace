@@ -320,7 +320,10 @@ pass tries to convert Scalars to symbols, if they fulfill all the constraints of
 
 Symbols that are defined outside a state can also be given to an SDFG as parameters. This is used when data containers
 have symbolic sizes. We say that a symbol that does not have a defined value is a *free symbol*. The free symbols of an
-SDFG have to be added to the symbol store (``sdfg.symbols``) using :func:`~dace.sdfg.sdfg.SDFG.add_symbol`.
+SDFG have to be declared, either with :func:`~dace.sdfg.sdfg.SDFG.add_symbol` or by a data container dimension that is
+the symbol itself. ``sdfg.symbols`` is a read-only view of their types.
+
+The SDFG also stores what is known about their values, see :ref:`sdfg-symbol-facts`.
 
 DaCe also provides a special kind of symbol called :class:`~dace.symbolic.UndefinedSymbol` that represents values which are
 undefined and deferred to runtime. This allows symbolic analysis to continue even when some data container dimensions
@@ -347,6 +350,80 @@ dimensions:
   a = np.random.rand(100)  # Actual size doesn't matter
   b = np.random.rand(20)
   example_with_undefined(a, b)
+
+.. _sdfg-symbol-facts:
+
+Symbol Facts
+~~~~~~~~~~~~
+
+Many transformations are only correct for some symbol values. For example, whether two memory ranges overlap may depend
+on whether ``A > B``. DaCe uses the following terms for what it knows about symbols:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 85
+
+   * - Term
+     - Meaning
+   * - Premise
+     - What the user declares about a symbol of the SDFG. It holds when the program starts.
+   * - Fact
+     - What is known at a point in the program. Facts come from premises and from the program itself, such as the range
+       of an enclosing loop or map.
+   * - Predicate
+     - The sign of one symbol, such as positive or nonzero (:class:`~dace.symbolic_facts.Predicate`).
+   * - Relation
+     - A comparison of two symbolic expressions, such as ``A > B`` or ``A > 2``, or that one divides the other
+       (:class:`~dace.symbolic_facts.Relation`).
+
+Premises are written as predicates or relations:
+
+.. code-block:: python
+
+  N = dace.symbol("N", dace.int64, positive=True)  # A predicate
+  A, B, X = (dace.symbol(name, dace.int64) for name in ("A", "B", "X"))
+  for symbol in (N, A, B, X):
+      sdfg.add_symbol(symbol)
+  sdfg.add_symbol_relation(A > B)  # Between symbols
+  sdfg.add_symbol_relation(A > 2)  # With a constant
+  sdfg.add_symbol_relation("B == 2*X - 7")  # Equality is written as text (or sympy.Eq)
+
+Transformations query the facts at a point in the program. Z3 answers true, false, or unknown. A transformation must
+treat unknown as "may not hold". If no execution reaches a point, such as the body of a loop with an empty range,
+``facts.reachable`` is false and questions about the symbols involved are unknown.
+
+.. code-block:: python
+
+  facts = state.facts_at(node)
+  if dace.symbolic.ask(dace.symbolic.as_relation(A > B), facts) is dace.symbolic.Truth.TRUE:
+      ...
+
+The design follows these rules:
+
+* **A symbol is a name.** The symbol repository of the SDFG (``sdfg.symbol_repo``) stores its type and premises.
+* **Dimensions can declare symbols.** A dimension such as ``[N]`` declares ``N`` with its type and premises. A dimension
+  such as ``[N + 1]`` needs :func:`~dace.sdfg.sdfg.SDFG.add_symbol` first.
+* **Nothing is assumed without a premise.** The exceptions are unsigned symbols and symbols that give the size of a data
+  container. Both are nonnegative.
+* **Only SDFGs store types and premises.** A nested SDFG has its own repository. Loops, maps, consume scopes and state
+  transitions bind names but store nothing about them, so a changed range never leaves an outdated fact behind.
+* **Bound names get their types from the graph.** The type follows from the range or the assigned value, and is the
+  default type if neither gives one. Write a wider type into the range: ``i = dace.int64(0)`` makes ``i`` a 64-bit
+  integer. A dynamic map input has the type of its connector or its data, and its value is unknown.
+* **Inner names hide outer names.**
+* **Python calls check premises.** A call raises a ``ValueError`` if a premise on a symbol that the program takes does
+  not hold. Set ``frontend.check_premises`` to false for faster calls. The generated code contains no checks, so C and
+  C++ callers must pass valid values. A premise on a symbol that the program does not take is not checked.
+* **Callers prove the premises of nested programs.** If the caller does not know that a premise of a called program
+  holds, parsing raises an error that says what to declare.
+* **Removing a symbol removes its relations.** ``sdfg.remove_symbol`` also drops the relations that use the symbol.
+* **Premises must be consistent.** Contradicting premises raise an
+  :class:`~dace.symbolic_facts.InconsistentPremisesError`. Validation checks that the premises of a nested SDFG follow
+  from the facts around it.
+* **Assigned symbols lose their premises.** A premise describes the value at the start of the program. Facts do not
+  include it for a symbol that a state transition assigns.
+
+DaCe repairs old SDFG files that list loop iterators or map parameters as symbols when it loads them.
 
 .. _division-modulo:
 

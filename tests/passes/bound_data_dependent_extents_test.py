@@ -174,6 +174,7 @@ def test_a_nest_the_bound_names_a_new_symbol_for_is_given_it():
     """The nest's ``win[W]``, ``W = N - lo``, takes ``N``, which it was never given."""
     sdfg = per_row_window(-1)
     body = dace.SDFG("nested_fill")
+    body.add_symbol("W", dace.int64)
     body.add_array("win", ["W"], dace.float64)
     inner = body.add_state("write", is_start_block=True)
     tasklet = inner.add_tasklet("one", {}, {"o"}, "o = 1.0")

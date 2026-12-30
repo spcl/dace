@@ -30,7 +30,6 @@ from dace.frontend.python import astutils
 from dace.sdfg import state as cf
 from dace.sdfg import utils as sdutil
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import analysis
 
@@ -487,7 +486,6 @@ class Hoister:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class HoistInterstateAssignments(ppl.Pass):
     """Folds assignment-only conditionals, then moves interstate assignments up through the blocks that neither read
     their symbol nor change what they read, and out of the loops and conditional branches they do not depend on

@@ -38,7 +38,6 @@ from dace.sdfg.state import (
 from dace.sdfg.tasklet_utils import tasklet_assignment
 from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.array_elimination import ArrayElimination
@@ -1956,7 +1955,6 @@ def cleanup_copy_transient(owner: SDFG, transient_name: str, states: list[SDFGSt
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ForwardValues(ppl.Pass):
     """Forward every read with one reaching write to that write's source; drop dead copies and transients."""
 
@@ -1998,6 +1996,7 @@ class ForwardValues(ppl.Pass):
         # Per owning SDFG: two nests can each hold a transient of one name, and cleaning one must not drop the other
         touched: dict[int, tuple[SDFG, OrderedSet[str]]] = {}
         store_scalars: dict[tuple[int, int, str], str] = {}
+        moved: list[tuple[SDFGState, nodes.Node, nodes.Node]] = []
         for read, source in entries:
             found_state = state_of.get(id(read))
             if found_state is None:
@@ -2015,8 +2014,10 @@ class ForwardValues(ppl.Pass):
                 continue
             if isinstance(source, (Copy, Fill)) and isinstance(read.src, nodes.AccessNode):
                 touched.setdefault(id(owner), (owner, OrderedSet()))[1].add(read.src.data)
+            copied, reader = read.src, read.dst
             if forward(state, read, source, matches, store_scalars):
                 forwarded += 1
+                moved.append((state, copied, reader))
         for owner, names in touched.values():
             # The cleanup only removes nodes
             holding = {
@@ -2034,5 +2035,10 @@ class ForwardValues(ppl.Pass):
                     still = any(node.data == name for inner in holding.get(name, ()) for node in inner.data_nodes())
                     if not still:
                         owner.remove_data(name, validate=False)
+        # A copied node that stays was written, and its copy read, ahead of what follows the reader. The read that put it
+        # there is gone. Asked after the cleanup: an order on a dead copy would keep it
+        for state, copied, reader in moved:
+            if copied in state.nodes() and reader in state.nodes():
+                state.add_order_if_needed(copied, reader)
         ppl.Pipeline([ArrayElimination(fold_ordered_copies=True, nested=True, write_through=True)]).apply_pass(sdfg, {})
         return forwarded or None

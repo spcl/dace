@@ -308,15 +308,18 @@ def _range_bound_type(bound, symbols) -> dtypes.typeclass:
     # default type if it fits, otherwise 64-bit signed (``sym2cpp`` prints it with ``LL``). This
     # keeps the inclusive end ``N - 1`` a range stores for ``0:N`` as wide as ``N``, and a large
     # literal from turning the iterate unsigned.
+    # SymPy stores ``N / 32`` with the literal ``1/32``, which is as wide as its two integers.
     if isinstance(expr, sympy.Basic):
-        literal_types = {a: _literal_type(int(a)) for a in expr.atoms(sympy.Integer)}
+        literal_types = {a: _literal_type(max(a.p, a.q, key=abs)) for a in expr.atoms(sympy.Rational)}
         if None not in literal_types.values():
             if isinstance(expr, sympy.Integer):
                 return literal_types[expr]
             if literal_types:
                 # Unevaluated: rebuilding ``int_floor(x, 512)`` over a typed ``512`` hangs sympy's ``cancel``
                 with sympy.evaluate(False):
-                    typed = expr.xreplace({a: symbolic.TypedConstant(a, t) for a, t in literal_types.items()})
+                    typed = expr.xreplace(
+                        {a: symbolic.TypedConstant(sympy.Integer(a.p), t) for a, t in literal_types.items()}
+                    )
                 return infer_expr_type(typed, symbols)
     return infer_expr_type(bound, symbols)
 
@@ -345,7 +348,8 @@ def infer_iteration_symbol_type(*bounds, symbols=None) -> dtypes.typeclass:
     :param symbols: Already-declared symbols, as a mapping from name to dtype.
     :return: The dtype to declare the iteration symbol with.
     """
-    inferred = [_range_bound_type(b, symbols or {}) for b in bounds if b is not None]
+    # A bound over an undeclared name has the default type
+    inferred = [_range_bound_type(b, symbols or {}) or symbolic.DEFAULT_SYMBOL_TYPE for b in bounds if b is not None]
     if not inferred:
         return symbolic.DEFAULT_SYMBOL_TYPE
     return dtypes.result_type_of(inferred[0], *inferred)
@@ -576,7 +580,7 @@ def _Name(t, symbols, inferred_symbols):
             if isinstance(inferred_type, np.dtype):
                 inferred_type = dtypes.typeclass(inferred_type.type)
             elif isinstance(inferred_type, symbolic.symbol):
-                inferred_type = inferred_type.declaration.dtype
+                inferred_type = inferred_type.declared_type
             elif isinstance(inferred_type, data.Data):
                 inferred_type = inferred_type.dtype
             if subscripted and isinstance(inferred_type, dtypes.pointer):

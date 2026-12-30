@@ -10,7 +10,7 @@ import pytest
 
 import dace
 from dace import symbolic
-from dace.symbolic_facts import Facts, Relation, RelationKind, Truth, prove
+from dace.symbolic_facts import Facts, Relation, RelationKind, Truth, ask
 
 NAMES = ("a", "b", "c")
 #: Every assignment of -3 to 7 to the names
@@ -65,7 +65,7 @@ def test_a_proven_order_holds_wherever_the_facts_do():
             continue
         kind, left = rng.choice(list(HOLDS)), random_expression(rng, 2)
         right = rng.choice([random_expression(rng, 1), f"{left} + {rng.choice(NAMES)}", f"{left} - 1"])
-        answer = prove(relation(kind, left, right), Facts([relation(*fact) for fact in facts], frozenset(NAMES)))
+        answer = ask(relation(kind, left, right), Facts([relation(*fact) for fact in facts], frozenset(NAMES)))
         if answer is not Truth.UNKNOWN:
             proven += 1
             holds = np.broadcast_to(HOLDS[kind](value(left), value(right)), where.shape)[where]
@@ -114,5 +114,5 @@ def test_an_order_given_as_a_fact_proves_the_sides_unequal():
     """``0 < a`` is solved away into the other facts, which no longer bound ``a``."""
     facts = [("LE", "a", "b - 1"), ("LE", "b", "a * d"), ("LE", "a + b", "c"), ("LT", "0", "a"), ("LT", "0", "b")]
     known = Facts([relation(RelationKind[kind], left, right) for kind, left, right in facts], frozenset("abcd"))
-    assert prove(relation(RelationKind.NE, "a", "0"), known) is Truth.TRUE
-    assert prove(relation(RelationKind.EQ, "a", "0"), known) is Truth.FALSE
+    assert ask(relation(RelationKind.NE, "a", "0"), known) is Truth.TRUE
+    assert ask(relation(RelationKind.EQ, "a", "0"), known) is Truth.FALSE

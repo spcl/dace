@@ -813,7 +813,7 @@ def test_a_fill_expanding_to_a_map_nest_shares_out_only_its_outer_map():
     sdfg = dace.SDFG("nested_fill_neighbour")
     sdfg.add_symbol("N", dace.int64)
     sdfg.add_symbol("K", dace.int64)
-    sdfg.set_symbol_scale("K", dace.symbolic.Scale.SMALL)
+    sdfg.add_premise("K", dace.PremiseKind.SMALL)
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [N, N, "K"], dace.float64)
     outer = loop_region(sdfg, "outer", "N")
@@ -1865,7 +1865,8 @@ def test_strip_mine_cuts_the_columns_above_an_inner_small_axis():
     tile and every trip of it at stride ``N`` (velocity_tendencies at one block: 13 teams over ``0:nproma``)."""
     sdfg = dace.SDFG("tile_columns_over_small_blocks")
     sdfg.add_symbol("N", dace.int64)
-    sdfg.add_symbol("nblks", dace.int64, scale=dace.symbolic.Scale.SMALL)
+    sdfg.add_symbol("nblks", dace.int64)
+    sdfg.add_premise("nblks", dace.PremiseKind.SMALL)
     sdfg.add_array("a", [N, "nblks", N], dace.float64)
     outer = loop_region(sdfg, "outer", "N - 1")
     state = outer.add_state("sweep", is_start_block=True)

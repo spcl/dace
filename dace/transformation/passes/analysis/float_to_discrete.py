@@ -33,7 +33,6 @@ from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 #: A container or symbol: the SDFG it belongs to and its name there.
 Key = tuple[int, str]
@@ -188,7 +187,6 @@ class InfluenceGraph:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FloatToDiscreteFlow(ppl.Pass):
     """Names every reassociated float result that reaches a discrete value (module docstring)."""
 

@@ -165,6 +165,7 @@ def test_a_bounded_block_scan_preserves_the_lanes_outside_its_tile():
     """The lane predicate guards both loads and stores, not CUB's block-wide barriers."""
     size = dace.symbol("size")
     sdfg = dace.SDFG("tile_bounded_scan_gpu")
+    sdfg.add_symbol("size", dace.int32)
     sdfg.add_array("A", (size + 2,), dace.float64)
     sdfg.add_array("D", (size + 2,), dace.float64)
     state = sdfg.add_state()

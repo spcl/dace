@@ -977,8 +977,7 @@ def sweep_trivial_maps(owner: SDFG) -> int:
             )
             if not xform.can_be_applied(state, 0, owner):
                 continue
-            with symbolic.serialization_symbol_dtypes(owner.symbols, inherit=True):
-                xform.apply(state, owner)
+            xform.apply(state, owner)
             applied += 1
             if state.parent_graph is None or state not in state.parent_graph.nodes():
                 break

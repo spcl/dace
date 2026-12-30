@@ -10,7 +10,6 @@ from dace.libraries.standard.nodes.broadcast import Broadcast
 from dace.libraries.standard.nodes.cshift import CShift
 from dace.libraries.standard.nodes.merge_node import MergeLibraryNode
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 #: The library nodes whose only expansion is one gather map over their output.
 INDEX_REMAPS: tuple[type, ...] = (CShift, Broadcast)
@@ -26,7 +25,6 @@ def _is_reshape(state, node: Transpose) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ExpandIndexRemaps(ppl.Pass):
     """Expand every :data:`INDEX_REMAPS` and :data:`ELEMENTWISE_SELECTS` node to its pure map (a nested SDFG the next inlining step dissolves)."""
 

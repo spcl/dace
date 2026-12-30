@@ -12,7 +12,6 @@ from dace.sdfg import SDFG, InterstateEdge, SDFGState
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph
 
 NUM_POPPED_CONNECTOR = data.Stream.NUM_POPPED_CONNECTOR
@@ -37,7 +36,6 @@ def pending_name(consume: nodes.Consume) -> str:
     return f"__dace_{consume.label}_pending"
 
 
-@transformation.explicit_cf_compatible
 class LowerConsumeScopes(ppl.Pass):  # type: ignore[type-var]  # typed for instances, applied to classes
     """Rewrites every consume scope into a map over processing elements (PEs).
 

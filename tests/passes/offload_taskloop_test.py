@@ -520,7 +520,7 @@ def test_a_map_around_a_library_node_over_small_operands_is_the_kernel(small):
     sdfg.add_array("B", [8], dace.float64)
     sdfg.add_array("row", ["K"], dace.float64, transient=True)
     if small:
-        sdfg.set_symbol_scale("K", dace.symbolic.Scale.SMALL)
+        sdfg.add_premise("K", dace.PremiseKind.SMALL)
     state = sdfg.add_state("body")
     entry, exit_node = state.add_map("rows", dict(i="0:8"))
     reduce_node = state.add_reduce("lambda a, b: a + b", None, 0.0)

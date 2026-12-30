@@ -17,7 +17,7 @@ from dace.sdfg import dealias
 from dace.sdfg import nodes as nds
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import SDFG
-from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver
+from dace.sdfg.state import SDFGState, StateSubgraphView
 from dace.transformation import transformation
 from dace.transformation.dataflow.local_storage import InLocalStorage, OutLocalStorage
 from dace.transformation.dataflow.stream_transient import AccumulateTransient
@@ -184,7 +184,7 @@ class OTFMapFusion(transformation.SingleStateTransformation):
         # A dynamic write (a map ranging over a value it reads, ``0:Min(n, ngw[0])``) may leave part of its subset alone
         if produce_edge.data.dynamic:
             return False
-        facts = SymbolResolver().facts_at(graph, self.array)
+        facts = graph.facts_at(self.array)
         for edge in consume_edges:
             read_memlet = edge.data
             write_memlet = produce_edge.data

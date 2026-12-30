@@ -1,3 +1,5 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from .transformation import (
     PatternNode,
     PatternTransformation,
@@ -6,6 +8,5 @@ from .transformation import (
     SubgraphTransformation,
     ExpandTransformation,
     explicit_cf_compatible,
-    single_level_sdfg_only,
 )
 from .pass_pipeline import Pass, Pipeline, FixedPointPipeline

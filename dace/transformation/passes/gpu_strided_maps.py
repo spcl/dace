@@ -15,7 +15,6 @@ from dace.frontend import operations
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, dealias, graph
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 def _wrap_in_map(
@@ -233,7 +232,6 @@ def _accumulate_per_thread(state: SDFGState, inner_entry: nodes.MapEntry, outer_
         state.add_edge(flush, connector, outer_exit, exit_connector, memlet)
 
 
-@transformation.explicit_cf_compatible
 class LowerStridedGPUMaps(ppl.Pass):
     """Lowers the GPU maps whose ``gpu_grid_strided`` property is set.
 

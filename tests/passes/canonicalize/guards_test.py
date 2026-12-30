@@ -11,6 +11,7 @@ coexisting index guards (tests/canonicalize/canonicalize_coexisting_guards_test.
 ``NormalizeGuards`` rows 3-4 are covered directly at the end.
 """
 
+import warnings
 from typing import Any
 
 import numpy as np
@@ -33,6 +34,7 @@ from dace.transformation.passes.canonicalize.guards import (
     move_guard_match,
     split_off_first_map,
 )
+from dace.transformation.passes.canonicalize.pipeline import maximal_fusion
 from dace.transformation.passes.move_if_into_loop import MoveIfIntoLoop
 
 N = dace.symbol("N")
@@ -650,6 +652,29 @@ def test_final_distribute_still_sinks_a_guard_around_a_sole_map() -> None:
     assert NormalizeGuards(final_distribute=True).apply_pass(sdfg, {}) == 1
 
 
+@dace.program
+def guard_beside_a_map(A: dace.float64[GN], B: dace.float64[GN], flag: dace.int64):
+    if flag == 0:
+        for i in dace.map[0:GN]:
+            A[i] = A[i] + 1.0
+    for i in dace.map[0:GN]:
+        B[i] = 2.0 * A[i]
+
+
+# Reproducer (never remove): maximal_fusion sank a guard into the sole map beside another map and hoisted it back in
+# every round until the round limit (icon_velocity_tendencies canonicalize, 1.2.1)
+def test_maximal_fusion_settles_with_a_guard_around_a_map_beside_another() -> None:
+    sdfg = guard_beside_a_map.to_sdfg(simplify=True)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message="maximal_fusion: round limit")
+        maximal_fusion("cpu").apply_pass(sdfg, {})
+    for flag in (0, 1):
+        a, b = np.arange(5, dtype=np.float64), np.zeros(5)
+        sdfg(A=a, B=b, flag=flag, GN=5)
+        assert np.array_equal(a, np.arange(5) + (1.0 if flag == 0 else 0.0))
+        assert np.array_equal(b, 2.0 * a)
+
+
 def flag_guarded_map_chain() -> SDFG:
     """``if flag == 0: {map i: A[i] += 1; map i: B[i] = 2 A[i]}; if flag == 1: map i: C[i] = 0; map i: B[i] += A[i]``."""
     sdfg = dace.SDFG("flag_guarded_map_chain")
@@ -784,6 +809,7 @@ if __name__ == "__main__":
     test_normalize_guards_ends_with_the_invariant_guard_outermost_and_values_kept()
     test_final_distribute_still_sinks_a_guard_around_a_sole_map()
     test_distribute_leaves_a_guard_over_sole_maps_to_the_hoist()
+    test_maximal_fusion_settles_with_a_guard_around_a_map_beside_another()
     test_normalize_guards_ends_on_a_guard_over_a_map_chain_and_values_kept()
     for kind in ("copy", "accumulation", "wcr", "stream", "view"):
         test_a_state_that_changes_when_run_again_is_no_scalar_load(kind)

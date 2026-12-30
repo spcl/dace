@@ -100,7 +100,7 @@ def particle_sized_transients(sdfg: dace.SDFG) -> list[str]:
 # (warpx_field_gather, 0.14x numba at L, cache-z7-L)
 def test_guarded_per_particle_maps_fuse_into_one_map():
     sdfg = guarded_shape_gather.to_sdfg(simplify=True)
-    sdfg.set_symbol_scale("O", symbolic.Scale.SMALL)
+    sdfg.add_premise("O", dace.PremiseKind.SMALL)
     canonicalize(nonnegative(sdfg, ["N", "O"]), target="cpu")
     finalize_for_target(sdfg, "cpu", validate=True)
 

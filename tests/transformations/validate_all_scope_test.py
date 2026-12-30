@@ -128,7 +128,6 @@ def test_validate_all_failure_in_a_region_names_the_state_it_matched():
     sent the reader there.
     """
 
-    @xf.explicit_cf_compatible
     class BreakTheStateInRegion(xf.SingleStateTransformation):
         """Applies to any MapEntry and leaves a dangling connector behind."""
 

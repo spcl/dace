@@ -43,7 +43,6 @@ from dace.sdfg.state import (
     StateSubgraphView,
     SymbolResolver,
     UnstructuredControlFlow,
-    sdfg_scope_symbols,
 )
 
 
@@ -1177,7 +1176,7 @@ def consolidate_edges(
     # a scope and propagation rewrites memlet subsets, so neither adds a symbol, a descriptor or an
     # interstate edge. Rebuilding it per scope walked every descriptor again -- 93% of this
     # function's time on CloudSC.
-    resolver = SymbolResolver(sdfg, sdfg_scope_symbols(sdfg)) if propagate else SymbolResolver()
+    resolver = SymbolResolver()
 
     total_consolidated = 0
     for state in sdfg.states():
@@ -1657,49 +1656,6 @@ def concurrent_subgraphs(graph):
     # them. Sort according to original order of nodes
     all_nodes = graph.nodes()
     return [ScopeSubgraphView(graph, [n for n in all_nodes if n in sg], None) for sg in subgraphs]
-
-
-def separate_maps(state, dfg, schedule):
-    """Separates the given ScopeSubgraphView into subgraphs with and without
-    maps of the given schedule type. The function assumes that the given
-    ScopeSubgraph view does not contain any concurrent segments (i.e. pass
-    it through concurrent_subgraphs first). Only top level maps will be
-    accounted for, if the desired schedule occurs in another (undesired)
-    map, it will be ignored.
-
-    Returns a list with the subgraph views in order of the original DFG.
-    ScopeSubgraphViews for the parts with maps, StateSubgraphViews for the
-    parts without maps."""
-
-    from dace import nodes
-    from dace.sdfg.scope import StateSubgraphView
-
-    sorted_nodes = list(dfs_topological_sort(dfg, dfg.source_nodes()[0]))
-    # Membership only, never iterated.
-    nodes_to_skip = {dfg.source_nodes()[0], dfg.sink_nodes()[0]}
-    result = []
-
-    current = []
-    for node in sorted_nodes:
-        if node in nodes_to_skip:
-            continue
-        if isinstance(node, nodes.MapEntry):
-            if node.map.schedule == schedule:
-                result.append(StateSubgraphView(state, current))
-                result.append(state.scope_subgraph(node))
-                nodes_to_skip.update(result[-1].nodes())
-                current = []
-            else:
-                temp_nodes = state.scope_subgraph(node).nodes()
-                nodes_to_skip.update(temp_nodes)
-                current += temp_nodes
-        else:
-            current.append(node)
-
-    if len(current) > 0:
-        result.append(StateSubgraphView(state, current))
-
-    return result
 
 
 def _transients_in_scope(sdfg, outer_scope, scope_dict, include_nested):
@@ -3401,18 +3357,22 @@ def drop_operand(state: SDFGState, node: nd.Node, connector: str) -> None:
         state.add_order(source, first)
 
 
-def order_inserted_nodes(state: SDFGState, node: nd.Node, before: Sequence[nd.Node], after: Sequence[nd.Node]) -> None:
+def order_inserted_nodes(
+    state: SDFGState, node: nd.Node, before: Sequence[nd.Node], after: Sequence[nd.Node], existing: set[nd.Node]
+) -> None:
     """Gives what was put between ``node`` and its former neighbors the order ``node`` has: a copy ahead of ``node`` waits
     for all of ``before``, and all of ``after`` waits for one behind it.
 
     :param node: The node, or the one that replaced it.
     :param before: The predecessors ``node`` had before the insertion.
     :param after: Its successors at that time.
+    :param existing: The nodes of ``state`` at that time. The node may read one of them now (a gradient expansion
+        connects the values of the forward pass): that one was not inserted and already has its order.
     """
     for neighbors, ahead in ((before, True), (after, False)):
         step = state.predecessors if ahead else state.successors
         inserted: OrderedSet[nd.Node] = OrderedSet()
-        seen, pending = {*before, *after, node}, list(step(node))
+        seen, pending = {*existing, node}, list(step(node))
         while pending:
             found = pending.pop()
             # A scope is one step: its entry waits, and what follows waits for its exit

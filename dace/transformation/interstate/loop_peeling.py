@@ -19,7 +19,6 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegio
 from dace.symbolic import pystr_to_symbolic
 from dace.transformation.interstate.loop_unroll import LoopUnroll, own_sizes, per_iteration_sizes
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def propagate_memlets_of_states(states: Iterable[SDFGState]) -> None:
@@ -52,8 +51,24 @@ def peeled_sizes(loop: LoopRegion, sdfg: sd.SDFG) -> tuple[OrderedSet[str], Orde
     return None if sized[1] & read else sized
 
 
+def trip_count(
+    start: symbolic.SymbolicType, end: symbolic.SymbolicType, stride: symbolic.SymbolicType, facts: symbolic.Facts
+) -> sp.Expr:
+    """The number of iterations from ``start`` to the inclusive bound ``end``.
+
+    :raises ValueError: When the direction of ``stride`` is unknown.
+    """
+    step = symbolic.pystr_to_symbolic(stride)
+    if symbolic.provably_nonnegative(step - 1, facts):
+        direction = 1
+    elif symbolic.provably_nonnegative(-step - 1, facts):
+        direction = -1
+    else:
+        raise ValueError(f"The direction of the loop stride {stride} is unknown")
+    return symbolic.int_floor(sp.Max(0, (end - start + stride) * direction), stride * direction)
+
+
 @make_properties
-@explicit_cf_compatible
 class LoopPeeling(LoopUnroll):
     """
     Splits the first `count` iterations of loop into multiple, separate control flow regions (one per iteration).
@@ -80,6 +95,13 @@ class LoopPeeling(LoopUnroll):
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         if not super().can_be_applied(graph, expr_index, sdfg, permissive):
+            return False
+        try:
+            self.peel_plan(self.loop, sdfg)
+        except (TypeError, ValueError):
+            return False
+        # An unguarded peeled iteration runs even where the loop does not
+        if not self.guarded and not loop_analysis.provably_runs(self.loop, self.count, sdfg.facts()):
             return False
         return peeled_sizes(self.loop, sdfg) is not None
 
@@ -245,8 +267,11 @@ class LoopPeeling(LoopUnroll):
         :returns: ``(iterations, init, condition)``: the peeled ``(index, iterate value)`` pairs in the order
                   ``apply`` instantiates them, and the init statement / loop condition the remaining loop gets
                   (``None`` keeps its own).
-        :raises ValueError: When the loop condition is not a comparison the back peel can shorten.
+        :raises ValueError: When the loop checks its condition after the body, or its condition is not a comparison
+                            the back peel can shorten.
         """
+        if loop.inverted:
+            raise ValueError("A loop that checks its condition after the body runs once more than the peel counts")
         start = loop_analysis.get_init_assignment(loop)
         end = loop_analysis.get_loop_end(loop)
         stride = loop_analysis.get_loop_stride(loop)
@@ -254,15 +279,26 @@ class LoopPeeling(LoopUnroll):
             iterations = [(i, start + (i * stride)) for i in range(self.count)]
             if not iterations:
                 return iterations, None, None
-            new_start = symbolic.evaluate(start + (self.count * stride), sdfg.constants)
+            new_start = start + (self.count * stride)
+            if symbolic.issymbolic(new_start, sdfg.constants):
+                raise ValueError(f"The new start {new_start} of the remaining loop is not a constant")
+            new_start = symbolic.evaluate(new_start, sdfg.constants)
             return iterations, f"{loop.loop_variable} = {new_start}", None
+        if any(loop_analysis.body_writes(loop, value) for value in (end, stride)):
+            raise ValueError("The body changes the bound that the last iterations depend on")
+        condition = None
+        if stride not in (1, -1):
+            # The bound need not be an iterate: ``range(0, 9, 3)`` ends at 6
+            end = start + (trip_count(start, end, stride, sdfg.facts()) - 1) * stride
+            comparison = "<=" if symbolic.provably_nonnegative(stride - 1, sdfg.facts()) else ">="
+            condition = f"{loop.loop_variable} {comparison} {symbolic.symstr(end - self.count * stride)}"
         # Anchor the iterate value on the loop end (never the loop variable) so back-peeled iterations don't leak a
         # loop-defined symbol past the loop. ``i`` counts down, so ``end - (count - 1 - i) * stride`` yields ascending
         # values that pick up where the shortened loop stops.
         iterations = [(i, end - (self.count - 1 - i) * stride) for i in reversed(range(self.count))]
         if not iterations:
             return iterations, None, None
-        return iterations, None, self._modify_cond(loop.loop_condition, loop.loop_variable, stride)
+        return iterations, None, condition or self._modify_cond(loop.loop_condition, loop.loop_variable, stride)
 
     def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):
         # Obtain loop information
@@ -279,6 +315,12 @@ class LoopPeeling(LoopUnroll):
 
         guard = self.guarded and not loop_analysis.provably_runs(self.loop, self.count, sdfg.facts())
         stride = loop_analysis.get_loop_stride(self.loop)
+        # What reads the loop variable after the loop gets the first value that fails the condition. A guarded or back
+        # peel leaves another one in the loop
+        itervar = self.loop.loop_variable
+        final = None
+        if (guard or not self.begin) and loop_analysis.read_outside(sdfg, self.loop, {itervar}, set()):
+            final = start + trip_count(start, end, stride, sdfg.facts()) * stride
         peeled_iterations: list[ControlFlowBlock] = []
         for i, current_index in iterations:
             is_symbolic |= symbolic.issymbolic(current_index)
@@ -307,6 +349,13 @@ class LoopPeeling(LoopUnroll):
                 graph.remove_edge(oe)
             graph.add_edge(self.loop, peeled_iterations[-1], sd.InterstateEdge())
             self.loop.loop_condition = CodeBlock(condition)
+        if final is not None:
+            last = self.loop if self.begin else peeled_iterations[0]
+            post = graph.add_state(f"{self.loop.label}_peel_post")
+            for oe in graph.out_edges(last):
+                graph.add_edge(post, oe.dst, oe.data)
+                graph.remove_edge(oe)
+            graph.add_edge(last, post, sd.InterstateEdge(assignments={itervar: symbolic.symstr(final)}))
         propagate_memlets_of_states(
             [s for block in peeled_iterations for s in ([block] if isinstance(block, SDFGState) else block.states())]
         )

@@ -1065,12 +1065,16 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "static inline void np_frexp(const T& value, T& mantissa, int& exponent) {\n"
     "    mantissa = std::frexp(value, &exponent);\n"
     "}",
-    "ipow": "template <typename T, typename U>\n"
-    "static constexpr inline T ipow(T base, U exponent) {\n"
-    "    T result = 1;\n"
+    # ``ipow(2, k)`` of a 64-bit ``k`` is a 64-bit product: a narrower integer base takes the exponent's type
+    "ipow": "template <typename T, typename U,\n"
+    "          typename R = std::conditional_t<std::is_integral_v<T> && std::is_integral_v<U> && (sizeof(U) > 4) &&\n"
+    "                                              (sizeof(U) > sizeof(T)), U, T>>\n"
+    "static constexpr inline R ipow(T base, U exponent) {\n"
+    "    R result = 1;\n"
+    "    R factor = base;\n"
     "    while (exponent > 0) {\n"
-    "        if (exponent & 1) { result *= base; }\n"
-    "        base *= base;\n"
+    "        if (exponent & 1) { result *= factor; }\n"
+    "        factor *= factor;\n"
     "        exponent >>= 1;\n"
     "    }\n"
     "    return result;\n"
@@ -1095,19 +1099,9 @@ SCAN_OPERATIONS: dict[str, tuple[str, str, str]] = {
 }
 
 
-def blocked_scan_body(
-    kind: str,
-    operation: str,
-    ctype: str,
-    c_dialect: bool,
-    element: str = "f[{i}]",
-    store: str = "o[{i}] = acc;",
-    element_bytes: str | None = None,
-) -> list[str]:
+def blocked_scan_body(kind: str, operation: str, ctype: str, c_dialect: bool) -> list[str]:
     """The body of one prefix scan over ``o[lo:hi]``: the tiled two-pass OpenMP scan of
-    ``dace::scan::detail::blocked_scan``. ``ctype`` is the accumulator type; ``element`` and
-    ``store`` are the scanned value and store at ``{i}``; ``element_bytes`` sizes what one
-    position reads from memory.
+    ``dace::scan::detail::blocked_scan``. ``ctype`` is the accumulator type.
     """
     clause, cpp_step, c_step = SCAN_OPERATIONS[operation]
     step = c_step if c_dialect else cpp_step
@@ -1118,8 +1112,8 @@ def blocked_scan_body(
     directive = "inclusive" if kind == "incl" else "exclusive"
 
     def rescan(indent: str, first: str, last: str) -> list[str]:
-        update = indent + "    acc = %s;" % fold("acc", element.format(i="i"))
-        written = indent + "    " + store.format(i="i")
+        update = indent + "    acc = %s;" % fold("acc", "f[i]")
+        written = indent + "    o[i] = acc;"
         phases = (update, written) if kind == "incl" else (written, update)
         return [
             "#if defined(__x86_64__) || defined(_M_X64)",
@@ -1137,14 +1131,12 @@ def blocked_scan_body(
             "#endif",
         ]
 
-    first = element.format(i="b")
-    cast = "(%s)%s" % (ctype, first) if c_dialect else "static_cast<%s>(%s)" % (ctype, first)
+    cast = "(%s)f[b]" % ctype if c_dialect else "static_cast<%s>(f[b])" % ctype
     alloc = (
         "(%s *)malloc(sizeof(%s) * (size_t)(2 * team))" % (ctype, ctype) if c_dialect else "new %s[2 * team]" % ctype
     )
     flags = "(char *)malloc((size_t)(2 * team))" if c_dialect else "new char[2 * team]"
     release = "free(totals); free(filled);" if c_dialect else "delete[] totals; delete[] filled;"
-    per_element = element_bytes if element_bytes is not None else "sizeof(%s)" % ctype
     return [
         "    long team = 1;",
         "#ifdef _OPENMP",
@@ -1159,8 +1151,8 @@ def blocked_scan_body(
         "#ifdef _OPENMP",
         "    %s *totals = %s;" % (ctype, alloc),
         "    char *filled = %s;" % flags,
-        "    const long span = (long)((1L << 19) / (%s)) > 0 ? (long)((1L << 19) / (%s)) : 1;"
-        % (per_element, per_element),
+        "    const long span = (long)((1L << 19) / (sizeof(%s))) > 0 ? (long)((1L << 19) / (sizeof(%s))) : 1;"
+        % (ctype, ctype),
         "    #pragma omp parallel num_threads(team)",
         "    {",
         "        const long size = (long)omp_get_num_threads();",
@@ -1178,7 +1170,7 @@ def blocked_scan_body(
         "            if (b < e) {",
         "                %s total = %s;" % (ctype, cast),
         "                #pragma omp simd reduction(%s:total)" % clause,
-        "                for (long i = b + 1; i < e; ++i) total = %s;" % fold("total", element.format(i="i")),
+        "                for (long i = b + 1; i < e; ++i) total = %s;" % fold("total", "f[i]"),
         "                totals[bank * size + me] = total;",
         "            }",
         "            #pragma omp barrier",
@@ -3441,6 +3433,9 @@ def c_helper_operand_types(name: str, types: tuple[str | None, ...] | None) -> t
     parameters = C_TYPED_HELPER_SPECS[name][0]
     if types is None or len(types) != len(parameters):
         return None
+    # As the runtime's ipow: an int32 base and a 64-bit exponent give a 64-bit product
+    if name == "ipow" and types[0] == "int32" and types[1] in ("int64", "uint64"):
+        return (types[1],)
     return tuple(dtype for (ptype, _), dtype in zip(parameters, types) if ptype == "{T}")
 
 

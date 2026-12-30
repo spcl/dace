@@ -244,6 +244,7 @@ def test_a_sibling_reading_BEFORE_the_store_is_still_dead():
 def test_copy_store_is_read_at_its_destination_index():
     """``a[i] = b[i + 1]`` then ``a[i + 5] = c[i]``, copies whose memlets name the SOURCE: no store kills the other."""
     sdfg = dace.SDFG("copy_store_destination_index")
+    sdfg.add_symbol("N", dace.int64)
     for name in "abc":
         sdfg.add_array(name, [N + 8], dace.float64)
     loop = LoopRegion("l", "i < N", "i", "i = 0", "i = i + 1")

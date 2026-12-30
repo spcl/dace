@@ -15,7 +15,6 @@ from dace.sdfg.state import ControlFlowRegion, SDFGState, SymbolResolver, is_rea
 from dace.sdfg.utils import data_in_edges
 from dace.sdfg.validation import InvalidSDFGEdgeError
 from dace.symbolic import Truth
-from dace.transformation import transformation
 from dace.transformation.interstate.state_fusion import (
     MATCH_ERRORS,
     StateFusion,
@@ -128,7 +127,6 @@ def mismatched_data_edges(state: SDFGState, owner_sdfg):
             yield eid, e, src_an, dst_an, name
 
 
-@transformation.explicit_cf_compatible
 @properties.make_properties
 class StateFusionExtended(StateFusion):
     """State fusion extended to RAW and WAW dependencies with empty-memlet happens-before edges.
@@ -536,8 +534,10 @@ class StateFusionExtended(StateFusion):
                 if e.data is None or e.data.wcr is None or e.data.data not in first_written:
                     continue
                 wsub = e.data.get_dst_subset(e, second_state) or e.data.subset
+                # A scope in the second state may hide names of the first state
+                known = facts if e.dst in top2 else symbolic.Facts.none()
                 if wsub is not None and all(
-                    subsets.intersects(wsub, fs, facts) is Truth.FALSE for fs in first_written[e.data.data]
+                    subsets.intersects(wsub, fs, known) is Truth.FALSE for fs in first_written[e.data.data]
                 ):
                     continue
                 seed = sdfg.arrays[e.data.data]
@@ -995,11 +995,7 @@ class StateFusionExtended(StateFusion):
                                 for k in dict.fromkeys(e.dst for e in second_state.out_edges(i)):
                                     if j not in first_state._nodes or not nx.has_path(second_state._nx, k, node):
                                         continue
-                                    # A copy into an access node runs with its source; a view is only a pointer
-                                    copied = isinstance(k, nodes.AccessNode) and not isinstance(
-                                        sdfg.arrays.get(k.data), dt.View
-                                    )
-                                    target = i if copied or isinstance(k, nodes.LibraryNode) else k
+                                    target = i if isinstance(k, nodes.LibraryNode) else k
                                     if not first_state.edges_between(j, target):
                                         first_state.add_order(j, target)
                             continue

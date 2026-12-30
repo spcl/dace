@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Array extents that are not whole numbers."""
 
 import numpy as np
@@ -121,6 +122,7 @@ def test_an_extent_divided_by_an_integer_allocates_by_integer_division():
     """``N / 4`` built through the SDFG API is a Rational coefficient, not a float, and codegen sizes it with
     floored integer division."""
     sdfg = dace.SDFG("rational_extent")
+    sdfg.add_symbol(N)
     sdfg.add_array("x", [N / 4], dace.float64)
     sdfg.add_transient("t", [N / 4], dace.float64)
     state = sdfg.add_state()
@@ -133,13 +135,14 @@ def test_an_extent_divided_by_an_integer_allocates_by_integer_division():
 
     assert sdfg.arrays["t"].shape == (N / 4,)
     assert "{ return py_floor(N, 4); }" in code, code  # the allocation's size helper
-    # the map's facts prove ``N`` nonnegative, where C's truncating division is the floored one
+    # ``N`` is positive, so C's truncating division is the floored one
     assert "i < (N / 4);" in code, code
 
 
 def test_a_float_symbol_divided_by_an_integer_is_still_refused():
     """Reading a Rational as integer division covers the coefficient only, never a float-typed operand."""
     sdfg = dace.SDFG("rational_float_extent")
+    sdfg.add_symbol("FN", dace.float64)
 
     with pytest.raises(TypeError, match="integral"):
         sdfg.add_array("x", [FN / 4], dace.float64)

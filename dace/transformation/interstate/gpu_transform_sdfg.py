@@ -10,7 +10,6 @@ from dace.transformation import transformation
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class GPUTransformSDFG(transformation.MultiStateTransformation):
     """Offloads a whole SDFG to the GPU with ``OffloadToAccelerator``."""
 

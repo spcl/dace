@@ -9,7 +9,6 @@ from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.sdfg.type_inference import truncated_code
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 def truncated_block(code: CodeBlock | None, sdfg: SDFG) -> CodeBlock | None:
@@ -60,7 +59,6 @@ def truncate_divisions(sdfg: SDFG) -> int:
     return count
 
 
-@transformation.explicit_cf_compatible
 class TruncateIntegerDivisions(ppl.Pass):
     """Spells the ``/`` between integers of conditions, assignments and loop headers as C's truncation, before a pass
     reads them as symbolic expressions, in which ``/`` is exact."""

@@ -13,7 +13,6 @@ from dace.sdfg import nodes, propagation
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import AbstractControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.auto.repetition import AlternatingPipeline
 from dace.transformation.dataflow import ReduceExpansion
 from dace.transformation.estimator.enumeration import GreedyEnumerator
@@ -25,7 +24,6 @@ from dace.transformation.subgraph.composite import CompositeFusion
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SimplifyAndFuseMaps(AlternatingPipeline):
     """
     Alternates between simplification and the fusion of pairs of maps until no more maps can be fused. Map fusion removes
@@ -44,7 +42,6 @@ class SimplifyAndFuseMaps(AlternatingPipeline):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class GreedySubgraphFusion(ppl.Pass):
     """
     Greedily fuses the maps of every state with ``CompositeFusion``, including the maps in nested SDFGs. In a pipeline,
@@ -165,7 +162,6 @@ class GreedySubgraphFusion(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class StencilFusion(GreedySubgraphFusion):
     """
     Greedily fuses the maps of stencil computations, which access neighboring elements of the data between them, by

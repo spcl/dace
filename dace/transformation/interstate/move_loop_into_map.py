@@ -870,7 +870,7 @@ def move_loop_into_lane_maps(
     state = helpers.nest_sdfg_subgraph(sdfg, gr.SubgraphView(graph, [loop]), keep_outside=facts.lane_containers)
     nsdfg = next(n for n in state.nodes() if isinstance(n, nodes.NestedSDFG))
     for lane in lane_syms:
-        nsdfg.sdfg.add_symbol(lane.name, lane.dtype)
+        nsdfg.sdfg.add_symbol(lane)
         nsdfg.symbol_mapping[lane.name] = lane
     spans, ref = tiled_spans(lane_syms, ref, tile)
     for _, entry in facts.lanes:
@@ -902,7 +902,6 @@ def move_loop_into_lane_maps(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MoveLoopIntoMap(transformation.MultiStateTransformation):
     """
     Moves a loop around a map into the map.
@@ -1010,7 +1009,7 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             if str(itervar) in n.free_symbols:
                 return False
 
-        facts = SymbolResolver().facts_at(body)
+        facts = body.facts_at()
 
         def test_subset_dependency(subset: sbs.Subset, mparams: set[int], read: bool) -> tuple[bool, list[int]]:
             dims = []
@@ -1034,10 +1033,9 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
                                 return (False, [])
                             derivative = diff(r[0], symbol(itervar))
                             # Index function must be injective
-                            if not any(
-                                symbolic.ask(symbolic.Relation(symbolic.RelationKind.LT, lhs, rhs), facts)
-                                is symbolic.Truth.TRUE
-                                for lhs, rhs in ((0, derivative), (derivative, 0))
+                            if not (
+                                symbolic.provably_positive(derivative, facts)
+                                or symbolic.provably_negative(derivative, facts)
                             ):
                                 return (False, [])
                         dims.append(i)
@@ -1176,6 +1174,8 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             graph.add_edge(body, oe.dst, oe.data)
         graph.remove_node(self.loop)
 
+        if itervar in nsdfg.sdfg.symbols:
+            nsdfg.sdfg.remove_symbol(itervar)
         if itervar in sdfg.symbols:
             sdfg.remove_symbol(itervar)
         # The replicated loop binds its iterator inside the nest now, which therefore neither declares nor maps it
@@ -1183,15 +1183,15 @@ class MoveLoopIntoMap(transformation.MultiStateTransformation):
             nsdfg.sdfg.remove_symbol(itervar)
         nsdfg.symbol_mapping.pop(itervar, None)
 
-        # Add missing data/symbols. The iterator of a loop around the nest is no SDFG symbol, but it is defined here.
-        defined = body.symbols_defined_at(map_entry)
+        # Add missing data/symbols, among them the iterators of the loops around this one
+        visible = body.symbols_defined_at_state()
         for s in nsdfg.sdfg.free_symbols:
             if s in nsdfg.symbol_mapping:
                 continue
-            if s in defined and s not in sdfg.arrays:
+            if s in visible:
                 nsdfg.symbol_mapping[s] = s
                 if s not in nsdfg.sdfg.symbols:
-                    nsdfg.sdfg.add_symbol(s, defined[s])
+                    nsdfg.sdfg.add_symbol(s, visible[s])
             elif s in sdfg.arrays:
                 desc = sdfg.arrays[s]
                 access = body.add_access(s)

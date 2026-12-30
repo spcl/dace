@@ -1,11 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``InterchangeLoopsIntoLaneMaps(target="gpu")``: a loop over kernels whose points carry nothing to each other runs
 inside one kernel over every axis the kernels share."""
 
 import numpy as np
 
 import dace
-from dace import dtypes, nodes, symbolic
+from dace import dtypes, nodes
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.cpu_specialization.interchange_loops_into_lane_maps import (
@@ -172,7 +173,7 @@ def test_small_plane_keeps_the_loop_outside():
     the device instead, so the loop stays outside."""
     sdfg = column_sweep.to_sdfg(simplify=True)
     for name in ("NJ", "NK"):
-        sdfg.set_symbol_scale(name, symbolic.Scale.SMALL)
+        sdfg.add_premise(name, dace.PremiseKind.SMALL)
     assert InterchangeLoopsIntoLaneMaps(target="gpu").apply_pass(sdfg, {}) is None
 
 

@@ -505,7 +505,7 @@ def test_both_versions_of_a_seeded_sum_match_numpy(terms: int):
 
 def small_block_reduction() -> dace.SDFG:
     sdfg = any_over_blocks.to_sdfg(simplify=True)
-    sdfg.set_symbol_scale("NB", dace.symbolic.Scale.SMALL)
+    sdfg.add_premise("NB", dace.PremiseKind.SMALL)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, "gpu")
@@ -618,7 +618,7 @@ def test_a_small_block_axis_is_not_strided_across_the_lanes():
     """The offload keeps a SMALL ``nblks`` axis out of the grid as a sequential map inside the kernel. Striding it
     across 256 lanes would make every grid point a block of which only ``nblks`` lanes work."""
     sdfg = blocked_columns.to_sdfg(simplify=True)
-    sdfg.set_symbol_scale("NB", dace.symbolic.Scale.SMALL)
+    sdfg.add_premise("NB", dace.PremiseKind.SMALL)
     canonicalize(sdfg, target="gpu")
     offload_to_gpu(sdfg)
     finalize_for_target(sdfg, "gpu")

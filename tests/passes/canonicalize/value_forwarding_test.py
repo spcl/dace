@@ -17,6 +17,7 @@ from forward_copies_map_test import column_copy_sdfg, halo_sdfg
 from forward_copies_offset_test import shifted_copy_sdfg
 
 import dace
+from dace import graphlib as nx
 from dace import subsets
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.properties import CodeBlock
@@ -408,6 +409,34 @@ def test_a_copy_of_an_element_stored_from_a_scalar_reads_the_scalar_and_keeps_it
     assert np.allclose(a, np.minimum(b, 0.5)) and np.allclose(c, 2 * np.minimum(b, 0.5)) and np.allclose(d, 3.0)
 
 
+def test_a_fill_stays_ahead_of_a_later_write_that_only_a_forwarded_copy_put_behind_it():
+    """``a[:] = 0; b[:] = a[:]; a[0] = b[0] + 7``: the second write of ``a`` followed the fill through the copy alone,
+    which becomes a fill of ``b``."""
+    sdfg = dace.SDFG("fill_ahead_of_a_later_write")
+    for name in ("a", "b"):
+        sdfg.add_array(name, [4], dace.float64)
+    state = sdfg.add_state()
+    late = state.add_access("a")
+    seven = state.add_tasklet("seven", {"x"}, {"y"}, "y = x + 7.0")
+    state.add_edge(seven, "y", late, None, dace.Memlet("a[0]"))
+    fill = FillLibraryNode("zero", value=0)
+    state.add_node(fill)
+    filled, copied = state.add_access("a"), state.add_access("b")
+    state.add_edge(fill, FillLibraryNode.OUTPUT_CONNECTOR_NAME, filled, None, dace.Memlet("a[0:4]"))
+    read = state.add_edge(filled, None, copied, None, dace.Memlet("a[0:4] -> [0:4]"))
+    state.add_edge(copied, None, seven, "x", dace.Memlet("b[0]"))
+    sdfg.validate()
+
+    assert isinstance(vf.reaching_writes(sdfg)[read], Fill)
+    ForwardValues().apply_pass(sdfg, {})
+
+    sdfg.validate()
+    assert nx.has_path(state.nx, filled, seven)
+    a, b = np.ones(4), np.ones(4)
+    sdfg(a=a, b=b)
+    assert np.array_equal(a, [7.0, 0.0, 0.0, 0.0]) and np.array_equal(b, np.zeros(4))
+
+
 def test_a_forwarded_store_into_a_transient_a_later_state_reads_stays():
     """# Reproducer: CloudSC ingest values. ``for i: t[i] = min(b[i], 0.5); c[i] = 2 * t[i]``, then ``e[:] = t[:]``
     after the loop. Forwarding the read of ``t[i]`` left the transient with no reader in the body, and the cleanup
@@ -650,6 +679,7 @@ if __name__ == "__main__":
     test_a_copy_of_an_element_stored_from_a_scalar_reads_the_scalar_and_keeps_its_value()
     test_a_forwarded_store_into_a_transient_a_later_state_reads_stays()
     test_a_map_filling_a_forwarded_transient_keeps_its_write_whole()
+    test_a_fill_stays_ahead_of_a_later_write_that_only_a_forwarded_copy_put_behind_it()
     test_a_read_moves_to_the_source_node_its_copy_reads()
     test_forwarding_in_one_nest_keeps_a_same_named_transient_of_another()
     test_a_read_beside_a_write_of_the_source_in_one_map_is_not_forwarded()

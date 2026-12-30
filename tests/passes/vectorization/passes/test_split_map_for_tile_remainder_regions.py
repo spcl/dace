@@ -79,6 +79,8 @@ def _build_kernel(K, bounds, widths, kernel_label="k"):
     The map's body is a no-op tasklet so the split pass has something to peel.
     """
     sdfg = dace.SDFG(f"split_K{K}")
+    for name in sorted({str(s) for bound in bounds for s in dace.symbolic.pystr_to_symbolic(bound).free_symbols}):
+        sdfg.add_symbol(name, dace.int32)
     sdfg.add_array("A", bounds, dace.float64, transient=False)
     state = sdfg.add_state("s")
     a = state.add_access("A")

@@ -49,7 +49,6 @@ from dace.sdfg.state import (
 from dace.sdfg.tasklet_utils import integer_division
 from dace.symbolic_facts import DistinctGroup, FactKind
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph, state_fission
 from dace.transformation.interstate import move_loop_invariant_if_up
 from dace.transformation.interstate.condition_fusion import ConditionFusion
@@ -1331,11 +1330,12 @@ def bind_equality_guarded_axis(
         first, last = symbolic.symstr(low), symbolic.symstr(high)
         in_range.add_branch(CodeBlock(f"({first} <= {param}) and ({param} <= {last})"), region)
         # Guard reads axis bounds; thread their symbols into the nest.
+        visible = inner.parent.symbols_defined_at(nsdfg)
         for name, bound in symbolic.symlist([low, high]).items():
             if name not in nsdfg.symbol_mapping:
                 nsdfg.symbol_mapping[name] = bound
                 if name not in inner.symbols:
-                    inner.add_symbol(name, bound.dtype)
+                    inner.add_symbol(name, visible[name])
         head = inner.add_state(f"{param}_bind", is_start_block=True)
         inner.add_node(in_range)
         inner.add_edge(head, in_range, InterstateEdge(assignments={param: value}))
@@ -2502,7 +2502,6 @@ class GuardFactCache:
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class NormalizeGuards(ppl.Pass):
     """Apply conditionals-family guard rows to a fixpoint: fold, hoist, sink, merge, if-convert, bind axis."""
 
@@ -2513,6 +2512,12 @@ class NormalizeGuards(ppl.Pass):
         default=False,
         desc="Run only the sink rows, ending with a splice of maps-only guards (incl. merged arms) into their maps.",
     )
+    keep_unswitched = Property(
+        dtype=bool,
+        default=False,
+        desc="With ``final_distribute``: leave the guards around sole maps outside them, where row 2 puts them. For a "
+        "fixpoint in which row 2 runs next: a guard sunk there only comes back out.",
+    )
     rows = ListProperty(
         element_type=int,
         default=[1, 2, 3, 4, 5, 6],
@@ -2520,9 +2525,15 @@ class NormalizeGuards(ppl.Pass):
         "in a branch into a three-armed chain before row 5 merges it, innermost first, into one selecting map.",
     )
 
-    def __init__(self, final_distribute: bool = False, rows: tuple[int, ...] = (1, 2, 3, 4, 5, 6)) -> None:
+    def __init__(
+        self,
+        final_distribute: bool = False,
+        rows: tuple[int, ...] = (1, 2, 3, 4, 5, 6),
+        keep_unswitched: bool = False,
+    ) -> None:
         super().__init__()
         self.final_distribute = final_distribute
+        self.keep_unswitched = keep_unswitched
         self.rows = list(rows)
 
     def modifies(self) -> ppl.Modifies:
@@ -2563,7 +2574,7 @@ class NormalizeGuards(ppl.Pass):
     def sink_guards_to_maps(self, sdfg: SDFG, facts: GuardFactCache | None = None) -> int:
         """Row 3: sink maps-only guard arms into their maps, keeping row-2 canonical placement when active."""
         facts = facts or GuardFactCache(sdfg)
-        keep_unswitched = not self.final_distribute and 2 in self.rows
+        keep_unswitched = self.keep_unswitched or (not self.final_distribute and 2 in self.rows)
         total = 0
         while True:
             moved = move_guards_into_maps(sdfg, keep_unswitched)
@@ -2635,7 +2646,7 @@ class NormalizeGuards(ppl.Pass):
         if self.final_distribute:
             # Splice merged guards once after sinking consecutive map guards.
             total = self.sink_guards_to_maps(sdfg)
-            total += distribute_guards_into_maps(sdfg, any_chain=True)
+            total += distribute_guards_into_maps(sdfg, any_chain=True, keep_unswitched=self.keep_unswitched)
             return total or None
         total = 0
         facts = GuardFactCache(sdfg)

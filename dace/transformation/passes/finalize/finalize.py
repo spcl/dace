@@ -35,7 +35,6 @@ from dace.libraries.standard.nodes.symmetrize import Symmetrize
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, SDFGState
-from dace.sdfg.symbol_repo import bound_names
 from dace.sdfg.utils import get_last_view_node
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
@@ -84,7 +83,6 @@ from dace.transformation.passes.cpu_specialization.pipeline import cpu_specializ
 from dace.transformation.passes.cpu_specialization.recompute_elementwise_reads import RecomputeElementwiseReads
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import StripMineInterchange
 from dace.transformation.passes.decide_index_widths import DecideIndexWidths
-from dace.transformation.passes.equalize_symbol_dtypes import equalized
 from dace.transformation.passes.finalize.beta_fold import BetaFold
 from dace.transformation.passes.finalize.hoist_loop_range_calls import HoistLoopRangeCalls
 from dace.transformation.passes.finalize.skew_loop_into_diagonal_map import SkewLoopIntoDiagonalMap
@@ -589,7 +587,7 @@ def one_buffer_serves(state: SDFGState, node: nodes.AccessNode) -> bool:
     while entry is not None:
         if not isinstance(entry, nodes.MapEntry) or entry.map.schedule != dtypes.ScheduleType.Sequential:
             return False
-        if sizes & bound_names(entry):
+        if sizes & entry.bound_names():
             return False
         entry = state.entry_node(entry)
     return True
@@ -1001,10 +999,9 @@ def finalize_for_target(
     device = TARGET_DEVICE[target]
     token = CANONICAL_TENSOR_LIBRARY.set(True)
     try:
-        with equalized(sdfg):
-            if specialize and device == dtypes.DeviceType.CPU:
-                unroll_short_loops(sdfg)  # the GPU path ran it before its offload
-            finalize_stages(sdfg, device, specialize, gpu)
+        if specialize and device == dtypes.DeviceType.CPU:
+            unroll_short_loops(sdfg)  # the GPU path ran it before its offload
+        finalize_stages(sdfg, device, specialize, gpu)
         if device == dtypes.DeviceType.GPU:
             refuse_host_data_the_device_writes(sdfg)  # The passes after the offload move writes
     finally:

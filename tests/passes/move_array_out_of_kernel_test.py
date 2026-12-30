@@ -542,6 +542,7 @@ def kernel_with_scratch_below_a_nested_sdfg(storage=GLOBAL) -> dace.SDFG:
     )
 
     body = dace.SDFG("body")
+    body.add_symbol("i", dace.int64)
     body.add_array("a", [NX, NZ], dace.float64, storage=GLOBAL)
     body.add_array("out", [NX, NZ], dace.float64, storage=GLOBAL)
     body.add_array("tmp", [NZ], dace.float64, transient=True, storage=storage)
@@ -602,6 +603,26 @@ def test_a_renamed_lift_gives_a_descendant_the_lifted_descriptor():
         if nested.name in ("producer", "consumer"):
             assert tuple(map(str, nested.arrays["tmp"].shape)) == ("NX", "NZ"), nested.arrays["tmp"].shape
     sdfg.validate()
+
+
+def kernel_with_a_unit_dimension_scratch(storage=GLOBAL) -> dace.SDFG:
+    """``out[i, :] = 2 * a[i, :]`` through ``tmp[1, NZ]``, copied out by a plain edge that code generation lowers to a
+    copy nest seeing ``tmp[0, 0:NZ]`` as ``[NZ]``."""
+    sdfg = dace.SDFG(f"unit_dimension_scratch_{storage.name}")
+    sdfg.add_array("a", [NX, NZ], dace.float64, storage=GLOBAL)
+    sdfg.add_array("out", [NX, NZ], dace.float64, storage=GLOBAL)
+    sdfg.add_array("tmp", [1, NZ], dace.float64, transient=True, storage=storage)
+    state = sdfg.add_state("grid", is_start_block=True)
+    entry, exit_node = state.add_map("kernel", dict(i="0:NX"), schedule=GPU_DEVICE)
+    entry.map.gpu_block_size = [32, 1, 1]
+    fill_entry, fill_exit = state.add_map("fill", dict(k="0:NZ"), schedule=SEQUENTIAL)
+    fill = state.add_tasklet("fill", {"__in"}, {"__out"}, "__out = __in * 2.0")
+    tmp = state.add_access("tmp")
+    state.add_memlet_path(state.add_read("a"), entry, fill_entry, fill, dst_conn="__in", memlet=dace.Memlet("a[i, k]"))
+    state.add_memlet_path(fill, fill_exit, tmp, src_conn="__out", memlet=dace.Memlet("tmp[0, k]"))
+    state.add_memlet_path(tmp, exit_node, state.add_write("out"), memlet=dace.Memlet("tmp[0, 0:NZ] -> [i, 0:NZ]"))
+    sdfg.validate()
+    return sdfg
 
 
 def wrap_kernel_around_a_body_it_never_reaches() -> dace.SDFG:
@@ -676,6 +697,7 @@ def test_a_nest_below_a_body_that_never_named_the_kernel_parameter_is_indexed_by
 def kernel_over_k_beside_a_nested_k_loop() -> dace.SDFG:
     """Kernel ``k`` lifts a symbolic scratch; a second kernel's nest owns a ``k`` loop of its own."""
     scratch_body = dace.SDFG("scratch_body")
+    scratch_body.add_symbol("k", dace.int64)
     scratch_body.add_array("a", [NX, NZ], dace.float64, storage=GLOBAL)
     scratch_body.add_array("mid", [NX, NZ], dace.float64, storage=GLOBAL)
     scratch_body.add_array("tmp", [NX], dace.float64, transient=True, storage=GLOBAL)
@@ -686,6 +708,7 @@ def kernel_over_k_beside_a_nested_k_loop() -> dace.SDFG:
     )
 
     sweep = dace.SDFG("sweep")
+    sweep.add_symbol("i", dace.int64)
     sweep.add_array("mid", [NX, NZ], dace.float64, storage=GLOBAL)
     sweep.add_array("out", [NX, NZ], dace.float64, storage=GLOBAL)
     loop = LoopRegion(
@@ -742,6 +765,7 @@ def test_lift_does_not_bind_a_name_the_nest_assigns_itself():
 def kernel_with_interstate_buffer_read() -> dace.SDFG:
     """``out[i] = a[i, order[0]]``: an interstate edge reads one element of a kernel-local buffer."""
     inner = dace.SDFG("pick_body")
+    inner.add_symbol("i", dace.int64)
     inner.add_array("a", [NX, NZ], dace.float64, storage=GLOBAL)
     inner.add_array("out", [NX], dace.float64, storage=GLOBAL)
     inner.add_array("order", [NZ], dace.int64, transient=True, storage=GLOBAL)
@@ -1849,6 +1873,7 @@ def test_a_view_of_a_scratch_sized_by_a_count_runs_on_the_device(layout):
 def test_a_slice_a_tasklet_walks_by_pointer_stays_consecutive():
     """A C++ tasklet below a nest spells the strides it walks ``buf`` by, so the lift keeps them."""
     inner = dace.SDFG("walker")
+    inner.add_symbol("i", dace.int64)
     inner.add_array("b", [NZ], dace.float64, storage=GLOBAL)
     inner.add_array("o", [NX], dace.float64, storage=GLOBAL)
     walk = inner.add_state("walk", is_start_block=True)
@@ -2025,7 +2050,7 @@ def test_a_copy_out_of_a_lifted_array_naming_only_its_output_reads_its_own_slice
 
 
 def test_slope_sign_of_a_max_min_and_sum_takes_the_sign_their_terms_share() -> None:
-    facts = symbolic.Facts([], frozenset(), frozenset(), frozenset(), frozenset())
+    facts = symbolic.Facts.none()
     assert slope_sign(sympy.Max(0, N + 1), N, facts) == 1
     assert slope_sign(sympy.Min(0, -N), N, facts) == -1
     assert slope_sign(N - B_I, N, facts) == 1

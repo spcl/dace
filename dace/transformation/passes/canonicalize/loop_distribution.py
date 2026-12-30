@@ -32,7 +32,7 @@ from dace.sdfg.state import (
     SDFGState,
 )
 from dace.sdfg.utils import ValueEdge, data_out_edges, value_edges
-from dace.transformation import helpers, transformation
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import InlineMultistateSDFG
 from dace.transformation.interstate.trivial_loop_elimination import TrivialLoopElimination
@@ -236,7 +236,6 @@ def split_last_values(sdfg: SDFG) -> int:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DistributeLoops(ppl.Pass):
     """Distribute loops and split statements over the shared dependence analysis."""
 

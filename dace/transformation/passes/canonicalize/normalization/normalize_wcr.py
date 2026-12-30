@@ -18,7 +18,6 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, is_read
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import wcr_operator
 from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
@@ -170,7 +169,6 @@ def resolve_nested_output_wcr(sdfg: SDFG) -> None:
             )
 
 
-@transformation.explicit_cf_compatible
 class NormalizeWCR(ppl.Pass):
     """Normalize WCR into the codegen-supported shapes."""
 
@@ -636,7 +634,12 @@ class NormalizeWCR(ppl.Pass):
             # one-element edge (CloudSC's ``tendency_loc_t[jk, jl]`` under a jm map) would overflow the target.
             if symbolic.equal(priv_desc.total_size, e.data.subset.num_elements()) is not True:
                 continue
-            if isinstance(src, nodes.NestedSDFG) and self.folds_into_multi_element_connector(src, src_conn, priv_desc):
+            # A lost resolution's private is whole and starts at the identity, so a body may fold into it
+            if (
+                lost is None
+                and isinstance(src, nodes.NestedSDFG)
+                and self.folds_into_multi_element_connector(src, src_conn, priv_desc)
+            ):
                 continue
             # A partial sized by a symbol this SDFG does not define (a triangular ``i + 1`` extent) would leak it.
             if {str(sym) for sym in priv_desc.free_symbols} - set(sdfg.symbols.keys()):

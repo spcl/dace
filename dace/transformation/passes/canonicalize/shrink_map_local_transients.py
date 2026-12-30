@@ -16,7 +16,6 @@ from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import is_read, is_written
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.redundant_array import same_extent
 from dace.transformation.passes import privatize_transients
 from dace.transformation.passes.analysis.loop_analysis import assigned_symbols, control_reads, enclosing_loops
@@ -530,7 +529,6 @@ def shrinks_the_buffer(desc: data.Array, size: tuple[Any, ...]) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ShrinkMapLocalTransients(ppl.Pass):
     """Resize a map-body-local transient to the single box its accesses name."""
 

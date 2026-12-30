@@ -31,30 +31,22 @@ def connector_parent_sdfg():
 def connector_counts(sdfg, state, node):
     from unittest.mock import patch
 
-    from dace.sdfg import symbol_repo
     from dace.sdfg.state import SDFGState
 
     orig_defined = SDFGState.symbols_defined_at
-    orig_scope = symbol_repo.scope_bound_names
     defined_calls: list = []
-    scope_calls: list = []
 
     def counting_defined(self, node_arg, *args, **kwargs):
         if self is state and node_arg is node:
             defined_calls.append(1)
         return orig_defined(self, node_arg, *args, **kwargs)
 
-    def counting_scope(sdfg_arg):
-        scope_calls.append(1)
-        return orig_scope(sdfg_arg)
-
     nested_holder: dict = {}
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         with patch.object(SDFGState, "symbols_defined_at", counting_defined):
-            with patch.object(symbol_repo, "scope_bound_names", counting_scope):
-                nested_holder["nsdfg"] = blas_helpers.connector_sdfg(node, state, sdfg)
-    return nested_holder["nsdfg"], len(defined_calls), len(scope_calls)
+            nested_holder["nsdfg"] = blas_helpers.connector_sdfg(node, state, sdfg)
+    return nested_holder["nsdfg"], len(defined_calls)
 
 
 def test_connector_declares_only_used_parent_symbols_with_assumptions():
@@ -65,8 +57,7 @@ def test_connector_declares_only_used_parent_symbols_with_assumptions():
     assert sorted(nested.symbols) == ["M", "N"]
     assert nested.symbols["M"] == dace.int64
     assert nested.symbols["N"] == dace.int64
-    assert dace.symbolic.Predicate.POSITIVE in nested.symbol_repo.params.predicates.get("M", frozenset())
-    assert not nested.symbol_repo.params.predicates.get("N", frozenset())
+    assert not nested.symbol_repo.predicates.get("N", frozenset())
     desc, shape, strides = blas_helpers.operand(node, state, sdfg, "_A")
     assert list(nested.arrays["_A"].shape) == list(shape)
     assert list(nested.arrays["_A"].strides) == list(strides)
@@ -74,9 +65,8 @@ def test_connector_declares_only_used_parent_symbols_with_assumptions():
 
 def test_connector_common_path_walks_nothing():
     sdfg, state, node = connector_parent_sdfg()
-    _, defined_calls, scope_calls = connector_counts(sdfg, state, node)
+    _, defined_calls = connector_counts(sdfg, state, node)
     assert defined_calls == 0
-    assert scope_calls == 0
 
 
 def test_connector_scoped_shape_uses_scope_dtype_without_leaks():
@@ -91,12 +81,11 @@ def test_connector_scoped_shape_uses_scope_dtype_without_leaks():
     state.add_memlet_path(state.add_read("A"), me, node, dst_conn="_A", memlet=dace.Memlet("A[0:N, 0:K]"))
     state.add_memlet_path(state.add_read("A"), me, node, dst_conn="_x", memlet=dace.Memlet("A[0:K, 0]"))
     state.add_memlet_path(node, mx, state.add_write("B"), src_conn="_y", memlet=dace.Memlet("B[0:N]"))
-    nested, defined_calls, scope_calls = connector_counts(sdfg, state, node)
-    assert scope_calls == 1
+    nested, defined_calls = connector_counts(sdfg, state, node)
     assert defined_calls == 1
     assert nested.symbols["K"] == dace.int64
     assert nested.symbols["N"] == dace.int64
-    assert not nested.symbol_repo.params.predicates.get("K", frozenset())
+    assert not nested.symbol_repo.predicates.get("K", frozenset())
     assert "K" not in sdfg.symbols
 
 
@@ -114,8 +103,7 @@ def test_connector_declares_interstate_symbol_from_defined_once():
     comp.add_edge(comp.add_read("A"), None, node, "_A", dace.Memlet("A[0:K, 0:K]"))
     comp.add_edge(comp.add_read("x"), None, node, "_x", dace.Memlet("x[0:K]"))
     comp.add_edge(node, "_y", comp.add_write("y"), None, dace.Memlet("y[0:K]"))
-    nested, defined_calls, scope_calls = connector_counts(sdfg, comp, node)
-    assert scope_calls == 1
+    nested, defined_calls = connector_counts(sdfg, comp, node)
     assert defined_calls == 1
     assert "K" in nested.symbols
     assert "N" in nested.symbols

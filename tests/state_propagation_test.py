@@ -1,6 +1,7 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
-import pytest
+import sympy
 
 import dace
 from dace.dtypes import Language
@@ -19,8 +20,7 @@ def state_check_executions(state, expected, expected_dynamic=False):
         raise RuntimeError("Expected static executions, got dynamic")
 
 
-@pytest.mark.parametrize("with_regions", [False, True])
-def test_conditional_fake_merge(with_regions):
+def test_conditional_fake_merge():
     sdfg = dace.SDFG("fake_merge")
 
     state_init = sdfg.add_state("init")
@@ -54,8 +54,7 @@ def test_conditional_fake_merge(with_regions):
         state_c, state_e, InterstateEdge(condition=CodeProperty.from_string("not (j < 10)", language=Language.Python))
     )
 
-    if with_regions:
-        ControlFlowRaising().apply_pass(sdfg, {})
+    ControlFlowRaising().apply_pass(sdfg, {})
 
     propagate_states(sdfg)
 
@@ -63,8 +62,7 @@ def test_conditional_fake_merge(with_regions):
     state_check_executions(state_e, 1, True)
 
 
-@pytest.mark.parametrize("with_regions", [False, True])
-def test_conditional_full_merge(with_regions):
+def test_conditional_full_merge():
     sdfg = dace.SDFG("conditional_full_merge")
 
     sdfg.add_scalar("a", dace.int32)
@@ -89,8 +87,7 @@ def test_conditional_full_merge(with_regions):
     sdfg.add_edge(r_branch, if_merge_2, dace.InterstateEdge())
     sdfg.add_edge(if_merge_2, if_merge_1, dace.InterstateEdge())
 
-    if with_regions:
-        ControlFlowRaising().apply_pass(sdfg, {})
+    ControlFlowRaising().apply_pass(sdfg, {})
 
     propagate_states(sdfg)
 
@@ -113,8 +110,7 @@ def test_conditional_full_merge(with_regions):
     state_check_executions(if_merge_1, 1)
 
 
-@pytest.mark.parametrize("with_regions", [False, True])
-def test_while_inside_for(with_regions):
+def test_while_inside_for():
     sdfg = dace.SDFG("while_inside_for")
 
     sdfg.add_symbol("i", dace.int32)
@@ -138,8 +134,7 @@ def test_while_inside_for(with_regions):
     sdfg.add_edge(guard_2, loop_2, dace.InterstateEdge(condition=CodeBlock("j < 20")))
     sdfg.add_edge(loop_2, guard_2, dace.InterstateEdge())
 
-    if with_regions:
-        ControlFlowRaising().apply_pass(sdfg, {})
+    ControlFlowRaising().apply_pass(sdfg, {})
 
     propagate_states(sdfg)
 
@@ -147,10 +142,7 @@ def test_while_inside_for(with_regions):
     state_check_executions(init_state, 1)
 
     # Check the for loop guard, `i in range(20)`.
-    if with_regions:
-        state_check_executions(guard_1, 20)
-    else:
-        state_check_executions(guard_1, 21)
+    state_check_executions(guard_1, 20)
     # Check loop-end branch.
     state_check_executions(end_1, 1)
     # Check inside the loop.
@@ -164,8 +156,7 @@ def test_while_inside_for(with_regions):
     state_check_executions(loop_2, 0, expected_dynamic=True)
 
 
-@pytest.mark.parametrize("with_regions", [False, True])
-def test_for_with_nested_full_merge_branch(with_regions):
+def test_for_with_nested_full_merge_branch():
     sdfg = dace.SDFG("for_full_merge")
 
     sdfg.add_symbol("i", dace.int32)
@@ -200,8 +191,7 @@ def test_for_with_nested_full_merge_branch(with_regions):
     sdfg.add_edge(r_branch, if_merge, dace.InterstateEdge())
     sdfg.add_edge(if_merge, guard_1, dace.InterstateEdge(assignments={"i": "i + 1"}))
 
-    if with_regions:
-        ControlFlowRaising().apply_pass(sdfg, {})
+    ControlFlowRaising().apply_pass(sdfg, {})
 
     propagate_states(sdfg)
 
@@ -209,10 +199,7 @@ def test_for_with_nested_full_merge_branch(with_regions):
     state_check_executions(init_state, 1)
 
     # For loop, check loop guard, `for i in range(20)`.
-    if with_regions:
-        state_check_executions(guard_1, 20)
-    else:
-        state_check_executions(guard_1, 21)
+    state_check_executions(guard_1, 20)
     # Check loop-end branch.
     state_check_executions(end_1, 1)
     # Check inside the loop.
@@ -225,8 +212,7 @@ def test_for_with_nested_full_merge_branch(with_regions):
     state_check_executions(if_merge, 20)
 
 
-@pytest.mark.parametrize("with_regions", [False, True])
-def test_for_inside_branch(with_regions):
+def test_for_inside_branch():
     sdfg = dace.SDFG("for_in_branch")
 
     state_init = sdfg.add_state("init")
@@ -277,22 +263,17 @@ def test_for_inside_branch(with_regions):
         ),
     )
 
-    if with_regions:
-        ControlFlowRaising().apply_pass(sdfg, {})
+    ControlFlowRaising().apply_pass(sdfg, {})
 
     propagate_states(sdfg)
 
     state_check_executions(branch_guard, 1, False)
-    if with_regions:
-        state_check_executions(loop_guard, 10, True)
-    else:
-        state_check_executions(loop_guard, 11, True)
+    state_check_executions(loop_guard, 10, True)
     state_check_executions(loop_state, 10, True)
     state_check_executions(branch_merge, 1, False)
 
 
-@pytest.mark.parametrize("with_regions", [False, True])
-def test_full_merge_inside_loop(with_regions):
+def test_full_merge_inside_loop():
     sdfg = dace.SDFG("full_merge_inside_loop")
 
     state_init = sdfg.add_state("init")
@@ -350,23 +331,18 @@ def test_full_merge_inside_loop(with_regions):
         ),
     )
 
-    if with_regions:
-        ControlFlowRaising().apply_pass(sdfg, {})
+    ControlFlowRaising().apply_pass(sdfg, {})
 
     propagate_states(sdfg)
 
-    if with_regions:
-        state_check_executions(loop_guard, 10, False)
-    else:
-        state_check_executions(loop_guard, 11, False)
+    state_check_executions(loop_guard, 10, False)
     state_check_executions(branch_guard, 10, False)
     state_check_executions(branch_state, 10, True)
     state_check_executions(branch_merge, 10, False)
     state_check_executions(loop_end, 1, False)
 
 
-@pytest.mark.parametrize("with_regions", [False, True])
-def test_while_with_nested_full_merge_branch(with_regions):
+def test_while_with_nested_full_merge_branch():
     sdfg = dace.SDFG("while_full_merge")
 
     sdfg.add_scalar("a", dace.int32)
@@ -400,8 +376,7 @@ def test_while_with_nested_full_merge_branch(with_regions):
     sdfg.add_edge(r_branch, if_merge, dace.InterstateEdge())
     sdfg.add_edge(if_merge, guard_1, dace.InterstateEdge())
 
-    if with_regions:
-        ControlFlowRaising().apply_pass(sdfg, {})
+    ControlFlowRaising().apply_pass(sdfg, {})
 
     propagate_states(sdfg)
 
@@ -422,8 +397,7 @@ def test_while_with_nested_full_merge_branch(with_regions):
     state_check_executions(if_merge, 0, expected_dynamic=True)
 
 
-@pytest.mark.parametrize("with_regions", [False, True])
-def test_3_fold_nested_loop_with_symbolic_bounds(with_regions):
+def test_3_fold_nested_loop_with_symbolic_bounds():
     N = dace.symbol("N")
     M = dace.symbol("M")
     K = dace.symbol("K")
@@ -460,8 +434,7 @@ def test_3_fold_nested_loop_with_symbolic_bounds(with_regions):
     sdfg.add_edge(guard_3, loop_3, dace.InterstateEdge(condition=CodeBlock("k < K")))
     sdfg.add_edge(loop_3, guard_3, dace.InterstateEdge(assignments={"k": "k + 1"}))
 
-    if with_regions:
-        ControlFlowRaising().apply_pass(sdfg, {})
+    ControlFlowRaising().apply_pass(sdfg, {})
 
     propagate_states(sdfg)
 
@@ -469,38 +442,28 @@ def test_3_fold_nested_loop_with_symbolic_bounds(with_regions):
     state_check_executions(init_state, 1)
 
     # 1st level loop, check loop guard, `for i in range(N)`.
-    if with_regions:
-        state_check_executions(guard_1, N)
-    else:
-        state_check_executions(guard_1, N + 1)
+    state_check_executions(guard_1, N)
     # Check loop-end branch.
     state_check_executions(end_1, 1)
     # Check inside the loop.
     state_check_executions(loop_1, N)
 
     # 2nd level nested loop, check loog guard, `for j in range(M)`.
-    if with_regions:
-        state_check_executions(guard_2, M * N)
-    else:
-        state_check_executions(guard_2, M * N + N)
+    state_check_executions(guard_2, M * N)
     # Check loop-end branch.
     state_check_executions(end_2, N)
     # Check inside the loop.
     state_check_executions(loop_2, M * N)
 
     # 3rd level nested loop, check loop guard, `for k in range(K)`.
-    if with_regions:
-        state_check_executions(guard_3, M * N * K)
-    else:
-        state_check_executions(guard_3, M * N * K + M * N)
+    state_check_executions(guard_3, M * N * K)
     # Check loop-end branch.
     state_check_executions(end_3, M * N)
     # Check inside the loop.
     state_check_executions(loop_3, M * N * K)
 
 
-@pytest.mark.parametrize("with_regions", [False, True])
-def test_3_fold_nested_loop(with_regions):
+def test_3_fold_nested_loop():
     sdfg = dace.SDFG("nest_3")
 
     sdfg.add_symbol("i", dace.int32)
@@ -533,8 +496,7 @@ def test_3_fold_nested_loop(with_regions):
     sdfg.add_edge(guard_3, loop_3, dace.InterstateEdge(condition=CodeBlock("k < j")))
     sdfg.add_edge(loop_3, guard_3, dace.InterstateEdge(assignments={"k": "k + 1"}))
 
-    if with_regions:
-        ControlFlowRaising().apply_pass(sdfg, {})
+    ControlFlowRaising().apply_pass(sdfg, {})
 
     propagate_states(sdfg)
 
@@ -542,53 +504,57 @@ def test_3_fold_nested_loop(with_regions):
     state_check_executions(init_state, 1)
 
     # 1st level loop, check loop guard, `for i in range(20)`.
-    if with_regions:
-        state_check_executions(guard_1, 20)
-    else:
-        # When using a state-machine-style loop, the guard is executed N+1 times for N loop iterations.
-        state_check_executions(guard_1, 21)
+    state_check_executions(guard_1, 20)
     # Check loop-end branch.
     state_check_executions(end_1, 1)
     # Check inside the loop.
     state_check_executions(loop_1, 20)
 
     # 2nd level nested loop, check loog guard, `for j in range(i, 20)`.
-    if with_regions:
-        state_check_executions(guard_2, 210)
-    else:
-        state_check_executions(guard_2, 230)
+    state_check_executions(guard_2, 210)
     # Check loop-end branch.
     state_check_executions(end_2, 20)
     # Check inside the loop.
     state_check_executions(loop_2, 210)
 
     # 3rd level nested loop, check loop guard, `for k in range(i, j)`.
-    if with_regions:
-        state_check_executions(guard_3, 1330)
-    else:
-        state_check_executions(guard_3, 1540)
+    state_check_executions(guard_3, 1330)
     # Check loop-end branch.
     state_check_executions(end_3, 210)
     # Check inside the loop.
     state_check_executions(loop_3, 1330)
 
 
+# Reproducer (never remove): SymPy searched without end for the execution count of a tiled nest (four_lvl stencil)
+def test_a_tiled_nest_with_a_branch_keeps_its_count_as_a_sum():
+    n = dace.symbol("N", dtype=dace.int64)
+
+    @dace.program
+    def tiled(a: dace.float64[n, n]):
+        W1, W2 = 6, 4
+        for i1 in range(0, n, W1):
+            for j1 in range(0, n, W1):
+                for i2 in range(i1, min(i1 + W1, n), W2):
+                    for j2 in range(j1, min(j1 + W1, n), W2):
+                        for i in range(i2, min(i2 + W2, i1 + W1, n)):
+                            for j in range(j2, min(j2 + W2, j1 + W1, n)):
+                                if a[i, j] > 0:
+                                    a[i, j] = 1
+                                else:
+                                    a[i, j] = 2
+
+    sdfg = tiled.to_sdfg(simplify=False)
+    assert any(state.executions.has(sympy.Sum) for state in sdfg.states())
+
+
 if __name__ == "__main__":
-    test_3_fold_nested_loop(False)
-    test_3_fold_nested_loop_with_symbolic_bounds(False)
-    test_while_with_nested_full_merge_branch(False)
-    test_for_with_nested_full_merge_branch(False)
-    test_for_inside_branch(False)
-    test_while_inside_for(False)
-    test_conditional_full_merge(False)
-    test_conditional_fake_merge(False)
-    test_full_merge_inside_loop(False)
-    test_3_fold_nested_loop(True)
-    test_3_fold_nested_loop_with_symbolic_bounds(True)
-    test_while_with_nested_full_merge_branch(True)
-    test_for_with_nested_full_merge_branch(True)
-    test_for_inside_branch(True)
-    test_while_inside_for(True)
-    test_conditional_full_merge(True)
-    test_conditional_fake_merge(True)
-    test_full_merge_inside_loop(True)
+    test_a_tiled_nest_with_a_branch_keeps_its_count_as_a_sum()
+    test_3_fold_nested_loop()
+    test_3_fold_nested_loop_with_symbolic_bounds()
+    test_while_with_nested_full_merge_branch()
+    test_for_with_nested_full_merge_branch()
+    test_for_inside_branch()
+    test_while_inside_for()
+    test_conditional_full_merge()
+    test_conditional_fake_merge()
+    test_full_merge_inside_loop()

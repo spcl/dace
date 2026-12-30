@@ -446,7 +446,7 @@ def test_a_stencil_width_map_in_a_sequential_loop_goes_sequential(order_is_small
     sdfg = row_count_sdfg(f"stencil_width_{order_is_small}", "indptr[it + 1] - indptr[it]", assign_in_loop=True)
     sdfg.add_symbol("order", dace.int64)
     if order_is_small:
-        sdfg.set_symbol_scale("order", dace.symbolic.Scale.SMALL)
+        sdfg.add_premise("order", dace.PremiseKind.SMALL)
     entry = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
     entry.map.range = dace.subsets.Range.from_string("0:order + 2 - cnt")
     DecideCpuParallelAxes().apply_pass(sdfg, {})

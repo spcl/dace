@@ -19,12 +19,11 @@ from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.propagation import propagate_memlets_sdfg, propagate_memlets_state, propagate_subset
-from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import py_floor, pystr_to_symbolic
 from dace.transformation import helpers, transformation
 
 
-@transformation.explicit_cf_compatible
 class MapFission(transformation.SingleStateTransformation):
     """Implements the MapFission transformation.
     Map fission refers to subsuming a map scope into its internal subgraph,
@@ -937,12 +936,8 @@ class MapFission(transformation.SingleStateTransformation):
                     nsdfg_node.sdfg.remove_symbol(str(name))
 
         for state, subgraph in subgraphs:
-            # Facts where edges are propagated: around the map, or inside the nested SDFG
-            facts = (
-                SymbolResolver().facts_at(graph, map_entry)
-                if self.expr_index == 0
-                else SymbolResolver().facts_at(state)
-            )
+            # Facts where edges are propagated: inside the map, or inside the nested SDFG
+            facts = graph.facts_at(map_exit) if self.expr_index == 0 else state.facts_at()
             components = MapFission._components(subgraph)
             # A border container may also feed a component, so it need not be a source or sink of the subgraph
             top_access = [n for n in subgraph.scope_children()[None] if isinstance(n, nodes.AccessNode)]

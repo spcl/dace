@@ -33,7 +33,7 @@ import sympy
 from dace import cpf_lowering, dtypes
 from dace import symbolic as symbolic_module
 from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
-from dace.symbolic import TypedConstant, serialization_symbol_dtypes, symbol, symstr
+from dace.symbolic import TypedConstant, printing_symbol_types, symbol, symstr
 
 #: The recorded corpus, next to this file.
 CORPUS_PATH = pathlib.Path(__file__).parent / "data" / "symstr_corpus.jsonl"
@@ -85,7 +85,7 @@ def replay_record(record: dict[str, Any]) -> str:
     arrayexprs = record.get("arrayexprs")
     arrays = frozenset(arrayexprs) if arrayexprs else None
     dialect = cpf_lowering.Dialect[str(record["dialect"])]
-    with serialization_symbol_dtypes(dtype_authority(typenames)):
+    with printing_symbol_types(dtype_authority(typenames)):
         return symstr(
             expression,
             arrays,

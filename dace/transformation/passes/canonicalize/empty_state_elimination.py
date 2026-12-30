@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Splice out empty boundary ``SDFGState`` s left by map->loop lowering."""
 
 from typing import Any
@@ -6,7 +7,6 @@ from typing import Any
 from dace import SDFG
 from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.interstate.block_fusion import splice_empty_state
 
 
@@ -18,7 +18,6 @@ def elide_one(region: ControlFlowRegion) -> bool:
     )
 
 
-@transformation.explicit_cf_compatible
 class EmptyStateElimination(ppl.Pass):
     """Remove empty, trivially-connected boundary states (fixpoint)."""
 

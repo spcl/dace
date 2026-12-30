@@ -23,7 +23,6 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.utils import data_in_edges, is_parallel
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.transformation import explicit_cf_compatible
 
 #: Lifetimes a buffer may have to take part; Global and External ones belong to the program or the caller.
 REUSABLE_LIFETIMES = (
@@ -94,7 +93,6 @@ class StateOrder:
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class TransientReuse(ppl.Pass):
     """
     Lets transient arrays whose values are never live together share one buffer, the largest of the group, by renaming

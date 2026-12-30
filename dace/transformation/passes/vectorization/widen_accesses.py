@@ -25,7 +25,6 @@ from dace.sdfg.state import ConditionalBlock, SDFGState, is_read
 from dace.subsets import as_range
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import wcr_augassign_body
 from dace.transformation.passes.analysis import array_facts, scopes
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
@@ -328,7 +327,6 @@ class UnwidenableLaneBuffer(NotImplementedError):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class WidenAccesses(ppl.Pass):
     """Unified widening: non-transient boundary subsets + transient descriptors,
     lane-dep gated, symmetric between gather and scatter.
@@ -1042,7 +1040,6 @@ class WidenAccesses(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PruneUnreadLaneSymbols(ppl.Pass):
     """Drop the per-lane symbols :func:`emit_per_lane_symbol_fanout` seeds, and the symbols they fan out, where no lowering
     reads them.

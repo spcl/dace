@@ -9,12 +9,10 @@ from dace import SDFG, dtypes, properties, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class RemoveUnusedSymbols(ppl.Pass):
     """
     Prunes unused symbols from the SDFG symbol repository (``sdfg.symbols``) and interstate edges.
@@ -115,7 +113,7 @@ class RemoveUnusedSymbols(ppl.Pass):
             yield symbolic.symbols_in_code(code.as_string)
 
         # Keeps symbols named by the relations the program checks on entry
-        for relation in (*sdfg.symbol_repo.params.relations, *sdfg.symbol_repo.runtime_premises):
+        for relation in (*sdfg.symbol_repo.relations, *sdfg.symbol_repo.runtime_premises):
             yield symbolic.relation_names(relation)
 
         for block in sdfg.all_control_flow_blocks():

@@ -6,7 +6,7 @@ This module contains functions for ensuring SDFGs and nested SDFGs share the sam
 
 import ast
 import copy
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection
 
 from dace import data, dtypes, subsets, symbolic, utils
 from dace.frontend.python import astutils
@@ -18,7 +18,7 @@ from dace.sdfg.memlet_utils import MemletReplacer
 from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState, SymbolResolver
-from dace.sdfg.symbol_repo import declare_parent_symbols, interstate_bound_names, scope_bound_names
+from dace.sdfg.symbol_scopes import declare_parent_symbols, scope_bound_names
 from dace.transformation.helpers import unsqueeze_memlet, window_as_counted
 
 #: Restates what a node at an edge of a container addresses by the container's dims, when the container is restated:
@@ -202,7 +202,7 @@ def dealias_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
             for sym in new_syms:
                 if str(sym) not in sdfg.symbols:
                     symtype = defined_symbols.get(str(sym))
-                    sdfg.add_symbol(str(sym), symtype or symbolic.DEFAULT_SYMBOL_TYPE)
+                    sdfg.add_symbol(str(sym), symtype or dtypes.typeclass(int))
                     parent_node.symbol_mapping[str(sym)] = symbolic.pystr_to_symbolic(str(sym))
 
             if isinstance(parent_arr, data.ArrayView):
@@ -542,7 +542,7 @@ def rebase_descendants(sdfg: SDFG, name: str, old_desc: data.Data, new_desc: dat
                 for sym in replacement.free_symbols:
                     sym_name = str(sym)
                     if sym_name not in node.sdfg.symbols:
-                        sym_type = defined_here.get(sym_name) or symbolic.DEFAULT_SYMBOL_TYPE
+                        sym_type = defined_here.get(sym_name) or dtypes.typeclass(int)
                         node.sdfg.add_symbol(sym_name, sym_type)
                         if sym_name not in node.symbol_mapping:
                             node.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
@@ -784,7 +784,7 @@ def _restate_container(
                 # The nested SDFG has to know the parent's symbols, which are passed down unchanged
                 for sym in passed_symbols:
                     if sym not in node.sdfg.symbols:
-                        node.sdfg.add_symbol(sym, symbol_types.get(sym, symbolic.DEFAULT_SYMBOL_TYPE))
+                        node.sdfg.add_symbol(sym, symbol_types.get(sym, dtypes.int64))
                     if sym not in node.symbol_mapping:
                         node.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
                 replacement = copy.deepcopy(new_desc)
@@ -981,7 +981,7 @@ def rebase_connector(
         return False
     for sym in passed_symbols:
         if sym not in sdfg.symbols:
-            sdfg.add_symbol(sym, symbol_types.get(sym, symbolic.DEFAULT_SYMBOL_TYPE))
+            sdfg.add_symbol(sym, symbol_types.get(sym, dtypes.int64))
         if sym not in node.symbol_mapping:
             node.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
 
@@ -1213,7 +1213,7 @@ def widen_windowed_connectors(sdfg: SDFG, symbols: SymbolResolver | None = None)
         window = Memlet(data=connector, subset=copy.deepcopy(memlet.subset))
         for sym in passed_symbols:
             if sym not in sdfg.symbols:
-                sdfg.add_symbol(sym, symbol_types.get(sym, symbolic.DEFAULT_SYMBOL_TYPE))
+                sdfg.add_symbol(sym, symbol_types.get(sym, dtypes.int64))
             if sym not in parent_node.symbol_mapping:
                 parent_node.symbol_mapping[sym] = symbolic.pystr_to_symbolic(sym)
         _widen_container(sdfg, connector, old_desc, new_desc, window, symbol_types)
@@ -1222,26 +1222,6 @@ def widen_windowed_connectors(sdfg: SDFG, symbols: SymbolResolver | None = None)
         # The symbols and containers of this SDFG changed
         symbols.forget(sdfg)
     return widened
-
-
-def adopt_parent_predicates(sdfg: SDFG, names: Iterable[str]) -> None:
-    """Declares the parent's sign predicates of ``names``, which its node maps to themselves, for the nested ``sdfg``.
-
-    A parent declares a predicate of the value on entry, so a name that a scope or interstate edge of the parent
-    rebinds adopts nothing."""
-    declared = sdfg.parent_sdfg.symbol_repo.params.predicates
-    own = sdfg.symbol_repo.params.predicates
-    adopted = {
-        name: declared[name]
-        for name in names
-        if name in sdfg.symbols and declared.get(name, frozenset()) - own.get(name, frozenset())
-    }
-    if not adopted:
-        return  # The walks below visit the whole parent
-    rebound = scope_bound_names(sdfg.parent_sdfg) | interstate_bound_names(sdfg.parent_sdfg)
-    for name, predicates in adopted.items():
-        if name not in rebound:
-            sdfg.set_symbol_predicates(name, own.get(name, frozenset()) | predicates)
 
 
 def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> dict[str, str]:
@@ -1281,19 +1261,11 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     if remove_symbol_aliases(sdfg, folded):
         # Internal names that clashed were renamed, possibly along with entries of the mapping
         folded = foldable()
-    # The inner symbols become the parent's, with the type and the facts the parent declares
     if symbols is None:
         symbols = SymbolResolver()
     parent_types = symbols.defined_at(sdfg.parent, parent_node)
-    replacements = {}
-    for inner, outer in folded.items():
-        outer_expr = parent_node.symbol_mapping[inner]
-        if outer in parent_types and not isinstance(parent_types[outer], dtypes.callback):
-            replacements[outer] = symbolic.symbol(outer, parent_types[outer])
-        else:  # Callbacks (and symbols of unknown type) are passed along unchanged
-            replacements[outer] = outer_expr
-    typed = {inner: replacements[outer] for inner, outer in folded.items()}
-    symbolic.safe_replace(typed, lambda m: sdfg.replace_dict(m))
+    replacements = {outer: parent_node.symbol_mapping[inner] for inner, outer in folded.items()}
+    symbolic.safe_replace(folded, lambda m: sdfg.replace_dict(m))
 
     for inner in folded:
         del parent_node.symbol_mapping[inner]
@@ -1301,7 +1273,7 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
         parent_node.symbol_mapping[outer] = replacement
         if outer in parent_types and outer in sdfg.symbols:
             sdfg.set_symbol_type(outer, parent_types[outer])
-    adopt_parent_predicates(sdfg, replacements)
+    parent_node.declare_mapped_symbols(parent_types)
 
     # The nested SDFGs below are connected to containers whose descriptors were just restated
     integrate_nested_sdfgs_within(sdfg)
@@ -1514,6 +1486,7 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
         # this SDFG's own containers, symbols and constants, so a fallback name could still land
         # on a map parameter or on a name a descendant already uses.
         new_parent_name = utils.find_new_name(parent_name, taken_names)
+        # The parent data descriptor is written in the symbols of the parent
         declare_parent_symbols(sdfg, parent_sdfg, [parent_desc.shape, parent_desc.strides], parent_state, parent_node)
         adopted_symbols.update(str(sym) for sym in parent_desc.used_symbols(all_symbols=True))
         new_parent_name = sdfg.add_datadesc(new_parent_name, parent_desc, find_new_name=True)
@@ -1636,23 +1609,12 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     # Add remaining symbols to symbol mapping using the symbols defined at the node, which integration did not change.
     # Only the ones the nested SDFG reads: a mapping entry is a read, so mapping a symbol the parent assigns further
     # down would make it free in the parent.
-    needed = {str(s) for s in sdfg.free_symbols} | adopted_symbols
-    shadowed = scope_names
-    for sym_name, sym_type in symbol_types.items():
-        # Skips parent symbols shadowed by inner containers, constants, or loop and map scopes
-        if sym_name not in needed or sym_name in sdfg.arrays or sym_name in shadowed:
-            continue
-        # A constant the nested SDFG copied from the parent still names the symbol the adopted descriptor is written in
-        if sym_name in sdfg.constants_prop and sym_name not in adopted_symbols:
-            continue
-        if sym_name not in sdfg.symbols:
-            # Add the symbol to the SDFG and the parent node's symbol mapping
-            sdfg.add_symbol(sym_name, sym_type)
-        # A symbol the mapping already binds carries a meaning of its own -- the parent may have
-        # renamed the symbol this one stands for, for instance -- so only the ones with no entry
-        # yet are bound to the parent's symbol of the same name.
-        if sym_name not in parent_node.symbol_mapping:
+    needed = ({str(s) for s in sdfg.free_symbols} | adopted_symbols) - sdfg.arrays.keys() - scope_names
+    for sym_name in symbol_types:
+        # An entry of the mapping may give the name another value, so it stays
+        if sym_name in needed and sym_name not in parent_node.symbol_mapping:
             parent_node.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
+    parent_node.declare_mapped_symbols(symbol_types)
 
     # Containers read only by meta code never receive a ``views`` edge above, so redirect those
     # accesses to the parent container they alias.

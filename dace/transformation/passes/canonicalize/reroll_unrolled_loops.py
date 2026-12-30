@@ -28,7 +28,6 @@ from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.guarded_fusion import ValueIds, value_keys
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 class IteratorScaling:
@@ -297,7 +296,6 @@ def steps_alike(loop: LoopRegion, states: list[SDFGState], lane_syms: dict[str, 
 
 
 @dace.properties.make_properties
-@explicit_cf_compatible
 class RerollUnrolledLoops(ppl.Pass):
     """Re-roll hand-unrolled lane chains (step ``S``, ``m`` equally-spaced lanes)."""
 

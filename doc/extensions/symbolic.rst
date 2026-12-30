@@ -14,8 +14,7 @@ when they need to manipulate those expressions.
 Symbols
 -------
 
-DaCe symbols are SymPy symbols with an optional fixed type
-and attached integer assumption (based on the type):
+DaCe symbols are SymPy symbols with an optional type:
 
 .. code-block:: python
 
@@ -25,8 +24,9 @@ and attached integer assumption (based on the type):
 
 The class :class:`dace.symbolic.symbol` extends :class:`sympy.Symbol` so
 that any DaCe symbol can be used as-is in SymPy expressions, while still
-carrying the metadata DaCe needs (a name, a data type, and a set of SymPy
-assumptions). The convenience type alias
+carrying the metadata DaCe needs (a name, a data type, and premises such as
+``positive=True``). SymPy only assumes that a symbol is real. The SDFG stores
+types and premises, see :ref:`sdfg-symbol-facts`. The convenience type alias
 :data:`~dace.symbolic.SymbolicType` stands for ``Union[sympy.Basic,
 SymExpr]`` and is the type hint to use whenever a function accepts a
 symbol or a symbolic expression.
@@ -41,14 +41,13 @@ Indeterminate comparisons
 
 Comparing symbolic expressions returns one of three answers:
 
-* ``(N > 0) == True`` - the inequality is implied by the assumptions on
-  the symbols.
+* ``(N > 0) == True`` - SymPy can prove the inequality.
 * ``(N > 0) == False`` - the inequality is provably false.
 * ``(N > 0)`` is an unevaluated SymPy expression - SymPy could neither
   prove nor refute the inequality. This is a frequent source of subtle
   bugs in transformations: never use such an expression in a Python
-  ``if``. Use :func:`~dace.symbolic.simplify` (or supply more
-  assumptions) before branching on it.
+  ``if``. SymPy does not see premises. Query the facts instead, see
+  :ref:`sdfg-symbol-facts`.
 
 Integer arithmetic caveats
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -107,8 +106,6 @@ JSON serialization uses
 bijective:
 
 * symbols are emitted as ``$name``;
-* symbols with non-default type/assumptions use
-  ``symbol($name, dtype=dace.uint64, nonnegative=True)``;
 * constants carry an explicit suffix such as ``2i16`` or ``8.0f64``;
 * :class:`~dace.symbolic.SymExpr` values serialize as
   ``SymExpr(expr, overapprox)``.

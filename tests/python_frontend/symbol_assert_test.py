@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A runtime ``assert`` over a program's symbols (``assert H % 16 == 0``, ``assert K <= N``) is a symbol relation:
 the extent proofs use it, and the call checks it. A U-Net pools ``H`` by 16 and upsamples by 2 to meet ``H // 8``,
 which is the same extent only when 16 divides ``H``."""
@@ -39,6 +40,23 @@ def asserted_on_data(x: dace.float64[N]):
     x[:] = 1.0
 
 
+@dace.program
+def nonempty_fill(x: dace.float64[K]):
+    assert 0 < K
+    x[:] = 1.0
+
+
+@dace.program
+def window_fill(x: dace.float64[N - H + 1]):
+    nonempty_fill(x)
+
+
+@dace.program
+def prefix_fills(x: dace.float64[N]):
+    for i in range(N):
+        nonempty_fill(x[: N - i - 1])
+
+
 def relations(sdfg: dace.SDFG) -> set[symbolic.Relation]:
     return set(sdfg.facts().relations)
 
@@ -70,8 +88,24 @@ def test_an_assert_on_data_is_still_skipped():
     assert any("Runtime assertion" in str(w.message) for w in caught)
 
 
+# Reproducer (never remove): a call was refused at parse time for a premise over the caller's symbols (conv2d_gelu_gap)
+def test_a_premise_of_a_callee_over_the_callers_symbols_is_checked_at_the_call():
+    x = np.zeros(6)
+    window_fill(x=x, N=8, H=3)
+    assert np.array_equal(x, np.ones(6)), x
+    with pytest.raises(ValueError, match="does not hold for H=9, N=8"):
+        window_fill(x=np.zeros(1), N=8, H=9)
+
+
+def test_a_premise_of_a_callee_over_an_iterator_must_be_proven():
+    with pytest.raises(Exception, match="Declare it on the caller"):
+        prefix_fills.to_sdfg(simplify=False)
+
+
 if __name__ == "__main__":
     test_a_divisibility_assert_proves_the_extent()
     test_a_divisibility_assert_computes_what_numpy_computes()
     test_comparisons_joined_by_and_are_each_a_relation()
     test_an_assert_on_data_is_still_skipped()
+    test_a_premise_of_a_callee_over_the_callers_symbols_is_checked_at_the_call()
+    test_a_premise_of_a_callee_over_an_iterator_must_be_proven()

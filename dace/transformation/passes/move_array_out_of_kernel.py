@@ -39,7 +39,7 @@ from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.scope import allocating_scope_level, common_parent_scope
 from dace.sdfg.state import LoopRegion
-from dace.transformation import helpers, transformation
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.length_one_array_scalar_conversion import rewrite_code_slots
@@ -81,7 +81,7 @@ def tile_extent(max_elem: symbolic.SymbolicType, min_elem: symbolic.SymbolicType
     """Per-iteration extent of an inner-map range; a ``Min``-bounded tile yields its static width."""
     if isinstance(max_elem, sympy.Min):
         for arg in max_elem.args:
-            diff = symbolic.simplify(arg - min_elem, symbolic.Facts.none())
+            diff = symbolic.simplify(arg - min_elem)
             if diff.is_Integer and diff >= 0:
                 return diff + 1
     return max_elem + 1 - min_elem
@@ -1163,7 +1163,6 @@ def check_no_global_copy_in_kernel(sdfg: SDFG) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MoveArrayOutOfKernel(ppl.Pass):
     """Move transient arrays a GPU kernel cannot hold in registers out of the kernel (``GPU_Device`` or
     ``GPU_Persistent`` map).

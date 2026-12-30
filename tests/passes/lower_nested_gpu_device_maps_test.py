@@ -797,7 +797,34 @@ def test_the_lowered_persistent_kernel_computes_each_element_once(tiled: bool):
     assert np.array_equal(cupy.asnumpy(a), expected)
 
 
+# Reproducer (never remove): the kernel index has 64 bits, the thread body declared it as int32 (persistent_map_cudatest)
+@pytest.mark.old_gpu_codegen_only  # GPU_ThreadBlock_Dynamic maps: not supported by the experimental CUDA codegen
+def test_a_dynamic_map_in_a_persistent_kernel_generates_code():
+    H, W = dace.symbol("H"), dace.symbol("W")
+
+    @dace.program
+    def increment(a: dace.float32[H, W]):
+        for block in dace.map[0:1]:
+            for i in dace.map[0:H]:
+                for j in dace.map[0:W]:
+                    a[i, j] += 1
+
+    sdfg = increment.to_sdfg()
+    sdfg.apply_gpu_transformations()
+    schedules = {
+        "block": dace.ScheduleType.GPU_Persistent,
+        "i": dace.ScheduleType.GPU_Device,
+        "j": dace.ScheduleType.GPU_ThreadBlock_Dynamic,
+    }
+    for node, parent in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry) and node.map.params[0] in schedules:
+            node.map.schedule = schedules[node.map.params[0]]
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        assert "DynamicMap" in "".join(unit.code for unit in sdfg.generate_code())
+
+
 if __name__ == "__main__":
+    test_a_dynamic_map_in_a_persistent_kernel_generates_code()
     test_pass_flattens_nested_gpu_kernels_validates_clean()
     test_inner_kernel_with_internal_inout_node_lowers_clean()
     for inner_range, symbol_mapping, expected in [

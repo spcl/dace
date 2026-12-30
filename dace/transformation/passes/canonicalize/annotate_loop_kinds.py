@@ -39,7 +39,6 @@ from dace.sdfg.utils import data_in_edges, data_out_edges
 from dace.subsets import Range, Subset, as_range
 from dace.symbolic import as_basic, free_symbols
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.interstate.loop_to_map import LoopLift, LoopRefusal, Refusal, loop_varying_symbols
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.parallelization.facts import SolverFacts
@@ -950,7 +949,7 @@ def declared_conditions(loop: LoopRegion, traps: list[tuple[str, set[str]]]) -> 
         symbolic_facts.RelationKind.NE: sympy.Ne,
     }
     declared = [(symbolic.pystr_to_symbolic(held), True) for held, names in traps]
-    declared += [(relations[r.kind](r.lhs, r.rhs), True) for r in loop.sdfg.facts().known() if r.kind in relations]
+    declared += [(relations[r.kind](r.lhs, r.rhs), True) for r in loop.sdfg.facts().relations if r.kind in relations]
     return tuple(declared)
 
 
@@ -1797,7 +1796,6 @@ def label_loops_around(block: ControlFlowBlock) -> None:
             region = region.parent_graph
 
 
-@xf.explicit_cf_compatible
 class AnnotateLoopKinds(ppl.Pass):
     """Open every Map's and LoopRegion's ``specialization_hint`` with its class."""
 

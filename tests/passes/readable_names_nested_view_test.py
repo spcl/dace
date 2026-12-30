@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """ReadableNames renames a map parameter on both sides of a nested SDFG connector whose container it sizes.
 
 QE ``vexx_bp_k_gpu``: the FFT view ``prhoc_d(1:nrxxs*jcurr)`` is sized by the band map's parameter ``_loop_it_59`` and
@@ -32,9 +33,9 @@ def map_sdfg() -> dace.SDFG:
     ``_loop_it_<N>`` as its parameter, so the view's shape names a map parameter."""
     sdfg = dace.SDFG("readable_names_map_view")
     sdfg.add_array("A", [N, N], dace.float64)
-    sdfg.add_view("v", [dace.symbol(IT)], dace.float64)
     state = sdfg.add_state("body")
     entry, exit_ = state.add_map("rows", {IT: "1:N+1"})
+    sdfg.add_view("v", [dace.symbol(IT)], dace.float64)
     view = state.add_access("v")
     node = state.add_nested_sdfg(fill_prefix(), {}, {"out"}, symbol_mapping={IT: IT})
     state.add_nedge(entry, node, dace.Memlet())

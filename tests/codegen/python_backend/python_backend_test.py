@@ -60,7 +60,7 @@ def test_a_broken_symbol_premise_raises_at_the_call():
         compiled = sdfg.compile()
         compiled(A=a, B=b, s=2.0, N=4)
         assert np.array_equal(b, [101.0, 7.0, 13.0, 19.0])
-        with pytest.raises(ValueError, match="4 divides N .*does not hold for N=5"):
+        with pytest.raises(ValueError, match="4 divides N.*does not hold for N=5"):
             compiled(A=np.arange(5.0), B=np.ones(5), s=2.0, N=5)
 
 

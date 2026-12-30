@@ -22,7 +22,6 @@ from dace.sdfg.state import LoopRegion, SDFGState, StateSubgraphView
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.multistate_inline import scope_bindings
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def fresh_name(name: str, taken: set[str]) -> str:
@@ -195,7 +194,6 @@ def rename_sdfg(sdfg: SDFG, taken: set[str]) -> int:
     return renamed
 
 
-@explicit_cf_compatible
 class UniqueNames(ppl.Pass):
     """Rename every name that would shadow another in the one namespace of the generated Python function."""
 

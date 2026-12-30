@@ -15,7 +15,6 @@ from dace.sdfg.infer_types import map_scope_carries_dependency
 from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow import MapExpansion
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
@@ -215,7 +214,6 @@ def folds_take_simd(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MarkSIMDMaps(ppl.Pass):
     """
     Sets ``Map.omp_simd`` on the CPU maps whose innermost loop can carry an OpenMP ``simd`` clause.

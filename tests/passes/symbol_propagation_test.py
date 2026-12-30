@@ -1068,7 +1068,7 @@ def lane_alias_sdfg(local: bool = False) -> dace.SDFG:
     ``k = idx[p]; q = k`` with the connector memlets written by hand: the alias then names a value only the nest
     knows (scatter_reduction_wcr_refuse_test's view self-reference)."""
     body = dace.SDFG("lane_body")
-    for name in ("p", "q", "k"):
+    for name in ("p", "q", "k", "N"):
         body.add_symbol(name, dace.int64)
     for name in ("A", "B", "idx"):
         body.add_array(name, ["N"], dace.int64 if name == "idx" else dace.float64)

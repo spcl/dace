@@ -9,7 +9,6 @@ from ordered_set import OrderedSet
 from dace import SDFG, config, dtypes, properties, symbolic
 from dace import data as dt
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.persistent_transients import MakeTransientsPersistent
 
 __all__ = [
@@ -36,7 +35,6 @@ def interstate_read_names(sdfg: SDFG) -> OrderedSet:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ApplyGPUStorage(ppl.Pass):
     """
     Changes the storage of the SDFG's input and output arrays to GPU global memory.
@@ -78,7 +76,6 @@ class ApplyGPUStorage(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class OffloadToGPU(ppl.Pass):
     """Transforms the whole SDFG to run on the GPU, with :meth:`~dace.sdfg.sdfg.SDFG.apply_gpu_transformations`."""
 
@@ -110,7 +107,6 @@ class OffloadToGPU(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MoveSmallArraysToStack(ppl.Pass):
     """
     Stores transient arrays on the stack (as ``StorageType.Register``) if they have default storage and a constant size

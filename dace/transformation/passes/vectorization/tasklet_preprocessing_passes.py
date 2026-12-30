@@ -11,7 +11,7 @@ from typing import Any
 import sympy
 
 import dace
-from dace import SDFG, properties, symbolic, transformation
+from dace import SDFG, properties, symbolic
 from dace.codegen import cppunparse
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
@@ -276,7 +276,6 @@ class _BodyRewritePass(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class PowerOperatorExpansion(_BodyRewritePass):
     """Pass that expands power operators/calls in every Python tasklet body."""
 
@@ -285,7 +284,6 @@ class PowerOperatorExpansion(_BodyRewritePass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class RewriteModuloToPyMod(_BodyRewritePass):
     """Spell every modulo in an SDFG as the runtime call, ``py_mod`` for a floored one and ``c_mod`` for C's (``%``):
     tasklets, loop and branch conditions, subsets, map ranges and interstate edges."""
@@ -386,7 +384,6 @@ class RewriteModuloToPyMod(_BodyRewritePass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class RemoveMathCall(ppl.Pass):
     """Pass that strips the ``math.`` prefix from the RHS of assignment tasklets."""
 

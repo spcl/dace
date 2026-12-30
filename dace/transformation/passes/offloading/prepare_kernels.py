@@ -39,11 +39,11 @@ def isolate_small_kernel_axes(host_code: HostCode, sdfg: SDFG) -> bool:
     Keeps larger axes as grid in original order; a kernel over only ``SMALL`` axes collapses to its
     larger-axis map if possible. Returns whether any map changed.
     """
-    # The root's too: a scale reaches a nested SDFG offloaded on its own through its symbol mapping.
+    # The root's too: a bound reaches a nested SDFG offloaded on its own through its symbol mapping.
     root = sdfg
     while root.parent_sdfg is not None:
         root = root.parent_sdfg
-    small = any(nested.symbol_repo.small for nested in root.all_sdfgs_recursive())
+    small = any(symbolic.small_bounds(sd.symbol_repo.relations) for sd in root.all_sdfgs_recursive())
     resolver = SymbolResolver()
     changed = False
     for state, entry in host_code.kernel_maps(sdfg):

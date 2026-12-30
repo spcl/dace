@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Regressions tests to ensure LRU cache is type-aware
 """
@@ -10,17 +11,17 @@ import dace
 
 
 def _fresh_cache() -> None:
-    """Clear the cache behind ``simplify`` (``simplify_under``'s) so each test is order independent."""
-    dace.symbolic.simplify_under.cache_clear()
+    """Clear the cache of ``simplify`` so each test is order independent."""
+    dace.symbolic.simplify.cache_clear()
 
 
 def test_simplify_bool_does_not_poison_integer_one():
     """``simplify(True)`` first must not turn ``simplify(Integer(1))`` boolean."""
     _fresh_cache()
     # Caches sympy.true; on an untyped cache this poisons the key ``1``.
-    dace.symbolic.simplify(True, dace.symbolic.Facts.none())
+    dace.symbolic.simplify(True)
 
-    result = dace.symbolic.simplify(sympy.Integer(1), dace.symbolic.Facts.none())
+    result = dace.symbolic.simplify(sympy.Integer(1))
     assert isinstance(result, (sympy.Integer, int)), f"expected sympy.Integer, got {type(result).__name__}: {result!r}"
     assert not isinstance(result, (Boolean, bool))
     assert result == 1
@@ -29,9 +30,9 @@ def test_simplify_bool_does_not_poison_integer_one():
 def test_simplify_integer_one_does_not_poison_bool():
     """The reverse order: a cached ``Integer(1)`` must not leak into ``simplify(True)``."""
     _fresh_cache()
-    dace.symbolic.simplify(sympy.Integer(1), dace.symbolic.Facts.none())
+    dace.symbolic.simplify(sympy.Integer(1))
 
-    result = dace.symbolic.simplify(True, dace.symbolic.Facts.none())
+    result = dace.symbolic.simplify(True)
     assert isinstance(result, (Boolean, bool)), f"expected a sympy boolean, got {type(result).__name__}: {result!r}"
     assert bool(result) is True
 
@@ -39,9 +40,9 @@ def test_simplify_integer_one_does_not_poison_bool():
 def test_simplify_bool_does_not_poison_integer_zero():
     """Same conflation exists for ``False``/``0`` -- integer direction stays typed."""
     _fresh_cache()
-    dace.symbolic.simplify(False, dace.symbolic.Facts.none())
+    dace.symbolic.simplify(False)
 
-    result = dace.symbolic.simplify(sympy.Integer(0), dace.symbolic.Facts.none())
+    result = dace.symbolic.simplify(sympy.Integer(0))
     assert isinstance(result, (sympy.Integer, int)), f"expected sympy.Integer, got {type(result).__name__}: {result!r}"
     assert not isinstance(result, (Boolean, bool))
     assert result == 0
@@ -50,9 +51,9 @@ def test_simplify_bool_does_not_poison_integer_zero():
 def test_simplify_integer_zero_does_not_poison_bool():
     """``False``/``0`` -- boolean direction stays boolean."""
     _fresh_cache()
-    dace.symbolic.simplify(sympy.Integer(0), dace.symbolic.Facts.none())
+    dace.symbolic.simplify(sympy.Integer(0))
 
-    result = dace.symbolic.simplify(False, dace.symbolic.Facts.none())
+    result = dace.symbolic.simplify(False)
     assert isinstance(result, (Boolean, bool)), f"expected a sympy boolean, got {type(result).__name__}: {result!r}"
     assert bool(result) is False
 
@@ -65,7 +66,7 @@ def test_simplify_symbolic_expressions_still_cache():
     assert dace.symbolic.simplify((n**2 - 1) / (n - 1), dace.symbolic.Facts.none()) == n + 1
     # Same expressions again: the one sympy simplifies is served from the cache with the same result.
     assert dace.symbolic.simplify((n**2 - 1) / (n - 1), dace.symbolic.Facts.none()) == n + 1
-    assert dace.symbolic.simplify_under.cache_info().hits >= 1
+    assert dace.symbolic.simplify.cache_info().hits >= 1
 
 
 def test_volume_propagation_after_bool_simplify():
@@ -76,7 +77,7 @@ def test_volume_propagation_after_bool_simplify():
     _fresh_cache()
     # The poisoning call pattern: a concrete shape comparison yields a Python
     # ``bool``, which simplifies to ``sympy.true``.
-    poison = dace.symbolic.simplify(sympy.Integer(1) == 1, dace.symbolic.Facts.none())
+    poison = dace.symbolic.simplify(sympy.Integer(1) == 1)
     assert bool(poison) is True
 
     sdfg = dace.SDFG("simplify_cache_volume_repro")

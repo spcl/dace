@@ -44,7 +44,6 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.sdfg.utils import drop_operand
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import names_in
 from dace.transformation.passes.split_tasklets import SplitTasklets
 from dace.transformation.passes.vectorization.split_constant_indexed_buffers import split_constant_indexed_buffer
@@ -739,7 +738,6 @@ def component_memlet(memlet: Memlet, part: int) -> Memlet:
     return narrowed
 
 
-@transformation.explicit_cf_compatible
 class ComplexToRealPairs(ppl.Pass):
     """Store every complex container as float pairs along a trailing dimension of 2 and rewrite the code on it.
 

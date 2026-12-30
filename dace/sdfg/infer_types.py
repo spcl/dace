@@ -43,8 +43,9 @@ def infer_out_connector_type(sdfg: SDFG, state: SDFGState, node: nodes.CodeNode,
     # If nested SDFG, try to use internal array type
     if isinstance(node, nodes.NestedSDFG):
         scalar = isinstance(node.sdfg.arrays[cname], data.Scalar) and allocated_as_scalar
+        struct = isinstance(node.sdfg.arrays[cname], data.Structure)
         dtype = node.sdfg.arrays[cname].dtype
-        ctype = dtype if scalar else dtypes.pointer(dtype)
+        ctype = dtype if scalar or struct else dtypes.pointer(dtype)
     elif e.data.data is not None:  # Obtain type from memlet
         scalar |= isinstance(sdfg.arrays[e.data.data], data.Scalar)
         if isinstance(node, nodes.LibraryNode):
@@ -127,9 +128,6 @@ def infer_connector_types(sdfg: SDFG):
                     if ctype is not None:
                         node.out_connectors[cname] = ctype
 
-            if isinstance(node, nodes.NestedSDFG):
-                widen_mapped_symbols(state, node)
-
             # Let the node infer other output types on its own
             node.infer_connector_types(sdfg, state)
 
@@ -172,21 +170,6 @@ def same_scalar_kind(declared: dtypes.typeclass, mapped: dtypes.typeclass) -> bo
         type(declared) is type(mapped) is dtypes.typeclass
         and declared.as_numpy_dtype().kind == mapped.as_numpy_dtype().kind
     )
-
-
-def widen_mapped_symbols(state: SDFGState, node: nodes.NestedSDFG) -> None:
-    """
-    Widens each symbol of a nested SDFG that is declared narrower than the expression mapped to it, e.g., one declared
-    by ``add_nested_sdfg`` before the node was placed in the map that defines the expression. The symbol keeps its kind
-    (signed, unsigned or floating point).
-
-    :param state: The state that contains ``node``.
-    :param node: The nested SDFG node.
-    """
-    for name, declared, mapped in mapped_symbol_types(state, node):
-        # Across kinds, a float value would make an integer symbol a double and an unsigned one would drop its sign
-        if mapped is not None and mapped.bytes > declared.bytes and same_scalar_kind(declared, mapped):
-            node.sdfg.set_symbol_type(name, mapped)
 
 
 #############################################################################

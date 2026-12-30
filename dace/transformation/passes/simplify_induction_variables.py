@@ -31,14 +31,12 @@ from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.loop_analysis import innermost_loop
 from dace.transformation.passes.iteration_domain import loop_trip_count
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class SimplifyInductionVariables(ppl.Pass):
     """Fold affine-derived induction variables into their closed form."""
 
@@ -564,6 +562,14 @@ def symbol_is_dead_outside_loop(loop: LoopRegion, name: str) -> bool:
         # Note: an LHS assignment to ``name`` outside the loop is a write, not a
         # read of the loop-carried value (e.g. the pre-loop initializer), so it
         # does not make the symbol live here.
+
+    # Branch conditions and loop headers read by name too
+    inside = OrderedSet([loop, *loop.all_control_flow_blocks()])
+    for block in sdfg.all_control_flow_blocks():
+        if block in inside or not isinstance(block, (LoopRegion, ConditionalBlock)):
+            continue
+        if any(name in code.get_free_symbols() for code in header_code(block)):
+            return False
 
     return not any(state_reads_symbol(state, name) for state in sdfg.states() if state not in loop_states)
 

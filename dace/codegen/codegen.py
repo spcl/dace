@@ -3,7 +3,6 @@
 import copy
 import functools
 from collections.abc import Iterator
-from typing import Any
 
 import dace
 from dace import config, cpf_lowering, data, dtypes
@@ -37,7 +36,6 @@ from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFG
 from dace.transformation.passes.cpu_specialization.specialize_transfers_under_threshold import (
     SpecializeTransfersUnderThreshold,
 )
-from dace.transformation.passes.equalize_symbol_dtypes import equalize
 from dace.transformation.passes.gpu_shared_memory import PrivatizeKernelSharedMemory
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import InferDefaultSchedulesAndStorages
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
@@ -278,12 +276,7 @@ def apply_node_pattern_repeated(sdfg: SDFG, xform: "dace.transformation.transfor
     applied = True
     while applied:
         applied = False
-        # Every probe of a sweep parses under its SDFG's unchanged symbols: prepare them once per SDFG, not per probe
-        # (QE h_psi's host inlining spent most of codegen re-preparing them). An application ends the sweep.
-        authorities: dict[SDFG, Any] = {}
         for region, state_id, state, node_id in node_pattern_candidates(sdfg, node_type):
-            if region.sdfg not in authorities:
-                authorities[region.sdfg] = pattern_matching.match_authority(region.sdfg)
             match = pattern_matching._try_to_match_transformation(
                 state,
                 None,
@@ -296,7 +289,6 @@ def apply_node_pattern_repeated(sdfg: SDFG, xform: "dace.transformation.transfor
                 False,
                 options,
                 {},
-                authority=authorities[region.sdfg],
             )
             if match is not None:
                 match.apply(state, region.sdfg)
@@ -565,7 +557,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     if kernels:
         # A tile kernel is one C++ function, whose nested SDFGs share its names as the Python backend's do
         UniqueNames().apply_pass(sdfg, {})
-    equalize(sdfg)
 
     resolve_nested_output_wcr(sdfg)
 

@@ -21,7 +21,7 @@ def per_iteration_scratch(name: str, extent: str, small: bool) -> dace.SDFG:
     sdfg.add_symbol("c", dace.int64)
     sdfg.add_transient("tmp", [extent], dace.float64)
     if small:
-        sdfg.set_symbol_scale("K", dace.symbolic.Scale.SMALL)
+        sdfg.add_premise("K", dace.PremiseKind.SMALL)
     loop = LoopRegion("particles", "ip < N", "ip", "ip = 0", "ip = ip + 1")
     sdfg.add_node(loop, is_start_block=True)
     read = loop.add_state("read", is_start_block=True)

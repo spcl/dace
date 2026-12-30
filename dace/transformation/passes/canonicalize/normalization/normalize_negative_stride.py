@@ -9,7 +9,6 @@ from dace import SDFG, properties, symbolic
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SymbolResolver
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_iterator
@@ -47,7 +46,6 @@ def read_after_loop(loop: LoopRegion, name: str) -> bool:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class NormalizeNegativeStride(ppl.Pass):
     """Rewrite negative-stride loops into positive-stride form, substituting the old iterator in the body."""
 

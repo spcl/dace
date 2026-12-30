@@ -15,7 +15,6 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, properties, symbolic
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.canonicalize.normalization.demote_non_structural_symbols import demote_symbols
 
 
@@ -38,7 +37,6 @@ def data_reading_assigned_symbols(sd: SDFG) -> OrderedSet[str]:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DemoteDataReadingInterstateSymbols(ppl.Pass):
     """Demote every symbol an interstate assignment defines from array data to a scalar transient."""
 

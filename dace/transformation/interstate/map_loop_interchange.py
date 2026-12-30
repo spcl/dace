@@ -53,7 +53,6 @@ def isolate_map(state: sd.SDFGState, entry: nodes.MapEntry) -> sd.SDFGState:
     return isolated
 
 
-@transformation.explicit_cf_compatible
 class MapLoopInterchange(transformation.SingleStateTransformation):
     """``map i: for t: B`` -> ``for t: map i: B``, for a map whose body is a nested SDFG holding only the loop.
 

@@ -8,9 +8,10 @@ import numpy as np
 import pytest
 
 import dace
-from dace import symbolic
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.analysis.schedule_tree.passes import fuse_loops_for_reuse, loop_fusion, refine_loop_local_transients
+from dace.sdfg.analysis.schedule_tree.passes import fuse_loops_for_reuse, refine_loop_local_transients
+from dace.sdfg.analysis.schedule_tree.passes.common import repository_of
+from dace.sdfg.analysis.schedule_tree.passes.loop_fusion import _rename_symbol
 from dace.sdfg.memlet_utils import MemletSet
 
 NI, NJ, NK = 4, 4, 16
@@ -358,13 +359,23 @@ def test_fuse_then_refine() -> None:
 
 
 def test_renaming_the_loop_variable_keeps_the_memlet_set_of_a_library_call():
-    """Reproducer: the renamed ``MemletSet`` was built without its facts, which raised a TypeError."""
-    facts = symbolic.Facts.none()
-    memlets = MemletSet([dace.Memlet("A[k]")], facts=facts)
-    call = tn.LibraryCall(node=dace.nodes.LibraryNode("call"), in_memlets=memlets, out_memlets={})
-    loop_fusion._rename_symbol(call, "k", "kk")
+    """Reproducer: a ``MemletSet`` keeps its type and renamed subsets."""
+    memlets = MemletSet([dace.Memlet("A[k]")])
+    call = tn.LibraryCall(node=dace.nodes.LibraryNode("call"), in_memlets=memlets, out_memlets=MemletSet())
+    _rename_symbol(call, "k", "kk")
     assert [str(memlet.subset) for memlet in call.in_memlets] == ["kk"]
-    assert call.in_memlets.facts is facts
+
+
+# Reproducer (never remove): renaming read the facts of a plain set, which a call without connectors stores (#2673)
+def test_renaming_the_loop_variable_accepts_the_plain_set_of_a_library_call():
+    call = tn.LibraryCall(node=dace.nodes.LibraryNode("call"), in_memlets={dace.Memlet("A[k]")}, out_memlets=set())
+    _rename_symbol(call, "k", "kk")
+    assert [str(memlet.subset) for memlet in call.in_memlets] == ["kk"]
+
+
+def test_a_tree_may_give_its_symbols_as_symbol_objects():
+    root = tn.ScheduleTreeRoot(name="tree", children=[], symbols={"N": dace.symbol("N", dace.int64)})
+    assert repository_of(root).symbols == {"N": dace.int64}
 
 
 if __name__ == "__main__":
@@ -393,3 +404,6 @@ if __name__ == "__main__":
     test_fuse_not_if_loop_variable_used_after("k", 0)
     test_fuse_not_if_loop_variable_used_after("kk", 0)
     test_fuse_not_if_loop_variable_used_after("other", 1)
+    test_renaming_the_loop_variable_keeps_the_memlet_set_of_a_library_call()
+    test_renaming_the_loop_variable_accepts_the_plain_set_of_a_library_call()
+    test_a_tree_may_give_its_symbols_as_symbol_objects()

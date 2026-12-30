@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """LoopToMap maps a loop whose symbolic step is only known nonnegative to an ascending map."""
 
 import numpy as np

@@ -1,4 +1,5 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests loop raising trainsformations."""
 
 import copy
@@ -26,6 +27,7 @@ def assert_cfg_list_matches_reset(sdfg: dace.SDFG) -> None:
 def test_lift_regular_for_loop():
     sdfg = SDFG("regular_for")
     N = dace.symbol("N")
+    sdfg.add_symbol("i", dace.int32)
     sdfg.add_symbol("j", dace.int32)
     sdfg.add_symbol("k", dace.int32)
     sdfg.add_array("A", (N,), dace.int32)
@@ -58,7 +60,6 @@ def test_lift_regular_for_loop():
     sdfg.apply_transformations_repeated([LoopLifting])
     assert_cfg_list_matches_reset(sdfg)
 
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.nodes())
 
     sdfg(A=A, N=N)
@@ -71,6 +72,7 @@ def test_lift_loop_llvm_canonical(increment_before_condition):
     addendum = "_incr_before_cond" if increment_before_condition else ""
     sdfg = dace.SDFG("llvm_canonical" + addendum)
     N = dace.symbol("N")
+    sdfg.add_symbol("i", dace.int32)
     sdfg.add_symbol("j", dace.int32)
     sdfg.add_symbol("k", dace.int32)
     sdfg.add_array("A", (N,), dace.int32)
@@ -113,7 +115,6 @@ def test_lift_loop_llvm_canonical(increment_before_condition):
     sdfg(A=A_valid, N=N)
     sdfg.apply_transformations_repeated([LoopLifting])
 
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.nodes())
 
     sdfg(A=A, N=N)
@@ -172,7 +173,6 @@ def test_lift_loop_llvm_canonical_while():
     sdfg(A=A_valid, N=N)
     sdfg.apply_transformations_repeated([LoopLifting])
 
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.nodes())
 
     sdfg(A=A, N=N)
@@ -183,6 +183,7 @@ def test_lift_loop_llvm_canonical_while():
 def test_do_while():
     sdfg = SDFG("do_while")
     N = dace.symbol("N")
+    sdfg.add_symbol("i", dace.int32)
     sdfg.add_symbol("j", dace.int32)
     sdfg.add_symbol("k", dace.int32)
     sdfg.add_array("A", (N,), dace.int32)
@@ -214,7 +215,6 @@ def test_do_while():
     sdfg(A=A_valid, N=N)
     sdfg.apply_transformations_repeated([LoopLifting])
 
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.nodes())
 
     sdfg(A=A, N=N)
@@ -255,7 +255,6 @@ def test_inverted_loop_with_additional_increment_assignment():
 
     sdfg.apply_transformations_repeated([LoopLifting])
 
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.nodes())
 
     sdfg(A=A, N=N)
@@ -318,7 +317,6 @@ def test_lift_for_loop_with_dataflow_guard():
     main_state.add_edge(bt, "out", ba, None, Memlet("C[i]"))
 
     sdfg.apply_transformations_repeated([LoopLifting])
-    assert sdfg.using_explicit_control_flow == True
     assert any(isinstance(x, LoopRegion) for x in sdfg.all_control_flow_regions())
 
     A = np.full((11,), -1, dtype=np.int32)
@@ -451,7 +449,6 @@ def test_lift_nested_data_dependent_loops(extra_state):
     # BOTH loops must lift - the outer lift used to mangle the inner one out of
     # any liftable shape, leaving a single (wrong) region behind.
     assert sdfg.apply_transformations_repeated([LoopLifting]) == 2
-    assert sdfg.using_explicit_control_flow == True
     assert len([x for x in sdfg.all_control_flow_regions() if isinstance(x, LoopRegion)]) == 2
     for region in sdfg.all_control_flow_regions():
         if isinstance(region, ConditionalBlock):
@@ -518,7 +515,6 @@ def test_lift_nested_for_loops_with_dataflow_guards():
     count_executions(main_state, "C", "i, j")  # body: j = 0..NJ-1, per i
 
     assert sdfg.apply_transformations_repeated([LoopLifting]) == 2
-    assert sdfg.using_explicit_control_flow == True
     assert len([x for x in sdfg.all_control_flow_regions() if isinstance(x, LoopRegion)]) == 2
     for region in sdfg.all_control_flow_regions():
         if isinstance(region, ConditionalBlock):
@@ -535,6 +531,50 @@ def test_lift_nested_for_loops_with_dataflow_guards():
     assert np.allclose(C, 1)
 
 
+def counting_state_machine() -> dace.SDFG:
+    sdfg = dace.SDFG("counting_state_machine")
+    sdfg.add_symbol("i", dace.int64)
+    sdfg.add_array("A", [10], dace.float64)
+    init = sdfg.add_state("init", is_start_block=True)
+    guard, body, done = sdfg.add_state("guard"), sdfg.add_state("body"), sdfg.add_state("done")
+    sdfg.add_edge(init, guard, dace.InterstateEdge(assignments={"i": "0"}))
+    sdfg.add_edge(guard, body, dace.InterstateEdge(condition="i < 10"))
+    sdfg.add_edge(body, guard, dace.InterstateEdge(assignments={"i": "i + 1"}))
+    sdfg.add_edge(guard, done, dace.InterstateEdge(condition="i >= 10"))
+    tasklet = body.add_tasklet("set", {}, {"out"}, "out = i")
+    body.add_edge(tasklet, "out", body.add_write("A"), None, dace.Memlet("A[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+def test_a_lifted_counter_is_no_longer_declared():
+    sdfg = counting_state_machine()
+    assert sdfg.apply_transformations_repeated(LoopLifting) == 1
+    assert any(isinstance(block, LoopRegion) and block.loop_variable == "i" for block in sdfg.nodes())
+    assert "i" not in sdfg.symbols
+    sdfg.validate()
+    a = np.zeros(10)
+    sdfg(A=a)
+    assert np.array_equal(a, np.arange(10, dtype=np.float64))
+
+
+# Reproducer (never remove): LoopLifting removed a counter that edges still assign after a loop rotation (#2673)
+def test_a_counter_of_a_rotated_loop_stays_declared():
+    sdfg = counting_state_machine()
+    guard = next(state for state in sdfg.states() if state.label == "guard")
+    done = next(state for state in sdfg.states() if state.label == "done")
+    sdfg.add_array("last", [1], dace.int64)
+    for state in (guard, done):
+        tasklet = state.add_tasklet("store", {}, {"out"}, "out = i")
+        state.add_edge(tasklet, "out", state.add_write("last"), None, dace.Memlet("last[0]"))
+    assert sdfg.apply_transformations_repeated(LoopLifting) == 1
+    assert sdfg.symbols["i"] == dace.int64
+    sdfg.validate()
+    a, last = np.zeros(10), np.zeros(1, dtype=np.int64)
+    sdfg(A=a, last=last)
+    assert np.array_equal(a, np.arange(10, dtype=np.float64)) and last[0] == 10
+
+
 if __name__ == "__main__":
     test_lift_regular_for_loop()
     test_lift_loop_llvm_canonical(True)
@@ -549,3 +589,5 @@ if __name__ == "__main__":
     test_lift_nested_data_dependent_loops(False)
     test_lift_nested_data_dependent_loops(True)
     test_lift_nested_for_loops_with_dataflow_guards()
+    test_a_lifted_counter_is_no_longer_declared()
+    test_a_counter_of_a_rotated_loop_stays_declared()
