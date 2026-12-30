@@ -195,12 +195,13 @@ def alias_onto_keep(tail: SDFG, drepl: dict[str, str], aliases: dict[str, str]) 
 
 def adopt_definitions(base: SDFG, tail: SDFG) -> None:
     """Add ``tail``'s data descriptors, symbols and constants that ``base`` lacks to ``base``."""
-    for name, desc in list(tail.arrays.items()):
-        if name not in base.arrays:
-            base.add_datadesc(name, desc)
+    # Symbols first: a shape would declare them with the default type
     for sym, stype in tail.symbols.items():
         if sym not in base.symbols:
             base.add_symbol(sym, stype)
+    for name, desc in list(tail.arrays.items()):
+        if name not in base.arrays:
+            base.add_datadesc(name, desc)
     for cname, cval in tail.constants_prop.items():
         if cname not in base.constants_prop:
             base.add_constant(cname, cval[1], cval[0])

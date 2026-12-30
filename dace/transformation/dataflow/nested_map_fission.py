@@ -703,11 +703,11 @@ def _build_duplicate(
     outer_out_by: dict[str, list],
 ) -> tuple[nodes.MapEntry, nodes.MapExit]:
     new_inner_sdfg = SDFG(orig_nsdfg.sdfg.name + "_pn")
+    # Symbols first: a shape would declare them with the default type
+    for name, stype in orig_nsdfg.sdfg.symbols.items():
+        new_inner_sdfg.add_symbol(name, stype)
     for name, desc in orig_nsdfg.sdfg.arrays.items():
         new_inner_sdfg.add_datadesc(name, _copy.deepcopy(desc))
-    for name, stype in orig_nsdfg.sdfg.symbols.items():
-        if name not in new_inner_sdfg.symbols:
-            new_inner_sdfg.add_symbol(name, stype)
 
     new_inner_state = new_inner_sdfg.add_state("body", is_start_block=True)
     nmap = _copy_state_contents(orig_inner_state, new_inner_state)

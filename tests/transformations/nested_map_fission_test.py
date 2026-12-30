@@ -73,6 +73,11 @@ def test_three_parallel_inner_maps_fission_into_three_parents():
     sdfg: dace.SDFG = kernel_three_parallel_inner_maps_fission_into_three_parents.to_sdfg(simplify=False)
     _prepare_nested_single_state(sdfg)
 
+    # The copies keep the types of the symbols, wider than the default here
+    for nested in sdfg.all_sdfgs_recursive():
+        for name in nested.symbols.keys() & {"M", "N"}:
+            nested.set_symbol_type(name, dtypes.int64)
+
     state = _outer_state(sdfg)
     assert len(_top_level_map_entries(state)) == 1
 
