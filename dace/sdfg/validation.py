@@ -921,8 +921,9 @@ def validate_state(
 
     # Hoisted out of the per-edge loop below: the config cannot change mid-validation
     validate_undefs = Config.get_bool("experimental", "validate_undefs")
-    # Facts prove a symbolic subset bound negative; each scope's facts are derived once, on first use
-    resolver = SymbolResolver()
+    # Facts prove a symbolic subset bound negative. The resolver of a whole-SDFG validation derives each SDFG's and
+    # scope's facts once for all states, so a state on its own brings its own
+    resolver = context["symbol_resolver"] if "symbol_resolver" in context else SymbolResolver()
 
     # Reference check
     if id(state) in references:
@@ -1637,9 +1638,7 @@ def validate_state(
             mismatch = symbolic.inequal_symbols(src_expr, dst_expr)
             if mismatch:
                 # a symbolic step needs the facts of the scope: ceiling((S * n + 1) / S) is n + 1 only for S >= 1
-                from dace.sdfg.state import SymbolResolver
-
-                mismatch = symbolic.inequal_symbols(src_expr, dst_expr, SymbolResolver().facts_at(state))
+                mismatch = symbolic.inequal_symbols(src_expr, dst_expr, resolver.facts_at(state))
             if mismatch:
                 error = InvalidSDFGEdgeError(
                     "Dimensionality mismatch between src/dst subsets", state.parent_graph, state_id, eid
@@ -1672,7 +1671,7 @@ def validate_state(
             warnings.warn(f'WARNING: Use of uninitialized transient "{node.data}" in state "{state.label}"')
 
     if Config.get_bool("experimental.check_race_conditions"):
-        facts = state.facts_at()
+        facts = resolver.facts_at(state)
         node_labels = []
         write_accesses = defaultdict(list)
         read_accesses = defaultdict(list)
