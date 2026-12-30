@@ -83,8 +83,101 @@ def test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed():
     assert "table" not in signature, signature
 
 
+def fill_with_literals(state: dace.SDFGState, name: str, values: np.ndarray) -> None:
+    """One input-less Python tasklet per element, ``name[index] = value``, as a Fortran ``DATA`` statement gives."""
+    table = state.add_write(name)
+    for index, value in np.ndenumerate(values):
+        label = "_".join(map(str, index))
+        tasklet = state.add_tasklet(f"fill_{name}_{label}", {}, {"o"}, f"o = {value.item()!r}")
+        state.add_edge(tasklet, "o", table, None, dace.Memlet(f"{name}[{', '.join(map(str, index))}]"))
+
+
+@pytest.mark.parametrize("fortran", [False, True])
+def test_a_two_dimensional_table_folds_in_its_layout(fortran: bool):
+    """A 2x3 table, C- or Fortran-ordered, read back element by element after folding."""
+    values = np.arange(6, dtype=np.float64).reshape(2, 3) + 0.5
+    sdfg = dace.SDFG(f"fold_2d_table_{'f' if fortran else 'c'}")
+    sdfg.add_array("out", [2, 3], dace.float64)
+    strides = (1, 2) if fortran else (3, 1)
+    sdfg.add_array("table", [2, 3], dace.float64, transient=True, strides=strides)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill_with_literals(fill, "table", values)
+    use = sdfg.add_state_after(fill, "use")
+    use.add_mapped_tasklet(
+        "copy",
+        {"i": "0:2", "j": "0:3"},
+        {"t": dace.Memlet("table[i, j]")},
+        "o = t",
+        {"o": dace.Memlet("out[i, j]")},
+        external_edges=True,
+    )
+
+    assert list(FoldConstantTables().apply_pass(sdfg, {})) == ["table"]
+    sdfg.validate()
+    np.testing.assert_array_equal(sdfg.constants["table"], values)
+    out = np.zeros((2, 3))
+    sdfg(out=out)
+    np.testing.assert_array_equal(out, values)
+
+
+def test_a_folded_table_read_in_a_loop_fills_a_row():
+    """``for i in range(5): arr[j, i] = table[i]``: the loop reads the constant, whether or not it is unrolled."""
+    values = np.array([2, 3, 4, 3, -99], dtype=np.int32)
+    sdfg = dace.SDFG("fold_table_loop_read")
+    sdfg.add_symbol("j", dace.int64)
+    sdfg.add_array("arr", [3, 5], dace.int32)
+    sdfg.add_array("table", [5], dace.int32, transient=True)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill_with_literals(fill, "table", values)
+    loop = LoopRegion("row", "i < 5", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(fill, loop, dace.InterstateEdge())
+    body = loop.add_state("body", is_start_block=True)
+    tasklet = body.add_tasklet("copy", {"t"}, {"o"}, "o = t")
+    body.add_edge(body.add_read("table"), None, tasklet, "t", dace.Memlet("table[i]"))
+    body.add_edge(tasklet, "o", body.add_write("arr"), None, dace.Memlet("arr[j, i]"))
+
+    assert list(FoldConstantTables().apply_pass(sdfg, {})) == ["table"]
+    sdfg.validate()
+    arr = np.zeros((3, 5), dtype=np.int32)
+    sdfg(arr=arr, j=1)
+    np.testing.assert_array_equal(arr[1], values)
+    assert not arr[0].any() and not arr[2].any()
+
+
+def test_a_folded_table_used_as_an_index_reads_through_it():
+    """``out[i] = data[table[i]]``, the indirect read of CloudSC's ``imelt`` table into ``zqx``."""
+    values = np.array([1, 2, 3, 2, 0], dtype=np.int64)
+    sdfg = dace.SDFG("fold_table_indirect_read")
+    sdfg.add_array("data", [4], dace.float64)
+    sdfg.add_array("out", [5], dace.float64)
+    sdfg.add_array("table", [5], dace.int64, transient=True)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill_with_literals(fill, "table", values)
+    use = sdfg.add_state_after(fill, "use")
+    use.add_mapped_tasklet(
+        "gather",
+        {"i": "0:5"},
+        {"t": dace.Memlet("table[i]"), "d": dace.Memlet("data[0:4]")},
+        "o = d[t]",
+        {"o": dace.Memlet("out[i]")},
+        external_edges=True,
+    )
+
+    assert list(FoldConstantTables().apply_pass(sdfg, {})) == ["table"]
+    sdfg.validate()
+    data = np.array([10.0, 20.0, 30.0, 40.0])
+    out = np.zeros(5)
+    sdfg(data=data, out=out)
+    np.testing.assert_array_equal(out, data[values])
+
+
 if __name__ == "__main__":
     test_a_table_filled_once_with_literals_becomes_a_constant()
     for options in UNFOLDED_OPTIONS:
         test_a_table_not_filled_once_with_literals_is_left_alone(options)
     test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed()
+    for fortran in [False, True]:
+        test_a_two_dimensional_table_folds_in_its_layout(fortran)
+    test_a_folded_table_read_in_a_loop_fills_a_row()
+    test_a_folded_table_used_as_an_index_reads_through_it()
