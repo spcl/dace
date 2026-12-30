@@ -342,8 +342,7 @@ def _make_mapped_tasklet_expansion(
                 f"{tuple(inp.shape)} and dst '{ctx.out_name}' strides {tuple(out.strides)} on shape "
                 f"{tuple(out.shape)}. Mixed layouts are transposes -- use a same-rank Tasklet copy instead."
             )
-        # A one-dimensional operand is packed both ways, so the other one decides
-        layout = "C" if inp.is_packed_c_strides() and out.is_packed_c_strides() else "F"
+        layout = "C" if inp.is_packed_c_strides() else "F"
         if layout == "F":
             # Under Fortran order the walker visits the FIRST collapsed dim fastest, but a strided or
             # tiled dim collapses to (step count, tile) with the tile innermost -- only the C walk
