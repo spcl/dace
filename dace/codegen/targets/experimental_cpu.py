@@ -1700,8 +1700,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 return defined_type == DefinedType.Scalar
         return isinstance(desc, dt.Scalar) and desc.storage != dtypes.StorageType.GPU_Global
 
-    def unshadowed_helper_name(self, fnname: str, registry: dict[str, str]) -> str:
-        """``fnname``, or a fresh name when a container, symbol or constant of the program is called ``fnname``:
+    def helper_name(self, name: str) -> str:
+        """``name``, or a fresh name if another helper, or a container, symbol or constant of the program, has it:
         helpers are file-scope functions, so a parameter or local of the same name shadows them at every call."""
         if self._program_names is None:
             self._program_names = {
@@ -1710,9 +1710,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 for names in (sd.arrays, sd.symbols, sd.constants)
                 for name in names
             }
-        if fnname not in self._program_names:
-            return fnname
-        return find_new_name(fnname, self._program_names | registry.keys())
+        return find_new_name(name, self._program_names | self._index_functions.keys() | self._size_functions.keys())
 
     def _register_index_function(self, data_name: str, desc):
         # Register the ``<name>_idx`` helper once per signature; return (name, extra symbol names).
@@ -1729,10 +1727,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if key in self._index_sig_to_name:
             return self._index_sig_to_name[key], extra_names
 
-        fnname = base + "_idx"
-        if fnname in self._index_functions:  # same name, different signature
-            fnname = "%s_%dd_%d_idx" % (base, ndim, len(self._index_sig_to_name))
-        fnname = self.unshadowed_helper_name(fnname, self._index_functions)
+        fnname = self.helper_name(base + "_idx")
         self._index_sig_to_name[key] = fnname
 
         dim_syms = [symbolic.symbol(name) for name in index_parameter_names(ndim, extra_names)]
@@ -1768,10 +1763,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if key in self._size_sig_to_name:
             return self._size_sig_to_name[key], call_args
 
-        fnname = base + "_size"
-        if fnname in self._size_functions:  # same name, different signature
-            fnname = "%s_%d_size" % (base, len(self._size_sig_to_name))
-        fnname = self.unshadowed_helper_name(fnname, self._size_functions)
+        fnname = self.helper_name(base + "_size")
         self._size_sig_to_name[key] = fnname
 
         self._size_functions[fnname] = format_index_helper(

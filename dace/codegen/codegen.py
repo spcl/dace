@@ -31,7 +31,6 @@ from dace.transformation.passes import pattern_matching
 from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import resolve_nested_output_wcr
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
-from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 from dace.transformation.passes.cpu_specialization.specialize_transfers_under_threshold import (
     SpecializeTransfersUnderThreshold,
@@ -611,8 +610,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # Renames shared containers, so it must precede the inlining that writes data names into tasklet code.
         PrivatizeKernelSharedMemory().apply_pass(sdfg, {})
         InlineTaskletConnectors().apply_pass(sdfg, {})
-        # A nested SDFG that stays gets data names apart from differently-strided parent arrays
-        CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
         if validate:
             sdfg.validate()
 
