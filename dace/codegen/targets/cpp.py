@@ -21,7 +21,7 @@ import dace
 from dace import data, dtypes, subsets, symbolic
 from dace import memlet as mmlt
 from dace.codegen import common, cppunparse
-from dace.codegen.common import codeblock_to_cpp, find_incoming_edges, sym2cpp
+from dace.codegen.common import codeblock_to_cpp, find_incoming_edges, sym2cpp, unparse_interstate_edge
 from dace.codegen.dispatcher import DefinedType, VariableType
 from dace.codegen.prettycode import CodeIOStream
 from dace.config import Config
@@ -529,26 +529,6 @@ def ndcopy_to_strided_copy(
         return None
 
 
-def index_to_cpp(
-    index: symbolic.SymbolicType,
-    sdfg: SDFG,
-    codegen: Optional["TargetCodeGenerator"] = None,
-    framecode: Optional["DaCeCodeGenerator"] = None,
-) -> str:
-    """Converts an index to C++. A container that the index reads (``i + off[0]``) is accessed by the name it has in
-    the generated code, which differs from its name in the SDFG for, e.g., persistent data."""
-    accesses = {}
-    if isinstance(index, sp.Basic):
-        for access in index.atoms(symbolic.Subscript):
-            name = str(access.args[0])
-            if name in sdfg.arrays:
-                memlet = mmlt.Memlet(data=name, subset=subsets.Range.from_indices(access.args[1:]))
-                text = cpp_array_expr(sdfg, memlet, codegen=codegen, framecode=framecode)
-                # A symbol prints as its name, here the C++ text of the access
-                accesses[access] = sp.Symbol(text)
-    return sym2cpp(index.xreplace(accesses) if accesses else index)
-
-
 def cpp_offset_expr(
     d: data.Data,
     subset_in: subsets.Subset,
@@ -556,7 +536,6 @@ def cpp_offset_expr(
     packed_veclen=1,
     indices=None,
     sdfg: SDFG | None = None,
-    codegen: Optional["TargetCodeGenerator"] = None,
     framecode: Optional["DaCeCodeGenerator"] = None,
 ) -> str:
     """Creates a C++ expression that can be added to a pointer in order
@@ -569,9 +548,8 @@ def cpp_offset_expr(
                           vector length that the final offset should be
                           divided by.
     :param indices: A tuple of indices to use for expression.
-    :param sdfg: The SDFG of the containers that the offset may read (see ``index_to_cpp``).
-    :param codegen: The code generator that names these containers.
-    :param framecode: The frame code generator that names them if there is no ``codegen``.
+    :param sdfg: The SDFG of the containers that the offset may read (e.g., ``i + off[0]``).
+    :param framecode: The frame code generator that names these containers.
     :return: A string in C++ syntax with the correct offset
     """
     # Offset according to parameters, then offset according to array
@@ -588,7 +566,17 @@ def cpp_offset_expr(
     if packed_veclen > 1:
         index /= packed_veclen
 
-    return sym2cpp(index) if sdfg is None else index_to_cpp(index, sdfg, codegen, framecode)
+    if sdfg is not None and isinstance(index, sp.Basic):
+        # A container has another name in the generated code if it is, e.g., persistent
+        reads = {r: str(r.args[0] if r.args else r) for r in index.atoms(symbolic.Subscript, sp.Symbol)}
+        index = index.xreplace(
+            {
+                read: sp.Symbol(unparse_interstate_edge(symbolic.symstr(read), sdfg, codegen=framecode))
+                for read, name in reads.items()
+                if name in sdfg.arrays
+            }
+        )
+    return sym2cpp(index)
 
 
 def cpp_array_expr(
@@ -609,7 +597,9 @@ def cpp_array_expr(
     s = subset if relative_offset else subsets.Range.from_indices(offset)
     o = offset if relative_offset else None
     desc = sdfg.arrays[memlet.data] if referenced_array is None else referenced_array
-    offset_cppstr = cpp_offset_expr(desc, s, o, packed_veclen, indices, sdfg, codegen, framecode)
+    if framecode is None and codegen is not None:
+        framecode = codegen._frame
+    offset_cppstr = cpp_offset_expr(desc, s, o, packed_veclen, indices, sdfg, framecode)
 
     if with_brackets:
         if codegen is not None:
@@ -662,7 +652,7 @@ def cpp_ptr_expr(
     if isinstance(indices, str):
         offset_cppstr = indices
     else:
-        offset_cppstr = cpp_offset_expr(desc, s, o, indices=indices, sdfg=sdfg, codegen=codegen)
+        offset_cppstr = cpp_offset_expr(desc, s, o, indices=indices, sdfg=sdfg, framecode=codegen._frame)
     dname = codegen.ptr(memlet.data, desc, sdfg, memlet.subset)
 
     if defined_type == DefinedType.Scalar:
@@ -901,7 +891,6 @@ def connected_to_gpu_memory(node: nodes.Node, state: SDFGState, sdfg: SDFG):
 def unparse_tasklet(
     sdfg, cfg, state_id, dfg, node, function_stream, callsite_stream, locals, ldepth, toplevel_schedule, codegen
 ):
-
     if node.label is None or node.label == "":
         return ""
 
@@ -1323,7 +1312,7 @@ class DaCeKeywordRemover(ExtNodeTransformer):
                             )
                             newnode = ast.Name(
                                 id=f"{array_interface_name}"
-                                f"[{cpp_array_expr(self.sdfg, memlet, with_brackets=False, codegen=self.codegen)}]"
+                                f"[{cpp_array_expr(self.sdfg, memlet, with_brackets=False, framecode=self.codegen._frame)}]"
                                 f" = {cppunparse.cppunparse(value, expr_semicolon=False)};"
                             )
                     return self._replace_assignment(newnode, node)
