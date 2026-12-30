@@ -356,8 +356,9 @@ HOIST_GUARDS = "hoist_guards"
 NORMALIZE_ROUNDS = 3
 NORMALIZE_DRIVERS = ("LoopInvariantCodeMotion",)
 #: Round caps of the inner (collapse x fuse x fuse states) and outer (permute, inner, condition fusion) fixpoints.
-FUSION_INNER_ROUNDS = 4
-FUSION_OUTER_ROUNDS = 3
+#: cloudsc_monolith makes progress until inner round 4 (counted from 0), and round 5 confirms it.
+FUSION_INNER_ROUNDS = 6
+FUSION_OUTER_ROUNDS = 4
 
 
 def prepared(units: list[ppl.Pass]) -> list[ppl.Pass]:
@@ -677,8 +678,9 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             MoveLoopIntoMapGated(target=target),
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),
             PhaseFixpoint("fusion", inner_round, FUSION_INNER_ROUNDS),
-            # Conditionals whose neighbours became maps move into maps for the next round.
-            NormalizeGuards(final_distribute=True),
+            # Conditionals whose neighbours became maps move into maps for the next round. Not around a sole map: the
+            # next unit puts that guard back outside, and the two would undo each other in every round.
+            NormalizeGuards(final_distribute=True, keep_unswitched=True),
             NormalizeGuards(),
             NormalizeMapBody(),
             *(after() if after is not None else []),

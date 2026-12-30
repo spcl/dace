@@ -730,6 +730,8 @@ def detect_induction_variables(loop: LoopRegion) -> dict[str, InductionVariable]
 def without_names(boxes: Iterable[subsets.Range], names: set[str]) -> list[subsets.Range]:
     """The ``boxes`` that name none of ``names``, neither as a symbol nor as a container their bounds read. A box over a
     name stands for other elements once the name is assigned again."""
+    if not names:
+        return list(boxes)  # Most callers have assigned nothing: do not collect the names of every box
     return [
         box
         for box in boxes

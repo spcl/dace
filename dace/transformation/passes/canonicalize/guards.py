@@ -2512,6 +2512,12 @@ class NormalizeGuards(ppl.Pass):
         default=False,
         desc="Run only the sink rows, ending with a splice of maps-only guards (incl. merged arms) into their maps.",
     )
+    keep_unswitched = Property(
+        dtype=bool,
+        default=False,
+        desc="With ``final_distribute``: leave the guards around sole maps outside them, where row 2 puts them. For a "
+        "fixpoint in which row 2 runs next: a guard sunk there only comes back out.",
+    )
     rows = ListProperty(
         element_type=int,
         default=[1, 2, 3, 4, 5, 6],
@@ -2519,9 +2525,15 @@ class NormalizeGuards(ppl.Pass):
         "in a branch into a three-armed chain before row 5 merges it, innermost first, into one selecting map.",
     )
 
-    def __init__(self, final_distribute: bool = False, rows: tuple[int, ...] = (1, 2, 3, 4, 5, 6)) -> None:
+    def __init__(
+        self,
+        final_distribute: bool = False,
+        rows: tuple[int, ...] = (1, 2, 3, 4, 5, 6),
+        keep_unswitched: bool = False,
+    ) -> None:
         super().__init__()
         self.final_distribute = final_distribute
+        self.keep_unswitched = keep_unswitched
         self.rows = list(rows)
 
     def modifies(self) -> ppl.Modifies:
@@ -2562,7 +2574,7 @@ class NormalizeGuards(ppl.Pass):
     def sink_guards_to_maps(self, sdfg: SDFG, facts: GuardFactCache | None = None) -> int:
         """Row 3: sink maps-only guard arms into their maps, keeping row-2 canonical placement when active."""
         facts = facts or GuardFactCache(sdfg)
-        keep_unswitched = not self.final_distribute and 2 in self.rows
+        keep_unswitched = self.keep_unswitched or (not self.final_distribute and 2 in self.rows)
         total = 0
         while True:
             moved = move_guards_into_maps(sdfg, keep_unswitched)
@@ -2634,7 +2646,7 @@ class NormalizeGuards(ppl.Pass):
         if self.final_distribute:
             # Splice merged guards once after sinking consecutive map guards.
             total = self.sink_guards_to_maps(sdfg)
-            total += distribute_guards_into_maps(sdfg, any_chain=True)
+            total += distribute_guards_into_maps(sdfg, any_chain=True, keep_unswitched=self.keep_unswitched)
             return total or None
         total = 0
         facts = GuardFactCache(sdfg)
