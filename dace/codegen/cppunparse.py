@@ -143,6 +143,10 @@ _CTYPE_NAMES = frozenset(typeclass.ctype for typeclass in dtypes.TYPECLASS_TO_ST
 _IMPLICITLY_CONVERTING_TYPES = frozenset(dtypes.FLOAT_TYPES - {dtypes.float32, dtypes.float64})
 
 
+def _is_int_literal(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int
+
+
 def _is_str_constant(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
@@ -1475,6 +1479,10 @@ class CPPUnparser:
     def _BinOp(self, t):
         if self.write_integer_literals(t) or self._complex_literal_fold(t):
             return
+        if isinstance(t.op, ast.LShift) and _is_int_literal(t.left) and not _is_int_literal(t.right):
+            # A literal takes the count's type, as in NumPy: ``1 << s`` of a 64-bit ``s`` shifts 64 bits
+            zero = ast.BinOp(left=ast.Constant(value=0), op=ast.Mult(), right=t.right)
+            t = ast.BinOp(left=ast.BinOp(left=t.left, op=ast.Add(), right=zero), op=t.op, right=t.right)
         if self._is_floored(t.op):
             self._modulo_call(self.floored_functions[type(t.op)], t.left, t.right)
         # Operations that require a function call
@@ -1788,6 +1796,11 @@ class CPPUnparser:
     def _Call(self, t: ast.Call):
         if cpf_lowering.standalone_c() and self.c_decltype_complex(t):
             return
+        if isinstance(t.func, ast.Name) and t.func.id == "ipow" and len(t.args) == 2 and _is_int_literal(t.args[0]):
+            if not _is_int_literal(t.args[1]):
+                zero = ast.BinOp(left=ast.Constant(value=0), op=ast.Mult(), right=t.args[1])
+                widened = ast.BinOp(left=t.args[0], op=ast.Add(), right=zero)
+                t = ast.Call(func=t.func, args=[widened, t.args[1]], keywords=[])
         # ``z.real()`` / ``z.imag()``, the ``std::complex`` member spelling a tasklet may carry (dace-fortran's
         # ``DBLE(z)``): ``_Attribute`` would add a second pair of parentheses
         if isinstance(t.func, ast.Attribute) and t.func.attr in ("real", "imag") and not t.args and not t.keywords:
