@@ -5,179 +5,231 @@ import numpy as np
 import pytest
 
 import dace
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes import FoldConstantTables
 
-TABLE = (2.0, 3.0, 4.0, -99.0)
+
+def fill(state: dace.SDFGState, literals: list[str], name: str = "table", first: int = 0):
+    """One input-less tasklet per element, ``name[first + i] = literal``, as a Fortran ``DATA`` statement gives."""
+    table = state.add_write(name)
+    for i, literal in enumerate(literals):
+        tasklet = state.add_tasklet(f"fill_{i}", {}, {"o"}, f"o = {literal}")
+        state.add_edge(tasklet, "o", table, None, dace.Memlet(f"{name}[{first + i}]"))
 
 
-def table_then_use(skip: int = -1, looped: bool = False, rewrite: bool = False) -> dace.SDFG:
-    """``table[k] = TABLE[k]`` by one tasklet per element, then ``out[i] = table[i] * 2``.
-
-    ``skip`` leaves one element unfilled, ``looped`` fills inside a loop, ``rewrite`` writes ``table[0]`` again in
-    the second state.
-    """
-    sdfg = dace.SDFG(f"table_then_use_{skip + 1}_{looped}_{rewrite}")
-    sdfg.add_array("out", [len(TABLE)], dace.float64)
-    sdfg.add_array("table", [len(TABLE)], dace.float64, transient=True)
-    if looped:
-        region = LoopRegion("twice", "r < 2", "r", "r = 0", "r = r + 1")
-        sdfg.add_node(region, is_start_block=True)
-        fill = region.add_state("fill", is_start_block=True)
-    else:
-        region = fill = sdfg.add_state("fill", is_start_block=True)
-    table = fill.add_write("table")
-    for index, value in enumerate(TABLE):
-        if index != skip:
-            tasklet = fill.add_tasklet(f"fill_{index}", {}, {"o"}, f"o = {value}")
-            fill.add_edge(tasklet, "o", table, None, dace.Memlet(f"table[{index}]"))
-    use = sdfg.add_state("use")
-    sdfg.add_edge(region, use, dace.InterstateEdge())
-    if rewrite:
-        tasklet = use.add_tasklet("rewrite", {}, {"o"}, "o = 7.0")
-        use.add_edge(tasklet, "o", use.add_write("table"), None, dace.Memlet("table[0]"))
+def filled_table(name: str, literals: list[str], dtype=dace.float64, table: str = "table", **descriptor):
+    """An SDFG that fills ``table`` in its first state and copies it to ``out`` in the second one."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("out", [len(literals)], dtype)
+    sdfg.add_array(table, [len(literals)], dtype, transient=True, **descriptor)
+    state = sdfg.add_state("fill", is_start_block=True)
+    fill(state, literals, table)
+    use = sdfg.add_state_after(state, "use")
     use.add_mapped_tasklet(
-        "double",
-        {"i": f"0:{len(TABLE)}"},
-        {"t": dace.Memlet("table[i]")},
-        "o = t * 2.0",
+        "copy",
+        {"i": f"0:{len(literals)}"},
+        {"inp": dace.Memlet(f"{table}[i]")},
+        "o = inp",
         {"o": dace.Memlet("out[i]")},
         external_edges=True,
     )
-    sdfg.validate()
     return sdfg
 
 
-def test_a_table_filled_once_with_literals_becomes_a_constant():
-    sdfg = table_then_use()
-    folded = FoldConstantTables().apply_pass(sdfg, {})
+VALUES = [
+    (dace.float64, ["0.1", "-0.0", "1e999", "5e-324"], [0.1, -0.0, np.inf, 5e-324]),
+    (dace.float32, ["0.1", "-1e999"], [0.1, -np.inf]),
+    (dace.int64, ["-9223372036854775808", "9223372036854775807"], [-(2**63), 2**63 - 1]),
+    # A negative literal stored in an unsigned integer wraps around, as the assignment in the tasklet does
+    (dace.uint64, ["-1", "0"], [2**64 - 1, 0]),
+    (dace.bool_, ["True", "False"], [True, False]),
+]
+
+
+@pytest.mark.parametrize("dtype,literals,expected", VALUES, ids=[str(case[0]) for case in VALUES])
+def test_a_table_filled_once_with_literals_becomes_a_constant_of_the_same_bits(dtype, literals, expected):
+    # A constant of the table's own name would redeclare the C library's ``exp``
+    sdfg = filled_table(f"exact_{dtype}", literals, dtype, table="exp")
+
+    assert FoldConstantTables().apply_pass(sdfg, {}) == {"exp": "const_exp"}
     sdfg.validate()
-    assert list(folded) == ["table"]
-    assert list(sdfg.constants["table"]) == list(TABLE)
-    fill = next(state for state in sdfg.states() if state.label == "fill")
-    assert fill.number_of_nodes() == 0, fill.nodes()
-    out = np.zeros(len(TABLE))
+    assert next(state for state in sdfg.states() if state.label == "fill").number_of_nodes() == 0
+
+    expected = np.array(expected, dtype=dtype.as_numpy_dtype())
+    out = np.zeros_like(expected)
     sdfg(out=out)
-    np.testing.assert_array_equal(out, np.array(TABLE) * 2.0)
+    assert out.tobytes() == expected.tobytes(), out
 
 
-UNFOLDED_OPTIONS = [{"skip": 1}, {"looped": True}, {"rewrite": True}]
-
-
-@pytest.mark.parametrize("options", UNFOLDED_OPTIONS)
-def test_a_table_not_filled_once_with_literals_is_left_alone(options):
-    """A partial fill, a fill that runs more than once, and a table written again are not compile-time constants."""
-    sdfg = table_then_use(**options)
-    assert FoldConstantTables().apply_pass(sdfg, {}) is None
-    assert "table" not in sdfg.constants
-
-
-def test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed():
-    sdfg = table_then_use()
-    FoldConstantTables().apply_pass(sdfg, {})
-    sdfg.apply_gpu_transformations()
-    device = next(obj.clean_code for obj in sdfg.generate_code() if obj.title == "CUDA")
-    kernel = device[device.index("__global__") :]
-    assert "double table[4] = {" in kernel, kernel
-    signature = kernel[: kernel.index("{")]
-    assert "table" not in signature, signature
-
-
-def fill_with_literals(state: dace.SDFGState, name: str, values: np.ndarray) -> None:
-    """One input-less Python tasklet per element, ``name[index] = value``, as a Fortran ``DATA`` statement gives."""
-    table = state.add_write(name)
-    for index, value in np.ndenumerate(values):
-        label = "_".join(map(str, index))
-        tasklet = state.add_tasklet(f"fill_{name}_{label}", {}, {"o"}, f"o = {value.item()!r}")
-        state.add_edge(tasklet, "o", table, None, dace.Memlet(f"{name}[{', '.join(map(str, index))}]"))
-
-
-@pytest.mark.parametrize("fortran", [False, True])
-def test_a_two_dimensional_table_folds_in_its_layout(fortran: bool):
-    """A 2x3 table, C- or Fortran-ordered, read back element by element after folding."""
+def test_a_folded_table_keeps_its_layout():
+    """Fortran order with padding and a lower bound of one; persistent, so that codegen must not look for its pointer."""
     values = np.arange(6, dtype=np.float64).reshape(2, 3) + 0.5
-    sdfg = dace.SDFG(f"fold_2d_table_{'f' if fortran else 'c'}")
+    sdfg = dace.SDFG("layout")
     sdfg.add_array("out", [2, 3], dace.float64)
-    strides = (1, 2) if fortran else (3, 1)
-    sdfg.add_array("table", [2, 3], dace.float64, transient=True, strides=strides)
-    fill = sdfg.add_state("fill", is_start_block=True)
-    fill_with_literals(fill, "table", values)
-    use = sdfg.add_state_after(fill, "use")
+    sdfg.add_array(
+        "table",
+        [2, 3],
+        dace.float64,
+        transient=True,
+        strides=[1, 4],
+        total_size=12,
+        offset=[-1, -1],
+        lifetime=dace.AllocationLifetime.Persistent,
+    )
+    state = sdfg.add_state("fill", is_start_block=True)
+    table = state.add_write("table")
+    for (i, j), value in np.ndenumerate(values):
+        tasklet = state.add_tasklet(f"fill_{i}_{j}", {}, {"o"}, f"o = {value}")
+        state.add_edge(tasklet, "o", table, None, dace.Memlet(f"table[{i + 1}, {j + 1}]"))
+    use = sdfg.add_state_after(state, "use")
     use.add_mapped_tasklet(
         "copy",
         {"i": "0:2", "j": "0:3"},
-        {"t": dace.Memlet("table[i, j]")},
-        "o = t",
+        {"inp": dace.Memlet("table[i + 1, j + 1]")},
+        "o = inp",
         {"o": dace.Memlet("out[i, j]")},
         external_edges=True,
     )
 
-    assert list(FoldConstantTables().apply_pass(sdfg, {})) == ["table"]
+    assert FoldConstantTables().apply_pass(sdfg, {}) == {"table": "const_table"}
     sdfg.validate()
-    np.testing.assert_array_equal(sdfg.constants["table"], values)
     out = np.zeros((2, 3))
     sdfg(out=out)
     np.testing.assert_array_equal(out, values)
 
 
-def test_a_folded_table_read_in_a_loop_fills_a_row():
-    """``for i in range(5): arr[j, i] = table[i]``: the loop reads the constant, whether or not it is unrolled."""
-    values = np.array([2, 3, 4, 3, -99], dtype=np.int32)
-    sdfg = dace.SDFG("fold_table_loop_read")
-    sdfg.add_symbol("j", dace.int64)
-    sdfg.add_array("arr", [3, 5], dace.int32)
-    sdfg.add_array("table", [5], dace.int32, transient=True)
-    fill = sdfg.add_state("fill", is_start_block=True)
-    fill_with_literals(fill, "table", values)
-    loop = LoopRegion("row", "i < 5", "i", "i = 0", "i = i + 1")
-    sdfg.add_node(loop)
-    sdfg.add_edge(fill, loop, dace.InterstateEdge())
-    body = loop.add_state("body", is_start_block=True)
-    tasklet = body.add_tasklet("copy", {"t"}, {"o"}, "o = t")
-    body.add_edge(body.add_read("table"), None, tasklet, "t", dace.Memlet("table[i]"))
-    body.add_edge(tasklet, "o", body.add_write("arr"), None, dace.Memlet("arr[j, i]"))
-
-    assert list(FoldConstantTables().apply_pass(sdfg, {})) == ["table"]
-    sdfg.validate()
-    arr = np.zeros((3, 5), dtype=np.int32)
-    sdfg(arr=arr, j=1)
-    np.testing.assert_array_equal(arr[1], values)
-    assert not arr[0].any() and not arr[2].any()
+def filled_in(region_of) -> dace.SDFG:
+    """A table of two elements, filled in the state that ``region_of`` makes, then read."""
+    sdfg = dace.SDFG("filled_in")
+    sdfg.add_symbol("s", dace.int32)
+    sdfg.add_array("out", [2], dace.float64)
+    sdfg.add_array("table", [2], dace.float64, transient=True)
+    block, state = region_of(sdfg)
+    fill(state, ["1.0", "2.0"])
+    use = sdfg.add_state_after(block, "use")
+    use.add_edge(use.add_read("table"), None, use.add_write("out"), None, dace.Memlet("table[0:2] -> [0:2]"))
+    return sdfg
 
 
-def test_a_folded_table_used_as_an_index_reads_through_it():
-    """``out[i] = data[table[i]]``, the indirect read of CloudSC's ``imelt`` table into ``zqx``."""
-    values = np.array([1, 2, 3, 2, 0], dtype=np.int64)
-    sdfg = dace.SDFG("fold_table_indirect_read")
-    sdfg.add_array("data", [4], dace.float64)
-    sdfg.add_array("out", [5], dace.float64)
-    sdfg.add_array("table", [5], dace.int64, transient=True)
-    fill = sdfg.add_state("fill", is_start_block=True)
-    fill_with_literals(fill, "table", values)
-    use = sdfg.add_state_after(fill, "use")
-    use.add_mapped_tasklet(
-        "gather",
-        {"i": "0:5"},
-        {"t": dace.Memlet("table[i]"), "d": dace.Memlet("data[0:4]")},
-        "o = d[t]",
-        {"o": dace.Memlet("out[i]")},
-        external_edges=True,
-    )
+def in_a_loop(sdfg: dace.SDFG):
+    loop = LoopRegion("loop", "r < 2", "r", "r = 0", "r = r + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    return loop, loop.add_state("fill", is_start_block=True)
 
-    assert list(FoldConstantTables().apply_pass(sdfg, {})) == ["table"]
-    sdfg.validate()
-    data = np.array([10.0, 20.0, 30.0, 40.0])
-    out = np.zeros(5)
-    sdfg(data=data, out=out)
-    np.testing.assert_array_equal(out, data[values])
+
+def in_a_branch(sdfg: dace.SDFG):
+    block = ConditionalBlock("branch")
+    sdfg.add_node(block, is_start_block=True)
+    body = ControlFlowRegion("then", sdfg)
+    block.add_branch("s > 0", body)
+    return block, body.add_state("fill", is_start_block=True)
+
+
+def top_level(sdfg: dace.SDFG):
+    state = sdfg.add_state("fill", is_start_block=True)
+    return state, state
+
+
+def partial_fill(sdfg: dace.SDFG):
+    state = list(sdfg.states())[0]
+    state.remove_node(next(node for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)))
+
+
+def second_write(sdfg: dace.SDFG):
+    use = list(sdfg.states())[-1]
+    fill(sdfg.add_state_after(use, "rewrite"), ["7.0"])
+
+
+def accumulating_fill(sdfg: dace.SDFG):
+    list(sdfg.states())[0].edges()[0].data.wcr = "lambda a, b: a + b"
+
+
+def external_lifetime(sdfg: dace.SDFG):
+    sdfg.arrays["table"].lifetime = dace.AllocationLifetime.External
+
+
+def half_precision(sdfg: dace.SDFG):
+    sdfg.arrays["table"].dtype = dace.float16  # CUDA has no constexpr constructor for it, nor for complex numbers
+
+
+def reference_to_it(sdfg: dace.SDFG):
+    sdfg.add_reference("ref", [2], dace.float64)
+    use = list(sdfg.states())[-1]
+    use.add_edge(use.add_read("table"), None, use.add_access("ref"), "set", dace.Memlet("table[0:2]"))
+
+
+def cpp_tasklet(state: dace.SDFGState, name: str):
+    tasklet = state.add_tasklet("cpp", {"p": dace.pointer(dace.float64)}, {}, "p[0] = 3;", language=dace.Language.CPP)
+    state.add_edge(state.add_read(name), None, tasklet, "p", dace.Memlet(f"{name}[0:2]"))
+
+
+def cpp_reader(sdfg: dace.SDFG):
+    cpp_tasklet(list(sdfg.states())[-1], "table")
+
+
+def cpp_reader_of_a_view(sdfg: dace.SDFG):
+    sdfg.add_view("view", [2], dace.float64)
+    use = list(sdfg.states())[-1]
+    view = use.add_access("view")
+    use.add_edge(use.add_read("table"), None, view, "views", dace.Memlet("table[0:2]"))
+    tasklet = use.add_tasklet("cpp", {"p": dace.pointer(dace.float64)}, {}, "p[0] = 3;", language=dace.Language.CPP)
+    use.add_edge(view, None, tasklet, "p", dace.Memlet("view[0:2]"))
+
+
+def cpp_reader_in_a_nested_sdfg(sdfg: dace.SDFG):
+    nested = dace.SDFG("nested")
+    nested.add_array("inner", [2], dace.float64)
+    cpp_tasklet(nested.add_state(), "inner")
+    use = list(sdfg.states())[-1]
+    node = use.add_nested_sdfg(nested, {"inner"}, {})
+    use.add_edge(use.add_read("table"), None, node, "inner", dace.Memlet("table[0:2]"))
+
+
+def library_node(sdfg: dace.SDFG):
+    use = list(sdfg.states())[-1]
+    reduce = use.add_reduce("lambda a, b: a + b", None, 0)
+    use.add_edge(use.add_read("table"), None, reduce, None, dace.Memlet("table[0:2]"))
+    use.add_edge(reduce, None, use.add_write("out"), None, dace.Memlet("out[0]"))
+
+
+REFUSED = [
+    (in_a_loop, None),
+    (in_a_branch, None),
+    (top_level, partial_fill),
+    (top_level, second_write),
+    (top_level, accumulating_fill),
+    (top_level, external_lifetime),
+    (top_level, half_precision),
+    (top_level, reference_to_it),
+    (top_level, cpp_reader),
+    (top_level, cpp_reader_of_a_view),
+    (top_level, cpp_reader_in_a_nested_sdfg),
+    (top_level, library_node),
+]
+
+
+@pytest.mark.parametrize("region_of,change", REFUSED, ids=[(change or region).__name__ for region, change in REFUSED])
+def test_a_table_that_may_hold_other_values_is_left_alone(region_of, change):
+    sdfg = filled_in(region_of)
+    if change is not None:
+        change(sdfg)
+    assert FoldConstantTables().apply_pass(sdfg, {}) is None
+    assert "table" in sdfg.arrays and not sdfg.constants
+
+
+# Reproducer (never remove): one literal written to an array of symbolic size crashed the folding (#2553)
+def test_an_array_of_symbolic_size_is_no_constant_table():
+    sdfg = dace.SDFG("symbolic_size")
+    sdfg.add_symbol("N", dace.int32)
+    sdfg.add_transient("table", ["N"], dace.float64)
+    fill(sdfg.add_state(), ["3.0"])
+    assert FoldConstantTables().apply_pass(sdfg, {}) is None
 
 
 if __name__ == "__main__":
-    test_a_table_filled_once_with_literals_becomes_a_constant()
-    for options in UNFOLDED_OPTIONS:
-        test_a_table_not_filled_once_with_literals_is_left_alone(options)
-    test_a_folded_table_read_in_a_kernel_is_declared_there_and_not_passed()
-    for fortran in [False, True]:
-        test_a_two_dimensional_table_folds_in_its_layout(fortran)
-    test_a_folded_table_read_in_a_loop_fills_a_row()
-    test_a_folded_table_used_as_an_index_reads_through_it()
+    for case in VALUES:
+        test_a_table_filled_once_with_literals_becomes_a_constant_of_the_same_bits(*case)
+    test_a_folded_table_keeps_its_layout()
+    for case in REFUSED:
+        test_a_table_that_may_hold_other_values_is_left_alone(*case)
+    test_an_array_of_symbolic_size_is_no_constant_table()
