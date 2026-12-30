@@ -89,9 +89,10 @@ def test_an_automatic_barrier_in_a_team_is_a_team_barrier():
 N = 64
 
 
-def two_loops_sdfg(name: str, read: str, barrier: bool) -> dace.SDFG:
+def two_loops_sdfg(name: str, read: str, barrier: bool, split: bool = False) -> dace.SDFG:
     """A team runs ``A[i] = x[i] + 1`` then ``B[i] = 2 * A[read]``, two static ``omp for`` loops over ``0:N`` in one
-    state with no barrier between them, and, with ``barrier``, a grid ``Sync`` in a state after them."""
+    state with no barrier between them, and, with ``barrier``, a grid ``Sync`` in a state after them. ``split`` puts the
+    second loop into a state of its own."""
     body = dace.SDFG(f"{name}_body")
     for array, size in (("x", N), ("A", N + 1), ("B", N)):
         body.add_array(array, (size,), dace.float64)
@@ -101,6 +102,10 @@ def two_loops_sdfg(name: str, read: str, barrier: bool) -> dace.SDFG:
         ("first", {"v": dace.Memlet("x[i]")}, "a = v + 1", {"a": dace.Memlet("A[i]")}, {}, {"A": a_node}),
         ("second", {"a": dace.Memlet(f"A[{read}]")}, "b = 2 * a", {"b": dace.Memlet("B[i]")}, {"A": a_node}, {}),
     ):
+        if split and label == "second":
+            stage = body.add_state_after(stage, "stage_two")
+            a_node = stage.add_access("A")
+            input_nodes = {"A": a_node}
         tasklet, entry, exit_ = stage.add_mapped_tasklet(
             label,
             {"i": f"0:{N}"},
@@ -160,6 +165,19 @@ def test_a_loop_reading_another_iterations_element_without_a_barrier_is_refused(
     sdfg = two_loops_sdfg("omp_explicit_barriers_race", "i + 1", barrier=True)
     sdfg.validate()
     with pytest.raises(dace.sdfg.InvalidSDFGError, match="first_map .* second_map .* shares A"):
+        sdfg.generate_code()
+
+
+# Reproducer (never remove): a loop without its barrier raced with a loop of the next state, which validation never
+# looked at (sync nowait_violations, B12 review)
+@pytest.mark.parametrize("read,refused", [("i + 1", True), ("i", False)])
+def test_a_loop_of_the_next_state_needs_the_barrier_too(read, refused):
+    sdfg = two_loops_sdfg(f"omp_split_{'race' if refused else 'same'}", read, barrier=True, split=True)
+    sdfg.validate()
+    if refused:
+        with pytest.raises(dace.sdfg.InvalidSDFGError, match="first_map .* second_map .* shares A"):
+            sdfg.generate_code()
+    else:
         sdfg.generate_code()
 
 
