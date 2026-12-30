@@ -3536,6 +3536,13 @@ class LiftScans(ppl.Pass):
             staging = tuple(
                 n.data for n in chain if isinstance(n, nodes.AccessNode) and n.data != counter and n.data in sdfg.arrays
             )
+            # The scan sums the update's steps alone: any other write of the counter, such as a reset, would be lost
+            if any(
+                node.data == counter and node not in chain and is_written(st, node)
+                for st in loop.states()
+                for node in st.data_nodes()
+            ):
+                continue
             # The lift drops the scalars that stage the update: another access of one would read the bumped counter
             if set(staging) & loop_analysis.control_reads(sdfg) or any(
                 node.data in staging and node not in chain for st in sdfg.states() for node in st.data_nodes()

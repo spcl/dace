@@ -145,6 +145,32 @@ def test_a_scalar_staging_the_bump_is_kept_when_the_body_reads_it():
     assert np.array_equal(start, np.cumsum(m > 0.0))
 
 
+@dace.program
+def counter_reset_by_data(w: dace.int64[N], start: dace.int64[N], cnt: dace.int64[1]):
+    n = 0
+    for i in range(N):
+        start[i] = n
+        n = n + w[i]
+        if w[i] == 0:
+            n = 0
+    cnt[0] = n
+
+
+# Reproducer (never remove): the scalar counter lift summed the steps and dropped the reset (review of LiftScans)
+def test_a_reset_of_a_scalar_counter_is_not_dropped():
+    sdfg = counter_reset_by_data.to_sdfg(simplify=False)
+    canonicalize(sdfg, validate=True)
+    w = np.random.default_rng(1).integers(0, 4, 37)
+    start, cnt = np.zeros(37, np.int64), np.zeros(1, np.int64)
+    sdfg(w=w, start=start, cnt=cnt, N=37)
+    n, want = 0, np.zeros(37, np.int64)
+    for i in range(37):
+        want[i] = n
+        n = 0 if w[i] == 0 else n + w[i]
+    np.testing.assert_array_equal(start, want)
+    assert cnt[0] == n
+
+
 if __name__ == "__main__":
     test_loop_to_reduce_lifts_a_guarded_scalar_tasklet_accumulator()
     test_lift_scans_lifts_a_guarded_scalar_counter_accumulator()
