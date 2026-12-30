@@ -810,15 +810,23 @@ def nest_state_subgraph(
             if edge.data.subset is None:
                 edge.data.subset = Range.from_array(nsdfg.arrays[edge.data.data])
 
-    # Keep connector insertion ordered for deterministic nested interface.
+    # Add nested SDFG node to the input state
+    nested_inputs = dict.fromkeys(sorted({*input_names.values(), *input_arrays}))
+    nested_outputs = dict.fromkeys(sorted({*output_names.values(), *output_arrays}))
     nested_sdfg = state.add_nested_sdfg(
         nsdfg,
-        dict.fromkeys([*input_names.values(), *input_arrays]),
-        dict.fromkeys([*output_names.values(), *output_arrays]),
+        nested_inputs,
+        nested_outputs,
         bound_inside=bound_inside,
         # Declare boundary-only scope symbols at their scope-defined type.
         defined_symbols={**sdfg.symbols, **state_symbols, **symbols_at_top},
     )
+    required_symbols = OrderedSet(nsdfg.used_symbols(False))
+    for name in nested_inputs.keys() | nested_outputs.keys():
+        required_symbols.update(str(symbol) for symbol in nsdfg.arrays[name].free_symbols)
+    nested_sdfg.symbol_mapping = {
+        name: value for name, value in nested_sdfg.symbol_mapping.items() if name in required_symbols
+    }
 
     # Keep the claiming boundary edge per nested connector so later folds can widen and strip scope plumbing.
     reconnected_in: dict[str, MultiConnectorEdge] = {}

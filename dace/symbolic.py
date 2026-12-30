@@ -3401,22 +3401,6 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         return _construct_function_uncached(CMod, a, b)
 
     @staticmethod
-    def is_logical(operand) -> bool:
-        return isinstance(operand, (sympy.core.relational.Relational, sympy.logic.boolalg.BooleanFunction))
-
-    @staticmethod
-    def binop_and(a, b):
-        if _SerializedSymbolicParser.is_logical(a) or _SerializedSymbolicParser.is_logical(b):
-            return sympy.And(a, b)
-        return BITWISE_OPERATOR_FUNCTIONS["BitAnd"](a, b)
-
-    @staticmethod
-    def binop_or(a, b):
-        if _SerializedSymbolicParser.is_logical(a) or _SerializedSymbolicParser.is_logical(b):
-            return sympy.Or(a, b)
-        return BITWISE_OPERATOR_FUNCTIONS["BitOr"](a, b)
-
-    @staticmethod
     def _unary_minus(a):
         return _SerializedSymbolicParser._negate(a)
 
@@ -3433,9 +3417,9 @@ class _SerializedSymbolicParser(ast.NodeVisitor):
         ast.Pow: _binop_pow,
         ast.Mod: _binop_mod,
         ast.FloorDiv: lambda a, b: _construct_function_uncached(py_floor, a, b),
-        # SymPy prints logical And/Or as ``&`` and ``|``, and hand-written SDFG strings use them bitwise
-        ast.BitAnd: binop_and,
-        ast.BitOr: binop_or,
+        # SymPy prints logical And/Or as ``&`` and ``|``; bitwise operations are serialized as function calls
+        ast.BitAnd: sympy.And,
+        ast.BitOr: sympy.Or,
         ast.BitXor: BITWISE_OPERATOR_FUNCTIONS["BitXor"],
         ast.LShift: BITWISE_OPERATOR_FUNCTIONS["LShift"],
         ast.RShift: BITWISE_OPERATOR_FUNCTIONS["RShift"],

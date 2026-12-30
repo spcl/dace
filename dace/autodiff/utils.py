@@ -146,7 +146,7 @@ def add_empty_sdfg_for_node(
 
     nsdfg = dace.SDFG(forward_node.label + "_backward_expansion")
 
-    def get_fwd_descriptor(name):
+    def _get_fwd_descriptor(name):
         """Returns the descriptor and whether it is an input"""
         if name in forward_node.out_connectors:
             return forward_out_desc_with_name(forward_node, context, name), False
@@ -164,7 +164,7 @@ def add_empty_sdfg_for_node(
     for name in required_descriptors:
         if name.endswith("_grad"):
             # hook this up as a gradient
-            desc, is_input = get_fwd_descriptor(name[:-5])
+            desc, is_input = _get_fwd_descriptor(name[:-5])
             if is_input:
                 result.required_grad_names[name[:-5]] = name
             else:
@@ -175,7 +175,7 @@ def add_empty_sdfg_for_node(
             else:
                 inputs.add(name)
         else:
-            desc, is_input = get_fwd_descriptor(name)
+            desc, is_input = _get_fwd_descriptor(name)
             if not is_input:
                 outputs_to_connect_from_forward.append(name)
             inputs.add(name)
@@ -310,8 +310,8 @@ def cast_consts_to_type(code: str, dtype: dace.typeclass) -> str:
         def __init__(self):
             self._in_div_stack = collections.deque()
 
-        def visit_Constant(self, node):
-            if isinstance(node.value, (int, float, complex)) and self._in_div_stack:
+        def visit_Num(self, node):
+            if self._in_div_stack:
                 return ast.copy_location(
                     ast.parse(f"dace.{dtype.to_string()}({astunparse.unparse(node)})").body[0].value, node
                 )
@@ -333,6 +333,14 @@ def cast_consts_to_type(code: str, dtype: dace.typeclass) -> str:
                 node = self.generic_visit(node)
                 self._in_div_stack.popleft()
                 return node
+            else:
+                return self.generic_visit(node)
+
+        def visit_Constant(self, node):
+            if self._in_div_stack:
+                return ast.copy_location(
+                    ast.parse(f"dace.{dtype.to_string()}({astunparse.unparse(node)})").body[0].value, node
+                )
             else:
                 return self.generic_visit(node)
 
@@ -412,52 +420,6 @@ def extract_indices(expression: str) -> dict[str, list[str]]:
     return index_map
 
 
-def index_symbol(name: str, dtype: dtypes.typeclass | None = None) -> symbolic.symbol:
-    """Index of an ``IndexedBase`` access: the DaCe symbol itself, as the executed tasklet code indexes with.
-
-    Not an ``Idx``, whose label must be a SymPy integer: a DaCe symbol is its name and carries no assumption, and an
-    ``Idx`` index would not match the plain one the code built anyway.
-    """
-    return connector_symbol(name, dtype)
-
-
-def replace_bare_symbols(expr: sp.Expr, known: dict[str, sp.Expr]) -> sp.Expr:
-    """Replace every bare sympy Symbol in ``expr`` with the DaCe symbol of the same name.
-
-    The boundary guarantee for this module: no expression leaves it carrying a symbol that would
-    compare unequal to the SDFG's own. SymPy can still introduce one from inside the executed code.
-    """
-    replacements = {}
-    for sym in expr.free_symbols:
-        if type(sym) is not sp.Symbol:
-            continue
-        declared = known.get(sym.name)
-        replacements[sym] = declared if isinstance(declared, symbolic.symbol) else connector_symbol(sym.name)
-    return expr.xreplace(replacements) if replacements else expr
-
-
-def resolve_differentiation_target(expr: sp.Expr, name: str, indices: list[str] | None) -> sp.Expr:
-    """Find, inside ``expr``, the symbol or indexed access that stands for connector ``name``.
-
-    ``expr.diff(...)`` has to see the very instance the expression was built around; a re-minted
-    equivalent differentiates to zero (or to a KroneckerDelta). A connector absent from ``expr``
-    falls back to a fresh instance, where zero is the right derivative anyway.
-    """
-    if indices is None:
-        # sorted() only to keep the fallback deterministic; at most one symbol carries a given name.
-        candidates = sorted((s for s in expr.free_symbols if str(s) == name), key=str)
-        return candidates[0] if candidates else connector_symbol(name)
-
-    wanted = tuple(indices)
-    candidates = sorted(
-        (a for a in expr.atoms(sp.Indexed) if str(a.base) == name and tuple(str(i) for i in a.indices) == wanted),
-        key=str,
-    )
-    if candidates:
-        return candidates[0]
-    return sp.IndexedBase(name)[tuple(index_symbol(index) for index in indices)]
-
-
 def code_to_exprs(
     code: str,
     tasklet: nd.Tasklet,
@@ -484,14 +446,6 @@ def code_to_exprs(
         if connector_dtypes is not None:
             return connector_dtypes.get(conn)
         return declared
-
-    # Symbols reach the generated source through this table instead of being minted inside it from a
-    # bare name: minting here is the only place that still knows their dtypes.
-    symbol_table: dict[str, sp.Expr] = {}
-
-    # Symbols reach the generated source through this table instead of being minted inside it from a
-    # bare name: minting here is the only place that still knows their dtypes.
-    symbol_table: dict[str, sp.Expr] = {}
 
     # Symbols reach the generated source through this table instead of being minted inside it from a
     # bare name: minting here is the only place that still knows their dtypes.

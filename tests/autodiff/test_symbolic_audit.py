@@ -101,34 +101,26 @@ def test_code_to_exprs_yields_dace_symbols():
 
 
 # Reproducer: fix(autodiff): dace symbols, explicit nested-SDFG symbol maps, ordered connectors (e301768284)
-def test_differentiation_target_is_the_instance_inside_the_expression():
-    x_in_expr = symbolic.symbol("x", dace.float64)
-    expr = x_in_expr * 3
-
-    resolved = ad_utils.resolve_differentiation_target(expr, "x", None)
-    assert resolved == x_in_expr
-    assert expr.diff(resolved) == 3
-
-    # A re-minted symbol is what the fix removes: it compares unequal and differentiates to zero.
-    assert expr.diff(sympy.Symbol("x")) == 0
-
-    # A connector that does not occur still yields a DaCe symbol, and a zero derivative.
-    missing = ad_utils.resolve_differentiation_target(expr, "y", None)
-    assert isinstance(missing, symbolic.symbol)
-    assert expr.diff(missing) == 0
-
-
-# Reproducer: fix(autodiff): dace symbols, explicit nested-SDFG symbol maps, ordered connectors (e301768284)
-def test_indexed_differentiation_target_is_the_instance_inside_the_expression():
-    base = sympy.IndexedBase("A")
-    expr = base[ad_utils.index_symbol("i", dace.int64)] * 2
-
-    resolved = ad_utils.resolve_differentiation_target(expr, "A", ["i"])
-    assert resolved is next(iter(expr.atoms(sympy.Indexed)))
-    assert expr.diff(resolved) == 2
-
-    # Rebuilding the access from bare names produces a KroneckerDelta rather than the derivative.
-    assert expr.diff(base[sympy.Idx("i")]).has(sympy.KroneckerDelta)
+@pytest.mark.autodiff
+@pytest.mark.parametrize(
+    "code, subset, dtype",
+    [("c = 3 * x", "X[1]", dace.float64), ("c = 3 * x[i]", "X[0:4]", dace.pointer(dace.float64))],
+)
+def test_the_gradient_is_taken_against_the_symbol_in_the_expression(code: str, subset: str, dtype: dace.typeclass):
+    """A symbol built again compares unequal to it and gives a gradient of zero, or a KroneckerDelta if indexed."""
+    sdfg = dace.SDFG("gradient_against_the_occurrence")
+    sdfg.add_array("X", [4], dace.float64)
+    sdfg.add_array("S", [1], dace.float64)
+    sdfg.add_array("I", [1], dace.int64)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("scale", {"x": dtype, "i": dace.int64}, {"c"}, code)
+    state.add_edge(state.add_read("I"), None, tasklet, "i", dace.Memlet("I[0]"))
+    state.add_edge(state.add_read("X"), None, tasklet, "x", dace.Memlet(subset))
+    state.add_edge(tasklet, "c", state.add_write("S"), None, dace.Memlet("S[0]"))
+    add_backward_pass(sdfg=sdfg, inputs=["X"], outputs=["S"])
+    gradient = np.zeros(4)
+    sdfg(X=np.ones(4), S=np.zeros(1), gradient_X=gradient, gradient_S=np.ones(1), I=np.ones(1, np.int64))
+    assert np.array_equal(gradient, [0, 3, 0, 0])
 
 
 # Issue 3: every backward nested SDFG declares its symbols explicitly.

@@ -158,7 +158,7 @@ class BackwardPassGenerator:
                 self.interstate_symbols[assign_symbol] = assignment
 
         #: Names whose value in the backward pass can differ from the one a forward condition read
-        self.changing_names: OrderedSet[str] = self.find_changing_names()
+        self.changing_names: set[str] = self.find_changing_names()
 
         #: Conditions to store in the forward pass: (block that evaluates it, condition, stored element)
         self.conditions_to_store: list[tuple[ControlFlowBlock, str, Memlet]] = []
@@ -448,31 +448,30 @@ class BackwardPassGenerator:
 
                 bwd_parent_graph.add_edge(src=reversed_loop, dst=bwd_src, data=dace.InterstateEdge())
 
-    def find_changing_names(self) -> OrderedSet[str]:
+    def find_changing_names(self) -> set[str]:
         """Find the data and symbols that the backward pass can not read again to evaluate a forward condition."""
-        assignments: dict[str, OrderedSet[str]] = {}
+        assignments: dict[str, set[str]] = {}
         for edge in self.sdfg.all_interstate_edges():
             for symbol, value in edge.data.assignments.items():
-                assignments.setdefault(symbol, OrderedSet()).add(str(value))
-        loops = [region for region in self.sdfg.all_control_flow_regions() if isinstance(region, LoopRegion)]
-        loop_variables = OrderedSet(loop.loop_variable for loop in loops)
+                assignments.setdefault(symbol, set()).add(str(value))
+        loop_variables = {r.loop_variable for r in self.sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)}
 
         # The backward pass repeats each assignment once, at its start. This gives the same value only if
         # there is one assignment, which reads nothing that changes.
-        changing = OrderedSet(name for name in self.sdfg.arrays if name not in self.read_only_arrays)
+        changing = set(self.sdfg.arrays.keys()) - self.read_only_arrays
         size = -1
         while size != len(changing):
             size = len(changing)
             for symbol, values in assignments.items():
-                reads = {name for value in values for name in CodeBlock(value).get_free_symbols()}
-                if len(values) > 1 or any(name in changing or name in loop_variables for name in reads):
+                reads = set().union(*(CodeBlock(value).get_free_symbols() for value in values))
+                if len(values) > 1 or reads & (changing | loop_variables):
                     changing.add(symbol)
         return changing
 
     def backward_condition(self, edge: dstate.Edge[dace.InterstateEdge]) -> str:
         """Get the expression that gives the value of a forward edge condition in the backward pass."""
         condition = edge.data.condition
-        if not any(name in self.changing_names for name in condition.get_free_symbols()):
+        if not condition.get_free_symbols() & self.changing_names:
             return condition.as_string
 
         # Keep one value per iteration of the enclosing loops
@@ -826,6 +825,7 @@ class BackwardPassGenerator:
             if not isinstance(cleared_out_node, nodes.AccessNode):
                 raise AutoDiffException(f"Expected AccessNode as cleared out node, got {type(cleared_out_node)}")
 
+            # Save the same subset at its original indices before clearing it.
             original_to_tmp_memlet = dace.Memlet(
                 data=backward_node.data,
                 subset=copy.deepcopy(dst_subset),
@@ -892,7 +892,7 @@ class BackwardPassGenerator:
         These are maps that won't have an output in the backward pass and thus can be skipped from the reversal process.
         Note that we do not remove the AccessNode that the no-input map writes to.
         This is because we might need to zero out the gradient of this node.
-        If no zeroing out is necessary, the node will be removed in the _reverse_subgraph function cleanup at the end.
+        If no zeroing out is necessary, the node will be removed in the reverse_subgraph function cleanup at the end.
         """
         for node in nodes_list.copy():  # Iterate over a copy of the list to avoid modification issues
             if isinstance(node, nodes.MapEntry) and len(node.in_connectors) == 0:
