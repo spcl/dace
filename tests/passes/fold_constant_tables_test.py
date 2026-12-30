@@ -46,6 +46,8 @@ VALUES = [
 ]
 
 
+# Reproducer (never remove): a folded table named like a C function did not compile, and -0.0, int64 minimum and a
+# negative literal in an unsigned table changed or failed (#2827)
 @pytest.mark.parametrize("dtype,literals,expected", VALUES, ids=[str(case[0]) for case in VALUES])
 def test_a_table_filled_once_with_literals_becomes_a_constant_of_the_same_bits(dtype, literals, expected):
     # A constant of the table's own name would redeclare the C library's ``exp``
@@ -208,6 +210,8 @@ REFUSED = [
 ]
 
 
+# Reproducer (never remove): a table filled in a branch or written through a reference or a C++ tasklet became a
+# constant, so the program did not compile or wrote read-only memory (#2827)
 @pytest.mark.parametrize("region_of,change", REFUSED, ids=[(change or region).__name__ for region, change in REFUSED])
 def test_a_table_that_may_hold_other_values_is_left_alone(region_of, change):
     sdfg = filled_in(region_of)
