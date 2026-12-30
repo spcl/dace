@@ -306,13 +306,15 @@ def _conflict_warnings(program, *arguments):
     ]
 
 
-def test_non_commuting_update_is_resolved_but_reported():
-    """``b[0] = A[i] - b[0]`` is made race-free -- an atomic update beats a
-    racing one -- but its combiner does not commute, so the result depends on
-    the order iterations apply it. That is a property of the PROGRAM, and it
-    must be reported rather than left looking settled."""
-    warned = _conflict_warnings(_accumulate_wrong_operand_position, np.zeros(8))
-    assert any("order-dependent" in message.lower() for message in warned)
+def test_non_commuting_update_runs_in_order():
+    """``b[0] = A[i] - b[0]`` depends on the order of the iterations, which no conflict resolution preserves."""
+    A = np.random.default_rng(0).random(9)
+    warned = _conflict_warnings(_accumulate_wrong_operand_position, A)
+    assert any("runs sequentially" in message for message in warned)
+    expected = 0.0
+    for value in A:
+        expected = value - expected
+    assert np.allclose(_accumulate_wrong_operand_position(A), expected)
 
 
 def test_chain_becomes_one_contribution():
@@ -516,8 +518,12 @@ def _reads_another_element(a: dace.float64[4], b: dace.float64[64], c: dace.floa
 
 
 @pytest.mark.parametrize("program", [_recurrence, _recurrence_at_index, _index_of_maximum, _reads_another_element])
-def test_races_without_resolution_are_reported(program):
-    assert any("data race" in message for message in _conflict_warnings(program, *_update_arguments()))
+def test_updates_without_resolution_run_in_order(program):
+    arguments, expected = _update_arguments(), _update_arguments()
+    assert any("runs sequentially" in message for message in _conflict_warnings(program, *arguments))
+    program.f(*expected)
+    program(*arguments)
+    assert np.allclose(arguments[0], expected[0])
 
 
 @dace.program

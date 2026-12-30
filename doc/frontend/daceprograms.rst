@@ -588,8 +588,8 @@ The iterations of a map can run at the same time. If several of them update the 
 The frontend turns the following forms into a write-conflict resolution, where ``T`` is an element or a slice of an
 array, such as ``total[0]`` or ``histogram[bins[i]]``:
 
-- Augmented assignments: ``T += x``, also with ``-``, ``*``, ``/``, ``//``, ``**``, ``<<``, ``>>``, ``|``, ``^``, and
-  ``&``. The operator ``%`` is not included, because its result depends on the order of the iterations.
+- Augmented assignments: ``T += x``, also with ``-``, ``*``, ``/``, ``|``, ``^``, and ``&``. The results of other
+  operators, such as ``//`` and ``%``, depend on the order of the iterations.
 - The same updates in other words: ``T = T + x``, ``T = x + T``, or ``T = x + y * z + T - w``. The element can be at any
   position in a sum, a product, or a chain of ``|``, ``^``, or ``&``.
 - Minimum and maximum: ``T = max(T, x)``, ``T = min(x, T, y)``, ``T = np.maximum(T, x)``, as a branch
@@ -607,11 +607,14 @@ Python.
             if values[i] > largest[bins[i]]:
                 largest[bins[i]] = values[i]
 
-All other updates cannot be expressed as a write-conflict resolution, for example ``T = T * x + y``, or a branch that
-also stores the index of the maximum. They cause a warning ("Possible write conflict"), and the result of the program
-depends on which iterations run at the same time. Use a ``for`` loop over a ``range`` instead, or one of the functions
-in the next section. There is no warning if an iteration only reads an element that another one writes, as in
-``a[i] = a[i + 1]``.
+In all other cases, the result depends on the order of the iterations: updates such as ``T = T * x + y``, different
+updates of one element, an update of an element that the map also reads elsewhere, a branch that also stores the index of
+the maximum, or an element that several iterations overwrite. The innermost map with such a conflict then runs
+sequentially, like a ``for`` loop over a ``range``, and a warning ("Possible write conflict") tells which write is the
+reason. To run such a map in parallel, use one of the functions in the next section.
+
+Two cases are the responsibility of the program. There is no warning if an iteration only reads an element that another
+one writes, as in ``a[i] = a[i + 1]``, or if it overwrites an element that depends on data, as in ``a[k[i]] = b[i]``.
 
 
 Atomic Updates

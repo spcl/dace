@@ -19,26 +19,21 @@ Each conflicting write falls into one of four classes:
 
 - **partitioned** — the write subset varies with every enclosing parallel
   parameter, so iterations touch disjoint elements. Nothing to do.
-- **read-modify-write** — the written value is computed from the same element.
-  The region feeding the write is composed into a single update expression over
-  the element and one contribution, the self-read is dropped, and the write
-  carries the equivalent conflict resolution (``b[i] (CR: Sum) = x``), which
-  the code generator applies atomically. Composition sees the WHOLE region, so
-  a self-read sitting in an earlier tasklet — invisible to a per-statement
-  marker, and the cause of conflict resolutions that silently fold a stale
-  value — is folded in rather than dropped.
-- **order-dependent read-modify-write** — the composed update is race-free but
-  its combiner does not commute (``b[i] = a[j] - b[i]``, or a chained
-  ``b[i] += b[i] + a[j]``, whose update is ``2x + y``). It is still resolved,
-  because an atomic update is strictly better than a racing one, and reported:
-  the PROGRAM is order-dependent and no lowering can give it one answer.
-- **conflicting overwrite** — concurrent iterations write the same element with
-  values that do not depend on it (``out[0] = f(A[i])``). No conflict
-  resolution can express "last writer wins"; reported.
-- **neighboring writes** — two writes of an iteration are partitioned on their
-  own, but an iteration writes an element that another iteration writes with
-  the other one (``b[i] += 1; b[i + 1] += 2``). If both are read-modify-writes,
-  both are resolved. Otherwise they are reported.
+- **reduction** — the written value combines the same element with one
+  contribution, in an order that does not matter. The region feeding the write
+  is composed into a single update expression, the self-read is dropped, and
+  the write carries the equivalent conflict resolution
+  (``b[i] (CR: Sum) = x``), which the code generator applies atomically.
+  Composition sees the WHOLE region, so a self-read sitting in an earlier
+  tasklet is folded in rather than dropped. An element is only reduced if all
+  its concurrent updates use the same operation and nothing else in the scope
+  reads it.
+- **order-dependent write** — everything else: an overwrite
+  (``out[0] = f(A[i])``), an update that does not commute
+  (``b[0] = a[i] - b[0]``), or a write to an element that another iteration
+  writes with another statement (``b[i] = x; b[i + 1] = y``). The innermost map
+  whose iterations conflict becomes sequential, so that the result is the one
+  of the equivalent loop.
 - **undecidable** — the graph does not say which element an iteration writes,
   so a collision can be neither proved nor ruled out. Two sources: a scatter
   through a whole-array pointer connector, where the index lives in the
@@ -51,51 +46,53 @@ Each conflicting write falls into one of four classes:
   default — a warning that fires on every scatter teaches people to ignore
   warnings.
 
+Maps with a sequential schedule have no concurrent iterations, so their writes
+are left alone.
+
 The order-independence policy lives in :data:`WCR_OPERATORS` and
 :data:`WCR_CALL_COMBINERS`: a combiner is order-independent only when
-``f(f(x, a), b) == f(f(x, b), a)``, because conflict resolution applies it in
-arbitrary thread order. Note that ``%`` is deliberately absent — it is in the
-classic Python frontend's table, which is why that frontend miscompiles it.
+``f(f(x, a), b) == f(f(x, b), a)`` (apart from rounding), because conflict
+resolution applies it in arbitrary thread order.
 """
 
 import ast
 import copy
 import functools
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
+import sympy
+
 from dace import SDFG, SDFGState, data, dtypes, properties, symbolic
+from dace.frontend import operations
 from dace.frontend.python import astutils
 from dace.memlet import Memlet
 from dace.sdfg import nodes, type_inference
 from dace.sdfg.analysis.intervals import Ranges, SignFacts, proven_nonnegative
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.state import LoopRegion
 from dace.subsets import Range, Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import loop_to_map
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.transformation import explicit_cf_compatible
 
-#: Binary operators that may become a conflict-resolution lambda.
-#:
-#: This is the classic Python frontend's ``augassign_ops`` table MINUS ``%``,
-#: which is not order-independent (``(30 % 17) % 27 == 13`` but
-#: ``(30 % 27) % 17 == 3``). ``/`` is kept: it reorders only within
-#: floating-point rounding, the same tolerance already accepted for ``+``
-#: and ``*``.
+#: Binary operators that may become a conflict-resolution lambda, which applies updates in any order. ``-`` and ``/`` are
+#: sums and products of the inverse. Other operators are not order-independent: ``(30 % 17) % 27 != (30 % 27) % 17`` and
+#: ``5.0 // 0.4 // 1.5 != 5.0 // 1.5 // 0.4``.
 WCR_OPERATORS: dict[type, str] = {
     ast.Add: "+",
     ast.Sub: "-",
     ast.Mult: "*",
     ast.Div: "/",
-    ast.FloorDiv: "//",
-    ast.Pow: "**",
-    ast.LShift: "<<",
-    ast.RShift: ">>",
     ast.BitOr: "|",
     ast.BitXor: "^",
     ast.BitAnd: "&",
 }
+
+#: The schedules of maps that can become sequential
+_HOST_SCHEDULES = (dtypes.ScheduleType.Default, dtypes.ScheduleType.CPU_Multicore, dtypes.ScheduleType.CPU_Persistent)
 
 #: Two-argument functions that fold their accumulator order-independently, and
 #: so may become a conflict-resolution lambda just like :data:`WCR_OPERATORS`.
@@ -112,11 +109,8 @@ class ConflictReport:
     reason: str
     resolved: bool = False
     """Whether the write now carries a conflict resolution (is race-free)."""
-    order_independent: bool = True
-    """Whether the result is independent of the order iterations apply the
-    update. A resolved write that is NOT order-independent is race-free, but
-    its result depends on thread order — the program itself is order-dependent
-    and no lowering can change that."""
+    sequential: bool = False
+    """Whether maps became sequential, so that the write happens in the order of the equivalent loop."""
     decidable: bool = True
     """Whether the graph says which element each iteration writes. A scatter
     through a data-dependent index does not: it may or may not collide, and
@@ -138,7 +132,8 @@ class ResolveWriteConflicts(ppl.Pass):
     """
     Find writes that concurrent iterations of a parallel scope may aim at the
     same element, resolve the ones that are order-independent
-    read-modify-writes into conflict-resolution edges, and report the rest.
+    read-modify-writes into conflict-resolution edges, and run the maps around
+    the others sequentially.
 
     See the module docstring for the classification and the policy tables.
     """
@@ -146,7 +141,7 @@ class ResolveWriteConflicts(ppl.Pass):
     CATEGORY: str = "Correctness"
 
     warn = properties.Property(
-        dtype=bool, default=True, desc="Emit a UserWarning for each conflicting write that could not be resolved"
+        dtype=bool, default=True, desc="Emit a UserWarning for each conflicting write without a conflict resolution"
     )
 
     warn_undecidable = properties.Property(
@@ -188,8 +183,8 @@ class ResolveWriteConflicts(ppl.Pass):
             aliased = _reference_targets(nested_sdfg, reference_targets)
             for state in nested_sdfg.states():
                 conflicting = _conflicting_writes(state, nested_sdfg)
-                updates, reports = _neighboring_writes(state, nested_sdfg, conflicting, aliased)
-                reports += [_classify_and_resolve(state, edge, nested_sdfg, aliased) for edge in conflicting]
+                updates, reports = _related_accesses(state, nested_sdfg, conflicting, aliased)
+                reports += [conflict.resolve(aliased) for conflict in conflicting]
                 for write in updates:
                     # The resolution of another write may have replaced the edge
                     if write.edge in write.state.edges():
@@ -207,30 +202,17 @@ class ResolveWriteConflicts(ppl.Pass):
                 for state in nested_sdfg.states():
                     _connect_updates_to_exit(state)
 
-        if self.warn:
-            for report in unresolved:
+        for report in unresolved + undecidable:
+            if self.warn and report.sequential:
                 warnings.warn(
-                    f"Possible write conflict: {report}. Concurrent iterations of the enclosing "
-                    f"parallel scope write the same element, and the update has no conflict-resolution "
-                    f"equivalent. The generated code contains a data race.",
+                    f"Possible write conflict: {report}. The surrounding map runs sequentially, in the order of the "
+                    f"equivalent loop, because its iterations cannot run in parallel.",
                     UserWarning,
                 )
-            for report in (item for item in resolved if not item.order_independent):
-                # Race-free now, but the program itself is order-dependent: no
-                # lowering can give it a single well-defined answer, so say so
-                # rather than let it look settled.
+            elif self.warn and (report.decidable or report.updates_element):
                 warnings.warn(
-                    f"Order-dependent update: {report}. The write is now applied atomically, but the "
-                    f"combiner does not commute, so the result depends on the order in which the "
-                    f"iterations of the enclosing parallel scope apply it.",
-                    UserWarning,
-                )
-
-        for report in undecidable:
-            if self.warn and report.updates_element:
-                warnings.warn(
-                    f"Possible write conflict: {report}. If two concurrent iterations of the enclosing parallel scope "
-                    f"use the same index, the generated code contains a data race.",
+                    f"Possible write conflict: {report}. Concurrent iterations of the enclosing parallel scope can write "
+                    f"the same element, so the generated code contains a data race.",
                     UserWarning,
                 )
             elif self.warn_undecidable:
@@ -247,34 +229,110 @@ class ResolveWriteConflicts(ppl.Pass):
         )
 
 
-def enclosing_parallel_ranges(
-    state: SDFGState, node: nodes.Node, until: nodes.EntryNode | None = None
-) -> dict[str, tuple | None]:
-    """
-    The parameters of every parallel scope enclosing a node, mapped to the
-    ``(begin, end, step)`` range each iterates over.
-
-    A consume scope's processing-element index has no such range (the number of
-    processing elements is a runtime property), so it maps to None.
-
-    :param state: The state holding the node.
-    :param node: The node whose enclosing scopes to walk.
-    :param until: If given, only the scopes within this one are considered.
-    :return: Parameter name to its range, outermost scope last.
-    """
-    ranges: dict[str, tuple | None] = {}
+def _scopes_around(state: SDFGState, node: nodes.Node, until: nodes.EntryNode | None = None) -> list[nodes.EntryNode]:
+    """The scopes around a node, from the innermost to the outermost, or to the one within ``until``."""
+    scopes: list[nodes.EntryNode] = []
     entry = state.entry_node(node)
     while entry is not None and entry is not until:
-        if isinstance(entry, nodes.MapEntry):
-            ranges.update(zip(entry.map.params, entry.map.range))
-        elif isinstance(entry, nodes.ConsumeEntry):
-            if entry.consume.pe_index:
-                ranges[entry.consume.pe_index] = None
+        scopes.append(entry)
         entry = state.entry_node(entry)
-    return ranges
+    return scopes
 
 
-def _conflicting_writes(state: SDFGState, sdfg: SDFG) -> list[MultiConnectorEdge[Memlet]]:
+def _concurrent(scopes: Sequence[nodes.EntryNode]) -> list[nodes.EntryNode]:
+    """The scopes whose iterations may run at the same time."""
+    return [
+        scope
+        for scope in scopes
+        if scope.schedule != dtypes.ScheduleType.Sequential
+        and not (isinstance(scope, nodes.MapEntry) and all(_is_single(each) for each in scope.map.range))
+    ]
+
+
+def _symbols_in(expressions: Iterable[symbolic.SymbolicType | None]) -> set[str]:
+    """The names of all symbols in expressions."""
+    return {str(symbol) for each in expressions for symbol in symbolic.free_symbols_and_functions(each)}
+
+
+def _is_single(dimension: tuple) -> bool:
+    """Whether a range has one element."""
+    return symbolic.is_zero(dimension[1] - dimension[0])
+
+
+def _run_in_order(scopes: Sequence[nodes.EntryNode], conflict: Callable[[list[nodes.EntryNode]], bool]) -> bool:
+    """
+    Gives maps a sequential schedule, such that no conflict remains: the innermost map if this is enough, or all.
+
+    :param scopes: The scopes around the conflict, from the innermost to the outermost.
+    :param conflict: Whether there is a conflict if only the given scopes are concurrent.
+    :return: False if a scope cannot be sequential, in which case nothing changes.
+    """
+    concurrent = _concurrent(scopes)
+    selected = concurrent
+    for scope in concurrent:
+        if not conflict([other for other in concurrent if other is not scope]):
+            selected = [scope]
+            break
+    # The storage of a map body on a device depends on the schedule
+    if any(not isinstance(each, nodes.MapEntry) or each.schedule not in _HOST_SCHEDULES for each in selected):
+        return False
+    for scope in selected:
+        scope.map.schedule = dtypes.ScheduleType.Sequential
+    return True
+
+
+@dataclass(eq=False)
+class _Conflict:
+    """A write that concurrent iterations may aim at the same element."""
+
+    state: SDFGState
+    edge: MultiConnectorEdge[Memlet]
+    """The innermost edge of the write."""
+    subsets: list[tuple[Subset, Ranges]]
+    """What an iteration writes, with the bounds of symbols that are defined in a nested SDFG."""
+    scopes: list[nodes.EntryNode]
+    """The scopes around the write that share the container, from the innermost to the outermost."""
+
+    def collides(self, concurrent: Sequence[nodes.EntryNode]) -> bool | None:
+        """Whether iterations of the given scopes write the same element. None if this is not known."""
+        if not concurrent:
+            return False
+        parameters: set[str] = set()
+        ranges: dict[str, tuple | None] = {}
+        # The parameters of sequential maps around all concurrent ones do not vary
+        for scope in self.scopes[: max(self.scopes.index(each) for each in concurrent) + 1]:
+            if isinstance(scope, nodes.MapEntry):
+                own = {name: each for name, each in zip(scope.map.params, scope.map.range) if not _is_single(each)}
+                # Bounds that depend on data can differ in every iteration of the scopes around this one
+                own |= {name: None for name, each in own.items() if _symbols_in(each) & scope.in_connectors.keys()}
+            else:
+                # The number of processing elements is only known at runtime
+                own = {scope.consume.pe_index: None} if scope.consume.pe_index else {}
+            ranges.update(own)
+            if scope in concurrent:
+                parameters.update(own)
+        results = []
+        for subset, bounds in self.subsets:
+            local = {name: None if None in limits else (*limits, 1) for name, limits in bounds.items()}
+            results.append(_partitions(subset, parameters, {**ranges, **local}, self.state.sdfg))
+        if all(results):
+            return False
+        return True if False in results else None
+
+    def resolve(self, aliased: set[str]) -> ConflictReport | None:
+        """Adds a conflict resolution, or runs the maps around the write sequentially."""
+        collides = self.collides(_concurrent(self.scopes))
+        if collides is False:
+            return None  # A map became sequential because of another write
+        report = _classify_and_resolve(self.state, self.edge, self.state.sdfg, aliased)
+        if report is not None and not report.resolved:
+            report.decidable = report.decidable and collides is True
+            if report.decidable or report.updates_element:
+                report.sequential = _run_in_order(self.scopes, lambda scopes: self.collides(scopes) is not False)
+        return report
+
+
+def _conflicting_writes(state: SDFGState, sdfg: SDFG) -> list[_Conflict]:
     """
     The innermost write edges whose subset does not partition across the
     enclosing parallel scopes.
@@ -283,7 +341,7 @@ def _conflicting_writes(state: SDFGState, sdfg: SDFG) -> list[MultiConnectorEdge
     outer edges of the same path have already been widened to the whole scope
     range, which would make every write look like a collision.
     """
-    result: list[MultiConnectorEdge[Memlet]] = []
+    result: list[_Conflict] = []
     for node in state.data_nodes():
         for edge in state.in_edges(node):
             if edge.data.is_empty():
@@ -293,77 +351,127 @@ def _conflicting_writes(state: SDFGState, sdfg: SDFG) -> list[MultiConnectorEdge
                 continue  # A pass-through read, not a write produced in this scope
             if isinstance(inner.src, nodes.AccessNode) and inner.src.data == node.data:
                 continue  # The writes to this access node within the scope are checked instead
-            ranges = enclosing_parallel_ranges(state, inner.src)
-            params = set(ranges.keys())
-            if not params:
+            scopes = _scopes_around(state, inner.src)
+            if not _concurrent(scopes):
                 continue
             # A write arriving from a view carries the view's whole window, so
             # the per-iteration subset has to be read off the writes into it.
-            written = _write_subsets(inner, state)
-            if not written:
+            conflict = _Conflict(state, inner, _written_elements(state, inner), scopes)
+            if not conflict.subsets:
                 continue
-            if all(_partitions(subset, params, ranges) for subset in written):
+            if conflict.collides(_concurrent(scopes)) is False:
                 continue  # Partitioned: iterations write disjoint elements
             # Iterations of the scope that owns a transient, and of those around it, have their own copy
             owner = _owning_scope(sdfg, node.data)
             if owner is not None:
-                ranges = enclosing_parallel_ranges(state, inner.src, until=owner)
-                params = set(ranges.keys())
-                if all(_partitions(subset, params, ranges) for subset in written):
-                    continue
+                conflict.scopes = _scopes_around(state, inner.src, until=owner)
             # A nested SDFG's connector memlet covers the whole container until
             # propagation narrows it, so the per-iteration subset is only
             # visible inside. Ask there before calling it a collision.
             if isinstance(inner.src, nodes.NestedSDFG):
-                nested = _nested_write_subsets(inner.src, inner.src_conn)
-                if nested and all(_partitions(nested_subset, params, ranges) for nested_subset in nested):
-                    continue
+                nested = [(write.subset, write.local_ranges) for write in _writes_in_nested_sdfg(state, inner, [])]
+                conflict.subsets = nested or conflict.subsets
+            if conflict.collides(_concurrent(conflict.scopes)) is False:
+                continue
             if isinstance(sdfg.arrays.get(node.data), data.Stream):
                 # A stream is concurrent by construction: every push appends,
                 # so "the same element" is not a collision but the whole point.
                 continue
             if _is_scope_private(state, sdfg, node.data, inner.src):
                 continue  # Per-iteration storage: every instance has its own copy
-            result.append(inner)
+            result.append(conflict)
     return result
 
 
 @dataclass(eq=False)
-class _ScopeWrite:
-    """A write within a parallel scope, for the comparison with other writes in the same scope."""
+class _Access:
+    """A write or read within a parallel scope, for the comparison with other accesses in the same scope."""
 
     state: SDFGState
-    """The state of the write, which can be in a nested SDFG."""
+    """The state of the access, which can be in a nested SDFG."""
     edge: MultiConnectorEdge[Memlet]
-    """The innermost edge of the write."""
+    """The innermost edge of the access."""
     subset: Subset
-    """The elements it writes, with the symbols of the SDFG that contains the scope."""
+    """The elements it accesses, with the symbols of the SDFG that contains the scope."""
     scopes: list[nodes.EntryNode]
-    """The scopes around the write in the SDFG that contains the scope, from the outermost to the innermost."""
+    """The scopes around the access in the SDFG that contains the scope, from the outermost to the innermost."""
     local_ranges: Ranges
     """The bounds of symbols in the subset that are defined in a nested SDFG."""
 
     @functools.cached_property
     def elements(self) -> tuple:
-        """What identifies the written elements: the subset, and the ranges of the symbols in it."""
+        """What identifies the accessed elements: the subset, and the ranges of the symbols in it."""
         return str(self.subset), tuple(self.scopes), str(self.local_ranges)
 
+    @functools.cached_property
+    def operation(self) -> str | None:
+        """What the write does to the element, if the order of several such writes does not matter. None otherwise."""
+        return _operation_of(self.state, self.edge)
+
+    @functools.cached_property
     def is_update(self) -> bool:
         """Whether the written value depends on the element, or is accumulated into it."""
         if self.edge.data.wcr is not None:
             return True
-        subset = self.edge.data.get_dst_subset(self.edge, self.state) or self.edge.data.subset
-        return bool(_self_reads(self.state, self.edge, self.edge.data.data, str(subset)))
+        return bool(_self_reads(self.state, self.edge, self.edge.data.data, _written(self.state, self.edge)))
 
 
-def _writes_to(state: SDFGState, access: nodes.AccessNode) -> list[_ScopeWrite]:
+def _may_use_old_value(edge: MultiConnectorEdge[Memlet]) -> bool:
+    """
+    Whether an edge is an atomic update with an old value that the tasklet passes on (see ``dace.atomic``). Programs use
+    such updates to synchronize iterations, so they are correct in any order by themselves.
+    """
+    return edge.data.wcr is not None and isinstance(edge.src, nodes.Tasklet) and len(edge.src.out_connectors) > 1
+
+
+def _written(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str:
+    """The subset that an edge writes."""
+    return str(edge.data.get_dst_subset(edge, state) or edge.data.subset)
+
+
+def _operation_of(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str | None:
+    """See :attr:`_Access.operation`."""
+    if isinstance(edge.src, nodes.NestedSDFG):
+        operations_inside = {
+            _operation_of(inner_state, inner) for inner_state, inner in _edges_to(edge.src.sdfg, edge.src_conn)
+        }
+        return operations_inside.pop() if len(operations_inside) == 1 else None
+    wcr = edge.data.wcr
+    self_reads = _self_reads(state, edge, edge.data.data, _written(state, edge))
+    if self_reads:
+        composed = _compose_region(state, edge, self_reads)
+        wcr = composed.combiner if composed is not None else None
+    elif wcr is None and _writes_constant(edge):
+        return f"= {ast.unparse(_single_output_expression(edge.src))}"
+    if wcr is None:
+        return None
+    reduction = operations.detect_reduction_type(wcr, openmp=True)
+    inverse = {
+        dtypes.ReductionType.Sub: dtypes.ReductionType.Sum,
+        dtypes.ReductionType.Div: dtypes.ReductionType.Product,
+    }
+    return wcr if reduction == dtypes.ReductionType.Custom else inverse.get(reduction, reduction).name
+
+
+def _edges_to(sdfg: SDFG, data_name: str | None) -> list[tuple[SDFGState, MultiConnectorEdge[Memlet]]]:
+    """The innermost edges of all writes to a container in an SDFG, except for those in nested SDFGs."""
+    result = []
+    for state in sdfg.states():
+        for access in state.data_nodes():
+            if access.data == data_name:
+                paths = [state.memlet_path(edge)[0] for edge in state.in_edges(access) if not edge.data.is_empty()]
+                result += [(state, inner) for inner in paths if not isinstance(inner.src, nodes.EntryNode)]
+    return result
+
+
+def _writes_to(state: SDFGState, access: nodes.AccessNode) -> list[_Access]:
     """
     The innermost writes to an access node. Looks into nested SDFGs.
 
     :param state: The state.
     :param access: The access node.
     """
-    result: list[_ScopeWrite] = []
+    result: list[_Access] = []
     for edge in state.in_edges(access):
         if edge.data.is_empty():
             continue
@@ -372,19 +480,17 @@ def _writes_to(state: SDFGState, access: nodes.AccessNode) -> list[_ScopeWrite]:
             continue
         if isinstance(inner.src, nodes.AccessNode) and inner.src.data == access.data:
             continue
-        scopes: list[nodes.EntryNode] = []
-        entry = state.entry_node(inner.src)
-        while entry is not None:
-            scopes.insert(0, entry)
-            entry = state.entry_node(entry)
+        scopes = _scopes_around(state, inner.src)[::-1]
         nested = _writes_in_nested_sdfg(state, inner, scopes) if isinstance(inner.src, nodes.NestedSDFG) else []
-        result += nested or [_ScopeWrite(state, inner, each, scopes, {}) for each in _write_subsets(inner, state)]
+        result += nested or [
+            _Access(state, inner, subset, scopes, bounds) for subset, bounds in _written_elements(state, inner)
+        ]
     return result
 
 
 def _writes_in_nested_sdfg(
     state: SDFGState, edge: MultiConnectorEdge[Memlet], scopes: list[nodes.EntryNode]
-) -> list[_ScopeWrite]:
+) -> list[_Access]:
     """
     The writes of a nested SDFG that leave it through an edge, or an empty list if the subsets within the nested SDFG
     are relative to the subset of the edge.
@@ -396,21 +502,127 @@ def _writes_in_nested_sdfg(
     node = edge.src
     if edge.data.subset != Range.from_array(state.sdfg.arrays[edge.data.data]):
         return []
-    result: list[_ScopeWrite] = []
-    for inner_state in node.sdfg.states():
-        for access in inner_state.data_nodes():
-            if access.data != edge.src_conn:
-                continue
-            for write in _writes_to(inner_state, access):
-                bounds = dict(write.local_ranges)
-                for scope in write.scopes:
-                    bounds.update(_scope_bounds(scope))
-                for symbol in write.subset.free_symbols:
-                    if symbol not in node.symbol_mapping:
-                        bounds.setdefault(symbol, (None, None))  # For example, the variable of a loop
-                subset = loop_to_map.through_symbol_mapping(write.subset, node)
-                result.append(_ScopeWrite(write.state, write.edge, subset, scopes, bounds))
+    return [
+        _in_parent(write, node, scopes)
+        for inner_state in node.sdfg.states()
+        for access in inner_state.data_nodes()
+        if access.data == edge.src_conn
+        for write in _writes_to(inner_state, access)
+    ]
+
+
+def _in_parent(access: _Access, node: nodes.NestedSDFG, scopes: list[nodes.EntryNode]) -> _Access:
+    """
+    An access in a nested SDFG, with the symbols of the SDFG around it.
+
+    :param access: The access.
+    :param node: The nested SDFG.
+    :param scopes: The scopes around the nested SDFG, from the outermost to the innermost.
+    """
+    bounds = dict(access.local_ranges)
+    for scope in access.scopes:
+        bounds.update(_scope_bounds(scope))
+    unknown = {str(symbol) for symbol in access.subset.free_symbols} - node.symbol_mapping.keys() - bounds.keys()
+    if unknown:
+        bounds.update(_loop_bounds(node.sdfg, unknown))
+    # Bounds that depend on symbols of the nested SDFG can differ in every iteration of the scopes around it
+    for name, limits in bounds.items():
+        if _symbols_in(limits) - node.symbol_mapping.keys() - bounds.keys():
+            bounds[name] = (None, None)
+    subset = loop_to_map.through_symbol_mapping(access.subset, node)
+    return _Access(access.state, access.edge, subset, scopes, bounds)
+
+
+def _loop_bounds(sdfg: SDFG, names: set[str]) -> Ranges:
+    """The bounds of symbols that an SDFG defines. They are only known for the variables of loops."""
+    result: Ranges = dict.fromkeys(names, (None, None))
+    for loop in sdfg.all_control_flow_regions():
+        if isinstance(loop, LoopRegion) and loop.loop_variable in names:
+            first, last = loop_analysis.get_init_assignment(loop), loop_analysis.get_loop_end(loop)
+            stride = loop_analysis.get_loop_stride(loop)
+            stride = symbolic.as_integer(stride) if stride is not None else None
+            if first is None or last is None or not stride:
+                return dict.fromkeys(names, (None, None))
+            bounds = (first, last) if stride > 0 else (last, first)
+            # Several loops can have the same variable
+            if result[loop.loop_variable] not in ((None, None), bounds):
+                return dict.fromkeys(names, (None, None))
+            result[loop.loop_variable] = bounds
     return result
+
+
+def _other_reads(state: SDFGState, data_name: str) -> list[_Access]:
+    """
+    The reads of a container that are not a part of an update of the same element, and whose values are used. Looks into
+    nested SDFGs.
+
+    :param state: The state.
+    :param data_name: The container.
+    """
+    accesses = [node for node in state.data_nodes() if node.data == data_name]
+    of_updates: set[int] = set()
+    for access in accesses:
+        for edge in state.in_edges(access):
+            inner = state.memlet_path(edge)[0]
+            if not edge.data.is_empty() and not isinstance(inner.src, nodes.EntryNode):
+                of_updates.update(id(read) for read in _self_reads(state, inner, data_name, _written(state, inner)))
+    result: list[_Access] = []
+    for access in accesses:
+        for root in state.out_edges(access):
+            if root.data.is_empty() or isinstance(root.dst, nodes.ExitNode):
+                continue
+            for edge in state.memlet_tree(root).leaves():
+                subset = edge.data.get_src_subset(edge, state) or edge.data.subset
+                read = _Access(state, edge, subset, _scopes_around(state, edge.dst)[::-1], {})
+                if isinstance(edge.dst, nodes.NestedSDFG):
+                    inside = _reads_in_nested_sdfg(read, edge.dst, edge.dst_conn)
+                    is_entire = subset == Range.from_array(state.sdfg.arrays[data_name])
+                    result += inside if is_entire else [read] * bool(inside)
+                elif id(edge) not in of_updates and _is_used(state, edge.dst, set()):
+                    result.append(read)
+    return result
+
+
+def _is_used(state: SDFGState, node: nodes.Node, visited: set[str]) -> bool:
+    """Whether the outputs of a node have an effect. Tasklets that only write transients nobody reads have none."""
+    if not isinstance(node, nodes.Tasklet) or node.has_side_effects(state.sdfg):
+        return not isinstance(node, nodes.EntryNode)
+    for output in state.out_edges(node):
+        name = output.data.data
+        if name in visited:
+            continue
+        if name is None or not state.sdfg.arrays[name].transient or name in _names_in_control_flow(state.sdfg):
+            return True
+        visited.add(name)
+        readers = [
+            (other, edge.dst)
+            for other in state.sdfg.states()
+            for access in other.data_nodes()
+            if access.data == name
+            for edge in other.out_edges(access)
+            if not isinstance(edge.dst, nodes.ExitNode)  # The access node outside of the scope shows whether it is read
+        ]
+        if any(_is_used(other, reader, visited) or isinstance(reader, nodes.EntryNode) for other, reader in readers):
+            return True
+    return False
+
+
+def _names_in_control_flow(sdfg: SDFG) -> set[str]:
+    """The names that interstate edges, conditions, and loops of an SDFG use."""
+    names = {name for edge in sdfg.all_interstate_edges() for name in edge.data.free_symbols}
+    for block in sdfg.all_control_flow_blocks():
+        names.update(name for code in block.get_meta_codeblocks() for name in code.get_free_symbols())
+    return names
+
+
+def _reads_in_nested_sdfg(read: _Access, node: nodes.NestedSDFG, connector: str) -> list[_Access]:
+    """The reads of :func:`_other_reads` in a nested SDFG, which include those of its control flow."""
+    result = [
+        _in_parent(inner, node, read.scopes)
+        for inner_state in node.sdfg.states()
+        for inner in _other_reads(inner_state, connector)
+    ]
+    return [*result, read] if connector in _names_in_control_flow(node.sdfg) else result
 
 
 def _scope_bounds(scope: nodes.EntryNode) -> Ranges:
@@ -420,12 +632,13 @@ def _scope_bounds(scope: nodes.EntryNode) -> Ranges:
     return {scope.consume.pe_index: (None, None)}
 
 
-def _neighboring_writes(
-    state: SDFGState, sdfg: SDFG, conflicting: list[MultiConnectorEdge[Memlet]], aliased: set[str]
-) -> tuple[list[_ScopeWrite], list[ConflictReport]]:
+def _related_accesses(
+    state: SDFGState, sdfg: SDFG, conflicting: list[_Conflict], aliased: set[str]
+) -> tuple[list[_Access], list[ConflictReport]]:
     """
-    Finds pairs of writes to the same container, of which one writes an element that the other one writes in another
-    iteration of a surrounding parallel scope, such as ``a[i] += 1; a[i + 1] += 2``.
+    Compares the accesses to the same container in concurrent iterations: writes to an element that another iteration
+    writes with another statement (``a[i] += 1; a[i + 1] += 2``), different updates of one element, and other reads of
+    an element that is updated (``s[0] += a[i]; b[i] = s[0]``). Maps become sequential if the order matters.
 
     :param state: The state that contains the scopes.
     :param sdfg: The SDFG of the state.
@@ -433,49 +646,107 @@ def _neighboring_writes(
     :param aliased: The containers that a reference may point to.
     :return: The updates that need a conflict resolution, and reports for the pairs that cannot be resolved.
     """
-    writes: dict[str, list[_ScopeWrite]] = {}
+    accesses: dict[str, list[_Access]] = {}
     for node in state.data_nodes():
         if node.data in aliased or isinstance(sdfg.arrays.get(node.data), (data.Stream, data.Reference)):
             continue
-        writes.setdefault(node.data, []).extend(write for write in _writes_to(state, node) if write.scopes)
+        accesses.setdefault(node.data, []).extend(write for write in _writes_to(state, node) if write.scopes)
 
-    updates: list[_ScopeWrite] = []
+    conflicts = {id(conflict.edge): conflict for conflict in conflicting}
     reports: list[ConflictReport] = []
     facts: SignFacts | None = None
     collisions: dict[tuple, bool | None] = {}  # Many writes in the same scopes write the same elements
-    for data_name, candidates in writes.items():
-        if len(candidates) < 2:
+
+    def is_conflicting(write: _Access) -> bool:
+        """Whether a write conflicts with itself. Edges in a nested SDFG belong to the edge that leaves it."""
+        if id(write.edge) in conflicts:
+            return True
+        return any(
+            isinstance(conflict.edge.src, nodes.NestedSDFG) and _is_within(write.state.sdfg, conflict.edge.src.sdfg)
+            for conflict in conflicting
+            if conflict.edge.data.data == data_name
+        )
+
+    def collide(first: _Access, second: _Access, concurrent: Sequence[nodes.EntryNode]) -> bool | None:
+        nonlocal facts
+        shared = [scope for scope in first.scopes if scope in second.scopes and scope in concurrent]
+        if not shared:
+            return False
+        key = (first.elements, second.elements, tuple(shared))
+        if key not in collisions:
+            facts = facts or SignFacts.of_sdfg(sdfg)
+            collisions[key] = _iterations_collide(first, second, shared, facts)
+        return collisions[key]
+
+    def scopes_of(first: _Access, second: _Access) -> list[nodes.EntryNode]:
+        """The scopes around both accesses that share the container, from the innermost to the outermost."""
+        shared = [scope for scope in first.scopes if scope in second.scopes]
+        return shared[shared.index(owner) + 1 :][::-1] if owner in shared else shared[::-1]
+
+    def run_in_order(first: _Access, second: _Access, reason: str) -> None:
+        scopes = scopes_of(first, second)
+        is_known = collide(first, second, _concurrent(scopes)) is not None
+        report = ConflictReport(state.label, data_name, str(first.subset), reason, decidable=is_known)
+        report.updates_element = first.is_update and second.is_update
+        if is_known or report.updates_element:
+            report.sequential = _run_in_order(scopes, lambda rest: collide(first, second, rest) is not False)
+        reports.append(report)
+
+    reductions: list[tuple[str, nodes.EntryNode | None, _Access, _Access]] = []
+    for data_name, writes in accesses.items():
+        if len(writes) < 2 and not any(is_conflicting(write) for write in writes):
+            continue
+        if any(_may_use_old_value(write.edge) for write in writes):
             continue
         # Iterations of the scope that owns a transient, and of those around it, have their own copy
         owner = _owning_scope(sdfg, data_name)
-        for index, first in enumerate(candidates):
-            for second in candidates[index + 1 :]:
-                shared = [scope for scope in first.scopes if scope in second.scopes]
-                if owner in shared:
-                    shared = shared[shared.index(owner) + 1 :]
-                if not shared or (first.edge in conflicting and second.edge in conflicting):
+        with_itself = {id(write): write for write in writes if is_conflicting(write)}
+        reduced = dict(with_itself)
+        for index, first in enumerate(writes):
+            for second in writes[index + 1 :]:
+                concurrent = _concurrent(scopes_of(first, second))
+                if not concurrent:
                     continue
-                if first in updates and second in updates:
+                if (
+                    id(first) in with_itself
+                    and id(second) in with_itself
+                    and None in (first.operation, second.operation)
+                ):
+                    continue  # One of them needs a sequential map in any case
+                if collide(first, second, concurrent) is False:
                     continue
-                key = (first.elements, second.elements, len(shared))
-                if key not in collisions:
-                    facts = facts or SignFacts.of_sdfg(sdfg)
-                    collisions[key] = _iterations_collide(first, second, shared, facts)
-                collide = collisions[key]
-                if collide is False or _write_same_constant(first.edge, second.edge):
-                    continue
-                if first.is_update() and second.is_update():
-                    updates += [write for write in (first, second) if write not in updates]
-                    continue
-                reason = f"another iteration can write the same element as {data_name}[{second.subset}]"
-                reports.append(
-                    ConflictReport(state.label, data_name, str(first.subset), reason, decidable=collide is not None)
-                )
+                if first.operation is None or first.operation != second.operation:
+                    reason = f"another iteration can write the same element as {data_name}[{second.subset}]"
+                    run_in_order(first, second, reason)
+                elif first.is_update:
+                    reductions.append((data_name, owner, first, second))
+                    reduced.update({id(first): first, id(second): second})
+
+        # The value that another statement reads depends on the order of the updates
+        updates = [write for write in reduced.values() if write.operation is not None and write.is_update]
+        others = _other_reads(state, data_name) if updates else []
+        for write in updates:
+            for read in others:
+                if collide(write, read, _concurrent(scopes_of(write, read))) is not False:
+                    run_in_order(write, read, f"another iteration can read the element as {data_name}[{read.subset}]")
+
+    updates = []
+    for data_name, owner, first, second in reductions:
+        # Maps may have become sequential in the meantime
+        if collide(first, second, _concurrent(scopes_of(first, second))) is not False:
+            updates += [write for write in (first, second) if write not in updates and id(write.edge) not in conflicts]
     return updates, reports
 
 
+def _is_within(sdfg: SDFG, parent: SDFG) -> bool:
+    """Whether an SDFG is the given one, or nested in it."""
+    while sdfg is not None and sdfg is not parent:
+        sdfg = sdfg.parent_sdfg
+    return sdfg is parent
+
+
 def _iterations_collide(
-    first: _ScopeWrite, second: _ScopeWrite, shared: list[nodes.EntryNode], facts: SignFacts
+    first: _Access, second: _Access, shared: list[nodes.EntryNode], facts: SignFacts
 ) -> bool | None:
     """
     Whether two writes access the same element in different iterations of the scopes around both.
@@ -532,7 +803,10 @@ def _iterations_collide(
     }
     for index, (name, scope) in enumerate(parameters):
         if isinstance(scope, nodes.MapEntry):
-            start, _, step = scope.map.range[scope.map.params.index(name)]
+            dimension = scope.map.range[scope.map.params.index(name)]
+            if _is_single(dimension):
+                continue
+            start, _, step = dimension
         else:
             start, step = 0, 1
         symbol = symbolic.pystr_to_symbolic(name)
@@ -551,14 +825,6 @@ def _iterations_collide(
         symbolic.simplify(a - b) for dim, other in zip(*(s.ndrange() for s in subsets)) for a, b in zip(dim[:2], other)
     ]
     return True if all(distance.is_Integer for distance in distances) else None
-
-
-def _write_same_constant(first: MultiConnectorEdge[Memlet], second: MultiConnectorEdge[Memlet]) -> bool:
-    """Whether both edges write the same literal."""
-    if not _writes_constant(first) or not _writes_constant(second):
-        return False
-    values = [ast.dump(_single_output_expression(edge.src)) for edge in (first, second)]
-    return values[0] == values[1]
 
 
 def _owning_scope(sdfg: SDFG, data_name: str) -> nodes.EntryNode | None:
@@ -705,6 +971,8 @@ def _classify_and_resolve(
     data_name = edge.data.data
     subset = edge.data.get_dst_subset(edge, state) or edge.data.subset
     location = ConflictReport(state=state.label, data=data_name, subset=str(subset), reason="")
+    if _may_use_old_value(edge):
+        return None
 
     # References break the assumption every step below relies on -- that a read
     # and a write of the same element name the same container. A reference
@@ -726,7 +994,7 @@ def _classify_and_resolve(
         location.decidable = False
         return location
 
-    if _writes_through_pointer(edge) or _writes_somewhere_in(edge, state):
+    if _writes_somewhere_in(edge, state):
         location.reason = (
             "the written element is chosen at runtime (a data-dependent index), so a "
             "collision can be neither proved nor ruled out"
@@ -764,29 +1032,17 @@ def _classify_and_resolve(
         )
         return location
 
-    # A read-modify-write. The single-tasklet fold is the common case and keeps
-    # the graph closest to what it was; anything longer (a chain the frontend's
-    # ANF left behind, possibly with a conflict resolution ALREADY on the write
-    # that silently folds a stale value) goes through region composition.
-    if resolution is None:
-        combiner = _extract_combiner(edge, self_reads)
-        if combiner is not None:
-            _apply_conflict_resolution(state, edge, combiner, self_reads)
-            location.reason = f'resolved into conflict resolution "{combiner}"'
-            location.resolved = True
-            return location
-
     composed = _compose_region(state, edge, self_reads)
     if composed is None:
         location.reason = (
-            "the read-modify-write does not reduce to a combiner over the element and a single contribution"
+            "the update does not reduce to an order-independent combination of the element and a single contribution"
         )
+        location.updates_element = True
         return location
 
     _apply_composed_resolution(state, edge, composed)
     location.reason = f'resolved into conflict resolution "{composed.combiner}"'
     location.resolved = True
-    location.order_independent = composed.order_independent
     return location
 
 
@@ -876,7 +1132,7 @@ def _resolve_inside(
         return location
     inner_sdfg = node.sdfg
     reports: list[ConflictReport] = []
-    writes_constants = False
+    is_harmless = False
     for inner_state in inner_sdfg.states():
         for access in inner_state.data_nodes():
             if access.data != connector:
@@ -890,9 +1146,9 @@ def _resolve_inside(
                 report = _classify_and_resolve(inner_state, inner, inner_sdfg, aliased)
                 if report is not None:
                     reports.append(report)
-                elif _writes_constant(inner):
-                    writes_constants = True
-    if not reports and writes_constants:
+                else:
+                    is_harmless = True
+    if not reports and is_harmless:
         return None
     if not reports:
         # Nothing recognizable in there: report the write as the caller saw it.
@@ -903,7 +1159,6 @@ def _resolve_inside(
         return location
     if all(report.resolved for report in reports):
         location.resolved = True
-        location.order_independent = all(report.order_independent for report in reports)
         location.reason = "; ".join(sorted({report.reason for report in reports}))
         return location
     unresolved = [report for report in reports if not report.resolved]
@@ -940,7 +1195,7 @@ def _reference_targets(sdfg: SDFG, known: dict[SDFG, set[str]]) -> set[str]:
     return targets
 
 
-def _partitions(subset, params: set[str], ranges: dict[str, tuple | None] | None = None) -> bool:
+def _partitions(subset: Subset, params: set[str], ranges: dict[str, tuple | None], sdfg: SDFG) -> bool | None:
     """
     Whether a write subset touches a distinct element in every iteration of the
     enclosing parallel scopes.
@@ -950,40 +1205,41 @@ def _partitions(subset, params: set[str], ranges: dict[str, tuple | None] | None
     ``A[2*i:2*i+3] += 1`` lowers to the single-element write ``A[__i0 + 2*i]``
     over ``i`` and the inner ``__i0`` in [0,3); each parameter separates on its
     own, yet ``(i=0, __i0=2)`` and ``(i=1, __i0=0)`` both write index 2. Where
-    the parameters' ranges are known and each of them indexes exactly one
-    dimension, that dimension is checked for injectivity outright
-    (:func:`_separates`); otherwise -- a parameter spread over several
-    dimensions (``A[i, i]``), or a range that is not available -- only the
-    necessary condition is checked, as before.
+    each parameter indexes exactly one dimension, that dimension is checked for
+    injectivity outright (:func:`_separates`); otherwise -- a parameter spread
+    over several dimensions (``A[i, i]``) -- only the necessary condition is
+    checked.
 
     :param subset: The subset written.
     :param params: The enclosing parallel scopes' parameters.
-    :param ranges: Those parameters' ranges, where known.
-    :return: True if distinct iterations are known to write distinct elements.
+    :param ranges: The ``(begin, end, step)`` range of every name that varies within these scopes, which includes the
+                   parameters, those of sequential maps, and loop variables. None if a range is not known.
+    :param sdfg: The SDFG that declares the symbols.
+    :return: True if distinct iterations are known to write distinct elements, False if they are known not to, and None
+             if neither is known.
     """
-    free_symbols = {str(symbol) for symbol in subset.free_symbols}
-    if not all(param in free_symbols for param in params):
-        return False
-    if not ranges:
+    dimensions = [
+        {str(symbol) for element in dimension for symbol in symbolic.pystr_to_symbolic(element).free_symbols}
+        & ranges.keys()
+        for dimension in subset.ndrange()
+    ]
+    used = set().union(*dimensions)
+    if not params <= used:
+        # Names with unknown ranges may depend on the parameter
+        return None if any(ranges[name] is None for name in used) else False
+    if any(sum(param in names for names in dimensions) != 1 for param in params):
         return True
-
-    # Which dimension each parameter indexes. A parameter that reaches more than
-    # one dimension is left to the caller's necessary condition above.
-    dimensions: dict[str, list[int]] = {param: [] for param in params}
-    for index, dimension in enumerate(subset):
-        names = {str(symbol) for element in dimension for symbol in symbolic.pystr_to_symbolic(element).free_symbols}
-        for param in names & params:
-            dimensions[param].append(index)
-    if any(len(indices) != 1 for indices in dimensions.values()):
+    results = [
+        _separates(dimension, names, ranges, sdfg)
+        for dimension, names in zip(subset.ndrange(), dimensions)
+        if names & params
+    ]
+    if all(results):
         return True
-
-    per_dimension: dict[int, set[str]] = {}
-    for param, (index,) in ((param, indices) for param, indices in dimensions.items()):
-        per_dimension.setdefault(index, set()).add(param)
-    return all(_separates(subset[index], together, ranges) for index, together in per_dimension.items())
+    return False if False in results else None
 
 
-def _separates(dimension, params: set[str], ranges: dict[str, tuple | None]) -> bool:
+def _separates(dimension: tuple, params: set[str], ranges: dict[str, tuple | None], sdfg: SDFG) -> bool | None:
     """
     Whether one dimension of a write subset takes a distinct value in every
     iteration of the parameters indexing it.
@@ -996,164 +1252,134 @@ def _separates(dimension, params: set[str], ranges: dict[str, tuple | None]) -> 
     not alias. ``__i0 + 2*i`` fails it: ``i`` moves by 2, while ``__i0`` already
     spans 2.
 
-    Anything not decidable this way -- a non-affine index, a symbolic
-    coefficient or bound, an unknown range -- answers False, which costs a
-    conflict resolution that may not have been needed rather than missing one
-    that was.
-
     :param dimension: The dimension's ``(begin, end, step)`` range.
     :param params: The parameters indexing it.
     :param ranges: Every parameter's own ``(begin, end, step)`` range.
-    :return: True if the dimension is known to separate the iterations.
+    :param sdfg: The SDFG that declares the symbols.
+    :return: True if the dimension is known to separate the iterations, False if it does not, and None if this is not
+             decidable this way: a non-affine index, or a bound or coefficient of unknown value.
     """
     begin, end, _ = dimension
+    facts: SignFacts | None = None
+
+    def is_nonnegative(value: symbolic.SymbolicType) -> bool:
+        nonlocal facts
+        number = symbolic.as_number(value)
+        if number is not None:
+            return bool(number >= 0)
+        facts = facts or SignFacts.of_sdfg(sdfg)
+        return proven_nonnegative(value, {}, facts)
+
     try:
         begin, end = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(begin), symbolic.pystr_to_symbolic(end))
-        if symbolic.simplify(end - begin) != 0:
-            return False  # Writes a whole window per iteration, not one element
+        window = symbolic.simplify(end - begin)
 
         # Symbols of the same name but different types are not equal, so use the ones of the expression
         symbols = {symbol.name: symbol for symbol in begin.free_symbols}
         terms = []
         for param in params:
-            parameter_range = ranges.get(param)
-            if parameter_range is None:
-                return False
-            symbol = symbols[param]
-            coefficient = symbolic.simplify(begin.diff(symbol))
-            if coefficient.free_symbols or symbolic.simplify(begin.diff(symbol, 2)) != 0:
-                return False  # Not affine in this parameter, or a symbolic weight
-            lower, upper, step = (symbolic.simplify(value) for value in parameter_range)
-            span = symbolic.simplify(abs(coefficient) * (upper - lower))
-            granularity = symbolic.simplify(abs(coefficient) * step)
-            if granularity == 0:
-                return False
-            terms.append((granularity, span))
+            parameter_range = ranges[param]
+            if parameter_range is None or param not in symbols:
+                return None
+            coefficient = symbolic.simplify(begin.diff(symbols[param]))
+            if params & {symbol.name for symbol in coefficient.free_symbols}:
+                return None  # Not affine
+            if not is_nonnegative(coefficient):
+                coefficient = -coefficient
+                if not is_nonnegative(coefficient):
+                    return None
+            lower, upper, step = (symbolic.pystr_to_symbolic(value) for value in parameter_range)
+            terms.append((symbolic.simplify(coefficient * step), symbolic.simplify(coefficient * (upper - lower))))
     except (AttributeError, TypeError, ValueError):
         # An index sympy will not do arithmetic on: a runtime negative index
         # carries a comparison (``py_mod``'s ``i < 0``) into the subset, and a
-        # relational has no derivative. Undecidable, which answers False.
-        return False
+        # relational has no derivative.
+        return None
 
-    covered = 0
-    for granularity, span in sorted(terms, key=lambda term: (symbolic.issymbolic(term[0]), str(term[0]))):
-        if not (symbolic.simplify(granularity - covered) > 0) == True:  # noqa: E712 -- sympy tri-state
-            return False
-        covered = symbolic.simplify(covered + span)
+    def order(term: tuple) -> tuple:
+        number = symbolic.as_number(term[0])
+        return (0, number, "") if number is not None else (1, sympy.count_ops(term[0]), str(term[0]))
+
+    covered = window  # An iteration can write a range of elements
+    for granularity, span in sorted(terms, key=order):
+        difference = granularity - covered - 1
+        if not is_nonnegative(difference):
+            return False if symbolic.as_number(symbolic.simplify(difference)) is not None else None
+        covered += span
     return True
 
 
-def _nested_write_subsets(node: nodes.Node, connector: str | None) -> list:
+def _written_elements(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> list[tuple[Subset, Ranges]]:
     """
-    The subsets a nested SDFG writes to the container behind one of its output
-    connectors, as seen from the inside — where the enclosing map's parameters
-    are in scope, so a per-iteration write is recognizable as one.
-
-    Read off the INNERMOST edge of each write path, for the same reason
-    :func:`_conflicting_writes` does: the edge arriving at the access node has
-    already been widened to the inner scope's whole range (or is still a
-    whole-array placeholder), which is exactly the information this function
-    exists to look past.
-    """
-    if not isinstance(node, nodes.NestedSDFG) or connector is None:
-        return []
-    result = []
-    for state in node.sdfg.states():
-        for access in state.data_nodes():
-            if access.data != connector:
-                continue
-            for in_edge in state.in_edges(access):
-                if in_edge.data.is_empty():
-                    continue
-                result.extend(_write_subsets(state.memlet_path(in_edge)[0], state))
-    return result
-
-
-def _write_subsets(edge: MultiConnectorEdge[Memlet], state: SDFGState) -> list:
-    """
-    The subsets one write edge actually touches, in the written container's
-    coordinates.
+    The subsets one write edge actually touches, with the bounds of the parameters of scopes that do not surround it.
 
     Normally that is just the edge's own destination subset. The exception is a
     write arriving from a VIEW: the edge out of a view carries the view's whole
     window (``y -> a`` is ``a[0:10]`` no matter which element was written), so
-    the per-iteration subset lives on the writes INTO the view and has to be
-    composed back through the window to be comparable.
+    the per-iteration subset lives on the writes INTO the view. Views may chain.
     """
-    if isinstance(edge.src, nodes.AccessNode) and isinstance(state.sdfg.arrays.get(edge.src.data), data.View):
-        through_view = _view_write_subsets(state, edge.src)
-        if through_view:
-            return through_view
-    subset = edge.data.get_dst_subset(edge, state) or edge.data.subset
-    return [subset] if subset is not None else []
-
-
-def _view_write_subsets(state: SDFGState, view: nodes.AccessNode) -> list:
-    """
-    The subsets written through a view, expressed in the viewed container's
-    coordinates.
-
-    A view node has two kinds of incoming edge: the one naming another
-    container is the window it looks through, and the ones naming the view
-    itself are the writes into it. Composing the second through the first gives
-    the element the write really lands on (``y[__i0]`` through ``a[0:10]`` is
-    ``a[__i0]``). Views may chain, so a window that is itself a view recurses.
-    """
-    window = None
-    writes = []
-    for edge in state.in_edges(view):
-        if edge.data.is_empty():
-            continue
-        if edge.data.data is not None and edge.data.data != view.data:
-            window = edge.data.get_src_subset(edge, state) or edge.data.subset
-            if isinstance(edge.src, nodes.AccessNode) and isinstance(state.sdfg.arrays.get(edge.src.data), data.View):
-                # A chained view: resolve this window in ITS source first.
-                outer = _view_write_subsets(state, edge.src)
-                if len(outer) == 1:
-                    window = outer[0]
-        else:
-            subset = edge.data.get_dst_subset(edge, state) or edge.data.subset
-            if subset is not None:
-                writes.append(subset)
+    window = edge.data.get_dst_subset(edge, state) or edge.data.subset
     if window is None:
-        return writes
-    result = []
-    for subset in writes:
-        try:
-            result.append(window.compose(subset))
-        except (TypeError, ValueError, NotImplementedError):
-            # Not composable (mismatched dimensionality, a non-Range subset):
-            # the write subset alone still names every symbol the composition
-            # would, which is all the partition test reads.
-            result.append(subset)
-    return result
+        return []
+    view = edge.src
+    if not isinstance(view, nodes.AccessNode) or not isinstance(state.sdfg.arrays.get(view.data), data.View):
+        return [(window, {})]
+    result: list[tuple[Subset, Ranges]] = []
+    for into_view in state.in_edges(view):
+        if into_view.data.is_empty() or into_view.data.data != view.data:
+            continue  # The viewed container
+        inner = state.memlet_path(into_view)[0]
+        if isinstance(inner.src, nodes.EntryNode):
+            continue
+        around_view = _scopes_around(state, view)
+        bounds: Ranges = {}
+        for scope in _scopes_around(state, inner.src):
+            if scope not in around_view:
+                bounds.update(_scope_bounds(scope))
+        written = []
+        if isinstance(inner.src, nodes.NestedSDFG):
+            written = [(write.subset, write.local_ranges) for write in _writes_in_nested_sdfg(state, inner, [])]
+        for subset, inner_bounds in written or _written_elements(state, inner):
+            result.append((_in_window(state.sdfg, edge.data.data, window, view.data, subset), bounds | inner_bounds))
+    return result or [(window, {})]
 
 
-def _writes_through_pointer(edge: MultiConnectorEdge[Memlet]) -> bool:
+def _in_window(sdfg: SDFG, viewed_name: str, window: Subset, view_name: str, subset: Subset) -> Subset:
     """
-    Whether a write goes through a whole-array POINTER connector, which means
-    the element it targets is chosen by the tasklet's own code
-    (``__arr[__ind0] = __val0``, the shape a frontend emits for a scatter).
-
-    The memlet then names the whole container, so nothing in the graph says
-    which element each iteration writes: a collision can be neither proved nor
-    ruled out.
+    The elements of a viewed container behind a subset of the view. If the view has another layout than its window, this
+    is the window followed by the subset, which still tells apart different elements.
     """
-    if not isinstance(edge.src, nodes.Tasklet) or edge.src_conn is None:
-        return False
-    return isinstance(edge.src.out_connectors.get(edge.src_conn), dtypes.pointer)
+    view, viewed = sdfg.arrays[view_name], sdfg.arrays[viewed_name]
+    ranges = window.ndrange()
+    if isinstance(viewed, data.Array) and view.dtype == viewed.dtype:
+        extended = [dim for dim, (begin, end, _) in enumerate(ranges) if symbolic.as_number(end - begin) != 0]
+        dimensions = list(range(len(ranges))) if len(view.shape) == len(ranges) else extended
+        if len(view.shape) == len(dimensions) == subset.dims() and all(
+            symbolic.is_zero(stride - viewed.strides[dim] * ranges[dim][2]) or symbolic.is_zero(size - 1)
+            for stride, size, dim in zip(view.strides, view.shape, dimensions)
+        ):
+            elements = [(begin, begin, 1) for begin, _, _ in ranges]
+            for dim, (begin, end, step) in zip(dimensions, subset.ndrange()):
+                start, _, stride = ranges[dim]
+                elements[dim] = (start + stride * begin, start + stride * end, stride * step)
+            return Range(elements)
+    return Range([*ranges, *subset.ndrange()])
 
 
 def _writes_somewhere_in(edge: MultiConnectorEdge[Memlet], state: SDFGState) -> bool:
     """
-    Whether a write touches FEWER elements than its subset spans — the
-    signature of "somewhere in here", which is how a scatter through an index
-    array is expressed (subset ``A[0:N]``, volume 1).
+    Whether the graph does not say which elements of the subset a write
+    touches, so that a collision can be neither proved nor ruled out.
 
-    Such a memlet deliberately does not say which element is written, so a
-    collision depends on the index values and cannot be settled statically.
+    A tasklet that writes to a subset with several elements chooses one in its
+    own code (``__arr[__ind0] = __val0``, the shape a frontend emits for a
+    scatter). Other nodes write FEWER elements than the subset spans (subset
+    ``A[0:N]``, volume 1).
     """
     subset = edge.data.get_dst_subset(edge, state) or edge.data.subset
+    if isinstance(edge.src, nodes.Tasklet):
+        is_pointer = isinstance(edge.src.out_connectors.get(edge.src_conn), dtypes.pointer)
+        return is_pointer or (subset is not None and symbolic.as_number(subset.num_elements()) != 1)
     if subset is None or edge.data.volume is None:
         return False
     try:
@@ -1252,8 +1478,6 @@ class ComposedUpdate:
     """(connector name, edge) for each value the contribution reads."""
     region: list[nodes.Node]
     """The nodes the region occupied, to be replaced."""
-    order_independent: bool
-    """Whether applying the combiner in any order gives the same result."""
 
 
 def _compose_region(
@@ -1275,8 +1499,8 @@ def _compose_region(
     silently wrong. Here the whole region is visible at once.
 
     :return: The composed update, or None if the region is not a chain of
-             single-expression tasklets, or its total does not factor into a
-             combiner over one contribution.
+             single-expression tasklets, or its total does not factor into an
+             order-independent combiner over one contribution.
     """
     if not isinstance(edge.src, nodes.Tasklet):
         return None
@@ -1309,6 +1533,8 @@ def _compose_region(
     total, contribution = factored
 
     total = _canonical_operand_order(total)
+    if not _is_order_independent(total):
+        return None
     renamed = _substitute(total, {_ACCUMULATOR: ast.Name("x"), _CONTRIBUTION: ast.Name("y")})
     combiner = f"lambda x, y: {ast.unparse(renamed)}"
     return ComposedUpdate(
@@ -1316,7 +1542,6 @@ def _compose_region(
         contribution=ast.unparse(contribution),
         inputs=inputs,
         region=region,
-        order_independent=_is_order_independent(total),
     )
 
 
@@ -1551,9 +1776,7 @@ def _is_order_independent(total: ast.expr) -> bool:
     Whether applying an update in any order yields the same result:
     ``f(f(x, a), b) == f(f(x, b), a)``.
 
-    Only the shapes the policy tables vouch for qualify. Everything else is
-    still emitted — an atomic update is strictly better than a racing one — but
-    the caller says out loud that the result depends on the order.
+    Only the shapes the policy tables vouch for qualify.
     """
     if isinstance(total, ast.BinOp) and type(total.op) in WCR_OPERATORS:
         left, right = ast.unparse(total.left), ast.unparse(total.right)
@@ -1589,21 +1812,8 @@ def _apply_composed_resolution(state: SDFGState, edge: MultiConnectorEdge[Memlet
     """
     writer: nodes.Tasklet = edge.src
     scope = state.entry_node(writer)
-    # Sources the contribution still needs must survive the teardown below,
-    # connectors included -- pruning one and re-attaching to it would leave the
-    # edge pointing at a connector that no longer exists.
-    reused = {(id(source_edge.src), source_edge.src_conn) for _, source_edge in composed.inputs}
-    # Drop what the contribution does not need first, while the edges it does
-    # need still hold the writer inside its scope: pruning walks the scope dict
-    # outwards, and a writer with no incoming edge at all is exactly what makes
-    # that dict underivable.
-    keep = [in_edge for in_edge in state.in_edges(writer) if (id(in_edge.src), in_edge.src_conn) in reused]
-    for in_edge in list(state.in_edges(writer)):
-        if (id(in_edge.src), in_edge.src_conn) in reused:
-            continue
-        state.remove_edge(in_edge)
-        _prune_dangling_read(state, in_edge)
-    for in_edge in keep:
+    previous = state.in_edges(writer)
+    for in_edge in previous:
         state.remove_edge(in_edge)
     for connector in list(writer.in_connectors):
         writer.remove_in_connector(connector)
@@ -1615,10 +1825,12 @@ def _apply_composed_resolution(state: SDFGState, edge: MultiConnectorEdge[Memlet
     output = next(iter(writer.out_connectors))
     writer.code.code = ast.parse(f"{output} = {composed.contribution}").body
 
+    # Before asking for a memlet path or pruning, which need every node to be in its scope
+    _keep_inside_scope(state, writer, scope)
     for path_edge in state.memlet_path(edge):
         path_edge.data.wcr = composed.combiner
-
-    _keep_inside_scope(state, writer, scope)
+    for in_edge in previous:
+        _prune_dangling_read(state, in_edge)
 
 
 def _keep_inside_scope(state: SDFGState, node: nodes.Node, scope: nodes.EntryNode | None) -> None:
@@ -1646,29 +1858,6 @@ def _keep_inside_scope(state: SDFGState, node: nodes.Node, scope: nodes.EntryNod
     state.add_nedge(scope, node, Memlet())
 
 
-def _extract_combiner(edge: MultiConnectorEdge[Memlet], self_reads: list[MultiConnectorEdge[Memlet]]) -> str | None:
-    """
-    The conflict-resolution lambda equivalent to a read-modify-write, or None
-    when the region does not reduce to one.
-
-    Recognized shape: a single tasklet computing ``__out = <self> OP <other>``
-    (or ``__out = f(<self>, <other>)`` for an order-independent ``f``), reading
-    the element exactly once. Anything else — several self-reads, a longer
-    chain of tasklets, a non-single-expression body — is left to the caller to
-    report, since silently guessing a combiner would be a miscompilation.
-    """
-    writer = edge.src
-    if not isinstance(writer, nodes.Tasklet) or len(self_reads) != 1:
-        return None
-    read = self_reads[0]
-    if read.dst is not writer or read.dst_conn is None:
-        return None  # The self-read feeds an earlier node, not this tasklet
-    expression = _single_output_expression(writer)
-    if expression is None:
-        return None
-    return _combiner_of(expression, read.dst_conn)
-
-
 def _single_output_expression(tasklet: nodes.Tasklet) -> ast.expr | None:
     """The right-hand side of a tasklet whose body is one assignment to its one
     output connector, or None."""
@@ -1686,83 +1875,9 @@ def _single_output_expression(tasklet: nodes.Tasklet) -> ast.expr | None:
     return body[0].value
 
 
-def _combiner_of(expression: ast.expr, accumulator: str) -> str | None:
-    """
-    The conflict-resolution lambda for ``expression``, where ``accumulator``
-    names the connector holding the element's current value.
-
-    Both operand orders are accepted for a commutative operator; for a
-    non-commutative one the accumulator must be on the left, which is the only
-    position that folds (``x = x - a`` accumulates, ``x = a - x`` does not).
-    """
-    if isinstance(expression, ast.BinOp):
-        symbol = WCR_OPERATORS.get(type(expression.op))
-        if symbol is None:
-            return None
-        if _names(expression.left) == {accumulator} and accumulator not in _names(expression.right):
-            return f"lambda x, y: x {symbol} y"
-        commutative = isinstance(expression.op, astutils.COMMUTATIVE_OPERATORS)
-        if commutative and _names(expression.right) == {accumulator} and accumulator not in _names(expression.left):
-            return f"lambda x, y: x {symbol} y"
-        return None
-    if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name):
-        if expression.func.id not in WCR_CALL_COMBINERS or len(expression.args) != 2 or expression.keywords:
-            return None
-        left, right = expression.args
-        if _names(left) == {accumulator} and accumulator not in _names(right):
-            return f"lambda x, y: {expression.func.id}(x, y)"
-        if _names(right) == {accumulator} and accumulator not in _names(left):
-            return f"lambda x, y: {expression.func.id}(x, y)"
-    return None
-
-
 def _names(expression: ast.expr) -> set[str]:
     """Every name read by an expression."""
     return {node.id for node in ast.walk(expression) if isinstance(node, ast.Name)}
-
-
-def _apply_conflict_resolution(
-    state: SDFGState, edge: MultiConnectorEdge[Memlet], combiner: str, self_reads: list[MultiConnectorEdge[Memlet]]
-) -> None:
-    """
-    Rewrite a read-modify-write into a conflict-resolved write: the whole write
-    path carries the combiner, the self-read is dropped, and the tasklet
-    computes only the contribution.
-    """
-    read = self_reads[0]
-    writer = edge.src
-    accumulator = read.dst_conn
-    # Captured before the teardown below: entry_node() reads the scope dict,
-    # which an orphaned node is exactly what breaks.
-    scope = state.entry_node(writer)
-
-    for path_edge in state.memlet_path(edge):
-        path_edge.data.wcr = combiner
-
-    expression = _single_output_expression(writer)
-    output = next(iter(writer.out_connectors))
-    contribution = _contribution_of(expression, accumulator)
-    writer.code.code = ast.parse(f"{output} = {contribution}").body
-
-    # Drop the self-read: its connector is gone, and so is the path feeding it
-    # (up to the scope entry, where other consumers may still need it).
-    state.remove_edge(read)
-    writer.remove_in_connector(accumulator)
-    # Before pruning, which reads the scope dict as it unwinds and so needs the
-    # graph well-formed again.
-    _keep_inside_scope(state, writer, scope)
-    _prune_dangling_read(state, read)
-
-
-def _contribution_of(expression: ast.expr, accumulator: str) -> str:
-    """The operand of a combiner expression that is NOT the accumulator: the
-    value each iteration contributes."""
-    if isinstance(expression, ast.BinOp):
-        other = expression.right if _names(expression.left) == {accumulator} else expression.left
-    else:  # Call form, validated by _combiner_of
-        left, right = expression.args
-        other = right if _names(left) == {accumulator} else left
-    return ast.unparse(other)
 
 
 def _prune_dangling_read(state: SDFGState, read: MultiConnectorEdge[Memlet]) -> None:

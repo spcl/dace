@@ -13,22 +13,7 @@ from dace.config import Config
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import resolve_access
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
-
-#: Operators that can be used for conflict resolution, which applies updates in any order. This requires
-#: ``f(f(x, a), b) == f(f(x, b), a)``, apart from rounding errors, and thus excludes ``%``.
-WCR_OPERATORS = {
-    ast.Add: "+",
-    ast.Sub: "-",
-    ast.Mult: "*",
-    ast.Div: "/",
-    ast.FloorDiv: "//",
-    ast.Pow: "**",
-    ast.LShift: "<<",
-    ast.RShift: ">>",
-    ast.BitOr: "|",
-    ast.BitXor: "^",
-    ast.BitAnd: "&",
-}
+from dace.transformation.passes.write_conflict_resolution import WCR_OPERATORS
 
 
 def accumulation_wcr(statement: ast.stmt, state: LoweringState) -> str | None:
