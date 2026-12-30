@@ -25,6 +25,8 @@ def _compile_in_turn(sdfg: dace.SDFG):
 
 def _collective_sdfg(name: str, node: dace.nodes.LibraryNode, in_size, out_size, storage=None) -> dace.SDFG:
     sdfg = dace.SDFG(name)
+    for size in sorted({str(s) for e in (in_size, out_size) for s in dace.symbolic.pystr_to_symbolic(e).free_symbols}):
+        sdfg.add_symbol(size, dace.int32)
     state = sdfg.add_state()
     kwargs = {} if storage is None else {"storage": storage}
     sdfg.add_array("inbuf", [in_size], dace.float64, **kwargs)

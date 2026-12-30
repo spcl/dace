@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The vendor TensorDot expansions spell symbolic extents and strides as C++.
 
 They formatted each extent and stride with ``str()``, which prints a cast as Python does:
@@ -25,6 +26,8 @@ def symbolic_contraction(implementation: str, storage: dtypes.StorageType) -> da
     """``C[i, k] = sum_j A[i, j] * B[j, k]`` with ``j`` over :data:`EXTENT`, so both an extent
     and a stride of each operand are the cast expression."""
     sdfg = dace.SDFG(f"tensordot_symbolic_{implementation}")
+    for size in ("la", "lb"):
+        sdfg.add_symbol(size, dace.int64)
     for name, shape in (("A", [4, EXTENT]), ("B", [EXTENT, 6]), ("C", [4, 6])):
         sdfg.add_array(name, shape, dace.float64, storage=storage)
     state = sdfg.add_state()
