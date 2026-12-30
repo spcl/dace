@@ -469,7 +469,8 @@ def hoistable_child_regions(loop: LoopRegion) -> list[Any]:
 
     header = loop_analysis.loop_header_names(loop)
     leaving = _leaving_blocks(loop)
-    trips = makes_a_trip(loop)
+    # Asked only for a child that passes every other test: the facts walk the whole SDFG
+    trips: bool | None = None
 
     # A child is hoistable if (a) it has no free symbol in variant_syms, and
     # (b) its read-set does not intersect any OTHER child's write-set, and
@@ -510,6 +511,8 @@ def hoistable_child_regions(loop: LoopRegion) -> list[Any]:
         # The header is evaluated first, and a jump out of the body cannot leave it
         if w & header or ch in leaving:
             continue
+        if trips is None:
+            trips = makes_a_trip(loop)
         runs = trips and not any(nx.has_path(loop.nx, block, ch) for block in leaving)
         if not runs and not _speculable_region(loop, ch, w):
             continue
