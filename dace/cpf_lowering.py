@@ -1065,12 +1065,16 @@ INLINE_DEFINITIONS: dict[str, str] = {
     "static inline void np_frexp(const T& value, T& mantissa, int& exponent) {\n"
     "    mantissa = std::frexp(value, &exponent);\n"
     "}",
-    "ipow": "template <typename T, typename U>\n"
-    "static constexpr inline T ipow(T base, U exponent) {\n"
-    "    T result = 1;\n"
+    # ``ipow(2, k)`` of a 64-bit ``k`` is a 64-bit product: a narrower integer base takes the exponent's type
+    "ipow": "template <typename T, typename U,\n"
+    "          typename R = std::conditional_t<std::is_integral_v<T> && std::is_integral_v<U> && (sizeof(U) > 4) &&\n"
+    "                                              (sizeof(U) > sizeof(T)), U, T>>\n"
+    "static constexpr inline R ipow(T base, U exponent) {\n"
+    "    R result = 1;\n"
+    "    R factor = base;\n"
     "    while (exponent > 0) {\n"
-    "        if (exponent & 1) { result *= base; }\n"
-    "        base *= base;\n"
+    "        if (exponent & 1) { result *= factor; }\n"
+    "        factor *= factor;\n"
     "        exponent >>= 1;\n"
     "    }\n"
     "    return result;\n"
@@ -1238,9 +1242,7 @@ REDUCE_OPERATIONS: dict[str, tuple[str, str, str]] = {
 
 #: Each ``dace::reduce`` entry, an operation and whether it runs on a team.
 REDUCE_ENTRIES: tuple[tuple[str, bool], ...] = tuple(
-    (operation, parallel)
-    for parallel in (True, False)
-    for operation in REDUCE_OPERATIONS
+    (operation, parallel) for parallel in (True, False) for operation in REDUCE_OPERATIONS
 )
 
 
@@ -3452,6 +3454,9 @@ def c_helper_operand_types(name: str, types: tuple[str | None, ...] | None) -> t
     parameters = C_TYPED_HELPER_SPECS[name][0]
     if types is None or len(types) != len(parameters):
         return None
+    # As the runtime's ipow: an int32 base and a 64-bit exponent give a 64-bit product
+    if name == "ipow" and types[0] == "int32" and types[1] in ("int64", "uint64"):
+        return (types[1],)
     return tuple(dtype for (ptype, _), dtype in zip(parameters, types) if ptype == "{T}")
 
 

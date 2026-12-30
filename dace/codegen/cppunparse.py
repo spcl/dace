@@ -369,6 +369,19 @@ def fold_integer_literals(node: ast.expr) -> tuple[int, bool] | None:
     return value, differs or not -(2**31) <= value < 2**31
 
 
+def declared_width(node: ast.expr) -> str:
+    """``"int64"`` if ``node`` names a symbol the SDFG being generated declares with 64 bits, else ``""``."""
+    # Avoid import loop
+    from dace import symbolic
+
+    for name in ast.walk(node):
+        if isinstance(name, ast.Name):
+            declared = symbolic.declared_symbol_dtype(name.id)
+            if declared in (dtypes.int64, dtypes.uint64):
+                return "int64"
+    return ""
+
+
 def quotient_exponent(node: ast.expr) -> tuple[ast.expr, ast.expr, bool] | None:
     """``(p, q, negated)`` for a ``p/q`` or ``-(p/q)`` exponent, else ``None``."""
     negated = isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
@@ -1483,12 +1496,11 @@ class CPPUnparser:
 
     def widen_shifted_literal(self, t: ast.BinOp) -> bool:
         """Print ``1 << s`` with the literal in the type of a 64-bit ``s``, as NumPy computes it. A narrower count is
-        left to the plain operator, as is ``sym2cpp`` text, which carries no types."""
-        if self.c_operators or not isinstance(t.op, ast.LShift):
+        left to the plain operator. ``sym2cpp`` text (``c_operators``) types only the symbols the generated SDFG
+        declares."""
+        if not isinstance(t.op, ast.LShift) or not _is_int_literal(t.left) or _is_int_literal(t.right):
             return False
-        if not _is_int_literal(t.left) or _is_int_literal(t.right):
-            return False
-        width = self.count_width(t.right)
+        width = declared_width(t.right) if self.c_operators else self.count_width(t.right)
         if width == "":
             return False
         literal, count = self.render(t.left), self.render(t.right)
@@ -2206,8 +2218,8 @@ def py2cpp(code, expr_semicolon=True, defined_symbols=None, c_operators=False):
 
 
 @lru_cache(maxsize=16384, typed=True)
-def pyexpr2cpp_cached(expr, dialect, c_operators):
-    # ``dialect`` is unread here and is a parameter only so that it reaches this memoization key.
+def pyexpr2cpp_cached(expr, dialect, c_operators, symbol_types):
+    # ``dialect`` and ``symbol_types`` are unread here and are parameters only so that they reach this memoization key.
     # Without it the first spelling of an expression wins for the life of the process, and a
     # standalone-C rendering reads back the C++ text an earlier RUNTIME call cached.
     return py2cpp(expr, expr_semicolon=False, c_operators=c_operators)
@@ -2216,4 +2228,8 @@ def pyexpr2cpp_cached(expr, dialect, c_operators):
 def pyexpr2cpp(expr, c_operators=False):
     """The C++ (or standalone C) spelling of a Python expression, memoized per dialect. ``c_operators`` is set for
     the output of ``symstr(..., cpp_mode=True)``, where a ``%`` is already C's."""
-    return pyexpr2cpp_cached(expr, cpf_lowering.active_dialect(), c_operators)
+    # Avoid import loop
+    from dace import symbolic
+
+    symbol_types = symbolic.printing_context()[0] if c_operators else None
+    return pyexpr2cpp_cached(expr, cpf_lowering.active_dialect(), c_operators, symbol_types)
