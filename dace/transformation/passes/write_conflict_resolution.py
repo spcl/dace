@@ -59,7 +59,7 @@ import ast
 import copy
 import functools
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
 import sympy
@@ -249,6 +249,11 @@ def _concurrent(scopes: Sequence[nodes.EntryNode]) -> list[nodes.EntryNode]:
     ]
 
 
+def _symbols_in(expressions: Iterable[symbolic.SymbolicType | None]) -> set[str]:
+    """The names of all symbols in expressions."""
+    return {str(symbol) for each in expressions for symbol in symbolic.free_symbols_and_functions(each)}
+
+
 def _is_single(dimension: tuple) -> bool:
     """Whether a range has one element."""
     return symbolic.is_zero(dimension[1] - dimension[0])
@@ -298,6 +303,8 @@ class _Conflict:
         for scope in self.scopes[: max(self.scopes.index(each) for each in concurrent) + 1]:
             if isinstance(scope, nodes.MapEntry):
                 own = {name: each for name, each in zip(scope.map.params, scope.map.range) if not _is_single(each)}
+                # Bounds that depend on data can differ in every iteration of the scopes around this one
+                own |= {name: None for name, each in own.items() if _symbols_in(each) & scope.in_connectors.keys()}
             else:
                 # The number of processing elements is only known at runtime
                 own = {scope.consume.pe_index: None} if scope.consume.pe_index else {}
@@ -518,6 +525,10 @@ def _in_parent(access: _Access, node: nodes.NestedSDFG, scopes: list[nodes.Entry
     unknown = {str(symbol) for symbol in access.subset.free_symbols} - node.symbol_mapping.keys() - bounds.keys()
     if unknown:
         bounds.update(_loop_bounds(node.sdfg, unknown))
+    # Bounds that depend on symbols of the nested SDFG can differ in every iteration of the scopes around it
+    for name, limits in bounds.items():
+        if _symbols_in(limits) - node.symbol_mapping.keys() - bounds.keys():
+            bounds[name] = (None, None)
     subset = loop_to_map.through_symbol_mapping(access.subset, node)
     return _Access(access.state, access.edge, subset, scopes, bounds)
 
@@ -1214,8 +1225,8 @@ def _partitions(subset: Subset, params: set[str], ranges: dict[str, tuple | None
     ]
     used = set().union(*dimensions)
     if not params <= used:
-        # A value that is computed in the iteration may depend on the parameter
-        return None if any(name not in params and ranges[name] is None for name in used) else False
+        # Names with unknown ranges may depend on the parameter
+        return None if any(ranges[name] is None for name in used) else False
     if any(sum(param in names for names in dimensions) != 1 for param in params):
         return True
     results = [

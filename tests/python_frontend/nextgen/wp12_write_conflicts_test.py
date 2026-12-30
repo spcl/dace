@@ -294,6 +294,33 @@ def _block_slices(a, b, c, k):
         b[4 * i : 4 * i + 4] = a[i]
 
 
+def _groups_in_data(a, b, c, k):
+    for i in dace.map[0:4]:
+        first, last = 5 * k[i], 5 * k[i] + 5
+        for j in dace.map[first:last]:
+            b[j] = a[j] + i
+
+
+def _groups_in_loop(a, b, c, k):
+    for i in dace.map[0:4]:
+        for j in range(5 * k[i], 5 * k[i] + 5):
+            b[j] = a[j] + i
+
+
+@pytest.mark.parametrize("function", [_groups_in_data, _groups_in_loop])
+def test_bounds_from_data_are_not_a_conflict(function):
+    """Whether iterations write the same element depends on the values in ``k``, as for ``b[k[i]] = a[i]``."""
+    function.__annotations__ = DECLARATION
+    arguments, expected = _arguments(), _arguments()
+    arguments["k"][:4] = expected["k"][:4] = [2, 0, 3, 1]
+    function(**expected)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*write conflict.*")
+        sdfg = dace.program(function).to_sdfg(simplify=True)
+    sdfg(**arguments)
+    assert np.allclose(arguments["b"], expected["b"])
+
+
 @pytest.mark.parametrize("function", [_same_constant, _blocks, _block_slices])
 def test_map_without_conflict_is_unchanged(function):
     schedules, resolutions = _run(function)
