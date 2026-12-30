@@ -187,18 +187,22 @@ What still differs from Python
   ``dace.symbol("b", nonnegative=True)`` or ``positive=True`` to compute integers.
 - Sizes, indices, and the bounds of slices and ranges must be integers. ``np.zeros(2 ** n)`` is a ``DaceUsageError`` if the
   sign of ``n`` is not known. Convert the value (``np.zeros(int(2 ** n))``, or ``dace.int64`` and ``np.int64``), or assign it
-  to a variable with a type (``m: dace.int64 = 2 ** n``). For the same reason, ``a **= n`` is an error for an array of
+  to a variable with a type (``m: dace.int64 = 2 ** n``). ``np.zeros(N / 2)`` is an error as in Python; use ``N // 2``. For the same reason, ``a **= n`` is an error for an array of
   integers.
 - An index that is outside of an array when the program runs does not raise an ``IndexError``.
-- The bounds of slices must be in the array. Python shortens ``a[n:m]`` if ``m`` is larger than the size of ``a``, but in
-  DaCe programs, this is an error: a ``DaceUsageError`` if the frontend can prove it, such as for ``a[:20]`` of ten elements
-  or ``a[:N + 1]`` of ``N`` elements, and an ``IndexError`` when the program runs otherwise. For example, a loop over blocks
-  (``for i in range(0, n, k): a[i:i + k] = 0``) raises an error if the last block is not complete. Use
-  ``a[i:min(i + k, n)]`` in this case. A program checks bounds once before it uses the slice, unless they are known to be in
-  the array. The checks are branches, which can prevent transformations such as ``LoopToMap``. To avoid them, state the range
-  before the loop (``assert 0 <= n`` and ``assert n <= a.shape[0]``), or set the ``frontend.runtime_slice_checks``
-  configuration entry to ``False``. Slices outside of the array then access other memory. Slices without elements, and
-  negative bounds that count from the end, have the same meaning as in Python.
+- The bounds of slices must be in the array. Python shortens ``a[n:m]`` if ``m`` is larger than the size of ``a``, and
+  ``a[-3:]`` if ``a`` has two elements. In DaCe programs, this is an error: a ``DaceUsageError`` if the frontend can prove
+  it, such as for ``a[:20]`` of ten elements or ``a[:N + 1]`` of ``N`` elements, and an ``IndexError`` when the program runs
+  otherwise. For example, a loop over blocks (``for i in range(0, n, k): a[i:i + k] = 0``) raises an error if the last block
+  is not complete. Use ``a[i:min(i + k, n)]`` in this case. Slices without elements, and negative bounds that count from
+  the end, have the same meaning as in Python.
+
+  A program checks bounds before it uses the slice, unless they are known to be in the array. If the bounds do not depend on
+  a loop or are linear in its variable, the program checks them once before the loop, so that the exception may be raised
+  before earlier iterations. All other checks, such as for bounds that are read from an array in each iteration, remain in
+  the loop and prevent transformations such as ``LoopToMap``. To avoid checks, state the range (``assert 0 <= n`` and
+  ``assert n <= a.shape[0]``), or set the ``frontend.runtime_slice_checks`` configuration entry to ``False``. Slices outside
+  of the array then access other memory.
 - ``np.add.at(a, indices, b)`` and the same method of ``multiply``, ``minimum``, ``maximum``, ``bitwise_and``,
   ``bitwise_or``, ``bitwise_xor``, ``logical_and`` and ``logical_or`` update the array in any order, which can change
   rounding errors.

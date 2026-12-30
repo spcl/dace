@@ -1552,8 +1552,10 @@ class NormalizeLoops(_BodyTransformer):
                 name = self.context.fresh_name("__bound")
                 # Adding zero creates a new value instead of another name for the same one
                 value = ast.BinOp(argument, ast.Add(), ast.Constant(0))
-                assignments.append(_located(_assign(name, value, loop), loop))
+                assignment = _located(_assign(name, value, loop), loop)
+                assignments.append(assignment)
                 loop.iter.args[i] = _name_load(name, loop)
+                provenance.record_expression_source(argument, assignment.targets[0], loop.iter.args[i])
         return assignments
 
     def _normalize_iterable(self, node: ast.expr) -> None:

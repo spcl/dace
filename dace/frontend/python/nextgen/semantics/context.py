@@ -284,9 +284,24 @@ def index_sign(
     # An expression is not negative if it is at least the sum of others that are not
     sums = [sympy.Integer(0), *known, *(first + second for first, second in itertools.combinations(known, 2))]
     for expression, result in ((index, True), (-index - 1, False)):
-        if any(proven_nonnegative(expression - each, dict(ranges), facts) for each in sums):
+        if any(_is_proven(expression - each, dict(ranges), facts) for each in sums):
             return result
     return None
+
+
+def _is_proven(expression: sympy.Expr, ranges: Ranges, facts: SignFacts) -> bool:
+    """Whether an expression is never negative. ``N - Min(i, N)`` is not negative because ``N - N`` is not."""
+    if proven_nonnegative(expression, ranges, facts):
+        return True
+    extremum = next(iter(expression.atoms(sympy.Min, sympy.Max)), None)
+    factor = expression.expand().coeff(extremum) if extremum is not None else None
+    if factor is None or not factor.is_number or factor == 0:
+        return False
+    results = (
+        _is_proven(expression.expand().subs(extremum, argument), ranges, facts) for argument in extremum.args
+    )
+    # The expression is at least the smallest or the largest result
+    return all(results) if isinstance(extremum, sympy.Min) == (factor > 0) else any(results)
 
 
 def _reads_name(sequence: StaticSequence, name: str) -> bool:

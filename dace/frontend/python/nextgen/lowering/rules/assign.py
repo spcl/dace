@@ -69,7 +69,7 @@ def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     if isinstance(target, ast.Name):
         numpy_scalars.record_assignment(target.id, is_numpy, state)
         if _is_foldable(target.id, state):
-            branch_facts.record_sign(target.id, statement.value, state)
+            branch_facts.record_value(target.id, statement.value, state)
 
 
 def _lower_assign(statement: ast.Assign, state: LoweringState) -> None:

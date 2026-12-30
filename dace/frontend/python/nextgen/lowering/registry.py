@@ -136,6 +136,8 @@ class LoweringState:
         #: If not None, calls that result in an SDFG are added to this list instead of creating the SDFG. This includes
         #: calls in discarded code.
         self.recorded_calls: list[RecordedCall] | None = None
+        #: The checks of slices by the ``id`` of their branch (``mechanisms.slice_bounds.SliceCheck``)
+        self.slice_checks: dict[int, Any] = {}
 
     @contextmanager
     def transaction(self) -> Iterator[Transaction]:
