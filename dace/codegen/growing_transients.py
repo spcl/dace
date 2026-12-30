@@ -100,13 +100,14 @@ class GrowthChecks:
 
     def __init__(self, top_sdfg: SDFG, sized_anew: set[tuple[int, str]], lifetimes: dict[tuple[int, str], Lifetime]):
         self.lifetimes = lifetimes
-        #: ``(cfg_id, name)`` of each transient an assignment may outgrow, to its SDFG
+        #: ``(cfg_id, name)`` of each transient that has a check, to its SDFG
         self.watched: dict[tuple[int, str], SDFG] = {}
         for sdfg in top_sdfg.all_sdfgs_recursive():
             parent = sdfg.parent_nsdfg_node
             if parent is not None and is_devicelevel_gpu(sdfg.parent_sdfg, sdfg.parent, parent):
                 continue  # Arrays inside a kernel have a size the kernel's code fixes, and cannot throw
-            assigned = {name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments}
+            edges = [edge for edge in sdfg.all_interstate_edges() if edge.data.assignments]
+            assigned = {name for edge in edges for name in edge.data.assignments}
             for name, desc in sdfg.arrays.items():
                 if (
                     desc.transient
@@ -116,8 +117,29 @@ class GrowthChecks:
                     and (sdfg.cfg_id, name) not in sized_anew
                     and (sdfg.cfg_id, name) in lifetimes
                     and size_symbols(desc) & assigned
+                    and any(self.may_outgrow(edge.dst, name, edge.data.assignments) for edge in edges)
                 ):
                     self.watched[(sdfg.cfg_id, name)] = sdfg
+
+    def may_outgrow(self, block: ControlFlowBlock, name: str, assignments: dict[str, str]) -> bool:
+        """Whether ``assignments``, ahead of ``block``, may raise the size of ``name`` while it is allocated and written
+        afterwards."""
+        sdfg = block.sdfg
+        desc = sdfg.arrays[name]
+        if (
+            not size_symbols(desc) & assignments.keys()
+            or not allocated_before(block, self.lifetimes[(sdfg.cfg_id, name)])
+            or not written_from(block, name)
+        ):
+            return False
+        size = symbolic.pystr_to_symbolic(desc.total_size)
+        values = {
+            symbol: symbolic.pystr_to_symbolic(assignments[str(symbol)])
+            for symbol in size.free_symbols
+            if str(symbol) in assignments
+        }
+        smaller = symbolic.Relation(symbolic.RelationKind.LE, size.subs(values, simultaneous=True), size)
+        return not symbolic.holds(smaller, sdfg.facts())
 
     @staticmethod
     def outlives_the_body(sdfg: SDFG, name: str) -> bool:
@@ -165,23 +187,9 @@ class GrowthChecks:
         sdfg = block.sdfg
         code = ""
         for cfg_id, name in self.watched:
-            desc = sdfg.arrays.get(name) if cfg_id == sdfg.cfg_id else None
-            if (
-                desc is None
-                or not size_symbols(desc) & assignments.keys()
-                or not allocated_before(block, self.lifetimes[(cfg_id, name)])
-                or not written_from(block, name)
-            ):
+            if cfg_id != sdfg.cfg_id or not self.may_outgrow(block, name, assignments):
                 continue
-            size = symbolic.pystr_to_symbolic(desc.total_size)
-            values = {
-                symbol: symbolic.pystr_to_symbolic(assignments[str(symbol)])
-                for symbol in size.free_symbols
-                if str(symbol) in assignments
-            }
-            smaller = symbolic.Relation(symbolic.RelationKind.LE, size.subs(values, simultaneous=True), size)
-            if symbolic.holds(smaller, sdfg.facts()):
-                continue
+            size = sdfg.arrays[name].total_size
             new, old = f"(long long)({sym2cpp(size)})", self.capacity(sdfg, name)
             if cpf_lowering.standalone():
                 # As every check of a standalone unit: it ends the program, the comment says why
