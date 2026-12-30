@@ -7,7 +7,6 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
     ExpandLibraryNodes,
     InferDefaultSchedulesAndStorages,
     ReinferConnectorTypes,
-    SynchronizeStreamUnawareGPUCallbacks,
 )
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.insert_host_waits import InsertHostWaits
@@ -33,7 +32,6 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #   * MoveArrayOutOfKernel before AddThreadBlockMaps: host-side allocation sizes take no thread-block symbols
         #   * ConvertLengthOneArraysToScalars before PromoteScalarOutputsToArrays, which turns the scalars in GPU
         #     memory back into arrays
-        #   * SynchronizeStreamUnawareGPUCallbacks after GPUStreamWiring
         #   * ReinferConnectorTypes last
         scalar_promotion = PromoteScalarOutputsToArrays()
         scalar_promotion.gpu = True
@@ -50,7 +48,6 @@ class GPUCodegenPreprocessPipeline(Pipeline):
                 GPUStreamWiring(),
                 InsertHostWaits(),
                 ExpandLibraryNodes(),
-                SynchronizeStreamUnawareGPUCallbacks(),
                 AddThreadBlockMaps(),
                 ReinferConnectorTypes(),
             ]

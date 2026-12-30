@@ -9,7 +9,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
+from tests.utils import wire_gpu_stream
 
 GLOBAL = dtypes.StorageType.GPU_Global
 IMPLEMENTATIONS = ("old", "new")
@@ -155,7 +155,7 @@ def kernel_with_barrier(scope: SyncScope) -> dace.SDFG:
 # Reproducer (never remove): a copy that code generation added to an SDFG with a wired stream got no stream and no wait (third #2259 review, 5)
 def test_a_range_element_in_device_memory_is_read_after_the_stream_is_wired():
     sdfg = count_up_to_element("wired_before", GLOBAL, "limit")
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
         host, _ = generated(sdfg, "new")
     copy = host.index("cudaMemcpyDeviceToHost, __dace_current_stream)")
@@ -164,7 +164,7 @@ def test_a_range_element_in_device_memory_is_read_after_the_stream_is_wired():
 
 def test_gpu_work_added_after_the_stream_is_wired_is_refused():
     sdfg = count_up_to_element("added_late", dtypes.StorageType.CPU_Heap, "limit")
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     late = sdfg.add_state_after(sdfg.sink_nodes()[0], "late")
     late.add_mapped_tasklet(
         "late",

@@ -5,16 +5,10 @@ import warnings
 from typing import Any
 
 from dace import SDFG, dtypes, nodes, properties
-from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import SDFGState, infer_types
-from dace.sdfg.scope import is_devicelevel_gpu
 from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap, to_3d_dims, validate_block_size_limits
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
-    has_stream_connector,
-    insert_sync_after,
-)
 from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
 
 
@@ -176,51 +170,3 @@ class ReinferConnectorTypes(ppl.Pass):
             and before.get(key, missing) != after.get(key, missing)
         )
         return changed or None
-
-
-def stream_unaware_gpu_callbacks(top_sdfg: SDFG) -> list[tuple[SDFGState, nodes.Tasklet]]:
-    """Host callbacks that touch ``GPU_Global`` data and take no stream, once the streams are wired."""
-    found = []
-    for sd in top_sdfg.all_sdfgs_recursive():
-        for state in sd.states():
-            for node in state.nodes():
-                if not (isinstance(node, nodes.Tasklet) and node.side_effects) or is_devicelevel_gpu(sd, state, node):
-                    continue
-                if not has_stream_connector(node) and any(
-                    not e.data.is_empty() and sd.arrays[e.data.data].storage == dtypes.StorageType.GPU_Global
-                    for e in state.all_edges(node)
-                ):
-                    found.append((state, node))
-    return found
-
-
-@properties.make_properties
-class SynchronizeStreamUnawareGPUCallbacks(ppl.Pass):
-    """Fence host callbacks that touch GPU memory without being stream-aware.
-
-    Such a callback issues device work on a stream the SDFG does not know, so a device-wide synchronization after it
-    orders it against every stream. A callback naming the stream is left alone.
-    """
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Nodes | ppl.Modifies.Edges
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-
-        targets = [
-            (state, node)
-            for state, node in stream_unaware_gpu_callbacks(sdfg)
-            if not any(isinstance(succ, Sync) and succ.scope == SyncScope.DEVICE for succ in state.successors(node))
-        ]
-        for state, node in targets:
-            warnings.warn(
-                f'Callback "{node.label}" accesses GPU memory but is not stream-aware, so a full device '
-                "synchronization is emitted after it. To keep the work asynchronous, run it on the stream "
-                "__dace_current_stream, which the code of a C++ tasklet can name.",
-                UserWarning,
-            )
-            insert_sync_after(state, node, "gpu_callback_device_synchronization", SyncScope.DEVICE)
-        return len(targets) or None

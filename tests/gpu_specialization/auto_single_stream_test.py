@@ -4,11 +4,9 @@
 import numpy as np
 
 import dace
-from dace.transformation.passes.gpu_specialization.drop_exit_stream_sync import DropExitStreamSync
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import STREAM_CONNECTOR
 from tests.gpu_specialization.host_wait_checker import HostWaitChecker
-from tests.utils import gpu_stream_sdfg, stream_syncs
+from tests.utils import gpu_stream_sdfg, stream_syncs, wire_gpu_stream
 
 N = dace.symbol("N")
 
@@ -76,7 +74,7 @@ def kernel_streams(sdfg: dace.SDFG) -> set[str]:
 def test_independent_host_work_in_a_nested_sdfg_does_not_wait():
     """The kernel and the host tasklet of one state use different data: only the end of the program waits."""
     outer = mixed_host_gpu_sdfg()
-    GPUStreamPipeline().apply_pass(outer, {})
+    wire_gpu_stream(outer)
     HostWaitChecker(outer)
     assert kernel_streams(outer) == {"gpu_streams[0]"}
     ((level, wait),) = all_sync_states(outer)
@@ -94,7 +92,7 @@ def test_gpu_states_around_a_state_with_host_work_do_not_wait():
     outer.add_edge(g3, g4, dace.InterstateEdge())
     outer.start_block = outer.node_id(g1)
 
-    GPUStreamPipeline().apply_pass(outer, {})
+    wire_gpu_stream(outer)
 
     HostWaitChecker(outer)
     for src, dst in ((g1, g2), (g3, g4)):
@@ -159,13 +157,6 @@ def test_sync_count_independent_of_kernel_count():
     assert len(syncs) == 1, f"sync count must be independent of kernel count (expected 1, got {len(syncs)})"
 
 
-# DropExitStreamSync -- drop the per-SDFG exit sync for GPU-resident pipelines.
-# The exit sync is what serializes the host across back-to-back stencil calls; for a host app that
-# shares one GPU stream and syncs at its own boundaries (e.g. icon4py) it is pure overhead. The
-# pass removes it for sinks whose outputs stay GPU-resident, while sinks that write host-visible
-# (numpy / copy-out) outputs keep it.
-
-
 def _build_gpu_resident_pipeline():
     """Hand-built pure-GPU pipeline with GPU_Global, non-transient I/O (no copy-out) -- the
     icon4py shape where outputs stay on the device."""
@@ -183,7 +174,7 @@ def _build_gpu_resident_pipeline():
     t1 = s1.add_tasklet("b1", {"a": None}, {"o": None}, "o = a + 1.0")
     s1.add_memlet_path(s1.add_read("B"), me1, t1, dst_conn="a", memlet=dace.Memlet("B[i]"))
     s1.add_memlet_path(t1, mx1, s1.add_write("C"), src_conn="o", memlet=dace.Memlet("C[i]"))
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     return sdfg
 
 
@@ -193,32 +184,8 @@ def test_gpu_resident_sink_synced_by_default():
     assert len(all_sync_states(sdfg)) == 1, "default must keep the exit sync"
 
 
-def test_drop_exit_stream_sync_removes_the_wait_of_a_gpu_resident_sink():
-    """The wait goes; stream 0 still orders the kernels of this call and of the next one."""
-    sdfg = _build_gpu_resident_pipeline()
-    assert DropExitStreamSync().apply_pass(sdfg, {}) == 1
-    sdfg.validate()
-    assert not all_sync_states(sdfg)
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
-    assert "LaunchKernel(" in code and "StreamSynchronize" not in code
-    assert kernel_streams(sdfg) == {"gpu_streams[0]"}, "the kernels must stay on the stream, which orders them"
-
-
-def test_drop_exit_stream_sync_keeps_the_wait_after_a_host_visible_output():
-    """The caller reads pinned host memory that a kernel writes, so the program still waits."""
-    sdfg = dace.SDFG("host_visible_output")
-    sdfg.add_array("P", [16], dace.float32, storage=dace.StorageType.CPU_Pinned)
-    add_gpu_state(sdfg, "k", "P")
-    GPUStreamPipeline().apply_pass(sdfg, {})
-    assert DropExitStreamSync().apply_pass(sdfg, {}) is None
-    assert len(all_sync_states(sdfg)) == 1
-
-
 if __name__ == "__main__":
     test_independent_host_work_in_a_nested_sdfg_does_not_wait()
     test_gpu_states_around_a_state_with_host_work_do_not_wait()
     test_sync_count_independent_of_kernel_count()
     test_gpu_resident_sink_synced_by_default()
-    test_drop_exit_stream_sync_removes_the_wait_of_a_gpu_resident_sink()
-    test_drop_exit_stream_sync_keeps_the_wait_after_a_host_visible_output()

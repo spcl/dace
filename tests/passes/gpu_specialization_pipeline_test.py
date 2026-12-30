@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``GPUStreamPipeline`` idempotency and ``is_inside_gpu_device_kernel`` across nesting shapes."""
+"""``wire_gpu_stream`` idempotency and ``is_inside_gpu_device_kernel`` across nesting shapes."""
 
 import dace
 from dace import SDFG, dtypes
@@ -11,7 +11,7 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     is_inside_gpu_device_kernel,
     is_stream_wiring_applied,
 )
-from tests.utils import GPUStreamPipeline
+from tests.utils import wire_gpu_stream
 
 
 def build_simple_gpu_copy_sdfg() -> SDFG:
@@ -44,14 +44,12 @@ def test_pipeline_idempotent_on_simple_sdfg():
     """Re-applying the pipeline leaves topology + properties untouched."""
     sdfg = build_simple_gpu_copy_sdfg()
 
-    pipeline = GPUStreamPipeline()
-
-    pipeline.apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     assert is_stream_wiring_applied(sdfg), "first pass must mark wiring as applied"
     assert GPU_STREAM_ARRAY in sdfg.arrays
     sig_after_first = topology_signature(sdfg)
 
-    pipeline.apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
 
     assert topology_signature(sdfg) == sig_after_first, "re-application must not mutate topology"
     # Defensive: still exactly one ``gpu_streams`` array.

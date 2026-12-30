@@ -64,6 +64,14 @@ NEW_GPU_SCHEDULES = [
 #: GPU schedules this code generator refuses
 UNSUPPORTED_GPU_SCHEDULES = [schedule for schedule in dtypes.GPU_SCHEDULES if schedule not in NEW_GPU_SCHEDULES]
 
+#: The values this code generator implements of the options that it cannot honor in full
+SUPPORTED_OPTIONS = {
+    "chiplet_number": (0, 1),
+    "syncdebug": (False,),
+    "gpu_stream_scheduler": ("auto",),
+    "synchronize_on_exit": (True,),
+}
+
 #: The one stream that runs all GPU work of a program
 GPU_STREAM = common.gpu_stream_expr(0)
 
@@ -134,16 +142,13 @@ class NewGPUCodeGen(TargetCodeGenerator):
         this method only does framecode-target bookkeeping (statestruct entry, cache
         rebuild, stream manager, pool-release, per-kernel arglists).
         """
-        if Config.get("compiler", "cuda", "chiplet_number") > 1:
-            raise NotImplementedError(
-                "The new GPU code generator does not distribute thread-blocks over chiplets. Set "
-                "`compiler.cuda.chiplet_number` to 0 or 1, or `compiler.cuda.implementation` to old."
-            )
-        if Config.get_bool("compiler", "cuda", "syncdebug"):
-            raise NotImplementedError(
-                "The new GPU code generator does not implement `compiler.cuda.syncdebug`. Set "
-                "`compiler.cuda.implementation` to old."
-            )
+        for option, supported in SUPPORTED_OPTIONS.items():
+            value = Config.get("compiler", "cuda", option)
+            if value not in supported:
+                raise NotImplementedError(
+                    f"The new GPU code generator does not implement `compiler.cuda.{option}` = {value}. Set it to "
+                    f"{supported[0]}, or `compiler.cuda.implementation` to old."
+                )
         self._frame.statestruct.append("dace::cuda::Context *gpu_context;")
         self._dispatcher._used_targets.add(self)
 

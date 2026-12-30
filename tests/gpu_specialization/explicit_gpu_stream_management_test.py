@@ -12,7 +12,6 @@ from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.libraries.standard.nodes.sync import Sync
 from dace.transformation.interstate import StateFusionExtended
 from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
@@ -20,9 +19,7 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
 )
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
-from tests.utils import stream_syncs, synced_streams
-
-gpu_stream_pipeline = GPUStreamPipeline()
+from tests.utils import stream_syncs, synced_streams, wire_gpu_stream
 
 backend = common.get_gpu_backend()
 
@@ -63,7 +60,7 @@ def test_three_kernels_dependent_and_independent():
     Pipeline([MoveArrayOutOfKernel(), InsertExplicitCopies()]).apply_pass(sdfg, {})
 
     # Then stream scheduling and wiring
-    gpu_stream_pipeline.apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
 
     kernel_states = []
     for state in sdfg.states():
@@ -140,12 +137,12 @@ def test_rerun_after_sync_expansion_keeps_streams_and_syncs():
 
     sdfg = two_copies.to_sdfg()
     sdfg.apply_gpu_transformations()
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     sdfg.expand_library_nodes(recursive=True)
     expanded = stream_layout(sdfg)
     assert not any(stream_syncs(state) for state in sdfg.states())
 
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
 
     assert stream_layout(sdfg) == expanded
 
@@ -155,7 +152,7 @@ def test_empty_state():
     sdfg = dace.SDFG("empty_sdfg")
     sdfg.add_state("empty_state")
 
-    gpu_stream_pipeline.apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
 
     # No stream users: no stream syncs and no nodes in the state.
     assert sdfg.num_states() == 1
@@ -178,7 +175,7 @@ def test_single_copy_library_node():
     state.add_edge(a, None, cp, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("A[0:128]"))
     state.add_edge(cp, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, b, None, dace.Memlet("B[0:128]"))
 
-    gpu_stream_pipeline.apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
 
     assert GPU_STREAM_ARRAY in sdfg.arrays
     assert STREAM_CONNECTOR in cp.in_connectors, "CopyLibraryNode must have its STREAM_CONNECTOR in-connector wired"
@@ -205,7 +202,7 @@ def test_single_fill_library_node():
     state.add_node(ms)
     state.add_edge(ms, FillLibraryNode.OUTPUT_CONNECTOR_NAME, b, None, dace.Memlet("B[0:128]"))
 
-    gpu_stream_pipeline.apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
 
     assert GPU_STREAM_ARRAY in sdfg.arrays
     assert STREAM_CONNECTOR in ms.in_connectors, "FillLibraryNode must have its STREAM_CONNECTOR in-connector wired"
@@ -235,7 +232,7 @@ def test_conditional_gpu_kernel_in_sequential_map():
 
     sdfg = conditional_gpu.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations()
-    gpu_stream_pipeline.apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
 
     # Stream array must be present at the top level.
     assert GPU_STREAM_ARRAY in sdfg.arrays
@@ -292,7 +289,7 @@ def test_libnode_expansion_propagates_stream_to_child_libnode():
     state.add_edge(matmul, "_c", c, None, dace.Memlet(f"C[0:{M}, 0:{N}]"))
 
     # Run the GPU stream pipeline on the un-expanded SDFG.
-    gpu_stream_pipeline.apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
 
     assert GPU_STREAM_ARRAY in sdfg.arrays, "Stream array must be present after the pipeline runs"
     # The MatMul itself must have been wired with a ``stream`` in-connector
@@ -353,7 +350,7 @@ def test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes():
     # Recursive expand first (the unified pipeline does this), then run the
     # scheduler on the post-expansion shape.
     sdfg.expand_library_nodes(recursive=True)
-    gpu_stream_pipeline.apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
 
     # Every runtime Tasklet (post-expansion) that takes a stream must have
     # its ``__stream`` connector wired to ``gpu_streams[<i>]``.
@@ -399,7 +396,7 @@ def test_preexpanded_legacy_ambient_stream_tasklet_is_wired():
     state.add_edge(cp, out_conn, b, None, dace.Memlet("B[0:128]"))
     sdfg.validate()
 
-    gpu_stream_pipeline.apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
 
     assert cp.in_connectors.get("__dace_current_stream") == dace.dtypes.gpuStream_t, (
         f"expected a ``__dace_current_stream`` gpuStream_t in-connector, got {dict(cp.in_connectors)}"
@@ -425,7 +422,7 @@ def test_kernel_gets_a_stream_and_a_wait(schedule, storage):
         "k", dict(i="0:16"), {}, "_a = 1", {"_a": dace.Memlet("A[i]")}, schedule=schedule, external_edges=True
     )
 
-    gpu_stream_pipeline.apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
 
     assert [str(e.data) for e in state.in_edges_by_connector(entry, STREAM_CONNECTOR)] == ["gpu_streams[0]"]
     waits = stream_waits(sdfg)

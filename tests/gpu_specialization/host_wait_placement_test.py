@@ -8,12 +8,10 @@ import dace
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.gpu_specialization.drop_exit_stream_sync import DropExitStreamSync
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import allocate_stream_array
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import STREAM_CONNECTOR
 from tests.gpu_specialization.host_wait_checker import HostWaitChecker
-from tests.utils import stream_syncs
+from tests.utils import stream_syncs, wire_gpu_stream
 
 GLOBAL = dace.StorageType.GPU_Global
 PINNED = dace.StorageType.CPU_Pinned
@@ -21,7 +19,7 @@ PINNED = dace.StorageType.CPU_Pinned
 
 def schedule(sdfg: dace.SDFG) -> None:
     """Places the waits and checks on every path that no host access conflicts with queued GPU work."""
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     HostWaitChecker(sdfg)
 
 
@@ -208,7 +206,7 @@ def test_two_nested_sdfgs_in_one_sequential_map_share_the_stream_edge():
     assert len([e for e in state.in_edges(entry) if e.dst_conn == f"IN_{STREAM_CONNECTOR}"]) == 1
 
 
-def test_exit_waits_for_a_loop_writing_host_output_without_the_exit_sync():
+def test_exit_waits_for_a_loop_writing_host_output():
     """Reproducer: only a sink state, not a sink loop, counted as writing host-visible output."""
     sdfg = dace.SDFG("loop_host_output")
     sdfg.add_array("P", [8], dace.float64, storage=PINNED)
@@ -217,7 +215,6 @@ def test_exit_waits_for_a_loop_writing_host_output_without_the_exit_sync():
     add_kernel(loop.add_state("body", is_start_block=True), "P")
 
     schedule(sdfg)
-    assert DropExitStreamSync().apply_pass(sdfg, {}) is None
 
     assert any(stream_syncs(state) for state in sdfg.nodes() if isinstance(state, dace.SDFGState))
 
@@ -383,7 +380,7 @@ if __name__ == "__main__":
     test_branch_on_gpu_result_waits_every_iteration()
     test_launch_with_the_last_iterations_gpu_result_waits_every_iteration()
     test_two_nested_sdfgs_in_one_sequential_map_share_the_stream_edge()
-    test_exit_waits_for_a_loop_writing_host_output_without_the_exit_sync()
+    test_exit_waits_for_a_loop_writing_host_output()
     test_auto_puts_a_persistent_kernel_on_stream_zero()
     test_interleaved_gpu_host_gpu_state_waits_inside()
     test_early_return_block_after_gpu_work_syncs_before_returning()

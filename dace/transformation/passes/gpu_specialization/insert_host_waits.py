@@ -5,6 +5,7 @@ All GPU work of a program runs on one stream, in order. Only the host has to wai
 may still write, before it writes data that queued work may still use, and before the program returns.
 """
 
+import warnings
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -18,6 +19,7 @@ from dace.memlet import Memlet
 from dace.sdfg import InterstateEdge, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -32,6 +34,7 @@ from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUS
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     Side,
+    has_stream_connector,
     is_gpu_stream_consumer,
     operand_users,
 )
@@ -91,8 +94,6 @@ class QueuedWork:
         self.queued: dict[nodes.Node, Accesses] = {}
         self.region_waits: dict[AbstractControlFlowRegion, RegionWaits] = {}
         self.node_waits: dict[tuple[SDFGState, nodes.EntryNode | None], list[NodeWait]] = {}
-        #: What is queued when each state starts
-        self.queue_before: dict[SDFGState, Queue] = {}
         #: What is queued at the jumps out of each loop and nested SDFG
         self.at_jumps: dict[tuple[type, AbstractControlFlowRegion], Queue] = {}
         self.host_accesses: dict[Any, Accesses] = {}
@@ -296,7 +297,6 @@ class QueuedWork:
             self.at_jumps[jump] = self.at_jumps.get(jump, OrderedSet()) | queue
             return OrderedSet()
         if isinstance(block, SDFGState):
-            self.queue_before[block] = queue
             return self.walk_scope(block, None, queue)
         if isinstance(block, ConditionalBlock):
             after = OrderedSet() if any(condition is None for condition, _ in block.branches) else queue
@@ -416,11 +416,34 @@ def add_region_waits(region: AbstractControlFlowRegion, waits: RegionWaits) -> i
     return len(waits.edges) + len(waits.after) + waits.at_start
 
 
+def may_use_another_stream(node: nodes.Node, state: SDFGState) -> bool:
+    """Whether ``node`` is a callback of the host that gets GPU memory without the stream. It may queue work elsewhere."""
+    if not (isinstance(node, nodes.Tasklet) and node.side_effects) or has_stream_connector(node):
+        return False
+    return not is_devicelevel_gpu(state.sdfg, state, node) and any(
+        not e.data.is_empty() and state.sdfg.arrays[e.data.data].storage == dtypes.StorageType.GPU_Global
+        for e in state.all_edges(node)
+    )
+
+
+def add_device_wait(state: SDFGState, callback: nodes.Tasklet) -> None:
+    warnings.warn(
+        f'Callback "{callback.label}" accesses GPU memory but is not stream-aware, so a full device '
+        "synchronization is emitted after it. To keep the work asynchronous, run it on the stream "
+        "__dace_current_stream, which the code of a C++ tasklet can name.",
+        UserWarning,
+    )
+    sync = Sync("gpu_callback_device_synchronization", scope=SyncScope.DEVICE)
+    for successor in state.successors(callback):
+        state.add_nedge(sync, successor, Memlet())
+    state.add_nedge(callback, sync, Memlet())
+
+
 class InsertHostWaits(ppl.Pass):
     """Makes the host wait for queued GPU work before an access that conflicts with it, and before the program returns.
+    It also waits for the whole device after a callback that may put work on another stream.
 
-    Runs once, in the pipeline that wires the streams. Work that a callback puts on another stream is not known here, see
-    :class:`~dace.transformation.passes.gpu_specialization.codegen_preprocess_passes.SynchronizeStreamUnawareGPUCallbacks`.
+    Runs once, in the pipeline that wires the streams.
     """
 
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
@@ -434,10 +457,18 @@ class InsertHostWaits(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """Returns the number of waits; ``None`` if there is none or the streams were wired before this pipeline."""
-        if not pipeline_results.get(GPUStreamWiring.__name__):
-            return None
-        work = QueuedWork(sdfg)
-        count = 0
+        callbacks = [
+            (state, node)
+            for node, state in sdfg.all_nodes_recursive()
+            if may_use_another_stream(node, state)
+            and not any(isinstance(after, Sync) and after.scope == SyncScope.DEVICE for after in state.successors(node))
+        ]
+        work = QueuedWork(sdfg) if pipeline_results.get(GPUStreamWiring.__name__) else None
+        for state, callback in callbacks:
+            add_device_wait(state, callback)
+        count = len(callbacks)
+        if work is None:
+            return count or None
         for (state, scope), waits in work.node_waits.items():
             for wait in waits:
                 add_node_wait(state, scope, wait)

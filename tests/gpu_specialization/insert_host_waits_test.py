@@ -10,9 +10,8 @@ from dace import dtypes
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from tests.gpu_specialization.host_wait_checker import HostWaitChecker
-from tests.utils import stream_syncs
+from tests.utils import stream_syncs, wire_gpu_stream
 
 GLOBAL = dace.StorageType.GPU_Global
 PINNED = dace.StorageType.CPU_Pinned
@@ -23,7 +22,7 @@ def number_of_waits(sdfg: dace.SDFG) -> int:
 
 
 def place_waits(sdfg: dace.SDFG) -> int:
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     sdfg.validate()
     HostWaitChecker(sdfg)
     return number_of_waits(sdfg)

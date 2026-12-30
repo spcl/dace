@@ -1,14 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The new GPU code generator refuses the options and schedules that only the old one implements."""
+"""The new GPU code generator refuses the options and schedules that it does not implement."""
 
 import pytest
 
 import dace
 from dace import dtypes
 
+UNSUPPORTED = (
+    ("chiplet_number", 6),
+    ("syncdebug", True),
+    ("gpu_stream_scheduler", "per_component"),
+    ("synchronize_on_exit", False),
+)
 
-@pytest.mark.parametrize("option, value", (("chiplet_number", 6), ("syncdebug", True)))
-def test_an_option_of_the_old_generator_is_refused(option, value):
+
+@pytest.mark.parametrize("option, value", UNSUPPORTED)
+def test_an_option_is_refused(option, value):
     sdfg = dace.SDFG(f"refuse_{option}")
     sdfg.add_array("A", [64], dace.int32, storage=dtypes.StorageType.GPU_Global)
     sdfg.add_state().add_mapped_tasklet(
@@ -46,7 +53,7 @@ def test_a_persistent_kernel_is_refused():
 
 
 if __name__ == "__main__":
-    test_an_option_of_the_old_generator_is_refused("chiplet_number", 6)
-    test_an_option_of_the_old_generator_is_refused("syncdebug", True)
+    for unsupported in UNSUPPORTED:
+        test_an_option_is_refused(*unsupported)
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         test_a_persistent_kernel_is_refused()

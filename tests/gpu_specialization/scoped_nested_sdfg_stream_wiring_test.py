@@ -3,11 +3,11 @@
 global access node past the entry would leave the graph without a scope path and ``scope_dict`` would refuse it."""
 
 import dace
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
 )
+from tests.utils import wire_gpu_stream
 
 
 def _kernel_in_a_host_map_scope() -> dace.SDFG:
@@ -46,7 +46,7 @@ def _kernel_in_a_host_map_scope() -> dace.SDFG:
 
 def test_stream_reaches_a_nested_sdfg_inside_a_host_map():
     sdfg = _kernel_in_a_host_map_scope()
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     sdfg.validate()
 
     state = next(iter(sdfg.states()))
@@ -79,7 +79,7 @@ def test_gpu_kernel_inside_cpu_multicore_map_threads_stream_through_scope():
     state.add_nedge(gpu_entry, tk, dace.Memlet())
     state.add_memlet_path(tk, gpu_exit, host_exit, state.add_write("A"), src_conn="y", memlet=dace.Memlet("A[i]"))
 
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     sdfg.validate()
     assert state.scope_dict()[gpu_entry] is host_entry
     assert all(e.src is host_entry for e in state.in_edges(gpu_entry) if e.dst_conn == STREAM_CONNECTOR)

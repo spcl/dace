@@ -49,7 +49,7 @@ class GPUStreamWiring(ppl.Pass):
             if consumers:
                 raise ValueError(
                     f"GPU work was added to SDFG {sdfg.name} after its stream was wired, so the host would not wait for "
-                    f"it: {', '.join(node.label for _, node in consumers)}. Run GPUStreamPipeline after the last change"
+                    f"it: {', '.join(node.label for _, node in consumers)}. Wire the stream after the last change"
                 )
             return None
         if not consumers:
