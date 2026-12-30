@@ -68,6 +68,8 @@ def extreme_index_sdfg(node: "ExtremeIndex", state: SDFGState, sdfg: SDFG) -> SD
         identity = dtypes.max_value(dtype) if node.FUNC == "min" else dtypes.min_value(dtype)
     pick = "max" if node.back else "min"
     offset = 1 if node.one_based else 0
+    # ``MINLOC`` / ``MAXLOC`` answer zero subscripts where the mask selected nothing
+    unfound = f"0 if __in == {no_match} else " if node.one_based else ""
 
     init = nsdfg.add_state(f"{node.label}_init")
     init.add_mapped_tasklet(
@@ -115,7 +117,7 @@ def extreme_index_sdfg(node: "ExtremeIndex", state: SDFGState, sdfg: SDFG) -> SD
         # A one-element memlet makes the connector a scalar
         targets = ["__out"] if rank == 1 else [f"__out[{d}]" for d in range(rank)]
         code = "\n".join(
-            f"{target} = (__in // {symstr(prod(shape[d + 1 :]))}) % {symstr(shape[d])} + {offset}"
+            f"{target} = {unfound}(__in // {symstr(prod(shape[d + 1 :]))}) % {symstr(shape[d])} + {offset}"
             for d, target in enumerate(targets)
         )
         decode = result.add_tasklet("decode", {"__in"}, {"__out"}, code)
@@ -126,7 +128,7 @@ def extreme_index_sdfg(node: "ExtremeIndex", state: SDFGState, sdfg: SDFG) -> SD
             "result",
             out_ranges,
             inputs={"__in": dace.Memlet(f"__best_idx[{out}]")},
-            code=f"__out = __in + {offset}",
+            code=f"__out = {unfound}__in + {offset}",
             outputs={"__out": dace.Memlet(f"_idx[{out}]")},
             external_edges=True,
         )
@@ -167,8 +169,9 @@ class ExpandExtremeIndexCUDABlock(ExpandTransformation):
                 f"(__xir.__ar_i < 0 ? __xil : dace::arg_{kind}_combine(__xil, __xir)); }}"
             )
             no_match = -1 if node.back else count
+            unfound = "__xi_best.__ar_i < 0 ? 0 : " if node.one_based else ""
             decode = "\n".join(
-                f"{linear_element('__b_idx', idx, str(d))} = "
+                f"{linear_element('__b_idx', idx, str(d))} = {unfound}"
                 f"(__xi_pos / ({sym2cpp(prod(x.shape[d + 1 :]))})) % ({sym2cpp(x.shape[d])}) + {int(node.one_based)};"
                 for d in range(len(x.shape))
             )
