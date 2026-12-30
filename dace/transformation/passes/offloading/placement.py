@@ -3,7 +3,7 @@
 """Copy a container where a side needs its value and does not have it, and nowhere else.
 
 One walk over the structured control flow carries the sides each container is valid on. A block copies what it uses to
-its side, unless it is valid there. A write leaves only the side it runs on valid.
+its side, unless it is valid there or the block overwrites it whole. A write leaves only the side it runs on valid.
 
 * A container that nothing writes is copied once, at the entry.
 * A loop copies in front of it what its body does not change. The side a loop changes a container on is valid at its
@@ -38,6 +38,7 @@ from dace.sdfg.state import (
     is_written,
 )
 from dace.transformation.helpers import gpu_map_has_explicit_threadblocks
+from dace.transformation.passes.analysis.analysis import data_in_edges, writes_whole_array
 from dace.transformation.passes.offloading.host_maps import holds_fallback_loop
 from dace.transformation.passes.offloading.offloading_helpers import is_array, is_array_stored_on_GPU, outermost_kernel
 
@@ -59,11 +60,13 @@ SCOPE_LOCAL_STORAGE = (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Registe
 @dataclasses.dataclass(slots=True)
 class Use:
     """What a block does with one container: the side of its first use (None: its paths differ), the sides that use it,
-    and the sides that write it. What a fallback arm does counts as writes only, on a side not known."""
+    the sides that write it, and whether its first use overwrites it whole. What a fallback arm does counts as writes only,
+    on a side not known."""
 
     first: Side | None = None
     wants: OrderedSet[Side] = dataclasses.field(default_factory=OrderedSet)
     writes: OrderedSet[Side] = dataclasses.field(default_factory=OrderedSet)
+    overwrites: bool = False
 
 
 class Copy(NamedTuple):
@@ -198,11 +201,17 @@ class Placement:
 
     def uses_of_state(self, state: SDFGState) -> dict[str, Use]:
         found = {name: Use(side, OrderedSet([side])) for name, side in self.wants[state].items()}
+        in_full: dict[str, bool] = {}
         for node in state.data_nodes():
+            in_full[node.data] = in_full.get(node.data, True) and any(
+                writes_whole_array(state, edge, node.desc(self.sdfg)) for edge in data_in_edges(state, node)
+            )
             if is_written(state, node) and is_array(node.data, self.sdfg) and node.data not in self.scope_local:
                 # Only a copy between containers writes one that the state wants on neither side: it follows the value
                 use = found.setdefault(node.data, Use())
                 use.writes |= use.wants or OrderedSet(Side)
+        for name, use in found.items():
+            use.overwrites = in_full.get(name, False)
         return found
 
     def uses_of_branches(self, block: ConditionalBlock) -> dict[str, Use]:
@@ -269,6 +278,8 @@ class Placement:
 
     def visit_state(self, state: SDFGState, where: Where) -> None:
         sides = dict(self.wants[state])
+        for name in [name for name in sides if self.uses(state)[name].overwrites]:
+            where.pop(name, None)  # Nothing reads the value from before
         self.move(where, sides.items(), state, before=True)
         scopes = state.scope_dict()
         accesses = OrderedSet(node for node in state.data_nodes() if is_array(node.data, self.sdfg))
@@ -333,8 +344,9 @@ class Placement:
         block.replace_meta_accesses(self.host_names(header))
         arms = [arm for _, arm in block.branches]
         fallbacks = [arm for arm in arms if holds_fallback_loop(arm)]
-        if not fallbacks:  # What every arm uses on the same side first is copied once, ahead of them
-            first = [{name: use.first for name, use in self.uses(arm).items() if use.first} for arm in arms]
+        if not fallbacks:  # What every arm needs on the same side first is copied once, ahead of them
+            used = [self.uses(arm).items() for arm in arms]
+            first = [{name: use.first for name, use in uses if use.first and not use.overwrites} for uses in used]
             shared = [(name, side) for name, side in first[0].items() if all(arm.get(name) is side for arm in first)]
             self.move(where, shared, block, before=True)
         ends = [(arm, *self.walk(arm, dict(where), head)) for arm in arms]
@@ -391,7 +403,7 @@ class Placement:
 def add_uses(found: dict[str, Use], later: dict[str, Use]) -> None:
     """Add what a ``later`` block does to ``found``."""
     for name, use in later.items():
-        known = found.setdefault(name, Use())
+        known = found.setdefault(name, Use(overwrites=use.overwrites))
         known.first = known.first or use.first
         known.wants |= use.wants
         known.writes |= use.writes

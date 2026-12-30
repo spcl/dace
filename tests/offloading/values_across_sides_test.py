@@ -508,7 +508,40 @@ def test_a_reference_in_a_kernel_is_refused():
         OffloadToAccelerator().apply_pass(sdfg, {})
 
 
+def host_overwrite_in_a_branch() -> dace.SDFG:
+    """A kernel writes ``last[0]``, then ``if c > 0`` a host tasklet overwrites it."""
+    sdfg = dace.SDFG("host_overwrite_in_a_branch")
+    sdfg.add_symbol("c", dace.int64)
+    sdfg.add_array("A", [LENGTH], dace.float64)
+    sdfg.add_array("last", [1], dace.float64)
+    kernel = sdfg.add_state("kernel", is_start_block=True)
+    copy_ = {"x": dace.Memlet(f"A[{LENGTH - 1}]")}, "y = 2.0 * x", {"y": dace.Memlet("last[i]")}
+    kernel.add_mapped_tasklet("last", {"i": "0:1"}, *copy_, external_edges=True)
+    branch = ConditionalBlock("branch")
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    branch.add_branch(CodeBlock("c > 0"), arm)
+    sdfg.add_node(branch)
+    sdfg.add_edge(kernel, branch, dace.InterstateEdge())
+    overwrite = arm.add_state("overwrite", is_start_block=True)
+    tasklet = overwrite.add_tasklet("overwrite", {}, {"y"}, "y = 5.0")
+    overwrite.add_edge(tasklet, "y", overwrite.add_write("last"), None, dace.Memlet("last[0]"))
+    return sdfg
+
+
+# Reproducer (never remove): the value that host code overwrites was copied to the host ahead of the branch, and the program
+# waited for it, Placement.visit_branches (ext_break_capture, 96d04226fa)
+def test_a_value_that_a_branch_overwrites_is_not_copied_ahead_of_it():
+    sdfg = host_overwrite_in_a_branch()
+    sdfg.apply_gpu_transformations(simplify=False)
+    (branch,) = [block for block in sdfg.nodes() if isinstance(block, ConditionalBlock)]
+    ahead = [edge.src for edge in sdfg.in_edges(branch)]
+    assert [state.label for state in ahead] == ["kernel"], "a copy stands between the kernel and the branch"
+    for c in (0, 1):
+        assert_same_values(host_overwrite_in_a_branch(), {"A": (LENGTH,), "last": (1,)}, device_arguments=False, c=c)
+
+
 if __name__ == "__main__":
+    test_a_value_that_a_branch_overwrites_is_not_copied_ahead_of_it()
     test_a_persistent_container_ends_a_run_where_the_next_one_finds_it()
     test_a_container_bound_to_two_connectors_has_one_copy()
     test_overlapping_parts_of_one_container_on_both_sides_are_refused()
