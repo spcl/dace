@@ -55,17 +55,9 @@ def _for_headers(stree: tn.ScheduleTreeRoot, var: str = None) -> list:
 
 
 def read_loop_variable_after_loop(stree: tn.ScheduleTreeRoot, var: str) -> None:
-    """Extended's frontend reads a loop variable after its loop through a copy ``<var>_last`` the body assigns (a scope
-    symbol never outlives its scope). Read ``var`` itself instead, as the tree of main's frontend does."""
-    copy = f"{var}_last"
-    removed = [n for n in stree.preorder_traversal() if isinstance(n, tn.AssignNode) and n.name == copy]
-    assert removed, f"the frontend no longer copies {var} into {copy}"
-    for node in removed:
-        node.parent.children.remove(node)
-    for node in stree.preorder_traversal():
-        if isinstance(node, tn.TaskletNode) and copy in node.node.code.as_string:
-            node.node.code = dace.properties.CodeBlock(node.node.code.as_string.replace(copy, var))
-    tn.validate_children_and_parents_align(stree, root=True)
+    """Appends ``out[0] = var``. The frontend never reads a loop variable after its loop, a tree built by hand may."""
+    tasklet = dace.nodes.Tasklet("read_after", {}, {"o"}, f"o = {var}")
+    stree.add_child(tn.TaskletNode(node=tasklet, in_memlets={}, out_memlets={"o": dace.Memlet("out[0]")}))
 
 
 def _fold(stree: tn.ScheduleTreeRoot) -> int:
@@ -377,7 +369,6 @@ def test_split_not_applied_when_loop_variable_read_after() -> None:
             for j in range(3):
                 if i >= 3:
                     B[i] = A[i] + j
-        out[0] = i
 
     stree = _tree(prog.to_sdfg())
     read_loop_variable_after_loop(stree, "i")

@@ -17,11 +17,10 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import NodeNotFoundError
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.state import BreakBlock, ControlFlowRegion, LoopRegion, SDFGState
-from dace.sdfg.symbol_repo import readable_on_entry
+from dace.sdfg.symbol_scopes import readable_on_entry
 from dace.subsets import as_range
 from dace.symbolic import as_basic, as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.fresh_names import lowest_free_suffix
@@ -731,7 +730,6 @@ class TileLoopPair:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class UntileLoops(ppl.Pass):
     """Collapse a manually-tiled multi-level / multi-dim perfect nest of loops to a single loop, and one of Maps to a single Map."""
 

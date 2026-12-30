@@ -15,7 +15,6 @@ from dace.sdfg.infer_types import map_scope_carries_dependency
 from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow import MapExpansion
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
@@ -136,7 +135,7 @@ def body_wcr(state: SDFGState, map_entry: nodes.MapEntry):
 def map_has_minmax_wcr(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
     """True if a WCR the map body executes reduces with ``min``/``max``, whose NaN-preserving
     compare/branch combine vectorizers do not reliably fold, or with a custom combine, which is no
-    more foldable (``LiftReductions``' NaN-propagating max is a compare/branch too).
+    more foldable. A fold that propagates NaN has a declared reduction, which GCC vectorizes.
     """
     return any(
         operations.detect_reduction_type(wcr)
@@ -166,6 +165,8 @@ SIMD_REDUCTIONS = (
     dtypes.ReductionType.Bitwise_Xor,
     dtypes.ReductionType.Logical_And,
     dtypes.ReductionType.Logical_Or,
+    dtypes.ReductionType.Min_Or_NaN,
+    dtypes.ReductionType.Max_Or_NaN,
 )
 
 
@@ -215,7 +216,6 @@ def folds_take_simd(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MarkSIMDMaps(ppl.Pass):
     """
     Sets ``Map.omp_simd`` on the CPU maps whose innermost loop can carry an OpenMP ``simd`` clause.

@@ -124,6 +124,7 @@ def test_a_gpu_dot_over_a_symbolic_power_length_is_cpp():
     lb = dace.symbol("Lb")
     sdfg = dace.SDFG("gpu_dot_power_length")
     gpu = dtypes.StorageType.GPU_Global
+    sdfg.add_symbol("Lb", dace.int32)
     sdfg.add_array("x", [lb**3], dace.float64, storage=gpu)
     sdfg.add_array("y", [lb**3], dace.float64, storage=gpu)
     sdfg.add_array("r", [1], dace.float64, storage=gpu)

@@ -1,11 +1,11 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from typing import NamedTuple
 
 import dace
 import dace.sdfg.utils as sdutils
 from dace import properties
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 class ScopeAnalysis(NamedTuple):
@@ -18,7 +18,6 @@ class ScopeAnalysis(NamedTuple):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ScopeDataAndSymbolAnalysis(ppl.Pass):
     """
     Analyzes data and symbol usage patterns within GPU device scopes and nested SDFGs

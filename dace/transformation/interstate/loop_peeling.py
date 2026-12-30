@@ -19,7 +19,6 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegio
 from dace.symbolic import pystr_to_symbolic
 from dace.transformation.interstate.loop_unroll import LoopUnroll, own_sizes, per_iteration_sizes
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def propagate_memlets_of_states(states: Iterable[SDFGState]) -> None:
@@ -53,7 +52,6 @@ def peeled_sizes(loop: LoopRegion, sdfg: sd.SDFG) -> tuple[OrderedSet[str], Orde
 
 
 @make_properties
-@explicit_cf_compatible
 class LoopPeeling(LoopUnroll):
     """
     Splits the first `count` iterations of loop into multiple, separate control flow regions (one per iteration).

@@ -1,6 +1,6 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
-from dace import symbolic
 from dace.autodiff.backward_pass_generator import BackwardPassGenerator
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import LoopRegion
@@ -76,9 +76,7 @@ def add_backward_pass(
         data_forwarding_strategy=data_forwarding_strategy,
         data_to_recompute=data_to_recompute,
     )
-    # The generator builds memlets from strings; parse them at the forward SDFG's declared symbol dtypes.
-    with symbolic.serialization_symbol_dtypes(sdfg.symbols, inherit=True):
-        gen.backward()
+    gen.backward()
     sdfg.validate()
 
     if simplify:

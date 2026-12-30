@@ -12,7 +12,6 @@ from dace.sdfg import nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.canonicalize.value_forwarding import reachable_nodes
 
 # Duplicate values: two single-assignment transient scalars one state computes alike
@@ -65,9 +64,13 @@ def computation_key(state: SDFGState, tasklet: nodes.Tasklet, written: set[str])
         inputs.append((edge.dst_conn, source, str(edge.data.subset), str(edge.data.other_subset)))
     result = state.out_edges(tasklet)[0]
     desc = state.sdfg.arrays[result.dst.data]
+    code = code_of_value(tasklet, result.src_conn)
+    # A call without any input, ``rand()``, computes no value of its inputs: each one is its own
+    if not inputs and "(" in code:
+        return None
     return (
         tasklet.language,
-        code_of_value(tasklet, result.src_conn),
+        code,
         tuple(sorted(inputs)),
         desc.dtype,
         type(desc).__name__,
@@ -308,7 +311,6 @@ def merge_duplicate_reads(sdfg: SDFG, state: SDFGState) -> int:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class EliminateCommonSubexpressions(ppl.Pass):
     """Merge what one state computes or reads twice.
 

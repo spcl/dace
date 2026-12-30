@@ -20,12 +20,10 @@ from dace.sdfg.state import (
     ReturnBlock,
 )
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
 from dace.utils import find_new_name
 
 
-@transformation.explicit_cf_compatible
 class StrictSymbolSSA(ppl.ControlFlowRegionPass):
     """
     Perform an SSA transformation on all symbols in the SDFG in a strict manner, i.e., without introducing phi nodes.
@@ -65,7 +63,9 @@ class StrictSymbolSSA(ppl.ControlFlowRegionPass):
             for write, shadowed_reads in scope_dict.items():
                 if write is not None:
                     newname = sdfg.find_new_symbol(name)
-                    sdfg.add_symbol(newname, sdfg.symbols[name])
+                    # A name without a symbol keeps the type its edge infers
+                    if name in sdfg.symbols:
+                        sdfg.add_symbol(newname, sdfg.symbols[name])
 
                     # Replace the write to this symbol with a write to the new symbol.
                     try:
@@ -189,7 +189,6 @@ class FlatControlFlow:
         return arriving
 
 
-@transformation.explicit_cf_compatible
 class SymbolSSA(ppl.Pass):
     """Give every web of an interstate symbol its own name, so one name has one definition.
 

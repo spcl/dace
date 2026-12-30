@@ -22,7 +22,6 @@ from dace.sdfg.nodes import AccessNode, NestedSDFG
 from dace.sdfg.state import LoopRegion
 from dace.symbolic import issymbolic, pystr_to_symbolic, simplify
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.pass_pipeline import Modifies
 
 
@@ -316,10 +315,10 @@ class AffineUnderapproximationSMemlet(SeparableUnderapproximationMemletPattern):
         result_skip = self.multiplier * node_rs
         result_tile = 1
 
-        result_begin = simplify(result_begin, symbolic.Facts.none())
-        result_end = simplify(result_end, symbolic.Facts.none())
-        result_skip = simplify(result_skip, symbolic.Facts.none())
-        result_tile = simplify(result_tile, symbolic.Facts.none())
+        result_begin = simplify(result_begin)
+        result_end = simplify(result_end)
+        result_skip = simplify(result_skip)
+        result_tile = simplify(result_tile)
 
         return (result_begin, result_end, result_skip, result_tile)
 
@@ -634,7 +633,6 @@ class UnderapproximateWritesDict:
     )
 
 
-@transformation.explicit_cf_compatible
 class UnderapproximateWrites(ppl.Pass):
     # Dictionary mapping each edge to a copy of the memlet of that edge with its write set underapproximated.
     approximation_dict: dict[graph.Edge, Memlet]

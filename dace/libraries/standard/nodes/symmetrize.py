@@ -24,7 +24,7 @@ from dace.libraries.blas import blas_helpers
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.environments.tiled_transpose import TiledTranspose
 from dace.libraries.standard.helper import free_parameters
-from dace.sdfg.symbol_repo import declare_parent_symbols
+from dace.sdfg.symbol_scopes import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 
 

@@ -205,11 +205,7 @@ def rename_map_parameters(
 
     rename_capturing_inner_params(state, second_map_entry, set(repl_dict.values()))
     # Why is this thing in symbolic and not in replace?
-    # The rename parses the new names from strings; type them as the second map declares the old ones.
-    declared = second_map_entry.new_symbols(state.sdfg, state, state.symbols_defined_at(second_map_entry))
-    renamed_dtypes = {repl_dict[p]: dtype for p, dtype in declared.items() if p in repl_dict}
-    with symbolic.serialization_symbol_dtypes(renamed_dtypes, inherit=True):
-        replace_in_scope(state, second_map_entry, repl_dict)
+    replace_in_scope(state, second_map_entry, repl_dict)
 
     # For some odd reason the replace function does not modify the range and
     #  parameter of the map, so we will do it the hard way.
@@ -286,9 +282,7 @@ def rename_capturing_inner_params(state: dace.SDFGState, map_entry: nodes.MapEnt
                 k += 1
             repl[param] = f"{param}_{k}"
             taken.add(repl[param])
-        declared = node.new_symbols(state.sdfg, state, state.symbols_defined_at(node))
-        with symbolic.serialization_symbol_dtypes({repl[p]: declared[p] for p in repl}, inherit=True):
-            replace_in_scope(state, node, repl)
+        replace_in_scope(state, node, repl)
         node.map.params = [repl.get(p, p) for p in node.map.params]
 
 
@@ -529,9 +523,8 @@ def propagate_connectors(state: dace.SDFGState, node: nodes.MapEntry | nodes.Map
     entry_node = node if isinstance(node, nodes.EntryNode) else state.entry_node(node)
     use_dst = not isinstance(node, nodes.EntryNode)
     outer_prefix, inner_prefix = ("OUT_", "IN_") if use_dst else ("IN_", "OUT_")
-    scope_symbols = dace.sdfg.state.sdfg_scope_symbols(sdfg)
-    symbols = SymbolResolver(sdfg, scope_symbols)
-    defined_variables = state.symbols_defined_at(entry_node, scope_symbols).keys() | sdfg.constants.keys()
+    symbols = SymbolResolver()
+    defined_variables = symbols.defined_at(state, entry_node).keys() | sdfg.constants.keys()
     for connector in connectors:
         if use_dst:
             outer_edges = state.out_edges_by_connector(node, outer_prefix + connector)

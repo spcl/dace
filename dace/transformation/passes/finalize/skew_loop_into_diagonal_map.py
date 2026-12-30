@@ -13,7 +13,6 @@ from dace.sdfg import nodes
 from dace.sdfg.replace import replace_dict
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.interstate.loop_peeling import propagate_memlets_of_states
 from dace.transformation.interstate.move_loop_into_map import MoveLoopIntoMap
 from dace.transformation.passes.analysis import loop_analysis
@@ -100,7 +99,6 @@ def slope(loop: LoopRegion, state: SDFGState, entry: nodes.MapEntry) -> int | No
     return slopes.pop()
 
 
-@transformation.explicit_cf_compatible
 class SkewLoopIntoDiagonalMap(ppl.Pass):
     """Turn each sequential loop over a map whose dependences all lie on one diagonal into a map over the diagonals with the loop inside (module docstring)."""
 

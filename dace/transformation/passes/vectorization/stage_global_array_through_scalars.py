@@ -23,7 +23,6 @@ from dace.memlet import Memlet
 from dace.sdfg.facts_analysis import SymbolResolver
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis.map_scope import map_body_nodes
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
     assert_invariant,
@@ -36,7 +35,6 @@ from dace.transformation.passes.vectorization.utils.pass_invariants import (
 _STAGED_SCALAR_STORAGE = dtypes.StorageType.Register
 
 
-@transformation.explicit_cf_compatible
 class StageGlobalArrayThroughScalars(ppl.Pass):
     """Stage ``Tasklet -> global -> Tasklet`` hops through per-subset scalars."""
 

@@ -839,9 +839,9 @@ def test_the_probes_of_a_sweep_derive_each_scopes_facts_once_per_lift(monkeypatc
     derived: Counter = Counter()
     outside: Counter = Counter()
     probing = [False]
-    original_derive, original_probe = FactsAnalysis.derive_facts, LoopLift.can_lift
+    original_derive, original_probe = FactsAnalysis.established, LoopLift.can_lift
 
-    def derive(self: SymbolResolver, block: Any, entry: Any) -> dace.symbolic.Facts:
+    def derive(self: SymbolResolver, block: Any, entry: Any) -> list[dace.symbolic.Relation]:
         if probing[0]:
             derived[(id(block), id(entry))] += 1
             if block.sdfg is sdfg:
@@ -855,7 +855,7 @@ def test_the_probes_of_a_sweep_derive_each_scopes_facts_once_per_lift(monkeypatc
         finally:
             probing[0] = False
 
-    monkeypatch.setattr(FactsAnalysis, "derive_facts", derive)
+    monkeypatch.setattr(FactsAnalysis, "established", derive)
     monkeypatch.setattr(LoopLift, "can_lift", probe)
     lifted = ParallelizeLoops(propagate=False).apply_pass(sdfg, {})
     assert lifted == 5 and len(candidate_loops(sdfg)) == 1, "the inner scatter must stay a loop, every other lift"
@@ -1309,7 +1309,7 @@ def test_a_lifted_body_declares_a_symbol_with_the_type_the_parent_declares() -> 
     state = loop.add_state("s", is_start_block=True)
     tasklet = state.add_tasklet("t", {}, {"o"}, "o = N")
     state.add_edge(tasklet, "o", state.add_write("A"), None, dace.Memlet("A[i]"))
-    assert n.dtype != dace.int64
+    assert n.declaration.dtype != dace.int64
 
     ParallelizeLoops().apply_pass(sdfg, {})
 

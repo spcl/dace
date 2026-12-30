@@ -21,7 +21,6 @@ from dace.sdfg.state import LoopRegion, SDFGState, SymbolResolver
 from dace.subsets import as_range
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 
 #: Per-dimension matmul extent at or below which canonicalization picks an inlined expansion over
 #: a BLAS call. MEASURED against OpenBLAS at 64/128/256 cubed: OpenBLAS wins at every one of them
@@ -85,7 +84,6 @@ def small_gemm_in_repeated_scope(node: nodes.Node, state: SDFGState) -> bool:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class SpecializeSmallGemms(ppl.Pass):
     """Pin each small GEMM a map or loop repeats (:func:`small_gemm_in_repeated_scope`) to a loop nest.
 

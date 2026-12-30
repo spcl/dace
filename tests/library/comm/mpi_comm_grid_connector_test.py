@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Every MPI library node resolves its communicator via ``resolve_comm``: an
 optional ``_comm`` connector, else an optional ``_grid`` connector, else
 ``MPI_COMM_WORLD``.  These tests expand each node's tasklet and check the
@@ -92,6 +93,7 @@ def _build_allgather():
     sdfg = dace.SDFG("allgather_comm")
     state = sdfg.add_state("s")
     sdfg.add_array("inA", [n], dace.float64)
+    sdfg.add_symbol("p", dace.int32)
     sdfg.add_array("outA", [n * p], dace.float64)
     node = mpi.nodes.allgather.Allgather("allgather")
     state.add_memlet_path(state.add_access("inA"), node, dst_conn="_inbuffer", memlet=Memlet.simple("inA", "0:n"))
@@ -103,6 +105,7 @@ def _build_scatter():
     n, p = dace.symbol("n"), dace.symbol("p")
     sdfg = dace.SDFG("scatter_comm")
     state = sdfg.add_state("s")
+    sdfg.add_symbol("p", dace.int32)
     sdfg.add_array("inbuf", [n * p], dace.float64)
     sdfg.add_array("outbuf", [n], dace.float64)
     sdfg.add_array("root", [1], dace.int32)

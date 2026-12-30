@@ -651,6 +651,7 @@ def test_two_folds_of_one_column_own_it_only_at_one_position(inner, first, secon
     ``k``. A structural check: no program found reaches this through
     :func:`~dace.transformation.passes.cpu_specialization.strip_mine_interchange.tile_local`."""
     sdfg = dace.SDFG("smi_two_folds")
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("tmp", [N + 1] * (len(inner) + 1), dace.float64)
     state = sdfg.add_state()
     entry, exit_node = state.add_map("cols", {"j": "0:N"}, schedule=dtypes.ScheduleType.CPU_Multicore)

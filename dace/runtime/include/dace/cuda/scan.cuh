@@ -443,7 +443,62 @@ namespace dace {
                                                             : std::numeric_limits<T>::lowest();
             }
 
+            //: ``kept[c] = start[c * step]``: the first value of each scan.
+            template <typename T>
+            __global__ void keep_starts_kernel(const T *__restrict__ start, T *__restrict__ kept, long classes,
+                                               long step) {
+                for (long c = (long)blockIdx.x * blockDim.x + threadIdx.x; c < classes;
+                     c += (long)gridDim.x * blockDim.x)
+                    kept[c] = start[c * step];
+            }
+
+            //: Stores a NaN first value over every output of its scan: ``g % classes`` for interleaved scans,
+            //: ``g / row`` for consecutive rows of ``row`` elements.
+            template <typename T>
+            __global__ void nan_start_kernel(const T *__restrict__ kept, T *__restrict__ out, long n, long classes,
+                                             long row) {
+                for (long g = (long)blockIdx.x * blockDim.x + threadIdx.x; g < n; g += (long)gridDim.x * blockDim.x) {
+                    const T first = kept[row ? g / row : g % classes];
+                    if (first != first)
+                        out[g] = first;
+                }
+            }
+
         }  // namespace detail
+
+        //: Runs ``scan``, a min or max scan into ``out[0:n]``, and makes each of its ``classes`` scans that starts with
+        //: a NaN that NaN throughout, as the loop ``m = max(m, x)`` is. The device operators let a NaN never win in any
+        //: grouping, so they forget the start. It is kept aside first: the scan may overwrite it. ``start`` is in host
+        //: memory with ``host_start``, one value; ``row`` is the row length of a segmented scan, else 0.
+        template <typename T, typename Scan>
+        inline gpuError_t keep_nan_start(const T *start, bool host_start, long n, long classes, long row, T *out,
+                                         gpuStream_t stream, Scan scan) {
+            if constexpr (!std::is_floating_point<T>::value) {
+                return scan();
+            } else {
+                if (n <= 0 || classes <= 0)
+                    return scan();
+                gpuError_t status;
+                T *kept = static_cast<T *>(
+                    ::dace::cub::get_scratch<::dace::cub::ScanStartTag>(classes * sizeof(T), stream, &status));
+                if (kept == nullptr)
+                    return status != gpuSuccess ? status : gpuErrorMemoryAllocation;
+                const auto blocks = [](long count) { return dim3((unsigned)std::min((count + 255) / 256, 4096L)); };
+                if (host_start) {
+                    status = gpuMemcpyAsync(kept, start, sizeof(T), gpuMemcpyHostToDevice, stream);
+                    if (status != gpuSuccess)
+                        return status;
+                } else {
+                    detail::keep_starts_kernel<T>
+                        <<<blocks(classes), 256, 0, stream>>>(start, kept, classes, row ? row : 1L);
+                }
+                status = scan();
+                if (status != gpuSuccess)
+                    return status;
+                detail::nan_start_kernel<T><<<blocks(n), 256, 0, stream>>>(kept, out, n, classes, row);
+                return gpuGetLastError();
+            }
+        }
 
         template <typename T>
         inline gpuError_t strided_inclusive_sum(const T *in, T *out, long n, long s, gpuStream_t stream) {
@@ -468,24 +523,34 @@ namespace dace {
 
         template <typename T>
         inline gpuError_t strided_inclusive_min(const T *in, T *out, long n, long s, gpuStream_t stream) {
-            return detail::strided_inclusive(in, out, n, s, detail::ScanMin<T>(), detail::min_identity<T>(), stream);
+            return keep_nan_start(in, false, n, s < n ? s : n, 0, out, stream, [&] {
+                return detail::strided_inclusive(in, out, n, s, detail::ScanMin<T>(), detail::min_identity<T>(),
+                                                 stream);
+            });
         }
 
         template <typename T>
         inline gpuError_t segmented_inclusive_min(const T *in, T *out, long n, long rows, gpuStream_t stream) {
-            return detail::segments_inclusive(in, out, detail::rows_of(n, rows), detail::ScanMin<T>(),
-                                              detail::min_identity<T>(), stream);
+            return keep_nan_start(in, false, n, rows, n / rows, out, stream, [&] {
+                return detail::segments_inclusive(in, out, detail::rows_of(n, rows), detail::ScanMin<T>(),
+                                                  detail::min_identity<T>(), stream);
+            });
         }
 
         template <typename T>
         inline gpuError_t strided_inclusive_max(const T *in, T *out, long n, long s, gpuStream_t stream) {
-            return detail::strided_inclusive(in, out, n, s, detail::ScanMax<T>(), detail::max_identity<T>(), stream);
+            return keep_nan_start(in, false, n, s < n ? s : n, 0, out, stream, [&] {
+                return detail::strided_inclusive(in, out, n, s, detail::ScanMax<T>(), detail::max_identity<T>(),
+                                                 stream);
+            });
         }
 
         template <typename T>
         inline gpuError_t segmented_inclusive_max(const T *in, T *out, long n, long rows, gpuStream_t stream) {
-            return detail::segments_inclusive(in, out, detail::rows_of(n, rows), detail::ScanMax<T>(),
-                                              detail::max_identity<T>(), stream);
+            return keep_nan_start(in, false, n, rows, n / rows, out, stream, [&] {
+                return detail::segments_inclusive(in, out, detail::rows_of(n, rows), detail::ScanMax<T>(),
+                                                  detail::max_identity<T>(), stream);
+            });
         }
 
     }  // namespace cuda_scan

@@ -98,7 +98,7 @@ def copy_expr(
             s = offset
         o = None
     if s is not None:
-        offset_cppstr = cpp_offset_expr(data_desc, s, o)
+        offset_cppstr = cpp_offset_expr(data_desc, subscripts_by_pointer(sdfg, s, framecode=dispatcher.frame), o)
     else:
         offset_cppstr = "0"
     dt = ""
@@ -625,7 +625,7 @@ def containers_by_pointer(
     """
     if not isinstance(expr, sp.Basic):
         return expr
-    renames = {}
+    accesses = {}
     for atom in expr.atoms(symbolic.Subscript):
         name = str(atom.args[0])
         desc = sdfg.arrays.get(name)
@@ -635,9 +635,14 @@ def containers_by_pointer(
             pointer = codegen.ptr(name, desc, sdfg)
         else:
             pointer = ptr(name, desc, sdfg, framecode=framecode)
-        if pointer != name:
-            renames[atom.args[0]] = sp.Symbol(pointer)
-    return expr.xreplace(renames) if renames else expr
+        indices = [containers_by_pointer(sdfg, ix, codegen, framecode) for ix in atom.args[1:]]
+        # The generated array is one-dimensional: ``off[i, j]`` would index with C++'s comma operator
+        if len(indices) > 1:
+            element = subsets.Range.from_indices(indices).offset_new(desc.offset, False)
+            indices = [element.at([0] * len(indices), desc.strides)]
+        if pointer != name or len(atom.args) > 2:
+            accesses[atom] = symbolic.Subscript(sp.Symbol(pointer), *indices)
+    return expr.xreplace(accesses) if accesses else expr
 
 
 def subscripts_by_pointer(
@@ -728,7 +733,7 @@ def cpp_ptr_expr(
     if isinstance(indices, str):
         offset_cppstr = indices
     else:
-        offset_cppstr = cpp_offset_expr(desc, s, o, indices=indices)
+        offset_cppstr = cpp_offset_expr(desc, subscripts_by_pointer(sdfg, s, codegen), o, indices=indices)
     dname = codegen.ptr(memlet.data, desc, sdfg, memlet.subset)
 
     if defined_type == DefinedType.Scalar:
@@ -1154,7 +1159,7 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
                 if x.src is y.src:
                     continue
                 x, y = x.data.subset, y.data.subset
-                if subsets.intersects(x, y, facts) is symbolic.Truth.TRUE:
+                if subsets.intersects(x, y, facts) is not symbolic.Truth.FALSE:
                     return dst
 
         # If this is a nested SDFG and the access leads outside
@@ -1519,6 +1524,7 @@ def unparse_tasklet(
     # The outputs with a write-conflict resolution that the tasklet reads: their old value (see DaCeKeywordRemover)
     wcr_outputs = {conn for conn, (_, _, wcr, _) in memlets.items() if conn is not None and wcr is not None}
     old_value_reads = wcr_old_value_reads(body, wcr_outputs)
+    token = cppunparse.KERNEL_TASKLET.set(is_devicelevel_gpu(sdfg, state_dfg, node))
     for stmt in body:
         # The visitors rewrite in place; the tasklet keeps its own AST.
         stmt = astutils.copy_tree(stmt)
@@ -1549,6 +1555,7 @@ def unparse_tasklet(
                 data_names |= set(remover.operand_dtypes)
             cppunparse.CPPUnparser(rk, ldepth + 1, locals, result, defined_symbols=symbols, data_names=data_names)
             callsite_stream.write(result.getvalue(), cfg, state_id, node)
+    cppunparse.KERNEL_TASKLET.reset(token)
 
 
 def shape_to_strides(shape):

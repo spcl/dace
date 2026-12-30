@@ -15,7 +15,7 @@ from dace import SDFG, properties
 from dace.libraries.blas.nodes.einsum import Einsum, SpecializeEinsum
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
-from dace.transformation import helpers, transformation
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.multistate_inline import InlineMultistateSDFG
 
@@ -29,7 +29,6 @@ def lowers_to_maps(node: Einsum, state: SDFGState) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ExpandLoopNestEinsums(ppl.Pass):
     """Expand and inline every top-level contraction that lowers to a map nest (module docstring)."""
 

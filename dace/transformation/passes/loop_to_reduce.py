@@ -26,6 +26,7 @@ import dace
 from dace import SDFG, SDFGState, data, dtypes, nodes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.codegen.targets.framecode import written_before_read
+from dace.frontend.operations import NAN_PROPAGATING_NAMES, NAN_PROPAGATING_WCR
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import graph as gr
 from dace.sdfg.analysis.injectivity import write_subset_is_injective
@@ -42,7 +43,6 @@ from dace.sdfg.state import (
 )
 from dace.symbolic import Subscript
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.dataflow.wcr_conversion import AugAssignToWCR, sole_access
 from dace.transformation.interstate.loop_to_map import (
     exact_accesses,
@@ -64,6 +64,7 @@ from dace.transformation.passes.parallelization.parallelize_loops import ProbeSe
 #: fold of the read array over the accumulator.
 _REDUCE_WCR = {op: f"lambda a, b: {op}(a, b)" for op in ("min", "max")}
 _REDUCE_WCR |= {op: f"lambda a, b: a {op} b" for op in ("+", "*", "^", "&", "|")}
+_REDUCE_WCR |= {name: NAN_PROPAGATING_WCR[kind] for kind, name in NAN_PROPAGATING_NAMES.items()}
 _REDUCE_WCR |= {"or": _REDUCE_WCR["|"], "and": _REDUCE_WCR["&"]}
 
 
@@ -288,7 +289,9 @@ def accumulator_chain(state: SDFGState, read: nodes.AccessNode) -> list[ChainSte
             or tasklet.language is not dtypes.Language.Python
         ):
             return None
-        found = AugAssignToWCR.name_increment(tasklet, outs[0].src_conn, edge.dst_conn)
+        found = AugAssignToWCR.name_increment(
+            tasklet, outs[0].src_conn, edge.dst_conn, state.sdfg.arrays[edge.data.data].dtype
+        )
         operand = ins[0] if ins[1] is edge else ins[1]
         if found is None or found[1].id != operand.dst_conn:
             return None
@@ -781,7 +784,7 @@ def _expand_over_loop(
         if coeff.has(ivar) or off.has(ivar):
             return None  # non-linear
         if not (
-            symbolic.integral_quotient(coeff)
+            symbolic.is_integral(coeff)
             and symbolic.ask(symbolic.predicate_relation(symbolic.Predicate.POSITIVE, coeff), facts)
             is symbolic.Truth.TRUE
         ):
@@ -1181,7 +1184,7 @@ def _extract(loop: LoopRegion, sdfg: SDFG, permissive: bool = False) -> _Reducti
         if not accum_ok or array is None or array == accum:
             return None
         # Only a direct fold of the two inputs matches a raw-array Reduce.
-        found = AugAssignToWCR.increment(update.value, carried_conn)
+        found = AugAssignToWCR.increment(update.value, carried_conn, sdfg.arrays[carried_accum].dtype)
         if found is None or found[0] not in _REDUCE_WCR:
             return None
         if not (isinstance(found[1], ast.Name) and found[1].id == array_conn):
@@ -1383,7 +1386,6 @@ def staged_elsewhere(sdfg: SDFG, loop: LoopRegion, staged: list[nodes.AccessNode
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class LoopToReduce(ppl.Pass):
     """Lift scalar-accumulator loops to Reduction library nodes (main's name for :func:`lift_scalar_reductions`)."""
 

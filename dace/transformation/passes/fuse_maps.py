@@ -1,14 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
 import collections
-import warnings
 from collections.abc import Callable, Iterator
 from typing import Any
 
 import sympy
 from ordered_set import OrderedSet
 
-from dace import SDFG, SDFGState, properties, symbolic, transformation
+from dace import SDFG, SDFGState, properties, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.sdfg import forget_all_facts, memoize_facts
 from dace.sdfg.state import ControlFlowRegion
@@ -142,7 +141,6 @@ def align_step_equivalent_candidates(state: SDFGState) -> int:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FuseMaps(ppl.Pass):
     """Pass that combines `MapFusionVertical`, `MapFusionHorizonatl` and `FindSingleUseData` into one.
 
@@ -391,16 +389,9 @@ class FuseMaps(ppl.Pass):
                 )
             )
 
-        explicit_cf = sdfg.root_sdfg.using_explicit_control_flow
-        units: list[tuple[xf.PatternTransformation, list[PatternShape]]] = []
-        for xform in fusion_transforms:
-            if explicit_cf and not xform.__explicit_cf_compatible__:
-                warnings.warn(
-                    f"Map fusion is skipping {type(xform).__name__} due to incompatibility with "
-                    "experimental control flow blocks."
-                )
-                continue
-            units.append((xform, _pattern_shapes(xform)))
+        units: list[tuple[xf.PatternTransformation, list[PatternShape]]] = [
+            (xform, _pattern_shapes(xform)) for xform in fusion_transforms
+        ]
 
         fusions = [x for x, _ in units if isinstance(x, (dftrans.MapFusionVertical, dftrans.MapFusionHorizontal))]
         for xform in fusions:

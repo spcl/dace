@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Quotients through ``symstr``, which reprints every interstate-edge assignment on save and on load.
 
 bdf_newton_krylov's ``np.sqrt(s / (2.0 * N * N))`` came back from one save as ``0.5*s``: the power in the
@@ -35,8 +36,9 @@ def test_an_integer_power_in_a_denominator_stays_one_operand(power, cpp_mode):
     ],
 )
 def test_a_rational_prints_as_a_floating_quotient(expr, python, cpp):
-    assert symstr(expr) == python
-    assert symstr(expr, cpp_mode=True) == cpp
+    with symbolic.printing_symbol_types({"x": dace.float64, "N": dace.int64}):
+        assert symstr(expr) == python
+        assert symstr(expr, cpp_mode=True) == cpp
 
 
 @pytest.mark.parametrize(
@@ -51,7 +53,7 @@ def test_only_an_integer_quotient_becomes_a_floor_division(expr, python):
     # A symbol is its name: an integer ``x`` built anywhere else may be the object SymPy hands back, so the type
     # comes from the scope that declares the names, as the code generator's SDFG does
     symbolic.symbol("x", dace.int64) / 2
-    with symbolic.serialization_symbol_dtypes({"x": dace.float64, "N": dace.int64}):
+    with symbolic.printing_symbol_types({"x": dace.float64, "N": dace.int64}):
         assert symstr(expr) == python
 
 

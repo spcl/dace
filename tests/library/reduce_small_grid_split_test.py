@@ -17,7 +17,7 @@ def test_small_grid_contiguous_reduction_splits_across_blocks():
     sdfg.add_symbol("nblks", dace.int64)
     sdfg.add_symbol("nlev", dace.int64)
     sdfg.add_symbol("nproma", dace.int64)
-    sdfg.set_symbol_scale("nblks", dace.symbolic.Scale.SMALL)
+    sdfg.add_premise("nblks", dace.PremiseKind.SMALL)
     sdfg.add_array("inp", [nblks, nlev, nproma], dace.float64, storage=dace.StorageType.GPU_Global)
     sdfg.add_array("out", [nblks], dace.float64, storage=dace.StorageType.GPU_Global)
 

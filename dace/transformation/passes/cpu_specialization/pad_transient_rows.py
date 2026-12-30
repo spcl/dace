@@ -24,7 +24,6 @@ from dace import SDFG, data, properties, symbolic
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg import nodes
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
 
 #: Bytes one row is padded by: a cache line.
@@ -126,7 +125,6 @@ def pad_rows(desc: data.Array) -> None:
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class PadTransientRows(ppl.Pass):
     """Pad the rows of transients one thread-loop iteration reads row by row (see the module docstring)."""
 

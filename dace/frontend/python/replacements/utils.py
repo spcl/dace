@@ -194,7 +194,7 @@ def extents_need_facts(shape1, shape2, sdfg: SDFG, equal_under: Mapping = Mappin
         return (
             isinstance(dim, symbolic.symbol)
             and dim not in equal_under
-            and not any(dim.name in symbolic.relation_names(rel) for rel in sdfg.symbol_repo.params.relations)
+            and not any(dim.name in symbolic.relation_names(rel) for rel in sdfg.symbol_repo.relations)
         )
 
     return any(

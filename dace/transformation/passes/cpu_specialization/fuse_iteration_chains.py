@@ -566,13 +566,16 @@ def fuse_chain(sdfg: SDFG, region: ControlFlowRegion, chain: list[ControlFlowBlo
         chain = [region.add_state_before(chain[0], is_start_block=chain[0] is region.start_block), chain[0]]
     host = xfh.nest_sdfg_subgraph(sdfg, SubgraphView(region, chain), start=chain[0], keep_outside=shared)
     nsdfg = next(n for n in host.nodes() if isinstance(n, nodes.NestedSDFG))
-    for param in ranges:
+    entry, exit_node = host.add_map("chain", ranges)
+    for param, dtype in entry.new_symbols(sdfg, host, host.symbols_defined_at(entry)).items():
         if param in sdfg.symbols:
             sdfg.remove_symbol(param)
-        if param not in nsdfg.sdfg.symbols:
-            nsdfg.sdfg.add_symbol(param, dtypes.int64)
+        # The nest was built before the map that binds the name
+        if param in nsdfg.sdfg.symbols:
+            nsdfg.sdfg.set_symbol_type(param, dtype)
+        else:
+            nsdfg.sdfg.add_symbol(param, dtype)
         nsdfg.symbol_mapping[param] = symbolic.pystr_to_symbolic(param)
-    entry, exit_node = host.add_map("chain", ranges)
     for edge in list(host.in_edges(nsdfg)):
         host.remove_edge(edge)
         host.add_memlet_path(edge.src, entry, nsdfg, memlet=edge.data, src_conn=edge.src_conn, dst_conn=edge.dst_conn)

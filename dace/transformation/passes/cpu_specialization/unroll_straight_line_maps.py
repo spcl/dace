@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Unroll the small straight-line maps nested in a map: one copy of the body per iteration.
 
 ``for j: { for k in 0:3: d[k] = p[i, k] - p[j, k]; ...; for k in 0:3: acc[k] += f * d[k] }`` keeps two loops of three
@@ -18,7 +19,6 @@ from dace import SDFG, Memlet, data, dtypes, properties
 from dace.sdfg import nodes, propagation
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.mark_simd_maps import is_straight_line_map
 from dace.transformation.passes.unroll_small_maps import constant_trips
 
@@ -158,7 +158,6 @@ def unroll(state: SDFGState, entry: nodes.MapEntry) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class UnrollStraightLineMaps(ppl.Pass):
     """Unroll every map :func:`unrollable` accepts."""
 

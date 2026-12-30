@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``memlet_to_map`` must read and write the elements the copy's subsets name, steps and offsets included.
 
 The maps are not compiled: the test evaluates the index expressions of the new tasklet at every point of the map and
@@ -33,6 +34,8 @@ def region(subset: subsets.Range, values: dict[str, int]) -> tuple[slice, ...]:
 def copy_through_map(src_shape, dst_shape, src_subset: str, dst_subset: str, values: dict[str, int]):
     """Turn ``dst[dst_subset] = src[src_subset]`` into a map, run the map by hand, return (result, expected)."""
     sdfg = dace.SDFG("copy_through_map")
+    for name in values:
+        sdfg.add_symbol(name, dace.int64)
     sdfg.add_array("src", src_shape, dace.float64)
     sdfg.add_array("dst", dst_shape, dace.float64)
     state = sdfg.add_state()

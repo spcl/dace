@@ -96,7 +96,7 @@ def test_shared_tiles_code_structure():
     assert (
         main.index("__syncthreads()")
         < main.index("BlockCollective3D")
-        < main.index(f"buf[(j + ({TILE} * py_mod((t / {TILE}), 3)))]")
+        < main.index(f"buf[(j + ({TILE} * ((t / {TILE}) % 3)))]")
     )
     # Plain copies stay synchronous
     assert "mbarrier" not in code
@@ -207,7 +207,7 @@ def test_shared_tiles_depth_beyond_trip_count_code_structure(depth: int):
     sdfg = pipelined(tiled_add, depth)
     (code,) = [obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu"]
     assert f"__shared__ __align__(128) double buf[{depth * TILE}];" in code
-    assert f"py_mod((t / {TILE}), {depth})" in code
+    assert f"((t / {TILE}) % {depth})" in code
 
 
 @pytest.mark.gpu

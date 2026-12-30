@@ -12,14 +12,13 @@ from typing import Any
 import numpy
 
 from dace import SDFG, SDFGState, data, dtypes, subsets, symbolic
-from dace.frontend.operations import detect_reduction_type
+from dace.frontend.operations import NAN_PROPAGATING_NAMES, detect_reduction_type
 from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, is_read
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
-from dace.transformation.dataflow.wcr_conversion import wcr_operator
+from dace.transformation.dataflow.wcr_conversion import wcr_lambda, wcr_operator
 from dace.transformation.passes.analysis.array_facts import scalar_like
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.analysis.recurrence import fold_identity
@@ -27,6 +26,7 @@ from dace.transformation.passes.analysis.scatter_reductions import is_data_depen
 
 #: Reduction op -> the augassign op it normalizes to (``-`` accumulates like ``+``).
 WCR_OP = {"+": "+", "-": "+", "*": "*", "min": "min", "max": "max", "or": "or", "and": "and"}
+WCR_OP |= {name: name for name in NAN_PROPAGATING_NAMES.values()}
 
 
 def _op_from_wcr(wcr: str) -> str | None:
@@ -38,7 +38,7 @@ def with_wcr(memlet: Memlet, op: str) -> Memlet:
     """Make ``memlet`` a write-conflict-resolving write folding by ``op`` (``+ * min max or and``): the one place a canonicalization pass creates a WCR."""
     if op not in WCR_OP or op == "-":
         raise ValueError(f"no canonical WCR for operator {op!r}")
-    memlet.wcr = f"lambda a, b: {op}(a, b)" if op in ("min", "max") else f"lambda a, b: a {op} b"
+    memlet.wcr = wcr_lambda(op)
     return memlet
 
 
@@ -56,6 +56,9 @@ def _rmw_tasklet_code(op: str) -> str:
         return "__out = min(__old, __addend)"
     if op == "max":
         return "__out = max(__old, __addend)"
+    if op in ("min_or_nan", "max_or_nan"):
+        better = "<" if op == "min_or_nan" else ">"
+        return f"__out = __addend if (__addend != __addend or __addend {better} __old) else __old"
     raise ValueError(f"unsupported read-modify-write op {op!r}")
 
 
@@ -170,7 +173,6 @@ def resolve_nested_output_wcr(sdfg: SDFG) -> None:
             )
 
 
-@transformation.explicit_cf_compatible
 class NormalizeWCR(ppl.Pass):
     """Normalize WCR into the codegen-supported shapes."""
 
@@ -357,7 +359,7 @@ class NormalizeWCR(ppl.Pass):
         fold.volume = fold.subset.num_elements()
         state.add_edge(out_priv_node, None, out_edge.dst, out_edge.dst_conn, fold)
         state.remove_edge(out_edge)
-        if op in ("min", "max") and acc_node is not None:
+        if op in ("min", "max", "min_or_nan", "max_or_nan") and acc_node is not None:
             self._ensure_outer_seed(state.sdfg, acc_node.data, op)
         return True
 
@@ -636,7 +638,12 @@ class NormalizeWCR(ppl.Pass):
             # one-element edge (CloudSC's ``tendency_loc_t[jk, jl]`` under a jm map) would overflow the target.
             if symbolic.equal(priv_desc.total_size, e.data.subset.num_elements()) is not True:
                 continue
-            if isinstance(src, nodes.NestedSDFG) and self.folds_into_multi_element_connector(src, src_conn, priv_desc):
+            # A lost resolution's private is whole and starts at the identity, so a body may fold into it
+            if (
+                lost is None
+                and isinstance(src, nodes.NestedSDFG)
+                and self.folds_into_multi_element_connector(src, src_conn, priv_desc)
+            ):
                 continue
             # A partial sized by a symbol this SDFG does not define (a triangular ``i + 1`` extent) would leak it.
             if {str(sym) for sym in priv_desc.free_symbols} - set(sdfg.symbols.keys()):
@@ -786,7 +793,12 @@ class NormalizeWCR(ppl.Pass):
         if red is None:
             return False
         # A minimum starts at infinity: the largest finite value would win against an input that is infinite
-        extreme = {dtypes.ReductionType.Min: "min", dtypes.ReductionType.Max: "max"}.get(red)
+        extreme = {
+            dtypes.ReductionType.Min: "min",
+            dtypes.ReductionType.Max: "max",
+            dtypes.ReductionType.Min_Or_NaN: "min",
+            dtypes.ReductionType.Max_Or_NaN: "max",
+        }.get(red)
         try:
             val = fold_identity(extreme, desc.dtype) if extreme else dtypes.reduction_identity(desc.dtype, red)
         except (TypeError, ValueError):

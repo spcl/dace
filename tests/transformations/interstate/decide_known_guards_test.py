@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """decide_known_guards: inside ``if c: A else: B``, a guard testing ``c`` again is decided.
 
 Unswitching copies a body once per arm; a guard nested deeper than the hoist matched stays in both copies, and in the
@@ -9,7 +10,8 @@ of 11-23).
 import numpy as np
 
 import dace
-from dace.sdfg.state import ConditionalBlock
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.transformation.interstate.move_loop_invariant_if_up import decide_known_guards
 
 C = dace.symbol("C", dace.int64)
@@ -44,19 +46,22 @@ def test_a_retested_guard_is_decided_in_both_arms():
         assert np.all(b == expected)
 
 
-@dace.program
-def reassigned_guard(b: dace.float64[16]):
-    if C > 0:
-        for i in range(16):
-            b[i] = 1.0
-    else:
-        for C in range(16):
-            if C > 0:
-                b[C] = 2.0
-
-
 def test_a_guard_whose_symbol_the_arm_assigns_stays():
-    sdfg = reassigned_guard.to_sdfg(simplify=False)
+    """``if C > 0: pass else: C = C + 1; if C > 0: pass``"""
+    sdfg = dace.SDFG("reassigned_guard")
+    sdfg.add_symbol("C", dace.int64)
+    guard = ConditionalBlock("guard")
+    sdfg.add_node(guard, is_start_block=True)
+    guard.add_branch(CodeBlock("C > 0"), arm := ControlFlowRegion("arm", sdfg=sdfg))
+    arm.add_state("taken", is_start_block=True)
+    guard.add_branch(None, other := ControlFlowRegion("other", sdfg=sdfg))
+    retest = ConditionalBlock("retest")
+    other.add_node(retest)
+    first = other.add_state("first", is_start_block=True)
+    other.add_edge(first, retest, dace.InterstateEdge(assignments={"C": "C + 1"}))
+    retest.add_branch(CodeBlock("C > 0"), again := ControlFlowRegion("again", sdfg=sdfg))
+    again.add_state("taken_again", is_start_block=True)
+    sdfg.validate()
     assert decide_known_guards(sdfg) == 0
 
 

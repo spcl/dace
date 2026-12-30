@@ -23,7 +23,6 @@ from dace.sdfg.state import SDFGState
 from dace.sdfg.utils import data_out_edges
 from dace.subsets import as_range
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.vectorization.utils.pass_invariants import (
     assert_invariant,
     no_duplicate_connector_edges,
@@ -78,7 +77,6 @@ def _accumulates_into_destination(pe: MultiConnectorEdge[Memlet]) -> bool:
     return isinstance(pe.src, Reduce) and pe.src.identity is None
 
 
-@transformation.explicit_cf_compatible
 class BypassTrivialAssignTasklets(ppl.Pass):
     """Dedup + bypass ``AN -> [_out=_in] -> AN`` triples in body NSDFGs."""
 

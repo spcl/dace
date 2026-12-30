@@ -125,7 +125,7 @@ def test_the_slope_a_saved_interchange_requires_is_checked_on_every_call():
     compiled = loaded.compile()
     compiled(aa=aa, bb=bb, N=n, V=1)
     assert np.array_equal(aa, np.tril(bb + 1.0))
-    with pytest.raises(ValueError, match="1 <= V .*does not hold for V=0"):
+    with pytest.raises(ValueError, match="1 <= V.*does not hold for V=0"):
         compiled(aa=aa, bb=bb, N=n, V=0)
 
 

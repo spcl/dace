@@ -12,7 +12,6 @@ from dace import SDFG, dtypes, properties, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import scopes
 
 #: Prefix for a minted range symbol.
@@ -28,7 +27,6 @@ def contains_call(expr: symbolic.SymbolicType) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class HoistLoopRangeCalls(ppl.Pass):
     """Replace every call-bearing loop bound or step with a symbol assigned before the loop."""
 

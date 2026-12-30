@@ -42,7 +42,6 @@ from dace.libraries.fft.nodes import FFT, IFFT
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 #: Calls a real or conjugate-symmetric operand passes through unchanged in kind.
 KEEPING_CALLS = frozenset({"conj", "complex64", "complex128", "float32", "float64", "int32", "int64"})
@@ -569,7 +568,6 @@ def ensure_hermitian_marks(sdfg: SDFG) -> None:
     mark_hermitian_inputs(root)
 
 
-@transformation.explicit_cf_compatible
 class MarkHermitianInputs(ppl.Pass):
     """Ingest hook for the FFT lowering's HERMITIAN reading: mark the FFTs, then let canonicalize nest them.
 

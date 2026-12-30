@@ -158,6 +158,7 @@ def test_view_offset_removal():
     state = sdfg.add_state()
 
     i = dace.symbol("i")
+    sdfg.add_symbol(i)
     sdfg.add_array("inout", [20, 20], dtype=dace.float64, transient=False)
     sdfg.add_transient("tmp", [20 - i], dtype=dace.float64)
     sdfg.add_view("view", [20 - i], dtype=dace.float64)

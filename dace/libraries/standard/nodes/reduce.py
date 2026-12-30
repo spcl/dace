@@ -42,7 +42,7 @@ from dace.properties import LambdaProperty, ListProperty, Property
 from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, propagation, scope
 from dace.sdfg import nodes as nd
 from dace.sdfg.state import ControlFlowBlock, SymbolResolver
-from dace.sdfg.symbol_repo import declare_parent_symbols
+from dace.sdfg.symbol_scopes import declare_parent_symbols
 from dace.sdfg.utils import data_in_edges, data_out_edges, get_last_view_node
 from dace.symbolic import SymbolicType, issymbolic, simplify, symstr
 from dace.transformation import transformation as pm
@@ -1063,7 +1063,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             """The statement folding the run into ``out``, from ``element`` or, without one, from the identity."""
             initial = element if element is not None else f"({ctype})({sym2cpp(node.identity)})"
             call = "::dace::reduce::{seq}{fn}({x}, (long)({count}), (long)({stride}), {seed})".format(
-                seq="seq::" if outer_loops or reentered or outer_red or nan_type is not None else "",
+                seq="seq::" if outer_loops or reentered or outer_red else "",
                 fn=fname if nan_type is None else f"{fname}_or_nan",
                 x=_IN,
                 count=count,
@@ -1106,9 +1106,9 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
         out = f"_out[{', '.join(outputs if outer_loops else ['0'] * output_dims)}]"
 
         from_identity = node.identity is not None and not outer_red
-        # A NaN-propagating or complex fold has no reduction clause
+        # A complex fold has no reduction clause
         is_complex = numpy.issubdtype(output_data.dtype.type, numpy.complexfloating)
-        if outer_loops or reentered or nan_type is not None or is_complex:
+        if outer_loops or reentered or is_complex:
             reads = {_IN: run} if from_identity else {_IN: run, _ACC: dace.Memlet(out)}
             code = reduce_code(_OUT, None if from_identity else _ACC)
             fold: ControlFlowBlock = tasklet_state(
@@ -1137,7 +1137,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
                 "reduce",
                 {p: (0, sizes[axis] - 1, 1) for p, axis in zip(reduced, outer_red)},
                 {_IN: run},
-                f"{_OUT} = ::dace::reduce::seq::{fname}({_IN}, (long)({count}), (long)({stride}), ({ctype})({sym2cpp(neutral)}));",
+                f"{_OUT} = ::dace::reduce::seq::{fname}{'' if nan_type is None else '_or_nan'}({_IN}, (long)({count}), (long)({stride}), ({ctype})({sym2cpp(neutral)}));",
                 {_OUT: dace.Memlet("total[0]", wcr=wcr)},
                 schedule=dtypes.ScheduleType.CPU_Multicore,
                 language=dtypes.Language.CPP,
@@ -1264,7 +1264,7 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
             str(s) not in sdfg.free_symbols.union(sdfg.constants.keys()) for s in overapprox_memlet.subset.free_symbols
         ):
             propagation.propagate_states(sdfg)
-            facts = SymbolResolver().facts_at(state, node)
+            facts = state.facts_at(node)
             for p, r in state.ranges.items():
                 overapprox_memlet = propagation.propagate_subset([overapprox_memlet], input_data, [p], r, facts)
         overapprox_shape = overapprox_memlet.subset.bounding_box_size()
@@ -1556,12 +1556,11 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
 
 
 def nan_propagating_type(wcr: str) -> dtypes.ReductionType | None:
-    """``Max`` / ``Min`` when ``wcr`` is ``LiftReductions``' NaN-propagating fold of that reduction, else ``None``."""
-    # Avoid import loop
-    from dace.transformation.passes.canonicalize.idiom_recognition.arg_max_lift import NAN_PROPAGATING_WCR
-
-    spelled = ast.unparse(ast.parse(wcr))
-    return next((rt for rt, fold in NAN_PROPAGATING_WCR.items() if ast.unparse(ast.parse(fold)) == spelled), None)
+    """``Max`` / ``Min`` when ``wcr`` is the NaN-propagating fold of that reduction, else ``None``."""
+    return {
+        dtypes.ReductionType.Min_Or_NaN: dtypes.ReductionType.Min,
+        dtypes.ReductionType.Max_Or_NaN: dtypes.ReductionType.Max,
+    }.get(detect_reduction_type(wcr))
 
 
 def block_reduction_type(wcr: str) -> dtypes.ReductionType:
@@ -2357,21 +2356,18 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
             nested_sdfg.add_scalar("s_mem", raw_output_data.dtype, dtypes.StorageType.GPU_Shared)
             if schedule.multi_axes:
-                nested_sdfg.add_array(
-                    "_in",
-                    [schedule.sequential[0]],
-                    nsdfg.arrays["_in"].dtype,
-                    dtypes.StorageType.GPU_Global,
-                    strides=[schedule.changed_in_strides[schedule.changed_axes[0]]],
-                )
+                stride = schedule.changed_in_strides[schedule.changed_axes[0]]
             else:
-                nested_sdfg.add_array(
-                    "_in",
-                    [schedule.sequential[0]],
-                    nsdfg.arrays["_in"].dtype,
-                    dtypes.StorageType.GPU_Global,
-                    strides=[schedule.in_strides[schedule.axes[0]]],
-                )
+                stride = schedule.in_strides[schedule.axes[0]]
+            for name in sorted(symbolic.symlist([schedule.sequential[0], stride]).keys() & nsdfg.symbols.keys()):
+                nested_sdfg.add_symbol(name, nsdfg.symbols[name])
+            nested_sdfg.add_array(
+                "_in",
+                [schedule.sequential[0]],
+                nsdfg.arrays["_in"].dtype,
+                dtypes.StorageType.GPU_Global,
+                strides=[stride],
+            )
 
             # thread local accumulator in nested sdfg
             nested_sdfg.add_scalar("acc", raw_output_data.dtype, dtypes.StorageType.Register, True)

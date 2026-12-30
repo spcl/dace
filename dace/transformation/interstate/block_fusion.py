@@ -1,4 +1,5 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 from dace import symbolic
 from dace.sdfg import InterstateEdge
@@ -82,7 +83,6 @@ def splice_empty_state(region: ControlFlowRegion, state: SDFGState, plain_edges_
     return False
 
 
-@transformation.explicit_cf_compatible
 class BlockFusion(transformation.MultiStateTransformation):
     """Implements the block-fusion transformation.
 

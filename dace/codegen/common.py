@@ -60,7 +60,7 @@ def _sym2cpp(s, arrayexprs, dialect, fp_ctype, context):
         return symbolic.symstr(s, arrayexprs, cpp_mode=True, dialect=dialect, fp_ctype=fp_ctype, reparsed=False)
     if dialect is cpf_lowering.Dialect.STANDALONE_C and isinstance(s, symbolic.sympy.Basic):
         # C names a maths function by its argument types (``pow`` against ``powf``); a symbol carries its own.
-        types = {str(sym): sym.dtype for sym in s.free_symbols if isinstance(sym, symbolic.symbol)}
+        types = {str(sym): symbolic.symbol_dtype(sym) for sym in s.free_symbols if isinstance(sym, symbolic.symbol)}
         return cppunparse.py2cpp(text, expr_semicolon=False, defined_symbols=types, c_operators=True)
     return cppunparse.pyexpr2cpp(text, c_operators=True)
 
@@ -572,15 +572,6 @@ def gpu_warp_size() -> int:
     :return: The warp size.
     """
     return 64 if get_gpu_backend() == "hip" else 32
-
-
-def gpu_cache_line_bytes() -> int:
-    """
-    Returns the line size of the first-level data cache of the GPU backend: 128 bytes on CUDA, 64 on HIP.
-
-    :return: The line size in bytes.
-    """
-    return 64 if get_gpu_backend() == "hip" else 128
 
 
 def gpu_max_static_shared_memory() -> int:

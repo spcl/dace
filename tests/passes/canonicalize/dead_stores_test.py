@@ -429,7 +429,8 @@ def dump_row_sdfg(read_rows: str = "0:N", second_row=None) -> dace.SDFG:
     )
     state.add_nedge(state.add_read("c"), state.add_write("sink"), dace.Memlet("c[0:N, 0:4] -> [0:N, 0:4]"))
     body = dace.SDFG("scatter_body")
-    body.add_symbol("i", dace.int64)
+    for name in ("i", "M", "N"):
+        body.add_symbol(name, dace.int64)
     body.add_array("p", [M], dace.int64)
     body.add_array("vv", [M, 4], dace.float64)
     body.add_array("s", [N + 1, 4], dace.float64)

@@ -16,7 +16,7 @@ from dace.libraries.lapack import block as lapack_block
 from dace.libraries.lapack import environments
 from dace.libraries.lapack.block import BLOCK_LAPACK, ExpandLapackBlock
 from dace.libraries.standard.block_reduce import add_lane_tasklet
-from dace.sdfg.symbol_repo import declare_parent_symbols
+from dace.sdfg.symbol_scopes import declare_parent_symbols
 from dace.transformation.transformation import ExpandTransformation
 
 

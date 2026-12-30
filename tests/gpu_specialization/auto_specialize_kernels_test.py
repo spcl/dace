@@ -225,6 +225,37 @@ def test_a_widened_block_spans_the_elements_the_unwidened_one_did(program, scala
     assert kernel.map.gpu_block_size == widened
 
 
+# Reproducer (never remove): finalize changed a gpu_block_size the caller had set, [8, 8, 1] to [4, 16, 1] on HIP (1.2.1)
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("chosen", [[8, 8, 1], [16, 4, 1], [64, 1, 1]], ids=str)
+def test_a_block_the_caller_sets_is_the_block_its_kernel_launches_with(backend: str, chosen: list[int]):
+    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
+        sdfg = offloaded(short_rows, f"auto_caller_{backend}_{chosen[0]}")
+        (kernel,) = [
+            node
+            for node, _ in sdfg.all_nodes_recursive()
+            if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
+        ]
+        kernel.map.gpu_block_size = list(chosen)
+        finalize_for_target(sdfg, target="gpu")
+    assert kernel_steps(sdfg) == [2]
+    assert kernel.map.gpu_block_size == chosen
+
+
+# Reproducer (never remove): HIP narrowed the block DaCe picked, which no run on an AMD GPU had timed (1.2.1)
+def test_the_picked_block_of_a_widened_kernel_stays_on_hip():
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="hip"):
+        sdfg = offloaded(short_rows, "auto_picked_hip")
+        finalize_for_target(sdfg, target="gpu")
+    assert kernel_steps(sdfg) == [2]
+    blocks = [
+        node.map.gpu_block_size
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
+    ]
+    assert blocks == [[64, 1, 1]]
+
+
 def test_a_coarsened_kernel_is_reported():
     # Reproducer: a kernel CoarsenKernelThreads had tiled (bounds ``Min(NPROMA - 1, c_jc + 2)``, a SymExpr) crashed
     # finalize_for_target with "'SymExpr' object has no attribute 'free_symbols'".
@@ -541,6 +572,10 @@ if __name__ == "__main__":
     test_a_widened_block_spans_the_elements_the_unwidened_one_did(short_rows, [64, 1, 1], [32, 2, 1])
     test_a_widened_block_spans_the_elements_the_unwidened_one_did(line, [256, 1, 1], [128, 1, 1])
     test_a_widened_block_spans_the_elements_the_unwidened_one_did(single_plane, [16, 16, 1], [16, 16, 1])
+    for tested_backend in ("cuda", "hip"):
+        for tested_block in ([8, 8, 1], [16, 4, 1], [64, 1, 1]):
+            test_a_block_the_caller_sets_is_the_block_its_kernel_launches_with(tested_backend, tested_block)
+    test_the_picked_block_of_a_widened_kernel_stays_on_hip()
     test_a_coarsened_kernel_is_reported()
     test_a_kernel_the_vectorizer_leaves_scalar_stays_scalar_and_is_reported()
     test_a_copy_inside_one_array_is_out_of_scope()

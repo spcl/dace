@@ -26,7 +26,6 @@ from dace.properties import CodeBlock
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.passes.loop_specialization import own_local_transients, version_block
 
 #: Minimum checked elements before paying per-iteration inner-loop scatter guards.
@@ -188,7 +187,6 @@ def build_unguarded_loop_clone(region: LoopRegion, seq_branch: ControlFlowRegion
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class GateInnerLoopScatterGuards(ppl.Pass):
     """Version a sequential loop holding an inner scatter guard on ``length_expr >= min_elements``."""
 

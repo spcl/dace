@@ -1,4 +1,5 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Transformation to move assignments outside if statements to potentially avoid warp divergence. Speedup gained is
 questionable.
@@ -16,7 +17,6 @@ from dace.symbolic import pystr_to_symbolic
 from dace.transformation import transformation
 
 
-@transformation.explicit_cf_compatible
 class MoveAssignmentOutsideIf(transformation.MultiStateTransformation):
     conditional = transformation.PatternNode(ConditionalBlock)
 

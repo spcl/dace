@@ -27,8 +27,16 @@ import sympy
 from dace import SDFG, Memlet, data, dtypes, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, is_read
-from dace.sdfg.symbol_repo import relation_text
-from dace.symbolic_facts import DistinctGroup, FactKind, Relation, RelationKind, Truth, prove, relation_names
+from dace.symbolic_facts import (
+    DistinctGroup,
+    FactKind,
+    Relation,
+    RelationKind,
+    Truth,
+    ask,
+    relation_names,
+    relation_text,
+)
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import names_in
 from dace.transformation.passes.analysis import array_facts, loop_analysis
@@ -55,11 +63,10 @@ def fits_int32(sdfg: SDFG, name: str) -> str | None:
             continue
         lowest, highest = (sympy.Integer(end) for end in INT32_RANGE)
         ends = (Relation(RelationKind.LE, lowest, fact.lo), Relation(RelationKind.LE, fact.hi, highest))
-        # From the relations alone: the order of a small symbol and a large one says nothing about 2**31
-        if any(prove(end, facts) is not Truth.TRUE for end in ends):
+        if any(ask(end, facts) is not Truth.TRUE for end in ends):
             continue
         symbols = {str(symbol) for symbol in fact.lo.free_symbols | fact.hi.free_symbols}
-        checked = [relation_text(r) for r in sdfg.symbol_repo.params.relations if relation_names(r) & symbols]
+        checked = [relation_text(r) for r in sdfg.symbol_repo.relations if relation_names(r) & symbols]
         return f"every entry lies in [{fact.lo}, {fact.hi}] (declared)" + (
             f" with {' and '.join(checked)} (checked on every call)" if checked else ""
         )

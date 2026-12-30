@@ -62,6 +62,8 @@ class ReduceExpansion(transformation.SingleStateTransformation):
     reduction_type_update = {
         dtypes.ReductionType.Max: "out = max(reduction_in, array_in)",
         dtypes.ReductionType.Min: "out = min(reduction_in, array_in)",
+        dtypes.ReductionType.Max_Or_NaN: "out = array_in if (array_in != array_in or array_in > reduction_in) else reduction_in",
+        dtypes.ReductionType.Min_Or_NaN: "out = array_in if (array_in != array_in or array_in < reduction_in) else reduction_in",
         dtypes.ReductionType.Sum: "out = reduction_in + array_in",
         dtypes.ReductionType.Product: "out = reduction_in * array_in",
         dtypes.ReductionType.Bitwise_And: "out = reduction_in & array_in",
@@ -279,9 +281,9 @@ class ReduceExpansion(transformation.SingleStateTransformation):
             try:
                 reduce_node_new.identity = self.reduction_type_identity[reduction_type]
             except KeyError:
-                if reduction_type == dtypes.ReductionType.Min:
+                if reduction_type in (dtypes.ReductionType.Min, dtypes.ReductionType.Min_Or_NaN):
                     reduce_node_new.identity = dtypes.max_value(sdfg.arrays[out_storage_node.data].dtype)
-                elif reduction_type == dtypes.ReductionType.Max:
+                elif reduction_type in (dtypes.ReductionType.Max, dtypes.ReductionType.Max_Or_NaN):
                     reduce_node_new.identity = dtypes.min_value(sdfg.arrays[out_storage_node.data].dtype)
                 else:
                     raise ValueError(

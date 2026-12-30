@@ -299,11 +299,9 @@ def with_proof_locals(facts: dace.symbolic.Facts, expr: SymbolicType) -> dace.sy
         for s in local
     ]
     return dace.symbolic.Facts(
-        (*facts.known(), *relations),
+        (*facts.relations, *relations),
         facts.integers | {s.name for s in local},
-        facts.small,
-        facts.parameters,
-        facts.assumed,
+        check=False,
     )
 
 

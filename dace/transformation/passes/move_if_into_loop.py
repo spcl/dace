@@ -60,7 +60,6 @@ from dace.sdfg.state import (
 )
 from dace.symbolic import as_expr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow.wcr_conversion import injective_entries
 from dace.transformation.helpers import names_in
 from dace.transformation.interstate.block_fusion import splice_empty_state
@@ -598,7 +597,6 @@ def _trivial_guarded_loop(state: SDFGState, cond: CodeBlock) -> LoopRegion:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MoveIfIntoLoop(ppl.Pass):
     """Push a loop-invariant guarding conditional into the loop body (fixpoint).
 

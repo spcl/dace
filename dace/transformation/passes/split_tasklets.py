@@ -18,9 +18,9 @@ from dace import graphlib as nx
 from dace.libraries.tileops.ops import TYPECLASS_BY_NAME
 from dace.sdfg.nodes import CodeBlock
 from dace.sdfg.state import SymbolResolver
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.sdfg.type_inference import infer_types
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 class ASTSplitter:
@@ -808,7 +808,6 @@ def emit_output_split(tasklet: dace.nodes.Tasklet, state: dace.SDFGState, plans:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SplitTasklets(ppl.Pass):
     """
     Splits tasklets into one tasklet per output, then into one tasklet per primitive operation.
@@ -883,10 +882,11 @@ class SplitTasklets(ppl.Pass):
             for node in state.nodes():
                 if isinstance(node, dace.nodes.NestedSDFG):
                     added |= self._add_missing_symbols(node.sdfg)
+        bound = scope_bound_names(sdfg)
         for e in sdfg.all_interstate_edges():
             for k, v in e.data.assignments.items():
                 # A name a loop or map binds has its type from that scope (``k = N`` after a loop over ``k``)
-                if k not in sdfg.symbols and not dace.sdfg.sdfg.is_scope_bound_name(sdfg, k):
+                if k not in sdfg.symbols and k not in bound:
                     symexpr = dace.symbolic.SymExpr(v)
                     cast_dtype = (
                         TYPECLASS_BY_NAME.get(symexpr.func.__name__) if isinstance(symexpr, sympy.Basic) else None

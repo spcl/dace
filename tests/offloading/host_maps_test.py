@@ -605,6 +605,7 @@ def test_a_nested_index_read_on_an_interstate_edge_moves_one_element_per_iterati
     sdfg.add_array("A", ["N"], dace.float64)
     sdfg.add_array("B", ["N"], dace.float64)
     inner = dace.SDFG("inner")
+    inner.add_symbol("N", dace.int64)
     inner.add_symbol("j", dace.int64)
     for name in ("idx", "A", "B"):
         inner.add_array(name, ["N"], sdfg.arrays[name].dtype)

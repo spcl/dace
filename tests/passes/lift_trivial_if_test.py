@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the ``LiftTrivialIf`` simplification pass."""
 
-import ast
 import copy
 
 import numpy as np
@@ -53,22 +52,6 @@ _CANT_EVAL = ["a < 5"]
 _DYNAMIC_RUNTIME_COND = ["A[0]", "x", "x[0] + 1", "A[i, j]"]
 
 
-def declare_condition_names(sdfg: dace.SDFG, *conditions: str) -> None:
-    """Declare the names the conditions read: subscripted ones as arrays, the others as symbols."""
-    for condition in conditions:
-        tree = ast.parse(condition)
-        data = {
-            node.value.id
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
-        }
-        for name in sorted({node.id for node in ast.walk(tree) if isinstance(node, ast.Name)} - sdfg.arrays.keys()):
-            if name in data:
-                sdfg.add_array(name, [5], dace.float64)
-            elif name not in sdfg.symbols:
-                sdfg.add_symbol(name, dace.int64)
-
-
 def _get_sdfg(condition: str):
     """Build a one-state SDFG inside a single-branch ``ConditionalBlock``.
 
@@ -92,7 +75,6 @@ def _get_sdfg(condition: str):
         dtype=dace.float64,
         transient=False,
     )
-    declare_condition_names(sdfg, condition)
     cb = ConditionalBlock(label="cfb1", sdfg=sdfg, parent=sdfg)
     sdfg.add_node(cb, is_start_block=True)
     cfg = ControlFlowRegion(label="cfg1", sdfg=cb.sdfg, parent=cb)
@@ -102,6 +84,8 @@ def _get_sdfg(condition: str):
     aB = s1.add_access("B")
     s1.add_edge(aA, None, aB, None, dace.memlet.Memlet.from_array("A", A))
 
+    for name in sdfg.free_symbols:
+        sdfg.add_symbol(name, dace.int64)
     return sdfg
 
 
@@ -174,7 +158,6 @@ def _get_nested_sdfg(condition1: str, condition2: str):
         dtype=dace.float64,
         transient=False,
     )
-    declare_condition_names(sdfg, condition1, condition2)
     cb = ConditionalBlock(label="cfb1", sdfg=sdfg, parent=sdfg)
     sdfg.add_node(cb, is_start_block=True)
     cfg1 = ControlFlowRegion(label="cfg1", sdfg=cb.sdfg, parent=cb)
@@ -188,6 +171,8 @@ def _get_nested_sdfg(condition1: str, condition2: str):
     aB = s1.add_access("B")
     s1.add_edge(aA, None, aB, None, dace.memlet.Memlet.from_array("A", A))
 
+    for name in sdfg.free_symbols:
+        sdfg.add_symbol(name, dace.int64)
     return sdfg
 
 
@@ -391,7 +376,8 @@ _RANGE_CONTRADICTION = ["i == 0", "i == 1", "i == 10", "i == 100", "i < 2", "i <
 _RANGE_TAUTOLOGY = ["not (i == 0)", "i != 0", "i < 10", "i <= 9", "i > 1", "i >= 2", "i != 100"]
 
 # Guards genuinely data-dependent over ``i in [2, 9]`` -- must NOT be folded.
-_RANGE_RUNTIME = ["i == 5", "i < 4", "i > 6", "i == 9"]
+# Reproducer: the last guard holds for ``i = 5`` only because the program truncates the division.
+_RANGE_RUNTIME = ["i == 5", "i < 4", "i > 6", "i == 9", "(2 * i + 1) / 2 == 5", "i / 2 * 2 == i"]
 
 
 def test_iteration_range_of_a_descending_loop_keeps_a_guard_inside_it():

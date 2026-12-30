@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Remainder tiles preserve their bounds and leave lanes outside each tile untouched."""
 
 import contextlib
@@ -40,6 +41,7 @@ def test_axis_reduction_projects_bounds_onto_the_kept_dimensions():
     rows, cols = dace.symbol("rows"), dace.symbol("cols")
     sdfg = dace.SDFG("tile_axis_reduction_kept_bounds")
     sdfg.add_symbol("cols", dace.int64)
+    sdfg.add_symbol("rows", dace.int32)
     sdfg.add_array("D", (rows + 1,), dace.float64)
     sdfg.add_array("T", (2, 4), dace.float64, transient=True, storage=dace.StorageType.Register)
     state = sdfg.add_state(is_start_block=True)
@@ -72,6 +74,7 @@ def test_axis_reduction_projects_bounds_onto_the_kept_dimensions():
 def test_a_partial_isa_chunk_is_evaluated_lane_by_lane():
     size = dace.symbol("size")
     sdfg = dace.SDFG("tile_partial_isa_chunk")
+    sdfg.add_symbol("size", dace.int32)
     for name in ("A", "B", "D"):
         sdfg.add_array(name, (size + 2,), dace.float64)
     state = sdfg.add_state(is_start_block=True)

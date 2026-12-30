@@ -35,7 +35,6 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.zero_prior import store_nest
 from dace.transformation.passes.privatize_transients import read_before_write, surely_written_subsets
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def rename_in_state(part: SDFGState | SubgraphView, old: str, new: str) -> None:
@@ -132,7 +131,6 @@ def owning_loop(loop: LoopRegion, sdfg: SDFG, name: str) -> bool:
     return isinstance(first, SDFGState) and overwrites_first(first, sdfg, name)
 
 
-@explicit_cf_compatible
 class SplitLocalTransients(ppl.Pass):
     """Rename a transient per loop, map scope, conditional branch or sequential block that owns it
     (module docstring)."""

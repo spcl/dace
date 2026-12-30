@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """An FFT library node inside a GPU kernel lowers to one thread block per invocation (``dace/cuda/block_fft.cuh``)."""
 
 import numpy as np
@@ -48,6 +49,7 @@ def in_place_row_kernel(shift: int = 0):
     """A ``GPU_Device`` map over ``b`` transforming row ``X[b]`` into itself through two views, as QE's vexx inverts
     a band's grid in place; with ``shift``, into the row shifted by ``shift`` elements, which overlaps it."""
     inner = dace.SDFG("in_place_row")
+    inner.add_symbol("N", dace.int64)
     inner.add_array("x", [B, N + shift], dace.complex128, storage=dtypes.StorageType.GPU_Global)
     inner.add_symbol("b", dace.int64)
     inner.add_view("xin", [N], dace.complex128, storage=dtypes.StorageType.GPU_Global)
@@ -63,6 +65,7 @@ def in_place_row_kernel(shift: int = 0):
     state.add_edge(xout, "views", state.add_write("x"), None, dace.Memlet(f"x[b, {shift}:N + {shift}]"))
 
     sdfg = dace.SDFG("block_ifft_in_place_rows")
+    sdfg.add_symbol("N", dace.int64)
     sdfg.add_array("X", [B, N + shift], dace.complex128, storage=dtypes.StorageType.GPU_Global)
     state = sdfg.add_state()
     entry, exit_node = state.add_map("rows", {"b": "0:B"}, schedule=dtypes.ScheduleType.GPU_Device)

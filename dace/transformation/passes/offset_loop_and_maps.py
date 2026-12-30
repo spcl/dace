@@ -17,7 +17,6 @@ from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.sdfg.type_inference import truncated_code
 from dace.symbolic import as_basic, as_expr, symstr
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 def expr_from_str(expr: str) -> sympy.Basic:
@@ -205,7 +204,6 @@ def add_to_rhs(expr: str, add_expr: dace.symbolic.SymExpr) -> str:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class OffsetLoopsAndMaps(ppl.Pass):
     CATEGORY: str = "Optimization Preparation"
 

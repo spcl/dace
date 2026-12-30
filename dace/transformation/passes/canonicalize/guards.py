@@ -49,7 +49,6 @@ from dace.sdfg.state import (
 from dace.sdfg.tasklet_utils import integer_division
 from dace.symbolic_facts import DistinctGroup, FactKind
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph, state_fission
 from dace.transformation.interstate import move_loop_invariant_if_up
 from dace.transformation.interstate.condition_fusion import ConditionFusion
@@ -1331,11 +1330,12 @@ def bind_equality_guarded_axis(
         first, last = symbolic.symstr(low), symbolic.symstr(high)
         in_range.add_branch(CodeBlock(f"({first} <= {param}) and ({param} <= {last})"), region)
         # Guard reads axis bounds; thread their symbols into the nest.
+        visible = inner.parent.symbols_defined_at(nsdfg)
         for name, bound in symbolic.symlist([low, high]).items():
             if name not in nsdfg.symbol_mapping:
                 nsdfg.symbol_mapping[name] = bound
                 if name not in inner.symbols:
-                    inner.add_symbol(name, bound.dtype)
+                    inner.add_symbol(name, visible[name])
         head = inner.add_state(f"{param}_bind", is_start_block=True)
         inner.add_node(in_range)
         inner.add_edge(head, in_range, InterstateEdge(assignments={param: value}))
@@ -2502,7 +2502,6 @@ class GuardFactCache:
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class NormalizeGuards(ppl.Pass):
     """Apply conditionals-family guard rows to a fixpoint: fold, hoist, sink, merge, if-convert, bind axis."""
 

@@ -33,7 +33,6 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.cpu_specialization.strip_mine_interchange import TILE_PARAM
 from dace.transformation.passes.unique_names import rename_connector, rename_strings, sdfg_names
-from dace.transformation.transformation import explicit_cf_compatible
 
 #: Iteration variable names, outermost first.
 LETTERS = ("i", "j", "k", "l", "m", "n", "p", "q", "r", "s", "t", "u", "v", "w")
@@ -198,7 +197,7 @@ class FunctionRenamer:
 
     def run(self) -> None:
         self.rename_data_and_symbols()
-        self.walk(self.sdfg, [], {}, dict(self.sdfg.symbols))
+        self.walk(self.sdfg, [], {})
         self.hoist_bounds()
         self.rewrite_hints()
 
@@ -241,9 +240,8 @@ class FunctionRenamer:
                 repl[name] = fresh(PREFERRED.get(name) or container_stem(name), self.taken)
         if not repl:
             return
-        with symbolic.serialization_symbol_dtypes({repl[s]: t for s, t in sdfg.symbols.items() if s in repl}, True):
-            rename_cpp_code((n for state in sdfg.states() for n in state.nodes()), repl)
-            sdfg.replace_dict(repl)
+        rename_cpp_code((n for state in sdfg.states() for n in state.nodes()), repl)
+        sdfg.replace_dict(repl)
         rename_strings(sdfg, repl)
         if self.parent is not None:
             state, node = self.parent
@@ -259,45 +257,38 @@ class FunctionRenamer:
         for old, new in ((old, new) for old, new in own.items() if is_generated(old)):
             self.iterations[old] = new if self.iterations.get(old, new) == new else None
 
-    def walk(
-        self, region: ControlFlowRegion, enclosing: list[str], visible: dict[str, str], table: dict[str, object]
-    ) -> None:
+    def walk(self, region: ControlFlowRegion, enclosing: list[str], visible: dict[str, str]) -> None:
         for block in region.nodes():
             if isinstance(block, LoopRegion):
                 own: dict[str, str] = {}
-                inner_table = {**table, **block.new_symbols(table)}
                 name = block.loop_variable
                 if name and is_generated(name) and not loop_analysis.read_outside(self.sdfg, block, {name}, set()):
                     own[name] = iteration_name(
                         len(enclosing), self.taken | self.outer_symbols | OrderedSet(enclosing), name
                     )
-                    self.rename_loop(block, name, own[name], inner_table.get(name))
-                    inner_table[own[name]] = inner_table.pop(name, None)
+                    self.rename_loop(block, name, own[name])
                 self.record(block, visible, own)
                 names = [*enclosing, block.loop_variable] if block.loop_variable else enclosing
-                self.walk(block, names, {**visible, **own}, inner_table)
+                self.walk(block, names, {**visible, **own})
             elif isinstance(block, ConditionalBlock):
                 for branch in block.sub_regions():
-                    self.walk(branch, enclosing, visible, table)
+                    self.walk(branch, enclosing, visible)
             elif isinstance(block, ControlFlowRegion):
-                self.walk(block, enclosing, visible, table)
+                self.walk(block, enclosing, visible)
             elif isinstance(block, SDFGState):
-                self.rename_maps(block, enclosing, visible, table)
+                self.rename_maps(block, enclosing, visible)
 
-    def rename_loop(self, loop: LoopRegion, old: str, new: str, dtype: object) -> None:
+    def rename_loop(self, loop: LoopRegion, old: str, new: str) -> None:
         repl = {old: new}
         sdfg = self.sdfg
-        with symbolic.serialization_symbol_dtypes({new: dtype} if dtype is not None else {}, True):
-            rename_cpp_code((n for state in loop.states() for n in state.nodes()), repl)
-            loop.replace_meta_accesses(repl)
-            loop.replace_dict(repl)
-            rename_descriptors(sdfg, (n for state in loop.states() for n in state.data_nodes()), repl)
+        rename_cpp_code((n for state in loop.states() for n in state.nodes()), repl)
+        loop.replace_meta_accesses(repl)
+        loop.replace_dict(repl)
+        rename_descriptors(sdfg, (n for state in loop.states() for n in state.data_nodes()), repl)
         for state in loop.states():
             rename_strings(StateSubgraphView(state, state.nodes()), repl)
 
-    def rename_maps(
-        self, state: SDFGState, enclosing: list[str], visible: dict[str, str], table: dict[str, object]
-    ) -> None:
+    def rename_maps(self, state: SDFGState, enclosing: list[str], visible: dict[str, str]) -> None:
         scope = state.scope_dict()
         entries = [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]
         depth: dict[nodes.Node, list[str]] = {}
@@ -314,10 +305,6 @@ class FunctionRenamer:
             outer = chain(entry)
             names = [*enclosing, *(p for parent in outer for p in parent.map.params)]
             outer_visible = {**visible, **(seen[outer[-1]] if outer else {})}
-            entry_table = dict(table)
-            for parent in outer:
-                entry_table.update(parent.new_symbols(self.sdfg, state, entry_table))
-            declared = entry.new_symbols(self.sdfg, state, entry_table)
             own: dict[str, str] = {}
             for param in entry.map.params:
                 # A parameter named like an enclosing loop's counter shadows it in the rendering.
@@ -331,10 +318,9 @@ class FunctionRenamer:
             if not own:
                 continue
             subgraph = state.scope_subgraph(entry, include_entry=True, include_exit=True)
-            with symbolic.serialization_symbol_dtypes({own[p]: declared[p] for p in own if p in declared}, True):
-                rename_cpp_code(subgraph.nodes(), own)
-                replace_dict(subgraph, own)
-                rename_descriptors(self.sdfg, subgraph.data_nodes(), own)
+            rename_cpp_code(subgraph.nodes(), own)
+            replace_dict(subgraph, own)
+            rename_descriptors(self.sdfg, subgraph.data_nodes(), own)
             rename_strings(subgraph, own)
 
     def hoist_bounds(self) -> None:
@@ -483,18 +469,15 @@ def rename_scope(sdfg: SDFG, scope: LoopRegion | tuple[SDFGState, nodes.MapEntry
     """Rename the iterators ``repl`` names in one loop or map, its body and the hints inside it."""
     if isinstance(scope, LoopRegion):
         (old,) = repl
-        dtype = scope.new_symbols(dict(sdfg.symbols)).get(old)
-        FunctionRenamer(sdfg, None, OrderedSet()).rename_loop(scope, old, repl[old], dtype)
+        FunctionRenamer(sdfg, None, OrderedSet()).rename_loop(scope, old, repl[old])
         holders: list[object] = [*scope.all_control_flow_blocks(), scope]
         holders += [n for state in scope.states() for n in state.nodes() if isinstance(n, nodes.MapEntry)]
     else:
         state, entry = scope
-        declared = entry.new_symbols(sdfg, state, dict(sdfg.symbols))
         subgraph = state.scope_subgraph(entry, include_entry=True, include_exit=True)
-        with symbolic.serialization_symbol_dtypes({new: declared[old] for old, new in repl.items()}, True):
-            rename_cpp_code(subgraph.nodes(), repl)
-            replace_dict(subgraph, repl)
-            rename_descriptors(sdfg, subgraph.data_nodes(), repl)
+        rename_cpp_code(subgraph.nodes(), repl)
+        replace_dict(subgraph, repl)
+        rename_descriptors(sdfg, subgraph.data_nodes(), repl)
         rename_strings(subgraph, repl)
         holders = [n for n in subgraph.nodes() if isinstance(n, nodes.MapEntry)]
     for holder in holders:
@@ -528,7 +511,6 @@ def unique_iterators(sdfg: SDFG) -> None:
                 rename_scope(nested, scope, repl)
 
 
-@explicit_cf_compatible
 class ReadableNames(ppl.Pass):
     """Rename generated names to short readable ones, function by function. Requires the code generator's
     ``compiler.unique_functions`` set to ``unique_name`` for the function names to take effect."""

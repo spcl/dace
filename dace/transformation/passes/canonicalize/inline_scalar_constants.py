@@ -18,7 +18,6 @@ from dace.transformation.passes.promote_constant_transients import (
     scalar_constants,
     symbolic_reads,
 )
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def scalar_literal(value: Any, dtype: dtypes.typeclass) -> str | None:
@@ -84,7 +83,6 @@ def inline_in_control_flow(sdfg: SDFG, literals: dict[str, str]) -> None:
         block.replace_meta_accesses(literals)
 
 
-@explicit_cf_compatible
 class InlineScalarConstants(ppl.Pass):
     """Replaces each read of an integer or ``float64`` scalar SDFG constant by its literal and drops the constant.
     Control flow reads a transient scalar that only ever holds one literal (a flag an inlined call fixes) as that

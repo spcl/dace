@@ -8,9 +8,9 @@ from typing import Any
 
 import numpy as np
 
-from dace import SDFG, data, symbolic
+from dace import SDFG, config, data, symbolic
+from dace.codegen.premises import check_premises, program_premises
 from dace.codegen.python import CUPY_STORAGES, arguments
-from dace.sdfg.symbol_repo import broken_premise, program_premises, relation_holds
 
 __all__ = ["PythonCompiledSDFG", "array_types", "cupy_module", "float_pairs"]
 
@@ -52,7 +52,7 @@ class PythonCompiledSDFG:
         self.sdfg = sdfg
         self.path = pathlib.Path(path)
         #: What is assumed of the symbols, checked against their values on every call
-        self.premises = program_premises(sdfg)
+        self.premises = program_premises(sdfg) if config.Config.get_bool("frontend", "check_premises") else []
         module = types.ModuleType(f"dace_python_{sdfg.name}")
         module.__file__ = str(self.path)
         # From the text, not ``__pycache__``: bytecode is keyed by mtime and size, so a same-size rewrite within one
@@ -86,9 +86,7 @@ class PythonCompiledSDFG:
         missing = [name for name in arglist if name not in kwargs]
         if missing:
             raise TypeError(f"{self.sdfg.name}: missing arguments {missing}")
-        for relation in self.premises:
-            if not relation_holds(relation, kwargs):
-                raise broken_premise(self.sdfg.name, relation, kwargs)
+        check_premises(self.sdfg.name, self.premises, kwargs)
         self.function(**{name: float_pairs(kwargs[name], desc) for name, desc in arglist.items()})
         values = [kwargs[name] for name in returns]
         if not values:

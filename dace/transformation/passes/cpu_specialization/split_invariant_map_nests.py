@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """CPU specialization of loop-invariant code motion: split a map nest where the outer map alone feeds the team.
 
 The canonical form keeps ``map i { map j { t } }`` whole when ``t`` is invariant in ``j`` only, since a GPU runs
@@ -11,13 +12,11 @@ the small-axis sequentialization uses).
 from dace import properties
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState, SymbolResolver
-from dace.transformation import transformation as xf
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import CPU_PARALLEL_SCHEDULES, few_trips
 from dace.transformation.passes.loop_invariant_code_motion import LoopInvariantCodeMotion
 
 
 @properties.make_properties
-@xf.explicit_cf_compatible
 class SplitInvariantMapNests(LoopInvariantCodeMotion):
     """Loop-invariant code motion that may hoist a tasklet between a CPU parallel map and the map nested in it."""
 

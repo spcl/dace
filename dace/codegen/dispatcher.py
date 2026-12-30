@@ -515,7 +515,8 @@ class TargetDispatcher:
         self.defined_vars.enter_scope(entry_node)
         self._used_targets.add(self._map_dispatchers[map_schedule])
         state = cfg.state(state_id)
-        with symbolic.printing_facts(lambda: self.frame._symbol_resolver.facts_in_scope(state, entry_node)):
+        # The bounds of the scope are read even if its range is empty, so its own range proves nothing about them
+        with symbolic.printing_facts(lambda: self.frame._symbol_resolver.facts_at(state, entry_node)):
             self._map_dispatchers[map_schedule].generate_scope(
                 sdfg, cfg, sub_dfg, state_id, function_stream, callsite_stream
             )

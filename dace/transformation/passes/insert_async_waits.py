@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Make memory engine (TMA) loads asynchronous by placing their waits as late as possible.
 
 A ``MemoryEngineBulk`` load with ``asynchronous`` set (the default) only issues the copy once this pass ran. The copy
@@ -57,12 +58,10 @@ from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import nodes
 from dace.sdfg.state import ControlFlowRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.multiple_buffering.lower_multiple_buffering import LoweredLoop, LowerMultipleBuffering
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class InsertAsyncWaits(ppl.Pass):
     """Place the waits of asynchronous ``MemoryEngineBulk`` loads, which makes them asynchronous.
 

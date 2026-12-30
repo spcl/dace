@@ -22,6 +22,7 @@ import numpy as np
 from dace import data as dt
 from dace import dtypes, hooks, symbolic
 from dace.codegen import exceptions as cgx
+from dace.codegen.premises import check_premises, program_premises
 from dace.config import Config
 from dace.sdfg import nodes
 
@@ -277,15 +278,6 @@ class CompiledSDFG:
         # Present exactly when a GPU target emitted its init/exit pair, which is a sharper test than
         # the ``has_gpu_code`` heuristic below.
         self._gpu_last_error = self.get_exported_function("__dace_gpu_last_error", restype=ctypes.c_int)
-        from dace.sdfg.symbol_repo import program_premises  # Avoid import loop
-
-        # What is assumed of the symbols, checked against their values on every call
-        self._premises = program_premises(sdfg)
-        self._check_premises = (
-            lib.get_symbol(f"__dace_check_premises_{sdfg.name}", restype=ctypes.c_int) if self._premises else None
-        )
-        self._initarg_names: tuple[str, ...] = tuple(aname for aname in sdfg.arglist() if aname in sdfg.free_symbols)
-
         # Cache SDFG return values
         self._return_syms: dict[str, Any] = None
         # Contains the shape of the array or the name if the return array is passed as argument.
@@ -323,6 +315,8 @@ class CompiledSDFG:
         # parameter: pgemv's `GM` sorts ahead of `Px`, so `Cblacs_gridinit` received an array extent
         # as the process-grid width and BLACS aborted the whole job.
         self._init_symbols = self._sdfg.used_symbols(all_symbols=False)
+        self._initarg_names: tuple[str, ...] = tuple(name for name in self._sig if name in self._init_symbols)
+        self._premises = program_premises(sdfg) if Config.get_bool("frontend", "check_premises") else []
         self._constants = self._sdfg.constants
         self.argnames = argnames
 
@@ -545,8 +539,7 @@ class CompiledSDFG:
         # Construct arguments in the exported C function order
         callargtuple, initargtuple = self.construct_arguments(*args, **kwargs)
         self._lib.load()
-        if self._check_premises is not None:
-            self.raise_on_broken_premise(initargtuple)
+        check_premises(self._sdfg.name, self._premises, dict(zip(self._initarg_names, initargtuple)))
         self._initialize(initargtuple)
 
         # The main reason for setting `_lastargs` here is, to allow calls to `get_workspace_size()`.
@@ -692,14 +685,11 @@ with open(r"{temp_path}", "wb") as f:
         :note: This is an advanced interface.
         :note: In previous versions this function also called ``convert_return_values()``.
         """
+        check_premises(self._sdfg.name, self._premises, dict(zip(self._initarg_names, initargs)))
         try:
             # Call initializer function if necessary, then SDFG
             if self._initialized is False:
                 self._lib.load()
-            # Checked with the library loaded: a failed call unloads it
-            if self._check_premises is not None:
-                self.raise_on_broken_premise(initargs)
-            if self._initialized is False:
                 self._initialize(initargs)
             elif self.reinit_on_symbol_change and init_argument_values(initargs) != self.init_symbol_values:
                 # The persistent (init-time) allocations were sized by the previous call's symbols.
@@ -722,19 +712,6 @@ with open(r"{temp_path}", "wb") as f:
             self._lib.unload()
             self._initialized = False
             raise
-
-    def raise_on_broken_premise(self, initargs: Sequence[Any]) -> None:
-        """Raises if the symbol values break a premise or a runtime premise of the program."""
-        broken = self._check_premises(*initargs)
-        if broken == 0:
-            return
-        from dace.sdfg.symbol_repo import broken_premise  # Avoid import loop
-
-        values = {
-            name: value.value if isinstance(value, ctypes._SimpleCData) else value
-            for name, value in zip(self._initarg_names, initargs)
-        }
-        raise broken_premise(self._sdfg.name, self._premises[broken - 1], values)
 
     def __del__(self):
         if self._initialized is True:

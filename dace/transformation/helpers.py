@@ -19,6 +19,7 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
 from dace.sdfg.graph import Edge, MultiConnectorEdge, SubgraphView
+from dace.sdfg.premise_repo import move_premises
 from dace.sdfg.scope import ScopeSubgraphView, ScopeTree
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -58,9 +59,6 @@ def staying_descriptor_symbols(sdfg: SDFG, states: list[SDFGState], moved: Colle
             if nested is not sdfg or name not in moved:
                 found.update(str(s) for s in desc.free_symbols)
     return found
-
-
-from dace.sdfg.symbol_repo import move_scopes
 
 
 def map_to_loops(sdfg: SDFG, entry: nodes.MapEntry) -> None:
@@ -397,7 +395,7 @@ def nest_sdfg_subgraph(
         cnode = new_state.add_nested_sdfg(
             nsdfg, read_set, write_set, mapping, bound_inside=outright_counters | outright_assigned
         )
-        move_scopes(sdfg, nsdfg)
+        move_premises(sdfg, nsdfg)
         for s in sorted(strictly_defined_symbols):
             if s in sdfg.symbols:
                 # Assigned symbols keep their declared type inside the nest.
@@ -696,24 +694,13 @@ def nest_state_subgraph(
         v for v in set(state_symbols) | set(symbols_at_top) if v not in sdfg.symbols and v not in sdfg.arrays
     }
     nest_bound = inner_bound | outer_scope_names
-    # Hoisted parent assumptions: one fetch, not a walk per declared symbol.
-    parent_predicates = sdfg.symbol_repo.params.predicates
-    parent_small = sdfg.symbol_repo.small
-    parent_shape_declared = sdfg.symbol_repo.shape_declared
-    # Preserve symbol order and parent assumptions; scope-bound names remain mapped.
+    # Preserve symbol order; scope-bound names remain mapped. The nest derives its facts from the state around it.
     for v in dict.fromkeys([*symbols_at_top, *sdfg.symbols]):
         if v in nsdfg.symbols or v in nest_bound or v not in used_symbols:
             continue
         if v not in sdfg.symbols:
             continue
-        nsdfg.add_symbol(
-            v,
-            sdfg.symbols[v],
-            predicates=parent_predicates.get(v, frozenset()),
-            scale=symbolic.Scale.SMALL if v in parent_small else symbolic.Scale.DEFAULT,
-        )
-        if v in parent_shape_declared:
-            nsdfg.symbol_repo.shape_declared.add(v)
+        nsdfg.add_symbol(v, sdfg.symbols[v])
 
     # Copy transient descriptors into the nest so no descriptor object is shared across SDFGs.
     for name in subgraph_transients:
@@ -823,16 +810,23 @@ def nest_state_subgraph(
             if edge.data.subset is None:
                 edge.data.subset = Range.from_array(nsdfg.arrays[edge.data.data])
 
-    # Keep connector insertion ordered for deterministic nested interface.
+    # Add nested SDFG node to the input state
+    nested_inputs = dict.fromkeys(sorted({*input_names.values(), *input_arrays}))
+    nested_outputs = dict.fromkeys(sorted({*output_names.values(), *output_arrays}))
     nested_sdfg = state.add_nested_sdfg(
         nsdfg,
-        dict.fromkeys([*input_names.values(), *input_arrays]),
-        dict.fromkeys([*output_names.values(), *output_arrays]),
+        nested_inputs,
+        nested_outputs,
         bound_inside=bound_inside,
         # Declare boundary-only scope symbols at their scope-defined type.
-        defined_symbols={**sdfg.symbols, **symbols_at_top},
+        defined_symbols={**sdfg.symbols, **state_symbols, **symbols_at_top},
     )
-    move_scopes(sdfg, nsdfg)
+    required_symbols = OrderedSet(nsdfg.used_symbols(False))
+    for name in nested_inputs.keys() | nested_outputs.keys():
+        required_symbols.update(str(symbol) for symbol in nsdfg.arrays[name].free_symbols)
+    nested_sdfg.symbol_mapping = {
+        name: value for name, value in nested_sdfg.symbol_mapping.items() if name in required_symbols
+    }
 
     # Keep the claiming boundary edge per nested connector so later folds can widen and strip scope plumbing.
     reconnected_in: dict[str, MultiConnectorEdge] = {}
@@ -1850,9 +1844,7 @@ def small_dimension_params(state: SDFGState, map_entry: nodes.MapEntry, small: A
             if read[param] in (begin - read[param]).free_symbols:
                 continue
             size = symbolic.sympy.sympify(as_expr(size))
-            if (size.is_number and size < SMALL_CONSTANT_EXTENT) or symbolic.scale_of(
-                size, small
-            ) is symbolic.Scale.SMALL:
+            if (size.is_number and size < SMALL_CONSTANT_EXTENT) or symbolic.is_small_sum(size, small):
                 found.setdefault(param, set()).update(str(free) for free in size.free_symbols)
     return found
 
@@ -2135,7 +2127,7 @@ def make_map_internal_write_external(
         return
 
     # Compute the union of the destination subsets of the edges that write to `access.`
-    facts = SymbolResolver().facts_at(state, access)
+    facts = state.facts_at(access)
     in_union = None
     map_dependency = False
     for e in state.in_edges(access):

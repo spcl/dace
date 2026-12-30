@@ -878,6 +878,7 @@ def column_stage_in_a_nested_sdfg(read: str) -> dace.SDFG:
     body = dace.SDFG("column_body")
     body.add_symbol("kk", dace.int64)
     body.add_symbol("ii", dace.int64)
+    body.add_symbol("K", dace.int64)
     for name in "XY":
         body.add_array(name, ["K", N], dace.float64, storage=dace.StorageType.GPU_Global)
     inner = body.add_state("body", is_start_block=True)

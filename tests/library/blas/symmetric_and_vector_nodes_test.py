@@ -307,6 +307,7 @@ def test_vendor_call_prints_a_symbolic_extent_as_cpp(implementation):
     n = dace.symbol("N")
     sdfg = dace.SDFG(f"scal_symbolic_{implementation}")
     storage = dace.StorageType.GPU_Global if implementation in GPU_IMPLEMENTATIONS else dace.StorageType.Default
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("x", [n**2], dace.float64, storage)
     sdfg.add_array("res", [n**2], dace.float64, storage)
     state = sdfg.add_state()

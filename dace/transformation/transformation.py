@@ -26,7 +26,6 @@ import importlib
 import inspect
 import pydoc
 import warnings
-from collections.abc import Callable
 from typing import Any, Generic, TypeVar
 
 from dace import data as dt
@@ -41,6 +40,7 @@ from dace.sdfg import state as st
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
+from dace.sdfg.symbol_scopes import take_types_of_parent
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import share_out_past_leading_small_axes
 
@@ -48,7 +48,19 @@ PassT = TypeVar("PassT", bound=ppl.Pass)
 
 
 def explicit_cf_compatible(cls: PassT) -> PassT:
-    cls.__explicit_cf_compatible__ = True
+    """
+    Deprecated no-op class decorator. Control flow regions are always used since DaCe 2.0, so every pass and
+    transformation must support them, and this marker is no longer needed.
+
+    :param cls: The pass or transformation class.
+    :return: The class, unchanged.
+    """
+    warnings.warn(
+        "`dace.transformation.explicit_cf_compatible` is deprecated and has no effect: every pass and transformation "
+        "must support control flow regions. Remove the decorator from " + cls.__name__ + ".",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     return cls
 
 
@@ -588,7 +600,6 @@ class PatternTransformation(TransformationBase):
 
 
 @make_properties
-@explicit_cf_compatible
 class SingleStateTransformation(PatternTransformation, abc.ABC):
     """
     Base class for pattern-matching transformations that find matches within a single SDFG state.
@@ -919,6 +930,7 @@ class ExpandTransformation(PatternTransformation):
     def apply(self, state, sdfg, *args, **kwargs):
         node = state.node(self.subgraph[type(self)._match_node])
         before, after = list(state.predecessors(node)), list(state.successors(node))
+        existing = set(state.nodes())
         if isinstance(node, nd.LibraryNode):
             if node.expansions_overwrite_outputs:
                 fold_outputs_through_scratch(state, sdfg, node, type(self))
@@ -936,12 +948,16 @@ class ExpandTransformation(PatternTransformation):
         # at the dtypes they have at the node, scope symbols included.
         token = delegated_expansion.set(None)
         try:
-            with symbolic.serialization_symbol_dtypes(state.symbols_defined_at(node), inherit=True):
+            with warnings.catch_warnings():
+                # The symbols of the expansion take the types of the parent below, not the default type
+                warnings.filterwarnings("ignore", message='Symbol ".*" of data descriptor')
                 expansion = type(self).expansion(node, state, sdfg, *args, **kwargs)
             builder = delegated_expansion.get() or type(self)
         finally:
             delegated_expansion.reset(token)
         if isinstance(expansion, SDFG):
+            types = state.symbols_defined_at(node)
+            take_types_of_parent(expansion, types)
             # Connector names only: a type inferred for the library node (a scalar for a one-element
             # memlet) no longer holds once the connector stands for the whole container it is connected to
             # The node's symbolic properties (a BLAS alpha) may reach the expansion only through C++ code, which
@@ -953,6 +969,7 @@ class ExpandTransformation(PatternTransformation):
                 symbol_mapping={s: s for s in sorted(node.free_symbols)},
                 name=node.name,
                 debuginfo=node.debuginfo,
+                defined_symbols=types,
             )
         elif isinstance(expansion, nd.CodeNode):
             expansion.debuginfo = node.debuginfo
@@ -985,7 +1002,7 @@ class ExpandTransformation(PatternTransformation):
         sdutil.change_edge_src(state, node, expansion)
         state.remove_node(node)
         # Copies of operands and results that were put around the node keep its order
-        sdutil.order_inserted_nodes(state, expansion, before, after)
+        sdutil.order_inserted_nodes(state, expansion, before, after, existing)
 
         # Fix nested schedules and aliasing
         if isinstance(expansion, nd.NestedSDFG):
@@ -1422,69 +1439,3 @@ class SubgraphTransformation(TransformationBase):
         context["transformation"] = ret
         serialize.set_properties_from_json(ret, json_obj, context=context, ignore_properties={"transformation", "type"})
         return ret
-
-
-def _make_function_blocksafe(cls: ppl.Pass, function_name: str, get_sdfg_arg: Callable[[Any], SDFG | None]):
-    if hasattr(cls, function_name):
-        vanilla_method = getattr(cls, function_name)
-
-        def blocksafe_wrapper(tgt, *args, **kwargs):
-            if isinstance(tgt, SDFG):
-                sdfg = tgt
-            elif kwargs and "sdfg" in kwargs:
-                sdfg = kwargs["sdfg"]
-            else:
-                sdfg = get_sdfg_arg(tgt, *args)
-            if sdfg and isinstance(sdfg, SDFG):
-                root_sdfg: SDFG = sdfg.cfg_list[0]
-                if not root_sdfg.using_explicit_control_flow:
-                    return vanilla_method(tgt, *args, **kwargs)
-                else:
-                    warnings.warn(
-                        "Skipping "
-                        + function_name
-                        + " from "
-                        + cls.__name__
-                        + " due to incompatibility with experimental control flow blocks"
-                    )
-
-        setattr(cls, function_name, blocksafe_wrapper)
-
-
-def _subgraph_transformation_extract_sdfg_arg(*args) -> SDFG:
-    subgraph = args[1]
-    if isinstance(subgraph, SDFG):
-        return subgraph
-    elif isinstance(subgraph, SDFGState):
-        return subgraph.sdfg
-    elif isinstance(subgraph, gr.SubgraphView):
-        if isinstance(subgraph.graph, SDFGState):
-            return subgraph.graph.sdfg
-        elif isinstance(subgraph.graph, SDFG):
-            return subgraph.graph
-        raise TypeError(f'Unrecognized graph type "{type(subgraph.graph).__name__}"')
-    raise TypeError(f'Unrecognized graph type "{type(subgraph).__name__}"')
-
-
-def single_level_sdfg_only(cls: PassT) -> PassT:
-
-    for function_name in ["apply_pass", "apply_to"]:
-        _make_function_blocksafe(cls, function_name, lambda *args: args[1])
-
-    if issubclass(cls, SubgraphTransformation):
-        _make_function_blocksafe(cls, "apply", lambda *args: args[1])
-        _make_function_blocksafe(cls, "can_be_applied", lambda *args: args[1])
-        _make_function_blocksafe(cls, "setup_match", _subgraph_transformation_extract_sdfg_arg)
-    elif issubclass(cls, ppl.StatePass):
-        _make_function_blocksafe(cls, "apply", lambda *args: args[1].sdfg)
-    elif issubclass(cls, ppl.ScopePass):
-        _make_function_blocksafe(cls, "apply", lambda *args: args[2].sdfg)
-    else:
-        _make_function_blocksafe(cls, "apply", lambda *args: args[2])
-        _make_function_blocksafe(cls, "can_be_applied", lambda *args: args[3])
-        _make_function_blocksafe(cls, "setup_match", lambda *args: args[1])
-
-    if issubclass(cls, PatternTransformation):
-        _make_function_blocksafe(cls, "apply_pattern", lambda *args: args[0]._sdfg)
-
-    return cls

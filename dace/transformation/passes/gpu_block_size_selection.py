@@ -46,7 +46,7 @@ import math
 from typing import Any
 
 from dace import SDFG, dtypes, symbolic
-from dace.codegen.common import cuda_emits_tree_reductions, gpu_cache_line_bytes, gpu_warp_size
+from dace.codegen.common import cuda_emits_tree_reductions, gpu_warp_size
 from dace.config import Config
 from dace.libraries.standard.block_reduce import has_literal_capacity
 from dace.libraries.standard.nodes.reduce import Reduce
@@ -54,13 +54,21 @@ from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis.block_private_scatter import indirect_write
 from dace.transformation.passes.minimize_access_strides import access_begins
 
 #: Schedules whose maps derive the block size themselves; a device map wrapping
 #: one of these must not also carry a preset ``gpu_block_size``.
 THREADBLOCK_SCHEDULES = (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
+
+#: Bytes of a first-level cache line of a CUDA GPU.
+CUDA_CACHE_LINE_BYTES = 128
+
+
+class PickedBlock(list):
+    """A ``gpu_block_size`` that DaCe chose, which a later stage may adapt to its kernel. A block the caller assigns
+    is a plain list, which stays."""
+
 
 #: Threads per block by domain rank: a line of 256, a square of 256, a cube of 512.
 BLOCK_THREADS_BY_RANK = {1: 256, 2: 256, 3: 512}
@@ -194,7 +202,7 @@ def widened_block(gpu_map: nodes.Map, width: int, word_bytes: int) -> list[int]:
     constants = [constant_extent(extent) for extent in gpu_map.range.size()[::-1][:3]]
     rank = len(constants)
     caps = [next_power_of_two(c) if c is not None else threads for c in constants]
-    if block[0] * word_bytes >= gpu_cache_line_bytes() * width:
+    if block[0] * word_bytes >= CUDA_CACHE_LINE_BYTES * width:
         block[0] //= width
     block[0] = min(block[0], caps[0])
     if rank == 3:
@@ -336,7 +344,6 @@ def scope_contains_threadblock_map(state: SDFGState, map_entry: nodes.MapEntry) 
     return False
 
 
-@transformation.explicit_cf_compatible
 class SelectGPUDeviceBlockSize(ppl.Pass):
     """Assign a domain-matched ``gpu_block_size`` to every eligible ``GPU_Device`` map.
 
@@ -379,7 +386,7 @@ class SelectGPUDeviceBlockSize(ppl.Pass):
                     block_size += [1] * (3 - len(block_size))
                 else:
                     block_size = pick_gpu_block_size(gpu_map, counts)
-            gpu_map.gpu_block_size = block_size
+            gpu_map.gpu_block_size = PickedBlock(block_size)
             assigned[gpu_map.label] = block_size
         return assigned or None
 

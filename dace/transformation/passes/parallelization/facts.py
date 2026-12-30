@@ -91,7 +91,7 @@ class SolverFacts:
     @property
     def key(self) -> tuple[Any, ...]:
         """What the axioms are a function of, for a verdict cache: the loop and the facts at it."""
-        return (self.loop, self.symbols.key())
+        return (self.loop, self.symbols)
 
     def written_data(self) -> set[str]:
         if self.written is None:

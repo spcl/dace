@@ -1095,19 +1095,9 @@ SCAN_OPERATIONS: dict[str, tuple[str, str, str]] = {
 }
 
 
-def blocked_scan_body(
-    kind: str,
-    operation: str,
-    ctype: str,
-    c_dialect: bool,
-    element: str = "f[{i}]",
-    store: str = "o[{i}] = acc;",
-    element_bytes: str | None = None,
-) -> list[str]:
+def blocked_scan_body(kind: str, operation: str, ctype: str, c_dialect: bool) -> list[str]:
     """The body of one prefix scan over ``o[lo:hi]``: the tiled two-pass OpenMP scan of
-    ``dace::scan::detail::blocked_scan``. ``ctype`` is the accumulator type; ``element`` and
-    ``store`` are the scanned value and store at ``{i}``; ``element_bytes`` sizes what one
-    position reads from memory.
+    ``dace::scan::detail::blocked_scan``. ``ctype`` is the accumulator type.
     """
     clause, cpp_step, c_step = SCAN_OPERATIONS[operation]
     step = c_step if c_dialect else cpp_step
@@ -1118,8 +1108,8 @@ def blocked_scan_body(
     directive = "inclusive" if kind == "incl" else "exclusive"
 
     def rescan(indent: str, first: str, last: str) -> list[str]:
-        update = indent + "    acc = %s;" % fold("acc", element.format(i="i"))
-        written = indent + "    " + store.format(i="i")
+        update = indent + "    acc = %s;" % fold("acc", "f[i]")
+        written = indent + "    o[i] = acc;"
         phases = (update, written) if kind == "incl" else (written, update)
         return [
             "#if defined(__x86_64__) || defined(_M_X64)",
@@ -1137,14 +1127,12 @@ def blocked_scan_body(
             "#endif",
         ]
 
-    first = element.format(i="b")
-    cast = "(%s)%s" % (ctype, first) if c_dialect else "static_cast<%s>(%s)" % (ctype, first)
+    cast = "(%s)f[b]" % ctype if c_dialect else "static_cast<%s>(f[b])" % ctype
     alloc = (
         "(%s *)malloc(sizeof(%s) * (size_t)(2 * team))" % (ctype, ctype) if c_dialect else "new %s[2 * team]" % ctype
     )
     flags = "(char *)malloc((size_t)(2 * team))" if c_dialect else "new char[2 * team]"
     release = "free(totals); free(filled);" if c_dialect else "delete[] totals; delete[] filled;"
-    per_element = element_bytes if element_bytes is not None else "sizeof(%s)" % ctype
     return [
         "    long team = 1;",
         "#ifdef _OPENMP",
@@ -1159,8 +1147,8 @@ def blocked_scan_body(
         "#ifdef _OPENMP",
         "    %s *totals = %s;" % (ctype, alloc),
         "    char *filled = %s;" % flags,
-        "    const long span = (long)((1L << 19) / (%s)) > 0 ? (long)((1L << 19) / (%s)) : 1;"
-        % (per_element, per_element),
+        "    const long span = (long)((1L << 19) / (sizeof(%s))) > 0 ? (long)((1L << 19) / (sizeof(%s))) : 1;"
+        % (ctype, ctype),
         "    #pragma omp parallel num_threads(team)",
         "    {",
         "        const long size = (long)omp_get_num_threads();",
@@ -1178,7 +1166,7 @@ def blocked_scan_body(
         "            if (b < e) {",
         "                %s total = %s;" % (ctype, cast),
         "                #pragma omp simd reduction(%s:total)" % clause,
-        "                for (long i = b + 1; i < e; ++i) total = %s;" % fold("total", element.format(i="i")),
+        "                for (long i = b + 1; i < e; ++i) total = %s;" % fold("total", "f[i]"),
         "                totals[bank * size + me] = total;",
         "            }",
         "            #pragma omp barrier",
@@ -1231,19 +1219,23 @@ REDUCE_OPERATIONS: dict[str, tuple[str, str, str]] = {
     "bitwise_xor": ("^", "{a} ^ {x}", "{a} ^ {x}"),
     "logical_and": ("&&", "{a} && {x}", "{a} && {x}"),
     "logical_or": ("||", "{a} || {x}", "{a} || {x}"),
-    # Sequential entries only: a fold that keeps a NaN has no reduction identifier
-    "min_or_nan": ("", *["({x} != {x} || ({T}){x} < {a}) ? ({T}){x} : {a}"] * 2),
-    "max_or_nan": ("", *["({x} != {x} || {a} < ({T}){x}) ? ({T}){x} : {a}"] * 2),
+    # Each entry declares these identifiers itself (:data:`NAN_PROPAGATING_COMBINERS`)
+    "min_or_nan": ("cpf_min_or_nan", *["({x} != {x} || ({T}){x} < {a}) ? ({T}){x} : {a}"] * 2),
+    "max_or_nan": ("cpf_max_or_nan", *["({x} != {x} || {a} < ({T}){x}) ? ({T}){x} : {a}"] * 2),
 }
 
-#: Each ``dace::reduce`` entry, an operation and whether it runs on a team. One without a reduction identifier does not.
+#: Each ``dace::reduce`` entry, an operation and whether it runs on a team.
 REDUCE_ENTRIES: tuple[tuple[str, bool], ...] = tuple(
-    (operation, parallel)
-    for parallel in (True, False)
-    for operation, (clause, *_) in REDUCE_OPERATIONS.items()
-    if clause or not parallel
+    (operation, parallel) for parallel in (True, False) for operation in REDUCE_OPERATIONS
 )
 
+
+#: How the partials ``omp_out`` and ``omp_in`` of a fold that keeps a NaN combine. Folding a value in twice changes
+#: nothing, so every partial starts from the seed.
+NAN_PROPAGATING_COMBINERS: dict[str, str] = {
+    "min_or_nan": "(omp_in != omp_in || omp_in < omp_out) ? omp_in : omp_out",
+    "max_or_nan": "(omp_in != omp_in || omp_out < omp_in) ? omp_in : omp_out",
+}
 
 #: Complex sum/product reduction combiner: identifier, operator and identity.
 COMPLEX_REDUCE_COMBINERS: dict[str, tuple[str, str, int]] = {
@@ -1267,6 +1259,11 @@ def reduce_body(
         declare = [
             "    #pragma omp declare reduction(%s : %s : omp_out %s omp_in) initializer(omp_priv = %s)"
             % (clause, ctype, combine, complex_initial.format(identity=identity))
+        ]
+    if parallel and operation in NAN_PROPAGATING_COMBINERS:
+        declare = [
+            "    #pragma omp declare reduction(%s : %s : omp_out = %s) initializer(omp_priv = omp_orig)"
+            % (clause, ctype, NAN_PROPAGATING_COMBINERS[operation])
         ]
     modifier = "parallel for simd" if parallel and simd else "parallel for" if parallel else "simd" if simd else ""
     pragma = ["    #pragma omp %s reduction(%s:acc)" % (modifier, clause)] if modifier and clause else []

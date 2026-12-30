@@ -20,7 +20,7 @@ import numpy as np
 import sympy
 
 from dace import symbolic
-from dace.symbolic_facts import DistinctGroup, FactKind, Predicate, Premise, Relation, RelationKind, Scale
+from dace.symbolic_facts import DistinctGroup, FactKind, Predicate, Premise, Relation, RelationKind
 
 if TYPE_CHECKING:
     from dace.sdfg import SDFG
@@ -41,7 +41,7 @@ class PremiseKind(enum.Enum):
     called with them: ``PremiseKind.BOUNDED(low=0, high='N - 1')``. Bounds, widths and divisors are numbers, symbolic
     expressions or their text; an argument that names a container is its name."""
 
-    #: ``1 <= s < below``, and ``s`` is much smaller than every symbol that is not small.
+    #: ``1 <= s < below``. An axis of at most 64 iterations is too short to share out.
     SMALL = "small"
     #: The symbol, or every entry, is ``> 0``.
     POSITIVE = "positive"
@@ -243,7 +243,7 @@ def distinct(values: np.ndarray) -> bool:
 
 def sign_of_symbol(predicate: Predicate) -> Callable[["SDFG", str, Args], None]:
     def record(sdfg: "SDFG", name: str, args: Args) -> None:
-        held = sdfg.symbol_repo.params.predicates.get(name, frozenset())
+        held = sdfg.symbol_repo.predicates.get(name, frozenset())
         # A positive symbol is nonnegative
         if predicate is Predicate.NONNEGATIVE and Predicate.POSITIVE in held:
             return
@@ -254,7 +254,11 @@ def sign_of_symbol(predicate: Predicate) -> Callable[["SDFG", str, Args], None]:
 
 def small_symbol(sdfg: "SDFG", name: str, args: Args) -> None:
     sdfg.add_symbol_relation(Relation(RelationKind.LT, symbolic.symbol(name), expression(args["below"])))
-    sdfg.set_symbol_scale(name, Scale.SMALL)
+
+
+def much_smaller_symbol(sdfg: "SDFG", name: str, args: Args) -> None:
+    sdfg.add_symbol_relation(Relation(RelationKind.LT, symbolic.symbol(name), sympy.Integer(SMALL_BOUND)))
+    sdfg.add_symbol_relation(Relation(RelationKind.LE, sympy.Integer(SMALL_BOUND), expression(args["bound"])))
 
 
 def bounded_symbol(sdfg: "SDFG", name: str, args: Args) -> None:
@@ -533,7 +537,7 @@ SPECS: dict[PremiseKind, KindSpec] = {
         "`{0}` is much smaller than {bound}",
         lambda subject, args, inputs: int(inputs[subject]) < SMALL_BOUND <= number(args["bound"], inputs),
         params={"bound": REQUIRED},
-        symbol=related_symbol(RelationKind.MUCH_LT, "bound"),
+        symbol=much_smaller_symbol,
     ),
     PremiseKind.EQUAL_TO: KindSpec(
         "EqualTo",

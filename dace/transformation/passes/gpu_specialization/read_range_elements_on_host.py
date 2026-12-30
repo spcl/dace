@@ -8,7 +8,7 @@ from dace import SDFG, Memlet, data, dtypes, properties
 from dace.sdfg import SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.transformation import gpu_helpers, transformation
+from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.scalar_promotion import rename_same_named_range_inputs
 
@@ -22,7 +22,6 @@ def is_passed_by_value(desc: data.Data) -> bool:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ReadRangeElementsOnHost(ppl.Pass):
     """Copy each array element that a range connector of a GPU kernel reads into a host scalar ahead of the kernel.
 

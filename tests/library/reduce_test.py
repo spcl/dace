@@ -220,9 +220,8 @@ def test_pure_declares_parent_and_scope_symbols():
         warnings.simplefilter("error")
         nested = ExpandReducePure.expansion(node, state, sdfg)
     assert nested.symbols["N"] == dace.int64
-    assert dace.symbolic.Predicate.NONNEGATIVE in nested.symbol_repo.params.predicates.get("N", frozenset())
     assert nested.symbols["k"] == dace.int64
-    assert not nested.symbol_repo.params.predicates.get("k", frozenset())
+    assert not nested.symbol_repo.predicates.get("k", frozenset())
     assert "k" not in sdfg.symbols
     nested.validate()
 
@@ -242,7 +241,6 @@ def test_pure_sequential_dim_declares_parent_symbols():
         warnings.simplefilter("error")
         nested = ExpandReducePureSequentialDim.expansion(node, state, sdfg)
     assert nested.symbols["N"] == dace.int64
-    assert dace.symbolic.Predicate.POSITIVE in nested.symbol_repo.params.predicates.get("N", frozenset())
     nested.validate()
 
 

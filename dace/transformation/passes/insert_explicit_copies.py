@@ -18,7 +18,6 @@ from dace.sdfg import utils as sdutils
 from dace.sdfg.sdfg import memoize_facts
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 def copy_instrumentation(state: SDFGState) -> dtypes.InstrumentationType:
@@ -216,7 +215,6 @@ def order_against_competing_accesses(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class InsertExplicitCopies(ppl.Pass):
     """Replaces implicit copy patterns with ``CopyLibraryNode`` instances: direct
     ``AccessNode -> AccessNode`` edges (View endpoints included), and stage-in/stage-out through

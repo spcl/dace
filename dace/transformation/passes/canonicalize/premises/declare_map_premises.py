@@ -12,12 +12,10 @@ from dace.sdfg import nodes
 from dace.sdfg.sdfg import interstate_bound_names
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import array_facts
 from dace.transformation.passes.analysis.infer_premises import range_runs, running_scope
 
 
-@transformation.explicit_cf_compatible
 class DeclareMapPremises(ppl.Pass):
     """Record that ``idx`` is injective over the range of a map that stores ``X[idx[i]] = v``: a parallel map declares
     its iterations independent, and equal indices would store one element twice. The loop the map lowers to is proven

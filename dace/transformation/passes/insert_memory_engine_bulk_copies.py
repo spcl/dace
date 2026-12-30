@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pass replacing ``Default`` and ``Auto`` implementations of ``CopyLibraryNodes`` with ``MemoryEngineBulk`` where possible."""
 
 from typing import TYPE_CHECKING, Any
@@ -9,7 +10,6 @@ from dace.libraries.standard.nodes.copy.common import memory_engine_bulk_reason
 from dace.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow import InLocalStorage, OutLocalStorage
 from dace.transformation.passes import PatternMatchAndApplyRepeated
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import InferDefaultSchedulesAndStorages
@@ -17,7 +17,6 @@ from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopi
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class InsertMemoryEngineBulkCopies(ppl.Pass):
     """Changes the implementation of ``CopyLibraryNode`` to ``MemoryEngineBulk`` if the input/output storage types allow.
 

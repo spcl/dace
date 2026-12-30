@@ -8,10 +8,10 @@ import numpy as np
 
 import dace
 from dace import symbolic
+from dace.codegen.premises import program_premises
 from dace.libraries.tileops.alignment import linear_base_offset
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock
-from dace.sdfg.symbol_repo import program_premises
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
 from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
@@ -63,7 +63,7 @@ def test_an_undeclared_symbol_is_neither_assumed_nor_checked_and_its_sign_is_ver
     sdfg = shifted_recurrence.to_sdfg(simplify=True)
     sdfg.name = "contract_undeclared_shift"
     canonicalize(nonnegative(sdfg, ["N"]), validate=True)
-    predicates = sdfg.symbol_repo.params.predicates
+    predicates = sdfg.symbol_repo.predicates
     assert symbolic.Predicate.NONNEGATIVE not in predicates.get("K", frozenset())
     assert symbolic.Predicate.NONNEGATIVE in predicates.get("N", frozenset())
     assert not [r for r in program_premises(sdfg) if "K" in symbolic.relation_names(r)]
@@ -122,7 +122,7 @@ def test_nothing_declared_assumes_and_checks_nothing():
     sdfg = shifted_recurrence.to_sdfg(simplify=True)
     sdfg.name = "contract_none_declared"
     canonicalize(sdfg, stages=[])
-    assert not sdfg.symbol_repo.params.predicates.get("N", frozenset())
+    assert not sdfg.symbol_repo.predicates.get("N", frozenset())
     assert program_premises(sdfg) == []
 
 

@@ -762,7 +762,7 @@ def symbol_vs_scope_siblings(binder_first: bool) -> dace.SDFG:
 @pytest.mark.parametrize("binder_first", [True, False])
 def test_merge_siblings_renames_a_symbol_the_other_sibling_binds(binder_first):
     """One sibling opens a scope on ``i`` and takes the outer value as ``i_lane``; the other takes it as the symbol
-    ``i``. Copying that symbol into the first, which binds ``i`` with a map, raised ``NameCollisionError`` (and a merged
+    ``i``. Copying that symbol into the first, which binds ``i`` with a map, raised ``FileExistsError`` (and a merged
     body that both declares and binds ``i`` is invalid). The symbol must move onto a fresh name or onto ``i_lane``."""
     sdfg = symbol_vs_scope_siblings(binder_first)
     sdfg.validate()

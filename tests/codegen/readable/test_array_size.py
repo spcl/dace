@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the experimental (readable) CPU generator's per-array ``<array>_size``
 helpers.
 
@@ -47,6 +48,8 @@ def heap_pipeline_1d(name: str, shape, rng: str) -> dace.SDFG:
     :return: The validated SDFG.
     """
     sdfg = dace.SDFG(name)
+    for size in sorted(str(s) for s in dace.symbolic.pystr_to_symbolic(shape).free_symbols):
+        sdfg.add_symbol(size, dace.int32)
     sdfg.add_array("A", [shape], dace.float64)
     sdfg.add_array("B", [shape], dace.float64)
     sdfg.add_transient("T", [shape], dace.float64, storage=StorageType.CPU_Heap)
@@ -100,6 +103,7 @@ def nested_same_name_sdfg(name: str) -> dace.SDFG:
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [n], dace.float64)
     sdfg.add_array("B", [n], dace.float64)
+    sdfg.add_symbol("M", dace.int32)
     sdfg.add_transient("T", [n * m], dace.float64, storage=StorageType.CPU_Heap)
     main = sdfg.add_state("main")
     nsdfg = main.add_nested_sdfg(inner, {"a"}, {"b"}, {"N": "N"})

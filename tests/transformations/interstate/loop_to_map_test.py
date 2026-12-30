@@ -13,6 +13,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.interstate import LoopToMap, StateFusion
 from dace.transformation.interstate.loop_lifting import LoopLifting
+from dace.transformation.passes.analysis import loop_analysis
 
 
 def make_sdfg(with_wcr, map_in_guard, reverse_loop, use_variable, assign_after, log_path):
@@ -603,6 +604,7 @@ def test_thread_local_transient_single_state():
     body = sdfg.add_state("body")
     end = sdfg.add_state("end")
 
+    sdfg.add_symbol("i", dace.int32)
     i = dace.symbol("i", dace.int32)
 
     sdfg.add_edge(begin, guard, dace.InterstateEdge(assignments={"i": 0}))
@@ -681,6 +683,7 @@ def test_thread_local_transient_multi_state():
     body1 = sdfg.add_state("body1")
     end = sdfg.add_state("end")
 
+    sdfg.add_symbol("i", dace.int32)
     i = dace.symbol("i", dace.int32)
 
     sdfg.add_edge(begin, guard, dace.InterstateEdge(assignments={"i": 0}))
@@ -1268,26 +1271,6 @@ def test_transposed_read_and_write_alias_only_in_one_iteration():
     assert np.allclose(aa, ref)
 
 
-def test_symbolic_step_of_unknown_sign_stays_a_loop():
-    """LoopToMap applies only when the facts prove the sign of the step."""
-    N = dace.symbol("N")
-    S = dace.symbol("S")
-    P = dace.symbol("P", positive=True)
-
-    @dace.program
-    def unknown_step(A: dace.float64[N]):
-        for i in range(0, N, S):
-            A[i] = A[i] + 1
-
-    @dace.program
-    def positive_step(A: dace.float64[N]):
-        for i in range(0, N, P):
-            A[i] = A[i] + 1
-
-    assert unknown_step.to_sdfg(simplify=True).apply_transformations(LoopToMap) == 0
-    assert positive_step.to_sdfg(simplify=True).apply_transformations(LoopToMap) == 1
-
-
 def test_a_symbol_assigned_later_stays_out_of_the_mapping():
     """The nested SDFG a lift makes maps only the symbols it reads: a mapping entry is a read, and ``later`` is
     assigned only after the loop, so mapping it would make it a free symbol of the whole SDFG."""
@@ -1657,6 +1640,25 @@ def test_ranges_written_by_two_iterations_stay_a_loop(program, applications):
     assert np.array_equal(A, expected)
 
 
+@dace.program
+def read_then_overwrite_rows(A: dace.float64[100, 10], B: dace.float64[10, 10]):
+    for i in range(5):
+        for j in range(10):
+            B[i, j] = A[i + 15, 2]
+        for j in range(10, 26):
+            A[i + j, i] = 1
+
+
+def test_a_write_in_a_sibling_loop_is_not_judged_by_the_facts_of_the_read():
+    """``i = 2`` writes ``A[15, 2]`` at ``j = 13``, which ``i = 0`` reads: the facts at the read bound ``j`` by 9."""
+    sdfg = read_then_overwrite_rows.to_sdfg(simplify=True)
+    transformation = LoopToMap()
+    transformation.loop = next(
+        r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion) and r.loop_variable == "i"
+    )
+    assert not transformation.can_be_applied(transformation.loop.parent_graph, 0, sdfg, False)
+
+
 def test_descending_strided_loop_visits_the_same_elements():
     @dace.program
     def descending(A: dace.float64[11]):
@@ -1670,7 +1672,91 @@ def test_descending_strided_loop_visits_the_same_elements():
     assert list(np.flatnonzero(A)) == [2, 6, 10]
 
 
+def test_single_iteration_loop_whose_iterator_is_read_later_is_refused():
+    """Reproducer: the map dropped the iterator that the exit edge reads."""
+    sdfg = dace.SDFG("single_iteration_read_later")
+    sdfg.add_array("A", [4], dace.int64)
+    loop = LoopRegion("loop", "i < 1", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state(is_start_block=True)
+    body.add_edge(body.add_tasklet("fill", {}, {"o"}, "o = 7"), "o", body.add_access("A"), None, dace.Memlet("A[i]"))
+    sdfg.add_edge(loop, sdfg.add_state(), dace.InterstateEdge(assignments={"k": "i + 1"}))
+    assert sdfg.apply_transformations(LoopToMap) == 0
+
+
+# Reproducer (never remove): a folded division or a loop away from its bound counted as one iteration (#2673)
+@pytest.mark.parametrize("start, condition", [("0", "i <= N - 2 * (N / 2)"), ("5", "i >= 0")])
+def test_a_loop_that_may_run_twice_is_no_single_iteration(start, condition):
+    sdfg = dace.SDFG("may_run_twice")
+    sdfg.add_symbol("N", dace.int64)
+    loop = LoopRegion("loop", condition, "i", f"i = {start}", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    loop.add_state(is_start_block=True)
+    assert not loop_analysis.loop_provably_at_most_one_iteration(loop, sdfg.facts_at())
+
+
+# Reproducer (never remove): LoopToMap judged a nested loop without the ranges of the loops around it (#2673)
+def test_the_range_of_an_outer_loop_proves_a_single_inner_iteration():
+    sdfg = dace.SDFG("outer_range_proves_single_iteration")
+    sdfg.add_array("A", [4], dace.float64)
+    outer = LoopRegion("outer", "j < 1", "j", "j = 0", "j = j + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    inner = LoopRegion("inner", "i <= j", "i", "i = 0", "i = i + 1")
+    outer.add_node(inner, is_start_block=True)
+    body = inner.add_state(is_start_block=True)
+    tasklet = body.add_tasklet("carry", {"x"}, {"y"}, "y = x + 1")
+    body.add_edge(body.add_read("A"), None, tasklet, "x", dace.Memlet("A[0]"))
+    body.add_edge(tasklet, "y", body.add_write("A"), None, dace.Memlet("A[0]"))
+    assert LoopToMap.can_be_applied_to(sdfg, loop=inner)
+
+
+# Reproducer (never remove): LoopToMap declared a symbol twice that the body reads and then assigns (#2673)
+def test_a_symbol_read_and_assigned_in_one_iteration_is_declared_once():
+    sdfg = dace.SDFG("read_then_assigned_symbol")
+    sdfg.add_symbol("j", dace.int32)
+    sdfg.add_symbol("start", dace.int64)
+    sdfg.add_array("A", [2], dace.int64)
+    loop = LoopRegion("loop", "i < 1", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(sdfg.add_state(is_start_block=True), loop, dace.InterstateEdge(assignments={"j": "start"}))
+    first, second = loop.add_state(is_start_block=True), loop.add_state()
+    loop.add_edge(first, second, dace.InterstateEdge(assignments={"j": "j + 1"}))
+    for index, state in enumerate((first, second)):
+        tasklet = state.add_tasklet("store", {}, {"o"}, "o = j")
+        state.add_edge(tasklet, "o", state.add_write("A"), None, dace.Memlet(f"A[{index}]"))
+    assert sdfg.apply_transformations(LoopToMap) == 1
+    sdfg.validate()
+    A = np.zeros(2, dtype=np.int64)
+    sdfg(A=A, start=7)
+    assert list(A) == [7, 8]
+
+
+def test_symbolic_step_of_unknown_sign_stays_a_loop():
+    """LoopToMap applies only when the facts prove the sign of the step."""
+    N = dace.symbol("N")
+    S = dace.symbol("S")
+    P = dace.symbol("P", positive=True)
+
+    @dace.program
+    def unknown_step(A: dace.float64[N]):
+        for i in range(0, N, S):
+            A[i] = A[i] + 1
+
+    @dace.program
+    def positive_step(A: dace.float64[N]):
+        for i in range(0, N, P):
+            A[i] = A[i] + 1
+
+    assert unknown_step.to_sdfg(simplify=True).apply_transformations(LoopToMap) == 0
+    assert positive_step.to_sdfg(simplify=True).apply_transformations(LoopToMap) == 1
+
+
 if __name__ == "__main__":
+    test_a_symbol_read_and_assigned_in_one_iteration_is_declared_once()
+    test_the_range_of_an_outer_loop_proves_a_single_inner_iteration()
+    test_a_loop_that_may_run_twice_is_no_single_iteration("0", "i <= N - 2 * (N / 2)")
+    test_a_loop_that_may_run_twice_is_no_single_iteration("5", "i >= 0")
+    test_single_iteration_loop_whose_iterator_is_read_later_is_refused()
     test_ranges_written_by_two_iterations_stay_a_loop(scale_growing_range, 0)
     test_ranges_written_by_two_iterations_stay_a_loop(scale_sliding_window, 0)
     test_ranges_written_by_two_iterations_stay_a_loop(write_sliding_window, 0)
@@ -1678,6 +1764,7 @@ if __name__ == "__main__":
     test_ranges_written_by_two_iterations_stay_a_loop(write_diagonals, 0)
     test_ranges_written_by_two_iterations_stay_a_loop(write_tiles, 1)
     test_ranges_written_by_two_iterations_stay_a_loop(write_clamped_tiles, 1)
+    test_a_write_in_a_sibling_loop_is_not_judged_by_the_facts_of_the_read()
     test_descending_strided_loop_visits_the_same_elements()
     test_nested_write_offset_by_an_inner_iterator_keeps_the_loop()
     test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
@@ -1727,7 +1814,6 @@ if __name__ == "__main__":
     test_shared_temporary_read_after_loop_stays_sequential()
     test_dynamic_write_slab_separated_by_iteration_var()
     test_refuse_when_body_assigns_loop_range_symbol()
-    test_symbolic_step_of_unknown_sign_stays_a_loop()
     test_a_symbol_the_body_assigns_in_a_branch_keeps_its_declared_type()
 
 
@@ -1769,3 +1855,4 @@ def test_conditional_body_does_not_crash_the_match():
     test_refusal_reason_follows_block_order_not_memory_addresses()
     test_a_read_is_judged_against_the_facts_of_the_loop_not_of_the_read()
     test_a_dependency_token_in_the_body_does_not_block_the_map()
+    test_symbolic_step_of_unknown_sign_stays_a_loop()

@@ -34,7 +34,7 @@ from dace.transformation.interstate.loop_to_map import loop_varying_symbols
 from dace.transformation.interstate.loop_unroll import LoopUnroll, per_iteration_sizes
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.passes import lift_trivial_if
-from dace.transformation.passes.analysis import loop_analysis, scopes
+from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.canonicalize.dependences import copied_side
 from dace.transformation.passes.canonicalize.empty_state_elimination import EmptyStateElimination
 from dace.transformation.passes.canonicalize.normalization.substitute_iterator import replace_subset_expressions
@@ -93,42 +93,6 @@ def _as_symbolic(expr):
     if isinstance(expr, sympy.Basic):
         return expr
     return symbolic.pystr_to_symbolic(str(expr))
-
-
-def _retyped(expr, sdfg, scoped: dict[str, Any] | None = None):
-    """Rebind free symbols in ``expr`` to ``sdfg``'s declared dtypes so same-name symbols cancel in proofs."""
-    if sdfg is None or not isinstance(expr, sympy.Basic):
-        return expr
-    repl = {}
-    for sym in expr.free_symbols:
-        if not isinstance(sym, symbolic.symbol):
-            continue
-        # ``scoped`` first: a loop iterator is typed by its loop, which no symbol table declares.
-        declared = scoped[sym.name] if scoped is not None and sym.name in scoped else sdfg.symbols.get(sym.name)
-        if declared is None or declared == sym.dtype:
-            continue
-        repl[sym] = symbolic.symbol(sym.name, dtype=declared)
-    return expr.subs(repl) if repl else expr
-
-
-def _unified(expr, *context):
-    """Re-spell ``expr``'s free symbols to the widest dtype in ``context`` so comparisons share one symbol identity."""
-    if not isinstance(expr, sympy.Basic):
-        return expr
-    widest: dict[str, Any] = {}
-    for other in context:
-        for sym in as_basic(other).free_symbols if isinstance(other, (sympy.Basic, symbolic.SymExpr)) else ():
-            if not isinstance(sym, symbolic.symbol):
-                continue
-            best = widest.get(sym.name)
-            if best is None or sym.dtype.bytes > best.dtype.bytes:
-                widest[sym.name] = sym
-    repl = {
-        sym: widest[sym.name]
-        for sym in expr.free_symbols
-        if isinstance(sym, symbolic.symbol) and sym.name in widest and widest[sym.name].dtype != sym.dtype
-    }
-    return expr.subs(repl) if repl else expr
 
 
 def _is_zero(expr) -> bool:
@@ -895,7 +859,7 @@ class LoopPeelingPass(ppl.Pass):
     def _probe_segment(self, loop: LoopRegion, init: str | None, condition: str | None) -> bool:
         """Whether ``loop`` as this header's segment maps after split cleanup; single-iteration segments score False."""
         with self._as_segment(loop, init, condition) as clean:
-            if loop_analysis.loop_provably_at_most_one_iteration(loop):
+            if loop_analysis.loop_provably_at_most_one_iteration(loop, loop.sdfg.facts()):
                 return False
             clean()
             return loop_parallelizes(loop)
@@ -1033,7 +997,7 @@ class LoopPeelingPass(ppl.Pass):
             return frozenset(relied | ({m} if C0 + C1 < 0 else set()))
         return None
 
-    def value_bounds(self, loop: LoopRegion, scoped: dict[str, Any]) -> tuple[Any, Any] | None:
+    def value_bounds(self, loop: LoopRegion) -> tuple[Any, Any] | None:
         """``(lowest, highest)`` value of the variable of ``loop``: its start and end, swapped when it counts down;
         ``None`` when a bound or the direction is unknown."""
         start = loop_analysis.get_init_assignment(loop)
@@ -1041,7 +1005,7 @@ class LoopPeelingPass(ppl.Pass):
         stride = loop_analysis.get_loop_stride(loop)
         if start is None or end is None or stride is None:
             return None
-        first, last = (_retyped(_as_symbolic(bound), loop.sdfg, scoped) for bound in (start, end))
+        first, last = _as_symbolic(start), _as_symbolic(end)
         if self._provably_nonneg(stride):
             return first, last
         return (last, first) if self._provably_nonneg(-stride) else None
@@ -1087,9 +1051,7 @@ class LoopPeelingPass(ppl.Pass):
         ``relations`` holds relied-on ``offset < m`` facts; avoiding C's truncated ``%`` keeps negative or
         wrapped arguments floor-correct.
         """
-        operands = self._modulo_operands(
-            _unified(mod, *(b for bounds in ranges.values() if bounds is not None for b in bounds))
-        )
+        operands = self._modulo_operands(mod)
         if operands is None:
             return None
         arg, m = operands
@@ -1137,12 +1099,7 @@ class LoopPeelingPass(ppl.Pass):
         """``{loop_variable: value_bounds}`` for ``loop`` itself."""
         if not loop.loop_variable:
             return {}
-        owner = loop.sdfg
-        scoped = scopes.enclosing_region_symbols(loop, owner.symbols)
-        scoped.update(loop.new_symbols(scoped))
-        return {
-            _retyped(symbolic.pystr_to_symbolic(loop.loop_variable), owner, scoped): self.value_bounds(loop, scoped)
-        }
+        return {symbolic.symbol(loop.loop_variable): self.value_bounds(loop)}
 
     def _affine_body_modulos(self, loop: LoopRegion, ranges: dict[Any, Any] | None = None):
         """Yield ``(mod, arg, m, a, b)`` for body modulos with affine argument ``a*ivar + b``."""

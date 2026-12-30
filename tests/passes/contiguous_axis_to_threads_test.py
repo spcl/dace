@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The unit-stride axis of an imperfect device nest becomes the thread dimension.
 
 Fixtures are the two CloudSC kernel shapes (a bare ``JK { JL }`` nest and one that forwards a
@@ -157,7 +158,7 @@ def small_inner_nest():
     """The bare nest with ``L`` declared ``SMALL``: the offload keeps it out of the grid, so it stays each thread's
     loop rather than becoming the thread axis."""
     sdfg = bare_nest()
-    sdfg.set_symbol_scale("L", dace.symbolic.Scale.SMALL)
+    sdfg.add_premise("L", dace.PremiseKind.SMALL)
     return sdfg
 
 
@@ -207,7 +208,7 @@ def test_a_small_outer_axis_stays_out_of_the_collapsed_grid():
 
     def build():
         sdfg = chain_nest()
-        sdfg.set_symbol_scale("K", dace.symbolic.Scale.SMALL)
+        sdfg.add_premise("K", dace.PremiseKind.SMALL)
         return sdfg
 
     sdfg = offloaded(build)

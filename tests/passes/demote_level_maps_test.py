@@ -112,6 +112,7 @@ def atom_gathers(atom_plane: bool = False) -> dace.SDFG:
     sdfg = dace.SDFG("atom_gathers")
     for name, shape, dtype in (("table", [NAT, M], dace.float64), ("idx", [G], dace.int64), ("w", [G], dace.float64)):
         sdfg.add_array(name, shape, dtype)
+    sdfg.add_symbol("G", dace.int32)
     sdfg.add_array("out", [NAT * G], dace.float64)
     body = dace.SDFG("atom_body")
     for name, shape, dtype in (("table", [NAT, M], dace.float64), ("idx", [G], dace.int64), ("w", [G], dace.float64)):
@@ -189,7 +190,7 @@ def test_an_atom_map_over_small_planes_stays_a_map():
     level; demoted, the particle map would run on one core."""
     sdfg = atom_gathers()
     for sd in sdfg.all_sdfgs_recursive():
-        sd.set_symbol_scale("G", dace.symbolic.Scale.SMALL)
+        sd.add_premise("G", dace.PremiseKind.SMALL)
     assert demote_strided_level_maps(sdfg) == 0
 
 
@@ -222,7 +223,7 @@ def test_an_atom_map_whose_only_level_invariant_plane_is_small_stays_a_map():
     plane is worth moving outside; demoted, the atoms (cp2k's tasks) ran in order, 619 times slower than numba."""
     sdfg = atom_gathers(atom_plane=True)
     for sd in sdfg.all_sdfgs_recursive():
-        sd.set_symbol_scale("G", dace.symbolic.Scale.SMALL)
+        sd.add_premise("G", dace.PremiseKind.SMALL)
     assert demote_strided_level_maps(sdfg) == 0
 
 

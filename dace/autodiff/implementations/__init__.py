@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Backward Pass Implementations for SDFG Elements.
 
@@ -26,6 +27,7 @@ Implementation Categories
    - Depthwise convolution backward pass
 """
 
+import dace.autodiff.implementations.dace_copy_node
 import dace.autodiff.implementations.dace_reduction_nodes
 from dace.autodiff.implementations.dace_nodes import DaceNodeBackwardImplementations
 

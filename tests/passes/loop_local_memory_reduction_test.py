@@ -47,6 +47,7 @@ def check_transformation_option(
     llmr = LoopLocalMemoryReduction()
     llmr.bitmask_indexing = options["bitmask_indexing"]
     llmr.next_power_of_two = options["next_power_of_two"]
+    llmr.assume_positive_symbols = options["assume_positive_symbols"]
     llmr.apply_pass(llmr_sdfg, {})
     apps = llmr.num_applications
 
@@ -82,14 +83,13 @@ def check_transformation_option(
 
 
 # Checks if LoopLocalMemoryReduction applied at least N times and if memory footprint was reduced for all options
-def check_transformation(sdfg: dace.SDFG, N: int):
+def check_transformation(sdfg: dace.SDFG, N: int, aps: bool = False):
     # The untransformed SDFG runs once on one input set; the four option variants are compared against that run
     original_run = run_original(sdfg) if N > 0 else None
     for bitmask in [False, True]:
         for np2 in [False, True]:
-            check_transformation_option(
-                sdfg, N, options={"bitmask_indexing": bitmask, "next_power_of_two": np2}, original_run=original_run
-            )
+            options = {"bitmask_indexing": bitmask, "next_power_of_two": np2, "assume_positive_symbols": aps}
+            check_transformation_option(sdfg, N, options=options, original_run=original_run)
 
 
 def test_simple():
@@ -931,7 +931,7 @@ def test_symbolic_sizes():
 
 
 def test_symbolic_k():
-    """The window ``a[i - N]`` lies behind the write ``a[i]`` only for a positive ``N``."""
+    """The window ``a[i - N]`` lies behind the write ``a[i]`` only for a positive ``N``, declared or assumed."""
     N = dace.symbol("N")
     P = dace.symbol("P", positive=True)
 
@@ -954,6 +954,7 @@ def test_symbolic_k():
             a[i] = c[i] * 2
 
     check_transformation(unknown_sign.to_sdfg(simplify=True), 0)
+    check_transformation(unknown_sign.to_sdfg(simplify=True), 1, aps=True)
     check_transformation(positive.to_sdfg(simplify=True), 1)
 
 
@@ -1245,6 +1246,27 @@ def test_a_loop_in_a_nested_sdfg_shrinks_the_array_of_its_own_sdfg():
     np.testing.assert_array_equal(b[2:], [i + (i - 2 if i > 3 else 0) for i in range(2, 32)])
 
 
+# Reproducer (never remove): assume_positive_symbols undid what the declared sign of a symbol proves (#2673)
+def test_an_assumption_does_not_undo_a_declared_sign():
+    Q = dace.symbol("Q", negative=True)
+
+    @dace.program
+    def negative(b: dace.float64[64], c: dace.float64[64]):
+        a = dace.define_local([64], dace.float64)
+        for j in range(32):
+            a[j] = j
+        for i in range(32, 64):
+            b[i] = a[i + Q] + a[i + Q]
+            a[i] = c[i] * 2
+
+    sdfg = negative.to_sdfg(simplify=True)
+    for assume_positive in (False, True):
+        reduction = LoopLocalMemoryReduction()
+        reduction.assume_positive_symbols = assume_positive
+        reduction.apply_pass(copy.deepcopy(sdfg), {})
+        assert reduction.num_applications == 1
+
+
 if __name__ == "__main__":
     test_simple()
     test_no_offsets()
@@ -1307,3 +1329,4 @@ if __name__ == "__main__":
     test_cloudsc_flux()
     test_cloudsc_evap()
     test_a_loop_in_a_nested_sdfg_shrinks_the_array_of_its_own_sdfg()
+    test_an_assumption_does_not_undo_a_declared_sign()

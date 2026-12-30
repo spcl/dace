@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The code-generation-window pass that lowers every memlet access policy (see
 :mod:`dace.sdfg.memlet_access_policy`) to ordinary SDFG constructs."""
 
@@ -9,12 +10,10 @@ from dace.memlet import Memlet
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.memlet_access_policy import MemletAccessPolicy
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.memlet_access_policies.helpers import leaf_edges
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LowerMemletAccessPolicies(ppl.Pass):
     """Lower every non-default memlet access policy to ordinary SDFG constructs by dispatching to the policy kind's
     :meth:`~dace.sdfg.memlet_access_policy.MemletAccessPolicy.lower`. Meant to run on the code-generation copy of the

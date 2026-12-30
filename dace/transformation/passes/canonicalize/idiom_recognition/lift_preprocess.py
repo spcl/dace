@@ -22,7 +22,6 @@ from dace import SDFG
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SDFGState, is_written
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation as xf
 from dace.transformation.interstate.state_fusion_with_happens_before import StateFusionExtended
 from dace.transformation.passes.canonicalize.eliminate_trivial_tasklets import EliminateTrivialTasklets
 from dace.transformation.passes.canonicalize.idiom_recognition.candidates import index_loops
@@ -30,7 +29,6 @@ from dace.transformation.passes.canonicalize.normalization.normalize_negative_st
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 
 
-@xf.explicit_cf_compatible
 class LiftPreprocess(ppl.Pass):
     """Canonicalize loop bodies for ``LiftScans`` / ``LoopToReduce`` matching."""
 

@@ -22,7 +22,7 @@ from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.memlet_utils import MemletReplacer, unnamed_subset
 from dace.sdfg.propagation import align_memlet
-from dace.sdfg.sdfg import SDFG, InterstateEdge, scope_bound_names
+from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import (
     BreakBlock,
     ConditionalBlock,
@@ -36,6 +36,8 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.sdfg.symbol_repo import integer_names
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.transformation import helpers as xfh
 from dace.transformation.passes.analysis import StateReachability
 
@@ -808,13 +810,15 @@ def _prepare_sdfg_for_conversion(sdfg: SDFG, *, toplevel: bool) -> None:
 def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot) -> None:
     """
     Creates a single descriptor repository from an SDFG and all nested SDFGs. This includes
-    data containers, symbols, constants, etc.
+    data containers, symbols, constants, facts, etc. Only the facts of the top-level SDFG hold everywhere in the tree.
 
     :param sdfg: The top-level SDFG to create the repository from.
     :param stree: The tree root in which to make the unified descriptor repository.
     """
+    relations = sdfg.facts().relations
     stree.containers = sdfg.arrays
     stree.symbols = dict(sdfg.symbols)
+    stree.symbol_repo = sdfg.symbol_repo
     stree.constants = sdfg.constants_prop
     stree.callback_mapping = dict(sdfg.callback_mapping)
     stree.arg_names = list(sdfg.arg_names)
@@ -843,6 +847,7 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
                     merged[target] = CodeBlock(block.as_string, block.language)
                 elif block.as_string.strip() and block.as_string not in merged[target].as_string:
                     merged[target] = CodeBlock(merged[target].as_string + "\n" + block.as_string, block.language)
+    stree.facts = symbolic.Facts(relations, integer_names(stree.symbols))
 
 
 def _nested_schedule_tree(sdfg: SDFG, allocations: dict[int, list[str]]) -> tn.ScheduleTreeScope:
@@ -887,7 +892,7 @@ def as_schedule_tree(sdfg: SDFG, *, in_place: bool = False) -> tn.ScheduleTreeRo
 
     _prepare_sdfg_for_conversion(sdfg, toplevel=True)
 
-    result = tn.ScheduleTreeRoot(name=sdfg.name, children=[], facts=sdfg.facts())
+    result = tn.ScheduleTreeRoot(name=sdfg.name, children=[])
     _create_unified_descriptor_repository(sdfg, result)
     result.add_children(_block_schedule_tree(sdfg, _find_allocations(sdfg)))
 

@@ -454,7 +454,9 @@ namespace dace {
         Bitwise_Xor = 10,
         Min_Location = 11,
         Max_Location = 12,
-        Exchange = 13
+        Exchange = 13,
+        Min_Or_NaN = 14,
+        Max_Or_NaN = 15
     };
 }  // namespace dace
 

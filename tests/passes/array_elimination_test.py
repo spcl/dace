@@ -8,6 +8,7 @@ import dace
 from dace.sdfg import utils as sdutil
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.array_elimination import ArrayElimination
+from dace.transformation.passes.canonicalize import canonicalize
 
 
 def test_redundant_simple():
@@ -656,61 +657,62 @@ def test_a_copy_read_behind_a_write_folds_when_its_readers_precede_the_later_one
     assert np.array_equal(c, [1, 2, 2, 3]) and out[0] == 2
 
 
-def copy_before_overwrite(name: str, overwrites: str, read_first: bool) -> dace.SDFG:
-    """``A = x; t = A; A[overwrites] = 0; y = t[0:4]`` in one state. The copy precedes the overwrite, its reader only with
-    ``read_first``."""
+def copy_before_overwrite(name: str, overwrites: str, read_after: bool = False, copy_out: bool = False) -> dace.SDFG:
+    """``A = x; t = A[0:4]; A[overwrites] = 0; y = t`` in one state. The copy precedes the overwrite, but nothing orders
+    its reader. With ``read_after`` the reader adds the new ``A[7]``, with ``copy_out`` it is a copy."""
     sdfg = dace.SDFG(name)
-    for array in ("x", "A", "y"):
-        sdfg.add_array(array, [8], dace.float64)
+    for array, size in (("x", 8), ("A", 8), ("y", 4)):
+        sdfg.add_array(array, [size], dace.float64)
     sdfg.add_transient("t", [4], dace.float64)
     state = sdfg.add_state()
     old, new, copied, y = (state.add_access(array) for array in ("A", "A", "t", "y"))
+    fill = dict(external_edges=True, output_nodes=dict(A=old))
     state.add_mapped_tasklet(
-        "fill",
-        dict(i="0:8"),
-        dict(v=dace.Memlet("x[i]")),
-        "o = v",
-        dict(o=dace.Memlet("A[i]")),
-        external_edges=True,
-        output_nodes=dict(A=old),
+        "fill", dict(i="0:8"), dict(v=dace.Memlet("x[i]")), "o = v", dict(o=dace.Memlet("A[i]")), **fill
     )
     state.add_nedge(old, copied, dace.Memlet("A[0:4] -> [0:4]"))
-    _, clear, _ = state.add_mapped_tasklet(
-        "clear",
-        dict(i=overwrites),
-        {},
-        "o = 0",
-        dict(o=dace.Memlet("A[i]")),
-        external_edges=True,
-        output_nodes=dict(A=new),
+    clear = dict(external_edges=True, output_nodes=dict(A=new))
+    _, clear_entry, _ = state.add_mapped_tasklet(
+        "clear", dict(i=overwrites), {}, "o = 0", dict(o=dace.Memlet("A[i]")), **clear
     )
-    state.add_nedge(old, clear, dace.Memlet())
-    state.add_mapped_tasklet(
-        "use",
-        dict(i="0:4"),
-        dict(v=dace.Memlet("t[i]")),
-        "o = v",
-        dict(o=dace.Memlet("y[i]")),
-        external_edges=True,
-        input_nodes=dict(t=copied),
-        output_nodes=dict(y=y),
-    )
-    if read_first:
-        state.add_nedge(y, clear, dace.Memlet())
+    state.add_nedge(old, clear_entry, dace.Memlet())
+    if copy_out:
+        state.add_nedge(copied, y, dace.Memlet("t[0:4] -> [0:4]"))
+        return sdfg
+    inputs, code = dict(v=dace.Memlet("t[i]")), "o = v"
+    if read_after:
+        inputs["last"], code = dace.Memlet("A[7]"), "o = v + last"
+    use = dict(external_edges=True, input_nodes=dict(t=copied, A=new), output_nodes=dict(y=y))
+    state.add_mapped_tasklet("use", dict(i="0:4"), inputs, code, dict(o=dace.Memlet("y[i]")), **use)
     return sdfg
 
 
 # Reproducer (never remove): a copy of a container written before was folded past its overwrite, y was 0 (ArrayElimination)
 @pytest.mark.parametrize(
-    "overwrites, read_first, folds", [("0:8", False, False), ("0:8", True, True), ("4:8", False, True)]
+    "case, overwrites, options, folds",
+    [
+        ("unordered", "0:8", {}, True),
+        ("disjoint", "4:8", {}, True),
+        ("copied_out", "0:8", dict(copy_out=True), True),
+        ("reads_the_new_value", "0:8", dict(read_after=True), False),
+    ],
 )
-def test_a_copy_folds_only_if_its_readers_end_before_the_source_is_overwritten(overwrites, read_first, folds):
-    sdfg = copy_before_overwrite(f"copy_before_overwrite_{folds}_{read_first}", overwrites, read_first)
-    Pipeline([ArrayElimination()]).apply_pass(sdfg, {})
-    assert ("t" not in sdfg.arrays) == folds
-    x, A, y = np.arange(1.0, 9.0), np.zeros(8), np.zeros(8)
+@pytest.mark.parametrize("prepare", ("eliminate", "simplify", "canonicalize"))
+def test_a_copy_folds_if_its_readers_can_end_before_the_source_is_overwritten(
+    case, overwrites, options, folds, prepare
+):
+    sdfg = copy_before_overwrite(f"copy_before_overwrite_{case}_{prepare}", overwrites, **options)
+    if prepare == "eliminate":
+        Pipeline([ArrayElimination()]).apply_pass(sdfg, {})
+        assert ("t" not in sdfg.arrays or isinstance(sdfg.arrays["t"], dace.data.View)) == folds
+    elif prepare == "simplify":
+        sdfg.simplify()
+    else:
+        canonicalize(sdfg)
+    x, A, y = np.arange(1.0, 9.0), np.zeros(8), np.zeros(4)
     sdfg(x=x, A=A, y=y)
-    assert np.array_equal(y[:4], x[:4])
+    assert np.array_equal(y, x[:4])
+    assert np.array_equal(A, np.where(np.arange(8) < int(overwrites[0]), x, 0))
 
 
 if __name__ == "__main__":
@@ -732,6 +734,11 @@ if __name__ == "__main__":
     test_a_buffer_flushed_into_an_array_read_again_folds_when_the_old_value_is_read_first(True)
     test_a_copy_read_behind_a_write_folds_when_its_readers_precede_the_later_ones(False)
     test_a_copy_read_behind_a_write_folds_when_its_readers_precede_the_later_ones(True)
-    test_a_copy_folds_only_if_its_readers_end_before_the_source_is_overwritten("0:8", False, False)
-    test_a_copy_folds_only_if_its_readers_end_before_the_source_is_overwritten("0:8", True, True)
-    test_a_copy_folds_only_if_its_readers_end_before_the_source_is_overwritten("4:8", False, True)
+    for form in ("eliminate", "simplify", "canonicalize"):
+        for arguments in (
+            ("unordered", "0:8", {}, True),
+            ("disjoint", "4:8", {}, True),
+            ("copied_out", "0:8", dict(copy_out=True), True),
+            ("reads_the_new_value", "0:8", dict(read_after=True), False),
+        ):
+            test_a_copy_folds_if_its_readers_can_end_before_the_source_is_overwritten(*arguments, form)

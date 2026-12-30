@@ -38,7 +38,6 @@ from dace.sdfg import nodes
 from dace.sdfg.propagation import propagate_memlets_map_scope
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 
 # A producer-side value the clone needs: container, point to read it at, and the access node that
@@ -97,7 +96,6 @@ def symbolic_references(sdfg: SDFG) -> OrderedSet:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class RematerializeDerivedTemporaries(ppl.Pass):
     """Delete a map temporary by recomputing it in its consumer from reads the consumer already has."""
 

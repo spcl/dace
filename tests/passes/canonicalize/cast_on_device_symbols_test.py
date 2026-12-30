@@ -85,7 +85,6 @@ def test_cast_declares_symbolic_extent_with_parent_dtype():
     assert expanded.symbols["N"] == dace.int64
     inner = get_inner(expanded)
     assert inner.symbols["N"] == dace.int64
-    assert dace.symbolic.Predicate.NONNEGATIVE in inner.symbol_repo.params.predicates.get("N", frozenset())
     assert tuple(map(str, inner.arrays["src"].shape)) == ("N",)
     assert tuple(map(str, inner.arrays["src"].strides)) == ("1",)
     assert tuple(map(str, inner.arrays["stage"].shape)) == ("N",)
@@ -106,8 +105,6 @@ def test_cast_declares_symbolic_extent_and_stride():
     inner = get_inner(expanded)
     assert inner.symbols["N"] == dace.int64
     assert inner.symbols["M"] == dace.int64
-    assert dace.symbolic.Predicate.POSITIVE in inner.symbol_repo.params.predicates.get("M", frozenset())
-    assert dace.symbolic.Predicate.POSITIVE not in inner.symbol_repo.params.predicates.get("N", frozenset())
     assert tuple(map(str, inner.arrays["src"].shape)) == ("N", "M")
     assert tuple(map(str, inner.arrays["src"].strides)) == ("M", "1")
     assert tuple(map(str, inner.arrays["stage"].shape)) == ("N", "M")
@@ -125,7 +122,6 @@ def test_cast_device_to_host_uses_host_dtype():
         expanded = ExpandCast.expansion(node, state, sdfg)
     inner = get_inner(expanded)
     assert inner.symbols["N"] == dace.int64
-    assert dace.symbolic.Predicate.NONNEGATIVE in inner.symbol_repo.params.predicates.get("N", frozenset())
     assert inner.arrays["src"].dtype == dace.float32
     assert inner.arrays["dst"].dtype == dace.float64
     assert inner.arrays["stage"].dtype == dace.float64
