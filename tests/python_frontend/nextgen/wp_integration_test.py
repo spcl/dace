@@ -1658,6 +1658,36 @@ def test_updates_with_values_of_wider_type(function):
     np.testing.assert_equal(actual, expected)
 
 
+# WP13 with the conflict resolution of WP12, the slices of WP17, and the callbacks of WP11 and WP16
+
+
+def test_memlets_between_containers():
+    @dace.program
+    def program(A: dace.float64[10], B: dace.float64[10], C: dace.float64[12], n: dace.int64):
+        total = np.zeros(2)
+        for i in dace.map[0:9]:
+            A >> B(1, lambda x, y: x + y)[:]
+            A[0:4] >> C(1, lambda x, y: x + y)[i : i + 4]
+            A[i] >> total(1, lambda x, y: x + y)[0]
+            total[1] += A[i]
+        A[n:] >> C[:3]
+        try:
+            raise ValueError
+        except ValueError:
+            A[:n] >> B[3:]
+        return total
+
+    A, B, C = np.arange(10.0), np.ones(10), np.zeros(12)
+    expected_B, expected_C = B + 9 * A, C.copy()
+    for i in range(9):
+        expected_C[i : i + 4] += A[0:4]
+    expected_C[:3], expected_B[3:] = A[-3:], A[:-3]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        total = program(A, B, C, -3)
+    np.testing.assert_equal((total, B, C), (np.array([36.0, 36.0]), expected_B, expected_C))
+
+
 if __name__ == "__main__":
     for each in PROGRAMS:
         test_program(*each.values)

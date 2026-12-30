@@ -1180,6 +1180,7 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
         access = self._current_state.add_access(name)
         read = Memlet(data=source, subset=copy.deepcopy(read_subset), other_subset=copy.deepcopy(staged_subset))
         write = Memlet(data=target.data, subset=copy.deepcopy(write_subset), other_subset=staged_subset)
+        write.wcr = edge.data.wcr
         self._current_state.add_edge(edge.src, edge.src_conn, access, None, read)
         self._current_state.add_edge(access, None, scope_exit, connector, write)
 
