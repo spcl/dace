@@ -8,6 +8,7 @@ import pytest
 
 import dace
 from dace.libraries.standard.nodes import ComputePersistentKernelRange
+from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.transformation.passes.lower_persistent_gpu_maps import LowerPersistentGPUMaps
 
 GPU_DEVICE = dace.dtypes.ScheduleType.GPU_Device
@@ -185,6 +186,66 @@ def test_a_persistent_kernel_in_a_host_map_is_lowered():
     assert lower(sdfg) == 2
 
 
+def fill_in_persistent_kernel(shared_size: str | None = None) -> dace.SDFG:
+    """A persistent kernel that fills ``A`` with a library node, or copies ``A`` through ``shared_size`` elements of shared
+    memory of each block."""
+    sdfg = dace.SDFG("fill_kernel" if shared_size is None else "shared_kernel")
+    body = dace.SDFG("body")
+    for owner in (sdfg, body):
+        owner.add_array("A", [N], dace.float64, storage=GPU_GLOBAL)
+    state = body.add_state()
+    if shared_size is None:
+        fill = FillLibraryNode("fill", value=3)
+        state.add_edge(fill, FillLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("A"), None, dace.Memlet("A[0:N]"))
+    else:
+        body.add_transient("S", [N], dace.float64, storage=dace.dtypes.StorageType.GPU_Shared)
+        device, device_exit = state.add_map("device", {"t": "0:N:32"}, schedule=GPU_DEVICE)
+        block, block_exit = state.add_map("block", {"i": "0:32"}, schedule=dace.dtypes.ScheduleType.GPU_ThreadBlock)
+        put = state.add_tasklet("put", {}, {"o"}, "o = 3")
+        get = state.add_tasklet("get", {"a"}, {"o"}, "o = a")
+        shared = state.add_access("S")
+        state.add_nedge(device, block, dace.Memlet())
+        state.add_nedge(block, put, dace.Memlet())
+        state.add_edge(put, "o", shared, None, dace.Memlet("S[i]"))
+        state.add_edge(shared, None, get, "a", dace.Memlet("S[i]"))
+        state.add_memlet_path(
+            get, block_exit, device_exit, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[t + i]")
+        )
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"ignore": "0:1"}, schedule=GPU_PERSISTENT)
+    call = state.add_nested_sdfg(body, {}, {"A"}, {"N": "N"})
+    state.add_nedge(entry, call, dace.Memlet())
+    state.add_memlet_path(call, exit_node, state.add_write("A"), src_conn="A", memlet=dace.Memlet("A[0:N]"))
+    return sdfg
+
+
+# Reproducer (never remove): the device map that a library node becomes in a kernel was not lowered (#2259 review 5, 2)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_library_node_in_a_persistent_kernel_strides_over_the_grid(implementation):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = next(obj.clean_code for obj in fill_in_persistent_kernel().generate_code() if obj.language == "cu")
+    assert re.search(r"for \(\w+ \w+ = .*__dace_blk.*__dace_tid.*\+= \(?__dace_nblk \* __dace_nthr", code)
+
+
+# Reproducer (never remove): the function that sizes a kernel used a symbol that it did not know (#2259 review 5, 1)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_persistent_kernel_with_shared_memory_of_a_symbolic_size_is_sized(implementation):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = "".join(obj.clean_code for obj in fill_in_persistent_kernel("N").generate_code())
+    start = code.rindex("int __dace_persistent_blocks_kernel(")
+    assert not re.search(r"\bN\b", code[start : code.index("\n}", start)])
+    assert re.search(r"resident_blocks = __dace_persistent_blocks_kernel\(__state, .*\bN\b.*\);", code)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("shared_size", (None, "N"))
+def test_a_persistent_kernel_with_a_library_node_or_shared_memory_runs(shared_size):
+    cupy = pytest.importorskip("cupy")
+    a = cupy.zeros(1024, dtype=cupy.float64)
+    fill_in_persistent_kernel(shared_size)(A=a, N=a.size)
+    assert np.all(cupy.asnumpy(a) == 3)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("tiled", [False, True])
 def test_the_lowered_persistent_kernel_computes_each_element_once(tiled: bool):
@@ -280,7 +341,7 @@ def test_the_persistent_grid_is_the_occupancy_share_of_the_device():
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
     assert "int __dace_persistent_blocks_kernel(" in code
     assert "OccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel_" in code
-    assert "resident_blocks = __dace_persistent_blocks_kernel(__state);" in code
+    assert "resident_blocks = __dace_persistent_blocks_kernel(__state, 0);" in code
     assert "dim3(__dace_blocks_kernel, 1, 1)" in code
     assert "dace_number_blocks" not in code
     # An interstate edge defines the block count, yet the launcher takes it as an argument
@@ -315,6 +376,11 @@ if __name__ == "__main__":
     test_a_thread_block_map_with_a_dynamic_range_runs_in_each_thread_of_a_thread_strided_loop()
     for tiled in [False, True]:
         test_the_lowered_persistent_kernel_computes_each_element_once(tiled)
+    for implementation in ("old", "new"):
+        test_a_library_node_in_a_persistent_kernel_strides_over_the_grid(implementation)
+        test_a_persistent_kernel_with_shared_memory_of_a_symbolic_size_is_sized(implementation)
+    for shared_size in (None, "N"):
+        test_a_persistent_kernel_with_a_library_node_or_shared_memory_runs(shared_size)
     test_a_device_map_mixing_static_and_dynamic_thread_block_maps_is_refused()
     test_a_second_dimension_in_a_persistent_kernel_is_refused(kernel_of, "more than one parameter")
     test_a_second_dimension_in_a_persistent_kernel_is_refused(strided_map, "is not 1D")

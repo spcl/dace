@@ -17,6 +17,12 @@ def persistent_blocks_name(handle: str) -> str:
     return f"__dace_persistent_blocks_{handle}"
 
 
+def sizing_code(handle: str, dynamic_shared_bytes: str = "0") -> str:
+    """The C++ code that sizes the kernel labeled ``handle``, whose blocks use ``dynamic_shared_bytes`` of dynamic shared
+    memory. The code generator, which plans the shared memory, sets them."""
+    return f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(handle)}(__state, {dynamic_shared_bytes});"
+
+
 @library.node
 class ComputePersistentKernelRange(nodes.LibraryNode):
     """Writes to :data:`RESIDENT_BLOCKS_CONNECTOR` how many blocks of the cooperative kernel whose map is labeled
@@ -64,7 +70,7 @@ class ExpandNative(ExpandTransformation):
             node.name,
             {},
             {RESIDENT_BLOCKS_CONNECTOR: dtypes.int32},
-            f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(node.kernel_handle)}(__state);",
+            sizing_code(node.kernel_handle),
             language=dtypes.Language.CPP,
             side_effects=True,
         )

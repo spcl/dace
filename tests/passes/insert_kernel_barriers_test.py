@@ -541,7 +541,26 @@ def test_random_kernels_have_no_race(seed):
     assert InsertKernelBarriers().apply_pass(sdfg, {}) is None, "the barriers that are there must be enough"
 
 
+# Reproducer (never remove): the grid waited in a branch on the shared memory of each block, which not all take (#2259 review 5, 1)
+def test_blocks_do_not_agree_on_their_shared_memory():
+    def build(inner):
+        write = inner.add_state(is_start_block=True)
+        block_map(write, "A[t]", "S[t]")
+        block = ConditionalBlock("has_work")
+        inner.add_node(block)
+        inner.add_edge(write, block, dace.InterstateEdge())
+        arm = ControlFlowRegion("arm", sdfg=inner)
+        block.add_branch(CodeBlock("S[0] > 0"), arm)
+        state = arm.add_state("write", is_start_block=True)
+        block_map(state, "S[t]", "B[t]")
+        block_map(arm.add_state_after(state, "read"), f"B[{THREADS - 1} - t]", "C[t]")
+
+    with pytest.raises(ValueError, match="needs a barrier of the grid.*differ in the condition of has_work"):
+        InsertKernelBarriers().apply_pass(kernel("disagree", build, Schedule.GPU_Persistent), {})
+
+
 if __name__ == "__main__":
+    test_blocks_do_not_agree_on_their_shared_memory()
     test_one_barrier_after_several_copies_to_shared_memory()
     test_a_map_waits_for_the_global_memory_the_map_before_it_writes()
     test_a_map_waits_before_it_overwrites_what_every_thread_loads()

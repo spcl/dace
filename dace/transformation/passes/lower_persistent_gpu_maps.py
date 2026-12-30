@@ -9,6 +9,7 @@ from dace import dtypes, nodes, subsets, symbolic
 from dace.libraries.standard.nodes.compute_persistent_kernel_range import (
     RESIDENT_BLOCKS_CONNECTOR,
     ComputePersistentKernelRange,
+    sizing_code,
 )
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, propagation
@@ -16,6 +17,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import StateSubgraphView
 from dace.transformation import gpu_helpers, helpers, transformation
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols
 from dace.transformation.passes.lower_nested_gpu_device_maps import has_map, is_gpu_device_map
 from dace.utils import find_new_name
 
@@ -77,20 +79,22 @@ class LowerPersistentGPUMaps(ppl.Pass):
             # The label is the kernel's handle, which names its host sizing function
             kernel.map.label = find_new_name(kernel.map.label, labels)
             labels.add(kernel.map.label)
-            if sizing_node(state, kernel) is None:
+            if not is_sized(state, kernel):
                 size_persistent_map(state, kernel, taken)
                 lowered += 1
             lowered += lower_persistent_map(state, kernel)
         return lowered or None
 
 
-def sizing_node(state: SDFGState, kernel: nodes.MapEntry) -> ComputePersistentKernelRange | None:
-    """The node that sizes ``kernel`` in the state right before ``state``, if any."""
-    for edge in state.parent_graph.in_edges(state):
-        for node in edge.src.nodes() if isinstance(edge.src, SDFGState) else []:
-            if isinstance(node, ComputePersistentKernelRange) and node.kernel_handle == kernel.map.label:
-                return node
-    return None
+def is_sized(state: SDFGState, kernel: nodes.MapEntry) -> bool:
+    """Whether the state right before ``state`` sizes ``kernel``, by a node or by what it expands to."""
+    return any(
+        (isinstance(node, ComputePersistentKernelRange) and node.kernel_handle == kernel.map.label)
+        or (isinstance(node, nodes.Tasklet) and node.code.as_string == sizing_code(kernel.map.label))
+        for edge in state.parent_graph.in_edges(state)
+        if isinstance(edge.src, SDFGState)
+        for node in edge.src.nodes()
+    )
 
 
 def size_persistent_map(state: SDFGState, kernel: nodes.MapEntry, taken: OrderedSet[str]) -> None:
@@ -192,11 +196,15 @@ def run_dynamic_thread_block_maps_per_thread(state: SDFGState, entry: nodes.MapE
     return bool(tblock) and not tblock[0][1]
 
 
-def stride_device_maps(body: SDFG, id_state: SDFGState, ids: dict[str, str]) -> int:
-    """Turns the device maps of ``body`` into sequential grid-stride loops; returns how many."""
+def stride_device_maps(body: SDFG, id_state: SDFGState | None, ids: dict[str, str]) -> int:
+    """Turns the device maps of ``body``, and of its nested SDFGs, into sequential grid-stride loops; returns how many."""
     blk, nblk, tid, nthr = (symbolic.pystr_to_symbolic(ids[k]) for k in ("blk", "nblk", "tid", "nthr"))
     lowered = 0
     for inner_state in [s for s in body.states() if s is not id_state]:
+        for call in [n for n in inner_state.scope_children()[None] if isinstance(n, nodes.NestedSDFG)]:
+            if has_map(call.sdfg, (dtypes.ScheduleType.GPU_Device,)):
+                forward_symbols(inner_state, call, list(ids.values()))
+                lowered += stride_device_maps(call.sdfg, None, ids)
         for entry in [n for n in inner_state.scope_children()[None] if is_gpu_device_map(n)]:
             if len(entry.map.params) != 1:
                 raise NotImplementedError(f"The device map {entry.map.label} of a persistent kernel is not 1D")

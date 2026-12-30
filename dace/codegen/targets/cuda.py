@@ -31,8 +31,9 @@ from dace.codegen.targets.cpp import (
 )
 from dace.config import Config
 from dace.frontend import operations
-from dace.libraries.standard.nodes.compute_persistent_kernel_range import persistent_blocks_name
+from dace.libraries.standard.nodes.compute_persistent_kernel_range import persistent_blocks_name, sizing_code
 from dace.libraries.standard.nodes.sync import SyncScope, sync_code
+from dace.properties import CodeBlock
 from dace.sdfg import (
     SDFG,
     ScopeSubgraphView,
@@ -423,6 +424,24 @@ class CUDACodeGen(TargetCodeGenerator):
                 f"extern __shared__ __align__({gpu_shared_memory.DYNAMIC_SHARED_MEMORY_ALIGNMENT}) "
                 f"uint8_t {_DYNAMIC_SHARED_MEMORY_SYMBOL}[];\n"
             )
+        # The host sizes a persistent kernel by the shared memory of its blocks
+        sizing = {}
+        for node, state in sdfg.all_nodes_recursive():
+            if isinstance(node, nodes.Tasklet) and node.language == dtypes.Language.CPP:
+                sizing[node.code.as_string] = (node, state)
+        for _, _, kernel in gpu_helpers.gpu_kernels(sdfg):
+            dynamic_bytes = getattr(kernel, "_cuda_dynamic_shared_memory", 0)
+            if kernel.map.schedule != dtypes.ScheduleType.GPU_Persistent or dynamic_bytes == 0:
+                continue
+            tasklet, state = sizing[sizing_code(kernel.map.label)]
+            known = state.symbols_defined_at(tasklet).keys() | state.sdfg.constants.keys()
+            unknown = sorted({str(s) for s in symbolic.symlist(dynamic_bytes)} - known)
+            if unknown:
+                raise CodegenError(
+                    f"The shared memory of persistent kernel {kernel.map.label} depends on {unknown}, which are not "
+                    "defined in the state before it, where the host sizes the kernel"
+                )
+            tasklet.code = CodeBlock(sizing_code(kernel.map.label, sym2cpp(dynamic_bytes)), dtypes.Language.CPP)
 
     def _compute_pool_release(self, top_sdfg: SDFG):
         """
@@ -2072,6 +2091,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 callsite_stream.write(sync_code(SyncScope.GRID, self.backend), cfg, state.block_id)
                 self._kernel_syncs_grid = True
 
+            self._frame.allocate_arrays_in_scope(sdfg, cfg, state, function_stream, callsite_stream)
             components = dace.sdfg.concurrent_subgraphs(state)
             for c in components:
                 has_map = any(isinstance(node, dace.nodes.MapEntry) for node in c.nodes())
@@ -2553,7 +2573,9 @@ gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), d
                     inner_name = self.ptr(node.data, desc, nsdfg)
                     self._in_device_code = oldval
 
-                    self.extra_nsdfg_args.append((VariableType.of_argument(desc), inner_name, outer_name))
+                    # Another thread may write it. ``__restrict__`` would let the compiler read it before a barrier.
+                    argument = replace(VariableType.of_argument(desc), restrict=False)
+                    self.extra_nsdfg_args.append((argument, inner_name, outer_name))
                     self._extra_nsdfg_arg_owner[inner_name] = nsdfg
                     # A DefinedType.Pointer registers the POINTER type, as every other allocation
                     # site does; the element type here makes consumers that adopt the defined type
@@ -2573,12 +2595,12 @@ gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), d
     ) -> None:
         """Writes the host function that sizes a persistent kernel, and its declaration."""
         state_param = f"{mangle_dace_state_struct_name(self._global_sdfg)} *__state"
-        dynsmem_size = getattr(kernel_entry, "_cuda_dynamic_shared_memory", 0)
+        parameters = f"{state_param}, size_t dynamic_shared_bytes"
         self._localcode.write(
-            persistent_blocks_function(kernel_name, kernel_entry, block_dims, dynsmem_size, self.backend, state_param)
+            persistent_blocks_function(kernel_name, kernel_entry, block_dims, self.backend, parameters)
         )
         function_stream.write(
-            f"DACE_EXPORTED int {persistent_blocks_name(kernel_entry.map.label)}({state_param});\n",
+            f"DACE_EXPORTED int {persistent_blocks_name(kernel_entry.map.label)}({parameters});\n",
             cfg,
             state_id,
             kernel_entry,
@@ -3605,7 +3627,7 @@ def _get_const_params(dfg_scope):
 
 
 def persistent_blocks_function(
-    kernel_name: str, kernel_entry: nodes.MapEntry, block_dims: list, dynsmem_size, backend: str, state_param: str
+    kernel_name: str, kernel_entry: nodes.MapEntry, block_dims: list, backend: str, parameters: str
 ) -> str:
     """The host function :func:`persistent_blocks_name` names for a persistent kernel: the configured share of the
     device (``persistent_map_SM_fraction`` x ``persistent_map_occupancy`` blocks, or as many as fit for a grid-strided
@@ -3621,15 +3643,15 @@ def persistent_blocks_function(
         occupancy = Config.get("compiler", "cuda", "persistent_map_occupancy")
     name = persistent_blocks_name(kernel_entry.map.label)
     return f"""
-DACE_EXPORTED int {name}({state_param});
-int {name}({state_param})
+DACE_EXPORTED int {name}({parameters});
+int {name}({parameters})
 {{
     int device;
     DACE_GPU_CHECK({backend}GetDevice(&device));
     int sms;
     DACE_GPU_CHECK({backend}DeviceGetAttribute(&sms, {sm_attribute}, device));
     int per_sm = 0;
-    gpuError_t query = {backend}OccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, {kernel_name}, {_topy(threads)}, {_topy(dynsmem_size)});
+    gpuError_t query = {backend}OccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, {kernel_name}, {_topy(threads)}, dynamic_shared_bytes);
     if (query != (gpuError_t)0) {{
         throw std::runtime_error(std::string("Persistent kernel {kernel_name}: occupancy query failed: ") + gpuGetErrorString(query));
     }}

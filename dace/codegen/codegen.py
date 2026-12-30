@@ -13,6 +13,7 @@ from dace.sdfg import SDFG, infer_types
 from dace.sdfg.state import SDFGState
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
+from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import leave_barriers_to_pass
 from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
@@ -259,11 +260,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # Maps that stride over the thread block or the grid become loops in thread-block maps or in persistent kernels,
     # which LowerPersistentGPUMaps sizes
     LowerStridedGPUMaps().apply_pass(sdfg, {})
-    # GPU device maps nested in a kernel become guarded parts of it
-    LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
-    # Persistent kernels get their occupancy-sized grid and grid-stride loops; after the nested lowering, which leaves
-    # them alone, and before library expansion, which expands their sizing nodes
-    LowerPersistentGPUMaps().apply_pass(sdfg, {})
 
     # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this
     # code-generation copy of the SDFG. This is a no-op unless a memlet carries a non-default policy. It must
@@ -273,12 +269,24 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     LowerMemletAccessPolicies().apply_pass(sdfg, {})
 
+    if unselected_cuda_target() == "cuda":
+        leave_barriers_to_pass(sdfg)
+
     # Recursively expand library nodes that have not yet been expanded
     sdfg.expand_library_nodes()
 
     # After expansion, run another pass of connector/type inference
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
+
+    # GPU device maps nested in a kernel, also those of expanded library nodes, become guarded parts of it
+    nested = LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
+    # Persistent kernels get their occupancy-sized grid and grid-stride loops
+    persistent = LowerPersistentGPUMaps().apply_pass(sdfg, {})
+    if nested or persistent:
+        sdfg.expand_library_nodes()  # The nodes that size persistent kernels
+        infer_types.infer_connector_types(sdfg)
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
     # Right before codegen, not in simplify: until here SymPy's power laws can still fold ``Pow``
     # (``R**i * R**(K-i-1) -> R**(K-1)``), which the opaque ``ipow`` would freeze.

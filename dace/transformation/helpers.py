@@ -13,7 +13,7 @@ from ordered_set import OrderedSet
 from dace import data, dtypes, subsets, symbolic, typeclass
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
+from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias, graph, nodes, utils
 from dace.sdfg.graph import Edge, MultiConnectorEdge, SubgraphView
 from dace.sdfg.scope import ScopeSubgraphView, ScopeTree
 from dace.sdfg.state import (
@@ -391,7 +391,7 @@ def nest_state_subgraph(
     # Input/output data that are not source/sink nodes are added to the graph
     # as non-transients
     for name in input_arrays | output_arrays.keys():
-        datadesc = copy.deepcopy(sdfg.arrays[name])
+        datadesc = copy.deepcopy(dealias._as_container(sdfg.arrays[name]))
         datadesc.transient = False
         nsdfg.add_datadesc(name, datadesc)
 
@@ -405,7 +405,7 @@ def nest_state_subgraph(
             continue
         name = edge.data.data
         if name not in nested_names:
-            datadesc = copy.deepcopy(sdfg.arrays[edge.data.data])
+            datadesc = copy.deepcopy(dealias._as_container(sdfg.arrays[edge.data.data]))
             datadesc.transient = False
             nested_names[name] = nsdfg.add_datadesc(name, datadesc, find_new_name=True)
         new_name = nested_names[name]
@@ -415,7 +415,7 @@ def nest_state_subgraph(
             continue
         name = edge.data.data
         if name not in nested_names:
-            datadesc = copy.deepcopy(sdfg.arrays[edge.data.data])
+            datadesc = copy.deepcopy(dealias._as_container(sdfg.arrays[edge.data.data]))
             datadesc.transient = False
             nested_names[name] = nsdfg.add_datadesc(name, datadesc, find_new_name=True)
         new_name = nested_names[name]

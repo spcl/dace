@@ -181,7 +181,7 @@ class KernelAccesses:
         levels = {fact.target: Level.GRID for fact in self.facts}
         for container in common:
             # All threads that read one element of it get the same value, but each pops its own from a queue
-            levels[container] = Level.THREAD if self.is_queue(container) else self.widest
+            levels[container] = Level.THREAD if self.is_queue(container) else self.reach(container)
         before = None
         while before != (levels, len(changing)):
             before = (dict(levels), len(changing))

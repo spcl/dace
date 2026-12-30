@@ -1,14 +1,17 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests for :class:`LowerNestedGPUDeviceMaps`: nested ``GPU_Device`` maps become one bound-checked kernel."""
 
+import warnings
 from typing import Literal
 
 import numpy as np
 import pytest
 
 import dace
+from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, StateSubgraphView
 from dace.transformation import helpers
+from dace.transformation.gpu_helpers import gpu_kernels
 from dace.transformation.passes.lower_nested_gpu_device_maps import LowerNestedGPUDeviceMaps
 
 GPU_DEVICE = dace.dtypes.ScheduleType.GPU_Device
@@ -555,7 +558,198 @@ def test_a_kernel_with_other_writes_beside_a_nested_map_is_split(beside):
     assert serial.map.range.num_elements() == 8, "the code beside the map runs once per i"
 
 
+# Reproducer (never remove): the device map that a library node becomes in a kernel was not lowered (#2259 review 5, 2)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_library_node_in_a_kernel_becomes_part_of_it(implementation):
+    sdfg = dace.SDFG("fill_rows")
+    sdfg.add_array("A", [8, 16], dace.float64, storage=GPU_GLOBAL)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"i": "0:8"}, schedule=GPU_DEVICE)
+    fill = FillLibraryNode("fill", value=3)
+    state.add_nedge(entry, fill, dace.Memlet())
+    state.add_memlet_path(
+        fill,
+        exit_node,
+        state.add_write("A"),
+        src_conn=FillLibraryNode.OUTPUT_CONNECTOR_NAME,
+        memlet=dace.Memlet("A[i, 0:16]"),
+    )
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    assert code.count("__global__") == 1 and "= blockIdx.y" in code, "one kernel over both dimensions"
+
+
+def device_map(
+    state: dace.SDFGState, param: str, size: int, read: str | None, write: str, around=(), code="b = a + 1", wcr=None
+):
+    """A device map over ``param`` below the scopes ``around`` that computes ``write`` from ``read``, two memlets."""
+    entry, exit_node = state.add_map(f"over_{param}", {param: f"0:{size}"}, schedule=GPU_DEVICE)
+    tasklet = state.add_tasklet("compute", {"a"} if read else {}, {"b"}, code)
+    if read:
+        source = state.add_read(read.split("[")[0])
+        state.add_memlet_path(
+            source, *(scope[0] for scope in around), entry, tasklet, dst_conn="a", memlet=dace.Memlet(read)
+        )
+    else:
+        state.add_memlet_path(*(scope[0] for scope in around), entry, tasklet, memlet=dace.Memlet())
+    target = state.add_write(write.split("[")[0])
+    memlet = dace.Memlet(write, wcr=wcr)
+    state.add_memlet_path(
+        tasklet, exit_node, *(scope[1] for scope in reversed(around)), target, src_conn="b", memlet=memlet
+    )
+    return entry, exit_node
+
+
+def kernel_around(name: str, build) -> dace.SDFG:
+    """A kernel over ``i`` whose body is a nested SDFG with ``A`` and ``B`` (8 x 16) and ``S`` (8), which ``build`` fills."""
+    sdfg, body = dace.SDFG(name), dace.SDFG("body")
+    for owner in (sdfg, body):
+        for array, shape in (("A", [8, 16]), ("B", [8, 16]), ("S", [8])):
+            owner.add_array(array, shape, dace.float64, storage=GPU_GLOBAL)
+    body.add_symbol("i", dace.int64)
+    build(body)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": "0:8"}, schedule=GPU_DEVICE)
+    call = state.add_nested_sdfg(body, set("ABS"), set("ABS"), {"i": "i"})
+    for array in "ABS":
+        memlet = dace.Memlet.from_array(array, sdfg.arrays[array])
+        state.add_memlet_path(state.add_read(array), entry, call, dst_conn=array, memlet=memlet)
+        state.add_memlet_path(
+            call,
+            exit_node,
+            state.add_write(array),
+            src_conn=array,
+            memlet=dace.Memlet.from_array(array, sdfg.arrays[array]),
+        )
+    sdfg.validate()
+    return sdfg
+
+
+def read_beside(body: dace.SDFG) -> None:
+    """Every row is divided by its first element, which the map overwrites."""
+    body.add_scalar("first", dace.float64, storage=dace.StorageType.Register, transient=True)
+    load = body.add_state(is_start_block=True)
+    load.add_nedge(load.add_read("A"), load.add_write("first"), dace.Memlet("A[i, 0] -> [0]"))
+    divide = body.add_state_after(load)
+    entry, _ = device_map(divide, "j", 16, "A[i, j]", "A[i, j]", code="b = a / v")
+    tasklet = next(node for node in divide.nodes() if isinstance(node, dace.nodes.Tasklet))
+    tasklet.add_in_connector("v")
+    divide.add_memlet_path(divide.add_read("first"), entry, tasklet, dst_conn="v", memlet=dace.Memlet("first[0]"))
+
+
+def condition_beside(body: dace.SDFG) -> None:
+    """Whether a row is filled depends on an element that the map overwrites."""
+    block = ConditionalBlock("is_empty")
+    body.add_node(block, is_start_block=True)
+    arm = ControlFlowRegion("arm", sdfg=body)
+    block.add_branch(dace.properties.CodeBlock("A[i, 0] == 0"), arm)
+    device_map(arm.add_state(is_start_block=True), "j", 16, None, "A[i, j]", code="b = 1")
+
+
+def view_of_the_same(body: dace.SDFG) -> None:
+    """The second map reads through a view what other iterations of the first one write."""
+    body.add_view("V", [16], dace.float64, storage=GPU_GLOBAL)
+    first = body.add_state(is_start_block=True)
+    device_map(first, "j", 16, None, "A[i, j]", code="b = j")
+    second = body.add_state_after(first)
+    entry, _ = device_map(second, "j", 16, "V[15 - j]", "B[i, j]")
+    view = next(node for node in second.data_nodes() if node.data == "V")
+    second.add_edge(second.add_read("A"), None, view, "views", dace.Memlet("A[i, 0:16]"))
+
+
+def loop_around(body: dace.SDFG) -> None:
+    """An element belongs to another iteration of the map in the next iteration of the loop."""
+    loop = LoopRegion("loop", "k < 2", "k", "k = 0", "k = k + 1")
+    body.add_node(loop, is_start_block=True)
+    device_map(loop.add_state(is_start_block=True), "j", 8, None, "A[i, j + k]", code="b = 10 * k + j")
+
+
+def two_reductions(body: dace.SDFG) -> None:
+    """A maximum of a sum is not a sum of maxima."""
+    first = body.add_state(is_start_block=True)
+    device_map(first, "j", 16, "A[i, j]", "S[i]", code="b = a", wcr="lambda x, y: x + y")
+    device_map(body.add_state_after(first), "j", 16, "B[i, j]", "S[i]", code="b = a", wcr="lambda x, y: max(x, y)")
+
+
+#: The parameters of the kernels that remain. One that cannot be split stays whole, with its map nested.
+DEPENDENT = {
+    read_beside: [["i", "j"]],  # A copy of the first elements comes before it
+    condition_beside: [["i"]],
+    view_of_the_same: [["i", "j"], ["i", "j"]],
+    loop_around: [["i"]],
+    two_reductions: [["i", "j"], ["i", "j"]],
+}
+
+
+# Reproducer (never remove): such maps shared a kernel, whose threads then read or wrote in the wrong order (#2259 review 5)
+@pytest.mark.parametrize("build", DEPENDENT)
+def test_maps_that_depend_on_other_iterations_do_not_share_a_kernel(build):
+    sdfg = kernel_around(build.__name__, build)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert [kernel.map.params for _, _, kernel in gpu_kernels(sdfg)] == DEPENDENT[build]
+    if build is read_beside:
+        first = [desc for owner in sdfg.all_sdfgs_recursive() for name, desc in owner.arrays.items() if name == "first"]
+        assert first and all(list(desc.shape) == [8] and desc.storage == GPU_GLOBAL for desc in first)
+
+
+def test_a_loop_around_a_map_may_index_other_dimensions():
+    """Each iteration of the map keeps its own column in every iteration of the loop."""
+
+    def build(body):
+        loop = LoopRegion("loop", "k < 8", "k", "k = 0", "k = k + 1")
+        body.add_node(loop, is_start_block=True)
+        device_map(loop.add_state(is_start_block=True), "j", 16, "A[k, j]", "A[k, j]")
+
+    assert lower(kernel_around("loop_over_rows", build)) == 1
+
+
+# Reproducer (never remove): what a split kernel hands on stayed in registers, which are host memory between kernels (#2259 review 5, 4)
+def test_a_value_between_the_parts_of_a_split_kernel_is_in_device_memory():
+    sdfg = dace.SDFG("handed_on")
+    for name, shape in (("A", [8]), ("B", [8, 16]), ("C", [8])):
+        sdfg.add_array(name, shape, dace.float64, storage=GPU_GLOBAL)
+    sdfg.add_scalar("v", dace.float64, storage=dace.StorageType.Register, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": "0:8"}, schedule=GPU_DEVICE)
+    load, value = state.add_tasklet("load", {"a"}, {"o"}, "o = a"), state.add_access("v")
+    state.add_memlet_path(state.add_read("A"), entry, load, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(load, "o", value, None, dace.Memlet("v[0]"))
+    inner, inner_exit = state.add_map("inner", {"j": "0:16"}, schedule=GPU_DEVICE)
+    fill, store = (state.add_tasklet(name, {"a"}, {"o"}, "o = a") for name in ("fill", "store"))
+    state.add_memlet_path(value, inner, fill, dst_conn="a", memlet=dace.Memlet("v[0]"))
+    state.add_memlet_path(
+        fill, inner_exit, exit_node, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i, j]")
+    )
+    state.add_edge(value, None, store, "a", dace.Memlet("v[0]"))
+    state.add_memlet_path(store, exit_node, state.add_write("C"), src_conn="o", memlet=dace.Memlet("C[i]"))
+    lower(sdfg)
+    assert len(gpu_device_maps(sdfg)) > 1, "the kernel is split"
+    between = [desc for desc in sdfg.arrays.values() if desc.transient and desc.total_size != 1]
+    assert between and all(desc.storage == GPU_GLOBAL for desc in between)
+
+
+# Reproducer (never remove): the kernels in maps of the host were not lowered (#2259 review 5, 10)
+def test_a_kernel_in_a_host_map_absorbs_its_maps():
+    sdfg = dace.SDFG("in_host_map")
+    sdfg.add_array("A", [2, 8, 16], dace.float64, storage=GPU_GLOBAL)
+    state = sdfg.add_state()
+    host = state.add_map("host", {"h": "0:2"}, schedule=dace.ScheduleType.Sequential)
+    kernel = state.add_map("kernel", {"i": "0:8"}, schedule=GPU_DEVICE)
+    device_map(state, "j", 16, None, "A[h, i, j]", (host, kernel), code="b = 1")
+    assert lower(sdfg) == 1
+
+
 if __name__ == "__main__":
+    for build in DEPENDENT:
+        test_maps_that_depend_on_other_iterations_do_not_share_a_kernel(build)
+    test_a_loop_around_a_map_may_index_other_dimensions()
+    test_a_value_between_the_parts_of_a_split_kernel_is_in_device_memory()
+    test_a_kernel_in_a_host_map_absorbs_its_maps()
+    for generator in ("old", "new"):
+        test_a_library_node_in_a_kernel_becomes_part_of_it(generator)
     for order in ("before", "after"):
         test_a_kernel_with_other_writes_beside_a_nested_map_is_split(order)
     test_inner_kernel_with_internal_inout_node_lowers_clean()

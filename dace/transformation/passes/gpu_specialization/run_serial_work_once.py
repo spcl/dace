@@ -12,6 +12,7 @@ from dace.sdfg.state import StateSubgraphView
 from dace.sdfg.utils import concurrent_subgraphs
 from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import TASKLET_EFFECTS
 from dace.transformation.passes.gpu_strided_maps import _wrap_in_map
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols, guard_block
 from dace.transformation.passes.lower_nested_gpu_device_maps import has_map
@@ -36,6 +37,31 @@ def run_in_one_thread(state: SDFGState, component: OrderedSet, one_block: bool) 
         forward_symbols(state, guarded, [BLOCK])
 
 
+def edges_written(state: SDFGState, node: nodes.CodeNode) -> set[str]:
+    return {edge.data.data for edge in state.out_edges(node) if not edge.data.is_empty()}
+
+
+def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bool:
+    """Runs ``component`` in one thread if what it writes needs that; returns whether it does."""
+    storages = {state.sdfg.arrays[name].storage for name in written}
+    if dtypes.StorageType.Register in storages:
+        return False  # Every thread needs the value
+    if any(tasklet.environments & TASKLET_EFFECTS.keys() for tasklet in tasklets_of(component)):
+        return False  # The threads of a block run it together
+    if dtypes.StorageType.GPU_Shared in storages:
+        run_in_one_thread(state, component, one_block=False)
+    elif storages & {dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned}:
+        run_in_one_thread(state, component, one_block=True)
+    else:
+        return False
+    return True
+
+
+def tasklets_of(component: OrderedSet) -> list[nodes.Tasklet]:
+    nested = [n for node in component if isinstance(node, nodes.NestedSDFG) for n, _ in node.sdfg.all_nodes_recursive()]
+    return [node for node in (*component, *nested) if isinstance(node, nodes.Tasklet)]
+
+
 def reset_streams(state: SDFGState) -> int:
     """Empties the streams of ``state`` before it, if they live no longer than the kernel: the host allocates them once."""
     streams = OrderedSet(
@@ -43,6 +69,8 @@ def reset_streams(state: SDFGState) -> int:
         for node in state.data_nodes()
         if isinstance(node.desc(state), data.Stream) and node.desc(state).lifetime.is_automatic
     )
+    # A state that takes elements which it has not pushed itself needs those of the states before it
+    streams -= OrderedSet(node.data for node in state.data_nodes() if state.in_degree(node) == 0)
     if not streams:
         return 0
     before = state.parent_graph.add_state_before(
@@ -79,7 +107,8 @@ class RunSerialWorkOnce(ppl.Pass):
         for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
             if kernel.map.schedule != dtypes.ScheduleType.GPU_Persistent or kernel.map.gpu_grid_strided:
                 continue  # The kernel of a grid-strided map runs only that map
-            # A map of one iteration does not tell how many threads the block has
+            # The maps of one iteration that this pass adds do not tell how many threads the block has
+            sized = has_map(state.scope_subgraph(kernel), (dtypes.ScheduleType.GPU_ThreadBlock,))
             block_size = gpu_helpers.kernel_dimensions(kernel, state.scope_subgraph(kernel)).block_size
             found = 0
             for call in [node for node in state.scope_children()[kernel] if isinstance(node, nodes.NestedSDFG)]:
@@ -87,7 +116,7 @@ class RunSerialWorkOnce(ppl.Pass):
                     call.sdfg.add_symbol(BLOCK, dtypes.int64)
                 call.symbol_mapping[BLOCK] = symbolic.pystr_to_symbolic(kernel.map.params[0])
                 found += self.run_once(call.sdfg)
-            if found and kernel.map.gpu_block_size is None:
+            if found and not sized and kernel.map.gpu_block_size is None:
                 kernel.map.gpu_block_size = block_size
             changed += found
         return changed or None
@@ -103,16 +132,12 @@ class RunSerialWorkOnce(ppl.Pass):
                         if state.entry_node(call) is None and has_map(call.sdfg, dtypes.ScheduleType):
                             forward_symbols(state, call, [BLOCK])
                             changed += self.run_once(call.sdfg)
+                        elif state.entry_node(call) is None:
+                            changed += guard_part(state, OrderedSet([call]), edges_written(state, call))
+                    for tasklet in [node for node in component if isinstance(node, nodes.Tasklet)]:
+                        if state.entry_node(tasklet) is None:
+                            changed += guard_part(state, OrderedSet([tasklet]), edges_written(state, tasklet))
                     continue
-                written = {body.arrays[name].storage for name in view.read_and_write_sets()[1]}
-                if dtypes.StorageType.Register in written:
-                    continue  # Every thread needs the value
-                if dtypes.StorageType.GPU_Shared in written:
-                    run_in_one_thread(state, component, one_block=False)
-                elif written & {dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned}:
-                    run_in_one_thread(state, component, one_block=True)
-                else:
-                    continue
-                changed += 1
+                changed += guard_part(state, component, view.read_and_write_sets()[1])
             changed += reset_streams(state)
         return changed

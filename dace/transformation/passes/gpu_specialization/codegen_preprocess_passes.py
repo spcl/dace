@@ -16,10 +16,17 @@ from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap, 
 from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
 
 
+def leave_barriers_to_pass(sdfg: SDFG) -> None:
+    """Makes the copies in kernels expand without barriers, which ``InsertKernelBarriers`` places where they are needed."""
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, CopyLibraryNode) and is_devicelevel_gpu(state.sdfg, state, node):
+            node.sync = False
+
+
 @properties.make_properties
 class ExpandForKernelBarriers(ppl.Pass):
-    """Expands all library nodes but ``Sync``, and leaves the barriers around copies in kernels to
-    :class:`~dace.transformation.passes.gpu_specialization.insert_kernel_barriers.InsertKernelBarriers`."""
+    """Expands all library nodes but ``Sync``, which
+    :class:`~dace.transformation.passes.gpu_specialization.insert_kernel_barriers.InsertKernelBarriers` counts."""
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -28,9 +35,7 @@ class ExpandForKernelBarriers(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool:
-        for node, state in sdfg.all_nodes_recursive():
-            if isinstance(node, CopyLibraryNode) and is_devicelevel_gpu(state.sdfg, state, node):
-                node.sync = False
+        leave_barriers_to_pass(sdfg)
         sdutil.expand_nodes(sdfg, lambda node: not isinstance(node, Sync))
         # Sets the schedules of the ``Default``-scheduled maps the expansions add
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
