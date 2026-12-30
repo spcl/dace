@@ -46,7 +46,7 @@ from dace.sdfg import (
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import get_node_schedule
-from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
+from dace.sdfg.state import ControlFlowRegion, ReturnBlock, StateSubgraphView
 from dace.transformation import gpu_helpers
 from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
@@ -137,6 +137,22 @@ def mark_device_queues(sdfg: SDFG) -> None:
                     alias._use_gpu_queue = True
 
 
+def runs_once_in_every_call(state: SDFGState) -> bool:
+    """Whether every call of the program runs ``state`` exactly once if ``state`` cannot reach itself: a state of the
+    outermost SDFG that lies on each path through it."""
+    sdfg = state.sdfg
+    if state.parent_graph is not sdfg or sdfg.parent_sdfg is not None:
+        return False
+    if any(isinstance(block, ReturnBlock) for block in sdfg.all_control_flow_blocks()):
+        return False
+    if state is sdfg.start_block:
+        return True
+    others = sdfg.nx.copy()
+    others.remove_node(state)
+    skipping = nx.descendants(others, sdfg.start_block) | {sdfg.start_block}
+    return not any(sink in skipping for sink in sdfg.sink_nodes())
+
+
 def cpu_to_gpu_cpred(sdfg, state, src_node, dst_node):
     """Copy predicate from CPU to GPU that determines when a copy is illegal.
     Returns True if copy is illegal, False otherwise.
@@ -202,6 +218,8 @@ class CUDACodeGen(TargetCodeGenerator):
 
         # Positions at which to deallocate memory pool arrays
         self.pool_release: dict[tuple[SDFG, str], tuple[SDFGState, set[nodes.Node]]] = {}
+        # Every array with such a position, which the end of its lifetime must not free again
+        self.pool_released_early: set[tuple[SDFG, str]] = set()
         self.has_pool = False
 
         # Register dispatchers
@@ -374,6 +392,7 @@ class CUDACodeGen(TargetCodeGenerator):
 
         # Find points where memory should be released to the memory pool
         self._compute_pool_release(sdfg)
+        self.pool_released_early = set(self.pool_release)
 
         # Write GPU context to state structure
         # Deliberately declared WITHOUT an initializer: CompiledSDFG.get_state_struct() recovers
@@ -412,11 +431,9 @@ class CUDACodeGen(TargetCodeGenerator):
                 continue
             self.has_pool = True
 
-            # Keep only global arrays
-            pooled = filter(
-                lambda aname: sdfg.arrays[aname].lifetime.outlives_sdfg,
-                pooled,
-            )
+            # Only a global array is released early: a persistent one lives on across calls, and an external one is
+            # not ours to free
+            pooled = {a for a in pooled if sdfg.arrays[a].lifetime is dtypes.AllocationLifetime.Global}
 
             # Lazily compute reachability and access nodes
             if reachability is None:
@@ -426,11 +443,16 @@ class CUDACodeGen(TargetCodeGenerator):
             reachable = reachability[sdfg.cfg_id]
             access_sets = access_nodes[sdfg.cfg_id]
             for state in sdfg.states():
-                # Find all data descriptors that will no longer be used after this state
+                # Find all data descriptors that will no longer be used after this state. A state in a loop reaches
+                # itself. An array without such a state, or with one that a call may skip or repeat, is freed at the
+                # end of its lifetime.
                 last_state_arrays: set[str] = {
                     s
                     for s in access_sets
-                    if s in pooled and state in access_sets[s] and not (access_sets[s] & reachable[state]) - {state}
+                    if s in pooled
+                    and state in access_sets[s]
+                    and not access_sets[s] & reachable[state]
+                    and runs_once_in_every_call(state)
                 }
 
                 anodes = list(state.data_nodes())
@@ -469,24 +491,6 @@ class CUDACodeGen(TargetCodeGenerator):
                             # will be released
 
                     self.pool_release[(sdfg, aname)] = (state, terminators)
-
-            # If there is unfreed pooled memory, free at the end of the SDFG
-            unfreed = {arr for arr in pooled if (sdfg, arr) not in self.pool_release}
-            if unfreed:
-                # Find or make single sink node
-                sinks = sdfg.sink_nodes()
-                if len(sinks) == 1:
-                    sink = sinks[0]
-                elif len(sinks) > 1:
-                    sink = sdfg.add_state()
-                    for s in sinks:
-                        sdfg.add_edge(s, sink)
-                else:  # len(sinks) == 0:
-                    raise ValueError("End state not found when trying to free pooled memory")
-
-                # Add sink as terminator state
-                for arr in unfreed:
-                    self.pool_release[(sdfg, arr)] = (sink, set())
 
     # Generate final code
     def get_generated_codeobjects(self):
@@ -1157,7 +1161,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
 
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if nodedesc.pool:
-                if (sdfg, dataname) not in self.pool_release:  # If pooled, will be freed somewhere else
+                if (sdfg, node.data) not in self.pool_released_early:
                     cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
                     callsite_stream.write(
                         "DACE_GPU_CHECK(%sFreeAsync(%s, %s));\n" % (self.backend, dataname, cudastream),
