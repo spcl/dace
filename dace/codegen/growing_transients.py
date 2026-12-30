@@ -135,13 +135,12 @@ class GrowthChecks:
                 if symbolic.holds(smaller, sdfg.facts()):
                     continue
             new, old = f"(long long)({sym2cpp(size)})", self.capacity(sdfg, name)
-            message = f'"SDFG {sdfg.name}: an assignment raised the size of the array {name} from "'
             if cpf_lowering.standalone():
-                stop = (
-                    f'fprintf(stderr, "%s%lld to %lld elements, which is not reallocated\\n", {message}, {old}, {new});\n'
-                    "abort();\n"
-                )
+                # As every check of a standalone unit: it ends the program, the comment says why
+                abort = "abort()" if cpf_lowering.standalone_c() else "std::abort()"
+                stop = f"/* SDFG {sdfg.name}: {name} outgrew its allocation, which is not reallocated */\n{abort};\n"
             else:
+                message = f'"SDFG {sdfg.name}: an assignment raised the size of the array {name} from "'
                 stop = (
                     f'throw std::runtime_error(std::string({message}) + std::to_string({old}) + " to " + '
                     f'std::to_string({new}) + " elements, which DaCe does not reallocate.");\n'

@@ -4,9 +4,11 @@
 stops the program with an error; one that does not is left alone."""
 
 import numpy as np
+import pytest
 
 import dace
 from dace import InterstateEdge, Memlet
+from dace.codegen import cpf
 from dace.sdfg.state import LoopRegion
 
 
@@ -31,6 +33,15 @@ def resized(name: str, assignments: dict[str, str], written: str) -> dace.SDFG:
 def test_a_size_that_grows_ahead_of_a_write_stops_the_program():
     code = resized("grows", {"N": "N + 100000"}, "0:N").generate_code()[0].clean_code
     assert "which DaCe does not reallocate" in code
+
+
+# Reproducer (never remove): the check of a standalone C unit printed fprintf without its header, CPF did not compile
+# (tests/codegen/cpf/test_emission_c.py::test_a_stack_array_the_frame_allocates_is_cast_in_c)
+@pytest.mark.parametrize("language", ["c++", "c"])
+def test_the_check_of_a_standalone_unit_compiles_and_aborts(language):
+    code = cpf.render(resized(f"grows_standalone_{len(language)}", {"N": "N + 100000"}, "0:N"), language=language).code
+    assert "outgrew its allocation" in code
+    assert "abort();" in code
 
 
 def test_the_size_is_compared_after_all_assignments_of_an_edge():
@@ -121,6 +132,8 @@ def test_the_capacity_of_a_nested_transient_belongs_to_the_thread():
 
 if __name__ == "__main__":
     test_a_size_that_grows_ahead_of_a_write_stops_the_program()
+    test_the_check_of_a_standalone_unit_compiles_and_aborts("c++")
+    test_the_check_of_a_standalone_unit_compiles_and_aborts("c")
     test_the_size_is_compared_after_all_assignments_of_an_edge()
     test_a_size_that_shrinks_keeps_the_values()
     test_a_size_that_grows_ahead_of_a_constant_write_is_left_alone()
