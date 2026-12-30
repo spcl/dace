@@ -522,6 +522,45 @@ def _accessible(sdfg: "dace.sdfg.SDFG", container: str, context: dict[str, bool]
     return True
 
 
+def only_guarded_below(state: "dace.sdfg.SDFGState", edge: Any, resolver: Any) -> bool:
+    """Whether every access behind the nested SDFG connector(s) ``edge`` leads to is in a branch or provably not below
+    its container. A dynamic memlet propagated out of such a read (``s[k - 1]`` under ``k != 0``) states the range
+    without the guard."""
+    # Avoid import loop
+    from dace.sdfg import nodes as nd
+
+    for leaf in state.memlet_tree(edge).leaves():
+        node, conn = (leaf.dst, leaf.dst_conn) if isinstance(leaf.dst, nd.NestedSDFG) else (leaf.src, leaf.src_conn)
+        if not isinstance(node, nd.NestedSDFG):
+            return False
+        for inner in node.sdfg.states():
+            if in_branch(inner):
+                continue
+            for access in inner.data_nodes():
+                if access.data != conn:
+                    continue
+                for access_edge in inner.all_edges(access):
+                    memlet = access_edge.data
+                    subset = memlet.subset if memlet.data == conn else memlet.other_subset
+                    if memlet.is_empty() or subset is None:
+                        continue
+                    offsets = node.sdfg.arrays[conn].offset
+                    provable = all(
+                        symbolic.holds(
+                            symbolic.Relation(
+                                symbolic.RelationKind.LE,
+                                sympy.Integer(0),
+                                (low.expr if isinstance(low, symbolic.SymExpr) else low) + off,
+                            ),
+                            resolver.facts_at(inner, access),
+                        )
+                        for low, off in zip(subset.min_element(), offsets)
+                    )
+                    if not provable and not only_guarded_below(inner, access_edge, resolver):
+                        return False
+    return True
+
+
 @functools.lru_cache(maxsize=16384)
 def _is_negative_index(index: symbolic.SymbolicType | int, offset: symbolic.SymbolicType | int) -> bool:
     """
@@ -1405,7 +1444,8 @@ def validate_state(
                 ):
                     # In case of dynamic memlet, only output a warning
                     if e.data.dynamic:
-                        warnings.warn(f"Potential negative out-of-bounds memlet subset: {e}")
+                        if not only_guarded_below(state, e, resolver):
+                            warnings.warn(f"Potential negative out-of-bounds memlet subset: {e}")
                     else:
                         raise InvalidSDFGEdgeError(
                             "Memlet subset negative out-of-bounds", state.parent_graph, state_id, eid
@@ -1445,7 +1485,8 @@ def validate_state(
                     lambda: resolver.facts_at(state, other_subset_node),
                 ):
                     if e.data.dynamic:
-                        warnings.warn(f"Potential negative out-of-bounds memlet other_subset: {e}")
+                        if not only_guarded_below(state, e, resolver):
+                            warnings.warn(f"Potential negative out-of-bounds memlet other_subset: {e}")
                     else:
                         raise InvalidSDFGEdgeError(
                             "Memlet other_subset negative out-of-bounds", state.parent_graph, state_id, eid
