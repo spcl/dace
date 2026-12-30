@@ -388,8 +388,7 @@ class NewGPUCodeGen(CUDACodeGen):
             self._dispatcher, sdfg, state, edge, src_node, dst_node
         )
         if (
-            src.storage != dtypes.StorageType.GPU_Shared
-            or dst.storage != dtypes.StorageType.GPU_Global
+            dst.storage != dtypes.StorageType.GPU_Global
             or len(copy_shape) != 1
             or symbolic.issymbolic(copy_shape[0], sdfg.constants)
         ):
@@ -514,6 +513,9 @@ class KernelSpec:
         self.args_typed: list[str] = args_typed
 
         cudaCodeGen._in_device_code = False
+        cudaCodeGen.collect_nested_arguments(dfg_scope)
+        self.args_as_input += [name for _, name, _ in cudaCodeGen.extra_nsdfg_args]
+        args_typed += [argument.declare(name) for argument, name, _ in cudaCodeGen.extra_nsdfg_args]
 
         # The kernel wrapper function runs on the host; its signature receives __state,
         # every kernel argument, and exactly one gpuStream_t handle.
@@ -536,6 +538,7 @@ class KernelSpec:
         self.kernel_wrapper_args_as_input: list[str] = (
             ["__state"]
             + [ptr(name, data, sdfg, cudaCodeGen._frame) for name, data in self.arglist.items()]
+            + [outer_name for _, _, outer_name in cudaCodeGen.extra_nsdfg_args]
             + [stream_arg]
         )
 

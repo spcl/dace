@@ -71,26 +71,13 @@ def generate_code_helper(sdfg: dace.SDFG):
         return sdfg.generate_code()
 
 
-def test_a_device_copy_with_an_undecidable_competing_write_is_not_emitted_on_the_host():
-    sdfg = kernel_and_copy_into_one_array_sdfg()
-    frame = [code for code in generate_code_helper(sdfg) if code.title == "Frame"]
-    assert len(frame) == 1, "expected exactly one frame code object"
-    code = frame[0].clean_code
-
-    assert "CopyND" not in code, "the device-to-device copy was emitted as a host copy"
-    assert f"{common.get_gpu_backend()}MemcpyAsync" in code, "the device-to-device copy was not emitted as a GPU copy"
-
-
-def test_copies_out_of_one_source_into_different_arrays_are_all_emitted_on_the_device():
-    sdfg = one_source_copied_into_two_arrays_sdfg()
-    frame = [code for code in generate_code_helper(sdfg) if code.title == "Frame"]
-    assert len(frame) == 1, "expected exactly one frame code object"
-    code = frame[0].clean_code
-
-    assert "CopyND" not in code, "a device-to-device copy was emitted as a host copy"
-    assert code.count(f"{common.get_gpu_backend()}MemcpyAsync") == 2, (
-        "expected both device-to-device copies as GPU copies"
-    )
+@pytest.mark.parametrize(
+    "build, copies", ((kernel_and_copy_into_one_array_sdfg, 1), (one_source_copied_into_two_arrays_sdfg, 2))
+)
+def test_a_device_copy_with_an_undecidable_competing_write_is_not_emitted_on_the_host(build, copies):
+    (frame,) = (code.clean_code for code in generate_code_helper(build()) if code.title == "Frame")
+    assert "CopyND" not in frame, "a device-to-device copy was emitted as a host copy"
+    assert frame.count(f"{common.get_gpu_backend()}MemcpyAsync") == copies
 
 
 def test_a_device_copy_left_implicit_is_an_error_rather_than_a_host_copy():
@@ -103,6 +90,10 @@ def test_a_device_copy_left_implicit_is_an_error_rather_than_a_host_copy():
 
 
 if __name__ == "__main__":
-    test_a_device_copy_with_an_undecidable_competing_write_is_not_emitted_on_the_host()
-    test_copies_out_of_one_source_into_different_arrays_are_all_emitted_on_the_device()
+    test_a_device_copy_with_an_undecidable_competing_write_is_not_emitted_on_the_host(
+        kernel_and_copy_into_one_array_sdfg, 1
+    )
+    test_a_device_copy_with_an_undecidable_competing_write_is_not_emitted_on_the_host(
+        one_source_copied_into_two_arrays_sdfg, 2
+    )
     test_a_device_copy_left_implicit_is_an_error_rather_than_a_host_copy()

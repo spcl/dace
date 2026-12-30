@@ -8,25 +8,12 @@ from dace import SDFG, dtypes, nodes, properties
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.sync import Sync
 from dace.sdfg import SDFGState, infer_types
+from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap, to_3d_dims, validate_block_size_limits
 from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
-
-
-@properties.make_properties
-class InferDefaultSchedulesAndStorages(ppl.Pass):
-    """:func:`~dace.sdfg.infer_types.set_default_schedule_and_storage_types`: the GPU passes read final schedules."""
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Descriptors | ppl.Modifies.Nodes
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> None:
-        infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
 
 @properties.make_properties
@@ -44,7 +31,7 @@ class ExpandForKernelBarriers(ppl.Pass):
         for node, state in sdfg.all_nodes_recursive():
             if isinstance(node, CopyLibraryNode) and is_devicelevel_gpu(state.sdfg, state, node):
                 node.sync = False
-        sdfg.expand_library_nodes(skip=(Sync,))
+        sdutil.expand_nodes(sdfg, lambda node: not isinstance(node, Sync))
         # Sets the schedules of the ``Default``-scheduled maps the expansions add
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
         return True
@@ -128,6 +115,5 @@ class ReinferConnectorTypes(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool:
         invalidate_array_connectors(sdfg)
-        for nsdfg in sdfg.all_sdfgs_recursive():
-            infer_types.infer_connector_types(nsdfg)
+        infer_types.infer_connector_types(sdfg)
         return True

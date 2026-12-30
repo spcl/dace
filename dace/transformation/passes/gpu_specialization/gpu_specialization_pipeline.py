@@ -6,7 +6,6 @@ from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import (
     AddThreadBlockMaps,
     ExpandForKernelBarriers,
-    InferDefaultSchedulesAndStorages,
     ReinferConnectorTypes,
 )
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
@@ -24,7 +23,7 @@ from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToAr
 
 class GPUCodegenPreprocessPipeline(Pipeline):
     """Brings a root SDFG to the form the new GPU codegen emits. Expects the dynamic thread-block and
-    nested ``GPU_Device`` maps lowered."""
+    nested ``GPU_Device`` maps lowered, and default schedules and storages set."""
 
     def __init__(self):
         # Order requirements:
@@ -40,7 +39,6 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         scalar_promotion.gpu = True
         super().__init__(
             [
-                InferDefaultSchedulesAndStorages(),
                 RunSerialWorkOnce(),
                 ConvertLengthOneArraysToScalars(),
                 scalar_promotion,

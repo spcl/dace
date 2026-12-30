@@ -17,11 +17,6 @@ def persistent_blocks_name(handle: str) -> str:
     return f"__dace_persistent_blocks_{handle}"
 
 
-def sizing_code(handle: str) -> str:
-    """The C++ body of the native expansion sizing the kernel labeled ``handle``."""
-    return f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(handle)}(__state);"
-
-
 @library.node
 class ComputePersistentKernelRange(nodes.LibraryNode):
     """Writes to :data:`RESIDENT_BLOCKS_CONNECTOR` how many blocks of the cooperative kernel whose map is labeled
@@ -69,7 +64,7 @@ class ExpandNative(ExpandTransformation):
             node.name,
             {},
             {RESIDENT_BLOCKS_CONNECTOR: dtypes.int32},
-            sizing_code(node.kernel_handle),
+            f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(node.kernel_handle)}(__state);",
             language=dtypes.Language.CPP,
             side_effects=True,
         )

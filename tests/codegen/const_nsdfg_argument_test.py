@@ -7,11 +7,13 @@ for array references as well as scalars. Codegen only; nothing is compiled or ru
 
 import re
 
+import pytest
+
 import dace
 from dace.codegen.targets.cpu import CPUCodeGen
 
 
-def _signature(inner: dace.SDFG, in_conns, out_conns, wirings) -> str:
+def _signature(inner: dace.SDFG, in_conns, out_conns, wirings, on_gpu: bool = False) -> str:
     """Build ``map -> inner`` and return the emitted parameter list of ``inner``.
 
     ``wirings``: list of ``(connector, outer_name, subset, is_input)``.
@@ -19,9 +21,11 @@ def _signature(inner: dace.SDFG, in_conns, out_conns, wirings) -> str:
     sdfg = dace.SDFG("outer_" + inner.name)
     for _conn, oname, _sub, _isin in wirings:
         if oname not in sdfg.arrays:
-            sdfg.add_array(oname, (16, 8), dace.float64)
+            storage = dace.StorageType.GPU_Global if on_gpu else dace.StorageType.Default
+            sdfg.add_array(oname, (16, 8), dace.float64, storage=storage)
     state = sdfg.add_state("main")
-    entry, exit_ = state.add_map("m", dict(i="0:16"))
+    schedule = dace.ScheduleType.GPU_Device if on_gpu else dace.ScheduleType.Default
+    entry, exit_ = state.add_map("m", dict(i="0:16"), schedule=schedule)
     nsdfg = state.add_nested_sdfg(inner, dict.fromkeys(in_conns), dict.fromkeys(out_conns))
     for conn, oname, sub, is_input in wirings:
         access = state.add_access(oname)
@@ -76,20 +80,24 @@ def _inner_with_view(name: str, write_through_view: bool) -> dace.SDFG:
     return g
 
 
-def test_readonly_input_is_const_and_written_output_is_not():
-    sig = _signature(_inner_copy("roarr"), {"a"}, {"b"}, [("a", "A", "i,0:8", True), ("b", "B", "i,0:8", False)])
+@pytest.mark.parametrize("on_gpu", (False, True))
+def test_readonly_input_is_const_and_written_output_is_not(on_gpu):
+    sig = _signature(
+        _inner_copy("roarr"), {"a"}, {"b"}, [("a", "A", "i,0:8", True), ("b", "B", "i,0:8", False)], on_gpu
+    )
     assert _param(sig, "A").startswith("const "), _param(sig, "A")
     assert not _param(sig, "B").startswith("const "), _param(sig, "B")
 
 
-def test_inout_array_is_not_const():
+@pytest.mark.parametrize("on_gpu", (False, True))
+def test_inout_array_is_not_const(on_gpu):
     g = dace.SDFG("inout")
     g.add_array("d", (8,), dace.float64)
     s = g.add_state("s")
     s.add_mapped_tasklet(
         "inc", dict(j="0:8"), {"v": dace.Memlet("d[j]")}, "w = v + 1.0", {"w": dace.Memlet("d[j]")}, external_edges=True
     )
-    sig = _signature(g, {"d"}, {"d"}, [("d", "D", "i,0:8", True), ("d", "D", "i,0:8", False)])
+    sig = _signature(g, {"d"}, {"d"}, [("d", "D", "i,0:8", True), ("d", "D", "i,0:8", False)], on_gpu)
     assert not _param(sig, "D").startswith("const "), _param(sig, "D")
 
 
@@ -119,7 +127,9 @@ def test_mutated_descriptors_follows_view_direction():
 
 
 if __name__ == "__main__":
-    test_readonly_input_is_const_and_written_output_is_not()
-    test_inout_array_is_not_const()
+    for on_gpu in (False, True):
+        test_readonly_input_is_const_and_written_output_is_not(on_gpu)
+    for on_gpu in (False, True):
+        test_inout_array_is_not_const(on_gpu)
     test_a_read_view_of_a_const_input_is_emitted_const()
     test_mutated_descriptors_follows_view_direction()

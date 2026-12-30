@@ -12,7 +12,6 @@ from dace.libraries.standard.environments.cuda import BlockBarrier
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.gpu_specialization.helpers import kernel_accesses
 from dace.transformation.passes.gpu_specialization.insert_kernel_barriers import InsertKernelBarriers
 from tests.passes.kernel_race_checker import races
 
@@ -388,27 +387,6 @@ def test_a_barrier_that_not_all_threads_reach_is_an_error():
         InsertKernelBarriers().apply_pass(diverging_branch(accesses, "inside"), {})
 
 
-def test_work_that_completes_by_its_own_event_waits_only_before_its_memory_is_reused():
-    """The entry that an asynchronous copy needs: its readers wait for the event, the next copy for the readers."""
-    environment = "tests.asynchronous_copy"
-
-    def build(inner):
-        state = inner.add_state(is_start_block=True)
-        copy(state, "A", "S").environments = {environment}
-        state = inner.add_state_after(state, "use")
-        block_map(state, "S[t]", "B[t]")
-        copy(inner.add_state_after(state, "again"), "C", "S").environments = {environment}
-
-    kernel_accesses.TASKLET_EFFECTS[environment] = kernel_accesses.Effects(own_event=True)
-    try:
-        sdfg = kernel("own_event", build)
-        assert InsertKernelBarriers().apply_pass(sdfg, {}) == 1
-    finally:
-        del kernel_accesses.TASKLET_EFFECTS[environment]
-    last = next(state for state in sdfg.all_control_flow_blocks(recursive=True) if state.label == "again")
-    assert sum(isinstance(node, Sync) for node in last.nodes()) == 1
-
-
 def test_the_blocks_of_a_persistent_kernel_wait_for_each_other_only_for_global_memory():
     def build(inner):
         state = inner.add_state(is_start_block=True)
@@ -588,7 +566,6 @@ if __name__ == "__main__":
         test_only_a_pop_of_the_whole_block_gives_all_threads_the_same_count(popped)
     test_the_barriers_of_a_branch_that_threads_decide_differently_are_around_it()
     test_a_barrier_that_not_all_threads_reach_is_an_error()
-    test_work_that_completes_by_its_own_event_waits_only_before_its_memory_is_reused()
     test_the_blocks_of_a_persistent_kernel_wait_for_each_other_only_for_global_memory()
     for is_there in (False, True):
         test_the_grid_waits_between_nested_device_maps(is_there)

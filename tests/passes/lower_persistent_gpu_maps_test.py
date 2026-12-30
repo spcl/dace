@@ -215,23 +215,15 @@ def test_a_device_map_mixing_static_and_dynamic_thread_block_maps_is_refused():
         LowerPersistentGPUMaps().apply_pass(sdfg, {})
 
 
-def test_a_persistent_kernel_with_two_parameters_is_refused():
-    """The grid is one-dimensional, so a kernel map has one parameter."""
-    sdfg = persistent_kernel(tiled=False, name="two_parameter_kernel")
-    kernel = kernel_of(sdfg)
-    kernel.map.params = ["ignore", "other"]
-    kernel.map.range = dace.subsets.Range([(0, 0, 1), (0, 0, 1)])
-    with pytest.raises(NotImplementedError, match="more than one parameter"):
-        LowerPersistentGPUMaps().apply_pass(sdfg, {})
-
-
-def test_a_two_dimensional_device_map_in_a_persistent_kernel_is_refused():
-    """The grid-stride loop covers one dimension."""
-    sdfg = persistent_kernel(tiled=False, name="two_dimensional_device_map")
-    device = strided_map(sdfg)
-    device.map.params = ["i", "j"]
-    device.map.range = dace.subsets.Range([(0, N - 1, 1), (0, 0, 1)])
-    with pytest.raises(NotImplementedError, match="is not 1D"):
+@pytest.mark.parametrize(
+    "find, message", ((kernel_of, "more than one parameter"), (strided_map, "is not 1D")), ids=("kernel", "device_map")
+)
+def test_a_second_dimension_in_a_persistent_kernel_is_refused(find, message):
+    sdfg = persistent_kernel(tiled=False, name="two_dimensions")
+    entry = find(sdfg)
+    entry.map.params = [*entry.map.params, "other"]
+    entry.map.range = dace.subsets.Range([*entry.map.range, (0, 0, 1)])
+    with pytest.raises(NotImplementedError, match=message):
         LowerPersistentGPUMaps().apply_pass(sdfg, {})
 
 
@@ -291,17 +283,10 @@ def test_the_persistent_grid_is_the_occupancy_share_of_the_device():
     assert "resident_blocks = __dace_persistent_blocks_kernel(__state);" in code
     assert "dim3(__dace_blocks_kernel, 1, 1)" in code
     assert "dace_number_blocks" not in code
-
-
-def test_the_launcher_receives_the_block_count_symbol():
-    """The block count is defined on an interstate edge, yet the kernel launcher must take it as an argument."""
-    sdfg = persistent_kernel(tiled=False, name="launcher_block_count")
-    lower(sdfg)
-    code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    # An interstate edge defines the block count, yet the launcher takes it as an argument
     signature = re.search(r"void __dace_runkernel_kernel\w*\(([^)]*)\)", code).group(1)
     call = re.search(r"__dace_runkernel_kernel\w*\((__state[^;]*)\);", code).group(1)
-    assert "int __dace_blocks_kernel" in signature
-    assert "__dace_blocks_kernel" in call
+    assert "int __dace_blocks_kernel" in signature and "__dace_blocks_kernel" in call
 
 
 def test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol():
@@ -331,12 +316,11 @@ if __name__ == "__main__":
     for tiled in [False, True]:
         test_the_lowered_persistent_kernel_computes_each_element_once(tiled)
     test_a_device_map_mixing_static_and_dynamic_thread_block_maps_is_refused()
-    test_a_persistent_kernel_with_two_parameters_is_refused()
-    test_a_two_dimensional_device_map_in_a_persistent_kernel_is_refused()
+    test_a_second_dimension_in_a_persistent_kernel_is_refused(kernel_of, "more than one parameter")
+    test_a_second_dimension_in_a_persistent_kernel_is_refused(strided_map, "is not 1D")
     test_nested_device_maps_in_a_persistent_kernel_are_refused()
     test_the_sizing_node_must_name_an_existing_kernel()
     test_the_thread_index_is_linear_over_a_multidimensional_block()
     test_a_persistent_kernel_is_sized_on_the_host_before_its_state()
     test_the_persistent_grid_is_the_occupancy_share_of_the_device()
-    test_the_launcher_receives_the_block_count_symbol()
     test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol()

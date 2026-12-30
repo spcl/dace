@@ -446,6 +446,8 @@ def test_the_search_waits_for_its_counters_and_empties_its_queues():
     assert len(queues) == 2
     for queue in queues:
         assert re.search(rf"\b{queue}\.push\(", code)
+        # The host allocates the queue, so the kernel and its launcher take it as an argument
+        assert len(re.findall(rf"void [^;{{]*\bdace::GPUStream<int, \w+> {queue}\b", code)) >= 3
 
 
 # Actual execution

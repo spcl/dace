@@ -9,7 +9,7 @@ from dace.codegen.dispatcher import DefinedType
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.targets.cpp import sym2cpp
 from dace.codegen.targets.cuda import (
-    block_index_definitions,
+    index_definitions,
     kernel_launch_qualifiers,
 )
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
@@ -63,7 +63,7 @@ def generate_kernel_scope(
 
         index_types = kernel_spec.index_types
         chiplets, chunk = codegen._kernel_chiplet_count, codegen._kernel_chiplet_chunk
-        for param, expression in block_index_definitions(kernel_entry_node.map, index_types, chiplets, chunk):
+        for param, expression in index_definitions("blockIdx", kernel_entry_node.map, index_types, chiplets, chunk):
             dtype = index_types[param]
             definition = f"{dtype.ctype} {param} = {expression};"
             callsite_stream.write(definition, cfg, state_id, kernel_entry_node)

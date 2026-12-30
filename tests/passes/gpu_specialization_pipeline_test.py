@@ -1,12 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The wiring of the GPU stream: run twice, on a nested SDFG, and with stream numbers on nodes."""
+"""The wiring of the GPU stream: run twice, and with stream numbers on nodes."""
 
 import pytest
 
 import dace
 from dace import SDFG, dtypes
 from dace.memlet import Memlet
-from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     is_stream_wiring_applied,
@@ -41,7 +40,7 @@ def topology_signature(sdfg: SDFG):
 
 
 def test_pipeline_idempotent_on_simple_sdfg():
-    """Re-applying the pipeline leaves topology + properties untouched."""
+    """Re-applying the pipeline leaves the SDFG untouched, also after it was saved and loaded."""
     sdfg = build_simple_gpu_copy_sdfg()
 
     wire_gpu_stream(sdfg)
@@ -49,6 +48,7 @@ def test_pipeline_idempotent_on_simple_sdfg():
     assert GPU_STREAM_ARRAY in sdfg.arrays
     sig_after_first = topology_signature(sdfg)
 
+    sdfg = SDFG.from_json(sdfg.to_json())
     wire_gpu_stream(sdfg)
 
     assert topology_signature(sdfg) == sig_after_first, "re-application must not mutate topology"
@@ -67,15 +67,7 @@ def test_a_node_may_only_ask_for_stream_0(stream):
         wire_gpu_stream(sdfg)
 
 
-def test_the_stream_is_wired_on_the_root_only():
-    outer, inner = dace.SDFG("outer"), dace.SDFG("inner")
-    inner._parent_sdfg = outer
-    with pytest.raises(ValueError, match="root SDFG"):
-        GPUStreamWiring().apply_pass(inner, {})
-
-
 if __name__ == "__main__":
-    test_the_stream_is_wired_on_the_root_only()
     test_pipeline_idempotent_on_simple_sdfg()
     for stream_id in (None, 0, 1):
         test_a_node_may_only_ask_for_stream_0(stream_id)

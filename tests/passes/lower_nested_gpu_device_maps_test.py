@@ -421,22 +421,9 @@ def test_an_inner_param_reusing_a_kernel_param_gets_its_own_dimension():
     b_write = next(e for e in state.edges() if e.data.data == "B" and isinstance(e.src, dace.nodes.Tasklet))
     assert str(b_write.data.subset) == "i", b_write.data.subset
 
-
-@pytest.mark.gpu
-def test_the_flattened_kernel_computes_both_indices():
-    """Outer and inner writes each land at their own index on the GPU."""
-    import cupy  # Only present on GPU runners.
-
-    sdfg = build_inner_kernel_reusing_the_outer_param("inner_reuses_outer_param_run")
-    lower(sdfg)
-    A = cupy.zeros((3, 4), dtype=cupy.float64)
-    B = cupy.zeros((1,), dtype=cupy.float64)
-
-    sdfg(A=A, B=B)
-
-    expected = np.array([[0.0, 1.0, 2.0, 3.0], [10.0, 11.0, 12.0, 13.0], [20.0, 21.0, 22.0, 23.0]])
-    assert np.array_equal(cupy.asnumpy(A), expected)
-    assert cupy.asnumpy(B).tolist() == [7.0]
+    A, B = np.zeros((3, 4)), np.zeros(1)
+    run_on_cpu(sdfg, A=A, B=B)
+    assert np.array_equal(A, 10.0 * np.arange(3)[:, None] + np.arange(4)) and B[0] == 7
 
 
 def test_an_inner_param_shadowing_a_nested_symbol_is_renamed():
@@ -524,9 +511,6 @@ def test_sibling_bounds_carrying_an_overapproximation_are_unioned():
     assert widest == dace.symbolic.pystr_to_symbolic("J + 1"), end
 
 
-# Persistent kernels ###################################################################################################
-
-
 # Reproducer (never remove): code beside a nested device map ran once per iteration of that map (#2259 review 4, 3)
 @pytest.mark.parametrize("beside", ("before", "after"))
 def test_a_kernel_with_other_writes_beside_a_nested_map_is_split(beside):
@@ -592,7 +576,6 @@ if __name__ == "__main__":
     for inner_range, loop_var, unavailable in [("__k:__k + 4", None, "__k"), ("0:t + 1", "t", "'t'")]:
         test_a_bound_the_host_cannot_evaluate_is_refused(inner_range, loop_var, unavailable)
     test_an_inner_param_reusing_a_kernel_param_gets_its_own_dimension()
-    test_the_flattened_kernel_computes_both_indices()
     test_an_inner_param_shadowing_a_nested_symbol_is_renamed()
     test_a_transient_local_to_the_inner_body_moves_with_it()
     test_a_sequential_map_below_the_kernel_is_not_absorbed()

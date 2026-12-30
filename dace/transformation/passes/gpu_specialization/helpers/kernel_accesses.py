@@ -59,8 +59,6 @@ class Effects:
     block_barrier: bool = False
     #: The threads of the block run it together, with a barrier before it, and get the same outputs, which are complete
     block_collective: bool = False
-    #: Its writes complete by an event that their readers wait for, so a barrier does not make them visible
-    own_event: bool = False
     #: It empties the queues it writes to
     queue_reset: bool = False
 
@@ -96,7 +94,6 @@ class Access:
     apart: frozenset = frozenset()
     #: Whether a whole warp or block does it together, also inside a thread-block map
     collective: bool = False
-    own_event: bool = False
     #: The widest barrier since then
     synced: Level = Level.THREAD
 
@@ -105,7 +102,7 @@ def barrier_between(first: Access, second: Access) -> Level:
     """The barrier ``second`` needs after ``first``; ``THREAD`` if none."""
     if first.container != second.container and UNKNOWN not in (first.container, second.container):
         return Level.THREAD
-    if first.kind == second.kind != WRITE or (first.own_event and first.kind == WRITE and second.kind == READ):
+    if first.kind == second.kind != WRITE:
         return Level.THREAD
     needed = max(first.reach, second.reach)
     if needed == Level.BLOCK:
@@ -374,7 +371,7 @@ class KernelAccesses:
             kind = READ if edge.dst is node else self.write_kind(state, edge)
             for access in self.access(state, node, edge.data.data, kind, edge.data.subset):
                 kind = WRITE if effects.queue_reset else access.kind
-                found.add(replace(access, kind=kind, own_event=effects.own_event))
+                found.add(replace(access, kind=kind))
         if effects.block_barrier:
             found.add(
                 Access((state.sdfg, f"scratch memory of {node.guid}"), WRITE, node.label, Level.BLOCK, collective=True)
@@ -387,7 +384,6 @@ class KernelAccesses:
         return Effects(
             block_barrier=any(e.block_barrier for e in declared),
             block_collective=any(e.block_collective for e in declared),
-            own_event=any(e.own_event for e in declared),
             queue_reset=any(e.queue_reset for e in declared),
         )
 

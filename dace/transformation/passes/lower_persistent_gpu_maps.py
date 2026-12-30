@@ -107,12 +107,9 @@ def size_persistent_map(state: SDFGState, kernel: nodes.MapEntry, taken: Ordered
     taken.update((blocks, value))
     sdfg.add_scalar(value, dtypes.int32, transient=True)
     sdfg.add_symbol(blocks, dtypes.int32)
-    sizing_state = state.parent_graph.add_state_before(state, f"{kernel.map.label}_size")
+    sizing_state = state.parent_graph.add_state_before(state, f"{kernel.map.label}_size", assignments={blocks: value})
     sizing = ComputePersistentKernelRange(f"{kernel.map.label}_size", kernel_handle=kernel.map.label)
     sizing_state.add_edge(sizing, RESIDENT_BLOCKS_CONNECTOR, sizing_state.add_write(value), None, Memlet(f"{value}[0]"))
-    for edge in state.parent_graph.in_edges(state):
-        if edge.src is sizing_state:
-            edge.data.assignments[blocks] = value
     kernel.map.range = subsets.Range([(0, symbolic.pystr_to_symbolic(blocks) - 1, 1)])
 
 
@@ -125,7 +122,7 @@ def lower_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> int:
     :raises NotImplementedError: A device map is not one-dimensional or is nested in another.
     """
     inside = list(state.all_nodes_between(kernel, state.exit_node(kernel)))
-    if not has_map(inside, (dtypes.ScheduleType.GPU_Device,)):
+    if not has_map(StateSubgraphView(state, inside), (dtypes.ScheduleType.GPU_Device,)):
         return 0
     if len(inside) == 1 and isinstance(inside[0], nodes.NestedSDFG):
         call = inside[0]
@@ -137,7 +134,7 @@ def lower_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> int:
 
     id_state, ids = add_grid_position(call, kernel.map)
     lowered = stride_device_maps(body, id_state, ids)
-    if has_map([n for s in body.states() for n in s.nodes()], (dtypes.ScheduleType.GPU_Device,)):
+    if has_map(body, (dtypes.ScheduleType.GPU_Device,)):
         raise NotImplementedError(f"The persistent kernel {kernel.map.label} has device maps nested in others")
     return lowered
 

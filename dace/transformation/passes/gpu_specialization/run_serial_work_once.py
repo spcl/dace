@@ -12,21 +12,12 @@ from dace.sdfg.state import StateSubgraphView
 from dace.sdfg.utils import concurrent_subgraphs
 from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.gpu_strided_maps import _wrap_in_map
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols, guard_block
 from dace.transformation.passes.lower_nested_gpu_device_maps import has_map
 
 #: The symbol that holds the block of the grid, in the body of a persistent kernel and below
 BLOCK = "__dace_blk"
-#: Whatever a map does, the lowering of the kernel has spread it over the threads
-ANY_MAP = tuple(dtypes.ScheduleType)
-
-
-def written_storages(state: SDFGState, component: OrderedSet) -> OrderedSet:
-    return OrderedSet(
-        node.desc(state).storage
-        for node in component
-        if isinstance(node, nodes.AccessNode) and state.in_degree(node) > 0
-    )
 
 
 def run_in_one_thread(state: SDFGState, component: OrderedSet, one_block: bool) -> None:
@@ -37,21 +28,9 @@ def run_in_one_thread(state: SDFGState, component: OrderedSet, one_block: bool) 
     # A copy has no other nodes
     part = StateSubgraphView(state, list(component - ends or component))
     call = helpers.nest_state_subgraph(state.sdfg, state, part, name=f"once_{state.label}")
-    entry, exit_node = state.add_map(call.label, {"__dace_once": "0:1"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
-    for edge in state.in_edges(call):
-        state.remove_edge(edge)
-        connector = None if edge.data.is_empty() else edge.dst_conn
-        state.add_memlet_path(edge.src, entry, call, dst_conn=connector, memlet=edge.data, propagate=False)
-    for edge in state.out_edges(call):
-        state.remove_edge(edge)
-        connector = None if edge.data.is_empty() else edge.src_conn
-        state.add_memlet_path(call, exit_node, edge.dst, src_conn=connector, memlet=edge.data, propagate=False)
-    if state.in_degree(call) == 0:
-        state.add_nedge(entry, call, Memlet())
-    if state.out_degree(call) == 0:
-        state.add_nedge(call, exit_node, Memlet())
+    entry = _wrap_in_map(state, call, ["__dace_once"], ["0:1"], dtypes.ScheduleType.GPU_ThreadBlock)
     if one_block:
-        scope = StateSubgraphView(state, [entry, call, exit_node])
+        scope = state.scope_subgraph(entry)
         guarded = helpers.nest_state_subgraph(state.sdfg, state, scope, name=f"first_block_{state.label}")
         guard_block(guarded.sdfg, guarded.sdfg.start_block, f"{BLOCK} == 0")
         forward_symbols(state, guarded, [BLOCK])
@@ -117,14 +96,15 @@ class RunSerialWorkOnce(ppl.Pass):
         """Handles the states of ``body`` and of the nested SDFGs with maps in it."""
         changed = 0
         for state in list(body.states()):
-            for component in [OrderedSet(view.nodes()) for view in concurrent_subgraphs(state)]:
-                if has_map(component, ANY_MAP):
+            for view in concurrent_subgraphs(state):
+                component = OrderedSet(view.nodes())
+                if has_map(view, dtypes.ScheduleType):
                     for call in [node for node in component if isinstance(node, nodes.NestedSDFG)]:
-                        if state.entry_node(call) is None and has_map([call], ANY_MAP):
+                        if state.entry_node(call) is None and has_map(call.sdfg, dtypes.ScheduleType):
                             forward_symbols(state, call, [BLOCK])
                             changed += self.run_once(call.sdfg)
                     continue
-                written = written_storages(state, component)
+                written = {body.arrays[name].storage for name in view.read_and_write_sets()[1]}
                 if dtypes.StorageType.Register in written:
                     continue  # Every thread needs the value
                 if dtypes.StorageType.GPU_Shared in written:

@@ -26,83 +26,42 @@ class CUDA:
     dependencies = []
 
 
+class TaskletProperty:
+    """An environment that needs nothing, and only says something of its tasklets."""
+
+    cmake_minimum_version = None
+    cmake_packages = []
+    cmake_variables = {}
+    cmake_includes = []
+    cmake_libraries = []
+    cmake_compile_flags = []
+    cmake_link_flags = []
+    cmake_files = []
+
+    headers = []
+    state_fields = []
+    init_code = ""
+    finalize_code = ""
+    dependencies = [CUDA]
+
+
 @dace.library.environment
-class CooperativeLaunch:
+class CooperativeLaunch(TaskletProperty):
     """Of a tasklet that makes the blocks of a grid wait for each other: the device must run all of them at once, so
     the kernel around it is launched cooperatively."""
 
-    cmake_minimum_version = None
-    cmake_packages = []
-    cmake_variables = {}
-    cmake_includes = []
-    cmake_libraries = []
-    cmake_compile_flags = []
-    cmake_link_flags = []
-    cmake_files = []
-
-    headers = []
-    state_fields = []
-    init_code = ""
-    finalize_code = ""
-    dependencies = [CUDA]
-
 
 @dace.library.environment
-class BlockBarrier:
+class BlockBarrier(TaskletProperty):
     """Of a tasklet that contains a barrier of the thread block, and shared memory of its own around it."""
 
-    cmake_minimum_version = None
-    cmake_packages = []
-    cmake_variables = {}
-    cmake_includes = []
-    cmake_libraries = []
-    cmake_compile_flags = []
-    cmake_link_flags = []
-    cmake_files = []
-
-    headers = []
-    state_fields = []
-    init_code = ""
-    finalize_code = ""
-    dependencies = [CUDA]
-
 
 @dace.library.environment
-class BlockCollective:
+class BlockCollective(TaskletProperty):
     """Of a tasklet that the threads of a block run together: it waits for all of them before it starts, and gives all of
     them the same outputs, complete when it ends."""
 
-    cmake_minimum_version = None
-    cmake_packages = []
-    cmake_variables = {}
-    cmake_includes = []
-    cmake_libraries = []
-    cmake_compile_flags = []
-    cmake_link_flags = []
-    cmake_files = []
-
-    headers = []
-    state_fields = []
-    init_code = ""
-    finalize_code = ""
-    dependencies = [CUDA]
-
 
 @dace.library.environment
-class QueueReset:
+class QueueReset(TaskletProperty):
     """Of a tasklet that empties the queue it writes to, which any thread may have pushed to before."""
-
-    cmake_minimum_version = None
-    cmake_packages = []
-    cmake_variables = {}
-    cmake_includes = []
-    cmake_libraries = []
-    cmake_compile_flags = []
-    cmake_link_flags = []
-    cmake_files = []
-
-    headers = []
-    state_fields = []
-    init_code = ""
-    finalize_code = ""
-    dependencies = [CUDA]

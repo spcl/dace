@@ -46,6 +46,7 @@ from dace.sdfg import (
     scope_contains_scope,
 )
 from dace.sdfg import utils as sdutil
+from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import get_node_schedule
 from dace.sdfg.state import ControlFlowRegion, ReturnBlock, StateSubgraphView
@@ -148,10 +149,7 @@ def runs_once_in_every_call(state: SDFGState) -> bool:
         return False
     if state is sdfg.start_block:
         return True
-    others = sdfg.nx.copy()
-    others.remove_node(state)
-    skipping = nx.descendants(others, sdfg.start_block) | {sdfg.start_block}
-    return not any(sink in skipping for sink in sdfg.sink_nodes())
+    return state in cfg_analysis.all_postdominators(sdfg)[sdfg.start_block]
 
 
 def cpu_to_gpu_cpred(sdfg, state, src_node, dst_node):
@@ -2217,43 +2215,10 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
             data_desc = state.sdfg.arrays[data_name]
             kernel_args[data_name] = data_desc
 
-        # Add data from nested SDFGs to kernel arguments
-        extra_call_args = []
-        extra_call_args_typed = []
-        extra_kernel_args = []
-        extra_kernel_args_typed = []
-        self.extra_nsdfg_args = []
-        self._extra_nsdfg_arg_owner = {}
-        visited = set()
-        for node, parent in dfg_scope.all_nodes_recursive():
-            if isinstance(node, nodes.AccessNode):
-                nsdfg: SDFG = parent.parent
-                desc = node.desc(nsdfg)
-                if (nsdfg, node.data) in visited:
-                    continue
-                visited.add((nsdfg, node.data))
-                if desc.transient and self._frame.where_allocated[(nsdfg, node.root_data)] is not nsdfg:
-                    outer_name = self.ptr(node.data, desc, nsdfg)
-
-                    # Create name from within kernel
-                    oldval = self._in_device_code
-                    self._in_device_code = True
-                    inner_name = self.ptr(node.data, desc, nsdfg)
-                    self._in_device_code = oldval
-
-                    argument = VariableType.of_argument(desc)
-                    self.extra_nsdfg_args.append((argument, inner_name, outer_name))
-                    self._extra_nsdfg_arg_owner[inner_name] = nsdfg
-                    # A DefinedType.Pointer registers the POINTER type, as every other allocation
-                    # site does; the element type here makes consumers that adopt the defined type
-                    # (``emit_memlet_reference``) declare the parameter one indirection short.
-                    self._dispatcher.defined_vars.add(
-                        inner_name, DefinedType.Pointer, dtypes.pointer(desc.dtype), allow_shadowing=True
-                    )
-                    extra_call_args.append(outer_name)
-                    extra_call_args_typed.append(argument.declare(inner_name))
-                    extra_kernel_args.append(f"(void *)&{inner_name}")
-                    extra_kernel_args_typed.append(argument.declare(inner_name))
+        self.collect_nested_arguments(dfg_scope)
+        extra_call_args = [outer_name for _, _, outer_name in self.extra_nsdfg_args]
+        extra_kernel_args_typed = [argument.declare(name) for argument, name, _ in self.extra_nsdfg_args]
+        extra_kernel_args = [f"(void *)&{name}" for _, name, _ in self.extra_nsdfg_args]
 
         const_params = _get_const_params(dfg_scope)
         # make dynamic map inputs constant
@@ -2382,7 +2347,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
 DACE_EXPORTED void __dace_runkernel_{fname}({fargs});
 void __dace_runkernel_{fname}({fargs})
 {{
-""".format(fname=kernel_name, fargs=", ".join(state_param + kernel_args_typed + extra_call_args_typed)),
+""".format(fname=kernel_name, fargs=", ".join(state_param + kernel_args_typed + extra_kernel_args_typed)),
             cfg,
             state_id,
             node,
@@ -2434,7 +2399,7 @@ void __dace_runkernel_{fname}({fargs})
         # Add invocation to calling code (in another file)
         function_stream.write(
             "DACE_EXPORTED void __dace_runkernel_{}({});\n".format(
-                kernel_name, ", ".join(state_param + kernel_args_typed + extra_call_args_typed)
+                kernel_name, ", ".join(state_param + kernel_args_typed + extra_kernel_args_typed)
             ),
             cfg,
             state_id,
@@ -2565,6 +2530,37 @@ gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), d
             definitions, ptrname = self._dispatcher.declared_arrays, name
         defined_type, dtype = definitions.get(ptrname, is_global=is_global)
         return defined_type, dtype, definitions.is_read_only(ptrname, is_global=is_global)
+
+    def collect_nested_arguments(self, dfg_scope: StateSubgraphView) -> None:
+        """Finds the data of nested SDFGs in a kernel that is allocated outside of them, which become arguments of the
+        kernel: ``extra_nsdfg_args`` lists their type, and their names in the kernel and on the host."""
+        self.extra_nsdfg_args = []
+        self._extra_nsdfg_arg_owner = {}
+        visited = set()
+        for node, parent in dfg_scope.all_nodes_recursive():
+            if isinstance(node, nodes.AccessNode):
+                nsdfg: SDFG = parent.parent
+                desc = node.desc(nsdfg)
+                if (nsdfg, node.data) in visited:
+                    continue
+                visited.add((nsdfg, node.data))
+                if desc.transient and self._frame.where_allocated[(nsdfg, node.root_data)] is not nsdfg:
+                    outer_name = self.ptr(node.data, desc, nsdfg)
+
+                    # Create name from within kernel
+                    oldval = self._in_device_code
+                    self._in_device_code = True
+                    inner_name = self.ptr(node.data, desc, nsdfg)
+                    self._in_device_code = oldval
+
+                    self.extra_nsdfg_args.append((VariableType.of_argument(desc), inner_name, outer_name))
+                    self._extra_nsdfg_arg_owner[inner_name] = nsdfg
+                    # A DefinedType.Pointer registers the POINTER type, as every other allocation
+                    # site does; the element type here makes consumers that adopt the defined type
+                    # (``emit_memlet_reference``) declare the parameter one indirection short.
+                    self._dispatcher.defined_vars.add(
+                        inner_name, DefinedType.Pointer, dtypes.pointer(desc.dtype), allow_shadowing=True
+                    )
 
     def write_persistent_blocks_function(
         self,
@@ -2883,7 +2879,9 @@ gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), d
         # Each thread runs an iteration of its own, unless thread-block maps spread them or the map ranges over blocks
         is_persistent = node.map.schedule == dtypes.ScheduleType.GPU_Persistent
         offset = None if has_tbmap or is_persistent else block_dims
-        for varname, expr in block_index_definitions(kernel_map, index_types, chiplet_count, chiplet_chunk, offset):
+        for varname, expr in index_definitions(
+            "blockIdx", kernel_map, index_types, chiplet_count, chiplet_chunk, offset
+        ):
             kernel_stream.write(f"{index_types[varname].ctype} {varname} = {expr};", cfg, state_id, node)
             self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname])
 
@@ -3119,37 +3117,12 @@ gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), d
                 self._scope_has_collaborative_copy = False
 
             brange = subsets.Range(scope_map.range[::-1])
-            kdims = brange.size()
             dsym = [symbolic.symbol("__DAPT%d" % i, nonnegative=True, integer=True) for i in range(len(brange))]
             dsym_end = [d + (bs * rng[2]) - 1 for d, bs, rng in zip(dsym, self._block_dims, brange)]
-            tidx = brange.coord_at(dsym)
 
-            # First three dimensions are evaluated directly
-            for i in range(min(len(brange), 3)):
-                varname = scope_map.params[-i - 1]
-
-                # Delinearize third dimension if necessary
-                if i == 2 and len(brange) > 3:
-                    block_expr = f"(threadIdx.z / ({_topy(functools.reduce(sympy.Mul, kdims[3:], 1))}))"
-                else:
-                    block_expr = f"threadIdx.{_named_idx(i)}"
-
-                expr = _topy(tidx[i]).replace("__DAPT%d" % i, block_expr)
-                ctype = index_types[varname].ctype
-                callsite_stream.write(f"{ctype} {varname} = {expr};", cfg, state_id, scope_entry)
+            for varname, expr in index_definitions("threadIdx", scope_map, index_types):
+                callsite_stream.write(f"{index_types[varname].ctype} {varname} = {expr};", cfg, state_id, scope_entry)
                 self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname])
-
-            # Delinearize beyond the third dimension
-            if len(brange) > 3:
-                for i in range(3, len(brange)):
-                    varname = scope_map.params[-i - 1]
-                    # true dim i = z / ('*'.join(kdims[i+1:])) % kdims[i]
-                    block_expr = f"(threadIdx.z / ({_topy(functools.reduce(sympy.Mul, kdims[i + 1 :], 1))})) % ({_topy(kdims[i])})"
-
-                    expr = _topy(tidx[i]).replace("__DAPT%d" % i, block_expr)
-                    ctype = index_types[varname].ctype
-                    callsite_stream.write(f"{ctype} {varname} = {expr};", cfg, state_id, scope_entry)
-                    self._dispatcher.defined_vars.add(varname, DefinedType.Scalar, index_types[varname])
 
             # Emit internal array allocation here (deallocation handled at MapExit)
             self._frame.allocate_arrays_in_scope(sdfg, cfg, scope_entry, function_stream, callsite_stream)
@@ -3500,37 +3473,40 @@ def chiplet_block_index(register: str, chiplets: int, chunk: symbolic.SymbolicTy
     return f"(({register} % {chiplets}) * {_topy(chunk)} + {register} / {chiplets})"
 
 
-def block_index_definitions(
-    kernel_map: nodes.Map,
+def index_definitions(
+    register: str,
+    gpu_map: nodes.Map,
     index_types: dict[str, dtypes.typeclass],
-    chiplets: int,
-    chunk: symbolic.SymbolicType,
+    chiplets: int = 1,
+    chunk: symbolic.SymbolicType = 1,
     thread_offset: list | None = None,
 ) -> list[tuple[str, str]]:
-    """``(parameter, expression)`` for every parameter of a kernel map, the last of which runs over ``x``. Those past
-    the third share ``z``.
+    """``(parameter, expression)`` for every parameter of a map over ``register`` (``blockIdx`` or ``threadIdx``).
+    The last runs over ``x``. Those past the third share ``z``.
 
     :param chiplets: The number of chiplets the blocks are distributed over, in chunks of ``chunk``.
     :param thread_offset: The thread-block size, if each thread runs an iteration of its own.
     """
-    krange = subsets.Range(kernel_map.range[::-1])
+    krange = subsets.Range(gpu_map.range[::-1])
     kdims = krange.size()
     dsym = [symbolic.symbol(f"__DAPB{i}", nonnegative=True, integer=True) for i in range(len(krange))]
     result = []
-    for i, (param, index) in enumerate(zip(kernel_map.params[::-1], krange.coord_at(dsym))):
+    for i, (param, index) in enumerate(zip(gpu_map.params[::-1], krange.coord_at(dsym))):
         axis = min(i, 2)
-        block_expr = _widen_register(f"blockIdx.{_named_idx(axis)}", index_types[param])
+        index_expr = f"{register}.{_named_idx(axis)}"
+        if register == "blockIdx":  # Products with it may not fit 32 bits
+            index_expr = _widen_register(index_expr, index_types[param])
         if chiplets > 1 and i == 0:
-            block_expr = chiplet_block_index(block_expr, chiplets, chunk)
+            index_expr = chiplet_block_index(index_expr, chiplets, chunk)
         if thread_offset is not None:
-            block_expr = f"({block_expr} * {_topy(thread_offset[axis])} + threadIdx.{_named_idx(axis)})"
+            index_expr = f"({index_expr} * {_topy(thread_offset[axis])} + threadIdx.{_named_idx(axis)})"
         # Delinearize the third dimension if necessary
         if i >= 2 and len(krange) > 3:
-            block_expr = f"({block_expr} / ({_topy(functools.reduce(sympy.Mul, kdims[i + 1 :], 1))}))"
+            index_expr = f"({index_expr} / ({_topy(functools.reduce(sympy.Mul, kdims[i + 1 :], 1))}))"
         if i > 2:
             # true dim i = z / ('*'.join(kdims[i+1:])) % kdims[i]
-            block_expr = f"({block_expr} % ({_topy(kdims[i])}))"
-        result.append((param, _topy(index).replace(f"__DAPB{i}", block_expr)))
+            index_expr = f"({index_expr} % ({_topy(kdims[i])}))"
+        result.append((param, _topy(index).replace(f"__DAPB{i}", index_expr)))
     return result
 
 

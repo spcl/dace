@@ -4,7 +4,7 @@
 import copy
 import typing
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -18,6 +18,7 @@ from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver
 from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
+from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
 from dace.transformation.passes.lower_dynamic_thread_block_maps import guard_block
 
 InnerMap = tuple[SDFGState, nodes.MapEntry]
@@ -58,16 +59,9 @@ def nested_sdfg_chain(inner: SDFG, outer: SDFG) -> list[SDFG]:
     return chain
 
 
-def has_map(nodes_: typing.Iterable[nodes.Node], schedules: tuple[dtypes.ScheduleType, ...]) -> bool:
-    """Whether a map of one of ``schedules`` is among ``nodes_``, also through NestedSDFGs."""
-    for node in nodes_:
-        if isinstance(node, nodes.MapEntry) and node.map.schedule in schedules:
-            return True
-        if isinstance(node, nodes.NestedSDFG) and any(
-            has_map(state.nodes(), schedules) for state in node.sdfg.states()
-        ):
-            return True
-    return False
+def has_map(graph: SDFG | SDFGState | StateSubgraphView, schedules: Iterable[dtypes.ScheduleType]) -> bool:
+    """Whether a map of one of ``schedules`` is in ``graph``, also through NestedSDFGs."""
+    return any(isinstance(n, nodes.MapEntry) and n.map.schedule in schedules for n, _ in graph.all_nodes_recursive())
 
 
 def inner_accesses(state: SDFGState, entry: nodes.MapEntry) -> dict[str, list[Access]]:
@@ -169,7 +163,8 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
     The kernel absorbs the parameters of the maps below it; siblings sharing a parameter get the bounding box of
     their ranges, and each guard keeps the iterations its body owns. Bounds must be evaluable where the kernel is
     launched. Siblings that touch the same elements in different iterations cannot share a kernel, nor can other code
-    of the kernel that writes shared or global memory: the kernel is split into one kernel per part, or, if it cannot be split, they stay nested and code generation synchronizes the grid
+    of the kernel that writes shared or global memory: the kernel is split into one kernel per part, or, if it cannot be
+    split, they stay nested and code generation synchronizes the grid
     between them. ``GPU_Device`` maps in a ``GPU_Persistent`` kernel are :class:`LowerPersistentGPUMaps`' work.
     """
 
@@ -204,8 +199,6 @@ def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry, defined: dict[st
     """Replace a map scope with a bound-checked nested SDFG holding its body; ``defined``: the symbols the map
     sees, resolved before any map of its kernel was moved."""
     map_exit = typing.cast(nodes.MapExit, state.exit_node(map_entry))
-    before = [edge for edge in state.in_edges(map_entry) if edge.data.is_empty()]
-    after = [edge for edge in state.out_edges(map_exit) if edge.data.is_empty()]
     nsdfg_node = helpers.nest_state_subgraph(
         state.sdfg,
         state,
@@ -221,34 +214,15 @@ def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry, defined: dict[st
             inner.add_symbol(sym, defined[sym])
         nsdfg_node.symbol_mapping.setdefault(sym, sym)
 
-    dissolve_map_scope(state, map_entry, map_exit)
-    # The old scope's ordering edges also constrain the guarded body that replaces it.
-    for edge in before:
-        if not any(e.data.is_empty() for e in state.edges_between(edge.src, nsdfg_node)):
-            state.add_edge(edge.src, edge.src_conn, nsdfg_node, None, dace.Memlet())
-    for edge in after:
-        if not any(e.data.is_empty() for e in state.edges_between(nsdfg_node, edge.dst)):
-            state.add_edge(nsdfg_node, None, edge.dst, edge.dst_conn, dace.Memlet())
-
-
-def dissolve_map_scope(state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit) -> None:
-    """Remove a map scope, reconnecting its contents to the scope's outer neighbors."""
-    enclosing = state.entry_node(map_entry)
-    for edge in state.out_edges(map_entry):
-        if edge.data.is_empty():
-            # An ordering edge has no memlet path.
-            if enclosing is not None:
-                state.add_edge(enclosing, None, edge.dst, None, dace.Memlet())
-            continue
-        path = state.memlet_path(edge)
-        outer = path[path.index(edge) - 1]
-        state.add_edge(outer.src, outer.src_conn, edge.dst, edge.dst_conn, edge.data)
-    for edge in state.in_edges(map_exit):
-        path = state.memlet_path(edge)
-        index = path.index(edge)
-        if len(path) > index + 1:
-            state.add_edge(edge.src, edge.src_conn, path[index + 1].dst, path[index + 1].dst_conn, edge.data)
-    state.remove_nodes_from([map_entry, map_exit])
+    elimination = TrivialMapElimination()
+    elimination.setup_match(
+        state.sdfg,
+        state.parent_graph.cfg_id,
+        state.block_id,
+        {TrivialMapElimination.map_entry: state.node_id(map_entry)},
+        0,
+    )
+    elimination.remove_empty_map(state, state.sdfg)
 
 
 def hoisted_ranges(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> list[subsets.Range]:

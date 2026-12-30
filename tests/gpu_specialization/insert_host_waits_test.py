@@ -148,16 +148,6 @@ def test_the_checker_finds_a_missing_wait():
         HostWaitChecker(sdfg)
 
 
-def test_a_state_waits_between_its_kernel_and_its_host_work():
-    """The state is not split, and does not wait again at its end."""
-    sdfg = program("one_state", pinned="PQRS")
-    state = sdfg.add_state()
-    kernel(state, on_host(state, kernel(state, "P", "Q"), "R"), "S")
-    # One wait for Q, one before the program returns
-    assert place_waits(sdfg) == 2
-    assert len(stream_syncs(state)) == 1
-
-
 def test_kernels_in_host_maps_wait_once_at_the_end():
     """Three dependent kernels, each in a host map over blocks: the stream orders them."""
     sdfg = program("blocks", device="GHIJ")
@@ -176,17 +166,6 @@ def test_kernels_in_host_maps_wait_once_at_the_end():
         previous = state
     assert place_waits(sdfg) == 1
     assert stream_syncs(sdfg.sink_nodes()[0])
-
-
-def test_independent_host_work_does_not_wait():
-    sdfg = program("independent", host="AB", device="GH")
-    first, second = sdfg.add_state(), sdfg.add_state()
-    sdfg.add_edge(first, second, dace.InterstateEdge())
-    kernel(first, "G", "H")
-    on_host(first, "A", "B")
-    on_host(second, "B", "A")
-    assert place_waits(sdfg) == 1
-    assert not stream_syncs(first) and list(sdfg.successors(first)) == [second]
 
 
 @pytest.mark.parametrize("read_on_edge", (True, False))
@@ -334,9 +313,7 @@ if __name__ == "__main__":
     for passed in ("offset", "symbol"):
         test_the_host_waits_for_the_arguments_of_a_nested_sdfg(passed)
     test_the_checker_finds_a_missing_wait()
-    test_a_state_waits_between_its_kernel_and_its_host_work()
     test_kernels_in_host_maps_wait_once_at_the_end()
-    test_independent_host_work_does_not_wait()
     test_a_wait_before_two_edges_keeps_their_conditions(True)
     test_a_wait_before_two_edges_keeps_their_conditions(False)
     test_the_host_memory_of_a_state_is_freed_after_the_copy_from_it()

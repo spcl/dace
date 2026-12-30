@@ -180,7 +180,8 @@ def test_gpu_work_added_after_the_stream_is_wired_is_refused():
 
 
 # Reproducer (never remove): a tasklet of block 0 also ran in the first block of every other row (second #2259 review, 17)
-def test_a_tasklet_of_one_block_counts_the_blocks_of_the_whole_grid():
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+def test_a_tasklet_of_one_block_counts_the_blocks_of_the_whole_grid(implementation):
     sdfg = dace.SDFG("one_block")
     sdfg.add_array("A", [1], dace.int32, storage=GLOBAL)
     state = sdfg.add_state()
@@ -192,8 +193,29 @@ def test_a_tasklet_of_one_block_counts_the_blocks_of_the_whole_grid():
     state.add_memlet_path(
         tasklet, block_exit, exit_node, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[0]")
     )
-    _, device = generated(sdfg, "new")
+    _, device = generated(sdfg, implementation)
     assert "if ((blockIdx.x + gridDim.x * blockIdx.y) == 0)" in device, device
+
+
+# Reproducer (never remove): ``2 * (z / 1) % 4`` in place of ``2 * ((z / 1) % 4)`` for a strided fourth dimension (#2259 reuse review)
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+def test_a_strided_fourth_dimension_of_a_thread_block_map_has_its_own_index(implementation):
+    sdfg = dace.SDFG("four_dimensions")
+    sdfg.add_array("A", [8, 2, 2, 2], dace.int32, storage=GLOBAL)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": "0:1"}, schedule=dtypes.ScheduleType.GPU_Device)
+    ranges = {"a": "0:8:2", "b": "0:2", "c": "0:2", "d": "0:2"}
+    block, block_exit = state.add_map("threads", ranges, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    tasklet = state.add_tasklet("write", {}, {"o"}, "o = 1")
+    state.add_nedge(entry, block, dace.Memlet())
+    state.add_nedge(block, tasklet, dace.Memlet())
+    state.add_memlet_path(
+        tasklet, block_exit, exit_node, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[a, b, c, d]")
+    )
+    _, device = generated(sdfg, implementation)
+    a, b = (re.search(rf"\bint {name} = (.*threadIdx\.z.*);", device).group(1) for name in "ab")
+    indices = [[eval(e.replace("threadIdx.z", "z").replace("/", "//"), {"z": z}) for e in (a, b)] for z in range(8)]
+    assert indices == [[2 * (z % 4), z // 4] for z in range(8)]
 
 
 # Reproducer (never remove): a kernel without arguments got an empty list of arguments, which is no valid C++ (second #2259 review, 16)
@@ -210,7 +232,6 @@ def test_a_kernel_without_arguments_has_a_valid_argument_list():
 
 if __name__ == "__main__":
     test_a_kernel_without_arguments_has_a_valid_argument_list()
-    test_a_tasklet_of_one_block_counts_the_blocks_of_the_whole_grid()
     test_a_range_connector_is_defined_where_the_range_is_evaluated()
     for name in ("limit", "bounds"):
         test_a_range_element_in_device_memory_is_copied_to_the_host(name)
@@ -219,6 +240,8 @@ if __name__ == "__main__":
     test_the_thread_block_of_a_data_dependent_map_has_a_size_at_launch()
     for generator in IMPLEMENTATIONS:
         test_a_data_dependent_thread_block_map_runs(generator)
+        test_a_strided_fourth_dimension_of_a_thread_block_map_has_its_own_index(generator)
+        test_a_tasklet_of_one_block_counts_the_blocks_of_the_whole_grid(generator)
     test_a_kernel_with_a_grid_barrier_launches_cooperatively(SyncScope.GRID, "LaunchCooperativeKernel")
     test_a_kernel_with_a_grid_barrier_launches_cooperatively(SyncScope.BLOCK, "LaunchKernel")
     for barrier in (SyncScope.WARP, SyncScope.BLOCK):

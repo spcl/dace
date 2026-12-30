@@ -20,6 +20,7 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
 )
 from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
+from dace.transformation.passes.move_array_out_of_kernel import enclosing_entries
 
 
 class GPUStreamWiring(ppl.Pass):
@@ -109,15 +110,9 @@ def add_stream_array(sdfg: SDFG, *, transient: bool) -> None:
 
 def connect_through_scopes(state: SDFGState, node: nodes.Node, connector: str) -> None:
     """Connects ``connector`` of ``node`` to ``gpu_streams``, through every scope around it."""
-    scopes = []
-    entry = state.entry_node(node)
-    while entry is not None:
-        scopes.append(entry)
-        entry = state.entry_node(entry)
-
     source, source_connector = None, None
     passed_in, passed_on = f"IN_{STREAM_CONNECTOR}", f"OUT_{STREAM_CONNECTOR}"
-    for entry in reversed(scopes):
+    for entry in reversed(enclosing_entries(state.scope_dict(), state.entry_node(node), None)):
         if passed_in not in entry.in_connectors:  # Another node of the scope may use the stream too
             entry.add_in_connector(passed_in)
             entry.add_out_connector(passed_on)
