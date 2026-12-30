@@ -35,7 +35,7 @@ def column_sdfg(op: str) -> dace.SDFG:
 def test_a_column_reduction_folds_rows_into_contiguous_outputs(op: str):
     sdfg = column_sdfg(op)
     code = sdfg.generate_code()[0].clean_code
-    rows = re.search(r"for \(int _r0 = 0;.*\n\s*#pragma omp simd\n\s*for \(int _o = _b;", code)
+    rows = re.search(r"for \(int\w* _r0 = 0;.*\n\s*#pragma omp simd\n\s*for \(int\w* _o = _b;", code)
     assert rows, "the reduced rows are not the loop around the vectorized outputs"
     assert "#pragma omp parallel for schedule(static)\n" in code, "the blocks of outputs are not shared out"
     assert "::dace::reduce::" not in code, "a column still folds through the per-element entry"

@@ -107,8 +107,8 @@ def test_reduce_of_leading_axes_types_its_sizes_as_the_parent(shape: list[str]):
     state = sdfg.add_state()
     reduce_node = state.add_reduce("lambda a, b: a + b", [0], 0)
     reduce_node.implementation = "GPUAuto"
-    state.add_nedge(state.add_read("A"), reduce_node, sdfg.make_array_memlet("A"))
-    state.add_nedge(reduce_node, state.add_write("B"), sdfg.make_array_memlet("B"))
+    state.add_edge(state.add_read("A"), None, reduce_node, "_in", sdfg.make_array_memlet("A"))
+    state.add_edge(reduce_node, "_out", state.add_write("B"), None, sdfg.make_array_memlet("B"))
     sdfg.expand_library_nodes()
     sdfg.validate()
     nested = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg]
