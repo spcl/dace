@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Unit tests for the GPU to-device transformation."""
 
+import networkx as nx
 import numpy as np
 import pytest
 
@@ -242,24 +243,32 @@ def test_free_tasklet(transient, scalar):
     sdfg.validate()
 
 
-def test_free_tasklet_connectorless_dependency_edge():
-    """A global-code tasklet with a connector-less (empty-memlet) dependency in-edge, e.g. one sequencing a
-    reduction-init tasklet, is wrapped in the GPU_Device map as a dependency edge without an IN_/OUT_ connector."""
-    sdfg = dace.SDFG("gcode_depedge")
-    arr_name, _ = sdfg.add_array("A", (4,), dace.float32, transient=False)
-    state = sdfg.add_state("main")
+def test_an_ordering_edge_between_wrapped_tasklets_keeps_its_order():
+    """Host code writes ``A`` beside a kernel that reads it, so each tasklet gets a kernel of its own."""
+    sdfg = dace.SDFG("ordered_host_tasklets")
+    for name in "AB":
+        sdfg.add_array(name, [4], dace.float64)
+    state = sdfg.add_state()
+    seed = state.add_tasklet("seed", {}, {"o"}, "o = 1.0")
+    state.add_edge(seed, "o", state.add_write("A"), None, dace.Memlet("A[0]"))
+    follow = state.add_tasklet("follow", {}, {"o"}, "o = 2.0")
+    written = state.add_access("A")
+    state.add_edge(follow, "o", written, None, dace.Memlet("A[0]"))
+    state.add_nedge(seed, follow, dace.Memlet())
+    state.add_mapped_tasklet(
+        "kernel",
+        {"i": "0:4"},
+        {"a": dace.Memlet("A[i]")},
+        "o = a",
+        {"o": dace.Memlet("B[i]")},
+        input_nodes={"A": written},
+        external_edges=True,
+    )
 
-    seed = state.add_tasklet("seed", {}, {"_o"}, "_o = 0.0")
-    state.add_edge(seed, "_o", state.add_access(arr_name), None, dace.memlet.Memlet("A[0]"))
-
-    follow = state.add_tasklet("follow", {}, {"_o2"}, "_o2 = 1.0")
-    state.add_edge(follow, "_o2", state.add_access(arr_name), None, dace.memlet.Memlet("A[1]"))
-
-    # Connector-less empty-memlet dependency edge: seed must run before follow.
-    state.add_nedge(seed, follow, dace.memlet.Memlet())
-
-    sdfg.validate()
     sdfg.apply_gpu_transformations(simplify=False)
+    scopes = state.scope_dict()
+    assert all(scopes[tasklet].map.schedule == dace.ScheduleType.GPU_Device for tasklet in (seed, follow))
+    assert nx.has_path(state.nx, seed, follow)
 
 
 def _row_doubling_body(shape):
@@ -358,7 +367,7 @@ if __name__ == "__main__":
         test_write_through_view(kind)
     test_copy_view_to_output()
     test_reduction_through_view()
-    test_free_tasklet_connectorless_dependency_edge()
+    test_an_ordering_edge_between_wrapped_tasklets_keeps_its_order()
     for scalar in [False, True]:
         for transient in [False, True]:
             test_free_tasklet(transient, scalar)

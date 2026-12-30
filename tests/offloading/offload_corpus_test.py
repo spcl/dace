@@ -5,12 +5,15 @@ The whole ``auto_optimize`` pipeline runs, not the pass alone, because it picks 
 offloads. Numerical agreement with numpy stays in ``tests/npbench``, behind ``-m gpu``.
 """
 
+import contextlib
 import importlib
 import pathlib
+from collections.abc import Iterator
 
 import pytest
 
 import dace
+from dace.codegen import common
 from dace.transformation.auto.auto_optimize import auto_optimize
 
 #: ``tests/npbench`` is a directory of test files, not a package: its modules are the namespace package
@@ -38,6 +41,18 @@ def npbench_programs() -> dict[str, dace.frontend.python.parser.DaceProgram]:
 PROGRAMS = npbench_programs()
 
 
+@contextlib.contextmanager
+def cuda_backend() -> Iterator[None]:
+    """The backend whatever this machine has: with another one, or none, some library nodes fall back to a CPU library,
+    which cannot use the device memory they get. The backend is cached, so the cache is cleared on both ends."""
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        common.get_gpu_backend.cache_clear()
+        try:
+            yield
+        finally:
+            common.get_gpu_backend.cache_clear()
+
+
 def test_the_corpus_is_not_empty() -> None:
     """A collection bug would otherwise turn this whole file into a silent no-op."""
     assert len(PROGRAMS) > 20, f"expected the npbench corpus, found {len(PROGRAMS)} programs"
@@ -46,9 +61,10 @@ def test_the_corpus_is_not_empty() -> None:
 @pytest.mark.parametrize("program", PROGRAMS.values(), ids=list(PROGRAMS))
 def test_the_offloaded_kernel_validates_and_emits(program: dace.frontend.python.parser.DaceProgram) -> None:
     """The GPU pipeline leaves a graph that validates and generates code."""
-    sdfg = auto_optimize(program.to_sdfg(), dace.dtypes.DeviceType.GPU)
-    sdfg.validate()
-    assert sdfg.generate_code(), f"{program.name} generated nothing"
+    with cuda_backend():
+        sdfg = auto_optimize(program.to_sdfg(), dace.dtypes.DeviceType.GPU)
+        sdfg.validate()
+        assert sdfg.generate_code(), f"{program.name} generated nothing"
 
 
 if __name__ == "__main__":

@@ -529,20 +529,11 @@ def test_a_reduction_computes_what_the_host_computes(build):
 def test_a_single_element_copy_computes_what_the_host_computes():
     sdfg = single_element_copy_sdfg()
     A = np.arange(16, dtype=np.float64)
-    B = np.arange(16, dtype=np.float64) + 5.0
-    orig_out = np.zeros(1, dtype=np.float64)
-    new_out = np.zeros(1, dtype=np.float64)
-
-    run_numerical_offloading_test(
-        sdfg,
-        {"A": A, "B": B},
-        orig_out,
-        new_out,
-    )
+    run_numerical_offloading_test(sdfg, {"B": A + 5.0}, A, A.copy(), result_name="A")
 
 
 def device_map_state_sdfg() -> dace.SDFG:
-    """Two device states with a host state between them that writes ``B``, which the second one overwrites."""
+    """Two device states with a host state between them that writes ``B[0]``; the second one writes the rest of ``B``."""
     sdfg = dace.SDFG("device_map_states")
     sdfg.add_array("A", [20], dace.float64)
     sdfg.add_array("B", [20], dace.float64)
@@ -558,7 +549,7 @@ def device_map_state_sdfg() -> dace.SDFG:
     seed.add_edge(one, "y", seed.add_write("B"), None, dace.Memlet("B[0]"))
 
     second = sdfg.add_state_after(seed, "fill_b")
-    entry, exit_ = second.add_map("fill", dict(i="0:20"))
+    entry, exit_ = second.add_map("fill", dict(i="1:20"))
     fill = second.add_tasklet("fill", {"x"}, {"y"}, "y = x + 1.0")
     second.add_memlet_path(second.add_read("A"), entry, fill, dst_conn="x", memlet=dace.Memlet("A[i]"))
     second.add_memlet_path(fill, exit_, second.add_write("B"), src_conn="y", memlet=dace.Memlet("B[i]"))

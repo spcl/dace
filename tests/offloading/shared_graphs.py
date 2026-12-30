@@ -1,5 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Graphs more than one offloading test builds."""
+"""Graphs and helpers of more than one offloading test."""
+
+from typing import NamedTuple
 
 import dace
 from dace import InterstateEdge, Memlet, SDFGState, nodes
@@ -14,6 +16,31 @@ def map_guids(sdfg: dace.SDFG, label: str) -> list[str]:
     """The GUIDs of the maps of ``sdfg`` with that label, nested SDFGs included."""
     maps = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
     return [entry.guid for entry in maps if entry.map.label == label]
+
+
+class Copy(NamedTuple):
+    """An edge between two access nodes, in a state of ``region``."""
+
+    source: str
+    target: str
+    region: ControlFlowRegion
+
+
+def copies(region: ControlFlowRegion) -> list[Copy]:
+    """Every copy in ``region``, the regions and the SDFGs nested in it included."""
+    return [
+        Copy(node.data, edge.dst.data, state.parent_graph)
+        for node, state in region.all_nodes_recursive()
+        if isinstance(node, nodes.AccessNode)
+        for edge in state.out_edges(node)
+        if isinstance(edge.dst, nodes.AccessNode)
+    ]
+
+
+def in_a_loop(region: ControlFlowRegion) -> bool:
+    while not isinstance(region, (LoopRegion, dace.SDFG)):
+        region = region.parent_graph
+    return isinstance(region, LoopRegion)
 
 
 def host_write_then_kernel_arm() -> dace.SDFG:

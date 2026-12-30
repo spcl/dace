@@ -312,6 +312,15 @@ def test_an_array_is_copied_unless_a_map_writes_each_element(index, size, copied
     assert (("A", "gpu_A") in offload(sdfg)) == copied
 
 
+def test_an_array_is_copied_if_a_memlet_covers_more_than_it_writes():
+    """Each iteration names all of ``A`` and writes one element of it, two apart."""
+    sdfg = dace.SDFG("one_of_all_elements")
+    sdfg.add_array("A", [16], dace.float64)
+    write = {"o": Memlet("A[0:16]", volume=1)}
+    sdfg.add_state().add_mapped_tasklet("kernel", {"i": "0:8"}, {}, "o[2 * i] = 1.0", write, external_edges=True)
+    assert ("A", "gpu_A") in offload(sdfg)
+
+
 def test_an_opaque_scalar_that_a_kernel_writes_is_refused():
     sdfg = dace.SDFG("opaque")
     sdfg.add_scalar("handle", dtypes.opaque("handle_t"), transient=True)
@@ -342,4 +351,5 @@ if __name__ == "__main__":
     for case in (("2*i + 3*j", 16, True), ("2*i", 7, True), ("4*i + j", 16, True), ("i, j", (4, 4), False)):
         test_an_array_is_copied_unless_a_map_writes_each_element(*case)
     test_an_array_is_copied_unless_a_map_writes_each_element("j, 3 - i", (4, 4), False)
+    test_an_array_is_copied_if_a_memlet_covers_more_than_it_writes()
     test_an_opaque_scalar_that_a_kernel_writes_is_refused()

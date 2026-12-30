@@ -111,12 +111,40 @@ def host_write_in_a_loop_arm(A: dace.float64[N], B: dace.float64[N], c: dace.int
 @dace.program
 def break_after_host_read(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
     for k in range(5):
-        B[0] = A[0]
+        if A[0] > 3.0:
+            B[0] = k
         for i in dace.map[0:N]:
             A[i] = A[i] + 1.0
         if k > c:
             break
     B[1] = A[1]
+
+
+@dace.program
+def continue_before_a_host_read(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    for k in range(5):
+        if A[0] > 3.0:
+            B[0] = k
+        for i in dace.map[0:N]:
+            A[i] = A[i] + 1.0
+        if k < c:
+            continue
+        for i in dace.map[0:N]:
+            B[i] = A[i] * 2.0
+
+
+@dace.program
+def transient_left_on_the_host_by_an_arm(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
+    T = dace.define_local([N], dace.float64)
+    if c > 1:
+        for i in dace.map[0:N]:
+            T[i] = A[i]
+        T[0] = 5.0
+    elif c < 2:
+        for i in dace.map[0:N]:
+            T[i] = A[i] * 3.0
+    for i in dace.map[0:N]:
+        B[i] = T[i]
 
 
 @dace.program
@@ -144,6 +172,13 @@ def overwritten_in_a_loop_that_may_not_run(A: dace.float64[N], c: dace.int64):
     for k in range(c):
         for i in dace.map[0:N]:
             A[i] = 2.0 * k
+
+
+def loop_with_a_continue() -> dace.SDFG:
+    """``continue_before_a_host_read`` with its ``continue``, which the simplification turns into a condition."""
+    sdfg = continue_before_a_host_read.to_sdfg(simplify=False)
+    sdfg.simplify(skip={"ContinueToCondition"})
+    return sdfg
 
 
 def reduce_onto_the_old_values() -> dace.SDFG:
@@ -185,6 +220,9 @@ PROGRAMS = {
     "host_read_on_an_edge": lambda: host_read_on_an_edge.to_sdfg(simplify=True),
     "host_write_in_a_loop_arm": lambda: host_write_in_a_loop_arm.to_sdfg(simplify=True),
     "break_after_host_read": lambda: break_after_host_read.to_sdfg(simplify=True),
+    "continue_before_a_host_read": loop_with_a_continue,
+    # Unsimplified: the write of ``T[0]`` stays apart from the kernel
+    "transient_left_on_the_host_by_an_arm": lambda: transient_left_on_the_host_by_an_arm.to_sdfg(simplify=False),
     "return_after_a_kernel": lambda: return_after_a_kernel.to_sdfg(simplify=True),
     # Reproducers (never remove): the copy-in of an array the device seemed to overwrite was skipped (#2553)
     "overwritten_in_one_arm": lambda: overwritten_in_one_arm.to_sdfg(simplify=True),

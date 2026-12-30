@@ -5,6 +5,7 @@ import sys
 
 import numpy as np
 import pytest
+from shared_graphs import copies
 
 import dace
 from dace import data, dtypes
@@ -463,6 +464,24 @@ def test_a_read_only_array_both_sides_read_is_copied_exactly_once():
     assert copies[0].endswith("_to_host"), f"the copy must bring idx down to the host: {copies[0]}"
     assert sdfg.arrays["idx"].storage == dace.StorageType.GPU_Global, "the device side keeps the original"
     assert sdfg.arrays["host_idx"].storage != dace.StorageType.GPU_Global, "the host side must be host memory"
+
+
+@dace.program
+def read_on_both_sides_of_a_loop(A: dace.float64[ROWS], B: dace.float64[ROWS]):
+    for k in range(ROWS):
+        for i in dace.map[0:ROWS]:
+            B[i] = B[i] + A[i]
+        if A[k] > 1.0:
+            for i in dace.map[0:ROWS]:
+                B[i] = B[i] * 2.0
+
+
+def test_an_array_that_nothing_writes_is_copied_once_when_its_reads_alternate_in_a_loop():
+    """A kernel and a branch condition read ``A`` in every iteration."""
+    sdfg = read_on_both_sides_of_a_loop.to_sdfg(simplify=True)
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    assert [copy for copy in copies(sdfg) if "A" in copy] == [("A", "gpu_A", sdfg)]
 
 
 def test_a_host_only_array_is_staged_once_each_way_and_not_wrapped():
@@ -1127,6 +1146,7 @@ if __name__ == "__main__":
     test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write()
     test_a_scalar_a_kernel_writes_and_a_later_state_reads_is_device_resident()
     test_a_read_only_array_both_sides_read_is_copied_exactly_once()
+    test_an_array_that_nothing_writes_is_copied_once_when_its_reads_alternate_in_a_loop()
     test_a_host_only_array_is_staged_once_each_way_and_not_wrapped()
     test_a_device_access_to_a_cpu_heap_array_is_renamed_to_the_device_copy()
     test_the_placement_does_not_recurse_once_per_block()
