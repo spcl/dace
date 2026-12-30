@@ -130,7 +130,7 @@ def _count(in_edge) -> symbolic.SymbolicType:
     return in_edge.data.volume
 
 
-def _scan_stride(in_edge, sdfg: dace.SDFG) -> symbolic.SymbolicType:
+def scan_stride(in_edge, sdfg: dace.SDFG) -> symbolic.SymbolicType:
     """The distance between consecutive elements of the operand: that of the one dimension the slice keeps, whether the
     subset steps or the array strides there (a column of a matrix). A slice that keeps several has to be packed."""
     shape, strides = operand_view(in_edge, sdfg)
@@ -164,7 +164,7 @@ def _scan_context(
     # ``a[lo:hi:s]`` reads element ``j`` at ``_in[j*s]``. A unit-stride slice gets the bare
     # subscript rather than a multiply by one, so the common case reads as what it is; a
     # compile-time-constant stride folds away, a symbolic one stays a runtime multiply.
-    step = _scan_stride(in_edge, parent_sdfg)
+    step = scan_stride(in_edge, parent_sdfg)
     try:
         unit_stride = int(as_expr(symbolic.simplify(step))) == 1
     except (TypeError, ValueError):
@@ -329,7 +329,7 @@ class ExpandArgReduceCUDA(ExpandTransformation):
         # A raw pointer only when the read is PROVABLY contiguous and untransformed -- that is the
         # shape CUB can issue vectorised loads for. ``symbolic.equal`` is tri-valued, and a stride it
         # cannot decide (s318's ``inc``) has to take the iterator, which is correct either way.
-        step = _scan_stride(in_edge, parent_sdfg)
+        step = scan_stride(in_edge, parent_sdfg)
         gathers = symbolic.equal(step, 1) is not True or bool(node.transform)
 
         idstr = global_code_id(parent_sdfg, parent_state, node)
