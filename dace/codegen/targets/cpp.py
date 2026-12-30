@@ -362,7 +362,9 @@ def emit_memlet_reference(
         defined_types = dispatcher.defined_vars.get(ptrname, ancestor)
     defined_type, defined_ctype = defined_types
 
-    datadef = ptrname
+    # A dot separates a structure from its member, and structures are pointers. Converted in the name only: the
+    # index expression added below holds dots of its own (``A[0.5 * j]``)
+    datadef = ptrname.replace(".", "->")
 
     def make_const(expr: str) -> str:
         # check whether const has already been added before
@@ -427,12 +429,6 @@ def emit_memlet_reference(
 
     # Register defined variable
     dispatcher.defined_vars.add(pointer_name, defined_type, typedef, allow_shadowing=True)
-
-    # NOTE: A dot separating names indicates nested data and structures, and structures are
-    # implemented as pointers, so it becomes an arrow. Only a dot BETWEEN NAMES qualifies: `expr`
-    # ends in an index expression, so a decimal literal there was rewritten too, e.g.
-    # `&A[(0.5 * j)]` -> `&A[(0->5 * j)]`, which does not compile.
-    expr = re.sub(r"\.(?=[A-Za-z_])", "->", expr)
 
     return (typedef + ref, pointer_name, expr)
 
