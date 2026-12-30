@@ -45,7 +45,7 @@ from dace import Memlet, dtypes, properties, subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import ConditionalBlock, LoopRegion
+from dace.sdfg.state import ConditionalBlock, LoopRegion, ReturnBlock
 from dace.transformation import pass_pipeline as ppl
 
 #: Rewrites one source-text slot; see :func:`rewrite_code_slots`.
@@ -263,13 +263,19 @@ def _copyin_state(sdfg: SDFG) -> SDFGState:
     return sdfg.add_state_before(sdfg.start_state, "stage_copyin", is_start_block=True)
 
 
-def _copyout_state(sdfg: SDFG) -> SDFGState:
-    """A new sink state to hold copy-OUT edges (all current top-level sinks lead into it)."""
-    sinks = [n for n in sdfg.nodes() if sdfg.out_degree(n) == 0]
-    out = sdfg.add_state("stage_copyout")
-    for s in sinks:
-        sdfg.add_edge(s, out, InterstateEdge())
-    return out
+def _copyout_states(sdfg: SDFG) -> list[SDFGState]:
+    """New states to hold copy-OUT edges: a sink that all top-level sinks lead into, and one before each return."""
+    returns = [block for block in sdfg.all_control_flow_blocks() if isinstance(block, ReturnBlock)]
+    sinks = [n for n in sdfg.nodes() if sdfg.out_degree(n) == 0 and n not in returns]
+    outs = []
+    if sinks:
+        outs.append(sdfg.add_state("stage_copyout"))
+        for s in sinks:
+            sdfg.add_edge(s, outs[0], InterstateEdge())
+    for block in returns:
+        region = block.parent_graph
+        outs.append(region.add_state_before(block, "stage_copyout", is_start_block=block is region.start_block))
+    return outs
 
 
 @properties.make_properties
@@ -477,7 +483,7 @@ class ConvertLengthOneArraysToScalars(ppl.Pass):
                     find_new_name=False,
                 )
                 rename[arr_name] = arr_name
-            elif stage_nontransients:
+            elif stage_nontransients and not arr.optional:  # it may be absent where the copies stand
                 is_read = descriptor_is_read(sdfg, arr_name)
                 is_written = descriptor_is_written(sdfg, arr_name)
                 is_read |= is_written  # the copy-out reads the old value on a path that does not write
@@ -509,13 +515,13 @@ class ConvertLengthOneArraysToScalars(ppl.Pass):
         # Wire copy-in / copy-out for the staged non-transients. One shared start/sink state holds all.
         if staged:
             copyin = _copyin_state(sdfg) if any(r for _, _, r, _ in staged) else None
-            copyout = _copyout_state(sdfg) if any(w for _, _, _, w in staged) else None
+            copyouts = _copyout_states(sdfg) if any(w for _, _, _, w in staged) else []
             for arr_name, scal_name, is_read, is_written in staged:
                 if is_read:
                     a = copyin.add_read(arr_name)
                     s = copyin.add_write(scal_name)
                     copyin.add_nedge(a, s, Memlet(data=arr_name, subset="0"))
-                if is_written:
+                for copyout in copyouts if is_written else ():
                     s = copyout.add_read(scal_name)
                     a = copyout.add_write(arr_name)
                     copyout.add_nedge(s, a, Memlet(data=arr_name, subset="0"))
@@ -657,13 +663,13 @@ class ConvertScalarsToLengthOneArrays(ppl.Pass):
 
         if staged:
             copyin = _copyin_state(sdfg) if any(r for _, _, r, _ in staged) else None
-            copyout = _copyout_state(sdfg) if any(w for _, _, _, w in staged) else None
+            copyouts = _copyout_states(sdfg) if any(w for _, _, _, w in staged) else []
             for scal_name, arr_name, is_read, is_written in staged:
                 if is_read:
                     s = copyin.add_read(scal_name)
                     a = copyin.add_write(arr_name)
                     copyin.add_nedge(s, a, Memlet(data=arr_name, subset="0"))
-                if is_written:
+                for copyout in copyouts if is_written else ():
                     a = copyout.add_read(arr_name)
                     s = copyout.add_write(scal_name)
                     copyout.add_nedge(a, s, Memlet(data=arr_name, subset="0"))
