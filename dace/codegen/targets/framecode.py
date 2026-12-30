@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import collections
 import copy
+import itertools
 import pathlib
 import re
 import warnings
@@ -764,6 +765,16 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                         instances[used].append((state, nodes.AccessNode(used)))
                         code_uses[used].append((state, node))
 
+                # The index of a memlet may read a container (``A[i + offset[0]]``), which has no access node either
+                for edge in state.edges():
+                    for subset in (edge.data.subset, edge.data.other_subset):
+                        if subset is None:
+                            continue
+                        for bound in itertools.chain.from_iterable(subset.ndrange()):
+                            for used in sorted(symbolic.arrays(bound) & standin_names):
+                                instances[used].append((state, nodes.AccessNode(used)))
+                                code_uses[used].append((state, edge.dst))
+
                 # Look in the surrounding edges for usage
                 edge_fsyms: set[str] = set()
                 for e in state.parent_graph.all_edges(state):
@@ -888,7 +899,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 # Does the array appear in inter-state edges or loop / conditional block conditions etc.?
                 multistate = name in control_flow_symbols[sdfg.cfg_id]
 
-                # Code nodes naming the container in their code are uses as well
+                # Code nodes and memlets that name the container without an access node are uses as well
                 state_uses = {
                     state: list(state_accesses)
                     for state, state_accesses in root_data_accesses[sdfg.cfg_id].get(name, {}).items()
