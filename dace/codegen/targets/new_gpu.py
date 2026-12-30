@@ -175,8 +175,9 @@ class NewGPUCodeGen(CUDACodeGen):
             generate_warp_scope(self, sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
         else:
             raise NotImplementedError(
-                f"GPU code generation does not implement {schedule.name} maps nested in a kernel "
-                f"({scope_entry.map.label})"
+                f"GPU code generation does not implement the {schedule.name} map {scope_entry.map.label} nested in a "
+                "kernel. If lowering could not move it out, give the maps that depend on each other kernels of their own, "
+                'or set compiler.cuda.implementation to "old", which synchronizes the grid between them'
             )
 
     def define_variables_in_kernel_scope(self, sdfg: SDFG, dispatcher: TargetDispatcher):

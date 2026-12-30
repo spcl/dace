@@ -15,7 +15,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import TASKLET_EFFECTS
 from dace.transformation.passes.gpu_strided_maps import _wrap_in_map
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols, guard_block
-from dace.transformation.passes.lower_nested_gpu_device_maps import has_map
+from dace.transformation.passes.lower_persistent_gpu_maps import is_spread_over_threads
 
 #: The symbol that holds the block of the grid, in the body of a persistent kernel and below
 BLOCK = "__dace_blk"
@@ -117,14 +117,14 @@ class RunSerialWorkOnce(ppl.Pass):
         return changed or None
 
     def run_once(self, body: SDFG) -> int:
-        """Handles the states of ``body`` and of the nested SDFGs with maps in it."""
+        """Handles the states of ``body`` and of the nested SDFGs in it whose maps are spread over the threads."""
         changed = 0
         for state in list(body.states()):
             for view in concurrent_subgraphs(state):
                 component = OrderedSet(view.nodes())
-                if has_map(view, dtypes.ScheduleType):
+                if any(isinstance(node, nodes.MapEntry) for node in component) or is_spread_over_threads(view):
                     for call in [node for node in component if isinstance(node, nodes.NestedSDFG)]:
-                        if state.entry_node(call) is None and has_map(call.sdfg, dtypes.ScheduleType):
+                        if state.entry_node(call) is None and is_spread_over_threads(call.sdfg):
                             forward_symbols(state, call, [BLOCK])
                             changed += self.run_once(call.sdfg)
                         elif state.entry_node(call) is None:

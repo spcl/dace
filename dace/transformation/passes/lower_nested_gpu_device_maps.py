@@ -203,8 +203,8 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
     their ranges, and each guard keeps the iterations its body owns. Bounds must be evaluable where the kernel is
     launched. Siblings that touch the same elements in different iterations cannot share a kernel, nor can other code
     of the kernel that writes shared or global memory: the kernel is split into one kernel per part, or, if it cannot be
-    split, they stay nested and code generation synchronizes the grid
-    between them. ``GPU_Device`` maps in a ``GPU_Persistent`` kernel are :class:`LowerPersistentGPUMaps`' work.
+    split, they stay nested, which only the old code generator supports. ``GPU_Device`` maps in a ``GPU_Persistent``
+    kernel are :class:`LowerPersistentGPUMaps`' work.
     """
 
     CATEGORY: str = "Code Generation"
@@ -359,7 +359,7 @@ def split(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[Control
     except ValueError:
         warnings.warn(
             f"The device maps nested in {kernel.map.label} depend on each other across iterations and the "
-            "kernel cannot be split; they stay nested, and code generation synchronizes the grid between them"
+            "kernel cannot be split; they stay nested, which only the old GPU code generator supports"
         )
         return False
     # What the new kernels hand on is no longer in a kernel. A scalar that they only read travels as an argument.

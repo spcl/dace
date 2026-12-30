@@ -3,6 +3,8 @@
 
 from collections.abc import Callable
 
+import pytest
+
 import dace
 from dace import dtypes
 from dace.transformation.passes.gpu_specialization.run_serial_work_once import RunSerialWorkOnce
@@ -76,6 +78,31 @@ def test_a_tasklet_beside_a_map_of_its_state_runs_once():
     assert runs_once(sdfg, "increase") and not runs_once(sdfg, "use")
 
 
+# Reproducer (never remove): every thread ran a sequential map in a nested SDFG (#2259 review 7, 2)
+@pytest.mark.parametrize("implementation, guard", (("old", "blockIdx.x == 0"), ("new", "__dace_blk == 0")))
+def test_a_nested_sequential_map_runs_once(implementation: str, guard: str):
+    def build(body):
+        inner = dace.SDFG("inner")
+        inner.add_array("A", [THREADS], dace.int32, storage=GLOBAL)
+        inner.add_state().add_mapped_tasklet(
+            "increase_all",
+            {"k": f"0:{THREADS}"},
+            {"i": dace.Memlet("A[k]")},
+            "o = i + 1",
+            {"o": dace.Memlet("A[k]")},
+            schedule=dtypes.ScheduleType.Sequential,
+            external_edges=True,
+        )
+        state = body.add_state()
+        call = state.add_nested_sdfg(inner, {"A"}, {"A"})
+        state.add_edge(state.add_read("A"), None, call, "A", dace.Memlet(f"A[0:{THREADS}]"))
+        state.add_edge(call, "A", state.add_write("A"), None, dace.Memlet(f"A[0:{THREADS}]"))
+
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        objects = persistent_kernel("nested_sequential_map", build).generate_code()
+    assert guard in next(obj.clean_code for obj in objects if obj.language == "cu")
+
+
 # Reproducer (never remove): a serial part fixed the block size of a kernel whose maps have several (#2259 review 5, 9)
 def test_the_maps_of_a_kernel_still_decide_its_block_size():
     def build(body):
@@ -127,6 +154,8 @@ def test_a_copy_to_shared_memory_in_a_persistent_kernel_waits_outside_of_it():
 
 if __name__ == "__main__":
     test_a_tasklet_beside_a_map_of_its_state_runs_once()
+    test_a_nested_sequential_map_runs_once("old", "blockIdx.x == 0")
+    test_a_nested_sequential_map_runs_once("new", "__dace_blk == 0")
     test_the_maps_of_a_kernel_still_decide_its_block_size()
     test_a_stream_keeps_the_elements_of_an_earlier_state()
     test_a_copy_to_shared_memory_in_a_persistent_kernel_waits_outside_of_it()

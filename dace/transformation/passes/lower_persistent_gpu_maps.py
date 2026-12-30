@@ -28,10 +28,23 @@ THREAD_POSITION = {
     "nthr": "blockDim.x * blockDim.y * blockDim.z",
 }
 
+#: The symbol that holds the number of blocks, in the body of a persistent kernel and below
+BLOCKS = "__dace_nblk"
+
 
 def is_persistent_map(node: nodes.Node) -> bool:
     """Whether ``node`` opens a ``GPU_Persistent`` kernel."""
     return isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Persistent
+
+
+def is_spread_over_threads(graph: SDFG | StateSubgraphView) -> bool:
+    """Whether a map in ``graph``, also through NestedSDFGs, gives each thread of a persistent kernel its own iterations.
+    Each thread that reaches any other sequential map runs all of it."""
+    return any(
+        isinstance(node, nodes.MapEntry)
+        and (node.map.schedule != dtypes.ScheduleType.Sequential or BLOCKS in node.map.range.free_symbols)
+        for node, _ in graph.all_nodes_recursive()
+    )
 
 
 @transformation.explicit_cf_compatible

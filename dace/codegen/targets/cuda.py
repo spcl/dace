@@ -60,6 +60,7 @@ from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory, move_array_out_of_kernel
+from dace.transformation.passes.lower_persistent_gpu_maps import is_spread_over_threads
 
 if TYPE_CHECKING:
     from dace.codegen.targets.cpu import CPUCodeGen
@@ -2111,8 +2112,8 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
             self._frame.allocate_arrays_in_scope(sdfg, cfg, state, function_stream, callsite_stream)
             components = dace.sdfg.concurrent_subgraphs(state)
             for c in components:
-                # The states of a nested SDFG with maps, such as an expanded library node, guard their own parts
-                has_map = any(isinstance(node, dace.nodes.MapEntry) for node, _ in c.all_nodes_recursive())
+                # The states of a nested SDFG with spread maps, such as an expanded library node, guard their own parts
+                has_map = any(isinstance(node, dace.nodes.MapEntry) for node in c.nodes()) or is_spread_over_threads(c)
                 # If a global is modified, execute once per global state,
                 # if a shared memory element is modified, execute once per block,
                 # if a local scalar is modified, execute in every thread.
