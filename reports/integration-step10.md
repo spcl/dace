@@ -99,7 +99,7 @@ and after merge 4.
 **Not run**, as the brief asks: the full directories `tests/python_frontend/nextgen`, `tests/numpy`, `tests/python_frontend`,
 `tests/schedule_tree`, `tests/transformations`, `tests/passes` and `tests/codegen`. This step changed shared code (`dace/runtime/include/dace/math.h`,
 `tree_to_sdfg.py`, `write_conflict_resolution.py`), so the final run needs all of them. The two tests of
-`constant_propagation_on_cloudsc_test.py` need about 3 GB of free memory for the compiler, and failed on the branches when other jobs ran.
+`constant_propagation_on_cloudsc_test.py` were not run here. On the branches, the system killed their compiler for lack of memory when other jobs ran.
 
 New tests, all in `wp_integration_test.py`: `test_sequence_arguments`, `test_updates_with_ordered_operators`,
 `test_type_of_update_with_ordered_operator`, `test_updates_at_indices_in_map`, `test_updates_with_values_of_wider_type`,
