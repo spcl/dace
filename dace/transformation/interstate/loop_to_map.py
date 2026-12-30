@@ -1409,8 +1409,7 @@ def read_before_written(
     def read_covered(state: SDFGState, read: gr.MultiConnectorEdge[memlet.Memlet], stored: OrderedSet[Store]) -> bool:
         """Whether ``stored`` holds what the edge ``read`` out of an access node reads. A read that only possible stores
         hold is judged later (``undecided``)."""
-        certain = OrderedSet(entry for entry in stored if not isinstance(entry, PossibleStore))
-        if certainly_covered(state, read, certain):
+        if certainly_covered(state, read, stored):
             return True
         name = read.src.data
         if any(
@@ -1428,7 +1427,12 @@ def read_before_written(
         dn = read.src
         if dn.data in stored:
             return True
-        entries = [entry for entry in stored if isinstance(entry, tuple) and entry[0] == dn.data]
+        # A possible store is a tuple too, but guarantees nothing
+        entries = [
+            entry
+            for entry in stored
+            if isinstance(entry, tuple) and not isinstance(entry, PossibleStore) and entry[0] == dn.data
+        ]
         if not entries:
             return False
         subset = read.data.get_src_subset(read, state)
@@ -1604,7 +1608,6 @@ def read_before_written(
             if isinstance(block, SDFGState):
                 accessed = [dn for dn in block.data_nodes() if dn.data in candidates]
                 stores = {dn: stored_by(block, dn) for dn in accessed if block.in_degree(dn) > 0}
-                stored = written.union(*stores.values())
                 reached = {writer: OrderedSet(block.bfs_nodes(writer)) for writer in stores}
                 for dn in accessed:
                     # An empty edge only orders ``dn`` before another node
@@ -1612,7 +1615,8 @@ def read_before_written(
                     if not reading:
                         continue
                     # Read sees stores reaching it along state edges; unrelated ordering in-edges do not order it.
-                    seen = written.union(*(s for writer, s in stores.items() if dn in reached[writer]))
+                    reaching = [s for writer, s in stores.items() if dn in reached[writer]]
+                    seen = written.union(*reaching) if reaching else written  # Only read, so a copy is waste
                     for read in reading:
                         if read_covered(block, read, seen):
                             continue
@@ -1631,7 +1635,8 @@ def read_before_written(
                             not nested_writes_first(block, read)
                         ):
                             carried.add(dn.data)
-                written |= stored
+                for made in stores.values():
+                    written |= made
                 set_flags(block, written, flags)
                 for dn in stores:
                     for held in store_guards(block, dn):
