@@ -687,8 +687,9 @@ def maximal_fusion(target: str, after: Callable[[], list[ppl.Pass]] | None = Non
             MoveLoopIntoMapGated(target=target),
             *(unit for stage_label, unit in _inline_single_state(RECOMPOSE)),
             PhaseFixpoint("fusion", inner_round, FUSION_INNER_ROUNDS),
-            # Conditionals whose neighbours became maps move into maps for the next round.
-            NormalizeGuards(final_distribute=True),
+            # Conditionals whose neighbours became maps move into maps for the next round. Not around a sole map: the
+            # next unit puts that guard back outside, and the two would undo each other in every round.
+            NormalizeGuards(final_distribute=True, keep_unswitched=True),
             NormalizeGuards(),
             NormalizeMapBody(),
             *(after() if after is not None else []),
