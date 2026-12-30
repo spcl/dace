@@ -331,5 +331,7 @@ def maps_within(sdfg: SDFG, outer: AbstractSet[nodes.MapEntry]) -> OrderedSet[no
                 if isinstance(node, nodes.MapEntry):
                     found.add(node)
                 elif isinstance(node, nodes.NestedSDFG):
-                    found |= OrderedSet(n for n, _ in node.sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
+                    found |= OrderedSet(
+                        n for n, parent in node.sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)
+                    )
     return found

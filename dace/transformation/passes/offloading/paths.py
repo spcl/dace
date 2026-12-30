@@ -52,7 +52,7 @@ def runs_in_every_version(block) -> bool:
     conditional = arm.parent_graph if arm is not None else None
     if not isinstance(conditional, ConditionalBlock):
         return runs_on_every_path(block)
-    others = [branch for _, branch in conditional.branches if branch is not arm]
+    others = [branch for condition, branch in conditional.branches if branch is not arm]
     return (
         len(others) == 1
         and holds_fallback_loop(others[0])
