@@ -118,16 +118,80 @@ def _is_compiletime_callable(val: Any) -> bool:
     return inspect.isfunction(val) or inspect.ismethod(val)
 
 
-def _is_list_of_numbers(value: Any) -> bool:
-    """Whether an argument is a (nested) list whose elements have one type of number, which an array can store."""
-    types, pending = set(), [value]
+def _is_array_of_numbers(value: list | tuple) -> bool:
+    """
+    Whether an argument without a type hint becomes an array: a (nested) list of numbers, or a tuple of numbers with
+    different types. DaCe does not support mixed types, so that the elements of the array have the common type of NumPy.
+    """
+    types, pending = set(), list(value)
     while pending:
         each = pending.pop()
         if isinstance(each, list):
             pending.extend(each)
         else:
             types.add(type(each))
-    return len(types) <= 1 and all(issubclass(each, (numbers.Number, numpy.bool_)) for each in types)
+    if not all(issubclass(each, (numbers.Number, numpy.bool_)) for each in types):
+        return False
+    return isinstance(value, list) or (type(value) is tuple and len(types) > 1)
+
+
+def _is_union(hint: Any) -> bool:
+    return get_origin(hint) in (Union, pytypes.UnionType)
+
+
+def _element_types(hint: Any) -> set[Any] | None:
+    """The types of the elements in the type hint of a (nested) sequence, or None if it is another type hint."""
+    if get_origin(hint) not in (list, tuple, Sequence):
+        return None
+    types: set[Any] = set()
+    for each in get_args(hint):
+        if each is not Ellipsis:
+            nested = _element_types(each)
+            types |= {each} if nested is None else nested
+    return types
+
+
+def _scalar_type(hint: Any) -> dtypes.typeclass | None:
+    """The type in the type hint of a number or string, or None if it is another type hint."""
+    try:
+        descriptor = create_datadescriptor(hint)
+    except (TypeError, ValueError, KeyError):
+        return None
+    if not isinstance(descriptor, data.Scalar) or isinstance(descriptor.dtype, (dtypes.callback, dtypes.pyobject)):
+        return None
+    return descriptor.dtype
+
+
+def _type_from_hint(hint: Any, value: Any) -> Any | None:
+    """
+    Finds out the type of an argument whose type hint is a union or a sequence (``list[float]``).
+
+    :param hint: The type hint.
+    :param value: The argument, or ``inspect.Parameter.empty`` if it is not given.
+    :return: The data descriptor, or the argument itself if it defines the type. None for all other type hints.
+    """
+    if _is_union(hint):
+        types = [each for each in get_args(hint) if each is not type(None)]
+        if len(types) > 1:
+            return data.Scalar(dtypes.pyobject())
+        if value is None and _element_types(types[0]) is not None:
+            return data.Scalar(dtypes.pyobject())
+        if _element_types(types[0]) is None:
+            is_object = not _is_empty(value) and _scalar_type(types[0]) is not None
+            return data.Scalar(dtypes.pyobject()) if is_object else None
+        hint = types[0]
+    elements = _element_types(hint)
+    if elements is None or _is_empty(value):
+        return None
+    if any(map(_is_union, elements)):
+        return data.Scalar(dtypes.pyobject())
+    element_type = _scalar_type(next(iter(elements))) if len(elements) == 1 else None
+    if element_type in (None, dtypes.string) or not isinstance(value, (list, tuple)):
+        return value
+    try:
+        return data.Array(element_type, numpy.shape(value))
+    except ValueError:  # Nested sequences of different lengths
+        return value
 
 
 def _get_cell_contents_or_none(cell):
@@ -303,7 +367,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         self._statement_locations: set[tuple[Any, ...]] = set()  #: The statements of the last parsed schedule tree
         #: Parameters that the program modifies (see :meth:`_modified_lists`), or None if this is not known yet
         self._modified_parameters: set[str] | None = None
-        self._list_arguments: tuple[str, ...] = ()  #: Lists of the current call, whose elements are Python numbers
+        self._list_arguments: tuple[str, ...] = ()  #: Sequences of the current call, whose elements are Python numbers
         self.validate: bool = True  #: Whether to validate on code generation
         self.recreate_sdfg = recreate_sdfg
         self.regenerate_code = regenerate_code
@@ -1206,7 +1270,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         :return: A 2-tuple of the type hint without ``None`` and whether ``None`` was part of the union.
         :raises SyntaxError: If the union contains more than one type that is not ``None``.
         """
-        if get_origin(ann) not in (Union, pytypes.UnionType):
+        if not _is_union(ann):
             return ann, False
         hint_args = get_args(ann)
         non_none_args = [arg for arg in hint_args if arg is not type(None)]
@@ -1239,7 +1303,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         """
         try:
             if Config.get_bool("frontend", "use_nextgen") and isinstance(value, (list, tuple)):
-                if not _is_list_of_numbers(value) or name in self._modified_lists():
+                if not _is_array_of_numbers(value) or name in self._modified_lists():
                     raise TypeError("Tuples and lists of objects, or that the program modifies, cannot be arrays")
             descriptor = create_datadescriptor(value)
             if (value if isinstance(value, type) else type(value)) in _PYTHON_NUMBERS:
@@ -1277,7 +1341,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         gvar_mapping: dict[str, Any] = {}
         specified_args: set[str] = set()
         given = [*zip(self.argnames, given_args), *sorted(given_kwargs.items())]
-        self._list_arguments = tuple(name for name, value in given if isinstance(value, list))
+        self._list_arguments = tuple(name for name, value in given if isinstance(value, (list, tuple)))
 
         # Filter symbols out of given keyword arguments
         given_kwargs = {k: v for k, v in given_kwargs.items() if k not in self.symbols}
@@ -1338,7 +1402,14 @@ class DaceProgram(pycommon.SDFGConvertible):
                 curarg = None
                 is_constant = False
                 is_optional = None
-                if not _is_empty(ann):
+                value = given_kwargs.get(aname, inspect.Parameter.empty)
+                if sig_arg.kind is not sig_arg.KEYWORD_ONLY and arg_ind < nargs:
+                    value = given_args[arg_ind]
+                if not _is_empty(ann) and Config.get_bool("frontend", "use_nextgen"):
+                    curarg = _type_from_hint(ann, value)
+                    if isinstance(curarg, data.Array) and aname in self._modified_lists():
+                        curarg = value  # Becomes a Python object
+                if curarg is None and not _is_empty(ann):
                     # If constant, use given argument
                     if ann is dtypes.compiletime:
                         curarg = None

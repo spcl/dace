@@ -364,7 +364,7 @@ def shape_argument(value):
         (described_argument, [2**70]),
         (described_argument, Pair(1, "a")),
         (described_argument, np.array(["a", "b"])),
-        (elements_of_argument, (1, 2.5)),
+        (elements_of_argument, (1, 2)),
         (elements_of_argument, ("a", "b")),
         (elements_of_argument, ["a", "b"]),
         (elements_of_argument, [(1,), (2,)]),

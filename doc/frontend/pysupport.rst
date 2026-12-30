@@ -82,8 +82,15 @@ The ``:=`` operator (Named Expression) is parsed as an assignment statement.
 The DaCe Python-Frontend supports all Python delimiters. Sets and dictionaries, and lists that change, are callbacks.
 A list changes if the program assigns or deletes its items, calls one of its methods (except ``index``, ``count`` and
 ``copy``), or passes it to a function that may do so. All names of such a list refer to one Python object, as in Python.
-This includes lists that are arguments: The caller sees their changes, whereas other list arguments become arrays if all
-of their elements are numbers of one type. Arguments that are other lists or tuples are Python objects.
+This includes lists that are arguments: The caller sees their changes, whereas other lists of numbers become arrays.
+
+DaCe does not support sequences with mixed types. If the elements of an argument are numbers with different types
+(``[1, 2.5]``), it becomes an array with their common type in NumPy. If a type hint defines the type of the elements
+(``list[int]``, ``tuple[float, ...]``, ``dace.float64[N]``), the argument becomes an array of this type without any
+check, so that the behavior is undefined if the elements do not match. All other sequences are Python objects, which
+only callbacks can use: those with elements that are not numbers, and tuples of numbers with one type. The same applies
+to arguments with a union as their type hint (``int | str``, ``list[int | float]``, ``int | None``), except for optional
+arrays. Better support for mixed types is left to a later pull request.
 
 6 Expressions
 -------------
