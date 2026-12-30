@@ -163,8 +163,10 @@ class DaCeCodeGenerator:
     def resolve_symbols_and_constants(self, sdfg: SDFG) -> None:
         """(Re)build the per-``cfg_id`` cache of the symbols and constants each SDFG in the hierarchy sees.
 
-        A target that adds nested SDFGs while preprocessing rebuilds it, as their ``cfg_id``s are new.
+        A target that adds nested SDFGs while preprocessing rebuilds it, as their ``cfg_id``s are new. What the changed
+        SDFGs use is asked anew.
         """
+        self.fsyms.clear()
         self._symbols_and_constants: dict[int, set[str]] = {}
         # resolve all symbols and constants
         # first handle root

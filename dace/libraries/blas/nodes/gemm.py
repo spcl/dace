@@ -770,11 +770,17 @@ class ExpandGemmCUDABlock(ExpandTransformation):
             desc_c.dtype.base_type,
             0,
         )
-        value = "__sum" if equal_valued(1, node.alpha) else f"{_cast_to_dtype_str(node.alpha, desc_c.dtype)} * __sum"
+        value = (
+            "__sum"
+            if equal_valued(1, node.alpha)
+            else f"{_cast_to_dtype_str(node.alpha, desc_c.dtype.base_type.type)} * __sum"
+        )
         reads = {"__sum"}
         if not equal_valued(0, node.beta):
             reads.add("__old")
-            scale = "" if equal_valued(1, node.beta) else f"{_cast_to_dtype_str(node.beta, desc_c.dtype)} * "
+            scale = (
+                "" if equal_valued(1, node.beta) else f"{_cast_to_dtype_str(node.beta, desc_c.dtype.base_type.type)} * "
+            )
             value = f"{value} + {scale}__old"
         store = state.add_tasklet("store", reads, {"__new"}, f"if {entry.map.params[0]} == 0:\n    __new = {value}")
         state.add_edge(total, None, store, "__sum", dace.Memlet(f"{total.data}[0]"))

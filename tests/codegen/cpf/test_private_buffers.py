@@ -38,7 +38,7 @@ def triangular_rows(a: dace.float64[N, N], idx: dace.int64[N], c: dace.float64[N
 def assert_one_global_slab(host: str, device: str) -> None:
     """``tmp`` is no allocation of the kernel: the host allocates ``N * N`` once, each thread indexes its slice."""
     assert not re.search(r"= new\b|operator delete|double tmp\[", device), device
-    assert re.search(r"cudaMalloc\(\(void\*\*\)&__cpf_persistent_tmp, ipow\(N, 2\) \* sizeof\(double\)\)", host), host
+    assert re.search(r"cudaMalloc\(\(void\*\*\)&__cpf_persistent_tmp, \(N \* N\) \* sizeof\(double\)\)", host), host
     assert "tmp[i + j_1 * N] = " in device, device
 
 
