@@ -62,10 +62,12 @@ class Definition(NamedTuple):
     :param block: Identifies the block of statements that contains it, by the statements around it from the outside in.
     :param value: The value, or None if canonical code does not show it (e.g., the target of a loop, or a name that an
         opaque statement writes).
+    :param is_counter: Whether it is the target of a loop over a ``range`` or map, which contains integers.
     """
 
     block: tuple[int, ...]
     value: ast.expr | None
+    is_counter: bool = False
 
     @property
     def is_none(self) -> bool:
@@ -101,7 +103,7 @@ def summarize_definitions(body: list[ast.stmt]) -> DefinitionSummary:
     summary = DefinitionSummary()
     loops = summary.loops
 
-    def record(flow: NameFlow, block: tuple[int, ...], value: ast.expr | None = None) -> None:
+    def record(flow: NameFlow, block: tuple[int, ...], value: ast.expr | None = None, is_counter: bool = False) -> None:
         for name in flow.reads:
             summary.reads.setdefault(name, []).append(block)
         for name in flow.writes:
@@ -111,7 +113,7 @@ def summarize_definitions(body: list[ast.stmt]) -> DefinitionSummary:
                 loop = next(i for i, each in enumerate(block) if each in loops)
                 if any(read[: loop + 1] == block[: loop + 1] for read in previous_reads):
                     summary.read_first_in_loop.add(name)
-            summary.definitions.setdefault(name, []).append(Definition(block, value))
+            summary.definitions.setdefault(name, []).append(Definition(block, value, is_counter))
 
     def visit(statements: list[ast.stmt], block: tuple[int, ...]) -> None:
         for statement in statements:
@@ -140,7 +142,9 @@ def summarize_definitions(body: list[ast.stmt]) -> DefinitionSummary:
             elif isinstance(statement, ast.For):
                 loops.add(id(statement))
                 record(name_flow(statement.iter), block)
-                record(name_flow(statement.target), inner)  # Has a new value in each iteration
+                # Has a new value in each iteration
+                is_counter = cpa.is_range_iterator(statement.iter) or cpa.is_dace_map_iterator(statement.iter)
+                record(name_flow(statement.target), inner, is_counter=is_counter)
                 visit(statement.body, inner)
                 visit(statement.orelse, inner)
             elif isinstance(statement, cpa.NamedRegionStmt):

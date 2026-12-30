@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy
 
-from dace import data, symbolic
+from dace import data, dtypes, symbolic
 from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
@@ -226,7 +226,25 @@ class CallInference:
                 call.node.keyword_arguments[keyword.arg] = self._replacement_argument(keyword.value, call)
         except UnsupportedFeatureError:
             return False
+        if ufunc_form is not None and {keyword.arg for keyword in node.keywords} <= {"out"}:
+            self._adopt_types(node.args[: ufunc.nin], call)
         return True
+
+    def _adopt_types(self, arguments: list[ast.expr], call: ResolvedCall) -> None:
+        """
+        Changes the types of Python numbers among the operands of a NumPy universal function to those of the others, as
+        for operators. The operation converts their values.
+        """
+        operands = [each for each in zip(arguments, call.node.arguments) if isinstance(each[1], str)]
+        weak = {name for argument, name in operands if self.inference.is_python_number(argument)}
+        weak &= call.descriptors.keys()
+        types = [call.descriptors[name].dtype for _, name in operands if name in call.descriptors.keys() - weak]
+        if not types:
+            return
+        for name in weak:
+            value = call.descriptors[name].dtype.type(1).item()
+            dtype = numpy.result_type(*(each.type for each in types), value).type
+            call.descriptors[name] = data.Scalar(dtypes.dtype_to_typeclass(dtype))
 
     def _resolve_method(self, node: ast.Call, call: ResolvedCall) -> bool:
         """

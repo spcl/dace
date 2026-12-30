@@ -6,21 +6,24 @@ results or to a map with a tasklet for array results. Operands are broadcast as 
 
 import ast
 import re
+from collections.abc import Sequence
+from typing import Any
 
 import numpy
 
-from dace import data, dtypes, subsets
+from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
+from dace.frontend.python.iterators import BINARY_OPERATORS
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
     indexed_subset,
     resolve_access,
-    translate,
     substitute_data_operands,
+    translate,
 )
-from dace.frontend.python.nextgen.lowering.mechanisms import overlap
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.lowering.mechanisms import overlap, runtime_checks
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics.inferred import broadcast_shapes
 from dace.memlet import Memlet
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -32,11 +35,10 @@ def iteration_shape(
     """
     Returns the iteration space of a computation, which is the shape of the target.
 
-    The shapes of the operands are only checked for compatibility. Symbolic sizes that may differ are assumed to be
-    equal.
+    The program raises an exception when it runs if the shape of an operand with symbolic sizes does not fit.
 
-    :raises UnsupportedFeatureError: If the operands have more dimensions than the target, except for leading dimensions
-        of size 1.
+    :raises UnsupportedFeatureError: If the operands cannot be broadcast to the target, or have more dimensions, except
+        for leading dimensions of size 1.
     """
     target_shape = target.numpy_shape
     operand_shape: tuple = ()
@@ -53,26 +55,121 @@ def iteration_shape(
             statement,
             "broadcast",
         )
+    check_operands(
+        [access.numpy_shape for _, access in operands if not access.indirect], target_shape, statement, state
+    )
     return target_shape
 
 
-def emit_computation(
-    target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState, wcr: str | None = None
+def check_operands(
+    shapes: Sequence[Sequence[Any]], target_shape: Sequence[Any], statement: ast.stmt, state: LoweringState
 ) -> None:
     """
-    Emits a tasklet or a map with a tasklet that computes a canonical flat expression.
+    Checks that every dimension of the operands has the size of the result or size 1. If this is only known when the
+    program runs, the check is part of the program, before the operation.
 
-    :param wcr: Conflict resolution function for accumulations in a dataflow scope.
+    :raises UnsupportedFeatureError: If an operand never fits, so that NumPy raises the exception.
+    """
+    pairs = (pair for shape in shapes for pair in zip(reversed(shape), reversed(target_shape)))
+    for size, target in dict.fromkeys(pairs):
+        if size == target or size == 1 or symbolic.as_number(size - target) == 0:
+            continue
+        if not symbolic.issymbolic(size) and not symbolic.issymbolic(target):
+            message = f"Cannot broadcast a dimension of size {size} to size {target}"
+            raise state.context.unsupported(message, statement, "broadcast")
+        runtime_checks.check_broadcast(size, target, statement, state)
+
+
+def emit_computation(target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState) -> None:
+    """
+    Emits a tasklet or a map with a tasklet that computes a canonical flat expression.
     """
     for node in ast.walk(value):
         operands = [node.left, node.right] if isinstance(node, ast.BinOp) else []
         operands = [node.left, *node.comparators] if isinstance(node, ast.Compare) else operands
         if any(isinstance(each, (ast.Tuple, ast.List)) for each in operands):
             raise state.context.unsupported("Generated code does not support operators on sequences", value, "operator")
+    if isinstance(value, ast.BinOp):
+        _check_operands_of_operator(value, statement, state)
     value = replace_boolean_inversion(value, state)
     code, operands = substitute_data_operands(value, state)
     code = _cast_operands(code, value, state)
-    emit_elementwise(target, code, operands, statement, state, wcr=wcr)
+    emit_elementwise(target, code, operands, statement, state)
+
+
+def _check_operands_of_operator(value: ast.BinOp, statement: ast.stmt, state: LoweringState) -> None:
+    """
+    Emits a check for operands that are an error in Python or NumPy and have an undefined result in C++: a zero divisor
+    of a Python number, and a negative exponent of an integer.
+
+    There is no check if the operands are known to be valid, nor in each iteration of a map. The size of an array is
+    assumed to be large enough for the program (as in ``1 / (N - 1)``).
+    """
+    if state.emitter.in_dataflow_scope:
+        return
+    inference = state.inference
+    operand_values = inference.binary_operand_values(value)
+    if operand_values is None:
+        return
+    _check_python_integers(value, operand_values, statement, state)
+    divisor = value.right
+    operand = inference.infer(divisor)
+    names = symbolic.symlist(operand.value) if operand.kind == "symbolic" else None
+    is_size = bool(names) and state.context.size_symbols.issuperset(names)
+    code = f"({astutils.unparse(divisor)})"
+
+    def is_nonnegative(expression: str) -> bool | None:
+        return inference.is_nonnegative(ast.parse(expression, mode="eval").body, 1)
+
+    if isinstance(value.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+        # The operators of NumPy have a result
+        if is_size or not all(isinstance(each, (int, float, complex)) for each in operand_values):
+            return
+        if operand.kind == "constant" and operand.value != 0:
+            return
+        if operand.kind == "symbolic" and (is_nonnegative(f"{code} - 1") or is_nonnegative(f"-{code} - 1")):
+            return
+        types = [type(each) for each in operand_values]
+        try:
+            BINARY_OPERATORS[type(value.op)](types[0](1), types[1](0))
+        except ZeroDivisionError as error:
+            runtime_checks.raise_if(f"{code} == 0", "ZeroDivisionError", str(error), statement, state)
+    elif isinstance(value.op, ast.Pow):
+        dtype = inference.binary_operation_dtype(value)
+        if is_size or operand.kind == "constant" or dtype not in dtypes.INTEGER_TYPES or is_nonnegative(code):
+            return
+        if all(isinstance(each, int) for each in operand_values):
+            message = (
+                "The power of a Python integer with a negative exponent is a fraction, but the program computes "
+                "integers. Convert the base to a floating-point number"
+            )
+        else:
+            message = "Integers to negative integer powers are not allowed."
+        condition = f"{code} < 0"
+        if operand.is_data and isinstance(operand.descriptor, data.Array):
+            names = [state.context.fresh_name("__negative") for _ in range(2)]
+            for assignment in (f"{names[0]} = {condition}", f"{names[1]} = {names[0]}.any()"):
+                node = ast.fix_missing_locations(ast.copy_location(ast.parse(assignment).body[0], statement))
+                lower_statement(node, state)
+            condition = names[1]
+        runtime_checks.raise_if(condition, "ValueError", message, statement, state)
+
+
+def _check_python_integers(value: ast.BinOp, operand_values: list, statement: ast.stmt, state: LoweringState) -> None:
+    """
+    Emits a check for the value of a Python integer in an operation with an array of narrower integers, which NumPy
+    converts to the type of the array. There is no check for scalars, as it could prevent loops from being parallelized.
+    """
+    for side, array in zip((value.left, value.right), reversed(operand_values)):
+        if not isinstance(array, data.Array) or not state.inference.is_python_number(side):
+            continue
+        dtype = numpy.dtype(array.dtype.type)
+        if dtype.kind not in "iu" or dtype.itemsize == 8 or state.inference.infer(side).dtype != dtypes.int64:
+            continue
+        code, limits = f"({astutils.unparse(side)})", numpy.iinfo(dtype)
+        message = f"Python integer out of bounds for {dtype}"
+        condition = f"{code} < {limits.min} or {code} > {limits.max}"
+        runtime_checks.raise_if(condition, "OverflowError", message, statement, state)
 
 
 def replace_boolean_inversion(value: ast.expr, state: LoweringState) -> ast.expr:
@@ -93,6 +190,8 @@ class _BooleanInversion(ast.NodeTransformer):
 
 def _is_boolean(node: ast.expr, state: LoweringState) -> bool:
     """Whether an expression is a boolean array or NumPy scalar."""
+    if state.inference.is_python_number(node):
+        return False
     inferred = state.inference.infer(node)
     return inferred.is_data and inferred.descriptor.dtype in (dtypes.bool, dtypes.bool_)
 
@@ -274,7 +373,8 @@ def emit_ufunc(
         access = resolve_access(argument, state)
         if access is not None:
             operands.append((connector, access))
-            operand_values.append(access.descriptor)
+            is_number = state.inference.is_python_number(argument)
+            operand_values.append(access.descriptor.dtype.type(1).item() if is_number else access.descriptor)
             continue
         inferred = state.inference.infer(argument)
         if inferred.kind not in ("constant", "symbolic"):
@@ -387,7 +487,6 @@ def emit_elementwise(
     operands: list[tuple[str, DataAccess]],
     statement: ast.stmt,
     state: LoweringState,
-    wcr: str | None = None,
 ) -> None:
     """
     Emits a tasklet for a scalar result, or a map with a tasklet for an array result.
@@ -395,7 +494,6 @@ def emit_elementwise(
     :param expression: The tasklet code, which can use the connectors of the operands and the map parameters ``__i0`` to
         ``__iN``.
     :param operands: Pairs of connector and access.
-    :param wcr: Conflict resolution function for accumulations in a dataflow scope.
     """
     target = translate(target, state)
     operands = [(connector, translate(access, state)) for connector, access in operands]
@@ -411,22 +509,25 @@ def emit_elementwise(
     if not iterating:
         # Scalar result
         in_memlets = {connector: Memlet(data=access.container, subset=access.subset) for connector, access in operands}
-        out_memlets = {"__out": Memlet(data=target.container, subset=target.subset, wcr=wcr)}
+        out_memlets = {"__out": Memlet(data=target.container, subset=target.subset)}
         state.emitter.emit_tasklet(f"assign_{line}", f"__out = {code}", in_memlets, out_memlets)
         return
 
     # Array result
-    operands = [(connector, _staged_scalar(access, state)) for connector, access in operands]
-    if wcr is None:
-        operands = [(connector, overlap.read_before_write(access, target, state)) for connector, access in operands]
+    arrays = {access.container for _, access in operands if not access.is_scalar_access}
+    operands = [
+        (connector, access if access.container in arrays else _staged_scalar(access, state))
+        for connector, access in operands
+    ]
+    operands = [(connector, overlap.read_before_write(access, target, state)) for connector, access in operands]
     ranges = {param: (0, size - 1, 1) for param, size in iterating}
     in_memlets = {}
     for connector, access in operands:
         if access.indirect or access.is_scalar_access:
             in_memlets[connector] = Memlet(data=access.container, subset=access.subset)
         else:
-            in_memlets[connector] = Memlet(data=access.container, subset=indexed_subset(access, params))
-    out_memlets = {"__out": Memlet(data=target.container, subset=indexed_subset(target, params), wcr=wcr)}
+            in_memlets[connector] = Memlet(data=access.container, subset=indexed_subset(access, params, result_shape))
+    out_memlets = {"__out": Memlet(data=target.container, subset=indexed_subset(target, params))}
     state.emitter.emit_mapped_tasklet(
         f"assign_{line}",
         ranges,

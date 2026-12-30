@@ -92,9 +92,12 @@ def test_force_callbacks(functions, forced):
             code = [node.code.as_string for node in _callbacks(program.to_schedule_tree())]
             result = program(A, B)
 
-    assert sum(len(text.splitlines()) for text in code) == len(forced)
+    lines = [line for text in code for line in text.splitlines()]
+    if "linalg.inv" not in forced:  # This is always a callback if LAPACK is not installed
+        lines = [line for line in lines if "linalg.inv(" not in line]
+    assert len(lines) == len(forced)
     for name in forced:
-        assert any(f"{name}(" in text for text in code)
+        assert any(f"{name}(" in line for line in lines)
     assert np.allclose(result, expected)
     assert np.allclose(A, expected_A)
 

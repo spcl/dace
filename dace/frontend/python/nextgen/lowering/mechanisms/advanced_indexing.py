@@ -22,6 +22,7 @@ from numbers import Number
 from typing import Any
 
 import numpy
+import sympy
 
 from dace import data, dtypes, subsets, symbolic
 from dace.config import Config
@@ -29,10 +30,10 @@ from dace.frontend.python import astutils
 from dace.frontend.python.memlet_parser import MemletExpr
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess, indexed_subset, resolve_access
-from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, overlap
+from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, overlap, runtime_checks
 from dace.frontend.python.nextgen.lowering.mechanisms.conflict import WCR_OPERATORS
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
-from dace.frontend.python.nextgen.semantics.indexing import IndexPlan, build_plan, reverse_normalized
+from dace.frontend.python.nextgen.semantics.indexing import CHUNK, IndexPlan, build_plan, reverse_normalized
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -166,6 +167,10 @@ def analyze(node: ast.Subscript, base: DataAccess, state: LoweringState) -> Adva
     index_extents: list[Any] = []
     sizes = expr.subset.size()
     for dimension, index in index_arrays(expr).items():
+        if sizes[dimension] == 1:
+            # The memlet refers to the only element, so that a tasklet cannot index it
+            map_ranges.pop(f"__i{dimension}", None)
+            continue
         index_container = _index_container(index, dimension, container, context, inference, node)
         index_shape = context.containers[index_container].shape
         index_memlets.append(Memlet(data=index_container, subset=_broadcast_subset(index_shape, parameters), volume=1))
@@ -201,12 +206,18 @@ def index_expressions(access: AdvancedIndex) -> list[str]:
     ]
 
 
+def _element_code(access: AdvancedIndex) -> str:
+    """The code that refers to the element of the container in a tasklet."""
+    indices = index_expressions(access)
+    return f"__arr[{', '.join(indices)}]" if indices else "__arr"
+
+
 def emit_gather(target: DataAccess, access: AdvancedIndex, statement: ast.stmt, state: LoweringState) -> None:
     """Emits a map that reads the elements of an access into a target container."""
     line = getattr(statement, "lineno", 0)
     connectors = [f"__inp{i}" for i in range(len(access.index_memlets))]
     label = f"advanced_index_{line}"
-    code = f"__out = __arr[{', '.join(index_expressions(access))}]"
+    code = f"__out = {_element_code(access)}"
 
     in_memlets = {"__arr": Memlet(data=access.container, subset=access.base_subset, volume=1)}
     in_memlets.update(zip(connectors, access.index_memlets))
@@ -216,13 +227,19 @@ def emit_gather(target: DataAccess, access: AdvancedIndex, statement: ast.stmt, 
 
 
 def emit_scatter(
-    access: AdvancedIndex, value: ast.expr, statement: ast.stmt, state: LoweringState, wcr: str | None = None
+    access: AdvancedIndex,
+    value: ast.expr,
+    statement: ast.stmt,
+    state: LoweringState,
+    wcr: str | None = None,
+    is_ordered: bool = False,
 ) -> None:
     """
     Emits a map that writes a value to the elements of an access (``A[indices] = B``, ``A[1:2, indices, 3:4] = 2``).
 
-    :param wcr: Conflict resolution function, which accumulations (``A[indices] += 1``) need because an index array can
-        contain the same element twice.
+    :param wcr: Conflict resolution function for accumulations in a map, whose iterations can write the same elements.
+    :param is_ordered: Whether the elements must be written one after the other, because the value has different elements
+        and an index array can contain the same index twice. As in NumPy, the last one remains.
     """
     from dace.frontend.python.nextgen.lowering.access import substitute_data_operands
 
@@ -230,6 +247,7 @@ def emit_scatter(
     index_connectors = [f"__inp{i}" for i in range(len(access.index_memlets))]
 
     code, operands = substitute_data_operands(value, state, connector_prefix="__val")
+    elementwise.check_operands([operand.numpy_shape for _, operand in operands], access.output_shape, statement, state)
     written = DataAccess(access.container, access.base_subset, state.context.containers[access.container])
     # All elements are read before the first one is written, including the indices (``A[A] = 7``)
     in_memlets: dict[str, Memlet] = {
@@ -242,14 +260,29 @@ def emit_scatter(
         if overlap.may_overlap(operand, written, state):
             operand = overlap.copy_to_temporary(operand, state)
         in_memlets[connector] = Memlet(
-            data=operand.container, subset=indexed_subset(operand, access.parameters), volume=1
+            data=operand.container, subset=indexed_subset(operand, access.parameters, access.output_shape), volume=1
         )
 
     out_memlets = {"__arr": Memlet(data=access.container, subset=access.base_subset, volume=1, wcr=wcr)}
-    tasklet_code = f"__arr[{', '.join(index_expressions(access))}] = {code}"
+    tasklet_code = f"{_element_code(access)} = {code}"
 
     label = f"advanced_scatter_{line}"
-    state.emitter.emit_mapped_tasklet(label, access.map_ranges, tasklet_code, in_memlets, out_memlets)
+    is_ordered = is_ordered and not _is_unique(access, state)
+    schedule = dtypes.ScheduleType.Sequential if is_ordered else dtypes.ScheduleType.Default
+    state.emitter.emit_mapped_tasklet(
+        label, access.map_ranges, tasklet_code, in_memlets, out_memlets, schedule=schedule
+    )
+
+
+def _is_unique(access: AdvancedIndex, state: LoweringState) -> bool:
+    """Whether the index arrays are known at compile time and do not contain an element twice."""
+    constants = [state.context.constants.get(memlet.data) for memlet in access.index_memlets]
+    if None in constants or not all(symbolic.as_integer(extent) for extent in access.index_extents):
+        return False
+    # An index and its negative form refer to the same element
+    arrays = [value % int(extent) for (_, value), extent in zip(constants, access.index_extents)]
+    positions = numpy.stack(numpy.broadcast_arrays(*arrays)).reshape(len(arrays), -1) if arrays else numpy.zeros((1, 2))
+    return numpy.unique(positions, axis=1).shape[1] == positions.shape[1]
 
 
 def emit_masked_write(
@@ -292,7 +325,8 @@ def emit_masked_write(
     symbol = WCR_OPERATORS.get(type(operator)) if operator is not None else None
     code, operands = substitute_masked_operands(value, state)
     if any(not operand.is_scalar_access for _, operand in operands) and not state.emitter.in_dataflow_scope:
-        _emit_masked_scatter(region, mask_container, value, symbol, statement, state)
+        rank = len(_selected_shape(node, expr, mask_container, None, state.context))
+        _emit_masked_scatter(region, mask_container, value, symbol, rank, statement, state)
         return
     in_memlets: dict[str, Memlet] = {
         "__mask": Memlet(data=mask_container, subset=mask_subset, volume=1),
@@ -326,6 +360,7 @@ def _emit_masked_scatter(
     mask_container: str,
     value: ast.expr,
     operator: str | None,
+    rank: int,
     statement: ast.stmt,
     state: LoweringState,
 ) -> None:
@@ -336,6 +371,7 @@ def _emit_masked_scatter(
     :param mask_container: The container of the mask, with one element for each element of the region.
     :param value: The array, which has as many elements as the mask selects.
     :param operator: The operator of an update (``A[mask] += B``), or None.
+    :param rank: The number of dimensions of ``A[mask]``.
     """
     values = resolve_access(value, state) if isinstance(value, ast.Name) else None
     if values is None:
@@ -345,22 +381,34 @@ def _emit_masked_scatter(
         elementwise.emit_computation(values, value, statement, state)
     elif overlap.may_overlap(values, region, state):
         values = overlap.copy_to_temporary(values, state)
-    if len(values.descriptor.shape) != 1:
+    shape = values.descriptor.shape
+    if len(shape) != rank or sum(size != 1 for size in shape) > 1:
         raise state.context.unsupported(
-            "The value of a boolean-mask assignment has more than one dimension", statement, "advanced-indexing"
+            f"The value of a boolean-mask assignment has the shape {tuple(shape)}", statement, "advanced-indexing"
         )
+    count = values.subset.num_elements()
 
     line = getattr(statement, "lineno", 0)
 
     def write(element: subsets.Range, position: symbolic.symbol) -> None:
-        inputs = {"__value": Memlet(data=values.container, subset=subsets.Range([(position, position, 1)]))}
+        # A single value is written to all elements. The test after the loop finds other differences
+        position = sympy.Min(position, count - 1)
+        index = [(0, 0, 1) if size == 1 else (position, position, 1) for size in shape]
+        inputs = {"__value": Memlet(data=values.container, subset=subsets.Range(index))}
         if operator is not None:
             inputs["__in"] = Memlet(data=region.container, subset=copy.deepcopy(element))
         code = "__out = __value" if operator is None else f"__out = __in {operator} __value"
         outputs = {"__out": Memlet(data=region.container, subset=element)}
         state.emitter.emit_tasklet(f"masked_write_{line}", code, inputs, outputs)
 
-    _emit_selection(region, mask_container, state, write)
+    selected = _emit_selection(region, mask_container, state, write)
+    runtime_checks.raise_if(
+        f"{selected} != ({symbolic.symstr(count)}) and ({symbolic.symstr(count)}) != 1",
+        "ValueError",
+        "NumPy boolean array indexing assignment: the mask selects another number of elements than the value has",
+        statement,
+        state,
+    )
 
 
 def substitute_masked_operands(value: ast.expr, state: LoweringState):
@@ -400,14 +448,24 @@ def resolve_single_boolean_mask(node: ast.Subscript, expr: MemletExpr, container
     return mask_container
 
 
+def _selected_shape(node: ast.Subscript, expr: MemletExpr, mask_container: str, count: Any, context) -> list[Any]:
+    """
+    Returns the shape of the elements that a mask selects. The mask replaces as many dimensions as it has by one with the
+    number of selected elements. The others have size 1 (``A[mask]`` for the first dimension of a ``(6, 1)`` array).
+    """
+    (first, _), *_ = index_arrays(expr).items()
+    masked = range(first + 1, first + len(context.containers[mask_container].shape))
+    layout = _plan_for(expr, node).result_layout()
+    return [count if each.kind == CHUNK else 1 for each in layout if each.axis not in masked]
+
+
 def emit_boolean_gather(
     target_name: str,
-    base_container: str,
-    base_descriptor: data.Data,
+    node: ast.Subscript,
+    expr: MemletExpr,
+    base: DataAccess,
     mask_container: str,
-    statement: ast.stmt,
     state: LoweringState,
-    base_subset: subsets.Range | None = None,
 ) -> DataAccess:
     """
     Lowers a read with a boolean mask (``A[mask]``) to a new container with the selected elements.
@@ -421,27 +479,27 @@ def emit_boolean_gather(
     - ``'exact'`` counts the elements first, and copies them to an array of the exact size in a second loop.
 
     :param target_name: The preferred name of the new container.
-    :param base_container: The container to read.
-    :param base_descriptor: The descriptor of the container.
+    :param node: The subscript.
+    :param expr: The parsed subscript, whose subset is the region that the mask refers to (for ``A[0, mask]``).
+    :param base: The container to read.
     :param mask_container: The container of the mask.
-    :param statement: The statement that contains the read.
     :param state: The active lowering state.
-    :param base_subset: The region that the mask refers to (for ``A[0, mask]``), or None for the whole container.
     :return: An access to the new container.
     """
-    dtype = base_descriptor.dtype
-    region = base_subset if base_subset is not None else subsets.Range.from_array(base_descriptor)
-    base = DataAccess(base_container, region, base_descriptor)
+    dtype, region = base.descriptor.dtype, expr.subset
+    base = DataAccess(base.container, region, base.descriptor)
 
     if Config.get("frontend", "boolean_index_strategy") == "exact":
         size = _define_size(_emit_selection(base, mask_container, state), mask_container, state)
-        result = state.context.add_container(target_name, data.Array(dtype, [size]))
+        shape = _selected_shape(node, expr, mask_container, size, state.context)
+        result = state.context.add_container(target_name, data.Array(dtype, shape))
         _emit_selection(base, mask_container, state, _copy_to(result, base, state))
     else:
         buffer = state.context.add_container("__selected", data.Array(dtype, [region.num_elements()]), transient=True)
         count = _emit_selection(base, mask_container, state, _copy_to(buffer, base, state))
         size = _define_size(count, mask_container, state)
-        result = state.context.add_container(target_name, data.ArrayView(dtype, [size]), transient=True)
+        shape = _selected_shape(node, expr, mask_container, size, state.context)
+        result = state.context.add_container(target_name, data.ArrayView(dtype, shape), transient=True)
         state.emitter.emit_view(result, buffer, Memlet(data=buffer, subset=subsets.Range([(0, size - 1, 1)])))
     return DataAccess.whole(result, state.context.containers[result])
 
@@ -449,8 +507,11 @@ def emit_boolean_gather(
 def _copy_to(target: str, base: DataAccess, state: LoweringState) -> Callable[[subsets.Range, symbolic.symbol], None]:
     """Returns a function for :func:`_emit_selection` that copies the selected elements to a container."""
 
+    shape = state.context.containers[target].shape
+
     def copy_element(element: subsets.Range, position: symbolic.symbol) -> None:
-        memlet = Memlet(data=base.container, subset=element, other_subset=subsets.Range([(position, position, 1)]))
+        index = [(0, 0, 1) if size == 1 else (position, position, 1) for size in shape]
+        memlet = Memlet(data=base.container, subset=element, other_subset=subsets.Range(index))
         state.emitter.emit(tn.CopyNode(target=target, memlet=memlet))
 
     return copy_element

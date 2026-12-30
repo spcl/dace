@@ -341,10 +341,10 @@ static DACE_CONSTEXPR DACE_HDFI T int_floor_ni(const T &numerator, const T &deno
     return quotient - corr;
 }
 
-// Computes Python floor division
+// Computes Python floor division. The quotient and remainder of an integer and zero are zero, as in NumPy.
 template <typename T, std::enable_if_t<std::is_integral<T>::value> * = nullptr>
 static DACE_CONSTEXPR DACE_HDFI T py_floor(const T &numerator, const T &denominator) {
-    return int_floor_ni(numerator, denominator);
+    return denominator == 0 ? (T)0 : int_floor_ni(numerator, denominator);
 }
 template <typename T, std::enable_if_t<!std::is_integral<T>::value && std::is_floating_point<T>::value> * = nullptr>
 static DACE_CONSTEXPR DACE_HDFI T py_floor(const T &numerator, const T &denominator) {
@@ -384,6 +384,8 @@ static DACE_CONSTEXPR DACE_HDFI std::complex<double> np_float_pow(const std::com
 // which are equivalent to the IEEE remainder: num - round(num / den) * den
 template <typename T, std::enable_if_t<!std::is_floating_point<T>::value> * = nullptr>
 static DACE_CONSTEXPR DACE_HDFI T py_mod(const T &numerator, const T &denominator) {
+    if (denominator == (T)0)
+        return (T)0;
     T quotient = py_floor(numerator, denominator);
     return (T)(numerator - quotient * denominator);
 }

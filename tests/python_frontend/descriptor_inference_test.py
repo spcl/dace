@@ -295,21 +295,14 @@ def test_descriptor_inference_numpy_split_structured_result():
     @dace.program
     def prog(A: dace.float64[6]):
         left, right = np.split(A, 2)
-        return left
+        return left + right
 
     stree = prog.to_schedule_tree()
 
-    # Only `left` is returned, so only its container is elided into `__return`
-    # (see test_operator_inference_add_broadcast). `right` refers to the container of the result.
-    assert "__return" in stree.containers
-    left_desc = stree.containers["__return"]
-    assert isinstance(left_desc, dace.data.Array)
-    assert tuple(left_desc.shape) == (3,)
-
-    others = [desc for name, desc in stree.containers.items() if name not in ("A", "__return")]
-    assert len(others) == 1
-    assert isinstance(others[0], dace.data.Array)
-    assert tuple(others[0].shape) == (3,)
+    assert tuple(stree.containers["__return"].shape) == (3,)
+    # The names refer to the containers of the result, which are views as in NumPy
+    parts = [desc for name, desc in stree.containers.items() if name not in ("A", "__return") and desc.shape == (3,)]
+    assert len(parts) == 2 and all(isinstance(desc, dace.data.View) for desc in parts)
 
     def test_attribute_inference_size_scalar():
 

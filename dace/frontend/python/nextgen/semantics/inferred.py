@@ -179,7 +179,8 @@ def dtype_kind_rank(dtype: dtypes.typeclass) -> int:
 
 def broadcast_shapes(first: Sequence[Any], second: Sequence[Any]) -> tuple[Any, ...]:
     """
-    Broadcasts two shapes as in NumPy. Different symbolic sizes are assumed to be equal.
+    Broadcasts two shapes as in NumPy. Different symbolic sizes are either equal, or one of them is 1, which the program
+    has to check when it runs (see ``elementwise.iteration_shape``). The result has the larger size in both cases.
 
     :raises DaceSyntaxError: If the shapes cannot be broadcast.
     """
@@ -198,8 +199,11 @@ def broadcast_shapes(first: Sequence[Any], second: Sequence[Any]) -> tuple[Any, 
             raise DaceSyntaxError(
                 None, None, f"Operands could not be broadcast together with shapes {tuple(first)} {tuple(second)}"
             )
-        else:
+        elif symbolic.as_number(dim_a - dim_b) == 0:
             result.append(dim_a)
+        else:  # A constant size is not 1 here
+            constants = [size for size in (dim_a, dim_b) if not symbolic.issymbolic(size)]
+            result.append(constants[0] if constants else sympy.Max(dim_a, dim_b))
     return tuple(result)
 
 

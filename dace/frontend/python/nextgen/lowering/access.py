@@ -10,11 +10,11 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy
+import sympy
 
 from dace import data, dtypes, subsets, symbolic
 from dace.config import Config
 from dace.frontend.python import astutils
-from dace.frontend.python.common import DaceSyntaxError
 from dace.frontend.python.memlet_parser import wrap_scalar_index
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
 from dace.frontend.python.nextgen.lowering.mechanisms import branch_facts
@@ -252,11 +252,11 @@ def _reject_out_of_range(node: ast.Subscript, subset: subsets.Range, descriptor:
         start, end = _constant_bound(bounds[0]), _constant_bound(bounds[1])
         # Ranges include their end
         if (start is not None and start < 0) or (end is not None and end >= extent):
-            raise DaceSyntaxError(
-                None,
-                node,
+            raise UnsupportedFeatureError(
                 f'Index out of range in "{astutils.unparse(node)}": axis {axis} of this access spans '
-                f"[{start}, {end}], but the container has {extent} element(s) along it.",
+                f"[{start}, {end}], but the container has {extent} element(s) along it",
+                node=node,
+                category="index-out-of-range",
             )
 
 
@@ -409,6 +409,8 @@ def _index_symbol(read: ast.expr, node: ast.AST, state: LoweringState) -> str:
         )
     # The names of structure members contain dots, which are not valid in symbols
     symbol_name = state.context.fresh_name(f"__idx_{access.container.lstrip('_').replace('.', '_')}_")
+    # Containers with this size cannot be returned. The description is part of the error message
+    state.context.deferred_symbols[symbol_name] = f'the value of "{astutils.unparse(read)}"'
     state.emitter.define_symbol(symbol_name, expression, dtype)
     state.record_index_symbol(expression, symbol_name, (access.container,))
     if expression == access.container:
@@ -832,8 +834,7 @@ def lower_indirect_write(
     Lowers a write to an element whose index depends on data (``hist[bin] = x``) to a tasklet that writes to a pointer
     (``__arr[__ind0] = ...``), with an input connector for each value that the index reads.
 
-    :param wcr: Conflict resolution function for accumulations (``hist[bin] += 1``). Other writes do not need one, since
-        NumPy does not specify which of several writes to the same element remains.
+    :param wcr: Conflict resolution function for accumulations (``hist[bin] += 1``) in a map.
     :return: False if the index does not depend on data.
     :raises UnsupportedFeatureError: If the array or an index is unknown or a Python object.
     """
@@ -936,7 +937,9 @@ def _squeeze_index_to_memlet(index: ast.expr, subset: subsets.Range) -> ast.expr
     return kept[0] if len(kept) == 1 else ast.Tuple(elts=kept, ctx=ast.Load())
 
 
-def indexed_subset(access: DataAccess, params: list[str]) -> subsets.Range:
+def indexed_subset(
+    access: DataAccess, params: list[str], result_shape: Sequence[Any] | None = None
+) -> subsets.Range:
     """
     Computes the element of an access that one iteration of a map over the result uses.
 
@@ -945,6 +948,7 @@ def indexed_subset(access: DataAccess, params: list[str]) -> subsets.Range:
 
     :param access: The access.
     :param params: The map parameter for each dimension of the result, or None for dimensions that are not iterated.
+    :param result_shape: The shape of the result, if dimensions of the access can have size 1 at run time instead.
     :raises UnsupportedFeatureError: If the access has more dimensions than the result, except for leading ones of size
         1.
     """
@@ -975,12 +979,11 @@ def indexed_subset(access: DataAccess, params: list[str]) -> subsets.Range:
         if slot is None or slot < 0 or sizes[axis] == 1 or params[slot] is None:
             # The axis is not part of the result, has a single element, or is not iterated
             index = start
-        elif axis in access.reversed_axes:
-            # ``A[::-1]`` starts at the end of the forward range
-            param = symbolic.pystr_to_symbolic(params[slot])
-            index = end - param * step
         else:
-            param = symbolic.pystr_to_symbolic(params[slot])
-            index = start + param * step
+            distance = symbolic.pystr_to_symbolic(params[slot]) * step
+            if result_shape is not None and symbolic.as_number(sizes[axis] - result_shape[slot]) != 0:
+                distance *= sympy.Min(1, sizes[axis] - 1)  # Repeats a dimension of size 1
+            # ``A[::-1]`` starts at the end of the forward range
+            index = end - distance if axis in access.reversed_axes else start + distance
         ranges[axis] = (index, index, 1)
     return subsets.Range(ranges)

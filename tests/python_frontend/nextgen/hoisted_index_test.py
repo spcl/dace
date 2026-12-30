@@ -167,7 +167,7 @@ def test_read_through_a_data_bound_is_not_indirection():
     assert set(read.in_memlets) == {"__in0"} and read.in_memlets["__in0"].data == "A"
     assert str(read.in_memlets["__in0"].subset) == "__i0"  # elementwise, not a whole-array pointer
     maps = [node for node in tree.preorder_traversal() if isinstance(node, tn.MapScope)]
-    assert str(maps[0].node.map.range) == f"0:pyindex({symbol}, 10)"
+    assert str(maps[0].node.map.range) == f"0:Min(10, pyindex(Max(-10, {symbol}), 10))"  # As ``slice.indices`` does
 
     tree.as_sdfg().compile()(bounds=bounds, A=A, O=O)
     assert np.allclose(O[:4], A[:4] + 1.0) and np.allclose(O[4:], 0.0)

@@ -15,6 +15,7 @@ from dace.cli.progress import OptionalProgressBar
 from dace.config import Config
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.frontend.python import astutils, preprocessing
+from dace.frontend.python.cached_program import is_python_number
 from dace.frontend.python.common import SDFGClosure, interpreter_callable
 from dace.frontend.python.nextgen.canonical.passes import default_passes
 from dace.frontend.python.nextgen.common import (
@@ -129,7 +130,8 @@ def build_schedule_tree(
         context.closure = closure or context.closure
         context.no_callbacks = name if no_callbacks else None
         context.live_names = LiveNames(known_names, context.revision)
-        context.name_facts = name_facts(program.body)
+        numbers = {name: is_python_number(descriptor) for name, descriptor in types.items()}
+        context.name_facts = name_facts(program.body, numbers)
         context.number_lists |= {context.argument_containers.get(each, each) for each in number_lists}
         context.callback_callables.update(
             {name: interpreter_callable(function) for name, function in (callbacks or {}).items()}

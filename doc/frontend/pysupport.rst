@@ -140,8 +140,9 @@ Nested ``async`` functions run in a callback. As in Python, calling an ``async``
 6.5 The power (**) operator
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Supported. If the base is an integer and the exponent a signed integer, both
-operands are cast to float64 and the result is also of type float64.
+Supported. The power of two Python integers is an integer, or a fraction if the exponent is known to be negative or has a
+minus sign (``a ** -b``). If another exponent is negative when the program runs, there is a ``ValueError``, because the
+type of the result cannot change. Use ``float(a) ** b`` in this case.
 
 6.6 Unary arithmetic and bitwise operations
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -154,6 +155,9 @@ Supported
 Supported. Notable differences compared to the expected Python result:
 
 - The modulo operator follows Python's (floored) semantics; it is emitted as ``PyMod`` (see :ref:`division-modulo`)
+- A division by zero raises a ``ZeroDivisionError`` if both operands are Python numbers. NumPy scalars and arrays have the
+  result of NumPy. There is no check in a ``dace.map``, and sizes of arrays (``1 / (N - 1)``) are assumed to be large
+  enough.
 
 6.8 Shifting operations
 ^^^^^^^^^^^^^^^^^^^^^^^

@@ -95,6 +95,18 @@ The classic frontend compiles the following programs without an error or a warni
    * - ``indices += 0.5`` for an array of integers
      - An error, as in NumPy
      - The fractions are lost
+   * - ``a[indices] += 1``, where ``indices`` contains an index twice
+     - Adds 1 once, as in NumPy. Use ``np.add.at`` or a loop to add it for each occurrence.
+     - Adds 1 for each occurrence
+   * - ``a[indices] = b``, where ``indices`` contains an index twice
+     - The last value remains
+     - Any one of the values remains
+   * - ``a[n:m]``, where ``m`` is larger than the size of the array
+     - The slice ends with the array
+     - Reads memory outside of the array
+   * - ``parts = np.split(a, 2)``, followed by a write to ``parts[0]``
+     - ``a`` changes, because the parts are views
+     - ``a`` keeps its values
    * - ``match`` statements
      - Run the case that matches
      - The result is the same for every value
@@ -170,6 +182,12 @@ What still differs from Python
 - Functions that a program calls can assign new numbers to attributes and global variables, but if they replace an array or
   another object that the program uses afterwards, there is an error (see :ref:`rebound-values`).
 - Integers have a fixed size, so that large values overflow as they do in NumPy.
+- An index that is outside of an array when the program runs does not raise an ``IndexError``. The bounds of slices are
+  limited to the array, but if they only depend on a symbolic size (``a[2:-2]`` for an array of size ``N``), the array is
+  assumed to be large enough.
+- Two arrays with different symbolic sizes can be broadcast if one of the sizes is 1 when the program runs. If the sizes do
+  not fit, there is a ``ValueError``, also for an array without elements and one with a single element.
+- ``not a`` and ``a and b`` of arrays are computed for each element.
 - ``np.maximum(x, y)`` and ``np.minimum(x, y)`` return ``y`` if one of the values is NaN, which avoids another
   comparison for each element. In NumPy, they return NaN. Updates of a minimum or maximum in a map ignore NaN.
 - :ref:`npsupport_types` lists the differences in the types of results.

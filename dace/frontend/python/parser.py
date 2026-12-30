@@ -44,6 +44,9 @@ except ImportError:
 
 ArgTypes = dict[str, Data]
 
+#: The types of Python numbers, as opposed to NumPy scalars, which are subclasses of some of them
+_PYTHON_NUMBERS = frozenset({bool, int, float, complex})
+
 #: The number of closures with which a program looks for a cached version of itself
 _MAX_CLOSURES = 8
 
@@ -1239,6 +1242,8 @@ class DaceProgram(pycommon.SDFGConvertible):
                 if not _is_list_of_numbers(value) or name in self._modified_lists():
                     raise TypeError("Tuples and lists of objects, or that the program modifies, cannot be arrays")
             descriptor = create_datadescriptor(value)
+            if (value if isinstance(value, type) else type(value)) in _PYTHON_NUMBERS:
+                descriptor.is_python_number = True
             is_declared = isinstance(value, (Data, dtypes.typeclass))
             if is_declared or descriptor is None or not isinstance(descriptor.dtype, dtypes.pyobject):
                 return descriptor

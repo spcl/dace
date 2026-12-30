@@ -1771,6 +1771,65 @@ class LibraryNode(CodeNode):
             dace.serialize.set_properties_from_json(ret, json_obj, context=context)
             return ret
 
+    def selected_implementation(self, implementation: str | None = None) -> str:
+        """
+        The name of the implementation that :meth:`expand` uses.
+
+        :param implementation: An implementation that takes precedence over the one of the node, if any.
+        :raises ValueError: If neither the node, its library, nor the configuration define an implementation.
+        """
+        import warnings
+
+        # Use provided implementation or fall back to current node implementation
+        if implementation is not None:
+            target_implementation = implementation
+        else:
+            target_implementation = self.implementation
+        library_name = getattr(type(self), "_dace_library_name", "")
+        try:
+            if library_name:
+                config_implementation = Config.get("library", library_name, "default_implementation")
+            else:
+                config_implementation = None
+        except KeyError:
+            # Non-standard libraries are not defined in the config schema, and
+            # thus might not exist in the config.
+            config_implementation = None
+        if config_implementation is not None:
+            try:
+                config_override = Config.get("library", library_name, "override")
+                if config_override and target_implementation in self.implementations:
+                    if target_implementation is not None:
+                        warnings.warn(
+                            f"Overriding explicitly specified implementation {target_implementation} for {self.label} with {config_implementation}."
+                        )
+                    target_implementation = config_implementation
+            except KeyError:
+                config_override = False
+        # If not explicitly set, try the node default
+        if target_implementation is None:
+            target_implementation = type(self).default_implementation
+            # If no node default, try library default
+            if target_implementation is None:
+                import dace.library  # Avoid cyclic dependency
+
+                lib = dace.library._DACE_REGISTERED_LIBRARIES[type(self)._dace_library_name]
+                target_implementation = lib.default_implementation
+                # Try the default specified in the config
+                if target_implementation is None:
+                    target_implementation = config_implementation
+                    # The configured default is meant for the entire library, and this node may not support it
+                    if (
+                        target_implementation != AI_IMPLEMENTATION_NAME
+                        and target_implementation not in self.implementations
+                        and "pure" in self.implementations
+                    ):
+                        target_implementation = "pure"
+                    # Otherwise we don't know how to expand
+                    if target_implementation is None:
+                        raise ValueError("No implementation or default implementation specified.")
+        return target_implementation
+
     def expand(self, state_or_sdfg, state_or_impl=None, **kwargs) -> str:
         """Create and perform the expansion transformation for this library
         node.
@@ -1820,47 +1879,7 @@ class LibraryNode(CodeNode):
             if "implementation" in kwargs:
                 implementation = kwargs.pop("implementation")
 
-        # Use provided implementation or fall back to current node implementation
-        if implementation is not None:
-            target_implementation = implementation
-        else:
-            target_implementation = self.implementation
-        library_name = getattr(type(self), "_dace_library_name", "")
-        try:
-            if library_name:
-                config_implementation = Config.get("library", library_name, "default_implementation")
-            else:
-                config_implementation = None
-        except KeyError:
-            # Non-standard libraries are not defined in the config schema, and
-            # thus might not exist in the config.
-            config_implementation = None
-        if config_implementation is not None:
-            try:
-                config_override = Config.get("library", library_name, "override")
-                if config_override and target_implementation in self.implementations:
-                    if target_implementation is not None:
-                        warnings.warn(
-                            f"Overriding explicitly specified implementation {target_implementation} for {self.label} with {config_implementation}."
-                        )
-                    target_implementation = config_implementation
-            except KeyError:
-                config_override = False
-        # If not explicitly set, try the node default
-        if target_implementation is None:
-            target_implementation = type(self).default_implementation
-            # If no node default, try library default
-            if target_implementation is None:
-                import dace.library  # Avoid cyclic dependency
-
-                lib = dace.library._DACE_REGISTERED_LIBRARIES[type(self)._dace_library_name]
-                target_implementation = lib.default_implementation
-                # Try the default specified in the config
-                if target_implementation is None:
-                    target_implementation = config_implementation
-                    # Otherwise we don't know how to expand
-                    if target_implementation is None:
-                        raise ValueError("No implementation or default implementation specified.")
+        target_implementation = self.selected_implementation(implementation)
         if target_implementation == AI_IMPLEMENTATION_NAME:
             from dace.libraries.ai.expansion import ExpandAI  # Avoid a cyclic import
 

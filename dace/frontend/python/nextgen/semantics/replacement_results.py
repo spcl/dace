@@ -18,9 +18,22 @@ from dace import data
 from dace.frontend.python import astutils, nested_call
 from dace.frontend.python.common import InvalidProgram
 from dace.memlet import Memlet
+from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import frontend_nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.sdfg import SDFG
+
+
+class MissingLibraryError(Exception):
+    """
+    Raised for a function whose library nodes cannot be compiled because a library, such as LAPACK, is not installed.
+
+    :param descriptor: The type of its result, which the program can use if the function runs in the interpreter.
+    """
+
+    def __init__(self, message: str, descriptor: data.Data | None) -> None:
+        super().__init__(message)
+        self.descriptor = descriptor
 
 
 @dataclass
@@ -157,6 +170,25 @@ def _add_callback_graphs(call: tn.ReplacementCallNode, result: ReplacementResult
     call.data_arguments = call.data_arguments.union(*(captures.values() for _, captures in result.callback_graphs))
 
 
+def _check_library_nodes(sdfg: SDFG, results: list[data.Data]) -> None:
+    """
+    Checks the operands of library nodes, and that this machine has the libraries they need, such as LAPACK.
+
+    :param results: The descriptors of the results of the function.
+    :raises Exception: If a node cannot be compiled.
+    """
+    for node, parent in sdfg.all_nodes_recursive():
+        if not isinstance(node, nodes.LibraryNode):
+            continue
+        node.validate(parent.sdfg, parent)
+        name = node.selected_implementation()
+        for environment in getattr(node.implementations.get(name), "environments", ()):
+            is_installed = getattr(environment, "is_installed", None)
+            if is_installed is not None and not is_installed():
+                message = f"{environment.__name__}, which {type(node).__name__} nodes use, is not installed"
+                raise MissingLibraryError(message, copy.deepcopy(results[0]) if len(results) == 1 else None)
+
+
 def _run(
     call: tn.ReplacementCallNode,
     producers: Mapping[str, tn.ReplacementCallNode],
@@ -205,6 +237,7 @@ def _run(
         if any(name not in sdfg.arrays for name in names):
             return None
         descriptors = [sdfg.arrays[name] for name in names]
+    _check_library_nodes(sdfg, descriptors)
     has_dataflow = sdfg.number_of_nodes() + state.number_of_nodes() > nodes_before
     retyped = {
         name: sdfg.arrays[name]

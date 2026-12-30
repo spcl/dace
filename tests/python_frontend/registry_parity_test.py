@@ -11,6 +11,7 @@ import pytest
 
 import dace
 from dace.frontend.python import nextgen
+from dace.libraries.blas.environments.openblas import OpenBLAS
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 MATRIX = np.arange(1, 7, dtype=np.float32).reshape(2, 3)
@@ -19,6 +20,12 @@ VECTOR = np.arange(1, 5, dtype=np.float64)
 INTEGERS = np.array([3, 1, 2, 5], dtype=np.int32)
 COMPLEX = np.arange(6, dtype=np.complex64).reshape(2, 3) + 1j
 MASK = np.array([[True], [False]])
+
+
+@pytest.fixture(autouse=True)
+def lapack(monkeypatch):
+    """Functions that need LAPACK are callbacks if it is not installed. These tests do not compile them."""
+    monkeypatch.setattr(OpenBLAS, "is_installed", staticmethod(lambda: True))
 
 
 def _parse(function: Callable, *arguments: np.ndarray) -> tn.ScheduleTreeRoot:

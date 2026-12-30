@@ -623,8 +623,7 @@ def lift_callback_symbols(sdfg: SDFG) -> None:
         parent = nested.parent_sdfg
         while callbacks and parent is not None:
             for name, stype in callbacks.items():
-                if name not in parent.symbols:
-                    parent.add_symbol(name, stype)
+                parent.symbols[name] = stype  # A nested SDFG declares unknown symbols of its contents as integers
                 parent.callback_mapping.setdefault(name, nested.callback_mapping.get(name, name))
                 if name in nested.callback_objects:
                     parent.callback_objects.setdefault(name, nested.callback_objects[name])

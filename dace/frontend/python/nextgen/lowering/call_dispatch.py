@@ -25,8 +25,9 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
     elementwise,
     streams,
 )
-from dace.frontend.python.nextgen.lowering.registry import LoweringState
+from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
 from dace.frontend.python.nextgen.semantics.inferred import Inferred
+from dace.frontend.python.nextgen.semantics.replacement_results import MissingLibraryError
 from dace.frontend.python.nextgen.semantics.values import value_expression
 
 
@@ -47,11 +48,12 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
         fallback.fallback_to_callback(statement, state, reason, category="rebound-value")
         return
     if _is_forced_callback(call, qualname, callee):
-        if isinstance(target, ast.Name) and getattr(statement, "annotation", None) is None:
-            # The compiled function has a known type, which the program can continue to use
-            result = state.inference.calls.infer_call(call)
-            if result is not None and result.is_data:
-                statement.annotation = ast.Constant(value=result.descriptor)
+        # The compiled function has a known type, which the program can continue to use
+        result = state.inference.calls.infer_call(call)
+        if result is None:
+            _declare_result_of_missing_library(target, qualname, statement, state)
+        elif result.is_data:
+            _declare_result(target, result.descriptor, statement)
         reason = f'"frontend.force_callbacks" contains "{state.context.describe_expression(call.func)}"'
         fallback.fallback_to_callback(statement, state, reason, category="forced-callback")
         return
@@ -74,11 +76,27 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
         # There is no Python function to call instead
         message = error.message if isinstance(error, DaceSyntaxError) else str(error)
         raise DaceUsageError(None, statement, f'Invalid call to "{qualname}": {message}') from error
+    _declare_result_of_missing_library(target, qualname, statement, state)
     if category == "detected-callback":
         message = f'call to Python callback "{qualname}"'
     else:
         message = f'no lowering for call "{qualname}"' + (f": {error}" if error is not None else "")
     fallback.fallback_to_callback(statement, state, message, category=category)
+
+
+def _declare_result(target: ast.expr | None, descriptor: data.Data, statement: ast.stmt) -> None:
+    """Declares the type of the variable that a callback assigns, unless the program does."""
+    if isinstance(target, ast.Name) and getattr(statement, "annotation", None) is None:
+        statement.annotation = ast.Constant(value=descriptor)
+
+
+def _declare_result_of_missing_library(
+    target: ast.expr | None, qualname: str, statement: ast.stmt, state: LoweringState
+) -> None:
+    """Declares the result of a function that only runs in Python because a library such as LAPACK is not installed."""
+    error = state.context.replacement_results.errors.get(qualname)
+    if isinstance(error, MissingLibraryError) and error.descriptor is not None:
+        _declare_result(target, error.descriptor, statement)
 
 
 def _is_forced_callback(call: ast.Call, qualname: str, callee: Any | None) -> bool:
@@ -239,7 +257,7 @@ def _lower_registry_call(
         return True
     if inferred.is_none_output and target is not None:
         return False  # Assigns ``None``
-    out_access = _out_keyword_access(call, state) if target is None and inferred.is_data else None
+    output = _output_argument(call, state) if inferred.is_data else None
 
     assigned = replacement_calls.assigned_target
     # Operations on scalars that also have to work in dataflow scopes, where replacements cannot be used
@@ -271,15 +289,21 @@ def _lower_registry_call(
     ufunc_form = state.inference.calls.resolve_ufunc_call(call)
     if ufunc_form is not None:
         ufunc, ufunc_method = ufunc_form
+        keywords = [keyword.arg for keyword in call.keywords]
+        out_access = resolve_access(output, state) if output is not None else None
         if (
             ufunc_method is None
-            and (not call.keywords or (out_access is not None and [k.arg for k in call.keywords] == ["out"]))
+            and keywords == (["out"] if out_access is not None and len(call.args) <= ufunc.nin else [])
             and not inferred.is_data_tuple
             and (target is not None or out_access is not None)
         ):
-            # Arguments after the first ``nin`` are outputs
-            with assigned(out_access or target, call, inferred, statement, state) as (target_access, call):
-                elementwise.emit_ufunc(target_access, ufunc.__name__, call.args[: ufunc.nin], statement, state)
+            if out_access is not None:
+                _check_output_type(call, ufunc.nin, out_access, statement, state)
+            with assigned(out_access or target, call, inferred, statement, state) as (target_access, value):
+                elementwise.emit_ufunc(target_access, ufunc.__name__, value.args[: ufunc.nin], statement, state)
+            if out_access is not None and target is not None:  # The call returns its output argument
+                result = ast.Assign(targets=[target], value=output)
+                lower_statement(ast.fix_missing_locations(ast.copy_location(result, statement)), state)
             return True
 
     if target is not None and qualname in creation.CREATION_CALLS:
@@ -327,17 +351,33 @@ def _converter_dtype(qualname: str) -> dtypes.typeclass | None:
         return None
 
 
-def _out_keyword_access(call: ast.Call, state: LoweringState) -> DataAccess | None:
+def _output_argument(call: ast.Call, state: LoweringState) -> ast.expr | None:
     """
     The output argument of a call, which is either ``out=`` or follows the inputs of a NumPy universal function
     (``numpy.add(A, B, C)``). Returns None if there is none.
     """
     for keyword in call.keywords:
         if keyword.arg == "out":
-            return resolve_access(keyword.value, state)
+            return keyword.value
     ufunc_form = state.inference.calls.resolve_ufunc_call(call)
     if ufunc_form is not None:
         ufunc, ufunc_method = ufunc_form
         if ufunc_method is None and len(call.args) > ufunc.nin:
-            return resolve_access(call.args[ufunc.nin], state)
+            return call.args[ufunc.nin]
     return None
+
+
+def _check_output_type(
+    call: ast.Call, inputs: int, output: DataAccess, statement: ast.stmt, state: LoweringState
+) -> None:
+    """
+    Checks that a NumPy universal function can store its result in an output argument.
+
+    :param inputs: The number of inputs of the function, which are its first arguments.
+    :raises UnsupportedFeatureError: If it cannot, so that NumPy raises its own error.
+    """
+    result = state.inference.calls.infer_call(ast.Call(func=call.func, args=call.args[:inputs], keywords=[]))
+    dtype = result.descriptor.dtype if result is not None and result.is_data else output.descriptor.dtype
+    if not numpy.can_cast(dtype.type, output.descriptor.dtype.type, casting="same_kind"):
+        message = f"Cannot store {dtype} values in an array of {output.descriptor.dtype}"
+        raise state.context.unsupported(message, statement, "ufunc")

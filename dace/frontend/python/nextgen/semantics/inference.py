@@ -46,6 +46,11 @@ DESCRIPTOR_PROPERTIES: dict[str, Any] = {
 }
 
 
+def _is_numpy_integer(dtype: Any) -> bool:
+    """Whether a value is an integer type, as opposed to the value of a Python number."""
+    return isinstance(dtype, dtypes.typeclass) and dtype in dtypes.INTEGER_TYPES and dtype != dtypes.bool_
+
+
 class InferenceService:
     """Classifies canonical expressions against a :class:`ProgramContext`."""
 
@@ -81,7 +86,7 @@ class InferenceService:
             if operand.kind == "symbolic":
                 expression = self._symbolic_expression(node)
                 return Inferred(kind="symbolic", value=expression, value_dtype=operand.value_dtype)
-            return operand
+            return self._infer_unary_operator(node, operand)
         if isinstance(node, ast.Subscript):
             return self.accesses.infer_subscript(node)
         if isinstance(node, (ast.BinOp, ast.Compare, ast.BoolOp)):
@@ -98,6 +103,16 @@ class InferenceService:
             f"Cannot infer type of expression: {astutils.unparse(node)}", node, "type-inference"
         )
 
+    def _infer_unary_operator(self, node: ast.UnaryOp, operand: Inferred) -> Inferred:
+        """Infers ``-x``, ``+x`` or ``~x`` of data, which keeps the type unless it is boolean."""
+        if operand.descriptor is None or operand.descriptor.dtype not in (dtypes.bool, dtypes.bool_):
+            return operand
+        if self.is_python_number(node.operand):
+            return Inferred(kind="data", descriptor=data.Scalar(dtypes.int64))
+        if isinstance(node.op, ast.Invert):
+            return operand
+        raise self.context.unsupported("NumPy does not support the sign of a boolean value", node, "operator")
+
     def is_nonnegative(self, index: ast.expr, extent: symbolic.SymbolicType) -> bool | None:
         """
         Finds out the sign of an index expression (see :meth:`.ProgramContext.is_nonnegative`).
@@ -107,7 +122,8 @@ class InferenceService:
         inferred = self.infer(index)
         if inferred.kind not in ("symbolic", "constant"):
             return None
-        return self.context.is_nonnegative(inferred.value, extent)
+        value = int(inferred.value) if isinstance(inferred.value, bool) else inferred.value
+        return self.context.is_nonnegative(value, extent)
 
     def constant_int(self, node: ast.expr) -> int | None:
         """The value of an expression, if it is a compile-time integer, or None."""
@@ -497,6 +513,7 @@ class InferenceService:
         :param operands: The result of :meth:`infer` for each operand, if it is already known.
         :return: The type, or None if the operands have no such type.
         :raises InvalidProgram: If the operator does not support the types, such as ``float & float``.
+        :raises UnsupportedFeatureError: If NumPy raises an exception.
         """
         from dace.frontend.python.replacements.operators import result_type
 
@@ -509,10 +526,49 @@ class InferenceService:
             raise
         except Exception:
             return None
-        return restype if isinstance(restype, dtypes.typeclass) else None
+        if not isinstance(restype, dtypes.typeclass):
+            return None
+        self._check_numpy_types(node, arguments, restype)
+        if isinstance(node.op, ast.Pow) and all(isinstance(each, int) for each in arguments):
+            if self.is_negated(node.right):
+                return dtypes.float64  # A fraction, unlike the power of a NumPy integer, which would be an error
+        return restype
+
+    def _check_numpy_types(self, node: ast.BinOp, arguments: list[Any], result: dtypes.typeclass) -> None:
+        """
+        Finds operations that are errors in NumPy although their operands have numeric types.
+
+        :param arguments: The result of :meth:`binary_operand_values`.
+        :param result: The type of the result.
+        """
+        types = [each.dtype if isinstance(each, data.Data) else each for each in arguments]
+        for value, other in zip(types, reversed(types)):
+            if type(value) is int and _is_numpy_integer(other):
+                limits = numpy.iinfo(other.type)
+                if not limits.min <= value <= limits.max:
+                    message = f"The Python integer {value} is out of bounds for {other}"
+                    raise self.context.unsupported(message, node, "operator")
+        if isinstance(node.op, ast.Sub) and result in (dtypes.bool, dtypes.bool_):
+            raise self.context.unsupported("NumPy does not support the difference of boolean values", node, "operator")
+        if isinstance(node.op, ast.Pow) and type(types[1]) is int and types[1] < 0:
+            if _is_numpy_integer(types[0]):
+                raise self.context.unsupported("NumPy integers have no negative powers", node, "operator")
+
+    def is_negated(self, exponent: ast.expr) -> bool:
+        """Whether an exponent is known to be negative, or has a minus sign although its value is not known."""
+        nonnegative = self.is_nonnegative(exponent, 1)
+        return not nonnegative if isinstance(exponent, ast.UnaryOp) else nonnegative is False
 
     def is_python_number(self, expression: ast.expr) -> bool:
-        """Whether an expression is the name of a Python number, which adopts the type of other operands."""
+        """
+        Whether an expression that is not a literal is a Python number, such as the variable of a loop or a size. In
+        contrast to NumPy scalars, they adopt the type of other operands, and their operators have the rules of Python.
+        Symbols of the program have the type of their declaration instead.
+        """
+        if isinstance(expression, ast.UnaryOp):
+            return isinstance(expression.op, ast.Not) or self.is_python_number(expression.operand)
+        if isinstance(expression, ast.Subscript):
+            return isinstance(expression.value, ast.Attribute) and expression.value.attr == "shape"
         return isinstance(expression, ast.Name) and expression.id in self.context.python_number_names
 
     def binary_operand_values(
@@ -520,7 +576,8 @@ class InferenceService:
     ) -> list[Any] | None:
         """
         The operands of a binary operator in the form that ``replacements.operators.result_type`` expects: descriptors
-        for data, and values otherwise, since literals do not determine the type of the result. Returns None if there is
+        for data, types for symbols, and values for Python numbers, since they do not determine the type of the result.
+        If the value of a Python number is not known, any other value of its type stands for it. Returns None if there is
         another operand.
 
         :param node: The operation.
@@ -536,7 +593,12 @@ class InferenceService:
             elif operand.kind == "constant" and isinstance(operand.value, (numbers.Number, numpy.bool_)):
                 values.append(operand.value)
             elif operand.kind == "symbolic":
-                values.append(self.dtype_of(operand))
+                value, dtype = symbolic_number(operand.value), self.dtype_of(operand)
+                if not self.is_python_number(expression):
+                    values.append(dtype)
+                else:
+                    representative = dtype.type(1).item()
+                    values.append(representative if value is None else type(representative)(value))
             else:
                 return None
         return values

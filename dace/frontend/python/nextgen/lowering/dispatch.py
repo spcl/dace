@@ -30,13 +30,9 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
 
 
-def lower_computation(
-    target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState, wcr: str | None = None
-) -> None:
+def lower_computation(target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState) -> None:
     """
     Lowers a canonical expression into a target access, or to a callback if this is not possible.
-
-    :param wcr: Conflict-resolution lambda for the write, when the statement is an accumulation inside a dataflow scope.
     """
     # A ``return`` statement also has to end the program after the callback, so it becomes a callback as a whole
     with contextlib.nullcontext() if isinstance(statement, ast.Return) else state.attempt(statement):
@@ -47,13 +43,13 @@ def lower_computation(
             raise UnsupportedFeatureError(reason, category="pyobject-propagation")
         reversed_views = [] if target.is_scalar_access else _reversed_views_in(value, state)
         if not reversed_views:
-            compute(target, value, statement, state, wcr)
+            compute(target, value, statement, state)
             return
         with state.speculate() as native:
-            compute(target, value, statement, state, wcr)
+            compute(target, value, statement, state)
         if native.failed:
             with state.speculate() as copied:
-                _compute_from_copies(target, value, reversed_views, statement, state, wcr)
+                _compute_from_copies(target, value, reversed_views, statement, state)
             if copied.failed:
                 raise native.reason
 
@@ -71,7 +67,6 @@ def _compute_from_copies(
     reversed_views: list[str],
     statement: ast.stmt,
     state: LoweringState,
-    wcr: str | None,
 ) -> None:
     """
     Lowers an expression that reads reversed views in a form that needs a container, such as ``a[::-1][indices]``. The
@@ -86,12 +81,10 @@ def _compute_from_copies(
         state.context.bind(container, container)
         state.context.live_names.add_temporary(container)
         copies[name] = ast.Name(container)
-    compute(target, astutils.ASTFindReplace(copies).visit(astutils.copy_tree(value)), statement, state, wcr)
+    compute(target, astutils.ASTFindReplace(copies).visit(astutils.copy_tree(value)), statement, state)
 
 
-def compute(
-    target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState, wcr: str | None = None
-) -> None:
+def compute(target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState) -> None:
     """
     Lowers a canonical expression into a target access, dispatching on operand types. See :func:`lower_computation`.
 
@@ -115,7 +108,7 @@ def compute(
     value = normalize.fold_known_comparisons(value, state)
     value = normalize.fold_compile_time_boolops(value, state)
     value = static_values.materialize_operands(value, state)
-    elementwise.emit_computation(target, value, statement, state, wcr=wcr)
+    elementwise.emit_computation(target, value, statement, state)
 
 
 def _lower_advanced_index(target: DataAccess, value: ast.expr, statement: ast.stmt, state: LoweringState) -> bool:

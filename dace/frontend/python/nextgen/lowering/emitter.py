@@ -222,6 +222,7 @@ class TreeEmitter(Observed):
         in_memlets: dict[str, Memlet],
         out_memlets: dict[str, Memlet],
         map_label: str | None = None,
+        schedule: dtypes.ScheduleType = dtypes.ScheduleType.Default,
     ) -> None:
         """
         Emits a map that contains one tasklet.
@@ -232,8 +233,9 @@ class TreeEmitter(Observed):
         :param in_memlets: The input memlets of the tasklet by connector.
         :param out_memlets: The output memlets of the tasklet by connector.
         :param map_label: The name of the map, which is the name of the tasklet by default.
+        :param schedule: How the map runs, which is ``Sequential`` if the order of its iterations matters.
         """
-        map_ = nodes.Map(map_label or label, list(ranges), subsets.Range(list(ranges.values())))
+        map_ = nodes.Map(map_label or label, list(ranges), subsets.Range(list(ranges.values())), schedule=schedule)
         with self.scope(tn.MapScope(node=nodes.MapEntry(map_), children=[])):
             self.emit_tasklet(label, code, in_memlets, out_memlets)
 
