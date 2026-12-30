@@ -699,6 +699,13 @@ def overwritten_chains(node: "Scan", state: dace.SDFGState) -> list[tuple[int, i
     return found
 
 
+def device_chains_refusal(node: "Scan", state: dace.SDFGState) -> str | None:
+    """Why the device lowerings, which scan one chain after the other, cannot take the chains of ``node``."""
+    for reader, writer, _read, written in overwritten_chains(node, state):
+        return f"chain {reader} would read what chain {writer} wrote to {written.data}"
+    return None
+
+
 def chains_tasklet(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet:
     """``node.chains`` INDEPENDENT scans over the same index range as one ``dace::scan::chains`` call: one fork/join,
     and each block of the index range scanned chain by chain while it is in cache."""
@@ -1519,6 +1526,8 @@ def block_refusal(node: "Scan", state: dace.SDFGState | None = None, sdfg: dace.
         return None
     sdfg = sdfg if sdfg is not None else state.sdfg
     in_desc, out_desc, _in_edge, _out_edge = _validate_inputs_and_outputs(node, state, sdfg)
+    if device_chains_refusal(node, state) is not None:
+        return device_chains_refusal(node, state)
     if in_desc.dtype != out_desc.dtype:
         return "a widening scan accumulates in the output's type, which the collective does not."
     for edge in state.in_edges(node) + state.out_edges(node):
@@ -1757,7 +1766,7 @@ class ExpandCUDA(ExpandTransformation):
 
     @classmethod
     def unsupported(cls, node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> str | None:
-        return scattered_operand(node, state, sdfg)
+        return device_chains_refusal(node, state) or scattered_operand(node, state, sdfg)
 
     @staticmethod
     def expansion(node: "Scan", state: dace.SDFGState, sdfg: dace.SDFG) -> nodes.Tasklet | dace.SDFG:
