@@ -8,7 +8,6 @@ from dace import SDFG, SDFGState, data, nodes, subsets, symbolic
 from dace.memlet import Memlet
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.insert_explicit_copies import _derive_matching_dst_subset, is_byte_copy
 
 
@@ -107,7 +106,6 @@ def normalize_memlet(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool
     return True
 
 
-@transformation.explicit_cf_compatible
 class NormalizeMemlets(ppl.Pass):
     """Ensures that memlets between two access nodes are normalized:
 

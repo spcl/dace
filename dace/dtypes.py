@@ -437,6 +437,19 @@ _DEFAULT_DATA_TYPES = {
 }
 
 
+def prepend_to_declarator(prefix: str, declarator: str) -> str:
+    """
+    Adds a type or an operator in front of a C declarator, which is a name that may already have operators
+    (e.g., ``* x``).
+
+    :param prefix: The code to add.
+    :param declarator: The declarator, or an empty string to name a type without declaring a variable.
+    :return: The code of both parts, with a space between them only if it is necessary.
+    """
+    separator = " " if declarator and not declarator.startswith(("*", "&", " ")) else ""
+    return prefix + separator + declarator
+
+
 class typeclass:
     """An extension of types that enables their use in DaCe.
 
@@ -554,8 +567,16 @@ class typeclass:
     def veclen(self):
         return 1
 
-    def as_arg(self, name):
-        return self.ctype + " " + name
+    def as_arg(self, name: str) -> str:
+        """
+        Returns the C declaration of a variable of this type. In C, the name is not always at the end of a declaration
+        (e.g., ``double (*name)(int)``), so the C type must not be used as a prefix of a name.
+
+        :param name: The name of the variable, which may have operators in front (e.g., ``* const* name``). An empty
+                     string returns the C type.
+        :return: The declaration, without an initial value.
+        """
+        return prepend_to_declarator(self.ctype, name)
 
 
 def max_value(dtype: typeclass):
@@ -733,9 +754,13 @@ class pointer(typeclass):
         self._typeclass = wrapped_typeclass
         self.type = wrapped_typeclass.type
         self.bytes = ctypes.sizeof(ctypes.c_void_p)
-        self.ctype = wrapped_typeclass.ctype + "*"
-        self.ctype_unaligned = wrapped_typeclass.ctype_unaligned + "*"
+        self.ctype = self.as_arg("")
+        self.ctype_unaligned = self.ctype
         self.dtype = self
+
+    def as_arg(self, name: str) -> str:
+        # The base type decides where the name is: a pointer to a function pointer is ``double (**name)(int)``
+        return self._typeclass.as_arg(prepend_to_declarator("*", name))
 
     def to_json(self):
         return {"type": "pointer", "dtype": self._typeclass.to_json()}
@@ -955,7 +980,7 @@ class struct(typeclass):
 {typ}
 }};""".format(
             name=self.name,
-            typ="\n".join([f"    {t.ctype} {tname};" for tname, t in self._data.items()]),
+            typ="\n".join([f"    {t.as_arg(tname)};" for tname, t in self._data.items()]),
         )
 
 
@@ -1046,10 +1071,17 @@ class callback(typeclass):
             self.input_types.append(arg)
         self.bytes = int64.bytes
         self.type = self
-        self.ctype = self
 
     def to_string(self) -> str:
         return "callback"
+
+    @property
+    def ctype(self) -> str:
+        return self.as_arg("")
+
+    @property
+    def ctype_unaligned(self) -> str:
+        return self.ctype
 
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
@@ -1102,7 +1134,7 @@ class callback(typeclass):
     def as_numpy_dtype(self):
         return numpy.dtype(self.as_ctypes())
 
-    def as_arg(self, name):
+    def as_arg(self, name: str) -> str:
         from dace import data
 
         input_type_cstring = []

@@ -12,7 +12,6 @@ from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutils
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 # Other storages (TensorCore_*, FPGA_*, Snitch_*) use their own codegen ``copy_memory`` hook.
 _STANDARD_STORAGES = (
@@ -124,7 +123,6 @@ def order_against_competing_writes(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class InsertExplicitCopies(ppl.Pass):
     """Replaces implicit copy patterns with ``CopyLibraryNode`` instances: direct
     ``AccessNode -> AccessNode`` edges (View endpoints included), and stage-in/stage-out through
