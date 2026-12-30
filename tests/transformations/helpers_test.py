@@ -6,7 +6,12 @@ import ast
 import dace
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.helpers import all_isedges_between, names_in, reconnect_edge_through_map
+from dace.transformation.helpers import (
+    all_isedges_between,
+    names_in,
+    nest_state_subgraph,
+    reconnect_edge_through_map,
+)
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.cpu_specialization.chunk_stream_compaction import inside_map
 
@@ -283,7 +288,23 @@ def test_names_in_reads_expression_statement_and_ast() -> None:
     assert list(names_in(ast.parse("b + a + b", mode="eval"))) == ["b", "a"]
 
 
+# Reproducer (never remove): a map that ends at a symbol only an edge assigns was nested with the symbol as int (s481)
+def test_nesting_a_map_keeps_the_type_of_a_symbol_an_edge_assigns() -> None:
+    sdfg = dace.SDFG("nest_assigned_symbol")
+    sdfg.add_array("a", [20], dace.float64)
+    sdfg.add_scalar("last", dace.int64)
+    first, second = sdfg.add_state(is_start_block=True), sdfg.add_state()
+    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"end": "last"}))
+    _, entry, _ = second.add_mapped_tasklet(
+        "fill", {"i": "0:end"}, {}, "o = 1.0", {"o": dace.Memlet("a[i]")}, external_edges=True
+    )
+    nested = nest_state_subgraph(sdfg, second, second.scope_subgraph(entry))
+    assert nested.sdfg.symbols["end"] == dace.int64
+    sdfg.validate()
+
+
 if __name__ == "__main__":
+    test_nesting_a_map_keeps_the_type_of_a_symbol_an_edge_assigns()
     test_all_isedges_between_consecutive_loops()
     test_all_isedges_between_nested_loops()
     test_an_empty_edge_reconnects_through_a_map_without_connectors()

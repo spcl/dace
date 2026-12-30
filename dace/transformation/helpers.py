@@ -817,7 +817,7 @@ def nest_state_subgraph(
         dict.fromkeys([*output_names.values(), *output_arrays]),
         bound_inside=bound_inside,
         # Declare boundary-only scope symbols at their scope-defined type.
-        defined_symbols={**sdfg.symbols, **symbols_at_top},
+        defined_symbols={**sdfg.symbols, **state_symbols, **symbols_at_top},
     )
 
     # Keep the claiming boundary edge per nested connector so later folds can widen and strip scope plumbing.

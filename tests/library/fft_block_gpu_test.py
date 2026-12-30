@@ -49,6 +49,7 @@ def in_place_row_kernel(shift: int = 0):
     """A ``GPU_Device`` map over ``b`` transforming row ``X[b]`` into itself through two views, as QE's vexx inverts
     a band's grid in place; with ``shift``, into the row shifted by ``shift`` elements, which overlaps it."""
     inner = dace.SDFG("in_place_row")
+    inner.add_symbol("N", dace.int64)
     inner.add_array("x", [B, N + shift], dace.complex128, storage=dtypes.StorageType.GPU_Global)
     inner.add_symbol("b", dace.int64)
     inner.add_view("xin", [N], dace.complex128, storage=dtypes.StorageType.GPU_Global)

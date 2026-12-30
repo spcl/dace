@@ -20,6 +20,7 @@ import dace.frontend.python.memlet_parser as mem_parser
 from dace import InterstateEdge, Memlet, SDFG, SDFGState
 from dace import dtypes, data, symbolic, nodes
 from dace.sdfg import dealias
+from dace.sdfg.symbol_scopes import declare_parent_symbols
 
 import ast
 import copy
@@ -2134,6 +2135,7 @@ def implement_ufunc_accumulate(
     outconn = nested_sdfg._find_new_name(outputs[0])
     shape = [datadesc.shape[axis]]
     strides = [datadesc.strides[axis]]
+    declare_parent_symbols(nested_sdfg, sdfg, [*shape, *strides])
     nested_sdfg.add_array(inpconn, shape, result_type, strides=strides)
     nested_sdfg.add_array(outconn, shape, result_type, strides=strides)
 
