@@ -145,6 +145,32 @@ def block_allreduce_code(idstr: str, ctype: str, lanes: int, value_expr: str, re
 }}"""
 
 
+def fold_over_warp(state: SDFGState, partial: nodes.AccessNode, wcr: str, lanes: int) -> nodes.AccessNode:
+    """Fold the value each lane of a warp holds in the register ``partial`` with ``wcr``, in as many steps as the warp
+    has doublings: a lane adds the value of the lane ``distance`` away, which already holds the fold of ``distance``
+    lanes. Every lane ends with the total, and every lane of the warp must run this.
+
+    :param lanes: The lanes of the warp, a power of two.
+    :return: The access node of the total, in the same register.
+    """
+    register = partial.data
+    distance = 1
+    while distance < lanes:
+        # The vendor's shuffle instruction, on both parts of a complex value
+        shuffle = state.add_tasklet(
+            "warp_shuffle",
+            {"__mine"},
+            {"__other"},
+            f"__other = dace::warp_shfl_xor(__mine, {distance});",
+            language=dtypes.Language.CPP,
+        )
+        state.add_edge(partial, None, shuffle, "__mine", Memlet(f"{register}[0]"))
+        partial = state.add_access(register)
+        state.add_edge(shuffle, "__other", partial, None, Memlet(f"{register}[0]", wcr=wcr))
+        distance *= 2
+    return partial
+
+
 def add_block_lane_map(state, label: str, lanes: int = BLOCK_COLLECTIVE_THREADS, used=()):
     """The ``GPU_ThreadBlock`` map that supplies a collective's threads.
 

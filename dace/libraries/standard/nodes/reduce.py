@@ -1910,8 +1910,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
             return "node.identity is None", None, None, None
 
         # A Custom WCR (e.g. an ITE ``a if a > b else b`` -- argmax/argmin-style tiebreak) cannot be
-        # expressed through the ``dace::warpReduce<ReductionType, T>`` primitive this expansion uses
-        # (that primitive is templated on a FIXED reduction type, with no Custom variant). It is lowered by the CUB
+        # seeded with a neutral partial on every lane, which this expansion needs. It is lowered by the CUB
         # ``DeviceReduce`` expansion instead, which lowers a Custom op as a device functor (``struct __reduce_{id}``)
         # -- an efficient device reduction that is storage-aware (host output via a GPU scratch + copy). Identity is
         # guaranteed set here (checked above), which CUB device requires.
@@ -1975,6 +1974,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
         :param sdfg: the SDFG in which the node is in
         """
         from dace.codegen import common
+        from dace.libraries.standard.block_reduce import fold_over_warp  # Avoid import loop
 
         node.validate(sdfg, state)
         reason, axes, planner_input, schedule = ExpandReduceGPUAuto.plan(node, state, sdfg)
@@ -2132,7 +2132,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 schedule=dtypes.ScheduleType.GPU_Device,
             )
 
-            # warpReduce uses every physical lane. Pad a partial block with neutral-initialized lanes;
+            # The fold over the warp uses every physical lane. Pad a partial block with neutral-initialized lanes;
             # they skip the input loops, while every real warp now executes the same shuffles.
             reduction_block = list(schedule.block)
             if len(reduction_block) == 1 and reduction_block[0] % warp_size != 0:
@@ -2171,7 +2171,7 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
             # The reduction's OWN type, not the element type it reads: a Sum over int8 masks
             # accumulates into the int64 it is declared to produce, and typing the register from
-            # ``_in`` wraps every partial at 127 while ``warpReduce`` below already widens.
+            # ``_in`` wraps every partial at 127 while the fold over the warp below already widens.
             nsdfg.add_scalar("acc", raw_output_data.dtype, dtypes.StorageType.Register, True)
             acc_1 = nstate.add_access("acc")
             acc_2 = nstate.add_access("acc")
@@ -2242,22 +2242,8 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                     "__o_out = __b_in",
                 )
 
-            # add warpReduce tasklet
-            ctype = raw_output_data.dtype
-            if redtype == dtypes.ReductionType.Custom:
-                # Unreachable: a Custom WCR is delegated to the CUB DeviceReduce functor path at the
-                # top of this expansion (``dace::warpReduce`` has no Custom variant).
-                raise NotImplementedError(
-                    "Custom WCR must be delegated to ExpandReduceCUDADevice; reached the warpReduce path unexpectedly"
-                )
-            credtype = "dace::ReductionType::" + str(redtype)[str(redtype).find(".") + 1 :]
-            wr = nstate.add_tasklet(
-                "warp_reduce",
-                {"__a"},
-                {"__out"},
-                f"__out = dace::warpReduce<{credtype}, {ctype}>::reduce(__a);",
-                dtypes.Language.CPP,
-            )
+            # Carries the warp's total out of the thread-block map
+            total = nstate.add_tasklet("warp_total", {"__a"}, {"__out"}, "__out = __a")
 
             cond_tasklet = nstate.add_tasklet(
                 "cond_write", {"_input"}, {"_output"}, "if threadIdx.x == 0: _output = _input"
@@ -2284,8 +2270,9 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 nstate.add_memlet_path(acc_1, ime, id, dst_conn="__a_in", memlet=dace.Memlet("acc[0]"))
                 nstate.add_memlet_path(id, imx, acc_2, src_conn="__o_out", memlet=dace.Memlet("acc[0]", wcr=node.wcr))
 
-            nstate.add_memlet_path(acc_2, wr, dst_conn="__a", memlet=dace.Memlet("acc[0]"))
-            nstate.add_memlet_path(wr, bmx, acc_3, src_conn="__out", memlet=dace.Memlet("acc[0]"))
+            folded = fold_over_warp(nstate, acc_2, node.wcr, warp_size)
+            nstate.add_memlet_path(folded, total, dst_conn="__a", memlet=dace.Memlet("acc[0]"))
+            nstate.add_memlet_path(total, bmx, acc_3, src_conn="__out", memlet=dace.Memlet("acc[0]"))
 
             nstate.add_memlet_path(acc_3, cond_tasklet, dst_conn="_input", memlet=dace.Memlet("acc[0]"))
             if schedule.multi_axes or schedule.split_contiguous:
