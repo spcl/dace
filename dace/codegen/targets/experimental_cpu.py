@@ -171,27 +171,6 @@ def loop_local_counter_loop(name: str, index: LoopCounterIndex) -> LoopRegion | 
 SIMD_REDUCTION_TYPES = dtypes.INT_TYPES | {dtypes.bool_, dtypes.float32, dtypes.float64}
 
 
-def replace_float_literals(expr: str) -> str:
-    """Replace floating-point literals with integer literals."""
-    float_literal = re.compile(
-        r"""
-        (?<![\w.])           # no letter before (avoid matching struct.field)
-        (                    # start capture group
-            \d+\.\d*         # 1.0, 2.   , 3.
-        | \d*\.\d+         # .5, 0.25
-        )
-        (?![\w.])            # no letter after
-        """,
-        re.VERBOSE,
-    )
-
-    def convert(m):
-        val = float(m.group(0))
-        return str(int(val))
-
-    return float_literal.sub(convert, expr)
-
-
 #: Complex element types an OpenMP array/scalar reduction can target -- only via a
 #: ``#pragma omp declare reduction`` (OpenMP has no built-in reduction for complex).
 COMPLEX_TYPES = (dtypes.complex64, dtypes.complex128)
@@ -2980,7 +2959,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                             # registration in :func:`emit_memlet_reference` ~line 337),
                             # so don't append a second one — gcc rejects duplicate
                             # cv-qualifiers.
-                            pruned_expr = replace_float_literals(expr)
                             restrict = restrict_qualifier(desc, ctypedef)
                             # A standalone unit gives its read-only parameters ``const`` pointees, so
                             # an alias of one has to carry it too: gcc rejects the assignment as
@@ -2991,7 +2969,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                             # A read-only parameter of an outlined nested body is already registered ``const``.
                             readonly = not output and self.standalone_readonly(sdfg, memlet.data)
                             qualifier = "const " if readonly and not ctypedef.startswith("const ") else ""
-                            result += f"{qualifier}{ctypedef} {restrict}{local_name} = {pruned_expr};"
+                            result += f"{qualifier}{ctypedef} {restrict}{local_name} = {expr};"
                 else:
                     # Variable number of reads: get a const reference that can
                     # be read if necessary.
@@ -3221,7 +3199,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 except KeyError:
                     defined_type, _ = self._dispatcher.defined_vars.get(ptrname, is_global=is_global)
                 base_ptr = cpp.cpp_ptr_expr(sdfg, edge.data, defined_type, codegen=self)
-                base_ptr = replace_float_literals(base_ptr)
                 # ``may_alias`` data is deliberately reachable through a second pointer, so promising
                 # no-alias on this out-connector alias is a miscompile -- same guard as
                 # ``generate_nsdfg_header`` and ``ExperimentalCPUCodeGen.array_pointer_declarator``.

@@ -241,6 +241,25 @@ def test_pointer_argument_keeps_a_decimal_literal():
     assert "0->5" not in codegen.generate_code(sdfg)[0].clean_code
 
 
+# Reproducer (never remove): a float in a pointer connector's index was cut to an integer, 0.5 * j to 0 * j
+# (review of dace-extended 1.2.1)
+def test_pointer_connector_index_keeps_a_float():
+    sdfg = SDFG("pointer_connector_float")
+    sdfg.add_symbol("N", dtypes.int64)
+    sdfg.add_array("A", [symbol("N")], dtypes.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", dict(j="0:N"))
+    tasklet = state.add_tasklet(
+        "w", {}, {"o": dtypes.pointer(dtypes.float64)}, "o[0] = 1.0;", language=dtypes.Language.CPP
+    )
+    state.add_nedge(entry, tasklet, Memlet())
+    state.add_memlet_path(tasklet, exit_node, state.add_write("A"), src_conn="o", memlet=Memlet("A[0.5*j]"))
+
+    with config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        code = codegen.generate_code(sdfg)[0].clean_code
+    assert "0.5" in code, code
+
+
 if __name__ == "__main__":
     test_reshape_strides_multidim_array_all_dims_unit()
     test_reshape_strides_multidim_array_some_dims_unit()
@@ -252,3 +271,4 @@ if __name__ == "__main__":
 
     test_at_multiplies_the_coordinate_by_the_array_stride()
     test_pointer_argument_keeps_a_decimal_literal()
+    test_pointer_connector_index_keeps_a_float()
