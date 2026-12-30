@@ -9,7 +9,8 @@ import pytest
 import dace
 from dace import data, dtypes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToAccelerator
 from dace.transformation.passes.offloading import offloading_helpers as helpers
@@ -241,6 +242,34 @@ def free_computation_with_a_reading_and_a_sourceless_tasklet() -> dace.SDFG:
     state.add_edge(combine, "out", state.add_write("B"), None, dace.Memlet("B[0]"))
     sdfg.validate()
     return sdfg
+
+
+# Reproducer (never remove): the copy-in after a host state kept that state out of a persistent kernel
+# (gpu_scalar_execution_context_test, a49b491103)
+@pytest.mark.parametrize("branch_first", [False, True])
+def test_the_first_copy_of_an_argument_stands_at_the_entry(branch_first):
+    """Not in front of a branch, which may return."""
+    sdfg = dace.SDFG("first_copy")
+    sdfg.add_array("A", [LENGTH], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    sdfg.add_symbol("c", dace.int64)
+    init = sdfg.add_state(is_start_block=True)
+    init.add_edge(init.add_tasklet("init", {}, {"o"}, "o = 12.3"), "o", init.add_write("t"), None, dace.Memlet("t[0]"))
+    before = init
+    if branch_first:
+        before = ConditionalBlock("branch")
+        arm = ControlFlowRegion("arm", sdfg=sdfg)
+        sdfg.add_node(before)
+        sdfg.add_edge(init, before, dace.InterstateEdge())
+        before.add_branch(CodeBlock("c > 0"), arm)
+        arm.add_node(ReturnBlock("leave"), is_start_block=True)
+    kernel = sdfg.add_state("kernel")
+    sdfg.add_edge(before, kernel, dace.InterstateEdge())
+    ends = {"a": dace.Memlet("A[i]"), "s": dace.Memlet("t[0]")}, "o = a + s", {"o": dace.Memlet("A[i]")}
+    kernel.add_mapped_tasklet("add", {"i": f"0:{LENGTH}"}, *ends, external_edges=True)
+    sdfg.validate()
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert sdfg.start_block.label.startswith("copy_A_") != branch_first, sdfg.start_block.label
 
 
 def test_the_host_tasklets_that_touch_an_array_beside_a_kernel_are_wrapped():
@@ -533,14 +562,12 @@ def empty_chain_then_kernel(length: int) -> dace.SDFG:
 
 def test_the_placement_does_not_recurse_once_per_block():
     """The placement spends no Python frame per block, so a chain longer than the interpreter's recursion limit
-    offloads, and ``A`` is copied in right before the kernel at its end.
+    offloads, and ``A`` is copied in at the entry: nothing in the chain touches it.
     """
     sdfg = empty_chain_then_kernel(LONG_CHAIN)
     # The chain is structured already; ControlFlowRaising, which the pipeline would run first, is quadratic in it.
     OffloadToAccelerator().apply_pass(sdfg, {})
-    kernel = next(state for state in sdfg.states() if state.label == "kernel")
-    (before,) = sdfg.predecessors(kernel)
-    assert before.label.startswith("copy_A_"), before.label
+    assert sdfg.start_block.label.startswith("copy_A_"), sdfg.start_block.label
     assert sdfg.number_of_nodes() == LONG_CHAIN + 3
 
 
@@ -1093,6 +1120,8 @@ if __name__ == "__main__":
     test_an_interstate_read_does_not_hand_the_next_state_the_device_name()
     test_fusing_the_wrappers_does_not_validate_before_the_copies_exist()
     test_a_join_hands_on_the_locations_its_later_arm_carries()
+    test_the_first_copy_of_an_argument_stands_at_the_entry(False)
+    test_the_first_copy_of_an_argument_stands_at_the_entry(True)
     test_the_host_tasklets_that_touch_an_array_beside_a_kernel_are_wrapped()
     test_a_copy_hands_its_destination_the_side_of_its_source()
     test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write()

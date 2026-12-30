@@ -6,18 +6,11 @@ from copy import deepcopy
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, dtypes
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.transformation.dataflow import TaskletFusion
 
 
 def wrap_host_code(sdfg: SDFG, state: SDFGState) -> None:
     """Wraps each tasklet and nested SDFG of ``state`` that runs on the host and touches an array in a size-1 map of its
-    own. Tasklets that only hand a scalar on are fused first; map fusion joins the maps where it can."""
-    for access in state.scope_children()[None]:
-        if isinstance(access, nodes.AccessNode) and state.in_degree(access) == 1 and state.out_degree(access) == 1:
-            ends = {"t1": state.predecessors(access)[0], "data": access, "t2": state.successors(access)[0]}
-            if all(isinstance(ends[t], nodes.Tasklet) for t in ("t1", "t2")):
-                if TaskletFusion.can_be_applied_to(sdfg, **ends):
-                    TaskletFusion.apply_to(sdfg, verify=False, **ends)
+    own. Map fusion joins the maps where it can."""
     for node in list(state.scope_children()[None]):
         # An array can be behind a scalar: ``tasklet -> s -> A[0]`` writes ``A``.
         if (

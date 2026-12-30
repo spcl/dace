@@ -74,6 +74,10 @@ class Placement:
                     desc.storage = dtypes.StorageType.Register
         self.fixed_storage = OrderedSet(self.scope_local)
         self.copies: list[Copy] = []
+        # The first copy of an argument stands at the entry of the SDFG, unless a loop or a branch comes before it: a run
+        # of kernels stays free of host states, which GPUPersistentKernel needs.
+        self.seen: OrderedSet[str] = OrderedSet()
+        self.at_entry = True
         # A transient that outlives the call is found, and left, where the program uses it first.
         first: Where = {}
         self.first_uses(sdfg, first)
@@ -119,6 +123,7 @@ class Placement:
                 current, _ = self.walk(block, current, loop_entry)
             if current is None:
                 return None, block
+            self.at_entry = self.at_entry and isinstance(block, SDFGState)
         return current, blocks[-1]
 
     def visit_state(self, region: ControlFlowRegion, state: SDFGState, where: Where) -> None:
@@ -130,6 +135,7 @@ class Placement:
                 if helpers.overwrites_all_elements(state, accesses[0]):
                     where[name] = True  # nothing reads the value a copy right before the kernel would bring
         self.move(where, targets, region, state, before=True)
+        self.seen |= OrderedSet(node.data for node in state.data_nodes())
         self.twins.rename_in_state(state, where)
 
     def visit_loop(self, region: ControlFlowRegion, loop: LoopRegion, where: Where) -> None:
@@ -196,20 +202,22 @@ class Placement:
         A container with no location yet is placed on that side without a copy: a transient lives on the side of
         its first use.
         """
-        moved: dict[bool, OrderedSet[str]] = {}
+        moved: dict[tuple[bool, bool], OrderedSet[str]] = {}
         for name, on_gpu in targets.items():
             if name in self.scope_local:
                 continue
             current = where.get(name)
+            first = before and region is self.sdfg and self.at_entry and name in self.initial and name not in self.seen
+            self.seen.add(name)
             if current is None and name in self.fixed_storage:  # placed on another path, which left it at home
                 current = helpers.is_array_stored_on_GPU(self.sdfg, name)
             where[name] = on_gpu
             if current is None:
                 self.place_transient(name, on_gpu)
             elif current != on_gpu:
-                moved.setdefault(on_gpu, OrderedSet()).add(name)
-        for to_gpu, names in moved.items():
-            self.copies.append(Copy(region, block, before, names, to_gpu))
+                moved.setdefault((on_gpu, first), OrderedSet()).add(name)
+        for (to_gpu, first), names in moved.items():
+            self.copies.append(Copy(region, region.start_block if first else block, before, names, to_gpu))
 
     def homes(self, names: Iterable[str]) -> Where:
         """The side each container is stored on. A loop leaves the ones it placed there."""
