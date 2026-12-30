@@ -47,6 +47,7 @@ false, so a NaN element is never taken and a NaN at position 0 (the seed) is nev
 position.
 """
 
+import copy
 from collections.abc import Callable
 
 from ordered_set import OrderedSet
@@ -381,6 +382,112 @@ class ExpandArgReduceCUDA(ExpandTransformation):
         )
 
 
+def takes_over(op: str, last: bool, dtype: dace.dtypes.typeclass, value: str, held: str) -> str:
+    """Whether ``value`` replaces the extreme ``held``, as Python: the guard of the sequential source. Complex values
+    order by their real part, then by their imaginary part, as in ``dace/arg_reduction.h``."""
+    if not dtype.is_complex():
+        return f"{value} {_OP_CPP[op]}{'=' if last else ''} {held}"
+    real, imag = (f"{value}.{part}() {_OP_CPP[op]} {held}.{part}()" for part in ("real", "imag"))
+    strict = f"({real} or ({value}.real() == {held}.real() and {imag}))"
+    return f"({strict} or {value} == {held})" if last else strict
+
+
+def add_block_extreme(
+    state: dace.SDFGState,
+    label: str,
+    idstr: str,
+    op: str,
+    last: bool,
+    count: symbolic.SymbolicType,
+    reads: Callable[[str], dict[str, Memlet]],
+    value: str,
+    seeds: Callable[[str], str],
+    results: dict[str, str],
+    selected: str | None = None,
+) -> tuple[nodes.MapExit, dict[str, nodes.AccessNode]]:
+    """Add the search for the extreme of ``value(i) for i in range(count)`` and its position by one thread block to
+    ``state``. Each lane keeps the first (``last``: the last) extreme of every ``BLOCK_LANES``-th element, and
+    ``gpucub::BlockReduce`` folds the lanes' (value, position) pairs with the same tie rule. A lane that took nothing
+    holds position ``-1`` and loses every fold.
+
+    :param reads: The connectors of ``value`` and ``selected`` and their memlets, given the name of the index ``i``.
+    :param value: The element as Python over these connectors.
+    :param seeds: Whether element ``__x`` may be a lane's first, as Python, given the name of ``i``.
+    :param results: The container of the extreme (``__ar_v``) and of its position (``__ar_i``): an array of one
+                    element, or a register scalar of the lane map. The position is required.
+    :param selected: Whether the search considers the element at all, as Python.
+    :return: The exit of the lane map, and the access node of each result.
+    """
+    sdfg = state.sdfg
+    count = symbolic.pystr_to_symbolic(count)
+    entry, exit_node = add_block_lane_map(state, f"{label}_block_lanes", BLOCK_LANES, used=[count])
+    (lane,) = entry.map.params
+    (index,) = free_parameters(["__element"], [*sdfg.arrays.values(), count])
+    memlets = reads(index)
+    operands = list(dict.fromkeys(required(memlet.data) for memlet in memlets.values()))
+    position_type = sdfg.arrays[results["__ar_i"]].dtype
+    value_type = sdfg.arrays[operands[0]].dtype
+
+    # What one lane does: a loop that carries the extreme so far, which no reduction of one value expresses
+    share = dace.SDFG(f"{label}_lane_share")
+    for name in operands:
+        desc = copy.deepcopy(sdfg.arrays[name])
+        desc.transient = False
+        share.add_datadesc(name, desc)
+    held = {}
+    for name, dtype in (("_lane_value", value_type), ("_lane_position", position_type)):
+        sdfg.add_scalar(name, dtype, dace.dtypes.StorageType.Register, transient=True)
+        share.add_scalar(name, dtype, dace.dtypes.StorageType.Register)
+        held[name] = Memlet(f"{name}[0]")
+    best = {"__v": held["_lane_value"], "__i": held["_lane_position"]}
+    better = takes_over(op, last, value_type, "__x", "__v")
+    take = f"({better}) if __i >= 0 else ({seeds(index)})"
+    code = (
+        f"__x = {value}\n"
+        f"__take = {take if selected is None else f'({selected}) and ({take})'}\n"
+        f"__nv = __x if __take else __v\n"
+        f"__ni = {index} if __take else __i"
+    )
+    step = tasklet_state(share, "step", code, {**memlets, **best}, dict(zip(("__nv", "__ni"), best.values())))
+    loop = counted_loop("share", index, lane, symbolic.symstr(count), str(BLOCK_LANES))
+    chain(loop, [step])
+    chain(share, [tasklet_state(share, "nothing_taken", "__v = 0\n__i = -1", {}, best), loop])
+
+    nested = state.add_nested_sdfg(share, operands, list(held))
+    for name in operands:
+        whole = Memlet.from_array(name, sdfg.arrays[name])
+        state.add_memlet_path(state.add_read(name), entry, nested, dst_conn=name, memlet=whole)
+
+    pair = f"dace::arg_pair<{value_type.ctype}, {position_type.ctype}>"
+    combine = f"dace::arg_{op}{'_last' if last else ''}_combine"
+    fold = (
+        f"[] (const {pair} &__arl, const {pair} &__arr) {{ return __arl.__ar_i < 0 ? __arr : "
+        f"(__arr.__ar_i < 0 ? __arl : {combine}(__arl, __arr)); }}"
+    )
+    scalar = {field: isinstance(sdfg.arrays[name], dace.data.Scalar) for field, name in results.items()}
+    dtypes = {field: sdfg.arrays[name].dtype for field, name in results.items()}
+    collective = state.add_tasklet(
+        f"{label}_block_argreduce",
+        {"__lane_v", "__lane_i"},
+        {f"__block{field}": dtypes[field] if scalar[field] else dace.pointer(dtypes[field]) for field in results},
+        f"{pair} __ar_best = {{__lane_v, __lane_i}};\n"
+        + block_allreduce_code(idstr, pair, BLOCK_LANES, "__ar_best", fold, "__ar_best")
+        + "".join(f"\n__block{field}{'' if scalar[field] else '[0]'} = __ar_best.{field};" for field in results),
+        language=dace.dtypes.Language.CPP,
+    )
+    for conn, name in (("__lane_v", "_lane_value"), ("__lane_i", "_lane_position")):
+        register = state.add_access(name)
+        state.add_edge(nested, name, register, None, copy.deepcopy(held[name]))
+        state.add_edge(register, None, collective, conn, copy.deepcopy(held[name]))
+    written = {}
+    for field, name in results.items():
+        written[field] = state.add_write(name)
+        scopes = [] if scalar[field] else [exit_node]
+        memlet = Memlet(f"{name}[0]")
+        state.add_memlet_path(collective, *scopes, written[field], src_conn=f"__block{field}", memlet=memlet)
+    return exit_node, written
+
+
 @library.expansion
 class ExpandArgReduceCUDABlock(ExpandTransformation):
     """In-kernel lowering: one thread block scans the slice, then ``gpucub::BlockReduce`` folds the pairs.
@@ -409,47 +516,20 @@ class ExpandArgReduceCUDABlock(ExpandTransformation):
         in_desc = nsdfg.arrays["_in"]
         if len(in_desc.shape) != 1:
             raise NotImplementedError(f"ArgReduce(CUDA (block)): {node.label} reads a {len(in_desc.shape)}-D slice")
-        vt, it = in_desc.dtype.ctype, nsdfg.arrays["_out_idx"].dtype.ctype
-        pair = f"dace::arg_pair<{vt}, {it}>"
-        fn = _transform_spelling(node.transform, in_desc.dtype)
-        element = f"__arin[__ari * ({symbolic.symstr(in_desc.strides[0])})]"
-        kind = node.op + tie_suffix(node)
-        idstr = global_code_id(parent_sdfg, parent_state, node)
-        fold = (
-            f"[] (const {pair} &__arl, const {pair} &__arr) {{ return __arl.__ar_i < 0 ? __arr : "
-            f"(__arr.__ar_i < 0 ? __arl : dace::arg_{kind}_combine(__arl, __arr)); }}"
+        results = {"__ar_v": "_out_val", "__ar_i": "_out_idx"}
+        add_block_extreme(
+            nsdfg.add_state(f"{node.label}_block_state"),
+            node.label,
+            global_code_id(parent_sdfg, parent_state, node),
+            node.op,
+            node.tie == "last",
+            _count(edges["_in"]),
+            lambda index: {"__e": Memlet(f"_in[{index}]")},
+            TRANSFORM_PY[node.transform].format("__e"),
+            # A NaN at position 0 is the seed of the sequential source, any other is never taken
+            lambda index: f"{index} == 0 or __x == __x",
+            {field: name for field, name in results.items() if name in edges},
         )
-        code = (
-            f"{pair} __ar_best = {{{vt}(), static_cast<{it}>(-1)}};\n"
-            f"for (int64_t __ari = threadIdx.x; __ari < ({symbolic.symstr(_count(edges['_in']))}); "
-            f"__ari += {BLOCK_LANES}) {{\n"
-            f"    const {vt} __arx = {element if fn is None else f'{fn}({element})'};\n"
-            f"    if (__ar_best.__ar_i >= 0) __ar_best = dace::arg_{kind}_step(__ar_best, __arx, static_cast<{it}>(__ari));\n"
-            f"    else if (__ari == 0 || __arx == __arx) __ar_best = {{__arx, static_cast<{it}>(__ari)}};\n"
-            f"}}\n"
-            + block_allreduce_code(idstr, pair, BLOCK_LANES, "__ar_best", fold, "__ar_best")
-            + "\n"
-            + ("__arout_val[0] = __ar_best.__ar_v;\n" if "_out_val" in edges else "")
-            + "__arout_idx[0] = __ar_best.__ar_i;"
-        )
-        outputs = [conn for conn in ("_out_val", "_out_idx") if conn in edges]
-        nstate = nsdfg.add_state(f"{node.label}_block_state")
-        tasklet = nstate.add_tasklet(
-            f"{node.label}_block_argreduce",
-            {"__arin": dace.pointer(in_desc.dtype)},
-            {f"__arout{conn[4:]}": dace.pointer(nsdfg.arrays[conn].dtype) for conn in outputs},
-            code,
-            language=dace.dtypes.Language.CPP,
-        )
-        entry, exit_node = add_block_lane_map(nstate, f"{node.label}_block_lanes", BLOCK_LANES)
-        # Every lane sees the whole slice: the map supplies threads, it does not partition the data.
-        nstate.add_memlet_path(
-            nstate.add_read("_in"), entry, tasklet, dst_conn="__arin", memlet=Memlet.from_array("_in", in_desc)
-        )
-        for conn in outputs:
-            nstate.add_memlet_path(
-                tasklet, exit_node, nstate.add_write(conn), src_conn=f"__arout{conn[4:]}", memlet=Memlet(f"{conn}[0]")
-            )
         return nsdfg
 
 

@@ -19,7 +19,6 @@ from collections.abc import Callable
 import sympy
 
 from dace import SDFG, data, dtypes, library, nodes, subsets, symbolic
-from dace.codegen.common import sym2cpp
 from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.helper import auto_dispatch, connector_array, free_parameters, implementation_by_schedule
 from dace.libraries.standard.nodes.sync import in_grid_synchronized_kernel
@@ -690,15 +689,6 @@ def reroute_through(state: SDFGState, scope_node: nodes.Node, outer: nodes.Node,
             state.add_nedge(scope_node, outer, Memlet())
 
 
-def linear_element(pointer: str, desc: data.Array, index: str) -> str:
-    """C++ reading element ``index`` of ``desc``, counted in row-major order, through ``pointer``."""
-    terms, inner = [], 1
-    for extent, stride in reversed(list(zip(desc.shape, desc.strides))):
-        terms.append(f"((({index}) / ({sym2cpp(inner)})) % ({sym2cpp(extent)})) * ({sym2cpp(stride)})")
-        inner = inner * extent
-    return f"{pointer}[{' + '.join(reversed(terms))}]"
-
-
 def add_lane_tasklet(sdfg: SDFG, label: str, code: str, reads: dict[str, str], writes: dict[str, str]) -> nodes.Tasklet:
     """A state of ``sdfg`` holding one C++ tasklet under a lane map; each connector of ``reads`` / ``writes`` names
     the array of ``sdfg`` it accesses whole through a pointer. The map supplies threads, it does not partition data."""
@@ -727,18 +717,6 @@ def operand_sdfg(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG) -> SDFG:
         conn = edge.dst_conn if edge.dst is node else edge.src_conn
         if conn is not None:
             connector_array(nsdfg, conn, edge.data, sdfg)
-    return nsdfg
-
-
-def block_tasklet_sdfg(
-    node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG, code: Callable[[dict[str, data.Data]], str]
-) -> SDFG:
-    """:func:`add_lane_tasklet` over each connector ``c`` of ``node``, read or written whole through the pointer
-    ``__b<c>``; ``code`` spells its body given the connectors' containers. Every lane writes the same answer."""
-    nsdfg = operand_sdfg(node, state, sdfg)
-    ins = [e.dst_conn for e in state.in_edges(node) if e.dst_conn is not None]
-    outs = [e.src_conn for e in state.out_edges(node) if e.src_conn is not None]
-    add_lane_tasklet(nsdfg, node.label, code(nsdfg.arrays), {f"__b{c}": c for c in ins}, {f"__b{c}": c for c in outs})
     return nsdfg
 
 

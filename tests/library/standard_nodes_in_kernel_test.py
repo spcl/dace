@@ -136,6 +136,8 @@ def test_an_in_kernel_reduction_lowers_to_one_block_collective(build):
         if isinstance(n, nodes.Tasklet) and n.language == dtypes.Language.CPP
     ]
     assert "gpucub::BlockReduce<" in tasklet.code.as_string and ", 256>" in tasklet.code.as_string
+    assert "for (" not in tasklet.code.as_string, "the lanes' loop is part of the graph"
+    sdfg.validate()
 
 
 @pytest.mark.parametrize("build", ELEMENTWISE)

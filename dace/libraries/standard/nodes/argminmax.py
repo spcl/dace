@@ -7,18 +7,12 @@ the second the smallest (largest, for ``back``) index holding it.
 """
 
 import dace
-from dace import SDFG, SDFGState, data, dtypes, library, properties
+from dace import SDFG, SDFGState, dtypes, library, properties
 from dace import memlet as mm
-from dace.codegen.common import global_code_id, sym2cpp
+from dace.codegen.common import global_code_id
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries.standard import block_reduce
-from dace.libraries.standard.block_reduce import (
-    BLOCK_COLLECTIVE_THREADS,
-    block_allreduce_code,
-    block_tasklet_sdfg,
-    in_kernel_block_or,
-    linear_element,
-)
+from dace.libraries.standard.block_reduce import in_kernel_block_or, operand_sdfg
 from dace.libraries.standard.environments.cub import BlockCollectives
 from dace.libraries.standard.helper import (
     connector_array,
@@ -27,6 +21,8 @@ from dace.libraries.standard.helper import (
     map_ranges,
     reduced_coordinates,
 )
+from dace.libraries.standard.nodes.arg_reduce import add_block_extreme
+from dace.libraries.standard.pure_components import element
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.symbolic import symstr
@@ -156,39 +152,45 @@ class ExpandExtremeIndexCUDABlock(ExpandTransformation):
     def expansion(cls, node, parent_state, parent_sdfg, **kwargs):
 
         cls.environments = [BlockCollectives]
-        idstr = global_code_id(parent_sdfg, parent_state, node)
-        kind = node.FUNC + ("_last" if node.back else "")
+        sdfg = operand_sdfg(node, parent_state, parent_sdfg)
+        shape = sdfg.arrays["_x"].shape
+        count = prod(shape)
+        sdfg.add_scalar("_position", dtypes.int64, dtypes.StorageType.Register, transient=True)
+        masked = "_mask" in sdfg.arrays
 
-        def code(arrays: dict[str, data.Data]) -> str:
-            x, idx = arrays["_x"], arrays["_idx"]
-            vt, pair = x.dtype.ctype, f"dace::arg_pair<{x.dtype.ctype}, int64_t>"
-            count = sym2cpp(prod(x.shape))
-            selected = f"{linear_element('__b_mask', arrays['_mask'], '__bri')} != 0" if "_mask" in arrays else "true"
-            fold = (
-                f"[] (const {pair} &__xil, const {pair} &__xir) {{ return __xil.__ar_i < 0 ? __xir : "
-                f"(__xir.__ar_i < 0 ? __xil : dace::arg_{kind}_combine(__xil, __xir)); }}"
-            )
-            no_match = -1 if node.back else count
-            unfound = "__xi_best.__ar_i < 0 ? 0 : " if node.one_based else ""
-            decode = "\n".join(
-                f"{linear_element('__b_idx', idx, str(d))} = {unfound}"
-                f"(__xi_pos / ({sym2cpp(prod(x.shape[d + 1 :]))})) % ({sym2cpp(x.shape[d])}) + {int(node.one_based)};"
-                for d in range(len(x.shape))
-            )
-            return (
-                f"{pair} __xi_best = {{{vt}(), -1LL}};\n"
-                f"for (int64_t __bri = threadIdx.x; __bri < ({count}); __bri += {BLOCK_COLLECTIVE_THREADS}) {{\n"
-                f"    if (!({selected})) continue;\n"
-                f"    const {vt} __xi_x = {linear_element('__b_x', x, '__bri')};\n"
-                f"    if (__xi_best.__ar_i >= 0) __xi_best = dace::arg_{kind}_step(__xi_best, __xi_x, __bri);\n"
-                f"    else if (__xi_x == __xi_x) __xi_best = {{__xi_x, __bri}};\n"
-                f"}}\n"
-                + block_allreduce_code(idstr, pair, BLOCK_COLLECTIVE_THREADS, "__xi_best", fold, "__xi_best")
-                + f"\nconst int64_t __xi_pos = __xi_best.__ar_i < 0 ? ({no_match}) : __xi_best.__ar_i;\n"
-                + decode
-            )
+        def reads(index: str) -> dict[str, mm.Memlet]:
+            operands = {"__e": "_x", **({"__m": "_mask"} if masked else {})}
+            return {conn: mm.Memlet(element(sdfg, name, index)) for conn, name in operands.items()}
 
-        return block_tasklet_sdfg(node, parent_state, parent_sdfg, code)
+        state = sdfg.add_state(f"{node.label}_block_state")
+        leave, written = add_block_extreme(
+            state,
+            node.label,
+            global_code_id(parent_sdfg, parent_state, node),
+            node.FUNC,
+            node.back,
+            count,
+            reads,
+            "__e",
+            lambda index: "__x == __x",
+            {"__ar_i": "_position"},
+            selected="__m != 0" if masked else None,
+        )
+        # One subscript per dimension, decoded from the row-major position
+        unfound = "0 if __found < 0 else " if node.one_based else ""
+        code = [f"__p = {-1 if node.back else symstr(count)} if __found < 0 else __found"]
+        code += [
+            f"__s{d} = {unfound}(__p // ({symstr(prod(shape[d + 1 :]))})) % ({symstr(extent)}) + {int(node.one_based)}"
+            for d, extent in enumerate(shape)
+        ]
+        subscripts = [f"__s{d}" for d in range(len(shape))]
+        decode = state.add_tasklet("decode", {"__found"}, set(subscripts), "\n".join(code))
+        state.add_edge(written["__ar_i"], None, decode, "__found", mm.Memlet("_position[0]"))
+        answer = state.add_write("_idx")
+        for d, conn in enumerate(subscripts):
+            memlet = mm.Memlet(element(sdfg, "_idx", str(d)))
+            state.add_memlet_path(decode, leave, answer, src_conn=conn, memlet=memlet)
+        return sdfg
 
 
 @library.expansion
