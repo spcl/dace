@@ -12,6 +12,7 @@ from dace.libraries.fft.nodes.fft import FFT
 from dace.sdfg import nodes
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
 N = dace.symbol("N")
 BS = 8
@@ -129,7 +130,45 @@ def test_a_map_around_a_problem_sized_fft_computes_what_numpy_computes():
     np.testing.assert_allclose(cupy.asnumpy(Y), np.fft.fftn(X, axes=(1, 2)), rtol=1e-12, atol=1e-12)
 
 
+@dace.program
+def two_plane_ffts(X: dace.complex128[2, 4, 6], Y: dace.complex128[2, 4, 6]):
+    for b in dace.map[0:2]:
+        Y[b] = np.fft.fftn(X[b])
+
+
+# Reproducer (never remove): a map kept on the host whole shared its state with a host map that launches a kernel. They
+# fused, and the FFT on the host read device memory, OffloadToAccelerator (4c93428a96)
+def test_a_map_kept_on_the_host_shares_no_state_with_one_that_launches_kernels():
+    sdfg = two_plane_ffts.to_sdfg(simplify=True)
+    for name in "AB":
+        sdfg.add_array(name, [2, N], dace.float64)
+    sdfg.add_array("D", [4], dace.float64)
+    state = next(state for state in sdfg.states() if any(isinstance(node, FFT) for node in state.nodes()))
+    launch, launch_exit = state.add_map("launch", {"i": "0:2"})
+    kernel, kernel_exit = state.add_map("kernel", {"j": "0:N"})
+    bump = state.add_tasklet("bump", {"x"}, {"y"}, "y = x + 1")
+    state.add_memlet_path(state.add_read("A"), launch, kernel, bump, dst_conn="x", memlet=dace.Memlet("A[i, j]"))
+    state.add_memlet_path(
+        bump, kernel_exit, launch_exit, state.add_write("B"), src_conn="y", memlet=dace.Memlet("B[i, j]")
+    )
+    # Host work on what the kernel reads: it is wrapped into a kernel, and then maps are fused
+    double = state.add_tasklet("double", {"x"}, {"y"}, "y = 2 * x")
+    state.add_edge(state.add_read("A"), None, double, "x", dace.Memlet("A[0, 0]"))
+    state.add_edge(double, "y", state.add_write("D"), None, dace.Memlet("D[0]"))
+    sdfg.validate()
+
+    OffloadToAccelerator(host_maps=["launch"]).apply_pass(sdfg, {})
+    sdfg.validate()
+
+    ((fft, state),) = [(n, parent) for n, parent in sdfg.all_nodes_recursive() if isinstance(n, FFT)]
+    assert fft.schedule == dace.ScheduleType.Sequential
+    operands = [state.memlet_path(e)[0].data.data for e in state.all_edges(fft) if not e.data.is_empty()]
+    operands += [node.data for node in state.data_nodes()]
+    assert all(state.sdfg.arrays[name].storage != dace.StorageType.GPU_Global for name in operands), operands
+
+
 if __name__ == "__main__":
+    test_a_map_kept_on_the_host_shares_no_state_with_one_that_launches_kernels()
     test_a_map_around_an_inverse_is_a_kernel()
     test_a_block_collective_never_shares_a_kernel_with_a_node_every_lane_reruns()
     test_a_map_around_an_inverse_computes_what_numpy_computes()

@@ -6,6 +6,7 @@
 import copy
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import nodes
@@ -335,6 +336,41 @@ def test_copy_back_from_access_node_preserves_other_subset():
     assert np.array_equal(A, expected)
 
 
+# Reproducer (never remove): a kernel wrote the host array its device result is copied to, copy_back_match in
+# value_forwarding.py (ls3df_scf, ba29b6d891)
+@pytest.mark.parametrize(
+    "schedule, transient_storage, target_storage",
+    [
+        (dace.ScheduleType.GPU_Device, dace.StorageType.GPU_Global, dace.StorageType.Default),
+        (dace.ScheduleType.Sequential, dace.StorageType.Default, dace.StorageType.GPU_Global),
+    ],
+)
+def test_a_copy_between_host_and_device_stays(
+    schedule: dace.ScheduleType, transient_storage: dace.StorageType, target_storage: dace.StorageType
+) -> None:
+    sdfg = dace.SDFG("copy_between_sides")
+    sdfg.add_array("A", [N], dace.float64, storage=target_storage)
+    sdfg.add_transient("t", [N], dace.float64, storage=transient_storage)
+    state = sdfg.add_state()
+    written = state.add_access("t")
+    state.add_mapped_tasklet(
+        "fill",
+        {"i": "0:N"},
+        {},
+        "out = 1.0",
+        {"out": dace.Memlet("t[i]")},
+        schedule=schedule,
+        output_nodes={"t": written},
+        external_edges=True,
+    )
+    state.add_nedge(written, state.add_access("A"), dace.Memlet("t[0:N] -> [0:N]"))
+    sdfg.validate()
+
+    assert ForwardValues().apply_pass(sdfg, {}) is None
+    assert transients_copied_back(sdfg) == 1
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_a_slice_update_writes_its_target_in_place()
     test_a_read_of_the_neighbouring_element_keeps_the_copy_back()
@@ -348,3 +384,9 @@ if __name__ == "__main__":
     test_folding_restates_a_copy_that_names_the_other_container()
     test_a_writer_feeding_a_deeper_nested_sdfg_keeps_the_copy_back()
     test_ordering_edges_of_the_transient_move_to_the_map_and_the_target()
+    test_a_copy_between_host_and_device_stays(
+        dace.ScheduleType.GPU_Device, dace.StorageType.GPU_Global, dace.StorageType.Default
+    )
+    test_a_copy_between_host_and_device_stays(
+        dace.ScheduleType.Sequential, dace.StorageType.Default, dace.StorageType.GPU_Global
+    )
