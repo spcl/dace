@@ -2124,16 +2124,46 @@ def chain(region: ControlFlowRegion) -> list[ControlFlowBlock] | None:
 
 
 def stored_by_nested(
-    state: SDFGState, node: nodes.NestedSDFG, connector: str, facts: symbolic.Facts, holds: Callable[[str], bool]
+    state: SDFGState,
+    node: nodes.NestedSDFG,
+    write: gr.MultiConnectorEdge[memlet.Memlet],
+    facts: symbolic.Facts,
+    holds: Callable[[str], bool],
 ) -> list[subsets.Range]:
-    """Boxes every run of ``node`` stores through ``connector``, in the names of ``state``."""
+    """Boxes every run of ``node`` stores through its output edge ``write``, in the names of ``state`` and the indices of
+    the container that ``write`` reaches."""
     local = (node.sdfg.symbols.keys() | node.sdfg.arrays.keys()) - node.symbol_mapping.keys()
     outer = outer_condition(state, node)
     known = lambda condition: (text := outer(condition)) is not None and holds(text)
-    boxes = [copy.deepcopy(box) for box in without_names(stored_by_run(node.sdfg, connector, facts, known), local)]
+    found = stored_by_run(node.sdfg, write.src_conn, facts, known)
+    boxes = [copy.deepcopy(box) for box in without_names(found, local)]
     for box in boxes:
         symbolic.safe_replace(node.symbol_mapping, box.replace)
-    return boxes
+
+    # The body indexes its connector: those are the container's indices only if both have one layout
+    inner = node.sdfg.arrays[write.src_conn]
+    container = state.sdfg.arrays[write.dst.data if isinstance(write.dst, nodes.AccessNode) else write.data.data]
+    layout = subsets.Range([(extent, stride, 1) for extent, stride in zip(inner.shape, inner.strides)])
+    symbolic.safe_replace(node.symbol_mapping, layout.replace)
+    if len(inner.shape) != len(container.shape):
+        return []
+    axes = list(zip(layout.ranges, container.shape, container.strides))
+    same = lambda a, b: symbolic.simplify(symbolic.equalize_symbol(a - b)) == 0
+    # An axis of one element has no stride to agree on
+    if not all(extent == 1 or same(stride, step) for (extent, stride, _), _, step in axes):
+        return []
+    if all(same(extent, size) for (extent, _, _), size, _ in axes):
+        return boxes
+    # A slice: the connector starts where the edge's subset does
+    subset = write.data.get_dst_subset(write, state)
+    if not isinstance(subset, subsets.Range) or any(step != 1 for _, _, step in subset.ranges):
+        return []
+    return [
+        subsets.Range(
+            [(low + start, high + start, step) for (low, high, step), (start, _, _) in zip(box.ranges, subset.ranges)]
+        )
+        for box in boxes
+    ]
 
 
 def stored_in_edge(
@@ -2159,8 +2189,8 @@ def stored_in_edge(
                 continue
         found = [subset if isinstance(subset, subsets.Range) else subsets.Range.from_indices(subset)]
         if isinstance(source, nodes.NestedSDFG):
-            # Its connector names the whole container, whatever the body stores
-            found = stored_by_nested(state, source, leaf.src_conn, facts, holds)
+            # The edge names all of the connector, whatever the body stores
+            found = stored_by_nested(state, source, leaf, facts, holds)
         # A copy out of a scope entry stores inside that scope
         entry = source if isinstance(source, nodes.EntryNode) else state.entry_node(source)
         scope = state.entry_node(edge.dst)
