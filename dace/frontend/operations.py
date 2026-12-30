@@ -161,7 +161,10 @@ def nan_propagating_fold(expr: ast.expr) -> tuple[dtypes.ReductionType, ast.expr
         return None
     x, y = ast.unparse(expr.body), ast.unparse(expr.orelse)
     unequal, order = tests
-    if not isinstance(unequal.ops[0], ast.NotEq) or {ast.unparse(unequal.left), ast.unparse(unequal.comparators[0])} != {x}:
+    if not isinstance(unequal.ops[0], ast.NotEq) or {
+        ast.unparse(unequal.left),
+        ast.unparse(unequal.comparators[0]),
+    } != {x}:
         return None
     sides = (ast.unparse(order.left), ast.unparse(order.comparators[0]))
     if sides not in ((x, y), (y, x)) or not isinstance(order.ops[0], (ast.Lt, ast.Gt)):

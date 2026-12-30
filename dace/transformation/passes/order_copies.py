@@ -10,7 +10,6 @@ from dace import SDFG, SDFGState, data, properties, subsets
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutils
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.insert_explicit_copies import (
     competing_accesses,
     container_behind,
@@ -70,7 +69,6 @@ def order_copies(state: SDFGState) -> int:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class OrderCopies(ppl.Pass):
     """Turns the order of copies into ordering edges (see :func:`order_copies`), before a pass splits or reorders
     states."""

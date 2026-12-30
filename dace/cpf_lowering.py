@@ -1226,9 +1226,7 @@ REDUCE_OPERATIONS: dict[str, tuple[str, str, str]] = {
 
 #: Each ``dace::reduce`` entry, an operation and whether it runs on a team.
 REDUCE_ENTRIES: tuple[tuple[str, bool], ...] = tuple(
-    (operation, parallel)
-    for parallel in (True, False)
-    for operation in REDUCE_OPERATIONS
+    (operation, parallel) for parallel in (True, False) for operation in REDUCE_OPERATIONS
 )
 
 
