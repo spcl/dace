@@ -102,6 +102,8 @@ def lane_strided_hint(state: SDFGState, entry: nodes.MapEntry, spread: str = LAN
 IDEMPOTENT_REDUCTIONS = (
     dtypes.ReductionType.Min,
     dtypes.ReductionType.Max,
+    dtypes.ReductionType.Min_Or_NaN,
+    dtypes.ReductionType.Max_Or_NaN,
     dtypes.ReductionType.Logical_And,
     dtypes.ReductionType.Logical_Or,
     dtypes.ReductionType.Bitwise_And,

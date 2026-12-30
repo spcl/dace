@@ -64,9 +64,13 @@ def computation_key(state: SDFGState, tasklet: nodes.Tasklet, written: set[str])
         inputs.append((edge.dst_conn, source, str(edge.data.subset), str(edge.data.other_subset)))
     result = state.out_edges(tasklet)[0]
     desc = state.sdfg.arrays[result.dst.data]
+    code = code_of_value(tasklet, result.src_conn)
+    # A call without any input, ``rand()``, computes no value of its inputs: each one is its own
+    if not inputs and "(" in code:
+        return None
     return (
         tasklet.language,
-        code_of_value(tasklet, result.src_conn),
+        code,
         tuple(sorted(inputs)),
         desc.dtype,
         type(desc).__name__,

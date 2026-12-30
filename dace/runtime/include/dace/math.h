@@ -40,12 +40,50 @@ using std::abs;
 // min/max/Min/Max operand kinds: 1 floating-point (half included), 2 signed integer, 3 unsigned integer, 0 any
 // other type (vectors, complex), which is not checked. Operands of one kind mix (float with double upcasts,
 // int with int64 widens); floating-point with integer, or signed with unsigned, is rejected at compile time.
+// The 16-bit floats, ``float16`` and ``bfloat16``, on the host and the device
 template <typename T>
-struct _dace_minmax_kind
-    : std::integral_constant<int, (std::is_floating_point<T>::value || std::is_same<T, dace::float16>::value) ? 1
-                                  : !std::is_integral<T>::value                                               ? 0
-                                  : std::is_signed<T>::value                                                  ? 2
-                                                                                                              : 3> {};
+struct _dace_is_half
+    : std::integral_constant<bool, std::is_same<T, dace::float16>::value || std::is_same<T, dace::bfloat16>::value> {};
+#define DACE_HALF_TYPE(H) std::enable_if_t<_dace_is_half<H>::value, int> = 0
+
+// ``std::common_type`` of a 16-bit float and a built-in has no answer (``true ? h : 1.0`` is ambiguous), so
+// every helper that names its result through it -- ``IfExpr``, the variadic ``min``/``max`` -- dropped out of
+// overload resolution. Answer it the way the operators promote: the half counts as a float. Any other pairing
+// keeps the standard rule (the type of the conditional expression, or no ``type`` when that is ill-formed).
+template <typename A, typename B, typename = void>
+struct _dace_half_ternary_type {};
+template <typename A, typename B>
+struct _dace_half_ternary_type<A, B, std::void_t<decltype(false ? std::declval<A>() : std::declval<B>())>> {
+    using type = std::decay_t<decltype(false ? std::declval<A>() : std::declval<B>())>;
+};
+#define DACE_HALF_COMMON_TYPE(H)                                                                                   \
+    namespace std {                                                                                                \
+        template <typename T>                                                                                      \
+        struct common_type<H, T>                                                                                   \
+            : conditional<is_arithmetic<T>::value, common_type<float, T>, _dace_half_ternary_type<H, T>>::type {}; \
+        template <typename T>                                                                                      \
+        struct common_type<T, H>                                                                                   \
+            : conditional<is_arithmetic<T>::value, common_type<T, float>, _dace_half_ternary_type<T, H>>::type {}; \
+        template <>                                                                                                \
+        struct common_type<H, H> {                                                                                 \
+            using type = H;                                                                                        \
+        };                                                                                                         \
+    }  // namespace std
+DACE_HALF_COMMON_TYPE(dace::float16)
+DACE_HALF_COMMON_TYPE(dace::bfloat16)
+#undef DACE_HALF_COMMON_TYPE
+
+static_assert(std::is_same_v<std::common_type_t<dace::float16, float>, float>);
+static_assert(std::is_same_v<std::common_type_t<dace::float16, double>, double>);
+static_assert(std::is_same_v<std::common_type_t<double, dace::float16>, double>);
+static_assert(std::is_same_v<std::common_type_t<dace::float16, int>, float>);
+static_assert(std::is_same_v<std::common_type_t<dace::float16, dace::float16>, dace::float16>);
+
+template <typename T>
+struct _dace_minmax_kind : std::integral_constant<int, (std::is_floating_point<T>::value || _dace_is_half<T>::value) ? 1
+                                                       : !std::is_integral<T>::value                                 ? 0
+                                                       : std::is_signed<T>::value ? 2
+                                                                                  : 3> {};
 template <typename... Ts>
 struct _dace_minmax_same_kind : std::true_type {};
 template <typename T0, typename T1, typename... Ts>
@@ -59,6 +97,75 @@ struct _dace_minmax_same_kind<T0, T1, Ts...>
 
 // A later argument wins only by comparing strictly better, so a tie (or a NaN operand)
 // keeps the earlier one, matching Python's and std::max/min's behavior.
+template <typename T>
+DACE_CONSTEXPR DACE_HDFI T min(const T &val);
+template <typename T, typename... Ts>
+DACE_CONSTEXPR DACE_HDFI typename std::common_type<T, Ts...>::type min(const T &a, const Ts &...ts);
+template <typename T>
+DACE_CONSTEXPR DACE_HDFI T max(const T &val);
+template <typename T, typename... Ts>
+DACE_CONSTEXPR DACE_HDFI typename std::common_type<T, Ts...>::type max(const T &a, const Ts &...ts);
+
+// The 16-bit floats are not trivially convertible: other types would be implicitly converted to them -- a float
+// or double rounded to 16 bits before the comparison (``min(1e-20, h)`` answering 0). Those compare in the wider
+// type instead and return it.
+template <typename H, DACE_HALF_TYPE(H), typename... Ts>
+DACE_CONSTEXPR DACE_HDFI H min(const H &a, const H &b, const Ts &...c);
+template <typename H, typename T, DACE_HALF_TYPE(H), typename... Ts>
+DACE_CONSTEXPR DACE_HDFI auto min(const H &a, const T &b, const Ts &...c);
+template <typename T, typename H, DACE_HALF_TYPE(H), typename... Ts>
+DACE_CONSTEXPR DACE_HDFI auto min(const T &a, const H &b, const Ts &...c);
+template <typename H, DACE_HALF_TYPE(H), typename... Ts>
+DACE_CONSTEXPR DACE_HDFI H max(const H &a, const H &b, const Ts &...c);
+template <typename H, typename T, DACE_HALF_TYPE(H), typename... Ts>
+DACE_CONSTEXPR DACE_HDFI auto max(const H &a, const T &b, const Ts &...c);
+template <typename T, typename H, DACE_HALF_TYPE(H), typename... Ts>
+DACE_CONSTEXPR DACE_HDFI auto max(const T &a, const H &b, const Ts &...c);
+template <typename H, std::enable_if_t<_dace_is_half<H>::value, int>, typename... Ts>
+DACE_CONSTEXPR DACE_HDFI H min(const H &a, const H &b, const Ts &...c) {
+    return (b < a) ? min(b, c...) : min(a, c...);
+}
+template <typename H, typename T, std::enable_if_t<_dace_is_half<H>::value, int>, typename... Ts>
+DACE_CONSTEXPR DACE_HDFI auto min(const H &a, const T &b, const Ts &...c) {
+    if constexpr (std::is_floating_point<T>::value) {
+        return min(T(a), b, c...);
+    } else {
+        static_assert(_dace_minmax_same_kind<H, T, Ts...>::value, _DACE_MINMAX_MIXED_MSG);
+        return H((H(b) < a) ? min(H(b), c...) : min(a, c...));
+    }
+}
+template <typename T, typename H, std::enable_if_t<_dace_is_half<H>::value, int>, typename... Ts>
+DACE_CONSTEXPR DACE_HDFI auto min(const T &a, const H &b, const Ts &...c) {
+    if constexpr (std::is_floating_point<T>::value) {
+        return min(a, T(b), c...);
+    } else {
+        static_assert(_dace_minmax_same_kind<H, T, Ts...>::value, _DACE_MINMAX_MIXED_MSG);
+        return H((b < H(a)) ? min(b, c...) : min(H(a), c...));
+    }
+}
+template <typename H, std::enable_if_t<_dace_is_half<H>::value, int>, typename... Ts>
+DACE_CONSTEXPR DACE_HDFI H max(const H &a, const H &b, const Ts &...c) {
+    return (a < b) ? max(b, c...) : max(a, c...);
+}
+template <typename H, typename T, std::enable_if_t<_dace_is_half<H>::value, int>, typename... Ts>
+DACE_CONSTEXPR DACE_HDFI auto max(const H &a, const T &b, const Ts &...c) {
+    if constexpr (std::is_floating_point<T>::value) {
+        return max(T(a), b, c...);
+    } else {
+        static_assert(_dace_minmax_same_kind<H, T, Ts...>::value, _DACE_MINMAX_MIXED_MSG);
+        return H((a < H(b)) ? max(H(b), c...) : max(a, c...));
+    }
+}
+template <typename T, typename H, std::enable_if_t<_dace_is_half<H>::value, int>, typename... Ts>
+DACE_CONSTEXPR DACE_HDFI auto max(const T &a, const H &b, const Ts &...c) {
+    if constexpr (std::is_floating_point<T>::value) {
+        return max(a, T(b), c...);
+    } else {
+        static_assert(_dace_minmax_same_kind<H, T, Ts...>::value, _DACE_MINMAX_MIXED_MSG);
+        return H((H(a) < b) ? max(b, c...) : max(H(a), c...));
+    }
+}
+
 template <typename T>
 DACE_CONSTEXPR DACE_HDFI T min(const T &val) {
     return val;
@@ -212,57 +319,7 @@ static DACE_CONSTEXPR DACE_HDFI T ROUND(const T &value) {
     return round(value);
 }
 
-// Workarounds for float16 in CUDA
-// NOTES: * Half precision types are not trivially convertible, so other types
-//          will be implicitly converted to it in min/max -- except a float or double, which
-//          would be rounded to half before the comparison (``min(1e-20, h)`` answering 0). Those
-//          compare in the wider type instead and return it.
 #if defined(__CUDACC__) || defined(__HIPCC__)
-template <typename... Ts>
-DACE_CONSTEXPR DACE_HDFI dace::float16 min(const dace::float16 &a, const dace::float16 &b, const Ts &...c) {
-    return (b < a) ? min(b, c...) : min(a, c...);
-}
-template <typename T, typename... Ts>
-DACE_CONSTEXPR DACE_HDFI auto min(const dace::float16 &a, const T &b, const Ts &...c) {
-    if constexpr (std::is_floating_point<T>::value) {
-        return min(T(a), b, c...);
-    } else {
-        static_assert(_dace_minmax_same_kind<dace::float16, T, Ts...>::value, _DACE_MINMAX_MIXED_MSG);
-        return dace::float16((dace::float16(b) < a) ? min(dace::float16(b), c...) : min(a, c...));
-    }
-}
-template <typename T, typename... Ts>
-DACE_CONSTEXPR DACE_HDFI auto min(const T &a, const dace::float16 &b, const Ts &...c) {
-    if constexpr (std::is_floating_point<T>::value) {
-        return min(a, T(b), c...);
-    } else {
-        static_assert(_dace_minmax_same_kind<dace::float16, T, Ts...>::value, _DACE_MINMAX_MIXED_MSG);
-        return dace::float16((b < dace::float16(a)) ? min(b, c...) : min(dace::float16(a), c...));
-    }
-}
-template <typename... Ts>
-DACE_CONSTEXPR DACE_HDFI dace::float16 max(const dace::float16 &a, const dace::float16 &b, const Ts &...c) {
-    return (a < b) ? max(b, c...) : max(a, c...);
-}
-template <typename T, typename... Ts>
-DACE_CONSTEXPR DACE_HDFI auto max(const dace::float16 &a, const T &b, const Ts &...c) {
-    if constexpr (std::is_floating_point<T>::value) {
-        return max(T(a), b, c...);
-    } else {
-        static_assert(_dace_minmax_same_kind<dace::float16, T, Ts...>::value, _DACE_MINMAX_MIXED_MSG);
-        return dace::float16((a < dace::float16(b)) ? max(dace::float16(b), c...) : max(a, c...));
-    }
-}
-template <typename T, typename... Ts>
-DACE_CONSTEXPR DACE_HDFI auto max(const T &a, const dace::float16 &b, const Ts &...c) {
-    if constexpr (std::is_floating_point<T>::value) {
-        return max(a, T(b), c...);
-    } else {
-        static_assert(_dace_minmax_same_kind<dace::float16, T, Ts...>::value, _DACE_MINMAX_MIXED_MSG);
-        return dace::float16((dace::float16(a) < b) ? max(b, c...) : max(dace::float16(a), c...));
-    }
-}
-
 // Mixed half / built-in arithmetic operators. ``half`` converts to float and is constructible
 // from every arithmetic type, so ``half < 1e-14`` or ``float / half`` matches both the built-in
 // operator and ``operator<op>(__half, __half)`` and nvcc rejects it as ambiguous. These exact
@@ -369,37 +426,14 @@ DACE_HALF_BINARY(copysign)
 #undef DACE_HALF_BINARY
 #undef DACE_HALF_ONLY
 
-// ``std::common_type`` of a half and a built-in has no answer (``true ? h : 1.0`` is ambiguous), so
-// every helper that names its result through it -- ``IfExpr``, the variadic ``min``/``max`` --
-// dropped out of overload resolution. Answer it the way the operators above promote: the half
-// counts as a float. Any other pairing keeps the standard rule (the type of the conditional
-// expression, or no ``type`` when that is ill-formed).
-template <typename A, typename B, typename = void>
-struct _dace_half_ternary_type {};
-template <typename A, typename B>
-struct _dace_half_ternary_type<A, B, std::void_t<decltype(false ? std::declval<A>() : std::declval<B>())>> {
-    using type = std::decay_t<decltype(false ? std::declval<A>() : std::declval<B>())>;
-};
-namespace std {
-    template <typename T>
-    struct common_type<dace::float16, T>
-        : conditional<is_arithmetic<T>::value, common_type<float, T>, _dace_half_ternary_type<dace::float16, T>>::type {
-    };
-    template <typename T>
-    struct common_type<T, dace::float16>
-        : conditional<is_arithmetic<T>::value, common_type<T, float>, _dace_half_ternary_type<T, dace::float16>>::type {
-    };
-    template <>
-    struct common_type<dace::float16, dace::float16> {
-        using type = dace::float16;
-    };
-}  // namespace std
+#endif
 
-static_assert(std::is_same_v<std::common_type_t<dace::float16, float>, float>);
-static_assert(std::is_same_v<std::common_type_t<dace::float16, double>, double>);
-static_assert(std::is_same_v<std::common_type_t<double, dace::float16>, double>);
-static_assert(std::is_same_v<std::common_type_t<dace::float16, int>, float>);
-static_assert(std::is_same_v<std::common_type_t<dace::float16, dace::float16>, dace::float16>);
+#if !defined(__CUDACC__) && !defined(__HIPCC__)
+// As on the device: ``abs`` of a 16-bit float is that float, not the ``float`` it converts to
+template <typename H, DACE_HALF_TYPE(H)>
+DACE_HDFI H abs(const H &a) {
+    return H(std::abs(float(a)));
+}
 #endif
 
 // Integer and floating-point floor division, outside DACE_SYNTHESIS: loop bounds and indices print it
@@ -841,6 +875,14 @@ namespace dace {
                     result *= a;
                 return result;
             }
+        }
+
+        // ``ipow(2, k)`` of a 64-bit ``k`` is a 64-bit product: a narrower integer base takes the exponent's type
+        template <typename T, typename U,
+                  std::enable_if_t<std::is_integral<T>::value && std::is_integral<U>::value && (sizeof(U) > 4) &&
+                                   (sizeof(U) > sizeof(T))> * = nullptr>
+        DACE_CONSTEXPR DACE_HDFI U ipow(const T a, const U b) {
+            return ipow(static_cast<U>(a), static_cast<unsigned int>(b));
         }
 
         // ``a ** b``. An integral exponent multiplies, and takes the reciprocal for a negative ``b``; an integral

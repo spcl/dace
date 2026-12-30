@@ -395,7 +395,7 @@ def convert_logical_updates(loop: LoopRegion) -> int:
                 ]
                 ast.fix_missing_locations(ast.Module(body=renamed, type_ignores=[]))
                 tasklet.code.code = renamed
-            found = AugAssignToWCR.update(tasklet, value_edges(state.in_edges(tasklet)), write)
+            found = AugAssignToWCR.update(sdfg, tasklet, value_edges(state.in_edges(tasklet)), write)
             if found is None or found[0] not in ("or", "and") or found[1].data.data != name:
                 tasklet.code = original_code
                 if temp_edge is not None:
@@ -1930,7 +1930,9 @@ def accumulation_step(sdfg: SDFG, st: SDFGState, tasklet: nodes.Tasklet) -> Chai
         return None
     # ``acc OP inc`` on the connectors themselves: the fold rewires the raw input, so ``acc + 3.0 * v`` would lose
     # its ``3.0 *``.
-    update = AugAssignToWCR.name_increment(tasklet, out_edges[0].src_conn, acc_edge.dst_conn)
+    update = AugAssignToWCR.name_increment(
+        tasklet, out_edges[0].src_conn, acc_edge.dst_conn, sdfg.arrays[acc_name].dtype
+    )
     if update is None or update[0] != FOLDABLE_OPS[op_type] or update[1].id != inc_edge.dst_conn:
         return None
     if sdfg.arrays.get(acc_name) is None:

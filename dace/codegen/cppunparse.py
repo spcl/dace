@@ -71,6 +71,7 @@
 ### END OF astunparse LICENSES
 
 import ast
+import contextvars
 import inspect
 import operator
 import re
@@ -141,6 +142,10 @@ _CTYPE_NAMES = frozenset(typeclass.ctype for typeclass in dtypes.TYPECLASS_TO_ST
 
 #: Class-typed floats (``dace::float16``, ...): a literal operand next to one is cast to its type.
 _IMPLICITLY_CONVERTING_TYPES = frozenset(dtypes.FLOAT_TYPES - {dtypes.float32, dtypes.float64})
+
+
+def _is_int_literal(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int
 
 
 def _is_str_constant(node: ast.AST) -> bool:
@@ -270,6 +275,10 @@ class LocalScheme:
 
     def clear_scope(self, from_indentation):
         raise NotImplementedError("Abstract class")
+
+
+#: Set while a Python tasklet of a GPU kernel prints.
+KERNEL_TASKLET = contextvars.ContextVar("kernel_tasklet", default=False)
 
 
 class CPPLocals(LocalScheme):
@@ -1472,8 +1481,53 @@ class CPPUnparser:
             self.dispatch(ast.Constant(value))
         return True
 
+    def widen_shifted_literal(self, t: ast.BinOp) -> bool:
+        """Print ``1 << s`` with the literal in the type of a 64-bit ``s``, as NumPy computes it. A narrower count is
+        left to the plain operator, as is ``sym2cpp`` text, which carries no types."""
+        if self.c_operators or not isinstance(t.op, ast.LShift):
+            return False
+        if not _is_int_literal(t.left) or _is_int_literal(t.right):
+            return False
+        width = self.count_width(t.right)
+        if width == "":
+            return False
+        literal, count = self.render(t.left), self.render(t.right)
+        if width is not None:
+            literal = self.typecast(dtypes.dtype_to_typeclass(np.dtype(width).type).ctype, literal)
+        elif cpf_lowering.standalone_c():
+            literal = f"((__typeof__(1 + ({count})))({literal}))"
+        else:
+            literal = f"decltype(1 + ({count}))({literal})"
+        self.write(f"({literal} << {count})")
+        return True
+
+    def count_width(self, node: ast.AST) -> str | None:
+        """``"int64"``/``"uint64"`` for a 64-bit integer expression, ``""`` for a narrower one, None where a type is
+        unknown. Reads the declared types, which :meth:`c_type` widens for symbols."""
+        if isinstance(node, ast.Name):
+            name = self.locals.c_types.get(node.id) or self.c_scalar_type(self.c_name_dtype(node.id))
+        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            pointer = self.c_name_dtype(node.value.id)
+            name = self.c_scalar_type(pointer.base_type) if isinstance(pointer, dtypes.pointer) else None
+        elif isinstance(node, (ast.BinOp, ast.UnaryOp, ast.IfExp)):
+            if isinstance(node, ast.BinOp):
+                parts = [node.left] if isinstance(node.op, (ast.LShift, ast.RShift)) else [node.left, node.right]
+            else:
+                parts = [node.operand] if isinstance(node, ast.UnaryOp) else [node.body, node.orelse]
+            widths = [self.count_width(part) for part in parts]
+            if None in widths:
+                return None
+            return "uint64" if "uint64" in widths else "int64" if "int64" in widths else ""
+        else:
+            name = self.c_type(node)
+        if name is None:
+            return None
+        return name if name in ("int64", "uint64") else ""
+
     def _BinOp(self, t):
         if self.write_integer_literals(t) or self._complex_literal_fold(t):
+            return
+        if self.widen_shifted_literal(t):
             return
         if self._is_floored(t.op):
             self._modulo_call(self.floored_functions[type(t.op)], t.left, t.right)
@@ -1888,6 +1942,10 @@ class CPPUnparser:
 
         if isinstance(t.func, ast.Name) and t.func.id in self.modulo_calls:
             self.write(self.modulo_calls[t.func.id])
+        elif KERNEL_TASKLET.get() and isinstance(t.func, ast.Name) and t.func.id in ("min", "max"):
+            # CUDA and HIP declare ``float max(float, float)``, which drops a NaN that the host keeps, and a plain call
+            # picks it over the runtime's template. An empty argument list admits templates only.
+            self.write(f"{t.func.id}<>")
         else:
             self.dispatch(t.func)
         self.write("(")

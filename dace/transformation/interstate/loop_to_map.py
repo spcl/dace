@@ -1162,7 +1162,7 @@ def update_wcr(state: SDFGState, write: gr.MultiConnectorEdge[memlet.Memlet]) ->
     inner = state.memlet_path(write)[0]
     tasklet = inner.src
     if isinstance(tasklet, nodes.Tasklet):
-        found = AugAssignToWCR.update(tasklet, [e for e in state.in_edges(tasklet) if e.dst_conn], inner)
+        found = AugAssignToWCR.update(state.sdfg, tasklet, [e for e in state.in_edges(tasklet) if e.dst_conn], inner)
         if found is not None:
             return wcr_lambda(found[0])
     return "lambda a, b: a + b"

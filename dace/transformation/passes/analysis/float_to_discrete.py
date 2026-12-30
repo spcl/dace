@@ -38,7 +38,12 @@ from dace.transformation import pass_pipeline as ppl
 Key = tuple[int, str]
 
 #: Reductions whose result does not depend on the order of the terms, even in floating point.
-EXACT_REDUCTIONS = (dtypes.ReductionType.Min, dtypes.ReductionType.Max)
+EXACT_REDUCTIONS = (
+    dtypes.ReductionType.Min,
+    dtypes.ReductionType.Max,
+    dtypes.ReductionType.Min_Or_NaN,
+    dtypes.ReductionType.Max_Or_NaN,
+)
 EXACT_SCANS = (ScanOp.MIN, ScanOp.MAX)
 
 
