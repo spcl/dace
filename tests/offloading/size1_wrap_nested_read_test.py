@@ -9,7 +9,11 @@ consolidating the exit's edges asserts on). distribution_search's GPU canon hit 
 from ordered_set import OrderedSet
 
 import dace
-from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
+from dace.transformation.passes.offloading.size1_wrappers import (
+    convex_pieces,
+    remove_all_outer_access_nodes_from_group,
+    wrap_region_in_size1_map,
+)
 
 
 def reader_sdfg() -> dace.SDFG:
@@ -40,14 +44,13 @@ def test_nested_reader_access_node_stays_outside_the_wrap() -> None:
     state.add_edge(xnode, None, nested, "x", dace.Memlet("x[0]"))
     state.add_edge(nested, "z", state.add_write("z"), None, dace.Memlet("z[0]"))
 
-    pass_ = OffloadToAccelerator()
     region = OrderedSet(
         n for n in state.nodes() if n is not nested and not (isinstance(n, dace.nodes.AccessNode) and n.data == "z")
     )
-    pass_._remove_all_outer_access_nodes_from_group(state, region)
+    remove_all_outer_access_nodes_from_group(state, region)
     assert xnode not in region
-    for piece in pass_.convex_pieces(state, region):
-        pass_._wrap_region_in_size1_map(state, piece)
+    for piece in convex_pieces(state, region):
+        wrap_region_in_size1_map(state, piece)
     sdfg.validate()
 
 

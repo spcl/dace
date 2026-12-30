@@ -772,6 +772,8 @@ def copy_back_match(state: SDFGState, sdfg: SDFG, transient: nodes.AccessNode, u
         return None
     if desc.dtype != sdfg.arrays[target.data].dtype:
         return None  # the copy converts
+    if not writes_in_place(sdfg, state, state.entry_node(map_exit), transient, target):
+        return None
     if write.src_conn is None or not write.src_conn.startswith("OUT_"):
         return None
     if target.data == transient.data or isinstance(sdfg.arrays[target.data], data.View) or wcr_writer(copy_edge):
@@ -876,6 +878,18 @@ def reads_in_place(sdfg: SDFG, state: SDFGState, consumer: nodes.Node, storage: 
     if storage in (dtypes.StorageType.Register, dtypes.StorageType.CPU_Pinned):
         return True
     return (storage in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES) == on_device
+
+
+def writes_in_place(
+    sdfg: SDFG, state: SDFGState, producer: nodes.Node, copied: nodes.AccessNode, target: nodes.AccessNode
+) -> bool:
+    """Whether ``producer``, which writes ``copied``, can write ``target`` itself: no copy in a kernel is a transfer."""
+    storage = sdfg.arrays[target.data].storage
+    return (
+        storage == sdfg.arrays[copied.data].storage
+        or is_devicelevel_gpu(sdfg, state, target)
+        or reads_in_place(sdfg, state, producer, storage)
+    )
 
 
 def writes_apart(
@@ -1073,7 +1087,7 @@ def foldable_scalar_write(
     if not isinstance(produce.src, nodes.Tasklet) or state.in_degree(scalar) != 1 or wcr_writer(produce):
         return None
     target = element_copy_target(sdfg, state, scalar)
-    if target is None:
+    if target is None or not writes_in_place(sdfg, state, produce.src, scalar, target.dst):
         return None
     before = reachable_nodes(state, produce.src, forward=False)
     after = reachable_nodes(state, target.dst)

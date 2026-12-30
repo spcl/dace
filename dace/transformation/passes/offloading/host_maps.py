@@ -9,6 +9,7 @@ SDFG of ``nproma``/``nlev`` maps -- Which maps those are is named by the caller;
 
 import itertools
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 
 from ordered_set import OrderedSet
 
@@ -241,6 +242,11 @@ def is_fallback_loop(loop: LoopRegion) -> bool:
     )
 
 
+def holds_fallback_loop(region: ControlFlowRegion) -> bool:
+    """Whether a sequential fallback loop (:func:`is_fallback_loop`) sits at the top level of ``region``."""
+    return any(isinstance(block, LoopRegion) and is_fallback_loop(block) for block in region.nodes())
+
+
 def in_fallback_loop(loop: LoopRegion) -> bool:
     """Whether ``loop`` is, or lies inside, a loop pinned sequential as a specialization's fallback."""
     region = loop
@@ -314,3 +320,18 @@ def maps_pinned_by_host_loops(sdfg: SDFG) -> OrderedSet:
         if not device_loop:
             pinned |= candidates
     return pinned
+
+
+def maps_within(sdfg: SDFG, outer: AbstractSet[nodes.MapEntry]) -> OrderedSet[nodes.MapEntry]:
+    """The maps ``outer`` and every map in their scopes, nested SDFGs included."""
+    found: OrderedSet[nodes.MapEntry] = OrderedSet()
+    for state in (state for nested in sdfg.all_sdfgs_recursive() for state in nested.states()):
+        for entry in [node for node in state.nodes() if node in outer]:
+            for node in state.scope_subgraph(entry, include_exit=False).nodes():
+                if isinstance(node, nodes.MapEntry):
+                    found.add(node)
+                elif isinstance(node, nodes.NestedSDFG):
+                    found |= OrderedSet(
+                        n for n, parent in node.sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)
+                    )
+    return found

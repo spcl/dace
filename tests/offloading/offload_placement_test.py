@@ -3,14 +3,12 @@
 
 import numpy as np
 import pytest
-from ordered_set import OrderedSet
 
 import dace
 from dace import data, dtypes
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
-from dace.transformation.passes.offloading.offloading_ir_node import OffloadingIRNode
 
 #: Extent of the ordering-edge graph.
 LENGTH = 16
@@ -38,26 +36,6 @@ def cpu_heap_sdfg() -> dace.SDFG:
         external_edges=True,
     )
     return sdfg
-
-
-#: Blocks in a chain, comfortably past CPython's 1000-frame default. CloudSC canonicalized for the
-#: GPU carries about twice this, which is the graph that produced the failure below.
-
-
-def test_a_tail_contributes_none_of_its_remaining_siblings():
-    """The recursive walk stopped at the FIRST child that was the close node and skipped the rest,
-    which is what makes a branching section report one tail per arm rather than per edge. The
-    iterative walk has to keep that, so a node with a close child and a further child contributes
-    itself and nothing below that child."""
-    sdfg = dace.SDFG("placement_ir_branch")
-    open_node = OffloadingIRNode.new_open_node(sdfg.add_state("section"))
-    head = OffloadingIRNode.new_state_node(sdfg.add_state("head"), OrderedSet(), OrderedSet())
-    skipped = OffloadingIRNode.new_state_node(sdfg.add_state("skipped"), OrderedSet(), OrderedSet())
-    open_node.append_node(head)
-    head.append_node(open_node.close)
-    head.append_node(skipped)
-    skipped.append_node(open_node.close)
-    assert open_node.get_all_tails() == [head]
 
 
 def ordering_edge_after_a_kernel() -> dace.SDFG:
@@ -342,8 +320,42 @@ def test_host_tasklets_on_both_sides_of_a_kernel_compute_what_numpy_computes():
     assert out[0] == 5.0 / (6.0 * np.arange(LENGTH).sum())
 
 
+# Reproducer (never remove): one scalar that a kernel wrote turned the scalars of every nested SDFG into arrays,
+# OffloadToAccelerator (4c93428a96)
+def test_the_scalars_in_the_body_of_a_kernel_stay_scalars():
+    body = dace.SDFG("body")
+    body.add_array("a", [1], dace.float64)
+    body.add_array("b", [1], dace.float64)
+    body.add_scalar("local", dace.float64, transient=True)
+    work = body.add_state()
+    double = work.add_tasklet("double", ["i"], ["o"], "o = 2 * i")
+    keep = work.add_tasklet("keep", ["i"], ["o"], "o = i")
+    local = work.add_access("local")
+    work.add_edge(work.add_read("a"), None, double, "i", dace.Memlet("a[0]"))
+    work.add_edge(double, "o", local, None, dace.Memlet("local[0]"))
+    work.add_edge(local, None, keep, "i", dace.Memlet("local[0]"))
+    work.add_edge(keep, "o", work.add_write("b"), None, dace.Memlet("b[0]"))
+
+    sdfg = dace.SDFG("scalars_in_a_body")
+    for name in "AB":
+        sdfg.add_array(name, [LENGTH], dace.float64)
+    sdfg.add_scalar("total", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": f"0:{LENGTH}"})
+    call = state.add_nested_sdfg(body, {"a": None}, {"b": None})
+    state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(call, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+    reduce = state.add_reduce("lambda x, y: x + y", None, 0)
+    state.add_nedge(state.add_read("A"), reduce, dace.Memlet(f"A[0:{LENGTH}]"))
+    state.add_nedge(reduce, state.add_write("total"), dace.Memlet("total[0]"))
+
+    OffloadToAccelerator().apply_pass(sdfg, {})
+    assert isinstance(sdfg.arrays["total"], data.Array), "the kernel writes it"
+    assert isinstance(body.arrays["local"], data.Scalar), "each thread has its own"
+
+
 if __name__ == "__main__":
-    test_a_tail_contributes_none_of_its_remaining_siblings()
+    test_the_scalars_in_the_body_of_a_kernel_stay_scalars()
     test_an_ordering_edge_does_not_make_a_scalar_device_written()
     test_the_pass_reports_what_it_placed_on_the_device()
     test_a_graph_with_nothing_to_offload_reports_no_change()

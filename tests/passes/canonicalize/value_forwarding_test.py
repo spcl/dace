@@ -635,6 +635,24 @@ def test_a_stored_element_is_not_read_from_a_source_overwritten_before_the_read(
     assert np.array_equal(c, np.arange(6.0) + 1.0) and np.array_equal(d, np.arange(6.0))
 
 
+# Reproducer (never remove): a host tasklet wrote a device array through a folded scalar, foldable_scalar_write in
+# value_forwarding.py (found with ls3df_scf, 6f3fe5ace1)
+def test_a_host_scalar_copied_into_a_device_array_stays() -> None:
+    sdfg = dace.SDFG("scalar_to_device")
+    sdfg.add_array("A", [8], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("one", {}, {"out": None}, "out = 1.0")
+    scalar = state.add_access("t")
+    state.add_edge(tasklet, "out", scalar, None, dace.Memlet("t[0]"))
+    state.add_nedge(scalar, state.add_access("A"), dace.Memlet("A[3]"))
+    sdfg.validate()
+
+    assert ForwardValues().apply_pass(sdfg, {}) is None
+    assert "t" in sdfg.arrays
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_offset_copy_finds_shifted_source()
     test_copy_map_finds_column_source()
@@ -667,3 +685,4 @@ if __name__ == "__main__":
     test_a_read_beside_a_write_of_the_source_in_one_map_is_not_forwarded()
     test_a_converting_offset_copy_keeps_its_rounding()
     test_a_stored_element_is_not_read_from_a_source_overwritten_before_the_read()
+    test_a_host_scalar_copied_into_a_device_array_stays()
