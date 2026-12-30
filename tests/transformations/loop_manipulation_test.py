@@ -318,6 +318,17 @@ def test_back_peeling_refuses_a_bound_the_body_changes():
         LoopPeeling().apply_to(sdfg=sdfg, loop=loop, verify=False, options={"count": 1, "begin": False})
 
 
+# Reproducer (never remove): a front peel from a symbolic start raised TypeError out of apply (LoopPeeling)
+def test_front_peeling_refuses_a_symbolic_start():
+    sdfg = counting_loop_sdfg("peel_symbolic_start", "i = n", "i > n - 8", "i = i - 3")
+    sdfg.add_symbol("n", dace.int64)
+    loop = next(r for r in sdfg.all_control_flow_regions() if isinstance(r, dace.sdfg.state.LoopRegion))
+
+    assert sdfg.apply_transformations(LoopPeeling, dict(count=1)) == 0
+    with pytest.raises(ValueError, match="not a constant"):
+        LoopPeeling().apply_to(sdfg=sdfg, loop=loop, verify=False, options={"count": 1, "begin": True})
+
+
 if __name__ == "__main__":
     test_peeling_preserves_map_entry_exit_identity()
     test_unroll()
