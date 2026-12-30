@@ -5,7 +5,7 @@ import copy
 import dace.library
 import dace.properties
 import dace.sdfg.nodes
-from dace import SDFG, SDFGState, dtypes, symbolic
+from dace import SDFG, SDFGState, dtypes
 from dace import memlet as mm
 from dace.codegen.common import global_code_id, sym2cpp
 from dace.frontend.common import op_repository as oprepo
@@ -13,9 +13,7 @@ from dace.libraries import hip_dialect
 from dace.libraries.blas import blas_helpers, environments
 from dace.libraries.standard.block_reduce import (
     BLOCK_COLLECTIVE_THREADS,
-    add_block_lane_map,
-    block_redop,
-    block_reduce_code,
+    add_block_fold,
 )
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import free_parameters
@@ -133,7 +131,7 @@ class ExpandDotPureAccumulate(ExpandTransformation):
 class ExpandDotCUDABlock(ExpandTransformation):
     """In-kernel DOT by ONE thread block: a block-strided multiply folded by ``gpucub::BlockReduce``.
 
-    The same collective the in-kernel ``Reduce`` lowers to (:func:`block_reduce_code`), with the product
+    The same collective the in-kernel ``Reduce`` lowers to (:func:`add_block_fold`), with the product
     as the element. Every lane reads the whole run; the lane map only supplies the threads.
     """
 
@@ -152,45 +150,24 @@ class ExpandDotCUDABlock(ExpandTransformation):
         ExpandDotCUDABlock.require_supported(node, parent_state, parent_sdfg)
         (desc_x, stride_x), (desc_y, stride_y), desc_res, sz = node.validate(parent_sdfg, parent_state)
         n = n or node.n or sz
-        ctype = desc_res.dtype.base_type.ctype
-        x_element = f"__x[__bri * ({symbolic.symstr(stride_x)})]"
-        if node.conjugate and desc_x.dtype.is_complex():
-            x_element = f"dace::math::conj({x_element})"
-        code = block_reduce_code(
-            idstr=global_code_id(parent_sdfg, parent_state, node),
-            ctype=ctype,
-            lanes=BLOCK_COLLECTIVE_THREADS,
-            count_expr=symbolic.symstr(n),
-            element_expr=f"{x_element} * __y[__bri * ({symbolic.symstr(stride_y)})]",
-            redop=block_redop(dtypes.ReductionType.Sum, ctype),
-            identity=f"static_cast<{ctype}>(0)",
-            out_expr="__res[0]",
-        )
-
         sdfg = dace.SDFG(node.label + "_block")
         declare_parent_symbols(sdfg, parent_sdfg, [n, stride_x, stride_y], parent_state, node)
         sdfg.add_array("_x", [n], desc_x.dtype, strides=[stride_x], storage=desc_x.storage)
         sdfg.add_array("_y", [n], desc_y.dtype, strides=[stride_y], storage=desc_y.storage)
         sdfg.add_array("_result", [1], desc_res.dtype, storage=desc_res.storage)
-        state = sdfg.add_state(node.label + "_block_state")
-        tasklet = state.add_tasklet(
-            node.label + "_block_dot",
-            {"__x": dace.pointer(desc_x.dtype.base_type), "__y": dace.pointer(desc_y.dtype.base_type)},
-            {"__res": dace.pointer(desc_res.dtype.base_type)},
-            code,
-            language=dace.Language.CPP,
-        )
-        entry, exit_node = add_block_lane_map(state, node.label + "_block_lanes")
-        for conn, name in (("__x", "_x"), ("__y", "_y")):
-            state.add_memlet_path(
-                state.add_read(name),
-                entry,
-                tasklet,
-                dst_conn=conn,
-                memlet=dace.Memlet.from_array(name, sdfg.arrays[name]),
-            )
-        state.add_memlet_path(
-            tasklet, exit_node, state.add_write("_result"), src_conn="__res", memlet=dace.Memlet("_result[0]")
+        x = "conj(__lane_x)" if node.conjugate and desc_x.dtype.is_complex() else "__lane_x"
+        add_block_fold(
+            sdfg.add_state(node.label + "_block_state"),
+            node.label,
+            global_code_id(parent_sdfg, parent_state, node),
+            BLOCK_COLLECTIVE_THREADS,
+            n,
+            lambda index: {"__lane_x": dace.Memlet(f"_x[{index}]"), "__lane_y": dace.Memlet(f"_y[{index}]")},
+            f"{x} * __lane_y",
+            "lambda a, b: a + b",
+            desc_res.dtype.base_type,
+            0,
+            "_result",
         )
         return sdfg
 

@@ -43,12 +43,14 @@ from dace.libraries.blas.nodes.matmul import (
 )
 from dace.libraries.standard.block_reduce import (
     BLOCK_COLLECTIVE_THREADS,
+    add_block_fold,
     add_block_lane_map,
-    block_redop,
-    block_reduce_code,
 )
 from dace.libraries.standard.environments.cuda import CUDA
 from dace.libraries.standard.helper import free_parameters
+from dace.libraries.standard.nodes.sync import Sync
+from dace.libraries.standard.pure_components import counted_loop
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.sdfg.symbol_scopes import declare_parent_symbols
 from dace.symbolic import equal, equal_valued, pystr_to_symbolic, symstr
 from dace.transformation.transformation import ExpandTransformation
@@ -616,7 +618,7 @@ class ExpandGemmCUDABlock(ExpandTransformation):
     CUB has no GEMM, and the device-wide vendor call cannot be issued from inside a kernel. When C has more
     elements than its square tiles have steps along K, the block computes C in square shared-memory tiles, one
     element per lane (:func:`block_tiled_gemm_code`); otherwise (a long K under a small C) each element of C is
-    one ``gpucub::BlockReduce`` over K (:func:`block_reduce_code`). A literal small shape takes neither: it gets code
+    one ``gpucub::BlockReduce`` over K (:func:`add_block_fold`). A literal small shape takes neither: it gets code
     specialized to that shape, register blocked (:func:`block_small_gemm_code`). A broadcast C or a runtime
     coefficient is refused.
     """
@@ -672,25 +674,6 @@ class ExpandGemmCUDABlock(ExpandTransformation):
         if not equal_valued(0, node.beta):
             scale = "" if equal_valued(1, node.beta) else f"{coefficient(node.beta)} * "
             result = f"{result} + {scale}__c[{c_at}]"
-        fold = block_reduce_code(
-            idstr=global_code_id(parent_sdfg, parent_state, node),
-            ctype=ctype,
-            lanes=BLOCK_COLLECTIVE_THREADS,
-            count_expr=symstr(K),
-            element_expr=f"__a[{a_at}] * __b[{b_at}]",
-            redop=block_redop(dtypes.ReductionType.Sum, ctype),
-            identity=f"static_cast<{ctype}>(0)",
-            out_expr="__gacc",
-        )
-        per_element = (
-            f"{ctype} __gacc;\n"
-            f"for (long __gi = 0; __gi < (long)({symstr(M)}); ++__gi) {{\n"
-            f"    for (long __gj = 0; __gj < (long)({symstr(N)}); ++__gj) {{\n"
-            f"{fold}\n"
-            f"        if (threadIdx.x == 0) __c[{c_at}] = {result};\n"
-            f"    }}\n"
-            f"}}"
-        )
         tiled = block_tiled_gemm_code(
             (desc_a.dtype.base_type.ctype, desc_b.dtype.base_type.ctype, ctype),
             (symstr(M), symstr(N), symstr(K)),
@@ -698,24 +681,7 @@ class ExpandGemmCUDABlock(ExpandTransformation):
             result,
             BLOCK_COLLECTIVE_THREADS,
         )
-        tile = math.isqrt(BLOCK_COLLECTIVE_THREADS)
-        steps = " * ".join(f"(((long)({symstr(d)}) + {tile - 1}) / {tile})" for d in (M, N, K))
-        code = (
-            f"if ({steps} <= (long)({symstr(M)}) * (long)({symstr(N)})) {{\n{tiled}\n}} else {{\n{per_element}\n}}\n"
-            f"__syncthreads();"
-        )
         small = small_gemm_shape((M, N, K))
-        if small is not None:
-            code = (
-                block_small_gemm_code(
-                    (desc_a.dtype.base_type.ctype, desc_b.dtype.base_type.ctype, ctype),
-                    small,
-                    (a_at, b_at, c_at),
-                    result,
-                    BLOCK_COLLECTIVE_THREADS,
-                )
-                + "\n__syncthreads();"
-            )
 
         sdfg = dace.SDFG(node.label + "_block")
         declare_parent_symbols(
@@ -742,30 +708,85 @@ class ExpandGemmCUDABlock(ExpandTransformation):
         sdfg.add_array("_a", shape_a, desc_a.dtype, strides=strides_a, storage=desc_a.storage)
         sdfg.add_array("_b", shape_b, desc_b.dtype, strides=strides_b, storage=desc_b.storage)
         sdfg.add_array("_c", shape_c, desc_c.dtype, strides=strides_c, storage=desc_c.storage)
-        state = sdfg.add_state(node.label + "_block_state")
-        tasklet = state.add_tasklet(
-            node.label + "_block_gemm",
-            {"__a": dace.pointer(desc_a.dtype.base_type), "__b": dace.pointer(desc_b.dtype.base_type)},
-            {"__c": dace.pointer(desc_c.dtype.base_type)},
-            code,
-            language=dace.Language.CPP,
-        )
-        entry, exit_node = add_block_lane_map(state, node.label + "_block_lanes")
-        for conn, name in (("__a", "_a"), ("__b", "_b")):
-            state.add_memlet_path(
-                state.add_read(name),
-                entry,
-                tasklet,
-                dst_conn=conn,
-                memlet=dace.Memlet.from_array(name, sdfg.arrays[name]),
+
+        def add_whole_product(state: SDFGState, code: str) -> None:
+            tasklet = state.add_tasklet(
+                node.label + "_block_gemm",
+                {"__a": dace.pointer(desc_a.dtype.base_type), "__b": dace.pointer(desc_b.dtype.base_type)},
+                {"__c": dace.pointer(desc_c.dtype.base_type)},
+                code,
+                language=dace.Language.CPP,
             )
-        state.add_memlet_path(
-            tasklet,
-            exit_node,
-            state.add_write("_c"),
-            src_conn="__c",
-            memlet=dace.Memlet.from_array("_c", sdfg.arrays["_c"]),
+            entry, exit_node = add_block_lane_map(state, node.label + "_block_lanes")
+            for conn, name in (("__a", "_a"), ("__b", "_b")):
+                whole = dace.Memlet.from_array(name, sdfg.arrays[name])
+                state.add_memlet_path(state.add_read(name), entry, tasklet, dst_conn=conn, memlet=whole)
+            whole = dace.Memlet.from_array("_c", sdfg.arrays["_c"])
+            state.add_memlet_path(tasklet, exit_node, state.add_write("_c"), src_conn="__c", memlet=whole)
+
+        if small is not None:
+            code = block_small_gemm_code(
+                (desc_a.dtype.base_type.ctype, desc_b.dtype.base_type.ctype, ctype),
+                small,
+                (a_at, b_at, c_at),
+                result,
+                BLOCK_COLLECTIVE_THREADS,
+            )
+            add_whole_product(sdfg.add_state(node.label + "_block_state"), code + "\n__syncthreads();")
+            return sdfg
+
+        # Tiles where they take fewer steps than C has elements
+        tile = math.isqrt(BLOCK_COLLECTIVE_THREADS)
+        steps = " * ".join(f"((({symstr(d)}) + {tile - 1}) // {tile})" for d in (M, N, K))
+        choice = ConditionalBlock("tiles_or_elements")
+        sdfg.add_node(choice, is_start_block=True)
+        tiles, elements = ControlFlowRegion("tiles", sdfg=sdfg), ControlFlowRegion("elements", sdfg=sdfg)
+        choice.add_branch(f"{steps} <= ({symstr(M)}) * ({symstr(N)})", tiles)
+        choice.add_branch(None, elements)
+        add_whole_product(tiles.add_state(node.label + "_block_state", is_start_block=True), tiled)
+
+        # Otherwise one fold over K per element of C, the elements one after the other
+        row, col = free_parameters(["__gi", "__gj"], [*sdfg.arrays.values(), node])
+        rows = counted_loop("rows", row, "0", symstr(M))
+        elements.add_node(rows, is_start_block=True)
+        cols = counted_loop("cols", col, "0", symstr(N))
+        rows.add_node(cols, is_start_block=True)
+        state = cols.add_state("element", is_start_block=True)
+
+        def factors(k: str) -> dict[str, dace.Memlet]:
+            at_a = f"{k}, {row}" if node.transA else f"{row}, {k}"
+            at_b = f"{col}, {k}" if node.transB else f"{k}, {col}"
+            return {"__lane_a": dace.Memlet(f"_a[{at_a}]"), "__lane_b": dace.Memlet(f"_b[{at_b}]")}
+
+        entry, leave, total = add_block_fold(
+            state,
+            node.label,
+            global_code_id(parent_sdfg, parent_state, node),
+            BLOCK_COLLECTIVE_THREADS,
+            K,
+            factors,
+            "__lane_a * __lane_b",
+            "lambda a, b: a + b",
+            desc_c.dtype.base_type,
+            0,
         )
+        value = "__sum" if equal_valued(1, node.alpha) else f"{_cast_to_dtype_str(node.alpha, desc_c.dtype)} * __sum"
+        reads = {"__sum"}
+        if not equal_valued(0, node.beta):
+            reads.add("__old")
+            scale = "" if equal_valued(1, node.beta) else f"{_cast_to_dtype_str(node.beta, desc_c.dtype)} * "
+            value = f"{value} + {scale}__old"
+        store = state.add_tasklet("store", reads, {"__new"}, f"if {entry.map.params[0]} == 0:\n    __new = {value}")
+        state.add_edge(total, None, store, "__sum", dace.Memlet(f"{total.data}[0]"))
+        at_c = f"_c[{row}, {col}]"
+        if "__old" in reads:
+            state.add_memlet_path(state.add_read("_c"), entry, store, dst_conn="__old", memlet=dace.Memlet(at_c))
+        # Lane zero alone stores
+        stored = dace.Memlet(at_c, dynamic=True)
+        state.add_memlet_path(store, leave, state.add_write("_c"), src_conn="__new", memlet=stored)
+
+        # Every lane sees all of C
+        sdfg.add_state_after(choice, "product_done").add_node(Sync("product_done"))
         return sdfg
 
 

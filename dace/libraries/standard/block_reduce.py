@@ -6,12 +6,11 @@
 elements and ``B`` threads with no relation between them -- ``cross_entropy_loss`` reduces 46,341
 classes with a 256-wide block -- and CUB has no single primitive for that. The documented
 composition is a block-strided loop into a register accumulator, then one ``BlockReduce`` over the
-``B`` partials, which is what this module emits.
+``B`` partials, which is what :func:`add_block_fold` builds: the loop as a map with a Python tasklet, the
+collective as a C++ tasklet that calls CUB.
 
-One emitter rather than one per node: ``Reduce`` and ``Dot`` differ only in the expression that
-produces an element (``_in[i*s]`` against ``_x[i*sx] * _y[i*sy]``). Duplicating the surrounding
-loop, the shared-memory declaration and the broadcast is how two copies drift apart on the barrier
-placement, which is the part that goes silently wrong rather than loudly broken.
+One builder rather than one per node: ``Reduce`` and ``Dot`` differ only in the expression that
+produces an element (``_in[i]`` against ``_x[i] * _y[i]``).
 """
 
 import copy
@@ -21,6 +20,7 @@ import sympy
 
 from dace import SDFG, data, dtypes, library, nodes, subsets, symbolic
 from dace.codegen.common import sym2cpp
+from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.helper import auto_dispatch, connector_array, free_parameters, implementation_by_schedule
 from dace.libraries.standard.nodes.sync import in_grid_synchronized_kernel
 from dace.memlet import Memlet
@@ -72,47 +72,6 @@ def block_redop(redtype: dtypes.ReductionType, ctype: str, folds: dict[dtypes.Re
     return (
         f"[] (const {ctype} &__fold_l, const {ctype} &__fold_r) {{ return {fold.format(a='__fold_l', b='__fold_r')}; }}"
     )
-
-
-def block_reduce_code(
-    idstr: str,
-    ctype: str,
-    lanes: int,
-    count_expr: str,
-    element_expr: str,
-    redop: str,
-    identity: str,
-    out_expr: str,
-    initial: str | None = None,
-) -> str:
-    """C++ for ``out_expr = reduce(element_expr(i) for i in range(count_expr))``, by one thread block.
-
-    :param idstr: Unique suffix for the emitted type and shared-storage names. Two collectives in
-                  one kernel must not share ``__shared__`` storage.
-    :param ctype: The accumulator's C type.
-    :param lanes: Threads in the block; must match the enclosing thread-block map.
-    :param count_expr: Number of elements, as C++.
-    :param element_expr: The i-th element, as C++ over the loop variable ``__bri``.
-    :param redop: A CUB-compatible binary functor EXPRESSION (:func:`block_redop`).
-    :param identity: The op's neutral value, at ``ctype``. Lanes past the end fold this, so a short final
-                     chunk needs no special case -- and every lane must still reach the collective
-                     below, which carries a barrier.
-    :param out_expr: The C++ lvalue the result is written to.
-    :param initial: An optional user initial value, folded only into lane zero rather than every partial.
-    """
-    lane_initial = identity if initial is None else f"threadIdx.x == 0 ? {initial} : {identity}"
-    # ``redop`` is called UNPARENTHESISED. Wrapping it, as ``(redop)(a, b)``, is read as a C-style
-    # cast of the comma expression ``(a, b)`` to the function type ``redop``, and the fold never
-    # compiles -- which is what kept every ``CUDA (block strided)`` reduce off the device.
-    fold = block_allreduce_code(idstr, ctype, lanes, f"__bracc_{idstr}", redop, out_expr)
-    return f"""{{
-    const long __brn_{idstr} = (long)({count_expr});
-    {ctype} __bracc_{idstr} = {lane_initial};
-    for (long __bri = (long)threadIdx.x; __bri < __brn_{idstr}; __bri += {lanes}) {{
-        __bracc_{idstr} = {redop}(__bracc_{idstr}, ({element_expr}));
-    }}
-{fold}
-}}"""
 
 
 def block_allreduce_code(idstr: str, ctype: str, lanes: int, value_expr: str, redop: str, out_expr: str) -> str:
@@ -183,6 +142,101 @@ def add_block_lane_map(state, label: str, lanes: int = BLOCK_COLLECTIVE_THREADS,
     # What runs on the lanes may name a ``__lane`` of its surroundings: in an array, or in ``used``
     (lane,) = free_parameters(["__lane"], [*state.sdfg.arrays.values(), *used])
     return state.add_map(label, {lane: f"0:{lanes}"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+
+
+def add_block_fold(
+    state: SDFGState,
+    label: str,
+    idstr: str,
+    lanes: int,
+    count: symbolic.SymbolicType,
+    reads: Callable[[str], dict[str, Memlet]],
+    element: str,
+    wcr: str,
+    dtype: dtypes.typeclass,
+    identity: object,
+    output: str | None = None,
+    *,
+    start: object = None,
+    from_output: bool = False,
+    redop: str | None = None,
+) -> tuple[nodes.MapEntry, nodes.MapExit, nodes.AccessNode]:
+    """Add the fold of ``element(i) for i in range(count)`` by one thread block to ``state``: each lane folds every
+    ``lanes``-th element into a register, and ``gpucub::BlockReduce`` folds the lanes. Every lane receives the total.
+
+    :param idstr: Unique suffix of the emitted type and shared-storage names. Two collectives in one kernel must not
+                  share ``__shared__`` storage.
+    :param lanes: Threads in the block.
+    :param reads: The element's connectors and their memlets, given the name of the element's index.
+    :param element: The element as Python over these connectors.
+    :param identity: The neutral value of ``wcr``. A lane past the end holds it, and still reaches the collective,
+                     which carries a barrier.
+    :param output: The one-element array that receives the total. By default, it stays in a register of the lane map.
+    :param start: An initial value of its own, which lane zero alone folds.
+    :param from_output: Whether the initial value is the one ``output`` holds.
+    :param redop: The functor of the collective, by default :func:`block_redop` of ``wcr``.
+    :return: The entry and the exit of the lane map, and the access node of the total.
+    """
+    # Avoid import loop
+    from dace.transformation.passes.gpu_specialization.block_tile_kernels import lane_strided, lane_strided_hint
+
+    sdfg = state.sdfg
+    count = symbolic.pystr_to_symbolic(count)
+    entry, exit_node = add_block_lane_map(state, f"{label}_block_lanes", lanes, used=[count])
+    (lane,) = entry.map.params
+    (index,) = free_parameters(["__element"], [*sdfg.arrays.values(), count])
+    partial, _ = sdfg.add_scalar(
+        "_lane_partial", dtype, dtypes.StorageType.Register, transient=True, find_new_name=True
+    )
+
+    # Lane zero starts from the initial value, the others from the neutral one
+    first = "__lane_start" if from_output else start
+    seed = str(identity) if first is None or first == identity else f"{first} if {lane} == 0 else {identity}"
+    init = state.add_tasklet(
+        "lane_init", {"__lane_start"} if from_output else {}, {"__lane_out"}, f"__lane_out = {seed}"
+    )
+    if from_output:
+        state.add_memlet_path(
+            state.add_read(output), entry, init, dst_conn="__lane_start", memlet=Memlet(f"{output}[0]")
+        )
+    else:
+        state.add_nedge(entry, init, Memlet())
+    seeded = state.add_access(partial)
+    state.add_edge(init, "__lane_out", seeded, None, Memlet(f"{partial}[0]"))
+
+    share = subsets.Range([(symbolic.pystr_to_symbolic(lane), count - 1, lanes)])
+    run, run_exit = state.add_map(f"{label}_lane_share", {index: share}, schedule=dtypes.ScheduleType.Sequential)
+    state.add_nedge(seeded, run, Memlet())
+    memlets = reads(index)
+    # Typed as the partial: a narrower element widens before the fold
+    value = state.add_tasklet("element", dict.fromkeys(memlets), {"__lane_out": dtype}, f"__lane_out = {element}")
+    for conn, memlet in memlets.items():
+        state.add_memlet_path(state.add_read(memlet.data), entry, run, value, dst_conn=conn, memlet=memlet)
+    folded = state.add_access(partial)
+    state.add_memlet_path(value, run_exit, folded, src_conn="__lane_out", memlet=Memlet(f"{partial}[0]", wcr=wcr))
+
+    run.specialization_hint = lane_strided_hint(state, run, lane_strided(lanes))
+
+    ctype = dtype.ctype
+    redop = redop or block_redop(detect_reduction_type(wcr), ctype)
+    # An array takes the total between the two barriers of the collective, through a pointer
+    target, conntype = ("__block_total", dtype) if output is None else ("__block_total[0]", dtypes.pointer(dtype))
+    collective = state.add_tasklet(
+        f"{label}_block_reduce",
+        {"__lane_value"},
+        {"__block_total": conntype},
+        block_allreduce_code(idstr, ctype, lanes, "__lane_value", redop, target),
+        language=dtypes.Language.CPP,
+    )
+    state.add_edge(folded, None, collective, "__lane_value", Memlet(f"{partial}[0]"))
+    if output is not None:
+        total = state.add_write(output)
+        state.add_memlet_path(collective, exit_node, total, src_conn="__block_total", memlet=Memlet(f"{output}[0]"))
+        return entry, exit_node, total
+    name, _ = sdfg.add_scalar("_block_total", dtype, dtypes.StorageType.Register, transient=True, find_new_name=True)
+    total = state.add_access(name)
+    state.add_edge(collective, "__block_total", total, None, Memlet(f"{name}[0]"))
+    return entry, exit_node, total
 
 
 #: The in-kernel lowering key a library node registers when it can run as a BLOCK collective, most
@@ -666,20 +720,24 @@ def add_lane_tasklet(sdfg: SDFG, label: str, code: str, reads: dict[str, str], w
     return tasklet
 
 
+def operand_sdfg(node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG) -> SDFG:
+    """An SDFG with the container each connector of ``node`` sees (:func:`~dace.libraries.standard.helper.connector_array`)."""
+    nsdfg = SDFG(f"{node.label}_block")
+    for edge in state.all_edges(node):
+        conn = edge.dst_conn if edge.dst is node else edge.src_conn
+        if conn is not None:
+            connector_array(nsdfg, conn, edge.data, sdfg)
+    return nsdfg
+
+
 def block_tasklet_sdfg(
     node: nodes.LibraryNode, state: SDFGState, sdfg: SDFG, code: Callable[[dict[str, data.Data]], str]
 ) -> SDFG:
     """:func:`add_lane_tasklet` over each connector ``c`` of ``node``, read or written whole through the pointer
     ``__b<c>``; ``code`` spells its body given the connectors' containers. Every lane writes the same answer."""
-    nsdfg = SDFG(f"{node.label}_block")
+    nsdfg = operand_sdfg(node, state, sdfg)
     ins = [e.dst_conn for e in state.in_edges(node) if e.dst_conn is not None]
     outs = [e.src_conn for e in state.out_edges(node) if e.src_conn is not None]
-    for edge in state.in_edges(node):
-        if edge.dst_conn is not None:
-            connector_array(nsdfg, edge.dst_conn, edge.data, sdfg)
-    for edge in state.out_edges(node):
-        if edge.src_conn is not None:
-            connector_array(nsdfg, edge.src_conn, edge.data, sdfg)
     add_lane_tasklet(nsdfg, node.label, code(nsdfg.arrays), {f"__b{c}": c for c in ins}, {f"__b{c}": c for c in outs})
     return nsdfg
 

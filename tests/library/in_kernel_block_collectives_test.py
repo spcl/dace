@@ -69,6 +69,7 @@ def find_first_kernel():
 
 
 def expanded_tasklet(sdfg: dace.SDFG) -> nodes.Tasklet:
+    """The one tasklet with the library call of the expanded node."""
     sdfg.expand_library_nodes()
     lanes = [
         n
@@ -76,7 +77,11 @@ def expanded_tasklet(sdfg: dace.SDFG) -> nodes.Tasklet:
         if isinstance(n, nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
     ]
     assert [lane.map.range.size()[0] for lane in lanes] == [256], "one lane map of the collective's width"
-    (tasklet,) = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet)]
+    (tasklet,) = [
+        n
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.Tasklet) and n.language == dtypes.Language.CPP
+    ]
     return tasklet
 
 

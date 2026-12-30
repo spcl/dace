@@ -1656,9 +1656,8 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
         from dace.libraries.standard.block_reduce import (
             FOLDS,
             NAN_PROPAGATING_FOLDS,
-            add_block_lane_map,
+            add_block_fold,
             block_redop,
-            block_reduce_code,
             kernel_lanes,
         )
 
@@ -1679,47 +1678,29 @@ class ExpandReduceCUDABlockStrided(pm.ExpandTransformation):
         dtype = out_desc.dtype.base_type
         ctype = dtype.ctype
         identity = dtypes.reduction_identity(dtype, redtype)
-        # Without an identity the fold starts from the output (``folds_onto_output``), which lane 0 alone reads
-        initial = "__brout[0]" if node.folds_onto_output() else f"static_cast<{ctype}>({sym2cpp(node.identity)})"
         lanes = kernel_lanes(node, state)
         nan_propagating = nan_propagating_type(node.wcr) is not None
         redop = block_redop(redtype, ctype, NAN_PROPAGATING_FOLDS if nan_propagating else FOLDS)
 
-        idstr = global_code_id(sdfg, state, node)
-        code = block_reduce_code(
-            idstr=idstr,
-            ctype=ctype,
-            lanes=lanes,
-            count_expr=symstr(count),
-            element_expr=f"__brin[__bri * ({symstr(stride)})]",
-            redop=redop,
-            identity=f"static_cast<{ctype}>({sym2cpp(identity)})",
-            out_expr="__brout[0]",
-            initial=initial,
-        )
-
         nsdfg = dace.SDFG(node.label + "_block")
         nsdfg.add_array("_in", [count], in_desc.dtype, strides=[stride], storage=in_desc.storage)
         nsdfg.add_array("_out", [1], out_desc.dtype, storage=out_desc.storage)
-        nstate = nsdfg.add_state(node.label + "_block_state")
-        tasklet = nstate.add_tasklet(
-            node.label + "_block_reduce",
-            inputs={"__brin": dace.pointer(in_desc.dtype.base_type)},
-            outputs={"__brout": dace.pointer(out_desc.dtype.base_type)},
-            code=code,
-            language=dace.Language.CPP,
-        )
-        entry, exit_node = add_block_lane_map(nstate, node.label + "_block_lanes", lanes)
-        # EVERY lane sees the WHOLE run: the map supplies threads, it does not partition the data.
-        nstate.add_memlet_path(
-            nstate.add_read("_in"),
-            entry,
-            tasklet,
-            dst_conn="__brin",
-            memlet=dace.Memlet.simple("_in", f"0:{symstr(count)}"),
-        )
-        nstate.add_memlet_path(
-            tasklet, exit_node, nstate.add_write("_out"), src_conn="__brout", memlet=dace.Memlet.simple("_out", "0")
+        add_block_fold(
+            nsdfg.add_state(node.label + "_block_state"),
+            node.label,
+            global_code_id(sdfg, state, node),
+            lanes,
+            count,
+            lambda index: {"__lane_in": dace.Memlet(f"_in[{index}]")},
+            "__lane_in",
+            node.wcr,
+            dtype,
+            identity,
+            "_out",
+            start=node.identity,
+            # Without an identity the fold starts from the output, which lane 0 alone folds
+            from_output=node.folds_onto_output(),
+            redop=redop,
         )
         return nsdfg
 
