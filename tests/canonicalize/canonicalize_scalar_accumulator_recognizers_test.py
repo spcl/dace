@@ -195,6 +195,32 @@ def test_a_scalar_counter_over_an_array_the_loop_fills_sums_the_new_values():
     assert cnt[0] == steps.sum()
 
 
+@dace.program
+def counter_gated_by_a_running_sum(w: dace.int64[N], start: dace.int64[N], cnt: dace.int64[1]):
+    seen = 0
+    n = 0
+    for i in range(N):
+        seen = seen + w[i]
+        if seen > 40:
+            start[i] = n
+            n = n + w[i]
+    cnt[0] = n
+
+
+# Reproducer (never remove): the increments loop and the loop both added into the sum that gates the counter
+# (review of LiftScans)
+def test_a_counter_gated_by_a_running_sum_adds_each_term_once():
+    sdfg = counter_gated_by_a_running_sum.to_sdfg(simplify=False)
+    canonicalize(sdfg, validate=True)
+    w = np.random.default_rng(4).integers(0, 5, 37)
+    start, cnt = np.zeros(37, np.int64), np.zeros(1, np.int64)
+    sdfg(w=w, start=start, cnt=cnt, N=37)
+    taken = np.cumsum(w) > 40
+    steps = np.where(taken, w, 0)
+    np.testing.assert_array_equal(start, np.where(taken, np.cumsum(steps) - steps, 0))
+    assert cnt[0] == steps.sum()
+
+
 if __name__ == "__main__":
     test_loop_to_reduce_lifts_a_guarded_scalar_tasklet_accumulator()
     test_lift_scans_lifts_a_guarded_scalar_counter_accumulator()

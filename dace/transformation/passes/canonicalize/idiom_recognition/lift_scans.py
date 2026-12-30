@@ -231,6 +231,34 @@ def writers(state: SDFGState, containers: set[str] | frozenset[str]) -> set[node
     return keep
 
 
+def accumulates(states: list[SDFGState], containers: set[str]) -> bool:
+    """Whether a write in ``states`` of one of ``containers`` reads that container, directly or through others."""
+    reads: dict[str, set[str]] = {}
+    for state in states:
+        for node in state.data_nodes():
+            if node.data not in containers or not is_written(state, node):
+                continue
+            found = reads.setdefault(node.data, set())
+            found.update(node.data for edge in state.in_edges(node) if edge.data.wcr is not None)
+            stack = [edge.src for edge in state.in_edges(node)]
+            while stack:
+                source = stack.pop()
+                if isinstance(source, nodes.AccessNode):
+                    found.add(source.data)
+                stack.extend(edge.src for edge in state.in_edges(source))
+    for name in reads:
+        seen: set[str] = set()
+        stack = list(reads[name])
+        while stack:
+            source = stack.pop()
+            if source == name:
+                return True
+            if source not in seen:
+                seen.add(source)
+                stack.extend(reads.get(source, ()))
+    return False
+
+
 def attached(region: ControlFlowRegion, sdfg: SDFG) -> bool:
     """Whether ``region`` still hangs off ``sdfg``: an earlier lift in the sweep may have detached it."""
     current = region
@@ -3873,7 +3901,8 @@ class LiftScans(ppl.Pass):
             if grown == needed:
                 break
             needed = grown
-        if any(not sdfg.arrays[name].transient for name in needed):
+        # Phase 1 and the loop both run these writers: one that builds on its own earlier value would apply it twice
+        if any(not sdfg.arrays[name].transient for name in needed) or accumulates(list(loop.states()), needed):
             return None
         return frozenset(needed)
 
