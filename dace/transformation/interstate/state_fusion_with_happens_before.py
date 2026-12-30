@@ -995,11 +995,7 @@ class StateFusionExtended(StateFusion):
                                 for k in dict.fromkeys(e.dst for e in second_state.out_edges(i)):
                                     if j not in first_state._nodes or not nx.has_path(second_state._nx, k, node):
                                         continue
-                                    # A copy into an access node runs with its source; a view is only a pointer
-                                    copied = isinstance(k, nodes.AccessNode) and not isinstance(
-                                        sdfg.arrays.get(k.data), dt.View
-                                    )
-                                    target = i if copied or isinstance(k, nodes.LibraryNode) else k
+                                    target = i if isinstance(k, nodes.LibraryNode) else k
                                     if not first_state.edges_between(j, target):
                                         first_state.add_order(j, target)
                             continue

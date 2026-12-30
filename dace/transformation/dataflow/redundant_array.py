@@ -439,11 +439,8 @@ def conversion_survives_fold(state: SDFGState, node: nodes.AccessNode, dtype: dt
     return True
 
 
-def read_ends(graph: SDFGState, copied: nodes.AccessNode, copies: bool) -> list[nodes.Node]:
-    """The nodes at which the reads of ``copied`` are done, also those through views.
-
-    :param copies: Whether a read that is a copy itself counts. It is made when its source is visited.
-    """
+def read_ends(graph: SDFGState, copied: nodes.AccessNode) -> list[nodes.Node]:
+    """The nodes at which the reads of ``copied`` are done, also those through views; for a copy its target."""
     pending, ends = [copied], []
     while pending:
         for edge in data_out_edges(graph, pending.pop()):
@@ -451,7 +448,7 @@ def read_ends(graph: SDFGState, copied: nodes.AccessNode, copies: bool) -> list[
                 ends.append(graph.exit_node(edge.dst) if isinstance(edge.dst, nodes.EntryNode) else edge.dst)
             elif isinstance(edge.dst.desc(graph.sdfg), data.View):
                 pending.append(edge.dst)
-            elif copies:
+            else:
                 ends.append(edge.dst)
     return list(dict.fromkeys(ends))
 
@@ -1340,7 +1337,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
             ]
             if len(accesses) > 0:
                 if graph.in_degree(true_in_array) > 0 or any(graph.in_degree(a) > 0 for a in accesses):
-                    ends = read_ends(graph, out_array, copies=self.leaves_view(sdfg, a_subset))
+                    ends = read_ends(graph, out_array)
                     # We need to ensure that a data race will not happen if we
                     # remove in_array.
                     # First, we simplify the graph
@@ -1499,10 +1496,6 @@ class RedundantSecondArray(pm.SingleStateTransformation):
 
         return True
 
-    def leaves_view(self, sdfg: SDFG, a_subset: subsets.Range | None) -> bool:
-        """Whether ``apply`` turns ``out_array`` into a view, because the copied subset has another shape."""
-        return bool(a_subset) and not _subset_has_shape(a_subset, self.out_array.desc(sdfg).shape)
-
     def order_readers(self, graph: SDFGState, sdfg: SDFG) -> None:
         """Order the readers of ``out_array`` before each later write that may overlap what they read."""
         in_array, out_array = self.in_array, self.out_array
@@ -1519,7 +1512,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         if not writes:
             return
         facts = SymbolResolver().facts_at(graph, out_array)
-        ends = read_ends(graph, out_array, copies=self.leaves_view(sdfg, a_subset))
+        ends = read_ends(graph, out_array)
         for write in writes:
             written = [e.data.get_dst_subset(e, graph) for e in graph.in_edges(write) if not e.data.is_empty()]
             if all(
