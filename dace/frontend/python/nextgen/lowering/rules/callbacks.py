@@ -694,14 +694,11 @@ def _add_result(
 
 def _is_check_of_call(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode, state: LoweringState) -> bool:
     """Whether one of two callbacks only checks the values of attributes before or after the call in the other one."""
-
-    def function_of(statement: ast.stmt) -> Any:
-        call = statement.value if isinstance(statement, ast.Expr) else None
-        is_name = isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-        return state.context.callback_callables.get(call.func.id) if is_name else None
-
-    is_start = rebound_values.is_start_of_check(function_of(previous.code.code[-1]))
-    return is_start or rebound_values.is_end_of_check(function_of(node.code.code[0]))
+    callables = state.context.callback_callables
+    first, last = (
+        rebound_values.called_function(each, callables) for each in (previous.code.code[-1], node.code.code[0])
+    )
+    return rebound_values.is_start_of_check(first) or rebound_values.is_end_of_check(last)
 
 
 def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode, state: LoweringState) -> bool:

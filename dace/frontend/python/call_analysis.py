@@ -34,6 +34,7 @@ from typing import Any
 
 import numpy
 
+from dace import data, dtypes
 from dace.frontend.python import astutils
 
 #: Modules whose functions do not assign attributes or global variables that programs use, unless they call methods of
@@ -894,6 +895,8 @@ class Scope:
             return self._object_of_evaluated_type(values[0]) if len(values) == 1 else UNKNOWN
         if isinstance(hint, ast.Subscript):
             values = self.objects(hint.value)
+            if len(values) == 1 and isinstance(values[0], dtypes.typeclass):  # For example, ``dace.float64[N]``
+                return SOME_ARRAY if _is_number_type(values[0]) else UNKNOWN
             if len(values) != 1 or not _is_readonly_container(values[0]):
                 return UNKNOWN
             arguments = hint.slice.elts if isinstance(hint.slice, ast.Tuple) else [hint.slice]
@@ -903,6 +906,11 @@ class Scope:
     def _object_of_evaluated_type(self, hint: Any) -> _Marker:
         if hint is None or hint is type(None) or hint is Ellipsis:
             return PLAIN
+        # Types of DaCe declare what the function receives, so that its operators run no Python code
+        if isinstance(hint, dtypes.typeclass):
+            return PLAIN if _is_number_type(hint) else UNKNOWN
+        if type(hint) in (data.Scalar, data.Array) and _is_number_type(hint.dtype):
+            return SOME_ARRAY if isinstance(hint, data.Array) else PLAIN
         if isinstance(hint, typing.ForwardRef):
             hint = hint.__forward_arg__
         if isinstance(hint, str):
@@ -2229,6 +2237,11 @@ def _any_type(objects: list[_Marker]) -> _Marker:
     if not objects or UNKNOWN in objects:
         return UNKNOWN
     return SOME_ARRAY if SOME_ARRAY in objects else PLAIN
+
+
+def _is_number_type(dtype: dtypes.typeclass) -> bool:
+    """Whether a DaCe type only has numbers as values, and no Python objects or functions."""
+    return type(dtype) is dtypes.typeclass
 
 
 def _is_instance(value: Any) -> bool:
