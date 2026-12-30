@@ -107,7 +107,7 @@ def drop_listed_iterators(sdfg: "SDFG") -> None:
 
 def take_types_of_parent(sdfg: "SDFG", types: Mapping[str, dtypes.typeclass | None]) -> None:
     """Gives the symbols of an SDFG that is written in the symbols of its parent the types they have there. Continues in
-    nested SDFGs that keep the names.
+    nested SDFGs that keep the names, and widens the symbols that they map to an expression.
 
     :param sdfg: The SDFG. Its node maps every symbol to itself.
     :param types: The types of the names visible in the parent.
@@ -122,7 +122,12 @@ def take_types_of_parent(sdfg: "SDFG", types: Mapping[str, dtypes.typeclass | No
                 kept = {name for name, value in node.symbol_mapping.items() if str(value) == name}
                 state_symbols = state.symbols_defined_at_state(sdfg_symbols=around)
                 visible = state.symbols_defined_at(node, state_symbols=state_symbols)
-                take_types_of_parent(node.sdfg, {name: visible.get(name) for name in kept})
+                taken = {name: visible.get(name) for name in kept}
+                for name, value in node.symbol_mapping.items():
+                    needed = infer_iteration_symbol_type(value, symbols=visible)
+                    if name not in kept and is_narrower(node.sdfg.symbols.get(name), needed):
+                        taken[name] = needed
+                take_types_of_parent(node.sdfg, taken)
 
 
 def widen_mapped_symbols(state: SDFGState, entry: nodes.EntryNode | None = None) -> None:

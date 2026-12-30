@@ -1081,7 +1081,14 @@ class NestedSDFG(CodeNode):
 
         :param outer_types: The types of the names visible at this node.
         """
-        outer_types = {dace.symbolic.NUM_THREADS_SYMBOL: dace.symbolic.NUM_THREADS_TYPE, **outer_types}
+        parent = self.sdfg.parent_sdfg
+        outer_types = {
+            dace.symbolic.NUM_THREADS_SYMBOL: dace.symbolic.NUM_THREADS_TYPE,
+            # A symbol may take its value from a scalar
+            **({} if parent is None else {name: desc.dtype for name, desc in parent.arrays.items()}),
+            **outer_types,
+            **({} if parent is None else _constant_types(parent)),
+        }
         for name, value in self.symbol_mapping.items():
             if name not in self.sdfg.symbols:
                 self.sdfg.add_symbol(name, infer_expr_type(value, outer_types) or dace.symbolic.DEFAULT_SYMBOL_TYPE)

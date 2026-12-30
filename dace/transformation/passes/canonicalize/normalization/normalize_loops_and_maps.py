@@ -11,6 +11,7 @@ from dace import properties, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_scopes import widen_mapped_symbols
 from dace.subsets import Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import loop_analysis
@@ -94,6 +95,8 @@ class NormalizeLoopsAndMaps(ppl.Pass):
                         continue
                     new_mapping[k] = vsym.subs(subsdict)
                 n.symbol_mapping = new_mapping
+        # The trip count reads the start, the end and the step, which may be wider than the old bounds
+        widen_mapped_symbols(state, me)
         return True
 
     def normalize_loop(self, loop: LoopRegion) -> bool:

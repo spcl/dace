@@ -224,7 +224,7 @@ class SymbolRepo:
 
         A renamed name keeps its declaration. If the new name is declared already, it keeps its type and gains the
         predicates as relations. A name replaced by an expression passes its predicates on as relations over the
-        expression.
+        expression, and stays declared only if the expression reads it.
 
         :param names: The new name or expression of each name, as text.
         :param replacements: The same as symbolic expressions.
@@ -249,6 +249,9 @@ class SymbolRepo:
             else:
                 gained = predicates - new.predicates.get(target, NO_PREDICATES)
                 new.relations.update(predicate_relations(gained, replacements[name]))
+                if name in {str(free) for free in replacements[name].free_symbols}:
+                    # ``i`` replaced by ``4 * i`` is another ``i`` of the same type
+                    new.types[name] = self.types[name]
         if check:
             new.facts()
         # ``SDFG.symbols`` is a view of the types

@@ -1845,10 +1845,11 @@ class ProgramVisitor(ExtNodeVisitor):
         return False
 
     def keep_last_iterate(
-        self, loop: LoopRegion, body: ControlFlowBlock, iterator: symbolic.symbol, start: str
+        self, variable: str, loop: LoopRegion, body: ControlFlowBlock, iterator: symbolic.symbol, start: str
     ) -> SDFGState:
         """Gives the iterator its last value in the loop after the loop ends, as in Python.
 
+        :param variable: The name of the iterator in the program. The loop may use another name.
         :param loop: The loop.
         :param body: The first block of its body.
         :param iterator: The iterator.
@@ -1861,16 +1862,16 @@ class ProgramVisitor(ExtNodeVisitor):
         dtype = iterator.declaration.dtype.to_string()
         if start.lstrip("-").isdigit():  # A bare literal would have 64 bits
             start = f"dace.{dtype}({start})"
-        if name not in self.ended_iterators and self.cfg_target is not self.sdfg:
+        if variable not in self.ended_iterators and self.cfg_target is not self.sdfg:
             # The loop may not run, and a later loop over the same name reads the iterator
             self.sdfg.add_state_before(
                 self.sdfg.start_block, f"init_{name}", is_start_block=True, assignments={name: f"dace.{dtype}(0)"}
             )
         before = self.cfg_target.add_state_before(loop, f"before_{loop.label}")
         [entry] = self.cfg_target.out_edges(before)
-        entry.data.assignments = {last: name if name in self.ended_iterators else start}
+        entry.data.assignments = {last: name if variable in self.ended_iterators else start}
         loop.add_state_before(body, f"keep_{name}", is_start_block=True, assignments={last: name})
-        self.ended_iterators[name] = iterator
+        self.ended_iterators[variable] = iterator
         return self.cfg_target.add_state_after(loop, f"after_{loop.label}", assignments={name: last})
 
     def _add_loop_region(
@@ -2939,7 +2940,9 @@ class ProgramVisitor(ExtNodeVisitor):
             shadowed = self.variables.pop(sym_name) if self.variables.get(sym_name) in self.sdfg.arrays else None
             variable = shadowed
             hides_symbol = shadowed is None and sym_name in self.sdfg.symbols
-            if not names_a_symbol(sym_name):
+            if variable is None and sym_name in self.ended_iterators:
+                loop_var = self.ended_iterators[sym_name].name
+            elif not names_a_symbol(sym_name):
                 loop_var = self.sdfg.find_new_symbol(f"{sym_name}_0")
             else:
                 loop_var = self.sdfg.find_new_symbol(sym_name) if shadowed or hides_symbol else sym_name
@@ -3064,7 +3067,7 @@ class ProgramVisitor(ExtNodeVisitor):
             if variable is None:
                 if self.is_read_outside_loops(sym_name):
                     loop_end = self.keep_last_iterate(
-                        loop_region, first_subblock, sym_obj, astutils.unparse(ast_ranges[0][0])
+                        sym_name, loop_region, first_subblock, sym_obj, astutils.unparse(ast_ranges[0][0])
                     )
             else:
                 # Writes the last value back; keeps the old value if the loop never runs
@@ -6205,11 +6208,11 @@ class ProgramVisitor(ExtNodeVisitor):
         if name in self.sdfg.symbols:
             return name
 
-        if name in __builtins__ or name in replacements.operators.MODULO_CALLS:
-            return name
-
         if name in self.ended_iterators:
             return self.ended_iterators[name]
+
+        if name in __builtins__ or name in replacements.operators.MODULO_CALLS:
+            return name
 
         if name not in self.scope_vars:
             raise DaceSyntaxError(self, node, f'Use of undefined variable "{name}"')
