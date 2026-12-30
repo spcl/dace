@@ -107,30 +107,32 @@ class ClosedFormSubstitution(ppl.Pass):
             progressed = False
             # One walk per SDFG and round, and only if a name is not in the symbol table
             free_symbols_of: dict[int, FreeSymbolNames] = {}
-            for node, _parent in list(sdfg.all_nodes_recursive()):
-                if not isinstance(node, LoopRegion):
-                    continue
-                # An early exit makes the trip count data-dependent.
-                if loop_analysis.loop_jumps(node):
-                    continue
-                owner = node.sdfg
-                if id(owner) not in free_symbols_of:
-                    free_symbols_of[id(owner)] = FreeSymbolNames(owner)
-                owner_free_symbols = free_symbols_of[id(owner)]
-                region = node.parent_graph
-                if (
-                    _try_substitute(region, node, owner, owner_free_symbols)
-                    or try_substitute_use_site_iv(region, node, owner, owner_free_symbols)
-                    or merge_split_increments(node, owner, owner_free_symbols)
-                    or merge_ssa_increments(node, owner, owner_free_symbols)
-                    or _try_substitute_iedge_iv(region, node, owner, owner_free_symbols)
-                    or _try_substitute_derived_symbol(region, node, owner, owner_free_symbols)
-                    or _hoist_branch_uniform_iv(node, owner, owner_free_symbols)
-                    or sink_chained_iv_update(node, owner)
-                ):
-                    count += 1
-                    progressed = True
-                    break  # SDFG mutated -> restart the scan on fresh node list
+            # The graph stands from here to the rewrite that ends the scan, so each SDFG's facts are derived once
+            with memoize_facts(sdfg):
+                for node, _parent in list(sdfg.all_nodes_recursive()):
+                    if not isinstance(node, LoopRegion):
+                        continue
+                    # An early exit makes the trip count data-dependent.
+                    if loop_analysis.loop_jumps(node):
+                        continue
+                    owner = node.sdfg
+                    if id(owner) not in free_symbols_of:
+                        free_symbols_of[id(owner)] = FreeSymbolNames(owner)
+                    owner_free_symbols = free_symbols_of[id(owner)]
+                    region = node.parent_graph
+                    if (
+                        _try_substitute(region, node, owner, owner_free_symbols)
+                        or try_substitute_use_site_iv(region, node, owner, owner_free_symbols)
+                        or merge_split_increments(node, owner, owner_free_symbols)
+                        or merge_ssa_increments(node, owner, owner_free_symbols)
+                        or _try_substitute_iedge_iv(region, node, owner, owner_free_symbols)
+                        or _try_substitute_derived_symbol(region, node, owner, owner_free_symbols)
+                        or _hoist_branch_uniform_iv(node, owner, owner_free_symbols)
+                        or sink_chained_iv_update(node, owner)
+                    ):
+                        count += 1
+                        progressed = True
+                        break  # SDFG mutated -> restart the scan on fresh node list
             if not progressed:
                 break
         return count or None
@@ -1133,9 +1135,11 @@ def _try_substitute_derived_symbol(
         # The value after the loop is that of its last iteration, so a later reader needs integer bounds
         if integer_bounds(loop, sdfg) is None and loop_analysis.read_outside(sdfg, loop, {sym}, set()):
             continue
-        e.data.assignments = {}
-        loop.replace_dict({sym: symbolic.symstr(body_expr)})
-        materialize_derived_value(parent, loop, sym, rhs_expr)
+        # The values after the loop are proven with the facts of the graph without the assignment
+        with memoize_facts(sdfg, active=False):
+            e.data.assignments = {}
+            loop.replace_dict({sym: symbolic.symstr(body_expr)})
+            materialize_derived_value(parent, loop, sym, rhs_expr)
         return True
     return False
 
