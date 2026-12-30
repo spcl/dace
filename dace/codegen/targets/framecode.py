@@ -766,7 +766,11 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
                 # The index of a memlet may read a container (``A[i + offset[0]]``), which has no access node either
                 for edge in state.edges():
-                    for used in sorted(edge.data.free_symbols & standin_names):
+                    subsets = [s for s in (edge.data.subset, edge.data.other_subset) if s is not None]
+                    bounds = [bound for subset in subsets for dim in subset.ndrange() for bound in dim]
+                    # Scalars are free symbols, arrays are not
+                    read = edge.data.free_symbols.union(*(symbolic.arrays(bound) for bound in bounds))
+                    for used in sorted(read & standin_names):
                         instances[used].append((state, nodes.AccessNode(used)))
                         code_uses[used].append((state, edge.dst))
 

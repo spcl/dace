@@ -783,15 +783,20 @@ def test_container_read_only_from_tasklet_code():
 
 
 # Reproducer (never remove): ``offset`` was allocated in the state that writes it, so the index did not compile
-def test_container_read_only_from_memlet_index():
+@pytest.mark.parametrize("scalar", (False, True))
+def test_container_read_only_from_memlet_index(scalar):
     """``offset`` is read by the index of a memlet in a later state, with no access node there."""
-    sdfg = dace.SDFG("container_read_only_from_index")
+    sdfg = dace.SDFG(f"container_read_only_from_index_{scalar}")
     sdfg.add_array("A", [8], dace.float64)
     sdfg.add_array("B", [4], dace.float64)
-    sdfg.add_transient("offset", [2], dace.int64)
+    if scalar:
+        sdfg.add_scalar("offset", dace.int64, transient=True)
+    else:
+        sdfg.add_transient("offset", [2], dace.int64)
     write = sdfg.add_state("write", is_start_block=True)
-    write.add_mapped_tasklet("w", dict(k="0:2"), {}, "o = 3", {"o": dace.Memlet("offset[k]")}, external_edges=True)
-    index = dace.symbolic.pystr_to_symbolic("i + offset[0]")
+    tasklet = write.add_tasklet("w", {}, {"o"}, "o = 3")
+    write.add_edge(tasklet, "o", write.add_write("offset"), None, dace.Memlet("offset[0]"))
+    index = dace.symbolic.pystr_to_symbolic("i + offset" if scalar else "i + offset[0]")
     memlet = dace.Memlet(data="A", subset=dace.subsets.Range([(index, index, 1)]))
     sdfg.add_state_after(write, "read").add_mapped_tasklet(
         "r", dict(i="0:4"), {"a": memlet}, "b = a", {"b": dace.Memlet("B[i]")}, external_edges=True
@@ -1474,7 +1479,8 @@ if __name__ == "__main__":
     test_branch_local_transient_is_freed_in_its_branch()
     test_a_transient_first_used_in_a_call_region_is_allocated_after_its_assignments()
     test_container_read_only_from_tasklet_code()
-    test_container_read_only_from_memlet_index()
+    test_container_read_only_from_memlet_index(False)
+    test_container_read_only_from_memlet_index(True)
     test_view_first_read_by_an_interstate_edge()
     test_python_loop_varying_transient()
     test_python_branch_in_loop_transient()
