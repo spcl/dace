@@ -205,6 +205,14 @@ class AccessInference:
         }
 
         def is_nonnegative(value: symbolic.SymbolicType) -> bool | None:
+            for extremum in value.atoms(sympy.Min, sympy.Max) if isinstance(value, sympy.Basic) else ():
+                factor = sympy.expand(value).coeff(extremum)
+                if not factor.is_number or factor == 0:
+                    continue
+                # A minimum is not negative if all of its arguments are not, for a maximum one is enough
+                each = [is_nonnegative(value.subs(extremum, argument)) for argument in extremum.args]
+                is_minimum = isinstance(extremum, sympy.Min) == bool(factor > 0)
+                return (all if is_minimum else any)(each) or None
             sign = self.context.is_nonnegative(value, size)
             if sign is not None or not assumed:
                 return sign
