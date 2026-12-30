@@ -1844,9 +1844,7 @@ def small_dimension_params(state: SDFGState, map_entry: nodes.MapEntry, small: A
             if read[param] in (begin - read[param]).free_symbols:
                 continue
             size = symbolic.sympy.sympify(as_expr(size))
-            if (size.is_number and size < SMALL_CONSTANT_EXTENT) or symbolic.scale_of(
-                size, small
-            ) is symbolic.Scale.SMALL:
+            if (size.is_number and size < SMALL_CONSTANT_EXTENT) or symbolic.is_small_sum(size, small):
                 found.setdefault(param, set()).update(str(free) for free in size.free_symbols)
     return found
 

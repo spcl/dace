@@ -6808,9 +6808,7 @@ class ProgramVisitor(ExtNodeVisitor):
         leaves = frozenset(leaf for _, names, _ in self.scalar_arithmetic.values() for leaf in names)
         if leaves <= facts.integers:
             return facts
-        return symbolic.Facts(
-            facts.relations, facts.integers | leaves, facts.small, facts.parameters, facts.assumed, check=False
-        )
+        return symbolic.Facts(facts.relations, facts.integers | leaves, check=False)
 
     def forget_scalar_arithmetic(self, scalar: str) -> None:
         """A write to ``scalar`` ends the arithmetic it was assigned and every arithmetic that reads it."""

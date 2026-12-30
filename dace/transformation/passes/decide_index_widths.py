@@ -55,8 +55,7 @@ NARROW_HINT = (
 
 def fits_int32(sdfg: SDFG, name: str) -> str | None:
     """The premises that put every entry of ``name`` in the range of ``int32``, as text, or None without a proof."""
-    # From the relations alone: the order of a small symbol and a large one says nothing about 2**31
-    facts = sdfg.facts().recording(None)
+    facts = sdfg.facts()
     for fact in sdfg.premises(name):
         if not (fact.kind is FactKind.BOUND or fact.is_distinct(DistinctGroup.ALL)) or fact.sentinel is not None:
             continue

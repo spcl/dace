@@ -39,7 +39,7 @@ def meta_parent(name):
     sdfg = dace.SDFG(name)
     sdfg.add_symbol("N", dace.int64, predicates=frozenset({dace.symbolic.Predicate.POSITIVE}))
     sdfg.add_symbol("K", dace.int64)
-    sdfg.set_symbol_scale("K", dace.symbolic.Scale.SMALL)
+    sdfg.add_premise("K", dace.PremiseKind.SMALL)
     sdfg.add_array("b", [N, K], dace.float64)
     state = sdfg.add_state("s", is_start_block=True)
     node = FillLibraryNode("fill_meta")
@@ -122,7 +122,7 @@ def test_parent_shape_symbols_keep_their_types():
     skel, _, _, _, _ = skeleton_strict(node, state)
     assert skel.symbols["N"] == dace.int64
     assert skel.symbols["K"] == dace.int64
-    assert not skel.symbol_repo.small and not skel.symbol_repo.predicates
+    assert not skel.symbol_repo.relations and not skel.symbol_repo.predicates
     assert (dict(sdfg.symbols), set(sdfg.arrays)) == before
     skel.validate()
 

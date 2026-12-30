@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the CPU specialization RecomputeIntermediates (producer -> consumer recompute wherever legal).
 
 Every "declines" case asserts that the UNGATED ``OTFMapFusion`` would have applied, so a shape change that makes the
@@ -10,7 +11,7 @@ import copy
 import numpy as np
 
 import dace
-from dace import data, symbolic
+from dace import data
 from dace.sdfg import nodes
 from dace.transformation.passes.cpu_specialization.recompute_oversized_intermediates import RecomputeIntermediates
 from tests.sdfg.cfg_list_in_place_test import assert_tree_consistent
@@ -173,7 +174,7 @@ def test_small_multiply_read_intermediate_is_recomputed():
 def test_small_symbol_multiply_read_intermediate_is_recomputed():
     """The size facts do not keep an intermediate: a SMALL-sized one is recomputed as well."""
     sdfg = stencil_small_symbol.to_sdfg(simplify=True)
-    sdfg.set_symbol_scale("M", symbolic.Scale.SMALL)
+    sdfg.add_premise("M", dace.PremiseKind.SMALL)
     intermediate = transients(sdfg)
     assert RecomputeIntermediates().apply_pass(sdfg, {}) == 1
     sdfg.validate()

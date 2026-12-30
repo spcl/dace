@@ -96,7 +96,7 @@ def test_an_extent_a_fact_bounds_counts_as_small():
 
 def test_a_small_scale_alone_bounds_no_extent():
     sdfg = products_of_runtime_size.to_sdfg(simplify=True)
-    sdfg.set_symbol_scale("K", symbolic.Scale.SMALL)
+    sdfg.add_premise("K", dace.PremiseKind.SMALL)
     assert SpecializeSmallGemms(dtypes.DeviceType.CPU).apply_pass(sdfg, {}) is None
 
 

@@ -129,7 +129,7 @@ def test_scope_owned_extent_declares_exact_scope_dtype_only():
     assert ctx.sdfg.symbols["i"] == state.symbols_defined_at(node)["i"]
     assert ctx.sdfg.symbols["i"] == dace.int64
     assert not ctx.sdfg.symbol_repo.predicates.get("i", frozenset())
-    assert "i" not in ctx.sdfg.symbol_repo.small
+    assert "i" not in ctx.sdfg.facts().small
     assert "i" not in ctx.sdfg.constants_prop
     assert (dict(sdfg.symbols), set(sdfg.arrays)) == before
     ctx.sdfg.validate()

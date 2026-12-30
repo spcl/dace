@@ -129,7 +129,7 @@ def test_a_kernel_that_accumulates_beside_the_node_keeps_its_per_thread_lowering
 def test_a_node_over_small_operands_keeps_its_per_thread_lowering():
     """A row of ``N`` elements, ``N`` declared ``SMALL``, is one thread's work."""
     sdfg, state = argmax_kernel()
-    sdfg.set_symbol_scale("N", dace.symbolic.Scale.SMALL)
+    sdfg.add_premise("N", dace.PremiseKind.SMALL)
     node = next(n for n in state.nodes() if isinstance(n, ArgReduce))
 
     assert in_kernel_block_implementation(node, state) != "CUDA (block)"

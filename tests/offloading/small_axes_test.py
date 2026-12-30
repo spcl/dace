@@ -10,7 +10,6 @@ structure is all these tests check, so they need no GPU.
 import dace
 from dace import dtypes
 from dace.sdfg import nodes
-from dace.symbolic import Scale
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import GPUTransformMap
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
@@ -21,7 +20,9 @@ SEQ = dtypes.ScheduleType.Sequential
 
 def blocked_sdfg(name: str, small: bool = True) -> dace.SDFG:
     sdfg = dace.SDFG(name)
-    sdfg.add_symbol("nblks", dace.int64, scale=Scale.SMALL if small else Scale.DEFAULT)
+    sdfg.add_symbol("nblks", dace.int64)
+    if small:
+        sdfg.add_premise("nblks", dace.PremiseKind.SMALL)
     sdfg.add_symbol("nproma", dace.int64)
     sdfg.add_symbol("nlev", dace.int64)
     return sdfg
@@ -90,7 +91,8 @@ def test_the_large_axes_keep_their_order_on_the_grid():
 
 def test_two_block_axes_share_one_sequential_map():
     sdfg = blocked_sdfg("two_blocks")
-    sdfg.add_symbol("nbat", dace.int64, scale=Scale.SMALL)
+    sdfg.add_symbol("nbat", dace.int64)
+    sdfg.add_premise("nbat", dace.PremiseKind.SMALL)
     mapped_copy(
         sdfg,
         ["nbat", "nproma", "nblks"],

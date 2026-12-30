@@ -548,10 +548,10 @@ def array_bytes(sdfg: SDFG, names: Collection[str]) -> Any:
 
 
 def fills_team(trips: Any, team: int, facts: symbolic.Facts) -> bool:
-    """Whether ``trips`` is provably at least ``team``, from the relations alone (no scale assumption)."""
+    """Whether ``trips`` is provably at least ``team``."""
     if not symbolic.issymbolic(trips):
         return trips >= team
-    return symbolic.provably_le(sympy.Integer(team), sympy.sympify(trips), facts.recording(None))
+    return symbolic.provably_le(sympy.Integer(team), sympy.sympify(trips), facts)
 
 
 def scatters_unindexed(state: SDFGState, entry: nodes.MapEntry) -> bool:

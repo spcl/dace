@@ -176,7 +176,7 @@ class ConfigPropagation(ppl.Pass):
         assumed = sdfg.symbol_repo
         for name in sorted(str(s) for s in sdfg.free_symbols):
             predicates = assumed.predicates.get(name, frozenset())
-            root.add_symbol(name, sdfg.symbols[name], predicates=predicates, scale=assumed.scale(name))
+            root.add_symbol(name, sdfg.symbols[name], predicates=predicates)
         for relation in assumed.relations:
             if symbolic.relation_names(relation) <= root.symbols.keys():
                 root.add_symbol_relation(relation)

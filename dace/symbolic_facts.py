@@ -5,16 +5,14 @@
 Z3 answers the questions, see ``dace.symbolic_solver``.
 """
 
-import copy
 import dataclasses
 import enum
 import functools
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, NamedTuple, TypeVar, cast
 
 import sympy
-from ordered_set import OrderedSet
 
 from dace import graphlib as nx
 from dace import symbolic
@@ -33,14 +31,6 @@ class Predicate(enum.Enum):
     NONZERO = enum.auto()
 
 
-class Scale(enum.Enum):
-    """How large a symbol's values are. Every ``SMALL`` symbol is much smaller than every ``DEFAULT`` one; a proof that
-    relies on this records the relation, and the compiled program checks it on every call."""
-
-    SMALL = enum.auto()
-    DEFAULT = enum.auto()
-
-
 class RelationKind(enum.Enum):
     LT = enum.auto()
     LE = enum.auto()
@@ -48,8 +38,6 @@ class RelationKind(enum.Enum):
     NE = enum.auto()
     #: ``lhs`` divides ``rhs``: ``rhs`` is ``lhs`` times an integer
     DIVIDES = enum.auto()
-    #: ``lhs << rhs``, which implies ``lhs < rhs``
-    MUCH_LT = enum.auto()
 
 
 class Relation(NamedTuple):
@@ -318,7 +306,6 @@ RELATION_OPERATORS = {
     RelationKind.EQ: "==",
     RelationKind.NE: "!=",
     RelationKind.DIVIDES: "divides",
-    RelationKind.MUCH_LT: "<<",
 }
 
 
@@ -389,41 +376,24 @@ class Facts:
     Relations that contradict each other describe a point that no execution reaches.
     """
 
-    __slots__ = ("relations", "integers", "small", "parameters", "assumed", "connected")
+    __slots__ = ("relations", "integers", "connected", "bounded_small")
 
     relations: tuple[Relation, ...]
     integers: frozenset[str]
-    small: frozenset[str]
-    parameters: frozenset[str]
-    assumed: OrderedSet[Relation] | None
 
-    def __init__(
-        self,
-        relations: Iterable[Relation],
-        integers: AbstractSet[str],
-        small: AbstractSet[str] = frozenset(),
-        parameters: AbstractSet[str] = frozenset(),
-        assumed: OrderedSet[Relation] | None = None,
-        *,
-        check: bool = True,
-    ) -> None:
+    def __init__(self, relations: Iterable[Relation], integers: AbstractSet[str], *, check: bool = True) -> None:
         """Creates facts.
 
         :param relations: The relations.
         :param integers: The names known to be integers.
-        :param small: The names of ``Scale.SMALL``.
-        :param parameters: The names whose values a check at the call of the program can read.
-        :param assumed: Where a proof records an order it takes from the scales. Without it, scales prove nothing.
         :param check: Whether to reject relations that contradict each other.
         :raise InconsistentPremisesError: If ``check`` is set and the relations contradict each other.
         """
         self.relations = tuple(sorted(dict.fromkeys(relations), key=relation_order))
         self.integers = frozenset(integers)
-        self.small = frozenset(small)
-        self.parameters = frozenset(parameters)
-        self.assumed = assumed
         #: Caches ``about``
         self.connected: dict[frozenset[str], Facts] = {}
+        self.bounded_small: frozenset[str] | None = None
         if check and not self.reachable:
             conflict = relation_solver(self).conflict()
             raise InconsistentPremisesError("relations", [relation_text(relation) for relation in conflict])
@@ -443,38 +413,26 @@ class Facts:
         asked = frozenset(names)
         if asked not in self.connected:
             relations, reached = connected_relations(self.relations, asked)
-            self.connected[asked] = Facts(
-                relations,
-                self.integers & reached,
-                self.small & reached,
-                self.parameters & reached,
-                self.assumed,
-                check=False,
-            )
+            self.connected[asked] = Facts(relations, self.integers & reached, check=False)
         return self.connected[asked]
 
     def with_relations(self, relations: Iterable[Relation]) -> "Facts":
         """These facts and more relations."""
-        return Facts(
-            (*self.relations, *relations), self.integers, self.small, self.parameters, self.assumed, check=False
-        )
+        return Facts((*self.relations, *relations), self.integers, check=False)
 
-    def recording(self, assumed: OrderedSet[Relation] | None) -> "Facts":
-        """These facts, recording into ``assumed`` instead."""
-        recording = copy.copy(self)
-        recording.assumed = assumed
-        recording.connected = {}  # Its parts record as well
-        return recording
-
-    def key(self) -> tuple[object, ...]:
-        """What the facts prove. Where they record is no part of it, but whether they do is."""
-        return self.relations, self.integers, self.small, self.parameters, self.assumed is not None
+    @property
+    def small(self) -> frozenset[str]:
+        """The names that a relation bounds by a literal of at most :data:`SMALL_CONSTANT_EXTENT`: an axis of that size
+        is too short to share out."""
+        if self.bounded_small is None:
+            self.bounded_small = frozenset(small_bounds(self.relations))
+        return self.bounded_small
 
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, Facts) and self.key() == other.key()
+        return isinstance(other, Facts) and (self.relations, self.integers) == (other.relations, other.integers)
 
     def __hash__(self) -> int:
-        return hash(self.key())
+        return hash((self.relations, self.integers))
 
     def assumptions(self, name: str) -> dict[str, bool]:
         """The SymPy assumptions the facts prove for ``name``: integrality and the strongest sign."""
@@ -522,17 +480,7 @@ def solver_of(relations: tuple[Relation, ...], integers: frozenset[str]) -> "Rel
 
 @functools.lru_cache(maxsize=1 << 14, typed=True)
 def is_proven(query: Relation, facts: Facts) -> bool:
-    if not facts.reachable:
-        return False
-    if query.kind is RelationKind.MUCH_LT:
-        # A declared ``a << b`` with ``lhs <= a`` and ``b <= rhs``
-        return any(
-            kind is RelationKind.MUCH_LT
-            and relation_solver(facts).proves(Relation(RelationKind.LE, query.lhs, low))
-            and relation_solver(facts).proves(Relation(RelationKind.LE, high, query.rhs))
-            for kind, low, high in facts.relations
-        )
-    return relation_solver(facts).proves(query)
+    return facts.reachable and relation_solver(facts).proves(query)
 
 
 @functools.lru_cache(maxsize=1 << 14, typed=True)
@@ -543,7 +491,7 @@ def is_refuted(query: Relation, facts: Facts) -> bool:
 def constant_truth(query: Relation) -> Truth:
     """Whether a relation whose sides differ by a constant is true or false, or unknown for any other relation. Needs no
     facts and no solver."""
-    if query.kind in (RelationKind.DIVIDES, RelationKind.MUCH_LT):
+    if query.kind is RelationKind.DIVIDES:
         return Truth.UNKNOWN
     difference = sympy.sympify(query.rhs) - sympy.sympify(query.lhs)
     if not difference.is_number:
@@ -564,30 +512,43 @@ def main_expr(expr: sympy.Expr) -> sympy.Expr:
     return expr.expr if isinstance(expr, symbolic.SymExpr) else expr
 
 
-#: Functions whose value is SMALL when every argument is SMALL or a literal
+#: An extent below this has too few iterations to share out
+SMALL_CONSTANT_EXTENT = 64
+
+#: Functions whose value is small if every argument is small or a literal
 SMALL_PRESERVING = (sympy.Min, sympy.Max, sympy.Abs, sympy.floor, sympy.ceiling)
 
 
-def scale_of(expr: sympy.Expr, small: AbstractSet[str]) -> Scale | None:
-    """The scale of ``expr``, the symbols ``small`` names being ``SMALL`` and the others ``DEFAULT``, in the restricted
-    algebra: ``SMALL`` for a sum of literals and literal multiples of ``SMALL`` terms (a ``SMALL`` symbol, or a
-    ``Min``, ``Max``, ``Abs`` or rounding of ``SMALL`` terms and literals), with at least one symbol. ``DEFAULT`` for
-    such a sum plus positive literal multiples of ``DEFAULT`` symbols, at least one. None otherwise: literals only, a
-    product of symbols, a negative multiple of a ``DEFAULT`` symbol, any other function."""
-    expr = sympy.expand(sympy.sympify(main_expr(expr)))
-    if expr.is_number:
+def small_bounds(relations: Iterable[Relation]) -> dict[str, Relation]:
+    """By name, a relation that bounds it by a literal of at most :data:`SMALL_CONSTANT_EXTENT`."""
+    return {
+        relation.lhs.name: relation
+        for relation in relations
+        if relation.kind in (RelationKind.LT, RelationKind.LE)
+        and isinstance(relation.lhs, sympy.Symbol)
+        and (bound := sympy.sympify(relation.rhs)).is_number
+        and bound <= SMALL_CONSTANT_EXTENT
+    }
+
+
+def small_bound_of(value: sympy.Expr | str | int, bounds: Mapping[str, Relation]) -> sympy.Integer | None:
+    """The literal of at most :data:`SMALL_CONSTANT_EXTENT` that bounds ``value``, a sum of literals and positive multiples
+    of names in ``bounds``, or None."""
+    expr = sympy.expand(sympy.sympify(main_expr(symbolic.pystr_to_symbolic(value))))
+    terms = [term.as_coeff_Mul() for term in sympy.Add.make_args(expr) if not term.is_number]
+    if not terms or any(factor <= 0 or str(name) not in bounds for factor, name in terms):
         return None
-    scale = Scale.SMALL
-    for term in sympy.Add.make_args(expr):
-        if term.is_number:
-            continue
-        coefficient, rest = term.as_coeff_Mul()
-        if small_term(rest, small):
-            continue
-        if not (isinstance(rest, sympy.Symbol) and coefficient.is_positive):
-            return None
-        scale = Scale.DEFAULT
-    return scale
+    most = {name: bounds[name.name].rhs - (bounds[name.name].kind is RelationKind.LT) for factor, name in terms}
+    bound = expr.subs(most)
+    return bound if bound.is_Integer and bound <= SMALL_CONSTANT_EXTENT else None
+
+
+def is_small_sum(expr: sympy.Expr, small: AbstractSet[str]) -> bool:
+    """Whether ``expr`` is a sum of literals and literal multiples of small terms, at least one: a name in ``small``, or a
+    ``Min``, ``Max``, ``Abs`` or rounding of small terms and literals. A product of names is not small."""
+    expr = sympy.expand(sympy.sympify(main_expr(expr)))
+    terms = [term.as_coeff_Mul()[1] for term in sympy.Add.make_args(expr) if not term.is_number]
+    return bool(terms) and all(small_term(term, small) for term in terms)
 
 
 def small_term(term: sympy.Expr, small: AbstractSet[str]) -> bool:
@@ -595,20 +556,16 @@ def small_term(term: sympy.Expr, small: AbstractSet[str]) -> bool:
         return term.name in small
     if not isinstance(term, (*SMALL_PRESERVING, symbolic.int_floor, symbolic.int_ceil)):
         return False
-    return all(arg.is_number or scale_of(arg, small) is Scale.SMALL for arg in term.args)
+    return all(arg.is_number or is_small_sum(arg, small) for arg in term.args)
 
 
 def is_small(expr: sympy.Expr, facts: Facts) -> bool:
-    """Whether ``expr`` is ``SMALL`` (:func:`scale_of`); an expression of literals only has no scale."""
-    return scale_of(expr, facts.small) is Scale.SMALL
-
-
-#: A literal extent below this is as small as a ``SMALL`` symbol for a schedule: too few iterations to share out.
-SMALL_CONSTANT_EXTENT = 64
+    """Whether ``expr`` is small (:func:`is_small_sum`) over the names the facts bound; false for a literal."""
+    return is_small_sum(expr, facts.small)
 
 
 def is_small_extent(expr: sympy.Expr, facts: Facts) -> bool:
-    """Whether a scheduled extent is too small to share out: ``SMALL`` (:func:`is_small`), or a literal below
+    """Whether a scheduled extent is too small to share out: :func:`is_small`, or a literal below
     :data:`SMALL_CONSTANT_EXTENT`. For schedules only: the canonical form stays parallel over literals."""
     expr = sympy.sympify(main_expr(expr))
     if expr.is_number:
@@ -616,36 +573,12 @@ def is_small_extent(expr: sympy.Expr, facts: Facts) -> bool:
     return is_small(expr, facts)
 
 
-def much_less(lhs: sympy.Expr, rhs: sympy.Expr, facts: Facts) -> bool:
-    """Whether ``lhs << rhs`` follows from the scales (:func:`scale_of`): ``lhs`` is ``SMALL``, ``rhs`` is ``DEFAULT``,
-    and the facts record into runtime premises that can read both sides."""
-    if facts.assumed is None:
-        return False
-    names = {str(free) for side in (lhs, rhs) for free in sympy.sympify(main_expr(side)).free_symbols}
-    return (
-        names <= facts.parameters
-        and scale_of(lhs, facts.small) is Scale.SMALL
-        and scale_of(rhs, facts.small) is Scale.DEFAULT
-    )
-
-
-def takes_order(query: Relation, facts: Facts) -> bool:
-    """Whether the scales give the order ``query``. Records it, so that the call of the program checks it."""
-    if query.kind not in (RelationKind.LT, RelationKind.LE, RelationKind.MUCH_LT):
-        return False
-    if not much_less(query.lhs, query.rhs, facts):
-        return False
-    facts.assumed.add(Relation(RelationKind.LT, query.lhs, query.rhs))
-    return True
-
-
 def holds(query: Relation, facts: Facts) -> bool:
     """Whether the facts prove the query. Contradicting facts prove nothing about the names they connect to."""
     constant = constant_truth(query)
     if constant is not Truth.UNKNOWN:
         return constant is Truth.TRUE
-    connected = facts.about(relation_names(query))
-    return is_proven(query, connected) or (not is_refuted(query, connected) and takes_order(query, connected))
+    return is_proven(query, facts.about(relation_names(query)))
 
 
 def ask(query: Relation, facts: Facts) -> Truth:
@@ -657,13 +590,7 @@ def ask(query: Relation, facts: Facts) -> Truth:
     connected = facts.about(relation_names(query))
     if is_proven(query, connected):
         return Truth.TRUE
-    if is_refuted(query, connected):
-        return Truth.FALSE
-    if takes_order(query, connected):
-        return Truth.TRUE
-    reverse = Relation(RelationKind.LT, query.rhs, query.lhs)
-    is_order = query.kind in (RelationKind.LT, RelationKind.LE, RelationKind.MUCH_LT)
-    return Truth.FALSE if is_order and takes_order(reverse, connected) else Truth.UNKNOWN
+    return Truth.FALSE if is_refuted(query, connected) else Truth.UNKNOWN
 
 
 def provably_nonnegative(expr: sympy.Expr, facts: Facts) -> bool:
@@ -695,22 +622,15 @@ Result = TypeVar("Result")
 
 
 def cached_proof(function: Callable[[sympy.Expr, Facts], Result]) -> Callable[[sympy.Expr, Facts], Result]:
-    """Caches a function of an expression and the facts connected to it, with the orders its proofs took from the
-    scales. Every caller records them."""
+    """Caches a function of an expression and the facts connected to it."""
 
     @functools.lru_cache(maxsize=1 << 14, typed=True)
-    def cached(expr: sympy.Expr, facts: Facts) -> tuple[Result, tuple[Relation, ...]]:
-        if facts.assumed is None:
-            return function(expr, facts), ()
-        taken: OrderedSet[Relation] = OrderedSet()
-        return function(expr, facts.recording(taken)), tuple(taken)
+    def cached(expr: sympy.Expr, facts: Facts) -> Result:
+        return function(expr, facts)
 
     @functools.wraps(cached)
     def normalized(expr: sympy.Expr, facts: Facts = Facts.none()) -> Result:
-        result, taken = cached(expr, facts.about(str(free) for free in sympy.sympify(expr).free_symbols))
-        if taken:
-            facts.assumed.update(taken)
-        return result
+        return cached(expr, facts.about(str(free) for free in sympy.sympify(expr).free_symbols))
 
     normalized.cache_info, normalized.cache_clear = cached.cache_info, cached.cache_clear
     return normalized

@@ -371,7 +371,7 @@ def in_team(
     for name in mapped:
         if name in inner.symbols:
             predicates = repo.predicates.get(name, frozenset())
-            outer.add_symbol(name, inner.symbols[name], predicates=predicates, scale=repo.scale(name))
+            outer.add_symbol(name, inner.symbols[name], predicates=predicates)
     for relation in repo.relations:
         if symbolic.relation_names(relation) <= set(outer.symbols):
             outer.add_symbol_relation(relation)

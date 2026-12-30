@@ -239,7 +239,7 @@ class Translator:
         lhs, rhs = same_sort(
             [self.expression(sympy.sympify(relation.lhs)), self.expression(sympy.sympify(relation.rhs))]
         )
-        if relation.kind in (RelationKind.LT, RelationKind.MUCH_LT):
+        if relation.kind is RelationKind.LT:
             return lhs < rhs
         if relation.kind is RelationKind.LE:
             return lhs <= rhs

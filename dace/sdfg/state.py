@@ -3438,9 +3438,7 @@ class SymbolResolver:
             relations, integers = self.outer_facts(sdfg)
             integers |= integer_names({**sdfg.symbols, **nd._constant_types(sdfg)})
             own = sdfg.facts()
-            self._facts[sdfg] = symbolic.Facts(
-                (*relations, *own.relations), frozenset(integers), own.small, own.parameters, own.assumed, check=False
-            )
+            self._facts[sdfg] = symbolic.Facts((*relations, *own.relations), frozenset(integers), check=False)
         return self._facts[sdfg]
 
     def facts_in_block(self, block: "ControlFlowBlock") -> symbolic.Facts:
@@ -3456,9 +3454,6 @@ class SymbolResolver:
                 visible = symbolic.Facts(
                     (*visible.relations, *assigned),
                     visible.integers.difference(types) | integer_names(types),
-                    visible.small,
-                    visible.parameters,
-                    visible.assumed,
                     check=False,
                 )
             if isinstance(block, LoopRegion) and block.loop_variable:

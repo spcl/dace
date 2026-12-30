@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Canonicalization maps a loop over a SMALL axis it proves independent; specialization decides it gets no threads.
 
-``nblks`` is declared ``SMALL`` (a handful of blocks, much smaller than ``nproma``). Every path that turns a loop into
+``nblks`` is declared small (a handful of blocks). Every path that turns a loop into
 a map -- the ``ParallelizeLoops`` sweep, a lift a caller has proven independent, the sibling chain and the whole
 canonicalization pipeline -- maps the ``nblks`` loops like the ``nproma`` ones; the CPU specialization then never
 shares out ``nblks`` alone. The wavefront skew still refuses a SMALL front.
@@ -14,7 +14,6 @@ import dace
 from dace import symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion, SymbolResolver
-from dace.symbolic import Scale
 from dace.transformation import helpers as xfh
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
@@ -22,7 +21,7 @@ from dace.transformation.passes.finalize.finalize import finalize_for_target
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, parallelize_loop
 from dace.transformation.passes.parallelization.wavefront.skew import WavefrontSkew
 
-nblks = dace.symbol("nblks", dace.int64, small=True)
+nblks = dace.symbol("nblks", dace.int64)
 nproma = dace.symbol("nproma", dace.int64)
 
 NBLKS, NPROMA = 3, 40
@@ -48,6 +47,13 @@ def small_map_params(sdfg: dace.SDFG) -> list[str]:
     return found
 
 
+def parsed(program: dace.frontend.python.parser.DaceProgram) -> dace.SDFG:
+    """``program`` with few blocks."""
+    sdfg = program.to_sdfg(simplify=True)
+    sdfg.add_premise("nblks", dace.PremiseKind.SMALL)
+    return sdfg
+
+
 @dace.program
 def blocked_axpy(A: dace.float64[nblks, nproma], B: dace.float64[nblks, nproma]):
     for b in range(nblks):
@@ -71,7 +77,7 @@ def run_blocked(sdfg: dace.SDFG, shape: tuple[int, int], reference) -> None:
 
 
 def test_parallelize_loops_maps_the_block_loop():
-    sdfg = blocked_axpy.to_sdfg(simplify=True)
+    sdfg = parsed(blocked_axpy)
     assert ParallelizeLoops().apply_pass(sdfg, {})
     sdfg.validate()
     assert small_map_params(sdfg), "the independent nblks loop is a map"
@@ -81,7 +87,7 @@ def test_parallelize_loops_maps_the_block_loop():
 
 
 def test_parallelize_loops_maps_an_inner_block_loop():
-    sdfg = blocked_columns.to_sdfg(simplify=True)
+    sdfg = parsed(blocked_columns)
     assert ParallelizeLoops().apply_pass(sdfg, {})
     sdfg.validate()
     assert small_map_params(sdfg), "the independent nblks loop is a map"
@@ -91,7 +97,8 @@ def test_parallelize_loops_maps_an_inner_block_loop():
 
 def scaled_loop(extent: str) -> tuple[dace.SDFG, LoopRegion]:
     sdfg = dace.SDFG(f"scaled_loop_{extent}")
-    sdfg.add_symbol("nblks", dace.int64, scale=Scale.SMALL)
+    sdfg.add_symbol("nblks", dace.int64)
+    sdfg.add_premise("nblks", dace.PremiseKind.SMALL)
     sdfg.add_symbol("nproma", dace.int64)
     sdfg.add_array("A", ["nproma"], dace.float64)
     loop = LoopRegion("loop", f"i < {extent}", "i", "i = 0", "i = i + 1")
@@ -136,7 +143,7 @@ def sibling_chain_reference(A: np.ndarray) -> np.ndarray:
 
 def test_a_small_sibling_and_its_large_doall_sibling_both_map():
     """Both siblings are DOALL and become maps."""
-    sdfg = sibling_chain_with_a_block_prefix.to_sdfg(simplify=True)
+    sdfg = parsed(sibling_chain_with_a_block_prefix)
     ParallelizeLoops().apply_pass(sdfg, {})
     sdfg.validate()
     ranges = [str(entry.map.range) for entry, _ in maps(sdfg)]
@@ -164,7 +171,7 @@ def wavefront_within_blocks(aa: dace.float64[nproma, nblks]):
 def test_wavefront_skew_refuses_a_nest_with_a_small_axis():
     """The front of a 2-D wavefront is at most as wide as the shorter axis: over a SMALL axis it is a SMALL map."""
     for program in (wavefront_over_blocks, wavefront_within_blocks):
-        sdfg = program.to_sdfg(simplify=True)
+        sdfg = parsed(program)
         assert WavefrontSkew().apply_pass(sdfg, {}) is None, program.name
         assert maps(sdfg) == []
 
@@ -191,7 +198,7 @@ def test_canonicalize_maps_a_block_axis_it_proves_independent():
         (blocked_columns, (NPROMA, NBLKS), lambda A: A - 3.0 * A[:, :1]),
         (blocked_two_stage, (NBLKS, NPROMA), blocked_two_stage_reference),
     ):
-        sdfg = canonicalize(program.to_sdfg(simplify=True), validate=True)
+        sdfg = canonicalize(parsed(program), validate=True)
         assert small_map_params(sdfg), program.name
         assert any("nproma" in str(entry.map.range) for entry, _ in maps(sdfg)), program.name
         run_blocked(sdfg, shape, reference)
@@ -210,7 +217,7 @@ def test_the_cpu_target_never_shares_out_a_block_axis():
         (blocked_axpy, (NBLKS, NPROMA), lambda A: 2.0 * A + 1.0),
         (blocked_columns, (NPROMA, NBLKS), lambda A: A - 3.0 * A[:, :1]),
     ):
-        sdfg = finalize_for_target(canonicalize(program.to_sdfg(simplify=True)), "cpu")
+        sdfg = finalize_for_target(canonicalize(parsed(program)), "cpu")
         resolver = SymbolResolver()
         for entry, state in maps(sdfg):
             if entry.map.schedule == dace.ScheduleType.CPU_Multicore:
@@ -220,13 +227,15 @@ def test_the_cpu_target_never_shares_out_a_block_axis():
         run_blocked(sdfg, shape, reference)
 
 
-def block_loop_over_data_bounds() -> tuple[dace.SDFG, dace.SDFGState, nodes.MapEntry]:
+def block_loop_over_data_bounds(small: bool = True) -> tuple[dace.SDFG, dace.SDFGState, nodes.MapEntry]:
     """ICON's block loop: ``jb`` over ``start_blk:end_blk + 1`` (symbols the program reads from data), its body a
     nested SDFG, so the map's memlets are dynamic, reading ``A[:, jb - off]`` with the Fortran lower bound ``off``."""
     sdfg = dace.SDFG("block_loop_over_data_bounds")
     for name in ("start_blk", "end_blk", "off", "np_"):
         sdfg.add_symbol(name, dace.int64)
-    sdfg.add_symbol("nb", dace.int64, scale=Scale.SMALL)
+    sdfg.add_symbol("nb", dace.int64)
+    if small:
+        sdfg.add_premise("nb", dace.PremiseKind.SMALL)
     sdfg.add_array("A", ["np_", "nb"], dace.float64)
     sdfg.add_array("B", ["np_", "nb"], dace.float64)
     inner = dace.SDFG("block_body")
@@ -264,8 +273,7 @@ def test_a_block_index_into_a_small_dimension_bounds_its_map():
 
 
 def test_a_block_index_into_a_default_dimension_bounds_nothing():
-    sdfg, state, entry = block_loop_over_data_bounds()
-    sdfg.set_symbol_scale("nb", Scale.DEFAULT)
+    sdfg, state, entry = block_loop_over_data_bounds(small=False)
     assert xfh.small_map_axes(state, entry, SymbolResolver()) == [False]
 
 

@@ -48,7 +48,6 @@ from dace.symbolic_facts import (  # noqa: F401
     PremiseSource,
     Relation,
     RelationKind,
-    Scale,
     Truth,
     as_relation,
     ask,
@@ -58,6 +57,7 @@ from dace.symbolic_facts import (  # noqa: F401
     holds,
     is_small,
     is_small_extent,
+    is_small_sum,
     permutation,
     predicate_relation,
     provably_integer,
@@ -67,7 +67,8 @@ from dace.symbolic_facts import (  # noqa: F401
     provably_positive,
     relation_names,
     relation_text,
-    scale_of,
+    small_bound_of,
+    small_bounds,
     with_integers,
 )
 
@@ -194,22 +195,20 @@ class SymbolDeclaration(NamedTuple):
 
     dtype: dtypes.typeclass
     predicates: frozenset[Predicate]
-    scale: Scale
     #: Whether the dtype was given, not the default
     explicit: bool = False
 
 
 def declared_predicates(name: str, assumptions: Mapping[str, bool]) -> frozenset[Predicate]:
-    """The sign predicates that the keywords of a symbol declare. Accepts the redundant ``integer`` and ``real``, and
-    ``small``, which declares the scale.
+    """The sign predicates that the keywords of a symbol declare. Accepts the redundant ``integer`` and ``real``.
 
     :raise TypeError: If a keyword is no sign predicate, or is not True.
     :raise InconsistentPremisesError: If the predicates contradict each other.
     """
     known = {predicate.name.lower(): predicate for predicate in Predicate}
     for keyword, value in assumptions.items():
-        if value is not True or keyword not in {*known, "integer", "real", "small"}:
-            supported = ", ".join(f"{sign}=True" for sign in [*known, "small"])
+        if value is not True or keyword not in {*known, "integer", "real"}:
+            supported = ", ".join(f"{sign}=True" for sign in known)
             raise TypeError(f'Symbol "{name}" does not support {keyword}={value}. Supported: {supported}')
     predicates = frozenset(known[keyword] for keyword in assumptions if keyword in known)
     if len(predicates) > 1:
@@ -234,8 +233,7 @@ class symbol(sympy.Symbol):
         name, dtype = _symbol_spec(name, dtype)
         # A symbol is its name: declarations travel only to ``SDFG.add_symbol``; facts supply assumptions.
         self = sympy.Symbol.__xnew__(cls, name, real=True)
-        scale = Scale.SMALL if assumptions.get("small") else Scale.DEFAULT
-        self.declaration = SymbolDeclaration(dtype, declared_predicates(name, assumptions), scale, explicit)
+        self.declaration = SymbolDeclaration(dtype, declared_predicates(name, assumptions), explicit)
         self._constraints = []
         return self
 
@@ -416,7 +414,7 @@ class UndefinedSymbol(symbol):
             dtype = DEFAULT_SYMBOL_TYPE
         # Bypass the name validation
         self = sympy.Symbol.__xnew__(cls, "?", **assumptions)
-        self.declaration = SymbolDeclaration(dtype, frozenset(), Scale.DEFAULT, explicit=True)
+        self.declaration = SymbolDeclaration(dtype, frozenset(), explicit=True)
         self._constraints = []
         return self
 

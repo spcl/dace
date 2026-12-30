@@ -22,7 +22,6 @@ from dace.symbolic_facts import (
     Predicate,
     Relation,
     RelationKind,
-    Scale,
     connected_relations,
     predicate_relation,
     provably_negative,
@@ -85,10 +84,10 @@ def relation_from_json(obj: dict[str, str]) -> Relation:
 
 @dataclass(slots=True)
 class SymbolRepo:
-    """The types, sign predicates, relations and scales declared for the symbols of one SDFG.
+    """The types, sign predicates and relations declared for the symbols of one SDFG.
 
-    ``small`` holds the symbols of ``Scale.SMALL``. ``runtime_premises`` holds what a pass relied on without a proof, such
-    as an order taken from the scales. The call of the program checks it, as it does what is declared.
+    ``runtime_premises`` holds what a pass relied on without a proof, such as a tile size that divides the extent. The call
+    of the program checks it, as it does what is declared.
 
     A method that raises changes nothing.
     """
@@ -96,7 +95,6 @@ class SymbolRepo:
     types: dict[str, dtypes.typeclass] = field(default_factory=dict)
     predicates: dict[str, frozenset[Predicate]] = field(default_factory=dict)
     relations: OrderedSet[Relation] = field(default_factory=lambda: OrderedSet[Relation]([]))
-    small: OrderedSet[str] = field(default_factory=lambda: OrderedSet[str]([]))
     runtime_premises: OrderedSet[Relation] = field(default_factory=lambda: OrderedSet[Relation]([]))
 
     def declared_relations(self) -> list[Relation]:
@@ -122,13 +120,7 @@ class SymbolRepo:
         for relation in self.relations:
             if relation.kind is RelationKind.DIVIDES and not relation_names(relation) <= integers:
                 raise TypeError(f"Divisibility relations require integer symbols: {relation_text(relation)}")
-        return Facts(
-            (*self.unsigned_relations(), *self.declared_relations()),
-            integers,
-            frozenset(self.small),
-            frozenset(self.types),
-            self.runtime_premises,
-        )
+        return Facts((*self.unsigned_relations(), *self.declared_relations()), integers)
 
     def connected_to(self, names: Iterable[str]) -> "SymbolRepo":
         """The declarations that ``names`` reach through shared names in relations."""
@@ -168,19 +160,6 @@ class SymbolRepo:
         self.require_declared(name)
         self.declare(name, self.types[name], predicates)
 
-    def scale(self, name: str) -> Scale:
-        """The scale of a declared name."""
-        self.require_declared(name)
-        return Scale.SMALL if name in self.small else Scale.DEFAULT
-
-    def set_scale(self, name: str, scale: Scale) -> None:
-        """Changes the scale of a declared name."""
-        self.require_declared(name)
-        if scale is Scale.SMALL:
-            self.small.add(name)
-        else:
-            self.small.discard(name)
-
     def require_declared(self, name: str) -> None:
         """Raises ``KeyError`` if ``name`` is not declared."""
         if name not in self.types:
@@ -216,7 +195,6 @@ class SymbolRepo:
         """Removes a declared name. Keeps relations that use it."""
         self.require_declared(name)
         self.predicates.pop(name, None)
-        self.small.discard(name)
         del self.types[name]
 
     def replace(self, names: Mapping[str, str], replacements: dict[str, sympy.Basic], check: bool = False) -> None:
@@ -235,15 +213,12 @@ class SymbolRepo:
             {name: dtype for name, dtype in self.types.items() if name not in names},
             {name: predicates for name, predicates in self.predicates.items() if name not in names},
             OrderedSet(relation.replaced(replacements) for relation in self.relations),
-            OrderedSet(name for name in self.small if name not in names),
         )
         for name in (name for name in names if name in self.types):
             predicates = self.predicates.get(name, NO_PREDICATES)
             target = names[name]
             if validate_name(target) and target not in new.types:
                 new.types[target] = self.types[name]
-                if name in self.small:
-                    new.small.add(target)
                 if predicates:
                     new.predicates[target] = predicates
             else:
@@ -260,7 +235,6 @@ class SymbolRepo:
         self.predicates = new.predicates
         # A relation without names says nothing anymore
         self.relations = OrderedSet(relation for relation in new.relations if relation_names(relation))
-        self.small = new.small
         taken = [relation.replaced(replacements) for relation in self.runtime_premises]
         self.runtime_premises.clear()  # The facts record into this set
         self.runtime_premises.update(taken)
@@ -272,8 +246,6 @@ class SymbolRepo:
             result["predicates"] = {name: sorted(p.name for p in ps) for name, ps in sorted(self.predicates.items())}
         if self.relations:
             result["relations"] = [relation_to_json(relation) for relation in self.relations]
-        if self.small:
-            result["small"] = list(self.small)
         if self.runtime_premises:
             result["runtime_premises"] = [relation_to_json(relation) for relation in self.runtime_premises]
         return result
@@ -285,7 +257,6 @@ class SymbolRepo:
             {name: dtypes.json_to_typeclass(dtype, context) for name, dtype in obj["types"].items()},
             {name: frozenset(Predicate[p] for p in signs) for name, signs in obj.get("predicates", {}).items()},
             OrderedSet(relation_from_json(relation) for relation in obj.get("relations", [])),
-            OrderedSet(obj.get("small", [])),
             OrderedSet(relation_from_json(relation) for relation in obj.get("runtime_premises", [])),
         )
 
@@ -314,5 +285,4 @@ def facts_inside(
             and {str(s) for s in step.free_symbols} <= integers
         ):
             relations += bounds
-    bound = types.keys()
-    return Facts(relations, integers, around.small - bound, around.parameters - bound, around.assumed, check=False)
+    return Facts(relations, integers, check=False)

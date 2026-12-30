@@ -1270,22 +1270,19 @@ class SDFG(ControlFlowRegion):
         stype=None,
         find_new_name: bool = False,
         predicates: frozenset[symbolic.Predicate] = frozenset(),
-        scale: symbolic.Scale | None = None,
     ):
-        """Adds a symbol to the SDFG. Adding a symbol again with the same type, predicates and scale does nothing.
+        """Adds a symbol to the SDFG. Adding a symbol again with the same type and predicates does nothing.
 
         :param name: Symbol name, or a symbol object whose declaration is used.
         :param stype: Symbol type. With a symbol object, it must be None or the object's declared type.
         :param find_new_name: Find a new name.
         :param predicates: Sign predicates declared for the symbol. With a symbol object, they must be empty or the
                            object's declared predicates.
-        :param scale: ``Scale.SMALL`` makes the symbol much smaller than every default one; see ``set_symbol_scale``.
-                      None keeps the scale of an existing symbol, and is ``Scale.DEFAULT`` for a new one.
         :return: The declared symbol name.
         :raise FileExistsError: If the name is used by a data descriptor.
-        :raise ValueError: If ``stype``, ``predicates`` or ``scale`` disagree with the declaration of a symbol object.
-        :raise InconsistentPremisesError: If the symbol exists with another type, other predicates or another
-                                          scale, or the predicates contradict the SDFG's facts.
+        :raise ValueError: If ``stype`` or ``predicates`` disagree with the declaration of a symbol object.
+        :raise InconsistentPremisesError: If the symbol exists with another type or other predicates, or the
+                                          predicates contradict the SDFG's facts.
         """
         dtype = stype if stype is None or isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
         if isinstance(name, symbolic.symbol):
@@ -1294,11 +1291,6 @@ class SDFG(ControlFlowRegion):
                 raise ValueError(f'Symbol "{name}" is declared {declared.dtype}, not {dtype}')
             if predicates and predicates != declared.predicates:
                 raise ValueError(f'Symbol "{name}" is declared with {set(declared.predicates)}, not {set(predicates)}')
-            if scale not in (None, declared.scale):
-                raise ValueError(f'Symbol "{name}" is declared {declared.scale}, not added with scale {scale}')
-            # A symbol object not declared SMALL states no scale: one made SMALL by ``set_symbol_scale`` stays so
-            if declared.scale is symbolic.Scale.SMALL:
-                scale = declared.scale
             name, dtype, predicates = name.name, declared.dtype, declared.predicates
         if not isinstance(dtype, dtypes.typeclass):
             raise TypeError(f'Invalid type {stype} for symbol "{name}"')
@@ -1307,14 +1299,7 @@ class SDFG(ControlFlowRegion):
         elif name in self.arrays:
             # Data constants are not checked, as they are linked to the data descriptors.
             raise FileExistsError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
-        existing = name in self.symbols
         self._symbol_repo.add(name, dtype, predicates)
-        if scale is None:
-            return name
-        declared = self._symbol_repo.scale(name)
-        if existing and scale is not declared:
-            raise symbolic.InconsistentPremisesError(name, [f"declared {declared}", f"re-added as {scale}"])
-        self._symbol_repo.set_scale(name, scale)
         return name
 
     def set_symbol_type(self, name: str, dtype: dtypes.typeclass) -> None:
@@ -1323,14 +1308,6 @@ class SDFG(ControlFlowRegion):
         :raise KeyError: If the symbol is not declared.
         """
         self._symbol_repo.set_type(name, dtype)
-
-    def set_symbol_scale(self, name: str, scale: symbolic.Scale) -> None:
-        """Sets the scale of a declared symbol. Proofs may take every ``SMALL`` symbol to be much smaller than every
-        default one (``<<``, which implies ``<``); each order proven so is checked when the program is called.
-
-        :raise KeyError: If the symbol is not declared.
-        """
-        self._symbol_repo.set_scale(name, scale)
 
     def set_symbol_predicates(self, name: str, predicates: frozenset[symbolic.Predicate]) -> None:
         """Replaces the sign predicates assumed for a declared symbol.
@@ -1480,7 +1457,6 @@ class SDFG(ControlFlowRegion):
         own = self._symbol_repo.facts()
         if assigned is None:
             assigned = interstate_bound_names(self)
-        small, parameters = self.scales(own)
         extents = sorted(
             {
                 name
@@ -1492,34 +1468,23 @@ class SDFG(ControlFlowRegion):
         )
         nonnegative = [symbolic.predicate_relation(symbolic.Predicate.NONNEGATIVE, symbolic.symbol(n)) for n in extents]
         lasting = [r for r in (*own.relations, *nonnegative) if not symbolic.relation_names(r) & assigned]
-        return symbolic.Facts(
-            (*lasting, *self._symbol_repo.unsigned_relations()),
-            own.integers,
-            small - assigned,
-            parameters - assigned,
-            own.assumed,
-        )
+        bounds = [bound for name, bound in self.small_bounds().items() if name not in assigned]
+        return symbolic.Facts((*lasting, *bounds, *self._symbol_repo.unsigned_relations()), own.integers)
 
-    def scales(self, own: symbolic.Facts) -> tuple[frozenset[str], frozenset[str]]:
-        """The ``SMALL`` symbols, and those whose value a check at the call can read. A nested SDFG's symbols have the
-        scales of the values they are mapped to, whatever it declares."""
-        node, state = self.parent_nsdfg_node, self.parent
-        if node is None or state is None:
-            return own.small, own.parameters
-        around = self.parent_sdfg
-        while around is not None and not around.symbol_repo.small:
-            around = around.parent_sdfg
-        if around is None:
-            return frozenset(), frozenset()
-        # A scope around the node hides the names it binds
-        outer = state.facts_at(node)
-        scales = {}
+    def small_bounds(self) -> dict[str, symbolic.Relation]:
+        """By symbol, a relation that bounds it by a small literal (``small_bounds``). A nested SDFG has the bounds of the
+        symbols it is mapped to."""
+        own = symbolic.small_bounds(self._symbol_repo.relations)
+        node, around = self.parent_nsdfg_node, self.parent_sdfg
+        if node is None or around is None or not (outer := around.small_bounds()):
+            return own
+        # A scope or an interstate edge may give the name another value at the node
+        hidden = interstate_bound_names(around) | scope_bound_names(around)
+        bounds = {name: relation for name, relation in outer.items() if name not in hidden}
         for name, value in node.symbol_mapping.items():
-            expression = symbolic.provable_expression(value)
-            if expression is not None and {str(free) for free in expression.free_symbols} <= outer.parameters:
-                scales[name] = symbolic.scale_of(expression, outer.small)
-        small = frozenset(name for name, scale in scales.items() if scale is symbolic.Scale.SMALL)
-        return small, frozenset(name for name, scale in scales.items() if scale is not None)
+            if name not in own and (bound := symbolic.small_bound_of(value, bounds)) is not None:
+                own[name] = symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), bound)
+        return own
 
     def graph_bound_names(self) -> tuple[frozenset[str], frozenset[str]]:
         """The names this SDFG's scopes bind (see ``scope_bound_names``) and those its interstate edges assign, for

@@ -264,7 +264,7 @@ def test_a_small_symbolic_inner_map_withholds_the_clause(order_is_small):
 
     sdfg = taps.to_sdfg(simplify=True)
     if order_is_small:
-        sdfg.set_symbol_scale("order", dace.symbolic.Scale.SMALL)
+        sdfg.add_premise("order", dace.PremiseKind.SMALL)
     mark(sdfg)
     inner = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and n.map.params == ["j"]]
     assert inner and all(n.map.omp_simd is not order_is_small for n in inner)

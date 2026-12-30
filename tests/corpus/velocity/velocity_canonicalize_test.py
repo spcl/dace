@@ -121,7 +121,7 @@ def declare_blocks_small(sdfg: dace.SDFG) -> set[str]:
                 if block is not None and block not in (begin - block).free_symbols:
                     small |= {str(free) for free in symbolic.pystr_to_symbolic(str(size)).free_symbols}
     for name in small:
-        sdfg.set_symbol_scale(name, symbolic.Scale.SMALL)
+        sdfg.add_premise(name, dace.PremiseKind.SMALL)
     return small
 
 

@@ -148,16 +148,13 @@ def test_condition_before_assignment_shape_symbol_is_order_independent():
     edge_first.validate()
 
 
-def test_scales_and_runtime_premises_round_trip():
-    sdfg = dace.SDFG("scales_round_trip")
+def test_runtime_premises_round_trip():
+    sdfg = dace.SDFG("runtime_premises_round_trip")
     sdfg.add_state(is_start_block=True)
-    sdfg.add_symbol("K", dace.int64, scale=symbolic.Scale.SMALL)
+    sdfg.add_symbol("K", dace.int64)
     sdfg.add_symbol("N", dace.int64)
     sdfg.symbol_repo.runtime_premises.add(relation(symbolic.RelationKind.LT, "K", "N"))
-    loaded = reloaded(sdfg)
-    assert loaded.symbol_repo.scale("K") is symbolic.Scale.SMALL
-    assert loaded.symbol_repo.scale("N") is symbolic.Scale.DEFAULT
-    assert loaded.symbol_repo.runtime_premises == sdfg.symbol_repo.runtime_premises
+    assert reloaded(sdfg).symbol_repo.runtime_premises == sdfg.symbol_repo.runtime_premises
 
 
 @pytest.mark.parametrize("version, writer", [("1.2.0", "extended 1.2.0,"), (None, "extended 1.2.1 or older")])
@@ -284,6 +281,6 @@ if __name__ == "__main__":
     test_removing_a_partner_container_drops_the_facts_naming_it()
     test_a_fact_missing_a_field_its_kind_needs_is_refused()
     test_every_fact_form_round_trips_and_an_unknown_kind_name_is_refused()
-    test_scales_and_runtime_premises_round_trip()
+    test_runtime_premises_round_trip()
     test_a_file_of_an_older_version_names_its_writer_and_says_what_to_do("1.2.0", "extended 1.2.0,")
     test_a_file_of_an_older_version_names_its_writer_and_says_what_to_do(None, "extended 1.2.1 or older")

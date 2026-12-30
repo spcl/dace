@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """A parallel CPU map never shares out a SMALL axis.
 
 ``nblks`` is declared ``SMALL``: a handful of blocks, much smaller than ``nproma``. The CPU code generator shares
@@ -14,7 +15,6 @@ import dace
 from dace import dtypes
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg import infer_types, nodes
-from dace.symbolic import Scale
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
@@ -28,7 +28,9 @@ BLOCK = 64
 
 def blocked_sdfg(name: str, small: bool = True) -> dace.SDFG:
     sdfg = dace.SDFG(name)
-    sdfg.add_symbol("nblks", dace.int64, scale=Scale.SMALL if small else Scale.DEFAULT)
+    sdfg.add_symbol("nblks", dace.int64)
+    if small:
+        sdfg.add_premise("nblks", dace.PremiseKind.SMALL)
     sdfg.add_symbol("nproma", dace.int64)
     sdfg.add_array("A", ["nblks", "nproma"], dace.float64)
     sdfg.add_array("B", ["nblks", "nproma"], dace.float64)
