@@ -109,3 +109,13 @@ file this pull request itself adds. WP12, and only WP12, may edit that one file;
     elements (a negative bound beyond the start) is an error like any other out-of-range bound: "DaCe programs are
     more restricted and it's ok". A floating-point value such as `N / 2` cannot be used as a size: that is exactly
     right, and it is an error with the outlets of ruling 24.
+30. Closing decisions of 2026-12-30. Two items remain until the work counts as done:
+    (a) SpMV must stay parallelizable: a run-time slice check inside a loop must not prevent `LoopToMap`. "There is
+        absolutely no reason for the transformation not to work. At worst there is a RAR hazard and the checks are
+        simple to do."
+    (b) With `frontend.function_call_regions=False`, a function with a callback and a `return` inside a loop gives
+        wrong results: that needs to be fixed.
+    Accepted as they are: the `DaceSyntaxError` in strict mode for a nested function that assigns an attribute of a
+    captured object and is passed to an opaque function; `for i in dace.map[0:N/2]` as a `DaceUsageError`; the
+    adapted `test_dealias_memlet_composition`; a hoisted slice check raising before the loop starts; the classic
+    frontend left unchanged; memlet subsets inside tasklets keeping their symbolic meaning.
