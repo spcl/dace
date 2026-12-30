@@ -712,6 +712,18 @@ def test_a_pooled_window_across_the_boundary_is_pitched_on_cuda_and_moves_row_by
         assert select_copy_implementation(node, sdfg.start_state) == expected
 
 
+# Reproducer (never remove): a pitched copy of a 2x6 box into a 3x4 box wrote the source's box into the destination
+# (copy selector, B12 review)
+@pytest.mark.parametrize("backend", ["cuda", "hip"])
+def test_a_reshaping_window_copy_across_the_boundary_is_not_one_pitched_copy(backend):
+    host = _ArraySpec(shape=(4, 8), storage=dace.dtypes.StorageType.CPU_Heap, subset="0:2, 0:6", name="H")
+    device = _ArraySpec(shape=(5, 8), storage=dace.dtypes.StorageType.GPU_Global, subset="0:3, 0:4", name="D")
+    sdfg, node = _make_copy_sdfg(host, device, name="copy_reshaped_window")
+    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
+        with pytest.raises(ValueError, match="strided cross-CPU/GPU copy"):
+            select_copy_implementation(node, sdfg.start_state)
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("host_to_device", [True, False])
 def test_interior_copy_across_the_boundary_gpu(host_to_device):
