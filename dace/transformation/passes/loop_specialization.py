@@ -233,7 +233,7 @@ def body_assignments(loop: LoopRegion) -> dict[str, str]:
 
 def accumulation(node: nodes.Tasklet, state: SDFGState, write: MultiConnectorEdge[Memlet]) -> str:
     """``a sum`` (or product, difference) if ``node`` adds something else to the element ``write`` stores, else ``""``."""
-    found = AugAssignToWCR.update(node, [e for e in state.in_edges(node) if e.dst_conn], write, state.sdfg)
+    found = AugAssignToWCR.update(node, [e for e in state.in_edges(node) if e.dst_conn], write)
     return ACCUMULATIONS.get(found[0], "") if found is not None else ""
 
 

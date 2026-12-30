@@ -1223,23 +1223,19 @@ REDUCE_OPERATIONS: dict[str, tuple[str, str, str]] = {
     "bitwise_xor": ("^", "{a} ^ {x}", "{a} ^ {x}"),
     "logical_and": ("&&", "{a} && {x}", "{a} && {x}"),
     "logical_or": ("||", "{a} || {x}", "{a} || {x}"),
-    # Each entry declares these identifiers itself (:data:`NAN_PROPAGATING_COMBINERS`)
-    "min_or_nan": ("cpf_min_or_nan", *["({x} != {x} || ({T}){x} < {a}) ? ({T}){x} : {a}"] * 2),
-    "max_or_nan": ("cpf_max_or_nan", *["({x} != {x} || {a} < ({T}){x}) ? ({T}){x} : {a}"] * 2),
+    # Sequential entries only: a fold that keeps a NaN has no reduction identifier
+    "min_or_nan": ("", *["({x} != {x} || ({T}){x} < {a}) ? ({T}){x} : {a}"] * 2),
+    "max_or_nan": ("", *["({x} != {x} || {a} < ({T}){x}) ? ({T}){x} : {a}"] * 2),
 }
 
-#: Each ``dace::reduce`` entry, an operation and whether it runs on a team.
+#: Each ``dace::reduce`` entry, an operation and whether it runs on a team. One without a reduction identifier does not.
 REDUCE_ENTRIES: tuple[tuple[str, bool], ...] = tuple(
-    (operation, parallel) for parallel in (True, False) for operation in REDUCE_OPERATIONS
+    (operation, parallel)
+    for parallel in (True, False)
+    for operation, (clause, *_) in REDUCE_OPERATIONS.items()
+    if clause or not parallel
 )
 
-
-#: How the partials ``omp_out`` and ``omp_in`` of a fold that keeps a NaN combine. Folding a value in twice changes
-#: nothing, so every partial starts from the seed.
-NAN_PROPAGATING_COMBINERS: dict[str, str] = {
-    "min_or_nan": "(omp_in != omp_in || omp_in < omp_out) ? omp_in : omp_out",
-    "max_or_nan": "(omp_in != omp_in || omp_out < omp_in) ? omp_in : omp_out",
-}
 
 #: Complex sum/product reduction combiner: identifier, operator and identity.
 COMPLEX_REDUCE_COMBINERS: dict[str, tuple[str, str, int]] = {
@@ -1263,11 +1259,6 @@ def reduce_body(
         declare = [
             "    #pragma omp declare reduction(%s : %s : omp_out %s omp_in) initializer(omp_priv = %s)"
             % (clause, ctype, combine, complex_initial.format(identity=identity))
-        ]
-    if (parallel or simd) and operation in NAN_PROPAGATING_COMBINERS:
-        declare = [
-            "    #pragma omp declare reduction(%s : %s : omp_out = %s) initializer(omp_priv = omp_orig)"
-            % (clause, ctype, NAN_PROPAGATING_COMBINERS[operation])
         ]
     modifier = "parallel for simd" if parallel and simd else "parallel for" if parallel else "simd" if simd else ""
     pragma = ["    #pragma omp %s reduction(%s:acc)" % (modifier, clause)] if modifier and clause else []

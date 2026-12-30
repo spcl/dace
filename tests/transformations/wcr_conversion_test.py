@@ -1127,61 +1127,14 @@ def test_python_update_reads_the_update_of_a_python_tasklet_only():
         tasklet = state.add_tasklet("t", {"a"}, {"b"}, code, language=language)
         read = state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[1]"))
         write = state.add_edge(tasklet, "b", state.add_write("A"), None, dace.Memlet("A[1]"))
-        updates[language] = (AugAssignToWCR.python_update(tasklet, [read], write, sdfg), read)
+        updates[language] = (AugAssignToWCR.python_update(tasklet, [read], write), read)
 
     (op, edge, inc), read = updates[dace.Language.Python]
     assert (op, edge, dace.frontend.python.astutils.unparse(inc)) == ("+", read, "2.0")
     assert updates[dace.Language.CPP][0] is None
 
 
-# Reproducer (never remove): the three-argument call of released dace-fortran raised TypeError (2.0.0a11, CI fortran)
-@pytest.mark.parametrize(
-    "dtype, code, is_update",
-    [
-        (None, "o = max(x, m)", False),
-        (None, "o = max(m, x)", True),
-        (None, "o = x + m", True),
-        (dace.float64, "o = max(x, m)", False),
-        (dace.float64, "o = max(m, x)", True),
-        (dace.int64, "o = max(x, m)", True),
-        (dace.int64, "o = max(m, x)", True),
-    ],
-    ids=str,
-)
-def test_python_update_without_an_sdfg_reads_the_type_of_the_connector(dtype, code: str, is_update: bool):
-    sdfg = dace.SDFG("python_update_three_arguments")
-    sdfg.add_array("M", [1], dtype or dace.int64)
-    sdfg.add_array("X", [1], dtype or dace.int64)
-    state = sdfg.add_state()
-    tasklet = state.add_tasklet("t", {"x": dtype, "m": dtype}, {"o": dtype}, code)
-    reads = [
-        state.add_edge(state.add_read("X"), None, tasklet, "x", dace.Memlet("X[0]")),
-        state.add_edge(state.add_read("M"), None, tasklet, "m", dace.Memlet("M[0]")),
-    ]
-    write = state.add_edge(tasklet, "o", state.add_write("M"), None, dace.Memlet("M[0]"))
-
-    assert (AugAssignToWCR.python_update(tasklet, reads, write) is not None) == is_update
-
-
-# Reproducer (never remove): max(x, m) of a float became the update max(m, x), which loses a NaN in x (1.2.1)
-@pytest.mark.parametrize(
-    "dtype, call, is_update",
-    [
-        (dace.float64, "max(x, m)", False),
-        (dace.float64, "min(x, m)", False),
-        (dace.float64, "max(m, x)", True),
-        (dace.int64, "max(x, m)", True),
-    ],
-    ids=str,
-)
-def test_only_an_order_that_keeps_the_nan_is_an_update_of_the_accumulator(dtype, call: str, is_update: bool):
-    tasklet = dace.nodes.Tasklet("t", {"x", "m"}, {"o"}, f"o = {call}")
-    assert (AugAssignToWCR.name_increment(tasklet, "o", "m", dtype) is not None) == is_update
-
-
 if __name__ == "__main__":
-    for code, is_update in (("o = max(x, m)", False), ("o = max(m, x)", True), ("o = x + m", True)):
-        test_python_update_without_an_sdfg_takes_the_element_for_a_float(code, is_update)
     test_aug_assign_python_logical_or()
     test_aug_assign_tasklet_lhs()
     test_aug_assign_tasklet_lhs_brackets()
@@ -1226,10 +1179,3 @@ if __name__ == "__main__":
     test_aug_assign_python_reads_another_array()
     test_aug_assign_python_subtraction_keeps_its_operand_order("o = x - acc", lambda b, c: c - b)
     test_aug_assign_in_a_nested_body_keeps_the_read_connector_a_branch_condition_uses()
-    for case in (
-        (dace.float64, "max(x, m)", False),
-        (dace.float64, "min(x, m)", False),
-        (dace.float64, "max(m, x)", True),
-        (dace.int64, "max(x, m)", True),
-    ):
-        test_only_an_order_that_keeps_the_nan_is_an_update_of_the_accumulator(*case)

@@ -13,7 +13,6 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, nodes, subsets, symbolic
 from dace import graphlib as nx
-from dace.frontend.operations import NAN_PROPAGATING_NAMES, NAN_PROPAGATING_WCR, nan_propagating_fold
 from dace.frontend.python import astutils
 from dace.optionals import required
 from dace.sdfg import utils as sdutil
@@ -723,7 +722,7 @@ def wcr_augassign_body(wcr_str: str) -> str:
     )
     # Logical_And / Logical_Or reductions: ``lambda a, b: a and b``
     is_boolop = isinstance(lam.body, ast.BoolOp) and len(lam.body.values) == 2
-    if not (is_binop or is_minmax or is_boolop or nan_propagating_fold(lam.body) is not None):
+    if not (is_binop or is_minmax or is_boolop):
         raise NotImplementedError
     acc_name, new_name = (a.arg for a in lam.args.args)
 
@@ -820,8 +819,6 @@ def wcr_operator(wcr: str) -> str | None:
         op, operands = body.func.id, body.args
         if body.keywords:
             return None
-    elif (fold := nan_propagating_fold(body)) is not None:
-        op, operands = NAN_PROPAGATING_NAMES[fold[0]], fold[1:]
     else:
         return None
     names = [o.id if isinstance(o, ast.Name) else None for o in operands]
@@ -831,11 +828,7 @@ def wcr_operator(wcr: str) -> str | None:
 
 
 def wcr_lambda(op: str) -> str:
-    """The WCR of the update operator ``op``: a binary or boolean operator, ``min``/``max``, or one of them that
-    propagates NaN."""
-    kind = next((kind for kind, name in NAN_PROPAGATING_NAMES.items() if name == op), None)
-    if kind is not None:
-        return NAN_PROPAGATING_WCR[kind]
+    """The WCR of the update operator ``op``: a binary or boolean operator, or ``min``/``max``."""
     return f"lambda a,b: {op}(a, b)" if op in ("min", "max") else f"lambda a,b: a {op} b"
 
 
@@ -964,12 +957,8 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
         return code[0] if isinstance(lhs, ast.Name) and lhs.id == target else None
 
     @staticmethod
-    def increment(
-        rhs: ast.expr, acc: str, dtype: dtypes.typeclass | None = None, any_order: bool = False
-    ) -> tuple[str, ast.expr] | None:
-        """``(op, inc)`` for ``acc <op> inc`` with order-independent ``op`` and ``inc`` free of ``acc``; ``None``
-        otherwise. ``dtype`` is ``acc``'s; an unknown one counts as a float. With ``any_order`` (a map, C++), either
-        operand order of a call is an update."""
+    def increment(rhs: ast.expr, acc: str) -> tuple[str, ast.expr] | None:
+        """``(op, inc)`` for ``acc <op> inc`` with order-independent ``op`` and ``inc`` free of ``acc``; ``None`` otherwise."""
         if isinstance(rhs, ast.BinOp) and type(rhs.op) in AugAssignToWCR._BINOPS:
             op, operands = AugAssignToWCR._BINOPS[type(rhs.op)], (rhs.left, rhs.right)
         elif isinstance(rhs, ast.BoolOp) and type(rhs.op) in AugAssignToWCR._BOOLOPS and len(rhs.values) == 2:
@@ -982,15 +971,9 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
             and not rhs.keywords
         ):
             op, operands = rhs.func.id, tuple(rhs.args)
-        elif (fold := nan_propagating_fold(rhs)) is not None:
-            op, operands = NAN_PROPAGATING_NAMES[fold[0]], fold[1:]
         else:
             return None
-        # ``max(x, m)`` of floats keeps a NaN ``x`` where ``max(m, x)`` keeps ``m``, so only the latter is an update of ``m``
-        ordered = op == "-" or (
-            isinstance(rhs, ast.Call) and not any_order and (dtype is None or dtype.base_type in dtypes.FLOAT_TYPES)
-        )
-        orders = (operands,) if ordered else (operands, operands[::-1])
+        orders = (operands,) if op == "-" else (operands, operands[::-1])
         for mine, other in orders:
             if (
                 isinstance(mine, ast.Name)
@@ -1002,42 +985,27 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
 
     @staticmethod
     def update(
-        tasklet: nodes.Tasklet,
-        inedges: Sequence[MultiConnectorEdge[Memlet]],
-        outedge: MultiConnectorEdge[Memlet],
-        sdfg: SDFG | None = None,
-        any_order: bool = False,
+        tasklet: nodes.Tasklet, inedges: Sequence[MultiConnectorEdge[Memlet]], outedge: MultiConnectorEdge[Memlet]
     ) -> tuple[str, MultiConnectorEdge[Memlet], ast.expr] | None:
-        """``(op, inedge, inc)`` for ``out = in <op> inc`` where ``in`` reads ``out``'s element; ``None`` otherwise.
-        The element's type is ``sdfg``'s, else the type of ``in``. Without either, ``max(inc, in)`` is no update."""
+        """``(op, inedge, inc)`` for ``out = in <op> inc`` where ``in`` reads ``out``'s element; ``None`` otherwise."""
         assign = AugAssignToWCR.assignment(tasklet, outedge.src_conn)
         if assign is None:
             return None
-        # A C++ tasklet keeps main's reading of its ``min``/``max``: either order updates
-        any_order = any_order or tasklet.language is not dtypes.Language.Python
         for edge in inedges:
-            if sdfg is not None:
-                dtype = sdfg.arrays[outedge.data.data].dtype
-            else:
-                dtype = tasklet.in_connectors[edge.dst_conn]
-                dtype = None if dtype.type is None else dtype
             # The accumulator reads the element written: ``A[i,j] = A[i,k] * A[k,j]`` is no update of ``A[i,j]``
-            found = AugAssignToWCR.increment(assign.value, edge.dst_conn, dtype, any_order)
+            found = AugAssignToWCR.increment(assign.value, edge.dst_conn)
             if found is not None and reads_written_element(edge, outedge):
                 return found[0], edge, found[1]
         return None
 
     @staticmethod
     def python_update(
-        tasklet: nodes.Tasklet,
-        inedges: Sequence[MultiConnectorEdge[Memlet]],
-        outedge: MultiConnectorEdge[Memlet],
-        sdfg: SDFG | None = None,
+        tasklet: nodes.Tasklet, inedges: Sequence[MultiConnectorEdge[Memlet]], outedge: MultiConnectorEdge[Memlet]
     ) -> tuple[str, MultiConnectorEdge[Memlet], ast.expr] | None:
         """``update`` for a Python tasklet, or ``None`` for another language."""
         if tasklet.language is not dtypes.Language.Python:
             return None
-        return AugAssignToWCR.update(tasklet, inedges, outedge, sdfg)
+        return AugAssignToWCR.update(tasklet, inedges, outedge)
 
     @staticmethod
     def another_writer(graph: SDFGState, out: nodes.AccessNode) -> bool:
@@ -1067,12 +1035,10 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
         return wcr_lambda("+" if op == "-" else op)
 
     @staticmethod
-    def name_increment(
-        tasklet: nodes.Tasklet, target: str, acc: str, dtype: dtypes.typeclass | None = None
-    ) -> tuple[str, ast.Name] | None:
+    def name_increment(tasklet: nodes.Tasklet, target: str, acc: str) -> tuple[str, ast.Name] | None:
         """``(op, inc)`` of the update ``target = acc <op> inc`` whose increment is another input connector."""
         assign = AugAssignToWCR.assignment(tasklet, target)
-        found = None if assign is None else AugAssignToWCR.increment(assign.value, acc, dtype)
+        found = None if assign is None else AugAssignToWCR.increment(assign.value, acc)
         if found is None or not isinstance(found[1], ast.Name) or found[1].id not in tasklet.in_connectors:
             return None
         return found
@@ -1158,7 +1124,7 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
             if not permissive and len(outedge.data.subset.free_symbols & set(me.map.params)) == len(me.map.params):
                 return False
 
-        found = AugAssignToWCR.update(tasklet, inedges, outedge, sdfg, any_order=expr_index == 1)
+        found = AugAssignToWCR.update(tasklet, inedges, outedge)
         if found is None or not integers:
             return found is not None
         # Integers wrap: a sum, difference or product has the same low bits whether its integer increment is cut to the
@@ -1220,9 +1186,7 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
             inedges = new_state.edges_between(me, tasklet)
             outedge = new_state.edges_between(tasklet, mx)[0]
 
-        op, inedge, inc = required(
-            AugAssignToWCR.update(tasklet, inedges, outedge, sdfg, any_order=self.expr_index == 1)
-        )
+        op, inedge, inc = required(AugAssignToWCR.update(tasklet, inedges, outedge))
         wcr = AugAssignToWCR.write_increment(tasklet, outedge.src_conn, op, inc)
         outedge.data.wcr = wcr
 
@@ -1277,7 +1241,7 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
             return None
         if data_degree(graph, self.tasklet) != (2, 1):
             return None
-        found = self.name_increment(self.tasklet, out_conn, acc_conn, sdfg.arrays[self.input.data].dtype)
+        found = self.name_increment(self.tasklet, out_conn, acc_conn)
         return None if found is None else found[0]
 
     def write_through(
@@ -1293,7 +1257,7 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
     ) -> None:
         """Make ``self.tasklet`` write only the increment to ``dst`` with the update's WCR, dropping old edges and unconnected nodes."""
         tasklet = self.tasklet
-        op, inc = required(self.name_increment(tasklet, out_conn, acc_conn, state.sdfg.arrays[self.input.data].dtype))
+        op, inc = required(self.name_increment(tasklet, out_conn, acc_conn))
         wcr = self.write_increment(tasklet, out_conn, op, inc)
         for edge in dropped_edges:
             state.remove_edge(edge)

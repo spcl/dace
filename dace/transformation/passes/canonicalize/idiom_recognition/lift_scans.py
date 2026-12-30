@@ -279,7 +279,7 @@ def scalar_reduction(loop: LoopRegion, name: str) -> bool:
     if not isinstance(write.src, nodes.Tasklet):
         return False
     ins = [edge for edge in state.in_edges(write.src) if not edge.data.is_empty()]
-    found = AugAssignToWCR.update(write.src, ins, write, state.sdfg)
+    found = AugAssignToWCR.update(write.src, ins, write)
     return found is not None and found[0] in ("+", "*")
 
 
@@ -3454,7 +3454,7 @@ class LiftScans(ppl.Pass):
                 data = out.data if out.dst.data == counter else mm.Memlet(data=counter, subset=final_subset)
                 view = SimpleNamespace(src_conn=out.src_conn, data=data)
                 ins = [e for e in state.in_edges(tasklet) if not e.data.is_empty()]
-                update = AugAssignToWCR.update(tasklet, ins, view, sdfg)
+                update = AugAssignToWCR.update(tasklet, ins, view)
                 if update is None:
                     continue
                 found.append((tasklet, state, update[1], out, update[0], update[2], chain))

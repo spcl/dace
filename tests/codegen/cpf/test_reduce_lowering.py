@@ -46,7 +46,7 @@ def row_min(a: dace.float64[M, N], out: dace.float64[M]):
 @pytest.mark.parametrize(
     ("program", "clause", "dtype", "reference"),
     [
-        (full_max, "reduction(cpf_max_or_nan:acc)", np.float64, lambda a: np.array([a.max()])),
+        (full_max, "reduction(max:acc)", np.float64, lambda a: np.array([a.max()])),
         (full_sum, "reduction(+:acc)", np.int32, lambda a: np.array([a.sum()], dtype=np.int32)),
     ],
     ids=["max", "sum"],
@@ -65,7 +65,7 @@ def test_a_full_reduction_is_one_openmp_reduction_loop(language, program, clause
     )
 
     assert clause in rendering.code and "critical" not in rendering.code, rendering.code
-    operator = clause.removeprefix("reduction(").split(":")[0].removeprefix("cpf_")
+    operator = clause.removeprefix("reduction(").split(":")[0]
     assert f"// reduction: {operator} of a[0:N] over every axis into " in rendering.code, rendering.code
     assert np.array_equal(out, reference(a))
 
@@ -111,7 +111,7 @@ def slab(dtype):
 @pytest.mark.parametrize(
     ("program", "clause", "dtype", "reference"),
     [
-        (slab_max, r"omp parallel for.* reduction\(cpf_max_or_nan:", np.float64, lambda a: a[:, 2, :].max()),
+        (slab_max, r"omp parallel for.* reduction\(max:", np.float64, lambda a: a[:, 2, :].max()),
         (slab_any, r"omp parallel for.* reduction\(\|\|:", np.bool_, lambda a: a[:, 2, :].any()),
     ],
     ids=["max", "any"],
@@ -240,14 +240,14 @@ def test_a_c_reduction_is_vectorizable_and_keeps_its_value():
 if __name__ == "__main__":
     for lang in ("c", "c++"):
         test_a_full_reduction_is_one_openmp_reduction_loop(
-            lang, full_max, "reduction(cpf_max_or_nan:acc)", np.float64, lambda a: np.array([a.max()])
+            lang, full_max, "reduction(max:acc)", np.float64, lambda a: np.array([a.max()])
         )
         test_a_full_reduction_is_one_openmp_reduction_loop(
             lang, full_sum, "reduction(+:acc)", np.int32, lambda a: np.array([a.sum()], dtype=np.int32)
         )
         test_a_reduction_under_its_parallel_output_loop_folds_each_row_sequentially(lang)
         test_a_reduction_over_a_strided_slab_forks_once_over_its_rows(
-            lang, slab_max, r"omp parallel for.* reduction\(cpf_max_or_nan:", np.float64, lambda a: a[:, 2, :].max()
+            lang, slab_max, r"omp parallel for.* reduction\(max:", np.float64, lambda a: a[:, 2, :].max()
         )
         test_a_reduction_over_a_strided_slab_forks_once_over_its_rows(
             lang, slab_any, r"omp parallel for.* reduction\(\|\|:", np.bool_, lambda a: a[:, 2, :].any()

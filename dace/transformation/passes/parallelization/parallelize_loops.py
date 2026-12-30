@@ -760,7 +760,7 @@ def update_match(
     if len(outs) != 1:
         return None
     # The accumulator is the read of the element written; other reads of the container are operands (``table[i, k]``)
-    found = AugAssignToWCR.update(tasklet, ins, outs[0], state.sdfg)
+    found = AugAssignToWCR.update(tasklet, ins, outs[0])
     if found is None:
         return None
     source = state.memlet_path(found[1])[0].src

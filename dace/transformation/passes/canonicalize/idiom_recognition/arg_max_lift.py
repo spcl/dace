@@ -16,7 +16,6 @@ from ordered_set import OrderedSet
 import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
 from dace import memlet as mm
-from dace.frontend import operations
 from dace.frontend.python import astutils
 from dace.libraries.standard.nodes import ArgReduce
 from dace.libraries.standard.nodes.reduce import Reduce
@@ -65,8 +64,8 @@ BlockT = TypeVar("BlockT", bound=ControlFlowBlock)
 
 #: NaN-propagating fold combine: a NaN replaces the accumulator and a NaN accumulator stays NaN.
 NAN_PROPAGATING_WCR: dict[dtypes.ReductionType, str] = {
-    dtypes.ReductionType.Max: operations.NAN_PROPAGATING_WCR[dtypes.ReductionType.Max_Or_NaN],
-    dtypes.ReductionType.Min: operations.NAN_PROPAGATING_WCR[dtypes.ReductionType.Min_Or_NaN],
+    dtypes.ReductionType.Max: "lambda a, b: b if (b != b or b > a) else a",
+    dtypes.ReductionType.Min: "lambda a, b: b if (b != b or b < a) else a",
 }
 
 #: Strict fold combine: keeps the accumulator on ties and NaN, matching the guard.
