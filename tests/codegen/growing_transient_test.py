@@ -75,9 +75,55 @@ def test_a_loop_variable_that_sizes_a_transient_is_checked():
     assert "does not reallocate" in sdfg.generate_code()[0].clean_code
 
 
+# Reproducer (never remove): a size that fell below zero was compared unsigned and stopped a correct program
+def test_a_size_that_falls_below_zero_with_nothing_to_write_does_not_stop():
+    sdfg = resized("negative", {"N": "M"}, "0:N")
+    out = np.zeros(1)
+    sdfg(out=out, N=4, M=-1)
+    assert out[0] == 8
+
+
+def sized_per_iteration() -> dace.SDFG:
+    """A parallel map of nested SDFGs, each with a transient of its own size that it assigns again."""
+    nested = dace.SDFG("per_iteration")
+    for symbol in ("K", "L", "R"):
+        nested.add_symbol(symbol, dace.int64)
+    nested.add_array("out", [64], dace.float64)
+    nested.add_transient("A", ["K"], dace.float64, storage=dace.StorageType.CPU_Heap)
+    first = nested.add_state(is_start_block=True)
+    first.add_mapped_tasklet("fill", {"i": "0:K"}, {}, "o = i", {"o": Memlet("A[i]")}, external_edges=True)
+    second = nested.add_state()
+    nested.add_edge(first, second, InterstateEdge(assignments={"K": "L"}))
+    second.add_mapped_tasklet("put", {"i": "0:K"}, {}, "o = 100 + i", {"o": Memlet("A[i]")}, external_edges=True)
+    third = nested.add_state_after(second)
+    third.add_nedge(third.add_read("A"), third.add_write("out"), Memlet("A[K - 1] -> out[R]"))
+
+    sdfg = dace.SDFG("parallel_growth_checks")
+    sdfg.add_array("out", [64], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("rows", {"r": "0:64"}, schedule=dace.ScheduleType.CPU_Multicore)
+    node = state.add_nested_sdfg(nested, {}, {"out"}, symbol_mapping={"K": "r + 1", "L": "r + 1", "R": "r"})
+    state.add_nedge(entry, node, Memlet())
+    state.add_memlet_path(node, exit_node, state.add_write("out"), src_conn="out", memlet=Memlet("out[r]"))
+    return sdfg
+
+
+# Reproducer (never remove): threads of a parallel map shared one capacity per nested transient
+def test_the_capacity_of_a_nested_transient_belongs_to_the_thread():
+    sdfg = sized_per_iteration()
+    code = sdfg.generate_code()[0].clean_code
+    assert "does not reallocate" in code
+    assert "__state->__capacity" not in code
+    out = np.zeros(64)
+    sdfg(out=out)
+    np.testing.assert_array_equal(out, 100 + np.arange(64))
+
+
 if __name__ == "__main__":
     test_a_size_that_grows_ahead_of_a_write_stops_the_program()
     test_the_size_is_compared_after_all_assignments_of_an_edge()
     test_a_size_that_shrinks_keeps_the_values()
     test_a_size_that_grows_ahead_of_a_constant_write_is_left_alone()
     test_a_loop_variable_that_sizes_a_transient_is_checked()
+    test_a_size_that_falls_below_zero_with_nothing_to_write_does_not_stop()
+    test_the_capacity_of_a_nested_transient_belongs_to_the_thread()

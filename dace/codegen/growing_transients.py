@@ -52,8 +52,8 @@ class GrowthChecks:
     """The capacities the program keeps, and the checks against them."""
 
     def __init__(self, top_sdfg: SDFG, reallocated: set[tuple[int, str]]):
-        #: ``(cfg_id, name)`` of each transient an assignment may outgrow
-        self.watched: OrderedSet[tuple[int, str]] = OrderedSet()
+        #: ``(cfg_id, name)`` of each transient an assignment may outgrow, to its SDFG
+        self.watched: dict[tuple[int, str], SDFG] = {}
         for sdfg in top_sdfg.all_sdfgs_recursive():
             parent = sdfg.parent_nsdfg_node
             if parent is not None and is_devicelevel_gpu(sdfg.parent_sdfg, sdfg.parent, parent):
@@ -73,25 +73,47 @@ class GrowthChecks:
                     and (sdfg.cfg_id, name) not in reallocated
                     and size_symbols(desc) & assigned
                 ):
-                    self.watched.add((sdfg.cfg_id, name))
+                    self.watched[(sdfg.cfg_id, name)] = sdfg
 
     @staticmethod
-    def capacity(sdfg: SDFG, name: str) -> str:
-        return f"__capacity_{sdfg.cfg_id}_{name}"
+    def outlives_the_body(sdfg: SDFG, name: str) -> bool:
+        """Whether ``name`` is allocated once for all runs of its SDFG's code. Any other buffer belongs to one run,
+        and so does its capacity: threads run a nested SDFG's code at the same time."""
+        return sdfg.arrays[name].lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.Global)
 
-    def declarations(self) -> list[str]:
-        """The members of the state struct. No allocation yet has no limit."""
-        return [f"size_t __capacity_{cfg_id}_{name} = (size_t)-1;" for cfg_id, name in self.watched]
+    def capacity(self, sdfg: SDFG, name: str) -> str:
+        member = "__state->" if self.outlives_the_body(sdfg, name) else ""
+        return f"{member}__capacity_{sdfg.cfg_id}_{name}"
+
+    def declaration(self, sdfg: SDFG, name: str) -> str:
+        # Signed: a size such as ``N - i - 1`` may fall below zero. No allocation yet has no limit
+        return f"long long __capacity_{sdfg.cfg_id}_{name} = INT64_MAX;\n"
+
+    def members(self) -> list[str]:
+        """The capacities the state struct keeps."""
+        return [
+            self.declaration(sdfg, name)
+            for (_, name), sdfg in self.watched.items()
+            if self.outlives_the_body(sdfg, name)
+        ]
+
+    def locals(self, sdfg: SDFG) -> str:
+        """The capacities declared where the code of ``sdfg`` starts."""
+        return "".join(
+            self.declaration(sdfg, name)
+            for (cfg_id, name) in self.watched
+            if cfg_id == sdfg.cfg_id and not self.outlives_the_body(sdfg, name)
+        )
 
     def allocated(self, sdfg: SDFG, name: str) -> str:
         if (sdfg.cfg_id, name) not in self.watched:
             return ""
-        return f"__state->{self.capacity(sdfg, name)} = (size_t)({sym2cpp(sdfg.arrays[name].total_size)});\n"
+        return f"{self.capacity(sdfg, name)} = (long long)({sym2cpp(sdfg.arrays[name].total_size)});\n"
 
     def freed(self, sdfg: SDFG, name: str) -> str:
         if (sdfg.cfg_id, name) not in self.watched:
             return ""
-        return f"__state->{self.capacity(sdfg, name)} = (size_t)-1;\n"
+        return f"{self.capacity(sdfg, name)} = INT64_MAX;\n"
 
     def checks(self, block: ControlFlowBlock, assignments: dict[str, str]) -> str:
         """The checks after ``assignments``, ahead of ``block``. All of them have run, so two symbols that change
@@ -112,11 +134,11 @@ class GrowthChecks:
                 smaller = symbolic.Relation(symbolic.RelationKind.LE, size.subs(values, simultaneous=True), size)
                 if symbolic.holds(smaller, sdfg.facts()):
                     continue
-            new, old = f"(size_t)({sym2cpp(size)})", f"__state->{self.capacity(sdfg, name)}"
+            new, old = f"(long long)({sym2cpp(size)})", self.capacity(sdfg, name)
             message = f'"SDFG {sdfg.name}: an assignment raised the size of the array {name} from "'
             if cpf_lowering.standalone():
                 stop = (
-                    f'fprintf(stderr, "%s%zu to %zu elements, which is not reallocated\\n", {message}, {old}, {new});\n'
+                    f'fprintf(stderr, "%s%lld to %lld elements, which is not reallocated\\n", {message}, {old}, {new});\n'
                     "abort();\n"
                 )
             else:

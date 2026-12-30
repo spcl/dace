@@ -1484,7 +1484,8 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 declare,
                 allocate,
             )
-            if allocate and isinstance(node, nodes.AccessNode):
+            # Inside a map scope no assignment runs, and its threads would share the capacity
+            if allocate and isinstance(node, nodes.AccessNode) and not isinstance(scope, nodes.EntryNode):
                 callsite_stream.write(self.growth.allocated(tsdfg, node.data), tsdfg)
         for instr in self._dispatcher.instrumentation.values():
             if instr is not None:
@@ -1553,7 +1554,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 (tsdfg.cfg_id, node.data) for entries in self.to_reallocate.values() for tsdfg, _, node in entries
             }
             self.growth = GrowthChecks(sdfg, resized)
-            self.statestruct.extend(self.growth.declarations())
+            self.statestruct.extend(self.growth.members())
 
         # Generate code
         ###########################
@@ -1590,6 +1591,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         if workspace_check:
             callsite_stream.write(workspace_check, sdfg)
         # Allocate outer-level transients
+        callsite_stream.write(self.growth.locals(sdfg), sdfg)
         self.allocate_arrays_in_scope(sdfg, sdfg, sdfg, global_stream, callsite_stream)
 
         outside_symbols = sdfg.arglist(free_symbols=top_used_symbols) if is_top_level else set()
