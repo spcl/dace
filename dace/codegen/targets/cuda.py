@@ -48,7 +48,7 @@ from dace.sdfg import (
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import get_node_schedule
-from dace.sdfg.state import ControlFlowRegion, ReturnBlock, StateSubgraphView, SymbolResolver
+from dace.sdfg.state import ControlFlowRegion, ReturnBlock, StateSubgraphView, SymbolResolver, is_written
 from dace.transformation import gpu_helpers
 from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
@@ -3801,6 +3801,8 @@ def _get_const_params(dfg_scope):
     scope_exit = state.exit_node(scope_entry)
     input_params = {e.data.data for e in state.in_edges(scope_entry)}
     output_params = {e.data.data for e in state.out_edges(scope_exit)}
+    # A size-1 kernel can write a container inside its scope and hand nothing out
+    output_params |= {n.data for n in dfg_scope.data_nodes() if is_written(state, n)}
     toplevel_params = {
         node.data
         for node in dfg_scope.nodes()

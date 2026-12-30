@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """MapFission (nested pattern) on a map whose nested body takes the map parameter under another name (j := i)
 leaves the binding j := i on the nest once the map moved inside it: i is then undefined (ICON VT doall616 through
-OffloadToAccelerator.fission_kernels_over_maps)."""
+split_kernels.fission_kernels_over_maps)."""
 
 import numpy as np
 
@@ -40,7 +40,7 @@ def build() -> dace.SDFG:
     return sdfg
 
 
-# Reproducer: ICON VT doall616 through OffloadToAccelerator.fission_kernels_over_maps failed validation with
+# Reproducer: ICON VT doall616 through split_kernels.fission_kernels_over_maps failed validation with
 # "Missing symbols on nested SDFG: ['_loop_it_85']" after the nest kept {_loop_it_51: _loop_it_85}
 def test_map_fission_rebinds_a_parameter_passed_under_another_name():
     sdfg = build()

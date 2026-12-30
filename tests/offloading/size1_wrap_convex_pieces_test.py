@@ -10,7 +10,11 @@ and dropping it afterwards left a piece with a path through the dropped node, an
 from ordered_set import OrderedSet
 
 import dace
-from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
+from dace.transformation.passes.offloading.size1_wrappers import (
+    convex_pieces,
+    remove_all_outer_access_nodes_from_group,
+    wrap_region_in_size1_map,
+)
 
 
 def build() -> tuple[dace.SDFG, dace.SDFGState]:
@@ -48,16 +52,15 @@ def build() -> tuple[dace.SDFG, dace.SDFGState]:
 
 def test_pieces_stay_convex_when_a_shared_access_node_is_dropped() -> None:
     sdfg, state = build()
-    pass_ = OffloadToAccelerator()
     partition = OrderedSet(
         n
         for n in state.nodes()
         if not isinstance(n, (dace.nodes.MapEntry, dace.nodes.MapExit)) and state.entry_node(n) is None
     )
-    pass_._remove_all_outer_access_nodes_from_group(state, partition)
-    pieces = pass_.convex_pieces(state, partition)
+    remove_all_outer_access_nodes_from_group(state, partition)
+    pieces = convex_pieces(state, partition)
     for piece in pieces:
-        pass_._wrap_region_in_size1_map(state, piece)
+        wrap_region_in_size1_map(state, piece)
     sdfg.validate()
 
 

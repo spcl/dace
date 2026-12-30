@@ -8,7 +8,9 @@ import dace
 from dace.sdfg import propagation
 from dace.sdfg.nodes import MapEntry
 from dace.transformation.dataflow import map_fission
+from dace.transformation.passes.offloading import offload_to_accelerator
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
+from dace.transformation.passes.offloading.split_kernels import fission_kernels_over_maps
 
 N, M = dace.symbol("N"), dace.symbol("M")
 
@@ -32,14 +34,12 @@ def test_a_split_kernel_state_is_propagated_once():
         propagated.extend([propagated_state] if propagated_state is state else [])
         real(graph, propagated_state, *args)
 
-    fission = OffloadToAccelerator.fission_kernels_over_maps
-
-    def counted_fission(self, graph):
+    def counted_fission(kernels):
         with mock.patch.object(propagation, "propagate_memlets_state", counted):
             with mock.patch.object(map_fission, "propagate_memlets_state", counted):
-                return fission(self, graph)
+                return fission_kernels_over_maps(kernels)
 
-    with mock.patch.object(OffloadToAccelerator, "fission_kernels_over_maps", counted_fission):
+    with mock.patch.object(offload_to_accelerator, "fission_kernels_over_maps", counted_fission):
         OffloadToAccelerator().apply_pass(sdfg, {})
 
     assert len(propagated) == 1
