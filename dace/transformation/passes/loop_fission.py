@@ -98,7 +98,7 @@ def _accesses_interfere_across_iterations(loop: LoopRegion, subset_a, subset_b, 
 
     ``bounds`` is :func:`_loop_bounds` of ``loop``, hoisted by a caller with many subset pairs.
     """
-    if loop is None or not loop.loop_variable or not smt_dependence.has_z3():
+    if loop is None or not loop.loop_variable:
         return True
     nd_a = list(subset_a.ndrange())
     nd_b = list(subset_b.ndrange())
@@ -349,7 +349,7 @@ def independent_groups(
     """
     order = {n: i for i, n in enumerate(state.nodes())}
     # Hoisted: fixed per loop, was re-parsed for every subset pair of the four-deep nest below.
-    loop_bounds = _loop_bounds(loop) if loop is not None and smt_dependence.has_z3() else None
+    loop_bounds = _loop_bounds(loop) if loop is not None else None
     written = OrderedSet(n.data for n in state.nodes() if isinstance(n, nodes.AccessNode) and is_written(state, n))
     is_input = OrderedSet(
         n

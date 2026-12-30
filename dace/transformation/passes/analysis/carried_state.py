@@ -36,6 +36,8 @@ import functools
 from dataclasses import dataclass
 from typing import Any
 
+import z3
+
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import canon_stats, smt_body, smt_region
 from dace.transformation.passes.analysis.finite_state import StepSlice, step_slices
@@ -194,7 +196,6 @@ class Gf2Evaluator:
 
     def apply(self, node: Any, args: list[Any]) -> Any:
         """The bits of ``node`` from those of its children."""
-        z3 = smt_body.z3
         kind = node.decl().kind()
         bitwise = {
             z3.Z3_OP_BXOR: self.bit_xor,
@@ -259,8 +260,6 @@ class Gf2Evaluator:
 
 def proves_gf2_affine(loop: LoopRegion, step: StepSlice) -> int | None:
     """The state's width when ``step`` is GF(2)-affine with a data-independent linear part, else ``None``."""
-    if not smt_body.has_z3():
-        return None
     sdfg = loop.sdfg
     kind = smt_region.value_type(sdfg.arrays, sdfg.symbols, step.symbol)
     if kind is None:

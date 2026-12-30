@@ -12,12 +12,10 @@ from dace import PremiseKind as P
 from dace import symbolic
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate.loop_to_map import LoopToMap
-from dace.transformation.passes.analysis import array_facts, smt_dependence
+from dace.transformation.passes.analysis import array_facts
 from dace.transformation.passes.break_anti_dependence import BreakAntiDependence
 from dace.transformation.passes.parallelization.facts import SolverFacts
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops, loop_parallelizes
-
-pytestmark = pytest.mark.skipif(not smt_dependence.has_z3(), reason="needs z3")
 
 M = dace.symbol("M")
 N = dace.symbol("N")

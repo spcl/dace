@@ -3,15 +3,10 @@
 """TSVC ``s118``: its inner loop ``for j < i: a[i] += bb[j, i] * a[i - j - 1]`` reads only elements below ``i``, and
 only z3 proves that the reads never meet the write ``a[i]``, which makes the inner loop a parallel reduction."""
 
-import pytest
-
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.passes.analysis import smt_dependence
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from tests.corpus.tsvc import tsvc
-
-pytestmark = pytest.mark.skipif(not smt_dependence.has_z3(), reason="needs z3")
 
 
 def loops_and_maps(sdfg) -> tuple[int, int]:

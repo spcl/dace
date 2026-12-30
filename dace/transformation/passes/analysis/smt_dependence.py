@@ -4,35 +4,22 @@
 
 The oracle is a *conservative* fallback: it asks z3 to prove the absence of a
 loop-carried dependence (or the direction of the only possible dependence).
-When z3 is unavailable, every query returns ``None`` and callers fall back to
-their existing safe refusal.
 """
 
-from collections.abc import Mapping
+import functools
+import operator
+from collections.abc import Callable, Mapping
 from typing import Any, ClassVar, NamedTuple
 
 import sympy as sp
+import z3
 
 from dace import symbolic
-from dace.optionals import required
 from dace.sdfg.analysis.cfg import collect_enclosing_conditions  # noqa: F401 -- re-exported
 
-try:
-    import z3
-
-    _HAS_Z3 = True
-    # A collector run on another thread (pytest-xdist's receiver) finalizes terms while this thread is inside z3 with
-    # the GIL released; z3's reference counts are not thread-safe, so that aborted the process. Deferred instead.
-    z3.Z3_enable_concurrent_dec_ref(z3.main_ctx().ref())
-except ImportError:
-    z3 = None  # type: ignore
-    _HAS_Z3 = False
-
-
-def has_z3() -> bool:
-    """Whether the solver may be asked: z3 is importable."""
-    return _HAS_Z3
-
+# A collector run on another thread (pytest-xdist's receiver) finalizes terms while this thread is inside z3 with
+# the GIL released; z3's reference counts are not thread-safe, so that aborted the process. Deferred instead.
+z3.Z3_enable_concurrent_dec_ref(z3.main_ctx().ref())
 
 # Solver budget in z3 resource units, not milliseconds: a wall-clock limit lets machine load flip
 # a verdict. 50M units is ~8 CPU seconds at the ~6M units/s measured here, above the old 5 s
@@ -55,8 +42,8 @@ class QuerySolver:
     spent: ClassVar[int] = 0
 
     def __init__(self, rlimit: int) -> None:
-        self.context = required(z3).Context()
-        self.solver = required(z3).Solver(ctx=self.context)
+        self.context = z3.Context()
+        self.solver = z3.Solver(ctx=self.context)
         self.solver.set("rlimit", rlimit)
 
     def add(self, *terms: Any) -> None:
@@ -72,7 +59,7 @@ class QuerySolver:
         return verdict
 
     def model(self) -> Any:
-        return self.solver.model().translate(required(z3).main_ctx())
+        return self.solver.model().translate(z3.main_ctx())
 
 
 def bounded_solver(rlimit: int = DEFAULT_RLIMIT) -> QuerySolver:
@@ -88,14 +75,14 @@ def spent_units() -> int:
 def _z3_int(expr):
     """Wrap an expression so z3 treats it as an integer."""
     if isinstance(expr, int):
-        return required(z3).IntVal(expr)
+        return z3.IntVal(expr)
     return expr
 
 
 def _pow_to_mul(base, exp):
     """Turn an integer power into a product so z3's integer solver can see it."""
     if exp == 0:
-        return required(z3).IntVal(1)
+        return z3.IntVal(1)
     if exp < 0:
         return None  # a fraction, not an integer term
     out = base
@@ -106,11 +93,11 @@ def _pow_to_mul(base, exp):
 
 def _power(base: Any, exp: Any) -> Any:
     """``base ** exp`` for a symbolic ``exp``: uninterpreted, but at least 1 for ``base >= 1`` and ``exp >= 0``."""
-    if base is None or exp is None or not required(z3).is_int(_z3_int(exp)):
+    if base is None or exp is None or not z3.is_int(_z3_int(exp)):
         return None
     base, exp = _z3_int(base), _z3_int(exp)
-    value = required(z3).Function("fn_pow", *[required(z3).IntSort()] * 3)(base, exp)
-    return required(z3).If(required(z3).And(base >= 1, exp >= 0, value < 1), 1, value)
+    value = z3.Function("fn_pow", *[z3.IntSort()] * 3)(base, exp)
+    return z3.If(z3.And(base >= 1, exp >= 0, value < 1), 1, value)
 
 
 def _array_rank(arr: Any) -> int:
@@ -119,10 +106,19 @@ def _array_rank(arr: Any) -> int:
     sort = arr.sort()
     # ``z3.is_array_sort`` takes an EXPRESSION and reads its sort; handed a sort it raises
     # ``ast is not an expression``. The sort itself is what has to be classified here.
-    while isinstance(sort, required(z3).ArraySortRef):
+    while isinstance(sort, z3.ArraySortRef):
         rank += 1
         sort = sort.range()
     return rank
+
+
+#: How the terms of an n-ary expression join, two at a time.
+FOLDS: dict[type[sp.Basic], Callable[[Any, Any], Any]] = {
+    sp.Add: operator.add,
+    sp.Mul: operator.mul,
+    sp.Max: lambda out, a: z3.If(a > out, a, out),
+    sp.Min: lambda out, a: z3.If(a < out, a, out),
+}
 
 
 def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str, Any]) -> Any:
@@ -136,12 +132,12 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
         return None
 
     if isinstance(expr, (int, sp.Integer)):
-        return required(z3).IntVal(int(expr))
+        return z3.IntVal(int(expr))
 
     if isinstance(expr, sp.Symbol):
         name = str(expr)
         if name not in sym_cache:
-            sym_cache[name] = required(z3).Int(name)
+            sym_cache[name] = z3.Int(name)
         return sym_cache[name]
 
     if isinstance(expr, sp.Indexed):
@@ -150,14 +146,14 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
             return None
         arr_name = str(base)
         if arr_name not in arr_cache:
-            arr_cache[arr_name] = required(z3).Array(arr_name, required(z3).IntSort(), required(z3).IntSort())
+            arr_cache[arr_name] = z3.Array(arr_name, z3.IntSort(), z3.IntSort())
         arr = arr_cache[arr_name]
         if len(expr.indices) != 1:
             return None
         idx = _sympy_to_z3(expr.indices[0], sym_cache, arr_cache)
         if idx is None:
             return None
-        return required(z3).Select(arr, _z3_int(idx))
+        return z3.Select(arr, _z3_int(idx))
 
     if isinstance(expr, symbolic.Subscript):
         arr_name = str(expr.args[0])
@@ -166,10 +162,10 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
             return None
         if arr_name not in arr_cache:
             # Build a nested array type of the right rank; rank 1 is the common case.
-            range_sort = required(z3).IntSort()
+            range_sort = z3.IntSort()
             for _ in range(rank - 1):
-                range_sort = required(z3).ArraySort(required(z3).IntSort(), range_sort)
-            arr_cache[arr_name] = required(z3).Array(arr_name, required(z3).IntSort(), range_sort)
+                range_sort = z3.ArraySort(z3.IntSort(), range_sort)
+            arr_cache[arr_name] = z3.Array(arr_name, z3.IntSort(), range_sort)
         arr = arr_cache[arr_name]
         # The cache is keyed by NAME, so the same array read at two different ranks would apply
         # this rank's Select chain to the other's sort. z3 does not reject the ill-sorted term --
@@ -183,7 +179,7 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
             idx = _sympy_to_z3(idx_expr, sym_cache, arr_cache)
             if idx is None:
                 return None
-            cur = required(z3).Select(cur, _z3_int(idx))
+            cur = z3.Select(cur, _z3_int(idx))
         return cur
 
     if isinstance(expr, sp.Pow):
@@ -195,41 +191,9 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
             return _pow_to_mul(base, int(exp))
         return _power(base, _sympy_to_z3(exp, sym_cache, arr_cache))
 
-    if isinstance(expr, sp.Add):
+    if isinstance(expr, (sp.Add, sp.Mul, sp.Max, sp.Min)):
         terms = [_sympy_to_z3(a, sym_cache, arr_cache) for a in expr.args]
-        if any(t is None for t in terms):
-            return None
-        total = terms[0]
-        for t in terms[1:]:
-            total = total + t
-        return total
-
-    if isinstance(expr, sp.Mul):
-        factors = [_sympy_to_z3(a, sym_cache, arr_cache) for a in expr.args]
-        if any(f is None for f in factors):
-            return None
-        total = factors[0]
-        for f in factors[1:]:
-            total = total * f
-        return total
-
-    if isinstance(expr, sp.Max):
-        args = [_sympy_to_z3(a, sym_cache, arr_cache) for a in expr.args]
-        if any(a is None for a in args):
-            return None
-        out = args[0]
-        for a in args[1:]:
-            out = required(z3).If(a > out, a, out)
-        return out
-
-    if isinstance(expr, sp.Min):
-        args = [_sympy_to_z3(a, sym_cache, arr_cache) for a in expr.args]
-        if any(a is None for a in args):
-            return None
-        out = args[0]
-        for a in args[1:]:
-            out = required(z3).If(a < out, a, out)
-        return out
+        return None if any(t is None for t in terms) else functools.reduce(FOLDS[expr.func], terms)
 
     if isinstance(expr, (sp.floor, sp.ceiling)):
         # ``i // 2`` arrives as ``floor(i / 2)``: an integer numerator over a positive integer denominator floors
@@ -237,7 +201,7 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
         num, den = sp.fraction(sp.together(expr.args[0]))
         if den != 1:
             a = _sympy_to_z3(num, sym_cache, arr_cache)
-            if a is None or not den.is_Integer or den <= 0 or not required(z3).is_int(_z3_int(a)):
+            if a is None or not den.is_Integer or den <= 0 or not z3.is_int(_z3_int(a)):
                 return None
             a = _z3_int(a)
             return a / int(den) if isinstance(expr, sp.floor) else -((-a) / int(den))
@@ -248,7 +212,7 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
         then, other = (_sympy_to_z3(a, sym_cache, arr_cache) for a in expr.args[1:])
         if cond is None or cond is True or then is None or other is None:
             return then if cond is True else None
-        return required(z3).If(cond, _z3_int(then), _z3_int(other))
+        return z3.If(cond, _z3_int(then), _z3_int(other))
 
     if isinstance(expr, sp.Sum):
         return sum_term(expr, sym_cache, arr_cache)
@@ -256,11 +220,11 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
     if not isinstance(expr, sp.Function):
         return None
     args = [_sympy_to_z3(a, sym_cache, arr_cache) for a in expr.args]
-    if any(a is None or not required(z3).is_int(_z3_int(a)) for a in args):
+    if any(a is None or not z3.is_int(_z3_int(a)) for a in args):
         return None
     args = [_z3_int(a) for a in args]
     name = type(expr).__name__
-    If = required(z3).If
+    If = z3.If
     if isinstance(expr, sp.Abs):
         return If(args[0] < 0, -args[0], args[0])
     if len(args) == 2:
@@ -272,7 +236,7 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
         if isinstance(expr, symbolic.int_floor):
             # C's truncation: the floor where the quotient is nonnegative, else the ceiling
             ceiling = -If(b < 0, a / (-b), (-a) / b)
-            And, Or = required(z3).And, required(z3).Or
+            And, Or = z3.And, z3.Or
             return If(Or(And(a >= 0, b > 0), And(a <= 0, b < 0)), floor, ceiling)
         if isinstance(expr, symbolic.int_ceil):
             return -If(b < 0, a / (-b), (-a) / b)
@@ -286,7 +250,7 @@ def _sympy_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str,
             return _power(a, b)
     # Any other function is uninterpreted: equal arguments give equal values, which is all a proof for every
     # interpretation may rely on
-    return required(z3).Function(f"fn_{name}", *[required(z3).IntSort()] * (len(args) + 1))(*args)
+    return z3.Function(f"fn_{name}", *[z3.IntSort()] * (len(args) + 1))(*args)
 
 
 def sum_term(expr: sp.Sum, sym_cache: dict[str, Any], arr_cache: dict[str, Any]) -> Any:
@@ -294,21 +258,20 @@ def sum_term(expr: sp.Sum, sym_cache: dict[str, Any], arr_cache: dict[str, Any])
     of one summand over one range are one value, and nothing else is known of a sum."""
     if len(expr.limits) != 1:
         return None
-    z = required(z3)
     name, low, high = expr.limits[0]
     # The bound variable is no symbol of the program: it hides one of its name in the summand alone
-    bound = z.Int(str(name))
+    bound = z3.Int(str(name))
     summand = _sympy_to_z3(expr.function, {**sym_cache, str(name): bound}, arr_cache)
     lo, hi = (_sympy_to_z3(end, sym_cache, arr_cache) for end in (low, high))
-    if any(term is None or not z.is_int(_z3_int(term)) for term in (summand, lo, hi)):
+    if any(term is None or not z3.is_int(_z3_int(term)) for term in (summand, lo, hi)):
         return None
     # One spelling per summand, whatever order its terms were written in. Z3 sorts them by the numbers of the terms,
     # which depend on the queries before
-    summand = z.simplify(_z3_int(summand), som=True, sort_sums=True)
-    if z.is_add(summand):
-        summand = z.Sum(sorted(summand.children(), key=lambda term: term.sexpr()))
-    body = z.Lambda([bound], summand)
-    total = z.Function("sum", z.ArraySort(z.IntSort(), z.IntSort()), z.IntSort(), z.IntSort(), z.IntSort())
+    summand = z3.simplify(_z3_int(summand), som=True, sort_sums=True)
+    if z3.is_add(summand):
+        summand = z3.Sum(sorted(summand.children(), key=lambda term: term.sexpr()))
+    body = z3.Lambda([bound], summand)
+    total = z3.Function("sum", z3.ArraySort(z3.IntSort(), z3.IntSort()), z3.IntSort(), z3.IntSort(), z3.IntSort())
     return total(body, _z3_int(lo), _z3_int(hi))
 
 
@@ -319,12 +282,11 @@ def element_predicate(expr: sp.Rel, sym_cache: dict[str, Any], arr_cache: dict[s
     if not isinstance(load, symbolic.Subscript) or not isinstance(constant, sp.Float) or len(load.args) != 2:
         return None
     index = _sympy_to_z3(load.args[1], sym_cache, arr_cache)
-    if index is None or not required(z3).is_int(index):
+    if index is None or not z3.is_int(index):
         return None
-    z = required(z3)
     side = "l" if load is expr.lhs else "r"
     name = f"{load.args[0]}_{type(expr).__name__}_{side}_{constant}"
-    return z.Function(name, z.IntSort(), z.BoolSort())(index)
+    return z3.Function(name, z3.IntSort(), z3.BoolSort())(index)
 
 
 def _bool_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str, Any]) -> Any:
@@ -355,44 +317,13 @@ def _bool_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str, 
     # keeps ``AND`` / ``OR`` / ``NOT`` as function nodes rather than folding them to sympy's,
     # so a guard collected off a ConditionalBlock arrives in this form and used to fall through
     # to ``None`` here -- silently disarming every guard-dependent proof.
-    func = str(expr.func) if isinstance(expr, sp.Basic) else ""
+    func = str(expr.func).upper() if isinstance(expr, sp.Basic) else ""
     if func in ("AND", "OR"):
         args = [_bool_to_z3(a, sym_cache, arr_cache) for a in expr.args]
-        if any(a is None for a in args):
-            return None
-        joiner = required(z3).And if func == "AND" else required(z3).Or
-        out = args[0]
-        for a in args[1:]:
-            out = joiner(out, a)
-        return out
-
+        return None if any(a is None for a in args) else functools.reduce(z3.And if func == "AND" else z3.Or, args)
     if func == "NOT":
         arg = _bool_to_z3(expr.args[0], sym_cache, arr_cache)
-        return None if arg is None else required(z3).Not(arg)
-
-    if isinstance(expr, sp.And):
-        args = [_bool_to_z3(a, sym_cache, arr_cache) for a in expr.args]
-        if any(a is None for a in args):
-            return None
-        out = args[0]
-        for a in args[1:]:
-            out = required(z3).And(out, a)
-        return out
-
-    if isinstance(expr, sp.Or):
-        args = [_bool_to_z3(a, sym_cache, arr_cache) for a in expr.args]
-        if any(a is None for a in args):
-            return None
-        out = args[0]
-        for a in args[1:]:
-            out = required(z3).Or(out, a)
-        return out
-
-    if isinstance(expr, sp.Not):
-        arg = _bool_to_z3(expr.args[0], sym_cache, arr_cache)
-        if arg is None:
-            return None
-        return required(z3).Not(arg)
+        return None if arg is None else z3.Not(arg)
 
     return None
 
@@ -400,7 +331,7 @@ def _bool_to_z3(expr: sp.Basic, sym_cache: dict[str, Any], arr_cache: dict[str, 
 def iteration_copy(name: str, iteration: str) -> Any:
     """The z3 constant for the value ``name`` has in one of the iterations compared. Its quote keeps it apart from every
     symbol of the program: a program may well have an ``i_1`` next to the ``i`` it is asked about."""
-    return required(z3).Int(f"{name}'{iteration}")
+    return z3.Int(f"{name}'{iteration}")
 
 
 def _iter_bounds(i: Any, start: Any, end: Any, step: Any, widen: bool = False) -> list[Any]:
@@ -410,17 +341,17 @@ def _iter_bounds(i: Any, start: Any, end: Any, step: Any, widen: bool = False) -
                   property of EVERY pair of iterations, a larger domain only makes the proof harder, never wrong.
     """
     if isinstance(start, (int, sp.Integer)):
-        start_z = required(z3).IntVal(int(start))
+        start_z = z3.IntVal(int(start))
     else:
         start_z = _sympy_to_z3(start, {}, {})
     if isinstance(end, (int, sp.Integer)):
-        end_z = required(z3).IntVal(int(end))
+        end_z = z3.IntVal(int(end))
     else:
         end_z = _sympy_to_z3(end, {}, {})
     # Both bounds must be INTEGER terms. A bound that translated to an array read (or anything
     # else non-arithmetic) builds an ill-sorted ``i >= start``, and z3 answers that by aborting the
     # process inside ``Z3_solver_assert`` rather than raising -- so it has to be caught here.
-    start_z, end_z = (None if b is None or not required(z3).is_int(b) else b for b in (start_z, end_z))
+    start_z, end_z = (None if b is None or not z3.is_int(b) else b for b in (start_z, end_z))
     if (start_z is None or end_z is None) and not (widen and (start_z is not None or end_z is not None)):
         return []
     try:
@@ -443,7 +374,7 @@ def _iter_bounds(i: Any, start: Any, end: Any, step: Any, widen: bool = False) -
         # Int term, so it silently lost this constraint and every strided loop was reasoned about
         # as if it stepped by one. ``%`` is SMT-LIB ``mod``; the magnitude is what is asked for
         # because divisibility does not care which way the loop travels.
-        cons.append((i - start_z) % required(z3).IntVal(abs(step_v)) == 0)
+        cons.append((i - start_z) % z3.IntVal(abs(step_v)) == 0)
     return cons
 
 
@@ -454,15 +385,15 @@ def prove_unsat(antecedent: Any, consequent: Any, rlimit: int = DEFAULT_RLIMIT) 
     # An ill-sorted term reaches z3 as a process ABORT, not an exception, so every query is
     # sort-checked before the solver sees it. Callers build these from translated sympy, where a
     # single untranslatable subterm can leave a non-boolean behind.
-    if not (required(z3).is_bool(antecedent) and required(z3).is_bool(consequent)):
+    if not (z3.is_bool(antecedent) and z3.is_bool(consequent)):
         return None
     s = bounded_solver(rlimit)
     s.add(antecedent)
-    s.add(required(z3).Not(consequent))
+    s.add(z3.Not(consequent))
     r = s.check()
-    if r == required(z3).unsat:
+    if r == z3.unsat:
         return True
-    if r == required(z3).sat:
+    if r == z3.sat:
         return False
     return None
 
@@ -471,7 +402,7 @@ def assumed(antecedent: Any, facts: Any, terms: list[Any]) -> Any:
     """``antecedent`` with what ``facts`` (a
     :class:`~dace.transformation.passes.parallelization.facts.SolverFacts`) let the solver assume about ``terms``."""
     extra = facts.axioms(terms) if facts is not None else []
-    return required(z3).And(antecedent, *extra) if extra else antecedent
+    return z3.And(antecedent, *extra) if extra else antecedent
 
 
 def prove_assuming(
@@ -505,9 +436,6 @@ def prove_injective_write(
                   iterations that satisfy it write, so two of them must differ.
     :returns: ``True`` if z3 proves injectivity; ``False``/``None`` otherwise.
     """
-    if not _HAS_Z3:
-        return None
-
     sym_cache: dict[str, Any] = {}
     arr_cache: dict[str, Any] = {}
 
@@ -531,7 +459,7 @@ def prove_injective_write(
         if held is None:
             return None
         runs += [] if held is True else [held]
-    antecedent = required(z3).And(i1 != i2, *bounds, *runs)
+    antecedent = z3.And(i1 != i2, *bounds, *runs)
     return prove_assuming(antecedent, w1 != w2, facts, [w1, w2, *bounds], rlimit)
 
 
@@ -562,9 +490,6 @@ def prove_disjoint_write_ranges(
     :param hi_expr: Upper (inclusive) bound of the written interval, in terms of ``itervar``.
     :returns: ``True`` if z3 proves disjointness; ``False``/``None`` otherwise.
     """
-    if not _HAS_Z3:
-        return None
-
     sym_cache: dict[str, Any] = {}
     arr_cache: dict[str, Any] = {}
 
@@ -583,8 +508,8 @@ def prove_disjoint_write_ranges(
     if not bounds:
         return None
 
-    antecedent = required(z3).And(i1 != i2, *bounds)
-    consequent = required(z3).Not(required(z3).And(lo1 <= hi2, lo2 <= hi1))
+    antecedent = z3.And(i1 != i2, *bounds)
+    consequent = z3.Not(z3.And(lo1 <= hi2, lo2 <= hi1))
     return prove_assuming(antecedent, consequent, facts, [lo1, hi1, lo2, hi2, *bounds], rlimit)
 
 
@@ -629,8 +554,6 @@ def prove_disjoint_access_boxes(
     :param box2: The same for the second access; must have the same rank.
     :returns: ``True`` if z3 proves disjointness; ``False``/``None`` otherwise.
     """
-    if not _HAS_Z3:
-        return None
     if len(box1) != len(box2) or not box1:
         return None
 
@@ -651,7 +574,7 @@ def prove_disjoint_access_boxes(
         # Every bound must be an INTEGER term. A partially-applied array read comes back as an
         # array, and comparing one with ``<=`` builds an ill-sorted term that segfaults z3 rather
         # than raising, so the check has to happen before the term is built, not inside the solver.
-        if any(t is None or not required(z3).is_int(t) for t in (a1, b1, a2, b2)):
+        if any(t is None or not z3.is_int(t) for t in (a1, b1, a2, b2)):
             return None
         intersects += [a1 <= b2, a2 <= b1]
 
@@ -659,8 +582,8 @@ def prove_disjoint_access_boxes(
     if not bounds:
         return None
 
-    antecedent = required(z3).And(i1 != i2, *bounds)
-    consequent = required(z3).Not(required(z3).And(*intersects))
+    antecedent = z3.And(i1 != i2, *bounds)
+    consequent = z3.Not(z3.And(*intersects))
     return prove_assuming(antecedent, consequent, facts, [*intersects, *bounds])
 
 
@@ -718,8 +641,8 @@ def _overlap_pair(
         order_cons = w > r
     guards = [g for g in (wg, gz) if g is not True]
     terms = [*wzs, *rzs, *bounds, *guards]
-    antecedent = required(z3).And(order_cons, *bounds, *guards)
-    differ = required(z3).Or(*[wd != rd for wd, rd in zip(wzs, rzs)])
+    antecedent = z3.And(order_cons, *bounds, *guards)
+    differ = z3.Or(*[wd != rd for wd, rd in zip(wzs, rzs)])
     return prove_assuming(antecedent, differ, facts, terms)
 
 
@@ -743,8 +666,6 @@ def prove_read_ahead(
 
     :returns: ``True`` when the solver proves it, ``False``/``None`` otherwise.
     """
-    if not _HAS_Z3:
-        return None
     return _overlap_pair(write_expr, read_expr, read_guard, itervar, start, end, step, "raw_le", facts)
 
 
@@ -767,8 +688,6 @@ def prove_no_write_after_read(
 
     :returns: ``True`` when the solver proves it, ``False``/``None`` otherwise.
     """
-    if not _HAS_Z3:
-        return None
     return _overlap_pair(write_expr, read_expr, read_guard, itervar, start, end, step, "war", facts)
 
 
@@ -795,9 +714,6 @@ def classify_read_write_pair(
     * ``'RAW'``  -- a true read-after-write alias exists (must stay sequential);
     * ``None``   -- the solver gave up or the expressions could not be encoded.
     """
-    if not _HAS_Z3:
-        return None
-
     no_overlap_raw = _overlap_pair(
         write_expr,
         read_expr,
@@ -897,12 +813,12 @@ def encode_side(suffix: str, index: tuple[sp.Basic, ...], iters: tuple[IterRange
 
     bounds = []
     for name, start, end, step in iters:
-        domain = _iter_bounds(required(z3).Int(name + suffix), local(start), local(end), step)
+        domain = _iter_bounds(z3.Int(name + suffix), local(start), local(end), step)
         if not domain:
             return None
         bounds += domain
     terms = [_sympy_to_z3(local(e), sym_cache, {}) for e in index]
-    if any(t is None or not required(z3).is_int(t) for t in terms):
+    if any(t is None or not z3.is_int(t) for t in terms):
         return None
     return bounds, terms
 
@@ -917,9 +833,9 @@ class NeedsComputed(NamedTuple):
 def selects(term: Any, found: dict[str, list[Any]]) -> None:
     """Collect every ``Select(array, index)`` in ``term`` by array name, those under a binder (the summand of
     :func:`sum_term`) excepted: their index is no term of the query."""
-    if required(z3).is_quantifier(term):
+    if z3.is_quantifier(term):
         return
-    if required(z3).is_select(term):
+    if z3.is_select(term):
         found.setdefault(str(term.arg(0)), []).append(term.arg(1))
     for child in term.children():
         selects(child, found)
@@ -927,9 +843,9 @@ def selects(term: Any, found: dict[str, list[Any]]) -> None:
 
 def table_term(values: tuple[int, ...]) -> Any:
     """The array that holds ``values`` at ``0..len - 1``."""
-    table = required(z3).K(required(z3).IntSort(), required(z3).IntVal(0))
+    table = z3.K(z3.IntSort(), z3.IntVal(0))
     for index, value in enumerate(values):
-        table = required(z3).Store(table, index, int(value))
+        table = z3.Store(table, index, int(value))
     return table
 
 
@@ -942,7 +858,7 @@ def element_range(fact: Any, sym_cache: dict[str, Any]) -> tuple[Any, Any] | Non
         None if b is None else _sympy_to_z3(symbolic.pystr_to_symbolic(str(b)), sym_cache, {})
         for b in (fact.lo, fact.hi)
     ]
-    if any(b is not None and not required(z3).is_int(b) for b in bounds):
+    if any(b is not None and not z3.is_int(b) for b in bounds):
         return None
     # An integer entry above a strict bound is at least one more
     return (bounds[0] + 1 if fact.strict and bounds[0] is not None else bounds[0]), bounds[1]
@@ -953,7 +869,7 @@ def declared_bound(bound: Any, sym_cache: dict[str, Any]) -> Any | None:
     if bound is None:
         return None
     term = _sympy_to_z3(symbolic.pystr_to_symbolic(str(bound)), sym_cache, {})
-    return term if term is not None and required(z3).is_int(term) else None
+    return term if term is not None and z3.is_int(term) else None
 
 
 def segment_width(fact: Any, at: Any, sym_cache: dict[str, Any], arrays: dict[str, Any]) -> Any | None:
@@ -962,7 +878,7 @@ def segment_width(fact: Any, at: Any, sym_cache: dict[str, Any], arrays: dict[st
     if fact.element is None:
         return declared_bound(fact.width, sym_cache)
     term = _sympy_to_z3(symbolic.pystr_to_symbolic(str(fact.width)), {**sym_cache, fact.element: at}, arrays)
-    return term if term is not None and required(z3).is_int(term) else None
+    return term if term is not None and z3.is_int(term) else None
 
 
 def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dict[str, Any]) -> list[Any] | None:
@@ -970,14 +886,13 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
     witness reads: a witness may choose only contents the program declares possible. ``None`` when a fact's kind is
     not stated here: admitting a model that may break it would name a counterexample no admissible input realizes,
     so the caller refuses the query instead."""
-    z = required(z3)
     terms: list[Any] = []
     pairs = [(a, b) for k, a in enumerate(xs) for b in xs[k + 1 :]]
     for fact in facts:
         bounds = element_range(fact, sym_cache)
         if bounds is not None:
             for x in xs:
-                element = z.Select(array, x)
+                element = z3.Select(array, x)
                 terms += [
                     c
                     for c in (bounds[0] is None or bounds[0] <= element, bounds[1] is None or element <= bounds[1])
@@ -986,22 +901,22 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
         elif fact.kind is symbolic.FactKind.DISTINCT and fact.group is symbolic.DistinctGroup.ALL:
             low, high = declared_bound(fact.lo, sym_cache), declared_bound(fact.hi, sym_cache)
             for x in xs:
-                element = z.Select(array, x)
+                element = z3.Select(array, x)
                 spared = [] if fact.sentinel is None else [element == fact.sentinel]
                 inside = [c for c in (low is None or low <= element, high is None or element <= high) if c is not True]
                 if inside:
-                    terms.append(z.Or(*spared, z.And(*inside)))
+                    terms.append(z3.Or(*spared, z3.And(*inside)))
             for a, b in pairs:
-                left, right = z.Select(array, a), z.Select(array, b)
+                left, right = z3.Select(array, a), z3.Select(array, b)
                 spared = [] if fact.sentinel is None else [left == fact.sentinel]
-                terms.append(z.Or(a == b, left != right, *spared))
+                terms.append(z3.Or(a == b, left != right, *spared))
         elif fact.is_distinct(symbolic.DistinctGroup.SPAN):
             low, high = declared_bound(fact.lo, sym_cache), declared_bound(fact.hi, sym_cache)
             if low is None or high is None:
                 return None
             for a, b in pairs:
-                covered = z.And(low <= a, a <= high, low <= b, b <= high, a != b)
-                terms.append(z.Implies(covered, z.Select(array, a) != z.Select(array, b)))
+                covered = z3.And(low <= a, a <= high, low <= b, b <= high, a != b)
+                terms.append(z3.Implies(covered, z3.Select(array, a) != z3.Select(array, b)))
         elif fact.kind is symbolic.FactKind.ORDER:
             low, high = (declared_bound(b, sym_cache) for b in (fact.lo, fact.hi))
             for a, b in pairs:
@@ -1011,8 +926,8 @@ def declared_element_terms(facts: Any, array: Any, xs: list[Any], sym_cache: dic
                         return None
                     inside = [c for c in (low is None or low <= first, high is None or second <= high) if c is not True]
                     terms.append(
-                        z.Implies(
-                            z.And(first < second, *inside), z.Select(array, first) + width <= z.Select(array, second)
+                        z3.Implies(
+                            z3.And(first < second, *inside), z3.Select(array, first) + width <= z3.Select(array, second)
                         )
                     )
         else:
@@ -1078,7 +993,7 @@ def find_conflict_witness(
     iterators = {it[0] for it in outer + first_iters + second_iters + kill_iters}
     allowed = iterators | sizes | set(fixed)
     conditions = [sp.sympify(term[0]) for guard in (*guards, *(kill[3] for kill in kills)) for term in guard]
-    if not _HAS_Z3 or len(first) != len(second) or not admissible(exprs, allowed):
+    if len(first) != len(second) or not admissible(exprs, allowed):
         return None
     if any({s.name for s in e.free_symbols} - allowed or not is_interpreted_guard(e) for e in conditions):
         return None
@@ -1100,7 +1015,7 @@ def find_conflict_witness(
     if None in sides or shared is None or None in held:
         return None
     carrier, _, _, step = first_iters[0]
-    earlier, later = required(z3).Int(carrier + "__a"), required(z3).Int(carrier + "__b")
+    earlier, later = z3.Int(carrier + "__a"), z3.Int(carrier + "__b")
     # Two ordered iterations belong to the domain: a parameter value under which the loop runs once orders nothing
     domain = [*shared[0], *sides[0][0], *sides[1][0], *declared]
     domain.append(earlier < later if int(symbolic.evaluate(step, {})) > 0 else earlier > later)
@@ -1113,12 +1028,10 @@ def find_conflict_witness(
             return None
         hit = [*side[0], *runs, *(a == b for a, b in zip(side[1], sides[1][1]))]
         if same:
-            hit.append(
-                required(z3).Or(*(required(z3).Int(it[0] + suffix) != required(z3).Int(it[0] + "__b") for it in iters))
-            )
-        bound = [required(z3).Int(it[0] + suffix) for it in iters]
-        hit = required(z3).And(required(z3).Int(carrier + suffix) == later, *hit)
-        conflict.append(required(z3).Not(required(z3).Exists(bound, hit)))
+            hit.append(z3.Or(*(z3.Int(it[0] + suffix) != z3.Int(it[0] + "__b") for it in iters)))
+        bound = [z3.Int(it[0] + suffix) for it in iters]
+        hit = z3.And(z3.Int(carrier + suffix) == later, *hit)
+        conflict.append(z3.Not(z3.Exists(bound, hit)))
     in_bounds = []
     for dim, extent in enumerate(shape):
         if extent is None or not admissible([sp.sympify(extent)], sizes):
@@ -1139,7 +1052,7 @@ def find_conflict_witness(
             conflict += [
                 0 <= x,
                 x < len(tables[name]),
-                required(z3).Select(arr_cache[name], x) == required(z3).Select(table, x),
+                z3.Select(arr_cache[name], x) == z3.Select(table, x),
             ]
     # Chosen guard inputs hold only contents the program declares possible; a declared fact the encoding cannot
     # state over the read elements (an unhandled kind, or a multi-dimensional input whose flattened read indices do
@@ -1149,7 +1062,7 @@ def find_conflict_witness(
     for name in sorted((declared_arrays or {}).keys() & reads.keys() - tables.keys() - set(computed)):
         if not declared_arrays[name]:
             continue
-        if name not in arr_cache or arr_cache[name].range() != required(z3).IntSort():
+        if name not in arr_cache or arr_cache[name].range() != z3.IntSort():
             return None
         terms = declared_element_terms(declared_arrays[name], arr_cache[name], reads[name], sym_cache)
         if terms is None:
@@ -1159,16 +1072,16 @@ def find_conflict_witness(
         bounds = element_range(fact, sym_cache)
         if bounds is None or array not in reads:
             continue
-        everywhere = required(z3).Int("__element")
+        everywhere = z3.Int("__element")
         for x in (*reads[array], everywhere):
-            element = required(z3).Select(arr_cache[array], x)
+            element = z3.Select(arr_cache[array], x)
             held_range = [
                 c
                 for c in (bounds[0] is None or bounds[0] <= element, bounds[1] is None or element <= bounds[1])
                 if c is not True
             ]
             if x is everywhere:
-                universal.append(required(z3).ForAll([everywhere], required(z3).And(*held_range)))
+                universal.append(z3.ForAll([everywhere], z3.And(*held_range)))
             else:
                 conflict += held_range
     quantified = sorted(set(computed) & reads.keys())
@@ -1185,11 +1098,11 @@ def find_conflict_witness(
     end = spent_units() + rlimit
     solver = bounded_solver(rlimit)
     domain += in_bounds
-    solver.add(*domain, *conflict, *(required(z3).Int(name) >= 1 for name in sorted(sizes)))
+    solver.add(*domain, *conflict, *(z3.Int(name) >= 1 for name in sorted(sizes)))
     verdict = solver.check()
-    if verdict == required(z3).unknown:
+    if verdict == z3.unknown:
         return BudgetExpired()
-    if verdict != required(z3).sat:
+    if verdict != z3.sat:
         return None
     model = solver.model()
     if (params or quantified) and not conflicts_for_every(
@@ -1210,7 +1123,7 @@ def find_conflict_witness(
     # A parameter that bounds a loop decides which iterations exist, so the example names the value it rests on
     bounds = [sp.sympify(b) for it in outer + first_iters + second_iters for b in it[1:3]]
     shown += sorted({s.name for e in bounds for s in e.free_symbols} & set(params))
-    witness = {name: model.eval(required(z3).Int(name), model_completion=True).as_long() for name in shown}
+    witness = {name: model.eval(z3.Int(name), model_completion=True).as_long() for name in shown}
     witness.update(
         guard_elements(model, guards, first_iters, second_iters, sym_cache, arr_cache, set(), computed | tables.keys())
     )
@@ -1260,16 +1173,16 @@ def encode_guard(
     for expr, holds in guard:
         expr = local_names(expr, iters, suffix)
         if expr in (sp.true, sp.false):
-            term = required(z3).BoolVal(bool(expr))
+            term = z3.BoolVal(bool(expr))
         elif isinstance(expr, (sp.logic.boolalg.Boolean, sp.Rel)) or str(expr.func) in ("AND", "OR", "NOT"):
             term = _bool_to_z3(expr, sym_cache, arr_cache)
             term = None if term is True else term
         else:
             value = _sympy_to_z3(expr, sym_cache, arr_cache)
-            term = None if value is None or not required(z3).is_int(value) else value != 0
+            term = None if value is None or not z3.is_int(value) else value != 0
         if term is None:
             return None
-        terms.append(term if holds else required(z3).Not(term))
+        terms.append(term if holds else z3.Not(term))
     return terms
 
 
@@ -1289,7 +1202,7 @@ def conflicts_for_every(
     would read as no limit) shows nothing."""
     if rlimit <= 0:
         return False
-    z3m = required(z3)
+    z3m = z3
     variables = {str(v): v for v in z3m.z3util.get_vars(z3m.And(*domain, *conflict))}
     names = set(variables)
     # Iterators and the input arrays a branch condition reads: chosen per value of the parameters
@@ -1305,7 +1218,6 @@ def conflicts_for_every(
 
 __all__ = [
     "find_conflict_witness",
-    "has_z3",
     "prove_injective_write",
     "prove_disjoint_write_ranges",
     "prove_read_ahead",

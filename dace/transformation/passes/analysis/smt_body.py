@@ -26,9 +26,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import z3
+
 from dace.frontend.python import astutils
-from dace.optionals import required
-from dace.transformation.passes.analysis.smt_dependence import has_z3, z3
 
 #: Encoding width. Wide enough that a body masking to 8, 16 or 32 bits never overflows into it.
 DEFAULT_WIDTH = 64
@@ -53,8 +53,8 @@ def fit(term: Any, bits: int, signed: bool, width: int) -> Any:
     """``term`` truncated to ``bits`` and extended back to ``width`` the way a ``bits``-wide value converts."""
     if bits >= width:
         return term
-    low = required(z3).Extract(bits - 1, 0, term)
-    return required(z3).SignExt(width - bits, low) if signed else required(z3).ZeroExt(width - bits, low)
+    low = z3.Extract(bits - 1, 0, term)
+    return z3.SignExt(width - bits, low) if signed else z3.ZeroExt(width - bits, low)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,17 +82,17 @@ COMPARES = {
     False: {
         ast.Eq: lambda a, b: a == b,
         ast.NotEq: lambda a, b: a != b,
-        ast.Lt: lambda a, b: required(z3).ULT(a, b),
-        ast.LtE: lambda a, b: required(z3).ULE(a, b),
-        ast.Gt: lambda a, b: required(z3).UGT(a, b),
-        ast.GtE: lambda a, b: required(z3).UGE(a, b),
+        ast.Lt: lambda a, b: z3.ULT(a, b),
+        ast.LtE: lambda a, b: z3.ULE(a, b),
+        ast.Gt: lambda a, b: z3.UGT(a, b),
+        ast.GtE: lambda a, b: z3.UGE(a, b),
     },
 }
 
 
 def convert(value: Any, bits: int, signed: bool, width: int) -> CInt:
     """``value``, a :class:`CInt` or a truth value, converted to a C++ integer type."""
-    term = value.term if isinstance(value, CInt) else required(z3).If(value, constant(1, width), constant(0, width))
+    term = value.term if isinstance(value, CInt) else z3.If(value, constant(1, width), constant(0, width))
     return CInt(fit(term, bits, signed, width), bits, signed)
 
 
@@ -120,15 +120,15 @@ def c_literal(value: int, width: int) -> CInt | None:
 def c_binary(op: ast.operator, left: Any, right: Any, width: int) -> CInt | None:
     if isinstance(op, (ast.LShift, ast.RShift)):
         bits, signed = promoted_type(left)
-        count = required(z3).simplify(convert(right, *promoted_type(right), width).term)
+        count = z3.simplify(convert(right, *promoted_type(right), width).term)
         # A count outside the type is undefined in C++, and an unknown one may be
-        if not required(z3).is_bv_value(count) or not 0 <= count.as_signed_long() < bits:
+        if not z3.is_bv_value(count) or not 0 <= count.as_signed_long() < bits:
             return None
         term = convert(left, bits, signed, width).term
         if isinstance(op, ast.LShift):
             shifted = term << count
         else:
-            shifted = term >> count if signed else required(z3).LShR(term, count)
+            shifted = term >> count if signed else z3.LShR(term, count)
         return CInt(fit(shifted, bits, signed, width), bits, signed)
     apply = BINOPS.get(type(op))
     if apply is None:
@@ -147,7 +147,7 @@ def encode_expr(node: ast.AST, env: Mapping[str, Any], width: int) -> Any | None
         parts = [encode_expr(value, env, width) for value in node.values]
         if any(part is None for part in parts):
             return None
-        joiner = required(z3).And if isinstance(node.op, ast.And) else required(z3).Or
+        joiner = z3.And if isinstance(node.op, ast.And) else z3.Or
         return joiner([truth(part) for part in parts])
     if isinstance(node, ast.Call):
         kind = cast_target(node)
@@ -158,7 +158,7 @@ def encode_expr(node: ast.AST, env: Mapping[str, Any], width: int) -> Any | None
         if operand is None:
             return None
         if isinstance(node.op, ast.Not):
-            return required(z3).Not(truth(operand))
+            return z3.Not(truth(operand))
         if not isinstance(node.op, (ast.Invert, ast.USub)):
             return None
         kind = promoted_type(operand)
@@ -183,7 +183,7 @@ def encode_expr(node: ast.AST, env: Mapping[str, Any], width: int) -> Any | None
         compare = COMPARES[kind[1]].get(type(node.ops[0]))
         return None if compare is None else compare(first, second)
     cond = encode_expr(node.test, env, width)
-    return None if cond is None else CInt(required(z3).If(truth(cond), first, second), *kind)
+    return None if cond is None else CInt(z3.If(truth(cond), first, second), *kind)
 
 
 def merge_branches(cond: Any, then_env: Mapping[str, CInt], else_env: Mapping[str, CInt]) -> dict[str, CInt] | None:
@@ -195,7 +195,7 @@ def merge_branches(cond: Any, then_env: Mapping[str, CInt], else_env: Mapping[st
         if (then_val.bits, then_val.signed) != (else_val.bits, else_val.signed):
             return None
         same = then_val.term is else_val.term
-        term = then_val.term if same else required(z3).If(cond, then_val.term, else_val.term)
+        term = then_val.term if same else z3.If(cond, then_val.term, else_val.term)
         merged[name] = CInt(term, then_val.bits, then_val.signed)
     return merged
 
@@ -252,8 +252,6 @@ def encode_body(
     :param types: the ``(bits, signed)`` type of each name the code generator declares, such as an output connector.
     :returns: the environment after the body, or ``None`` if any construct is unsupported.
     """
-    if not has_z3():
-        return None
     try:
         module = ast.parse(astutils._remove_outer_indentation(code))
     except SyntaxError:
@@ -270,12 +268,12 @@ def cast_target(node: ast.Call) -> tuple[int, bool] | None:
 
 def bitvec(name: str, width: int = DEFAULT_WIDTH) -> Any:
     """A fresh bitvector variable to stand for one input of the body."""
-    return required(z3).BitVec(name, width)
+    return z3.BitVec(name, width)
 
 
 def constant(value: int, width: int = DEFAULT_WIDTH) -> Any:
     """``value`` as a bitvector literal of ``width`` bits."""
-    return required(z3).BitVecVal(value, width)
+    return z3.BitVecVal(value, width)
 
 
 def truth(value: Any) -> Any:

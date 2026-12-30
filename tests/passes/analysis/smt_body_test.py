@@ -14,8 +14,6 @@ import pytest
 
 from dace.transformation.passes.analysis import smt_body
 
-pytestmark = pytest.mark.skipif(not smt_body.has_z3(), reason="needs z3")
-
 WIDTH = 64
 
 

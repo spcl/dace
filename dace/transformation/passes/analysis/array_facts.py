@@ -26,6 +26,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 import sympy
+import z3
 
 from dace import data as dt
 from dace import dtypes, graphlib, subsets, symbolic
@@ -33,7 +34,6 @@ from dace.frontend.operations import detect_reduction_type
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan, ScanOp, segmented
-from dace.optionals import required
 from dace.sdfg import nodes
 from dace.sdfg.analysis.cfg import collect_enclosing_conditions
 from dace.sdfg.sdfg import SDFG, interstate_bound_names
@@ -54,7 +54,6 @@ from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import canon_stats, loop_analysis, smt_dependence
 from dace.transformation.passes.analysis.analysis import covers_full_extent
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
-from dace.transformation.passes.analysis.smt_dependence import z3
 
 #: What :func:`collect_enclosing_conditions` returns for an unguarded block.
 UNGUARDED = symbolic.pystr_to_symbolic("True")
@@ -656,13 +655,12 @@ def row_copy_fact(block: ControlFlowBlock, name: str, desc: dt.Data) -> symbolic
 
 def prove_never_equal(value: Any, constant: int, itervar: str, start: Any, end: Any, step: Any) -> bool | None:
     """Whether ``value`` differs from ``constant`` on every iteration of ``[start, end]`` by ``step``."""
-    z = required(z3)
-    i = z.Int(itervar)
+    i = z3.Int(itervar)
     term = smt_dependence._sympy_to_z3(value, {itervar: i}, {})
     domain = smt_dependence._iter_bounds(i, start, end, step)
-    if term is None or not domain or not z.is_int(term):
+    if term is None or not domain or not z3.is_int(term):
         return None
-    return smt_dependence.prove_unsat(z.And(*domain), term != constant)
+    return smt_dependence.prove_unsat(z3.And(*domain), term != constant)
 
 
 def value_range(value: Any, itervar: str, start: Any, end: Any) -> tuple[Any, Any]:
@@ -2327,8 +2325,6 @@ def conflict_free_under_facts(
     reads they make of their own element are no reads. ``assumed`` are ``(array, fact)`` pairs a runtime check
     establishes before ``loop``.
     """
-    if not smt_dependence.has_z3():
-        return None
     values = entry_values(loop)
     bounds = resolved_range(loop, values)
     if bounds is None or runs_at_most_once(loop, bounds):
@@ -2523,7 +2519,6 @@ def segment_hypotheses(sdfg: SDFG, loop: LoopRegion, name: str, symbols: SymbolR
 
 def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any], sym_cache: dict[str, Any]) -> list:
     """The instances of each fact over the array reads appearing in ``terms``."""
-    z = required(z3)
     reads: dict[str, list[Any]] = {}
     for term in terms:
         smt_dependence.selects(term, reads)
@@ -2531,13 +2526,13 @@ def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any],
     for array, fact in facts:
         if array not in reads:
             continue
-        arr = z.Array(array, z.IntSort(), z.IntSort())
+        arr = z3.Array(array, z3.IntSort(), z3.IntSort())
         idx = list({x.sexpr(): x for x in reads[array]}.values())
         bound = [
             None if b is None else smt_dependence._sympy_to_z3(symbolic.pystr_to_symbolic(str(b)), sym_cache, arrays)
             for b in (fact.lo, fact.hi, None if fact.element is not None else fact.width)
         ]
-        if any(b is not None and not z.is_int(b) for b in bound):
+        if any(b is not None and not z3.is_int(b) for b in bound):
             continue
         lo, hi, width = bound
         if fact.is_distinct(DistinctGroup.ROW):
@@ -2549,24 +2544,24 @@ def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any],
         if fact.is_distinct(DistinctGroup.SEGMENT):
             if fact.segments not in reads:
                 continue
-            seg = z.Array(fact.segments, z.IntSort(), z.IntSort())
+            seg = z3.Array(fact.segments, z3.IntSort(), z3.IntSort())
             rows = list({r.sexpr(): r for r in reads[fact.segments]}.values())
             for x in idx:
                 for y in idx:
                     if x is y:
                         continue
                     for r in rows:
-                        inside = z.And(seg[r] <= x, x < seg[r + 1], seg[r] <= y, y < seg[r + 1])
-                        axioms.append(z.Implies(z.And(x != y, inside), arr[x] != arr[y]))
+                        inside = z3.And(seg[r] <= x, x < seg[r + 1], seg[r] <= y, y < seg[r + 1])
+                        axioms.append(z3.Implies(z3.And(x != y, inside), arr[x] != arr[y]))
             continue
         if fact.is_distinct(DistinctGroup.COLOR):
             if fact.segments not in reads:
                 continue
-            other = z.Array(fact.segments, z.IntSort(), z.IntSort())
+            other = z3.Array(fact.segments, z3.IntSort(), z3.IntSort())
             # The fact is universal, so any index term may instantiate it: the reads of either array
             terms_at = list({x.sexpr(): x for x in idx + reads[fact.segments]}.values())
             axioms += [
-                z.Implies(x != y, z.Or(arr[x] != arr[y], other[x] != other[y]))
+                z3.Implies(x != y, z3.Or(arr[x] != arr[y], other[x] != other[y]))
                 for x in terms_at
                 for y in terms_at
                 if x is not y
@@ -2578,39 +2573,38 @@ def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any],
                 above = None if lo is None else (lo < ax if fact.strict else lo <= ax)
                 axioms += [c for c in (above is None or above, hi is None or ax <= hi) if c is not True]
             elif fact.is_distinct(DistinctGroup.ALL) and lo is not None:
-                inside = z.And(lo <= ax, ax <= hi)
-                axioms.append(inside if fact.sentinel is None else z.Or(ax == fact.sentinel, inside))
+                inside = z3.And(lo <= ax, ax <= hi)
+                axioms.append(inside if fact.sentinel is None else z3.Or(ax == fact.sentinel, inside))
             for y in idx:
                 if x is y:
                     continue
                 ay = arr[y]
                 if fact.is_distinct(DistinctGroup.ALL):
-                    premise = x != y if fact.sentinel is None else z.And(x != y, ax != fact.sentinel)
-                    axioms.append(z.Implies(premise, ax != ay))
+                    premise = x != y if fact.sentinel is None else z3.And(x != y, ax != fact.sentinel)
+                    axioms.append(z3.Implies(premise, ax != ay))
                 elif fact.is_distinct(DistinctGroup.SPAN):
-                    axioms.append(z.Implies(z.And(lo <= x, x < y, y <= hi), ax != ay))
+                    axioms.append(z3.Implies(z3.And(lo <= x, x < y, y <= hi), ax != ay))
                 elif fact.kind is FactKind.ORDER:
                     span = width if fact.element is None else smt_dependence.segment_width(fact, x, sym_cache, arrays)
                     if span is None:
                         continue
                     ordered = [x < y] + [c for c in (lo is None or lo <= x, hi is None or y <= hi) if c is not True]
-                    axioms.append(z.Implies(z.And(*ordered), ax + span <= ay))
+                    axioms.append(z3.Implies(z3.And(*ordered), ax + span <= ay))
     return axioms
 
 
 def row_injective_axioms(name: str, terms: list[Any]) -> list:
     """``A[r][x] != A[r][y]`` for ``x != y``, over every pair of two-dimensional reads ``A[r][x]`` in ``terms``."""
-    z = required(z3)
     reads: dict[str, Any] = {}
     pending = list(terms)
     while pending:
         term = pending.pop()
         pending += term.children()
-        if z.is_select(term) and z.is_select(term.arg(0)) and str(term.arg(0).arg(0)) == name:
+        if z3.is_select(term) and z3.is_select(term.arg(0)) and str(term.arg(0).arg(0)) == name:
             reads.setdefault(term.sexpr(), term)
     pairs = list(reads.values())
     return [
-        z.Implies(z.And(a.arg(0).arg(1) == b.arg(0).arg(1), a.arg(1) != b.arg(1)), a != b)
+        z3.Implies(z3.And(a.arg(0).arg(1) == b.arg(0).arg(1), a.arg(1) != b.arg(1)), a != b)
         for x, a in enumerate(pairs)
         for b in pairs[x + 1 :]
     ]
@@ -2618,17 +2612,16 @@ def row_injective_axioms(name: str, terms: list[Any]) -> list:
 
 def column_injective_axioms(name: str, terms: list[Any]) -> list:
     """``A[x][c] != A[y][c]`` for ``x != y``, over every pair of two-dimensional reads ``A[x][c]`` in ``terms``."""
-    z = required(z3)
     reads: dict[str, Any] = {}
     pending = list(terms)
     while pending:
         term = pending.pop()
         pending += term.children()
-        if z.is_select(term) and z.is_select(term.arg(0)) and str(term.arg(0).arg(0)) == name:
+        if z3.is_select(term) and z3.is_select(term.arg(0)) and str(term.arg(0).arg(0)) == name:
             reads.setdefault(term.sexpr(), term)
     pairs = list(reads.values())
     return [
-        z.Implies(z.And(a.arg(1) == b.arg(1), a.arg(0).arg(1) != b.arg(0).arg(1)), a != b)
+        z3.Implies(z3.And(a.arg(1) == b.arg(1), a.arg(0).arg(1) != b.arg(0).arg(1)), a != b)
         for x, a in enumerate(pairs)
         for b in pairs[x + 1 :]
     ]
@@ -2647,7 +2640,6 @@ def prove_disjoint_under_facts(
     """Whether a store ``first`` of one iteration and a store ``second`` of another, each ``(box, guard)`` and each
     passing its guard, write disjoint boxes, given ``facts`` about the arrays they and the loop bounds read and the
     ``tables`` of constants they read, which hold exactly their values."""
-    z = required(z3)
     sym_cache: dict[str, Any] = {}
     arrays: dict[str, Any] = {}
     sides = []
@@ -2660,7 +2652,7 @@ def prove_disjoint_under_facts(
         ]
         cond = True if guard is None else smt_dependence._bool_to_z3(guard, sym_cache, arrays)
         domain = smt_dependence._iter_bounds(i, start, end, step)
-        if cond is None or not domain or any(x is None or not z.is_int(x) for lh in dims for x in lh):
+        if cond is None or not domain or any(x is None or not z3.is_int(x) for lh in dims for x in lh):
             return None
         sides.append((i, dims, cond, domain))
     del sym_cache[itervar]
@@ -2674,10 +2666,10 @@ def prove_disjoint_under_facts(
     for name, values in (tables or {}).items():
         table = smt_dependence.table_term(values)
         for x in reads.get(name, ()):
-            axioms += [0 <= x, x < len(values), z.Select(arrays[name], x) == z.Select(table, x)]
-    overlap = z.And(*(z.And(lo1 <= hi2, lo2 <= hi1) for (lo1, hi1), (lo2, hi2) in zip(d1, d2)))
-    antecedent = z.And(i1 != i2, *b1, *b2, *conds, *axioms)
-    return smt_dependence.prove_unsat(antecedent, z.Not(overlap))
+            axioms += [0 <= x, x < len(values), z3.Select(arrays[name], x) == z3.Select(table, x)]
+    overlap = z3.And(*(z3.And(lo1 <= hi2, lo2 <= hi1) for (lo1, hi1), (lo2, hi2) in zip(d1, d2)))
+    antecedent = z3.And(i1 != i2, *b1, *b2, *conds, *axioms)
+    return smt_dependence.prove_unsat(antecedent, z3.Not(overlap))
 
 
 def scalar_like(desc: dt.Data | None) -> bool:

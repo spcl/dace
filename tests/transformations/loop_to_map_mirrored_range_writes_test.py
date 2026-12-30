@@ -18,14 +18,12 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.analysis import smt_dependence
 
 M = dace.symbol("M")
 
 #: ``z3-solver`` is a hard dependency of this branch (``pyproject.toml`` marks it "Not optional":
 #: LoopToMap and the canonicalize parallelization band query the oracle), so an absent solver is a
 #: broken install, not a reason to report green.
-assert smt_dependence.has_z3(), "z3-solver is a required dependency but the SMT oracle is unavailable"
 
 
 def has_map(sdfg: dace.SDFG) -> bool:

@@ -15,8 +15,6 @@ from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import carried_state, smt_body
 from dace.transformation.passes.analysis.carried_state import AffineRefusal, Gf2Evaluator, gf2_state
 
-pytestmark = pytest.mark.skipif(not smt_body.has_z3(), reason="needs z3")
-
 WIDTH = 3
 MASK = (1 << WIDTH) - 1
 #: One operation as its z3 term and as Python on ``WIDTH``-bit values.

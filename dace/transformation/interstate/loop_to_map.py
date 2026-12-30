@@ -850,8 +850,6 @@ def smt_proves_injective_write(
     if dst_subset is None:
         # ``get_dst_subset`` may be ``None`` for an empty memlet; refuse it here.
         return False
-    if not smt_dependence.has_z3():
-        return False
     nd = list(dst_subset.ndrange())
     if len(nd) != 1:
         return False  # nothing to write, or a multi-dimensional non-affine write: out of scope
@@ -914,8 +912,6 @@ def smt_proves_disjoint_boxes(
     facts: Any = None,
 ) -> bool:
     """Ask SMT whether two range accesses cannot collide across iterations under facts."""
-    if not smt_dependence.has_z3():
-        return False
     nd1 = list(sub1.ndrange())
     nd2 = list(sub2.ndrange())
     if len(nd1) != len(nd2) or not nd1:
@@ -975,8 +971,6 @@ def _smt_classify_read_write_pair(
     private: tuple[str, ...] = (),
 ) -> str | None:
     """Classify a single read/write pair with SMT under loop facts."""
-    if not smt_dependence.has_z3():
-        return None
     read_nd = list(read_subset.ndrange())
     write_nd = list(write_subset.ndrange())
     if not read_nd or len(read_nd) != len(write_nd):
@@ -4350,25 +4344,24 @@ class LoopLift:
                 self.used_solver = True
                 continue
             # SMT fallback: only proven no-alias admits a pair; WAR is not enough without snapshotting.
-            if smt_dependence.has_z3():
-                with canon_stats.timed("z3", self.loop):
-                    classification = _smt_classify_read_write_pair(
-                        read,
-                        write,
-                        itervar,
-                        start,
-                        end,
-                        step,
-                        state,
-                        self.solver_facts,
-                        None if write_guards is None else write_guards.get(id(candidate)),
-                        tuple(sorted(varying - {itervar})),
-                    )
-                if classification == "none":
-                    self.used_solver = True
-                    continue
-                if classification == "RAW":
-                    return False
+            with canon_stats.timed("z3", self.loop):
+                classification = _smt_classify_read_write_pair(
+                    read,
+                    write,
+                    itervar,
+                    start,
+                    end,
+                    step,
+                    state,
+                    self.solver_facts,
+                    None if write_guards is None else write_guards.get(id(candidate)),
+                    tuple(sorted(varying - {itervar})),
+                )
+            if classification == "none":
+                self.used_solver = True
+                continue
+            if classification == "RAW":
+                return False
             # From here on, over all one iteration touches: an inner counter differs between the two sides
             read = self.iteration_box(state, data, read, facts)
             write = self.iteration_box((write_states or {}).get(id(candidate)), data, write, facts)

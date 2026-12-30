@@ -12,13 +12,13 @@ is left out rather than approximated.
 from collections import Counter
 from typing import Any
 
+import z3
+
 from dace import symbolic
-from dace.optionals import required
 from dace.sdfg.state import LoopRegion
 from dace.symbolic_facts import RelationKind
 from dace.transformation.passes import parse_or_none
 from dace.transformation.passes.analysis import array_facts, canon_stats, smt_dependence
-from dace.transformation.passes.analysis.smt_dependence import z3
 
 #: The relations a query may assume; a ``<<`` order holds only under a recorded runtime check, a divisibility needs
 #: a quotient the encoding does not introduce.
@@ -27,19 +27,18 @@ ENCODED_KINDS = (RelationKind.LT, RelationKind.LE, RelationKind.EQ, RelationKind
 
 def constant_names(terms: list[Any]) -> tuple[set[str], set[str]]:
     """The uninterpreted integer constants and the arrays the z3 ``terms`` name."""
-    z = required(z3)
     names: set[str] = set()
     arrays: set[str] = set()
     seen: set[int] = set()
-    stack = [t for t in terms if z.is_expr(t)]
+    stack = [t for t in terms if z3.is_expr(t)]
     while stack:
         term = stack.pop()
         if term.get_id() in seen:
             continue
         seen.add(term.get_id())
-        if z.is_select(term):
+        if z3.is_select(term):
             arrays.add(str(term.arg(0)))
-        if z.is_const(term) and term.decl().kind() == z.Z3_OP_UNINTERPRETED:
+        if z3.is_const(term) and term.decl().kind() == z3.Z3_OP_UNINTERPRETED:
             names.add(str(term))
         stack.extend(term.children())
     return names, arrays
@@ -133,7 +132,7 @@ class SolverFacts:
                 continue
             lhs = smt_dependence._sympy_to_z3(relation.lhs, {}, {})
             rhs = smt_dependence._sympy_to_z3(relation.rhs, {}, {})
-            if lhs is None or rhs is None or not (required(z3).is_int(lhs) and required(z3).is_int(rhs)):
+            if lhs is None or rhs is None or not (z3.is_int(lhs) and z3.is_int(rhs)):
                 continue
             if relation.kind is RelationKind.LT:
                 axioms.append(lhs < rhs)

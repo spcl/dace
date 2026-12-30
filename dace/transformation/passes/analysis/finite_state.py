@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import sympy
+import z3
 
 from dace import SDFG, dtypes, subsets, symbolic
 from dace.memlet import Memlet
@@ -259,7 +260,6 @@ def proves_range(
 ) -> bool:
     """z3: ``0 <= index < extent`` confines ``symbol`` to ``[base, base + count)`` for every other symbol. With
     ``guard``, ``index`` is read where ``guard`` holds and ``otherwise`` where it fails."""
-    z3 = required(smt_dependence.z3)
     cache: dict[str, Any] = {}
     arrays: dict[str, Any] = {}
 
@@ -361,7 +361,7 @@ def lies_within(inner: tuple[sympy.Basic, sympy.Basic], outer: tuple[sympy.Basic
     if any(term is None for term in terms):
         return False
     low, size, outer_low, outer_size = terms
-    inside = required(smt_dependence.z3).And(outer_low <= low, low + size <= outer_low + outer_size)
+    inside = z3.And(outer_low <= low, low + size <= outer_low + outer_size)
     return smt_dependence.prove_unsat(size > 0, inside) is True
 
 
@@ -537,8 +537,6 @@ def step_slices(loop: LoopRegion) -> list[StepSlice]:
 
 def finite_state(loop: LoopRegion, steps: list[StepSlice] | None = None) -> FiniteState | None:
     """The finite carried state of ``loop``, or ``None`` when no carried symbol has a step and a table bound."""
-    if not smt_dependence.has_z3():
-        return None
     chain = straight_chain(loop)
     shapes = {name: tuple(desc.shape) for name, desc in loop.sdfg.arrays.items()}
     for step in step_slices(loop) if steps is None else steps:

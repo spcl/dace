@@ -324,7 +324,7 @@ class BreakAntiDependence(ppl.Pass):
 
         Requires loop-invariant free symbols and no loop-written container in the index.
         """
-        if not smt_dependence.has_z3() or read_state is None:
+        if read_state is None:
             return ("complex", None)
         rb, wb = point_index(read), point_index(write)
         if rb is None or wb is None:
@@ -574,7 +574,6 @@ class BreakAntiDependence(ppl.Pass):
         written = written_data(loop)
 
         # SMT bindings are lazy and read-only; affine-classified loops pay nothing.
-        have_z3 = smt_dependence.has_z3()
         bindings, loop_bounds = None, None
 
         renamable = []
@@ -589,7 +588,7 @@ class BreakAntiDependence(ppl.Pass):
                 for w in write_subsets.values():
                     c = self.dep_class(r, w, loop.loop_variable, loop=loop, sdfg=sdfg, iedge_subs=iedge_subs)
                     if c[0] == "complex":
-                        if bindings is None and have_z3:
+                        if bindings is None:
                             bindings, loop_bounds = loop_bindings(sdfg, loop), _smt_loop_bounds(loop)
                         c = self._smt_dep_class(
                             r,
@@ -687,7 +686,6 @@ class BreakAntiDependence(ppl.Pass):
         internal_syms = self._loop_internal_symbols(loop)
         written = written_data(loop)
 
-        have_z3 = smt_dependence.has_z3()
         bindings, loop_bounds = None, None
 
         # Redirect only reads that are strict read-ahead against every write.
@@ -712,7 +710,7 @@ class BreakAntiDependence(ppl.Pass):
                         for w in writes:
                             kind = self.dep_class(rs, w, ivar, loop=loop, sdfg=sdfg, iedge_subs=iedge_subs)[0]
                             if kind == "complex":
-                                if bindings is None and have_z3:
+                                if bindings is None:
                                     bindings, loop_bounds = loop_bindings(sdfg, loop), _smt_loop_bounds(loop)
                                 kind = self._smt_dep_class(
                                     rs,

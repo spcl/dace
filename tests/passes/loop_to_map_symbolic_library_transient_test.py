@@ -10,11 +10,8 @@ import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
 from dace.transformation.interstate import LoopToMap
-from dace.transformation.passes.analysis import smt_dependence
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
-
-assert smt_dependence.has_z3(), "z3-solver is a required dependency but the SMT oracle is unavailable"
 
 M = dace.symbol("M")
 N = dace.symbol("N")
