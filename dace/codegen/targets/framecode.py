@@ -1501,11 +1501,11 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
 
             desc = node.desc(tsdfg)
 
+            if isinstance(node, nodes.AccessNode):
+                callsite_stream.write(self.growth.freed(tsdfg, node.data), tsdfg)
             self._dispatcher.dispatch_deallocate(
                 tsdfg, state.parent_graph, state, state_id, node, desc, function_stream, callsite_stream
             )
-            if isinstance(node, nodes.AccessNode):
-                callsite_stream.write(self.growth.freed(tsdfg, node.data), tsdfg)
         for instr in self._dispatcher.instrumentation.values():
             if instr is not None:
                 instr.on_deallocation_end(sdfg, scope, callsite_stream)

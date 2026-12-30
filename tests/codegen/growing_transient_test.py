@@ -73,7 +73,6 @@ def test_a_size_that_grows_ahead_of_a_constant_write_is_left_alone():
     assert "does not reallocate" not in sdfg.generate_code()[0].clean_code
 
 
-# Reproducer (never remove): a loop variable that sizes a transient overflowed it (1.2.1)
 # Reproducer (never remove): a size that fell below zero was compared unsigned and stopped a correct program
 def test_a_size_that_falls_below_zero_with_nothing_to_write_does_not_stop():
     sdfg = resized("negative", {"N": "M"}, "0:N")
