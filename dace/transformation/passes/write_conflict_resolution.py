@@ -667,13 +667,18 @@ def _related_accesses(
             continue
         # Iterations of the scope that owns a transient, and of those around it, have their own copy
         owner = _owning_scope(sdfg, data_name)
-        reduced = {id(write): write for write in writes if is_conflicting(write)}
+        with_itself = {id(write): write for write in writes if is_conflicting(write)}
+        reduced = dict(with_itself)
         for index, first in enumerate(writes):
             for second in writes[index + 1 :]:
                 concurrent = _concurrent(scopes_of(first, second))
                 if not concurrent:
                     continue
-                if id(first) in reduced and id(second) in reduced and None in (first.operation, second.operation):
+                if (
+                    id(first) in with_itself
+                    and id(second) in with_itself
+                    and None in (first.operation, second.operation)
+                ):
                     continue  # One of them needs a sequential map in any case
                 if collide(first, second, concurrent) is False:
                     continue
