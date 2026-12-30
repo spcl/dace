@@ -617,6 +617,27 @@ def fixed_prefix(a: dace.float64[N]):
         a[i] = 1.0
 
 
+@dace.program
+def increment_first(a: dace.float64[1]):
+    for step in range(3):
+        a[0] += 5.0
+
+
+# Reproducer (never remove): a one-element container read and written reached the kernel as an uninitialized local
+# (ExternalCall call_site, B12 review)
+def test_one_element_read_and_written_reaches_the_call_as_the_container(tmp_path):
+    sdfg, (call,) = outlined(increment_first, "extcall_increment_first")
+    call.lib_path = static_library(
+        tmp_path, f"void {call.symbol}(double* a) {{ for (int i = 0; i < 3; ++i) *a += 5.0; }}"
+    )
+    call.implementation = "ExternCall"
+    a = np.full(1, 2.0)
+
+    sdfg(a=a)
+
+    assert a[0] == 17.0
+
+
 # Reproducer: ExternalCall: a call's ABI keeps the symbols its argument shapes name, which CPF's entry t... (126e3e0521)
 def test_a_call_keeps_a_symbol_only_its_array_shapes_use():
     sdfg, (call,) = outlined(fixed_prefix, "extcall_shape_symbol")

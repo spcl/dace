@@ -75,6 +75,18 @@ def test_fill_pure_1d_cpu():
     assert np.all(B[50:100] == 0)
 
 
+# Reproducer (never remove): the single-call CPU fill spelled an infinity "inf", which C++ does not know
+# (fill cpp_literal, B12 review)
+@pytest.mark.parametrize("dtype", [dace.float32, dace.float64], ids=["float32", "float64"])
+def test_fill_cpu_writes_a_negative_infinity(dtype):
+    sdfg = make_fill_sdfg("CPU", (8,), "0:8", gpu=False, name=f"fill_cpu_inf_{dtype.ctype}", dtype=dtype, value=-np.inf)
+    sdfg.expand_library_nodes()
+    sdfg.validate()
+    B = np.zeros((8,), dtype=dtype.as_numpy_dtype())
+    sdfg(B=B)
+    assert np.all(np.isneginf(B))
+
+
 @pytest.mark.parametrize("subset", ["3", "2, 5"], ids=["index", "point_2d"])
 def test_fill_pure_writes_a_single_element(subset):
     """A one-element subset, which a Fill gets when a loop moves into its lanes, collapses to zero dimensions."""

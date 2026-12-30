@@ -306,7 +306,12 @@ class ExpandReducePure(pm.ExpandTransformation):
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
         node.validate(sdfg, state)
-        if not degenerate_reduction(node, state):  # a copy: every thread would store the same value
+        # A reduction of single elements is a plain copy, unless it has to take in the output's value (no identity) or
+        # an initial value that is not the operator's neutral one
+        folds = node.identity is None or node.identity != dtypes.reduction_identity(
+            sdfg.arrays[node.output_edge(state).data.data].dtype, detect_reduction_type(node.wcr)
+        )
+        if folds or not degenerate_reduction(node, state):  # a copy: every thread would store the same value
             refuse_fold_on_every_thread(node, state)
         stage_reduce_output_wcr(node, state)
         outer_schedule, inner_schedule = ExpandReducePure.map_schedules(node, state, sdfg)
@@ -380,7 +385,7 @@ class ExpandReducePure(pm.ExpandTransformation):
             storage=output_data.storage,
         )
 
-        if len(axes) == 0:
+        if len(axes) == 0 and not folds:
             # Degenerate reduction, do nothing
             nstate = nsdfg.add_state()
             r = nstate.add_read("_in")
@@ -416,6 +421,21 @@ class ExpandReducePure(pm.ExpandTransformation):
         else:
             nstate = nsdfg.add_state()
         # END OF INIT
+
+        if len(axes) == 0:
+            nstate.add_edge(
+                nstate.add_read("_in"),
+                None,
+                nstate.add_write("_out"),
+                None,
+                dace.Memlet(
+                    data="_out",
+                    subset=dace.subsets.Range.from_array(nsdfg.arrays["_out"]),
+                    other_subset=dace.subsets.Range.from_array(nsdfg.arrays["_in"]),
+                    wcr=node.wcr,
+                ),
+            )
+            return nsdfg
 
         # (If axes != all) Add outer map, which corresponds to the output range
         if len(axes) != input_dims:
@@ -1197,6 +1217,18 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
         # A host input cannot feed a device reduce: CUB DeviceReduce reads a device/pinned pointer
         if sdfg.arrays[input_edge.data.data].storage not in GPU_REDUCE_DEVICE_WRITABLE_STORAGE:
             return "the input of a GPU reduction must either reside in global GPU memory or pinned CPU memory"
+        # CUB takes a bare pointer and walks memory element by element, segment after segment
+        output_edge = node.output_edge(state)
+        walked = [input_edge]
+        if sdfg.arrays[output_edge.data.data].storage in GPU_REDUCE_DEVICE_WRITABLE_STORAGE:
+            walked.append(output_edge)
+        for edge in walked:
+            if not edge.data.subset.is_contiguous_subset(sdfg.arrays[edge.data.data]):
+                return f"CUB cannot step over the gaps of the slice of {edge.data.data}"
+        operand = sdfg.arrays[input_edge.data.data]
+        partial = node.axes is not None and len(node.axes) != input_dims
+        if partial and not ExpandReducePure.row_major(operand.shape, operand.strides):
+            return f"CUB reduces the last axes of a row-major array, which {input_edge.data.data} is not"
         return None
 
     @staticmethod

@@ -102,15 +102,19 @@ def call_site(node: "ExternalCall", state: dace.SDFGState) -> CallSite:
         # device memory reaches the library as the device pointer, never as a host copy of its element
         if one_element(edge.data) and desc.storage not in GPU_RESIDENT_STORAGES:
             site.by_value[edge.dst_conn] = None
+    read = {data_name(conn) for conn in site.descriptors}
     for edge in state.out_edges(node):
         if edge.src_conn is None or edge.data.data is None:
             continue
         site.outputs[data_name(edge.src_conn)] = None
         site.descriptors[edge.src_conn] = state.sdfg.arrays[edge.data.data]
-        # a dynamic non-WCR output stays a pointer
+        # By value only for a certain plain write: an output the call also reads, accumulates into or may leave
+        # alone needs the container's own element
         if (
             one_element(edge.data)
-            and not (edge.data.dynamic and edge.data.wcr is None)
+            and data_name(edge.src_conn) not in read
+            and edge.data.wcr is None
+            and not edge.data.dynamic
             and site.descriptors[edge.src_conn].storage not in GPU_RESIDENT_STORAGES
         ):
             site.by_value[edge.src_conn] = None
