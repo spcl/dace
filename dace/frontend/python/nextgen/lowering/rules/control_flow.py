@@ -413,32 +413,37 @@ def _parse_map_ranges(
     :param dynamic_inputs: The list to which nodes for bounds that are read from data are added (see
         :func:`_dynamic_bound`).
     """
+    is_symbolic = getattr(location, "symbolic_range", False)
     dimensions = rng.elts if isinstance(rng, ast.Tuple) else [rng]
     ranges = []
     for dimension in dimensions:
         if not isinstance(dimension, ast.Slice):
             # An index (``dace.map[10]``) is a range with one iteration, as in
             # ``newast.ProgramVisitor._parse_index_as_range``
-            index = _bound(dimension, None, state, dynamic_inputs)
+            index = _bound(dimension, None, state, dynamic_inputs, is_symbolic)
             ranges.append((index, index, 1))
             continue
-        start = _bound(dimension.lower, 0, state, dynamic_inputs)
-        stop = _bound(dimension.upper, None, state, dynamic_inputs)
-        step = _bound(dimension.step, 1, state, dynamic_inputs)
+        start = _bound(dimension.lower, 0, state, dynamic_inputs, is_symbolic)
+        stop = _bound(dimension.upper, None, state, dynamic_inputs, is_symbolic)
+        step = _bound(dimension.step, 1, state, dynamic_inputs, is_symbolic)
         if stop is None:
             raise DaceUsageError(None, location, "The dimensions of a dace.map require an upper bound")
         ranges.append((start, stop - 1, step))
     return ranges
 
 
-def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScopeCopyNode]):
+def _bound(
+    node, default, state: LoweringState, dynamic_inputs: list[tn.DynScopeCopyNode], is_symbolic: bool = False
+):
     """
     Converts a bound of a ``dace.map`` range to a symbolic expression. Each value that is read from data (``A_row[i]``,
     or ``tmp`` in ``tmp + 1``) becomes a new symbol (see :func:`_dynamic_bound`).
+
+    :param is_symbolic: Whether the range belongs to a ``@dace.map`` function, where symbols can be divided.
     """
     if node is None:
         return default
-    state.inference.require_integer(node, "a bound of a dace.map")
+    state.inference.require_integer(node, "a bound of a dace.map", allow_symbolic=is_symbolic)
     # Sizes such as ``A.shape[0]`` are compile-time values, but would be lowered as reads of ``A``
     node = static_values.fold_descriptor_properties(node, state)
     if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)):

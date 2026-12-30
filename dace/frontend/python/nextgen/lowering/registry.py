@@ -136,6 +136,9 @@ class LoweringState:
         #: If not None, calls that result in an SDFG are added to this list instead of creating the SDFG. This includes
         #: calls in discarded code.
         self.recorded_calls: list[RecordedCall] | None = None
+        #: Whether an explicit tasklet is lowered. The subsets of its memlets are symbolic expressions instead of Python
+        #: code, so that they can contain divisions (``a << A[i / 2]``).
+        self.in_tasklet = False
         #: The checks of slices by the ``id`` of their branch (``mechanisms.slice_bounds.SliceCheck``)
         self.slice_checks: dict[int, Any] = {}
 

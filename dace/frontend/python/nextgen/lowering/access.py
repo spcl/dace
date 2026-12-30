@@ -179,6 +179,8 @@ def _check_types_of_indices(node: ast.Subscript, state: LoweringState) -> None:
 
     :raises DaceUsageError: If one is.
     """
+    if state.in_tasklet:
+        return
     base = resolve_access(node.value, state)
     if base is None or isinstance(base.descriptor.dtype, dtypes.pyobject):  # For example, a dictionary
         return

@@ -608,11 +608,12 @@ class InferenceService:
         if location not in context.powers_without_assumptions:
             context.powers_without_assumptions[location] = min(unknown)
 
-    def require_integer(self, node: ast.expr, purpose: str) -> None:
+    def require_integer(self, node: ast.expr, purpose: str, allow_symbolic: bool = False) -> None:
         """
         Checks a value that must be an integer, which can also be a tuple or list of values.
 
         :param purpose: What the value is used for, such as "an index".
+        :param allow_symbolic: Whether to accept all expressions of symbols, such as ``N / 2``.
         :raises DaceUsageError: If the value is a floating-point number.
         """
         try:
@@ -627,6 +628,8 @@ class InferenceService:
         source = self.context.expression_sources.get(node.id, node) if isinstance(node, ast.Name) else node
         if inferred.is_data:
             dtype = inferred.descriptor.dtype if isinstance(inferred.descriptor, data.Scalar) else None
+        elif allow_symbolic:
+            return
         else:
             dtype = self.dtype_of(inferred)
             if dtype in dtypes.INTEGER_TYPES and isinstance(

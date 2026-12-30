@@ -197,7 +197,9 @@ What still differs from Python
   ``dace.symbol("b", nonnegative=True)`` or ``positive=True`` to compute integers.
 - Sizes, indices, and the bounds of slices and ranges must be integers. ``np.zeros(2 ** n)`` is a ``DaceUsageError`` if the
   sign of ``n`` is not known. Convert the value (``np.zeros(int(2 ** n))``, or ``dace.int64`` and ``np.int64``), or assign it
-  to a variable with a type (``m: dace.int64 = 2 ** n``). ``np.zeros(N / 2)`` is an error as in Python; use ``N // 2``. For the same reason, ``a **= n`` is an error for an array of
+  to a variable with a type (``m: dace.int64 = 2 ** n``). ``np.zeros(N / 2)`` is an error as in Python; use ``N // 2``. The subsets of
+  memlets in tasklets (``a << A[i / 2]``) and the ranges of ``@dace.map`` functions (``i: _[0:N / 2]``) are not Python code,
+  so that they can contain divisions of symbols. For the same reason, ``a **= n`` is an error for an array of
   integers.
 - An index that is outside of an array when the program runs does not raise an ``IndexError``.
 - The bounds of slices must be in the array. Python shortens ``a[n:m]`` if ``m`` is larger than the size of ``a``, and

@@ -52,6 +52,14 @@ def lower_explicit_tasklet(
 
     :param extra_inputs: Additional input connectors, e.g., for the element of a consume scope.
     """
+    state.in_tasklet = True
+    try:
+        _lower_tasklet(statement, state, extra_inputs)
+    finally:
+        state.in_tasklet = False
+
+
+def _lower_tasklet(statement: ExplicitTasklet, state: LoweringState, extra_inputs: dict[str, Memlet] | None) -> None:
     in_memlets: dict[str, Memlet] = dict(extra_inputs or {})
     out_memlets: dict[str, Memlet] = {}
     code_statements: list[ast.stmt] = []

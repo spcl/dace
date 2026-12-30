@@ -277,6 +277,7 @@ class RecognizeExplicitDataflow(_BodyTransformer):
         else:
             index = _located(ast.Tuple(elts=dimension_slices, ctx=ast.Load()), function)
         iterator = _located(ast.Subscript(value=map_attribute, slice=index, ctx=ast.Load()), function)
+        iterator.symbolic_range = True  # The range of a decorator or annotation (``_[0:N / 2]``) is not Python code
         return _located(ast.For(target=loop_target, iter=iterator, body=body, orelse=[]), function)
 
     def _desugar_map_function(self, function: ast.FunctionDef, decorator: ast.expr) -> ast.stmt:

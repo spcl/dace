@@ -524,6 +524,75 @@ def test_division_for_integer():
     _compare(correct, np.ones(7))
 
 
+_ = np.zeros(1)  # Stands for the ranges of ``@dace.map`` functions
+
+
+def _divided_input(A: dace.float64[N], B: dace.float64[N]):
+    for i in dace.map[0:N:2]:
+        with dace.tasklet:
+            a << A[i / 2]
+            b >> B[i]
+            b = a
+
+
+def _divided_output(A: dace.float64[N], B: dace.float64[N]):
+    for i in dace.map[0:4]:
+        with dace.tasklet:
+            a << A[i]
+            b >> B(1, lambda x, y: x + y)[i / 2]
+            b = a
+
+
+def _divided_slice(A: dace.float64[N], B: dace.float64[N]):
+    @dace.tasklet
+    def part():
+        a << A[0 : N / 2]
+        b >> B[N / 2]
+        b = a[1]
+
+
+def _divided_range(A: dace.float64[N], B: dace.float64[N]):
+    @dace.map
+    def part(i: _[0 : N / 2]):
+        a << A[i]
+        b >> B[i]
+        b = a
+
+
+@pytest.mark.parametrize("function", (_divided_input, _divided_output, _divided_slice, _divided_range))
+def test_division_in_dace_syntax(function):
+    """Subsets of memlets and ranges of ``@dace.map`` functions are symbolic expressions, as in the classic frontend."""
+    results = []
+    for nextgen in (True, False):
+        B = np.zeros(8)
+        with _options(nextgen=nextgen):
+            dace.program(function)(np.arange(1.0, 9.0), B)
+        results.append(B)
+    assert np.array_equal(*results) and results[0].any()
+
+
+def test_division_in_python_code():
+    def index(A: dace.float64[N], B: dace.float64[N]):
+        for i in dace.map[0:N:2]:
+            B[i] = A[i / 2]
+
+    def after_tasklet(A: dace.float64[N], B: dace.float64[N]):
+        for i in dace.map[0:N:2]:
+            with dace.tasklet:
+                a << A[i / 2]
+                b >> B[i]
+                b = a
+            B[i] = A[i / 2]
+
+    def parallel(A: dace.float64[N]):  # The classic frontend generates invalid code
+        for i in dace.map[0 : N / 2]:
+            A[i] = 1
+
+    for function in (index, after_tasklet):
+        assert 'Expected an integer as an index, but "i / 2" has type float64.' in _error(function)
+    assert 'as a bound of a dace.map, but "N / 2" has type float64' in _error(parallel)
+
+
 def test_float_for_integer_in_loops():
     def loop(A, n):
         for i in range(2**n):
