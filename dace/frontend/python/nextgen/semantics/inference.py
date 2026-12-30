@@ -521,7 +521,7 @@ class InferenceService:
         if arguments is None:
             return None
         try:
-            restype, _ = result_type(arguments, type(node.op).__name__)
+            restype, _ = result_type(arguments, type(node.op).__name__, self.has_nonnegative_exponent(node))
         except InvalidProgram:
             raise
         except Exception:
@@ -529,9 +529,6 @@ class InferenceService:
         if not isinstance(restype, dtypes.typeclass):
             return None
         self._check_numpy_types(node, arguments, restype)
-        if isinstance(node.op, ast.Pow) and all(isinstance(each, int) for each in arguments):
-            if self.is_negated(node.right):
-                return dtypes.float64  # A fraction, unlike the power of a NumPy integer, which would be an error
         return restype
 
     def _check_numpy_types(self, node: ast.BinOp, arguments: list[Any], result: dtypes.typeclass) -> None:
@@ -550,14 +547,28 @@ class InferenceService:
                     raise self.context.unsupported(message, node, "operator")
         if isinstance(node.op, ast.Sub) and result in (dtypes.bool, dtypes.bool_):
             raise self.context.unsupported("NumPy does not support the difference of boolean values", node, "operator")
-        if isinstance(node.op, ast.Pow) and type(types[1]) is int and types[1] < 0:
-            if _is_numpy_integer(types[0]):
-                raise self.context.unsupported("NumPy integers have no negative powers", node, "operator")
 
-    def is_negated(self, exponent: ast.expr) -> bool:
-        """Whether an exponent is known to be negative, or has a minus sign although its value is not known."""
-        nonnegative = self.is_nonnegative(exponent, 1)
-        return not nonnegative if isinstance(exponent, ast.UnaryOp) else nonnegative is False
+    def has_nonnegative_exponent(self, node: ast.expr) -> bool:
+        """Whether an expression is a power whose exponent is known to be nonnegative."""
+        if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Pow):
+            return False
+        inferred = self.infer(node.right)
+        dtype = self.dtype_of(inferred)
+        if isinstance(dtype, dtypes.typeclass) and dtype.type is not None and numpy.dtype(dtype.type).kind in "bu":
+            return True
+        if isinstance(node.right, ast.Name) and inferred.is_data and isinstance(inferred.descriptor, data.Scalar):
+            # Conditions and assertions around this point may contain the sign
+            return self.context.is_nonnegative(symbolic.symbol(node.right.id), 1) is True
+        return self.is_nonnegative(node.right, 1) is True
+
+    def is_integer_power(self, node: ast.expr) -> bool:
+        """Whether an expression is a power of integers that may be an integer: the exponent is not a negative literal."""
+        if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Pow):
+            return False
+        if self.is_nonnegative(node.right, 1) is False:
+            return False
+        types = [self.dtype_of(self.infer(each)) for each in (node.left, node.right)]
+        return all(isinstance(each, dtypes.typeclass) and each in dtypes.INTEGER_TYPES for each in types)
 
     def is_python_number(self, expression: ast.expr) -> bool:
         """

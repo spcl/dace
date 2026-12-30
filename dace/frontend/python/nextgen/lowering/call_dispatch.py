@@ -283,6 +283,11 @@ def _lower_registry_call(
                 elementwise.emit_cast(target_access, cast_dtype, call.args[0], statement, state)
                 return True
 
+    power = state.inference.calls.power_operator(call)
+    if power is not None and target is not None:
+        dispatch.compute(replacement_calls.target_access(target, inferred, statement, state), power, statement, state)
+        return True
+
     # Universal functions are operations on each element, unless they are called through a method
     # (``numpy.add.reduce``) or with arguments such as ``where=``, which replacements implement
     ufunc_form = state.inference.calls.resolve_ufunc_call(call)

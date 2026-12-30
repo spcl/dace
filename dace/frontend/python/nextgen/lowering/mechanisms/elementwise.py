@@ -100,7 +100,7 @@ def emit_computation(target: DataAccess, value: ast.expr, statement: ast.stmt, s
 def _check_operands_of_operator(value: ast.BinOp, statement: ast.stmt, state: LoweringState) -> None:
     """
     Emits a check for operands that are an error in Python or NumPy and have an undefined result in C++: a zero divisor
-    of a Python number, and a negative exponent of an integer.
+    of a Python number.
 
     There is no check if the operands are known to be valid, nor in each iteration of a map. The size of an array is
     assumed to be large enough for the program (as in ``1 / (N - 1)``).
@@ -134,25 +134,6 @@ def _check_operands_of_operator(value: ast.BinOp, statement: ast.stmt, state: Lo
             BINARY_OPERATORS[type(value.op)](types[0](1), types[1](0))
         except ZeroDivisionError as error:
             runtime_checks.raise_if(f"{code} == 0", "ZeroDivisionError", str(error), statement, state)
-    elif isinstance(value.op, ast.Pow):
-        dtype = inference.binary_operation_dtype(value)
-        if is_size or operand.kind == "constant" or dtype not in dtypes.INTEGER_TYPES or is_nonnegative(code):
-            return
-        if all(isinstance(each, int) for each in operand_values):
-            message = (
-                "The power of a Python integer with a negative exponent is a fraction, but the program computes "
-                "integers. Convert the base to a floating-point number"
-            )
-        else:
-            message = "Integers to negative integer powers are not allowed."
-        condition = f"{code} < 0"
-        if operand.is_data and isinstance(operand.descriptor, data.Array):
-            names = [state.context.fresh_name("__negative") for _ in range(2)]
-            for assignment in (f"{names[0]} = {condition}", f"{names[1]} = {names[0]}.any()"):
-                node = ast.fix_missing_locations(ast.copy_location(ast.parse(assignment).body[0], statement))
-                lower_statement(node, state)
-            condition = names[1]
-        runtime_checks.raise_if(condition, "ValueError", message, statement, state)
 
 
 def _check_python_integers(value: ast.BinOp, operand_values: list, statement: ast.stmt, state: LoweringState) -> None:
@@ -196,7 +177,9 @@ def _is_boolean(node: ast.expr, state: LoweringState) -> bool:
     return inferred.is_data and inferred.descriptor.dtype in (dtypes.bool, dtypes.bool_)
 
 
-def operand_casts(operand_values: list, operator: str | None) -> list[str | None] | None:
+def operand_casts(
+    operand_values: list, operator: str | None, nonnegative_exponent: bool | None = None
+) -> list[str | None] | None:
     """
     Returns the type cast that each operand needs in a tasklet, or None if there is no rule for the operator.
 
@@ -205,6 +188,7 @@ def operand_casts(operand_values: list, operator: str | None) -> list[str | None
 
     :param operand_values: Descriptors or values of the operands.
     :param operator: The name of the operator.
+    :param nonnegative_exponent: Whether the exponent of a power is known to be nonnegative (see ``result_type``).
     :raises InvalidProgram: If the operator does not support the operand types (``float & float``).
     """
     from dace.frontend.python.replacements.operators import result_type
@@ -212,7 +196,7 @@ def operand_casts(operand_values: list, operator: str | None) -> list[str | None
     if not operator:
         return None
     try:
-        _, casting = result_type(operand_values, operator)
+        _, casting = result_type(operand_values, operator, nonnegative_exponent)
     except InvalidProgram:
         raise
     except Exception:
@@ -255,10 +239,13 @@ def _cast_operands(code: str, value: ast.expr, state: LoweringState) -> str:
         rewritten.left = _cast(rewritten.left, left_cast)
         rewritten.comparators[0] = _cast(rewritten.comparators[0], right_cast)
         return astutils.unparse(ast.fix_missing_locations(rewritten))
-    casts = operand_casts(operand_values, type(value.op).__name__)
+    casts = operand_casts(operand_values, type(value.op).__name__, state.inference.has_nonnegative_exponent(value))
     if casts is None:
         return code
     operation_dtype = state.inference.binary_operation_dtype(value)
+    if isinstance(value.op, ast.Pow) and operation_dtype in dtypes.INTEGER_TYPES:
+        if state.inference.infer(value.right).kind != "constant":
+            casts[1] = "dace.uint32"  # The runtime computes a power with a signed exponent in double precision
     promotes = not _is_class(operation_dtype) and any(
         _carries_dtype(operand, operation_dtype) for operand in operand_values
     )

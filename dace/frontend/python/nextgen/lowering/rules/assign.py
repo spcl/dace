@@ -656,7 +656,7 @@ def _lower_subscript_assign(
             f'Assignment to unknown container "{astutils.unparse(target)}"', statement, "undefined-name"
         )
     if _updates_in_place(statement) and target_access.numpy_shape:
-        _check_type_of_update(target_access.descriptor, state.inference.infer(value), statement)
+        _check_type_of_update(target_access.descriptor, state.inference.infer(value), statement, state)
     if isinstance(target_access.descriptor.dtype, dtypes.pyobject):
         # The interpreter has to write into an opaque Python object, as only the interpreter knows what it refers to
         raise state.context.unsupported(
@@ -717,7 +717,7 @@ def _lower_advanced_index_write(
     if is_accumulation:
         other = value.left if getattr(statement, "accumulator_side", "left") == "right" else value.right
     if is_accumulation and _updates_in_place(statement):
-        _check_type_of_update(base.descriptor, state.inference.infer(value), statement)
+        _check_type_of_update(base.descriptor, state.inference.infer(value), statement, state)
 
     if advanced_indexing.has_boolean_index(expr, state.context):
         # Every element is written at most once. The function applies the operator to ``v`` itself
@@ -999,7 +999,7 @@ def prepare_name_target(
                     statement,
                     "pyobject-propagation",
                 )
-            _check_type_of_update(existing, inferred, statement)
+            _check_type_of_update(existing, inferred, statement, state)
         # A result with another shape is an error in NumPy. One element can also be a scalar, which Python replaces
         if isinstance(existing, data.Array) and (_fits(existing, result_descriptor) or _element_count(existing) != 1):
             # Python defines ``B **= A`` as an update in place that keeps the type of ``B``. The name also cannot refer
@@ -1019,7 +1019,9 @@ def _updates_in_place(statement: ast.Assign) -> bool:
     return getattr(statement, "augmented_op", None) is not None and not hasattr(statement, "accumulator_side")
 
 
-def _check_type_of_update(existing: data.Data, inferred: Inferred, statement: ast.Assign) -> None:
+def _check_type_of_update(
+    existing: data.Data, inferred: Inferred, statement: ast.Assign, state: LoweringState
+) -> None:
     """
     Checks that an array can contain the result of an augmented assignment, which does not change its type in NumPy.
 
@@ -1032,6 +1034,8 @@ def _check_type_of_update(existing: data.Data, inferred: Inferred, statement: as
         return  # NumPy checks the type when the callback runs
     if not all(issubclass(each.type, numpy.generic) for each in (result, target)):
         return
+    if target in dtypes.INTEGER_TYPES and state.inference.is_integer_power(statement.value):
+        return  # Has a floating-point type if the sign of the exponent is not known, but the array keeps its type
     if not numpy.can_cast(result.type, target.type, casting="same_kind"):
         raise InvalidOperandTypes(
             f'Cannot store the result of "{astutils.unparse(statement.value)}" ({result}) in an array of type {target}. '

@@ -283,17 +283,12 @@ def _forward_slice(
         def is_after_end(bound: ast.expr) -> bool:
             return is_nonnegative(ast.parse(f"({astutils.unparse(bound)}) - {size}", mode="eval").body, extent) is True
 
-        def is_before_end(bound: ast.expr) -> bool:
-            after = is_nonnegative(ast.parse(f"{size} - 1 - ({astutils.unparse(bound)})", mode="eval").body, extent)
-            return after is True
-
         def from_start(bound: ast.expr) -> str:
-            """The position of a bound, or -1 if it is before the first element."""
             nonnegative = is_nonnegative(bound, extent)
             code = f"({astutils.unparse(bound)})"
             if nonnegative is None and Config.get_bool("frontend", "runtime_negative_indices"):
-                return f"pyindex(Max({code}, -{size} - 1), {size})"
-            return f"Max({code} + {size}, -1)" if nonnegative is False else code
+                return f"pyindex({code}, {size})"
+            return f"({code} + {size})" if nonnegative is False else code
 
         if element.lower is None or is_after_end(element.lower):
             start = f"{size} - 1"
@@ -305,8 +300,6 @@ def _forward_slice(
                 )
         else:
             start = from_start(element.lower)
-            if not is_before_end(element.lower):
-                start = f"Min({start}, {size} - 1)"
         stop = "-1" if element.upper is None else from_start(element.upper)
         first = f"{stop} + 1" if stride == 1 else f"{start} - ({start} - {stop} - 1) // {stride} * {stride}"
         if element.upper is None and stride == 1:
