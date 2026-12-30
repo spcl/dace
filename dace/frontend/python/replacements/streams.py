@@ -8,10 +8,8 @@ These implement the *call* surface for streams -- ``stream.push(value)`` and
 emits for an access-node-to-access-node copy involving a
 :class:`~dace.data.Stream` (see ``codegen.targets.cpu.CPUCodeGen._emit_copy``).
 
-The equivalent statement-level memlet-shift syntax (``A[i] >> ostream(-1)``,
-``ostream >> oarray``) is supported by the legacy Python frontend only; the
-next-generation frontend deliberately does not carry it forward, so these
-methods are the portable spelling of both operations.
+Memlets between two containers (``A[i] >> ostream(-1)``, ``ostream >> oarray``)
+have the same meaning.
 """
 
 from numbers import Number

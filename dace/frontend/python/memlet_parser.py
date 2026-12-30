@@ -209,7 +209,11 @@ def _fill_missing_slices(
                 offsets.append(idx)  # ellipsis full ranges keep their axis
                 idx += 1
                 new_idx += 1
-        elif dim is None or (isinstance(dim, ast.Constant) and dim.value is None) or inner_eval_ast(das, dim) is None:
+        elif (
+            dim is None
+            or (isinstance(dim, ast.Constant) and dim.value is None)
+            or (value := inner_eval_ast(das, dim)) is None
+        ):
             new_axes.append(new_idx)
             new_idx += 1
             # NOTE: Do not increment idx here
@@ -219,28 +223,9 @@ def _fill_missing_slices(
             arrdims[idx] = dim.id
             idx += 1
             new_idx += 1
-        elif isinstance(inner_eval_ast(das, dim), slice):
-            # slice literal
-            resolved = inner_eval_ast(das, dim)
-            rb, re, rs = resolved.start, resolved.stop, resolved.step
-            if rb is None:
-                rb = 0
-            if re is None:
-                re = shape[idx]
-            if rs is None:
-                rs = 1
-
-            dim_extent = shape[idx]
-            ndslice[idx] = (
-                _wrap_slice_bound(rb, dim_extent, inclusive_stop=False, is_nonnegative=is_nonnegative),
-                _wrap_slice_bound(re, dim_extent, inclusive_stop=True, is_nonnegative=is_nonnegative),
-                rs,
-            )
-            idx += 1
-            new_idx += 1
-        elif isinstance(dim, ast.Name) and dim.id in das and isinstance(das[dim.id], slice):
-            # compile-time slice object
-            rb, re, rs = das[dim.id].start, das[dim.id].stop, das[dim.id].step
+        elif isinstance(value, slice):
+            # slice object
+            rb, re, rs = value.start, value.stop, value.step
             if rb is None:
                 rb = 0
             if re is None:
@@ -314,7 +299,7 @@ def _fill_missing_slices(
             idx += 1
             new_idx += 1
         else:
-            r = pyexpr_to_symbolic(das, dim)
+            r = value
             if getattr(r, "is_Boolean", False) or getattr(r, "is_Relational", False) or isinstance(r, Relational):
                 raise IndexError("Boolean expressions are not supported as scalar memlet indices")
             r = wrap_scalar_index(r, shape[idx], is_nonnegative)

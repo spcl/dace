@@ -543,17 +543,16 @@ def _stream_shifts():
         for i in dace.map[0:N]:
             A[i] >> ostream(-1)
         ostream >> oarray
-        return oarray
+        return np.sum(oarray)
 
     return push_every_element
 
 
 @probe('fd.legacy', lambda: (np.arange(1, 9, dtype=np.float32), ), program=_stream_shifts)
 def tests_f1_stream_shift(A):
-    """tests F1 (canonicalization of shift statements): the legacy statement `A[i] >> ostream(-1)` becomes a callback
-    that evaluates Python's shift operator, and the program never returns. The plan (WP13) wants a DaceSyntaxError."""
-    from dace.frontend.python.common import DaceSyntaxError
-    raise DaceSyntaxError(None, None, 'Memlet shifts are not supported as statements')
+    """tests F1 (canonicalization of shift statements): the statement `A[i] >> ostream(-1)`, a memlet between two
+    containers, became a callback that evaluates Python's shift operator, and the program never returned."""
+    return np.sum(A)
 
 
 def _array_shift():
@@ -569,10 +568,8 @@ def _array_shift():
 
 @probe('fd.legacy', lambda: (np.arange(8), np.zeros(8, dtype=np.int64)), program=_array_shift)
 def tests_f1_array_shift(A, B):
-    """tests F1: the legacy copy `tmp << A` of integer arrays silently does nothing. The plan (WP13) wants a
-    DaceSyntaxError."""
-    from dace.frontend.python.common import DaceSyntaxError
-    raise DaceSyntaxError(None, None, 'Memlet shifts are not supported as statements')
+    """tests F1: the copy `tmp << A` of integer arrays silently did nothing."""
+    B[:] = A + 1
 
 
 def _recursive_program():

@@ -208,6 +208,13 @@ class _NameFlowVisitor(ast.NodeVisitor):
     visit_Attribute = _visit_modification
     visit_Subscript = _visit_modification
 
+    def visit_Expr(self, node: ast.Expr) -> None:
+        if cpa.is_shift_statement(node):  # A memlet writes a container
+            name = _base_name(node.value.left if isinstance(node.value.op, ast.LShift) else node.value.right)
+            if name is not None:
+                self.modified.add(name)
+        self.generic_visit(node)
+
     def visit_AugAssign(self, node: ast.AugAssign) -> None:
         if isinstance(node.target, ast.Name):
             self.reads.add(node.target.id)

@@ -1438,6 +1438,8 @@ class _StreeToSDFG(frontend_nodes.FrontendNodeConverter):
                 if memlet.other_subset is not None
                 else subsets.Range.from_array(target_desc),
                 other_subset=copy.deepcopy(memlet.subset),
+                volume=memlet.volume,
+                dynamic=memlet.dynamic,
             )
         self._connect_output(source, source_conn, node.target, memlet, sdfg)
 

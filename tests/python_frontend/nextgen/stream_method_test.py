@@ -1,9 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Tests for the stream call surface (``stream.push(value)`` / ``stream.pop()``),
-which replaces the legacy statement-level memlet-shift spelling
-(``A[i] >> ostream(-1)`` / ``ostream >> oarray``) that the next-generation
-frontend deliberately does not support.
+which mirrors the memlets between two containers
+(``A[i] >> ostream(-1)`` / ``ostream >> oarray``).
 
 Outside a dataflow scope both methods lower through the replacement registry
 (:mod:`dace.frontend.python.replacements.streams`); inside one, ``push`` is

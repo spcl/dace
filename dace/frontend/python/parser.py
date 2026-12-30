@@ -3,6 +3,7 @@
 
 import ast
 import copy
+import dis
 import functools
 import inspect
 import os
@@ -75,6 +76,17 @@ def _names_in(code: pytypes.CodeType) -> set[str]:
         if isinstance(constant, pytypes.CodeType):
             result |= _names_in(constant)
     return result
+
+
+def _has_shift_statement(code: pytypes.CodeType) -> bool:
+    """Whether a function has a statement such as ``tmp << A[i]``, which is a memlet between two containers."""
+    instructions = list(dis.get_instructions(code))
+    return any(
+        # Python 3.10 has one instruction for each operator
+        (first.opname in ("BINARY_LSHIFT", "BINARY_RSHIFT") or first.opname == "BINARY_OP" and first.argrepr in ("<<", ">>"))
+        and second.opname == "POP_TOP"
+        for first, second in zip(instructions, instructions[1:])
+    )
 
 
 def _get_argnames(f) -> list[str]:
@@ -406,7 +418,7 @@ class DaceProgram(pycommon.SDFGConvertible):
     @property
     def uses_explicit_dataflow(self) -> bool:
         """Whether the program contains tasklets or similar scopes, which have a different meaning if Python runs it."""
-        return not _EXPLICIT_DATAFLOW.isdisjoint(self._used_names)
+        return not _EXPLICIT_DATAFLOW.isdisjoint(self._used_names) or _has_shift_statement(self.f.__code__)
 
     @property
     def is_valid_python(self) -> bool:

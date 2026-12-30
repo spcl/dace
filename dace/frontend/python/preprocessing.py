@@ -1315,7 +1315,8 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
         # Ignore memlet targets in tasklets
         if isinstance(node.value, ast.BinOp):
             if isinstance(node.value.op, (ast.LShift, ast.RShift)):
-                # Do not visit node.value.left
+                if not isinstance(node.value.left, ast.Name):  # ``A[i] >> B``, outside of tasklets
+                    node.value.left = self.visit(node.value.left)
                 node.value.right = self.visit(node.value.right)
                 return node
         return self.generic_visit(node)
