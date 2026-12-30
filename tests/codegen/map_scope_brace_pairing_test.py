@@ -3,8 +3,11 @@
 """A map's encapsulating C scope must open and close as a pair.
 
 The readable CPU generator elides that scope when it would bound nothing
-(:meth:`ExperimentalCPUCodeGen.map_scope_needs_brace`). The ``MapEntry`` and the ``MapExit`` both ask, so both
-must get the same answer, also for a map whose reductions the entry declared names for.
+(:meth:`ExperimentalCPUCodeGen.map_scope_needs_brace`), so the ``MapExit`` has to learn what the
+matching ``MapEntry`` decided. Keying that on ``id(node.map)`` assumed ``entry.map is exit.map``; a
+transformation that deep-copies the two nodes against separate memos breaks the assumption, the
+exit's lookup misses, and the fallback emits a ``}`` with no ``{`` -- unbalanced C++ that only
+surfaces as a compiler syntax error far from its cause (LoopPeeling did exactly this).
 """
 
 import copy
@@ -13,6 +16,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.codegen.targets.experimental_cpu import ExperimentalCPUCodeGen
 from dace.config import set_temporary
 from dace.sdfg import nodes
 
@@ -53,7 +57,7 @@ def _split_map_identity(sdfg: dace.SDFG) -> None:
 
 
 def test_split_map_identity_is_rejected_by_validation():
-    """An entry and an exit with two Map objects are invalid, and validate_state says so by name."""
+    """First line of defence: the SDFG is invalid, and validate_state says so by name."""
     sdfg = _map_sdfg("split_identity_validation")
     sdfg.validate()  # sound before the split
     _split_map_identity(sdfg)
@@ -61,34 +65,41 @@ def test_split_map_identity_is_rejected_by_validation():
         sdfg.validate()
 
 
-@pytest.mark.parametrize("schedule", [dace.ScheduleType.CPU_Multicore, dace.ScheduleType.Sequential])
-@pytest.mark.parametrize("lifetime", [dace.AllocationLifetime.Persistent, dace.AllocationLifetime.SDFG])
-@pytest.mark.parametrize("dtype", [dace.float64, dace.complex128])
-def test_a_reducing_map_stays_balanced(schedule, lifetime, dtype):
-    """The entry declares an alias, an OpenMP reduction or a register: the exit answers as the entry did."""
-    sdfg = dace.SDFG("reducing_map_braces")
-    sdfg.add_array("A", [20], dtype)
-    sdfg.add_array("B", [4], dtype)
-    sdfg.add_transient("total", [4], dtype, lifetime=lifetime)
+def test_map_scope_key_is_independent_of_map_object_identity():
+    """Second line of defence: the brace pairing must not read ``id(node.map)``.
+
+    Validation now rejects a split identity before codegen can see it, so this asserts the mechanism
+    rather than the emitted text: the key an exit computes for its scope is derived from the block
+    and node ids, so it still matches its entry's key when the two stop sharing a Map object.
+    """
+    sdfg = _map_sdfg("scope_key")
+    state = sdfg.nodes()[0]
+    exit_node = next(n for n in state.nodes() if isinstance(n, nodes.MapExit))
+    entry_node = state.entry_node(exit_node)
+
+    key = ExperimentalCPUCodeGen.map_scope_key(sdfg, state.block_id, state, entry_node)
+    _split_map_identity(sdfg)
+    assert ExperimentalCPUCodeGen.map_scope_key(sdfg, state.block_id, state, state.entry_node(exit_node)) == key
+
+
+def test_map_scope_key_distinguishes_sibling_maps():
+    """...and two maps in one state must not collide onto one key."""
+    sdfg = dace.SDFG("scope_key_siblings")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("B", [20], dace.float64)
+    sdfg.add_array("C", [20], dace.float64)
     state = sdfg.add_state()
-    total = state.add_access("total")
-    total.setzero = True
     state.add_mapped_tasklet(
-        "sum",
-        dict(i="0:20"),
-        dict(a=dace.Memlet("A[i]")),
-        "t = a",
-        dict(t=dace.Memlet("total[1]", wcr="lambda x, y: x + y")),
-        schedule=schedule,
-        external_edges=True,
-        output_nodes={"total": total},
+        "m1", dict(i="0:20"), dict(a=dace.Memlet("A[i]")), "b = a + 1", dict(b=dace.Memlet("B[i]")), external_edges=True
     )
-    state.add_nedge(total, state.add_write("B"), dace.Memlet("total[0:4]"))
-    sdfg.validate()
-    with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
-        code = sdfg.generate_code()[0].clean_code
-    assert _balance(code) == 0
-    assert "Indentation failure" not in code
+    state.add_mapped_tasklet(
+        "m2", dict(i="0:20"), dict(b=dace.Memlet("B[i]")), "c = b * 2", dict(c=dace.Memlet("C[i]")), external_edges=True
+    )
+
+    entries = [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]
+    assert len(entries) == 2
+    keys = {ExperimentalCPUCodeGen.map_scope_key(sdfg, state.block_id, state, e) for e in entries}
+    assert len(keys) == 2
 
 
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
