@@ -190,7 +190,7 @@ def test_a_join_hands_on_the_locations_its_later_arm_carries():
 
     edge = next(edge for edge in sdfg.all_interstate_edges() if edge.dst.label == "after")
     assert set(edge.data.used_arrays(sdfg.arrays)) == {"host_A"}, edge.data.assignments
-    assert copy_blocks_for(sdfg, "A") == ["copy_A_to_host"], "the host read needs exactly one copy of A"
+    assert [copy[:2] for copy in copies(sdfg) if "A" in copy] == [("A", "host_A")]
 
 
 @pytest.mark.gpu
@@ -314,9 +314,8 @@ def test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write():
 
 
 def kernel_writing_a_scalar_a_later_state_reads() -> dace.SDFG:
-    """A hybrid state whose free tasklet writes a scalar, and a second state that reads it: the size-1 wrapper pulls
-    the tasklet and the scalar's access node in, so nothing crosses the ``MapExit``.
-    """
+    """``B = 2 * A`` in a kernel, beside it ``acc = B[0] + 1; B[1] = 3 * acc`` in host tasklets, which get kernels of their
+    own; then ``A[0] = acc`` in a second state."""
     sdfg = dace.SDFG("kernel_writing_a_scalar_a_later_state_reads")
     sdfg.add_array("A", [256], dace.float64)
     sdfg.add_array("B", [256], dace.float64)
@@ -335,8 +334,6 @@ def kernel_writing_a_scalar_a_later_state_reads() -> dace.SDFG:
     acc = produce.add_access("acc")
     produce.add_edge(produce.add_read("B"), None, pick, "inp", dace.Memlet("B[0]"))
     produce.add_edge(pick, "out", acc, None, dace.Memlet("acc[0]"))
-    # A second consumer inside the region makes ``acc`` interior; as the region's last node it would stay outside
-    # the ``MapExit``.
     use = produce.add_tasklet("use", {"inp": None}, {"out": None}, "out = inp * 3.0")
     produce.add_edge(acc, None, use, "inp", dace.Memlet("acc[0]"))
     produce.add_edge(use, "out", produce.add_write("B"), None, dace.Memlet("B[1]"))
@@ -371,15 +368,6 @@ def test_a_scalar_a_kernel_writes_and_a_later_state_reads_is_device_resident():
     assert signatures, "nothing was emitted as a kernel, so the signature asserts nothing"
     by_value = [line for line in signatures for name in resident if f"double {name}" in line]
     assert not by_value, f"a kernel takes a scalar it writes by value: {by_value}"
-
-
-def copy_blocks_for(sdfg: dace.SDFG, name: str):
-    """The copy states the pass inserted for ``name``, by the label ``create_interstate_copy`` gives."""
-    return [
-        block.label
-        for block in sdfg.all_control_flow_blocks()
-        if block.label.startswith("copy_") and f"copy_{name}_" in block.label
-    ]
 
 
 def indirect_read_only_sdfg() -> dace.SDFG:
@@ -418,9 +406,7 @@ def test_a_read_only_array_both_sides_read_is_copied_exactly_once():
     sdfg.apply_gpu_transformations(validate=False, simplify=False)
     sdfg.validate()
 
-    copies = copy_blocks_for(sdfg, "idx")
-    assert len(copies) == 1, f"expected one copy of a read-only array, got {copies}"
-    assert copies[0].endswith("_to_host"), f"the copy must bring idx down to the host: {copies[0]}"
+    assert [copy for copy in copies(sdfg) if "idx" in copy] == [("idx", "host_idx", sdfg)]
     assert sdfg.arrays["idx"].storage == dace.StorageType.GPU_Global, "the device side keeps the original"
     assert sdfg.arrays["host_idx"].storage != dace.StorageType.GPU_Global, "the host side must be host memory"
 
@@ -654,6 +640,7 @@ def host_accumulator_beside_a_kernel_in_a_loop() -> dace.SDFG:
     return sdfg
 
 
+# Reproducer (never remove): the host read an element of a device array in device memory (npbench nbody, d8d3052a82)
 def test_a_host_accumulator_is_copied_once_each_way_and_not_wrapped():
     """A device array that only host code uses: no kernel per iteration, and no copy in the loop."""
     sdfg = host_accumulator_beside_a_kernel_in_a_loop()
@@ -703,8 +690,8 @@ def kernel_with_a_shared_tile() -> dace.SDFG:
     return sdfg
 
 
+# Reproducer (never remove): a tile in shared memory became a register of each thread (1ae2f04579)
 def test_a_shared_memory_transient_keeps_its_storage():
-    """The placement made the tile GPU_Global and the register rule then a per-thread register."""
     sdfg = kernel_with_a_shared_tile()
     OffloadToAccelerator().apply_pass(sdfg, {})
     sdfg.validate()
@@ -729,9 +716,9 @@ def column_major_input() -> dace.SDFG:
     return sdfg
 
 
+# Reproducer (never remove): the twin of a column-major array was row-major, so a nested SDFG that took it no longer
+# matched (ICON velocity tendencies, ac20c6ffd0)
 def test_a_device_twin_keeps_the_layout_of_its_home():
-    """The twin was declared row-major: a nested SDFG bound to it no longer matched its own column-major descriptor
-    (ICON velocity tendencies)."""
     sdfg = column_major_input()
     OffloadToAccelerator().apply_pass(sdfg, {})
     sdfg.validate()
@@ -770,8 +757,8 @@ def register_array_two_kernels_share() -> dace.SDFG:
     return sdfg
 
 
+# Reproducer (never remove): two kernels got a register array, which is on the stack of the host (ICON, ac20c6ffd0)
 def test_a_register_array_two_kernels_share_is_device_memory():
-    """Kept a register, it was a host stack array both kernels were handed."""
     sdfg = register_array_two_kernels_share()
     OffloadToAccelerator().apply_pass(sdfg, {})
     sdfg.validate()

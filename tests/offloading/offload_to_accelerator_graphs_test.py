@@ -373,6 +373,7 @@ def test_only_what_a_kernel_writes_is_copied_back_and_only_what_it_uses_is_place
     assert sdfg.arrays["C"].storage == dace.StorageType.Default
 
 
+# Reproducer (never remove): the copy back of an array that nothing writes wrote through an input (laplace, a01de1e1a3)
 def test_a_map_over_a_read_only_container_survives_being_nested():
     """``GPUTransformMap`` nests one map and offloads it, so each container reaches it one-way: laplace's maps each
     hold one container they never write, and copying it back would write through an input-only connector.
@@ -420,6 +421,7 @@ def view_on_both_sides_sdfg() -> dace.SDFG:
     return sdfg
 
 
+# Reproducer (never remove): a view stayed on the side that its container left (npbench mandelbrot2, 7e2b80fce9)
 def test_a_view_of_a_staged_container_is_staged_with_it():
     """A view follows the container it aliases onto whichever side that container was staged to: one descriptor
     carries one storage, so a view read from a kernel and from host code needs a twin per side.

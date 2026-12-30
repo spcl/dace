@@ -13,14 +13,12 @@ import sys
 
 import numpy as np
 import pytest
-from shared_graphs import loop_then_host_read
+from shared_graphs import copies, in_a_loop, loop_then_host_read, offloaded
 
 import dace
 from dace import InterstateEdge, Memlet
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 
 N = dace.symbol("N")
 #: Below this extent the host arm of ``later_arm_writes_then_gap_then_host_read`` runs, which leaves ``T`` unwritten.
@@ -29,52 +27,11 @@ IN_A_ROW = 48
 STEPS = 3
 
 
-def offloaded(sdfg: dace.SDFG) -> dace.SDFG:
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
-    sdfg.validate()
-    return sdfg
-
-
 def launch_128_wide(sdfg: dace.SDFG) -> dace.SDFG:
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
             node.map.gpu_block_size = [128, 1, 1]
     return sdfg
-
-
-def copies(states) -> list[tuple[str, str]]:
-    """``(source, destination)`` of every container-to-container copy in ``states``."""
-    return [
-        (edge.src.data, edge.dst.data)
-        for state in states
-        if isinstance(state, dace.SDFGState)
-        for edge in state.edges()
-        if isinstance(edge.src, dace.nodes.AccessNode) and isinstance(edge.dst, dace.nodes.AccessNode)
-    ]
-
-
-def in_a_loop(state: dace.SDFGState) -> bool:
-    region = state.parent_graph
-    while region is not None and not isinstance(region, (LoopRegion, dace.SDFG)):
-        region = region.parent_graph
-    return isinstance(region, LoopRegion)
-
-
-def host_device_copies(sdfg: dace.SDFG, only_in_loops: bool = False) -> collections.Counter:
-    """``(source, destination, region)`` of every copy between host and device memory."""
-    found = collections.Counter()
-    for node, state in sdfg.all_nodes_recursive():
-        if not (isinstance(state, dace.SDFGState) and isinstance(node, dace.nodes.AccessNode)):
-            continue
-        if only_in_loops and not in_a_loop(state):
-            continue
-        for edge in state.out_edges(node):
-            if not isinstance(edge.dst, dace.nodes.AccessNode):
-                continue
-            on_device = [n.desc(state.sdfg).storage == dace.StorageType.GPU_Global for n in (node, edge.dst)]
-            if on_device[0] != on_device[1]:
-                found[(node.data, edge.dst.data, state.parent_graph.label)] += 1
-    return found
 
 
 @dace.program
@@ -90,9 +47,7 @@ def test_the_copies_of_a_one_armed_conditional_stay_inside_its_arm():
     guard = next(block for block in sdfg.nodes() if isinstance(block, ConditionalBlock))
     ((_, arm),) = guard.branches
 
-    outside = [copy for copy in copies(sdfg.nodes()) if "A" in copy and "gpu_A" in copy]
-    assert not outside, "a copy outside the conditional"
-    assert ("A", "gpu_A") in copies(arm.nodes()) and ("gpu_A", "A") in copies(arm.nodes()), copies(arm.nodes())
+    assert {copy for copy in copies(sdfg) if "gpu_A" in copy} == {("A", "gpu_A", arm), ("gpu_A", "A", arm)}
 
 
 def later_arm_writes_then_gap_then_host_read() -> dace.SDFG:
@@ -140,7 +95,7 @@ def test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data()
     read = next(state for state in sdfg.states() if state.label == "read_T")
     (read_T,) = [node for node in read.data_nodes() if node.data in ("T", "host_T")]
     assert sdfg.arrays[read_T.data].storage != dace.StorageType.GPU_Global
-    assert ("T", read_T.data) in copies(sdfg.states()), copies(sdfg.states())
+    assert ("T", read_T.data) in [copy[:2] for copy in copies(sdfg)], copies(sdfg)
 
 
 @pytest.mark.gpu
@@ -182,7 +137,7 @@ def loop_ending_in_branches_reference(A: np.ndarray, B: np.ndarray, c: int) -> N
 
 
 def test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once():
-    copied = host_device_copies(offloaded(loop_ending_in_branches.to_sdfg(simplify=True)))
+    copied = collections.Counter(copies(offloaded(loop_ending_in_branches.to_sdfg(simplify=True))))
     repeated = {copy: n for copy, n in copied.items() if n > 1}
     assert not repeated, repeated
 
@@ -237,7 +192,7 @@ def test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device():
     maps = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     assert len(maps) == 2 * IN_A_ROW + 1
     assert all(entry.map.schedule == dace.ScheduleType.GPU_Device for entry in maps)
-    assert not host_device_copies(sdfg, only_in_loops=True)
+    assert not any(in_a_loop(copy.region) for copy in copies(sdfg))
 
 
 @pytest.mark.gpu

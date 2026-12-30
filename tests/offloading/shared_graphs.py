@@ -8,6 +8,8 @@ from dace import InterstateEdge, Memlet, SDFGState, nodes
 from dace.libraries.blas.nodes.dot import Dot
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.offloading import OffloadToAccelerator
 
 N = dace.symbol("N")
 
@@ -16,6 +18,13 @@ def map_guids(sdfg: dace.SDFG, label: str) -> list[str]:
     """The GUIDs of the maps of ``sdfg`` with that label, nested SDFGs included."""
     maps = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
     return [entry.guid for entry in maps if entry.map.label == label]
+
+
+def offloaded(sdfg: dace.SDFG) -> dace.SDFG:
+    """``sdfg`` itself, offloaded."""
+    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    sdfg.validate()
+    return sdfg
 
 
 class Copy(NamedTuple):

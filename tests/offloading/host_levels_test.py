@@ -176,6 +176,7 @@ def device_scalar_bound_through_a_host_map() -> dace.SDFG:
     return sdfg
 
 
+# Reproducer (never remove): the copy of a scalar bound through a host map read from a node outside its scope (0262dfdc40)
 def test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_memory():
     """The body of a map that becomes a loop is a host level: its host tasklet reads a copy of ``A``."""
     sdfg = device_scalar_bound_through_a_host_map()

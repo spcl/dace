@@ -6,6 +6,7 @@ import sys
 
 import numpy as np
 import pytest
+from shared_graphs import Copy, copies, offloaded
 
 import dace
 
@@ -55,21 +56,8 @@ def fill_then_kernel(host_read: str | None = None, scalar_entry: bool = False) -
     return sdfg
 
 
-def offloaded(**options) -> dace.SDFG:
-    sdfg = fill_then_kernel(**options)
-    sdfg.apply_gpu_transformations(simplify=False)
-    return sdfg
-
-
-def table_copies(sdfg: dace.SDFG) -> list:
-    return [
-        (edge.src.data, edge.dst.data)
-        for state in sdfg.states()
-        for edge in state.edges()
-        if isinstance(edge.src, dace.nodes.AccessNode)
-        and isinstance(edge.dst, dace.nodes.AccessNode)
-        and "table" in (edge.src.data + edge.dst.data)
-    ]
+def table_copies(sdfg: dace.SDFG) -> list[Copy]:
+    return [copy for copy in copies(sdfg) if "table" in copy.source + copy.target]
 
 
 HOST_READS = ["interstate", "tasklet"]
@@ -77,7 +65,7 @@ HOST_READS = ["interstate", "tasklet"]
 
 @pytest.mark.parametrize("host_read", HOST_READS)
 def test_a_literal_table_is_a_constant_and_never_copied(host_read):
-    sdfg = offloaded(host_read=host_read)
+    sdfg = offloaded(fill_then_kernel(host_read))
     assert list(sdfg.constants["const_table"]) == list(TABLE)
     assert not table_copies(sdfg), table_copies(sdfg)
     fill = next(state for state in sdfg.states() if state.label == "fill")
@@ -85,7 +73,7 @@ def test_a_literal_table_is_a_constant_and_never_copied(host_read):
 
 
 def test_a_table_filled_from_a_scalar_stays_an_array():
-    sdfg = offloaded(scalar_entry=True)
+    sdfg = offloaded(fill_then_kernel(scalar_entry=True))
     assert not sdfg.constants
     assert table_copies(sdfg), "the kernel needs the host-filled table copied down"
 
@@ -93,7 +81,7 @@ def test_a_table_filled_from_a_scalar_stays_an_array():
 @pytest.mark.gpu
 @pytest.mark.parametrize("host_read", HOST_READS)
 def test_a_constant_table_read_in_a_kernel_computes_what_numpy_computes(host_read):
-    sdfg = offloaded(host_read=host_read)
+    sdfg = offloaded(fill_then_kernel(host_read))
     x = np.random.default_rng(3).random(N)
     y = np.zeros(N)
     first = np.zeros(1)
@@ -105,7 +93,7 @@ def test_a_constant_table_read_in_a_kernel_computes_what_numpy_computes(host_rea
 
 def test_a_constant_table_is_declared_once_per_side_and_never_passed_to_a_kernel():
     """Host and device code declare the table, a kernel at most once, and the kernel takes it as no argument."""
-    sdfg = offloaded()
+    sdfg = offloaded(fill_then_kernel())
     objects = sdfg.generate_code()
     # The device translation unit is titled 'CUDA' on both GPU backends; HIP emits it as C++, not .cu
     host = next(obj.clean_code for obj in objects if obj.language == "cpp" and obj.name == sdfg.name)
@@ -140,7 +128,7 @@ def test_a_table_in_a_nested_sdfg_at_the_host_level_is_folded():
 
 @pytest.mark.gpu
 def test_a_table_filled_from_a_scalar_computes_what_numpy_computes():
-    sdfg = offloaded(scalar_entry=True)
+    sdfg = offloaded(fill_then_kernel(scalar_entry=True))
     x = np.random.default_rng(3).random(N)
     y = np.zeros(N)
     sdfg(x=x, y=y, s=0.5, first=np.zeros(1))

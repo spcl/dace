@@ -3,6 +3,7 @@
 call, streams, references, and nested SDFGs that share a container."""
 
 import pytest
+from shared_graphs import copies, offloaded
 
 import dace
 from dace import Memlet, dtypes
@@ -44,13 +45,9 @@ def add_branch(sdfg: dace.SDFG, after: dace.SDFGState) -> tuple[ConditionalBlock
 
 
 def offload(sdfg: dace.SDFG) -> list[tuple[str, str]]:
-    """Offload ``sdfg``; return the copies between containers, as ``(from, to)``, of all its states."""
+    """Offload ``sdfg``; return its copies as ``(from, to)``."""
     sdfg.validate()
-    sdfg.apply_gpu_transformations(simplify=False)
-    ends = [
-        (edge.src, edge.dst) for nested in sdfg.all_sdfgs_recursive() for s in nested.states() for edge in s.edges()
-    ]
-    return [(a.data, b.data) for a, b in ends if isinstance(a, nodes.AccessNode) and isinstance(b, nodes.AccessNode)]
+    return [(copy.source, copy.target) for copy in copies(offloaded(sdfg))]
 
 
 # Reproducer (never remove): the array gpu_x of the program served as device memory for x, and was overwritten (#2553)
@@ -151,7 +148,7 @@ def test_a_reference_in_a_kernel_is_refused():
         offload(sdfg)
 
 
-def body_beside_a_kernel(written: str) -> dace.SDFG:
+def body_with_a_kernel_beside_a_kernel(written: str) -> dace.SDFG:
     """A nested SDFG fills ``written`` in a kernel, then reads ``a[0]`` on the host. It takes ``A`` as ``a``, and as ``b`` too
     if that is what it writes; else it writes ``C``, next to a kernel that reads ``A``."""
     body = dace.SDFG("body")
@@ -174,12 +171,12 @@ def body_beside_a_kernel(written: str) -> dace.SDFG:
 # Reproducer (never remove): the host read its copy of one connector after a kernel wrote the container through another one (#2553)
 def test_a_container_bound_twice_and_used_on_both_sides_is_refused():
     with pytest.raises(NotImplementedError, match="bind the container once"):
-        offload(body_beside_a_kernel(written="b"))
+        offload(body_with_a_kernel_beside_a_kernel(written="b"))
 
 
 # Reproducer (never remove): a nested SDFG that launches a kernel was refused beside a kernel that reads the same array (#2553)
 def test_a_nested_sdfg_beside_a_kernel_on_the_same_array_is_offloaded():
-    sdfg = body_beside_a_kernel(written="c")
+    sdfg = body_with_a_kernel_beside_a_kernel(written="c")
     offload(sdfg)
     kernels = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
     assert [n.map.schedule for n in kernels] == [dace.ScheduleType.GPU_Device] * 2
