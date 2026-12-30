@@ -64,8 +64,8 @@ def make_ctypes_argument(
     is_ndarray = isinstance(arg, np.ndarray)
     is_dtArray = isinstance(argtype, Array)
     if not is_array and is_dtArray:
-        if isinstance(arg, list):
-            print(f'WARNING: Casting list argument "{a}" to ndarray')
+        if isinstance(arg, (list, tuple)):
+            print(f'WARNING: Casting {type(arg).__name__} argument "{a}" to ndarray')
         elif arg is None:
             if argtype.optional is False:  # If array cannot be None
                 raise TypeError(f'Passing a None value to a non-optional array in argument "{a}"')
@@ -134,7 +134,7 @@ def make_ctypes_argument(
             result, symbols or {}, callback_retval_references, argument_to_pyobject, callback_errors
         )
     # List to array
-    elif isinstance(result, list) and isinstance(argtype, Array):
+    elif isinstance(result, (list, tuple)) and isinstance(argtype, Array):
         result = np.array(result, dtype=argtype.dtype.type)
     # Null pointer
     elif result is None and isinstance(argtype, Array):
@@ -145,7 +145,10 @@ def make_ctypes_argument(
 
     try:
         if dtypes.is_array(result) and not is_object:  # `c_void_p` is subclass of `ctypes._SimpleCData`.
-            result = ctypes.c_void_p(dtypes.array_interface_ptr(result, argtype.storage))
+            array = result
+            result = ctypes.c_void_p(dtypes.array_interface_ptr(array, argtype.storage))
+            if array is not arg:
+                result.array = array  # The argument has to keep the memory of the converted list
         elif not isinstance(result, (ctypes._SimpleCData, ctypes._Pointer)):
             result = actype(result)
         else:
