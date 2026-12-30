@@ -119,9 +119,11 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
         call = nodes.NestedSDFG(
             inner.label, inner, dict.fromkeys(inputs), dict.fromkeys(outputs), symbol_mapping=symbol_mapping
         )
-        call.no_inline = _returns_from_loop(inner)
-        if call.no_inline:
-            # Its order in a state would need empty memlets between containers, which scalar promotion does not support
+        call.no_inline = _inlining_loses_returns(inner)
+        in_scope = bool(self._dataflow_stack) and isinstance(self._dataflow_stack[-1][0], nodes.EntryNode)
+        if call.no_inline and not in_scope:
+            # Its order in a state would need empty memlets between containers, which scalar promotion does not support.
+            # A map or consume scope cannot continue in another state.
             self._start_new_state(sdfg)
         self._add_code_node(
             call,
@@ -562,11 +564,21 @@ def _end_of_chain(block: ControlFlowBlock, created: set[SDFGState]) -> ControlFl
         block = successors[0]
 
 
+def _inlining_loses_returns(sdfg: SDFG) -> bool:
+    """
+    Whether an SDFG must not be inlined because of a return in a loop, for example after an exception.
+
+    ``InlineMultistateSDFG`` lowers the returns of an SDFG by replacing all control flow regions with states, also in the
+    SDFGs nested in it. A loop with several exits is not raised correctly from these states afterwards. This does not apply
+    to an SDFG without returns of its own, whose nested SDFGs stay as they are.
+    """
+    if not any(isinstance(block, ReturnBlock) for block in sdfg.all_control_flow_blocks()):
+        return False
+    return any(_returns_from_loop(each) for each in sdfg.all_sdfgs_recursive())
+
+
 def _returns_from_loop(sdfg: SDFG) -> bool:
-    """
-    Whether an SDFG has a return in a loop, for example after an exception. Inlining would replace the loop by states with
-    several exits, in which simplification could merge the last state of the body with the first one of the loop.
-    """
+    """Whether an SDFG has a return in a loop, not considering the SDFGs nested in it."""
     for block in sdfg.all_control_flow_blocks():
         if isinstance(block, ReturnBlock):
             region = block.parent_graph
