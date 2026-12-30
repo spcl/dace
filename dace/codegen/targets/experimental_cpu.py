@@ -758,6 +758,10 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         exit both ask, so the answer may depend on nothing the map's own code generation changes."""
         if dynamic_map_inputs(state_dfg, node):
             return True
+        if (
+            node.map.schedule in dtypes.GPU_SCHEDULES
+        ):  # the legacy GPU generator opens it and leaves the end to this one
+            return True
         if node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
             return True
         if node.map.instrument != dtypes.InstrumentationType.No_Instrumentation:
