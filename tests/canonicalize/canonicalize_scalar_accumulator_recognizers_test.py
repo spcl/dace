@@ -10,6 +10,7 @@ from dace.libraries.standard.nodes.reduce import Reduce
 from dace.libraries.standard.nodes.scan import Scan
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.loop_to_reduce import LoopToReduce
 
@@ -219,6 +220,41 @@ def test_a_counter_gated_by_a_running_sum_adds_each_term_once():
     steps = np.where(taken, w, 0)
     np.testing.assert_array_equal(start, np.where(taken, np.cumsum(steps) - steps, 0))
     assert cnt[0] == steps.sum()
+
+
+def counter_beside_carried_symbols() -> tuple[dace.SDFG, LoopRegion]:
+    """``out[i] = n + j; n += w[i]``, with ``j`` and ``k`` doubled on an edge of the body."""
+    sdfg = dace.SDFG("counter_beside_carried_symbols")
+    for name in ("N", "j", "k"):
+        sdfg.add_symbol(name, dace.int64)
+    sdfg.add_array("w", [N], dace.int64)
+    sdfg.add_array("out", [N], dace.int64)
+    sdfg.add_scalar("n", dace.int64, transient=True)
+    pre = sdfg.add_state("pre", is_start_block=True)
+    seed = pre.add_tasklet("seed", {}, {"o"}, "o = 0")
+    pre.add_edge(seed, "o", pre.add_write("n"), None, mm.Memlet("n[0]"))
+    loop = LoopRegion("loop", condition_expr="i < N", loop_var="i", initialize_expr="i = 0", update_expr="i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(pre, loop, dace.InterstateEdge(assignments={"j": "0", "k": "0"}))
+    store = loop.add_state("store", is_start_block=True)
+    write = store.add_tasklet("write", {"v"}, {"o"}, "o = v + j")
+    store.add_edge(store.add_read("n"), None, write, "v", mm.Memlet("n[0]"))
+    store.add_edge(write, "o", store.add_write("out"), None, mm.Memlet("out[i]"))
+    update = loop.add_state("update")
+    add = update.add_tasklet("add", {"a", "b"}, {"o"}, "o = a + b")
+    update.add_edge(update.add_read("n"), None, add, "a", mm.Memlet("n[0]"))
+    update.add_edge(update.add_read("w"), None, add, "b", mm.Memlet("w[i]"))
+    update.add_edge(add, "o", update.add_write("n"), None, mm.Memlet("n[0]"))
+    loop.add_edge(store, update, dace.InterstateEdge(assignments={"j": "2 * j + 1", "k": "2 * k + 1"}))
+    sdfg.validate()
+    return sdfg, loop
+
+
+# Reproducer (never remove): the increments loop advanced the carried symbols, and the loop went on from there
+# (review of LiftScans)
+def test_a_scalar_counter_beside_carried_symbols_is_left_alone():
+    sdfg, loop = counter_beside_carried_symbols()
+    assert LiftScans().match(sdfg, loop) is None
 
 
 if __name__ == "__main__":

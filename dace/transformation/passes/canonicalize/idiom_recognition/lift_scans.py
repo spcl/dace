@@ -3525,6 +3525,10 @@ class LiftScans(ppl.Pass):
         """The counter match for a scalar accumulator tasklet-updated in ``loop``, else ``None``."""
         from dace.transformation.passes.canonicalize.idiom_recognition.carried import carried_values
 
+        found_recurrences = self.counter_loop_recurrences(loop)
+        # The increments loop runs the body's assignments first: a symbol carried there would start the loop advanced
+        if found_recurrences is None or found_recurrences[2]:
+            return None
         for value in carried_values(loop):
             counter = value.container
             desc = sdfg.arrays.get(counter)
