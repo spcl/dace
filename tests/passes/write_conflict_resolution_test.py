@@ -92,6 +92,10 @@ def _apply(sdfg: dace.SDFG):
     return result or {"resolved": [], "unresolved": []}, warned
 
 
+def _schedules(sdfg: dace.SDFG):
+    return [node.map.schedule.name for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+
+
 def _wcrs(sdfg: dace.SDFG):
     return {edge.data.wcr for state in sdfg.states() for edge in state.edges() if edge.data.wcr}
 
@@ -123,34 +127,45 @@ def test_resolves_order_independent_accumulation(code, combiner, reference):
 
 
 @pytest.mark.parametrize(
-    "code, combiner",
+    "code, update",
     [
-        ("__out = __in - __acc", "lambda x, y: y - x"),
-        ("__out = __acc % __in", "lambda x, y: x % y"),
+        ("__out = __in - __acc", lambda b, a: a - b),
+        ("__out = __acc % (__in + 1)", lambda b, a: b % (a + 1)),
+        ("__out = __acc // (__in + 1)", lambda b, a: b // (a + 1)),
+        ("__out = __acc ** __in", lambda b, a: b**a),
+        ("__out = __acc + __in * __acc", lambda b, a: b + a * b),
+        # The element is not an operand of the sum by itself
+        ("__out = __acc * 0.5 + __in", lambda b, a: b * 0.5 + a),
+        ("__out = -__acc + __in", lambda b, a: -b + a),
+        ("__out = __acc * __acc + __in", lambda b, a: b * b + a),
+        ("__out = max(-__acc, __in)", lambda b, a: max(-b, a)),
     ],
 )
-def test_resolves_but_reports_order_dependent_update(code, combiner):
-    """A self-referential update whose combiner does not commute is still made
-    race-free — an atomic update beats a racing one — but the result depends on
-    thread order, which is a property of the PROGRAM that no lowering can fix,
-    so it must be reported rather than left looking settled."""
+def test_order_dependent_update_runs_in_order(code, update):
+    """No conflict resolution gives the result of the loop, since threads apply updates in any order."""
     sdfg = _accumulating_map(code)
     result, warned = _apply(sdfg)
+    assert not result["resolved"] and not _wcrs(sdfg)
+    assert len(result["unresolved"]) == 1 and result["unresolved"][0].sequential
+    assert _schedules(sdfg) == ["Sequential"]
+    assert any("runs sequentially" in str(w.message) for w in warned)
 
-    assert len(result["resolved"]) == 1 and not result["unresolved"]
-    assert not result["resolved"][0].order_independent
-    assert _wcrs(sdfg) == {combiner}
-    assert any("order-dependent" in str(w.message).lower() for w in warned)
+    a, b = np.random.default_rng(0).random(N), np.full(1, 0.75)
+    expected = b[0]
+    for value in a:
+        expected = update(expected, value)
+    sdfg(a=a, b=b)
+    assert np.allclose(b[0], expected)
 
 
-def test_modulo_is_not_treated_as_order_independent():
-    """``%`` is in the classic frontend's conflict-resolution table, which is
-    why that frontend miscompiles it: ``(30 % 17) % 27 == 13`` while
-    ``(30 % 27) % 17 == 3``. It may be applied atomically, but never silently."""
-    assert (30 % 17) % 27 != (30 % 27) % 17
-    result, warned = _apply(_accumulating_map("__out = __acc % __in"))
-    assert not result["resolved"][0].order_independent
-    assert warned
+@pytest.mark.parametrize("code", ["__out = __acc + __in", "__out = __acc * 0.5 + __in"])
+def test_sequential_map_has_no_conflict(code):
+    sdfg = _accumulating_map(code)
+    entry = next(node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry))
+    entry.map.schedule = dace.ScheduleType.Sequential
+    result, warned = _apply(sdfg)
+    assert not result["resolved"] and not result["unresolved"] and not warned
+    assert not _wcrs(sdfg)
 
 
 def test_reports_unresolvable_accumulation():
@@ -175,17 +190,6 @@ def test_reports_unresolvable_accumulation():
     assert len(result["unresolved"]) == 1
     assert warned
     assert not _wcrs(sdfg)
-
-
-def test_resolves_a_nonlinear_but_factorable_update():
-    """``b = b + a * b`` reads the element twice, but still factors into a
-    combiner over the element and one contribution (``x + y * x``), so it is
-    resolved — order-dependently."""
-    sdfg = _accumulating_map("__out = __acc + __in * __acc")
-    result, _ = _apply(sdfg)
-    assert len(result["resolved"]) == 1
-    assert not result["resolved"][0].order_independent
-    assert _wcrs(sdfg) == {"lambda x, y: x + y * x"}
 
 
 def test_write_through_a_data_dependent_index_is_undecidable():
@@ -295,7 +299,8 @@ def test_folds_an_existing_conflict_resolution_over_a_self_read():
     """The shape a syntactic marker cannot see: the write IS conflict-resolved,
     but the value it contributes was computed from a separate read of the same
     element, so the combiner folds a stale value. Composing the existing
-    conflict resolution with the region gives the true update, ``x + (x + y)``.
+    conflict resolution with the region gives the true update, ``x + (x + y)``,
+    whose result depends on the order.
     """
     sdfg = dace.SDFG("stale_self_read")
     sdfg.add_array("a", [N], dace.float64)
@@ -310,16 +315,15 @@ def test_folds_an_existing_conflict_resolution_over_a_self_read():
     state.add_memlet_path(tasklet, exit_node, state.add_write("b"), src_conn="__out", memlet=memlet)
 
     result, warned = _apply(sdfg)
-    assert len(result["resolved"]) == 1 and not result["unresolved"]
-    assert _wcrs(sdfg) == {"lambda x, y: x + (x + y)"}
-    assert not result["resolved"][0].order_independent
+    assert len(result["unresolved"]) == 1 and not result["resolved"]
+    assert _schedules(sdfg) == ["Sequential"]
     assert warned
     sdfg.validate()
 
 
 def test_reports_conflicting_overwrite():
     """Concurrent iterations writing the same element with values that do not
-    depend on it: no conflict resolution can express it, so it is reported."""
+    depend on it: no conflict resolution can express it, so the map runs in order."""
     sdfg = dace.SDFG("overwrite")
     sdfg.add_array("a", [N], dace.float64)
     sdfg.add_array("b", [1], dace.float64)
@@ -334,6 +338,7 @@ def test_reports_conflicting_overwrite():
     assert len(result["unresolved"]) == 1
     assert "overwrite" in result["unresolved"][0].reason
     assert warned
+    assert _schedules(sdfg) == ["Sequential"]
 
 
 def test_accumulator_initialization_survives_resolution():
@@ -463,59 +468,38 @@ def test_corpus_sound_programs_are_clean(program, arguments):
     assert not result["resolved"] and not result["unresolved"] and not warned
 
 
-def test_corpus_chained_self_reference_is_resolved():
+def test_corpus_chained_self_reference_runs_in_order():
     """``b += b + a``: ANF hoists the extra self-read into its own statement, so
-    the frontend's marker sees a plain accumulation and emits a conflict
-    resolution that folds a stale value — measured at ``769756.8`` where the
-    serial answer is ~``10``. Composing the region recovers the true update,
-    ``x + (x + y)``.
-
-    Verified by EXECUTION under a sequential schedule: the update does not
-    commute, so under a parallel schedule there is no single right answer to
-    compare against, but with one iteration order there is exactly one, and the
-    composed atomic update must reproduce it.
-    """
-    from dace import dtypes
-    from dace.sdfg import nodes as sdfg_nodes
-
-    # ``from_schedule_tree`` runs the pass itself, so the conversion already
-    # carries the resolution -- applying it again must find nothing left.
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    a conflict resolution for the last statement alone would fold a stale value.
+    The entire update, ``x + (x + y)``, depends on the order of the iterations."""
+    with pytest.warns(UserWarning, match="runs sequentially"):
         sdfg = _frontend_sdfg(_chained_self_reference, *_matrix)
-    assert any("Order-dependent" in str(w.message) for w in caught)
-    assert "lambda x, y: x + (x + y)" in _wcrs(sdfg)
+    assert not _wcrs(sdfg)
+    assert sorted(_schedules(sdfg)) == ["Default", "Sequential"]
 
+    # ``from_schedule_tree`` runs the pass itself, so applying it again must find nothing left
     result, _ = _apply(sdfg)
     assert not result["resolved"] and not result["unresolved"]
     sdfg.validate()
-
-    for state in sdfg.states():
-        for node in state.nodes():
-            if isinstance(node, sdfg_nodes.MapEntry):
-                node.map.schedule = dtypes.ScheduleType.Sequential
 
     rng = np.random.default_rng(0)
     a = rng.random((M, M))
     b = rng.random((M, M))
     expected = b.copy()
-    for i in range(M):
-        for j in range(M):
-            expected[i, 0] = expected[i, 0] + (expected[i, 0] + a[i, j])
-
-    result_b = b.copy()
-    sdfg(a=a, b=result_b)
-    assert np.allclose(result_b[:, 0], expected[:, 0])
+    _chained_self_reference.f(a, expected)
+    sdfg(a=a, b=b)
+    assert np.allclose(b, expected)
 
 
-def test_corpus_replacement_overwrite_is_reported():
+def test_corpus_replacement_overwrite_runs_in_order():
     """A registry replacement expanded inside a map writing a map-invariant
     element: there is no Python statement to mark, because the writes come from
     the replacement's own subgraph."""
-    result, warned = _apply(_frontend_sdfg(_map_invariant_replacement, np.zeros((4, 8)), np.zeros(1)))
-    assert len(result["unresolved"]) == 1
-    assert "overwrite" in result["unresolved"][0].reason
-    assert warned
+    a, out = np.random.default_rng(0).random((4, 8)), np.zeros(1)
+    with pytest.warns(UserWarning, match="overwrite the same element.*runs sequentially"):
+        sdfg = _frontend_sdfg(_map_invariant_replacement, a, out)
+    sdfg(A=a, out=out)
+    assert np.allclose(out[0], a[-1].mean())
 
 
 # Several writes in one iteration
@@ -642,14 +626,7 @@ if __name__ == "__main__":
         ("__out = min(__in, __acc)", "lambda x, y: min(x, y)", lambda a: min(a.min(), 0.0)),
     ]:
         test_resolves_order_independent_accumulation(_code, _combiner, _reference)
-    for _code, _combiner in [
-        ("__out = __in - __acc", "lambda x, y: y - x"),
-        ("__out = __acc % __in", "lambda x, y: x % y"),
-    ]:
-        test_resolves_but_reports_order_dependent_update(_code, _combiner)
     test_reports_unresolvable_accumulation()
-    test_resolves_a_nonlinear_but_factorable_update()
-    test_modulo_is_not_treated_as_order_independent()
     test_write_through_a_data_dependent_index_is_undecidable()
     test_writes_to_a_referenced_container_are_undecidable()
     test_partitioned_write_is_not_a_conflict()

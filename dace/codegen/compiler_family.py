@@ -29,7 +29,8 @@ FALLBACK_FAMILY: str = "gnu"
 #: GCC (seen with 13.3) breaks parallel loops that write to two locations at a small constant distance, such as
 #: ``x[i] = a; x[i + 3] = b``. Predictive commoning, a part of ``-O3``, removes one of the two writes if a later
 #: iteration overwrites it. For this, each thread reads elements that belong to other threads, and writes the old values
-#: back at the end of its iterations.
+#: back at the end of its iterations. This also breaks loops without a data race, in which no two iterations write the
+#: same element.
 REQUIRED_ARGS: dict[str, str] = {"gnu": "-fno-predictive-commoning"}
 
 

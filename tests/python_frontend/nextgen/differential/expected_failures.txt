@@ -48,8 +48,6 @@ lowering_core_f3_positional_out                      wrong        WP10
 lowering_core_f4_slice_clamp                         flaky        WP10
 lowering_mechanisms_f5_mask_rank                     wrong        WP10
 lowering_mechanisms_f6_size_one_axis                 rejected     WP10  # fails after lowering; ok with run_probes.py --fallback, where the statement becomes a callback
-non_frontend_f4_combiner_in_tasklet                  wrong        WP12
-non_frontend_f5_schedule_tree_roundtrip              wrong        WP12
 semantics_f8_callback_return_hint                    rejected     none  # documented difference: a callback's return hint is checked
 tests_f1_array_shift                                 wrong        WP13
 tests_f1_stream_shift                                crash        WP13
