@@ -3514,7 +3514,7 @@ class LiftScans(ppl.Pass):
             if any(counter in e.data.free_symbols for b in [block, *later] for e in region.out_edges(b)):
                 return True
             for blk in later:
-                states = [blk] if isinstance(blk, SDFGState) else list(blk.all_states())
+                states = [blk] if isinstance(blk, SDFGState) else list(blk.states())
                 if any(reads(st, n) for st in states for n in st.data_nodes()):
                     return True
                 if not isinstance(blk, SDFGState) and any(
