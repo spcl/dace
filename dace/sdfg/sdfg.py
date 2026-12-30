@@ -3256,7 +3256,7 @@ class SDFG(ControlFlowRegion):
         host_maps: Sequence[str] | None = None,
         host_data: Sequence[str] | None = None,
     ) -> None:
-        """Offloads the SDFG to the accelerator with ``OffloadToAccelerator``, in place.
+        """Offloads the SDFG to the accelerator with ``OffloadToGPU``, in place.
 
         :param validate: Validate the SDFG afterwards.
         :param simplify: Simplify the SDFG afterwards.
@@ -3265,9 +3265,9 @@ class SDFG(ControlFlowRegion):
         """
         # Avoiding import loops
         from dace.transformation import pass_pipeline as ppl
-        from dace.transformation.passes.offloading import LaunchingMapsToLoops, OffloadToAccelerator
+        from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 
-        ppl.Pipeline([LaunchingMapsToLoops(host_maps), OffloadToAccelerator(host_maps, host_data)]).apply_pass(self, {})
+        ppl.Pipeline([PrepareForOffloading(host_maps, host_data), OffloadToGPU()]).apply_pass(self, {})
         if simplify:
             self.simplify()
         if validate:

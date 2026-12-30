@@ -14,7 +14,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import GPUTransformMap
 from dace.transformation.optimizer import Optimizer
-from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator as OtA
+from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
 # SDFGs for Tests
@@ -181,7 +181,7 @@ def run_numerical_offloading_test(sdfg, param_dict: dict, result_array1, result_
     sdfg(**input1)
 
     # offload sdfg (in place)
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
 
     # compile and run offloaded sdfg (part may be on GPU, necessary copies were added)
@@ -315,7 +315,7 @@ def writes_container(state: dace.SDFGState, name: str) -> bool:
 
 def test_a_device_copy_stays_below_a_host_state_that_writes_the_array():
     sdfg = device_map_state_sdfg()
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
 
     order = states_in_execution_order(sdfg)
     labels = [state.label for state in order]
@@ -360,7 +360,7 @@ def test_only_what_a_kernel_writes_is_copied_back_and_only_what_it_uses_is_place
     only once something writes the twin, and restoring a read-only one writes through an input-only connector.
     """
     sdfg = read_only_input_sdfg()
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
 
     states = list(sdfg.states())
     labels = [state.label for state in states]
@@ -427,7 +427,7 @@ def test_a_view_of_a_staged_container_is_staged_with_it():
     carries one storage, so a view read from a kernel and from host code needs a twin per side.
     """
     sdfg = view_on_both_sides_sdfg()
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
 
     views = {name: desc for name, desc in sdfg.arrays.items() if isinstance(desc, dace.data.View)}
@@ -502,7 +502,7 @@ ARMS_MEET = [False, True]
 def test_every_exit_of_a_device_branch_copies_the_written_array_back(arms_meet: bool) -> None:
     """Both arms write ``A`` on the device, so every way out of the program copies ``A`` back after the branch."""
     sdfg = two_arm_branch_sdfg(arms_meet)
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
 
     labels = [state.label for state in sdfg.states()]
     arms = [state for state in sdfg.states() if state.label in ("big", "small")]
@@ -518,7 +518,7 @@ def test_every_exit_of_a_device_branch_copies_the_written_array_back(arms_meet: 
 def test_a_device_branch_returns_the_result_of_the_arm_it_took(arms_meet: bool) -> None:
     """3.0 doubles to 6.0 and takes ``big`` (+1 -> 7.0); 0.5 doubles to 1.0 and takes ``small`` (-1 -> 0.0)."""
     sdfg = two_arm_branch_sdfg(arms_meet)
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     compiled = sdfg.compile()
 
@@ -551,7 +551,7 @@ def test_a_host_only_branch_gets_no_blocks_from_offloading() -> None:
     raised = deepcopy(sdfg)
     ControlFlowRaising().apply_pass(raised, {})
 
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
 
     assert sorted(block.label for block in sdfg.all_control_flow_blocks(recursive=True)) == sorted(
         block.label for block in raised.all_control_flow_blocks(recursive=True)
@@ -616,7 +616,7 @@ RETURN_AFTER_ARM = [True, False]
 def test_an_early_return_hands_back_the_device_result(return_after_arm: bool) -> None:
     """3.0 doubles to 6.0 and returns (+1 -> 7.0 after ``big``); 0.5 doubles to 1.0 and takes ``small`` (-1 -> 0.0)."""
     sdfg = early_return_sdfg(return_after_arm)
-    ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     compiled = sdfg.compile()
 
@@ -649,8 +649,8 @@ def branch_into_a_sibling_arm_sdfg() -> dace.SDFG:
 def test_offloading_refuses_control_flow_that_raising_leaves_unstructured() -> None:
     sut = branch_into_a_sibling_arm_sdfg()
 
-    with pytest.raises(NotImplementedError, match=r"OffloadToAccelerator requires structured control flow.*'start'"):
-        ppl.Pipeline([OtA()]).apply_pass(sut, {})
+    with pytest.raises(NotImplementedError, match=r"offloading requires structured control flow.*'start'"):
+        ppl.Pipeline([OffloadToGPU()]).apply_pass(sut, {})
 
 
 def test_a_block_that_leaves_through_one_conditional_edge_is_refused() -> None:
@@ -660,7 +660,7 @@ def test_a_block_that_leaves_through_one_conditional_edge_is_refused() -> None:
     start = sdfg.add_state("start", is_start_block=True)
     sdfg.add_edge(start, sdfg.add_state("end"), dace.InterstateEdge(condition="n > 0"))
     with pytest.raises(NotImplementedError, match=r"structured control flow.*'start'"):
-        OtA().apply_pass(sdfg, {})
+        PrepareForOffloading().apply_pass(sdfg, {})
 
 
 if __name__ == "__main__":

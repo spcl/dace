@@ -15,8 +15,7 @@ from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
-from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
+from dace.transformation.passes.offloading import OffloadToGPU
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 
 NB = dace.symbol("NB")
@@ -80,8 +79,7 @@ def test_without_host_maps_the_outer_map_is_the_kernel():
     """The control: with nothing named, the outer map is offloaded and its body is sequential."""
     sdfg = zekinh_sdfg()
     outer = outer_map(sdfg).map.label
-    assert LaunchingMapsToLoops().apply_pass(sdfg, {}) is None
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
 
     schedules = map_schedules(sdfg)
     assert schedules[outer] == dace.ScheduleType.GPU_Device
@@ -292,7 +290,7 @@ def test_a_frontend_callback_after_a_kernel_stays_on_the_host():
 
     sdfg = calls_back.to_sdfg(simplify=False)
     names = callback_symbol_names(sdfg)
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
 
     callbacks = [(node, state) for node, state in sdfg.all_nodes_recursive() if is_callback_tasklet(node, names)]
@@ -327,7 +325,7 @@ def callback_in_a_map_sdfg() -> dace.SDFG:
 def test_a_map_around_a_callback_becomes_a_loop():
     """A kernel cannot issue a callback, so the map holding one is a loop without being named."""
     sdfg = callback_in_a_map_sdfg()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     assert not map_schedules(sdfg) and loop_variables(sdfg) == ["i"]
 
@@ -363,7 +361,7 @@ def callback_beside_kernels_sdfg() -> dace.SDFG:
 # Reproducer (never remove): the placement never settled on a callback and a kernel with a common array (#2553)
 def test_a_callback_beside_kernels_reads_and_writes_host_memory():
     sdfg = callback_beside_kernels_sdfg()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     ((task, state),) = [(n, s) for n, s in sdfg.all_nodes_recursive() if n.label == "call_host"]
     assert state.entry_node(task) is None

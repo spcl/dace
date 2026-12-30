@@ -19,7 +19,7 @@ To utilize GPUs, DaCe provides two basic elements:
     * Map schedules for running GPU kernels: :class:`~dace.dtypes.ScheduleType.GPU_Device` for a GPU kernel (grid) map,
       and :class:`~dace.dtypes.ScheduleType.GPU_ThreadBlock` for a map of threads in a single thread-block.
 
-The :class:`~dace.transformation.passes.offloading.offload_to_accelerator.OffloadToAccelerator` pass takes an
+The :class:`~dace.transformation.passes.offloading.offload_to_gpu.OffloadToGPU` pass takes an
 existing SDFG and turns it into a GPU program. Run it with :func:`~dace.sdfg.sdfg.SDFG.apply_gpu_transformations`.
 Top-level maps and library nodes become kernels. Maps inside a kernel are sequential, except thread-block maps.
 The pass follows the whole control flow and copies an array where it changes between host and device. The copies of a
@@ -30,7 +30,7 @@ Two options keep work on the host. ``host_maps`` takes the GUIDs of maps, and ``
 maps inside a map of ``host_maps`` become kernels, unless you name them too. Some maps only launch kernels, so they
 always become loops on the host:
 
-    * a map with fewer than 128 iterations around a larger map (``LaunchingMapsToLoops.small_map_size``);
+    * a map with fewer than 128 iterations around a larger map (``PrepareForOffloading.small_map_size``);
     * a map around a callback, or around a library call that only the host can issue.
 
 **Threads**: Each Map scope that has a ``GPU_Device`` schedule will create a GPU kernel call. The number of blocks,

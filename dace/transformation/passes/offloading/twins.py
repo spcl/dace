@@ -24,24 +24,15 @@ class Copy(NamedTuple):
 
 
 class Twins:
-    """The twins of the containers of ``sdfg``, declared when the first use asks for one.
+    """The twins of the containers of ``sdfg``, declared when the first use asks for one."""
 
-    :param overlapping: arguments of a nested SDFG that are overlapping parts of one container.
-    """
-
-    def __init__(self, sdfg: SDFG, overlapping: OrderedSet[str]) -> None:
+    def __init__(self, sdfg: SDFG) -> None:
         self.sdfg = sdfg
-        self.overlapping = overlapping
         self.names: dict[str, str] = {}
 
     def of(self, name: str) -> str:
         """The copy of ``name`` on the side it does not live on."""
         if name not in self.names:
-            if name in self.overlapping:
-                raise NotImplementedError(
-                    f"the nested SDFG {self.sdfg.label} takes {name!r} from a container that it also takes through another "
-                    "connector and writes, and uses it on the host and on the device: bind the container once"
-                )
             on_gpu = not helpers.is_array_stored_on_GPU(self.sdfg, name)
             desc = self.sdfg.arrays[name].clone()
             desc.storage = dtypes.StorageType.GPU_Global if on_gpu else dtypes.StorageType.Default

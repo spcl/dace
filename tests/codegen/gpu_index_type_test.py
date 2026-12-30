@@ -19,7 +19,7 @@ import dace
 from dace import nodes
 from dace.codegen import common
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import LaunchingMapsToLoops, OffloadToAccelerator
+from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 
 N = dace.symbol("N", dace.int64)
 M = dace.symbol("M", dace.int32)
@@ -297,7 +297,7 @@ def test_persistent_indices_beyond_32_bits():
     size, offset = 1000, 2**33 + 5
     sdfg = persistent_offset_indices.to_sdfg(simplify=False)
     # The outer map of one iteration is meant to be a kernel, not a loop that launches the inner one
-    ppl.Pipeline([LaunchingMapsToLoops(small_map_size=0), OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([PrepareForOffloading(small_map_size=0), OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.simplify()
     _persistent(sdfg)
     out = np.zeros(size, dtype=np.int64)

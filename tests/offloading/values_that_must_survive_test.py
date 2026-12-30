@@ -169,9 +169,8 @@ def body_with_a_kernel_beside_a_kernel(written: str) -> dace.SDFG:
 
 
 # Reproducer (never remove): the host read its copy of one connector after a kernel wrote the container through another one (#2553)
-def test_a_container_bound_twice_and_used_on_both_sides_is_refused():
-    with pytest.raises(NotImplementedError, match="bind the container once"):
-        offload(body_with_a_kernel_beside_a_kernel(written="b"))
+def test_a_container_bound_twice_is_copied_before_the_host_reads_it():
+    assert offload(body_with_a_kernel_beside_a_kernel(written="b")) == [("gpu_A", "A")]
 
 
 # Reproducer (never remove): a nested SDFG that launches a kernel was refused beside a kernel that reads the same array (#2553)
@@ -358,7 +357,7 @@ if __name__ == "__main__":
     test_a_scalar_that_is_read_again_is_not_written_in_a_kernel()
     test_a_stream_that_a_kernel_fills_is_on_the_device()
     test_a_reference_in_a_kernel_is_refused()
-    test_a_container_bound_twice_and_used_on_both_sides_is_refused()
+    test_a_container_bound_twice_is_copied_before_the_host_reads_it()
     test_a_nested_sdfg_beside_a_kernel_on_the_same_array_is_offloaded()
     test_a_scalar_that_a_branch_reads_is_not_written_in_a_kernel()
     test_a_stream_is_popped_once_in_front_of_a_kernel()

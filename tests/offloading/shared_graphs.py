@@ -9,7 +9,7 @@ from dace.libraries.blas.nodes.dot import Dot
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading import OffloadToGPU
 
 N = dace.symbol("N")
 
@@ -22,7 +22,7 @@ def map_guids(sdfg: dace.SDFG, label: str) -> list[str]:
 
 def offloaded(sdfg: dace.SDFG) -> dace.SDFG:
     """``sdfg`` itself, offloaded."""
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg
 

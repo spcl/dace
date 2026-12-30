@@ -10,9 +10,11 @@ from shared_graphs import map_guids, nested_body_reading_a_device_scalar
 
 import dace
 from dace import dtypes
+from dace.sdfg import nodes
+from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.state import ConditionalBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
-from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
+from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 
 N = dace.symbol("N")
 
@@ -35,7 +37,7 @@ def row_sums_with_a_device_reduce() -> dace.SDFG:
 def test_a_map_around_a_host_issued_library_call_launches_it_from_the_host():
     """A cub device reduce cannot be issued from a kernel, so the map around it becomes a loop on the host."""
     sdfg = row_sums_with_a_device_reduce()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     assert not any(isinstance(node, dace.nodes.MapEntry) for node, _ in sdfg.all_nodes_recursive())
     ((reduce, state),) = [
@@ -52,7 +54,7 @@ def test_a_map_around_an_in_kernel_reduce_is_the_kernel():
     next(
         node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.LibraryNode)
     ).implementation = None
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     rows = next(node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry))
     assert rows.map.schedule == dtypes.ScheduleType.GPU_Device
 
@@ -60,7 +62,7 @@ def test_a_map_around_an_in_kernel_reduce_is_the_kernel():
 @pytest.mark.gpu
 def test_a_host_launched_device_reduce_computes_what_numpy_computes():
     sdfg = row_sums_with_a_device_reduce()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     A = np.random.default_rng(0).random((8, 64))
     out = np.zeros(8)
     sdfg(A=A, out=out)
@@ -78,23 +80,19 @@ def calls_double(x: dace.float64[N], y: dace.float64[N]):
     double(x, y)
 
 
-def test_a_nested_sdfg_at_the_top_level_is_a_host_level_of_its_own():
-    """Its map is the kernel, and the arrays it binds reach it in device memory."""
+def test_a_nested_sdfg_at_the_top_level_is_inlined_and_its_map_is_the_kernel():
     sdfg = calls_double.to_sdfg(simplify=False)
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
-    nested = next(node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG))
-    kernels = [node for node, _ in nested.sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
-    assert kernels and all(entry.map.schedule == dtypes.ScheduleType.GPU_Device for entry in kernels)
-    assert all(
-        desc.storage == dtypes.StorageType.GPU_Global for name, desc in nested.sdfg.arrays.items() if not desc.transient
-    ), nested.sdfg.arrays
+    found = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, (nodes.NestedSDFG, nodes.MapEntry))]
+    assert [type(node) for node in found] == [nodes.MapEntry]
+    assert found[0].map.schedule == dtypes.ScheduleType.GPU_Device
 
 
 @pytest.mark.gpu
 def test_a_nested_host_level_computes_what_numpy_computes():
     sdfg = calls_double.to_sdfg(simplify=False)
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     x = np.arange(16, dtype=np.float64)
     y = np.zeros(16)
     sdfg(x=x, y=y, N=16)
@@ -132,12 +130,11 @@ def body_reading_a_device_element_on_the_host() -> dace.SDFG:
 def test_a_device_element_a_body_reads_on_the_host_is_staged_on_the_host():
     """npbench azimint_hist: an element of device memory read by host code in the body."""
     sdfg = body_reading_a_device_element_on_the_host()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
-    state = next(state for state in sdfg.states() if state.label == "call")
-    call = next(node for node in state.nodes() if isinstance(node, dace.nodes.NestedSDFG))
-    bound = [edge.data.data for edge in state.in_edges(call) if edge.dst_conn == "s"]
-    assert bound and all(sdfg.arrays[name].storage == dtypes.StorageType.Default for name in bound), bound
+    ((add, state),) = [(node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, nodes.Tasklet)]
+    read = [edge.data.data for edge in state.in_edges(add)]
+    assert read and all(sdfg.arrays[name].storage == dtypes.StorageType.Default for name in read), read
 
 
 @pytest.mark.gpu
@@ -145,7 +142,7 @@ def test_a_device_element_staged_for_a_host_body_computes_what_numpy_computes():
     import cupy  # GPU-only dependency; a CPU collection of this file must not need it
 
     sdfg = body_reading_a_device_element_on_the_host()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     A = cupy.asarray(np.arange(1, 9, dtype=np.float64))
     out = cupy.zeros(8)
     sdfg(A=A, out=out)
@@ -180,12 +177,12 @@ def device_scalar_bound_through_a_host_map() -> dace.SDFG:
 def test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_memory():
     """The body of a map that becomes a loop is a host level: its host tasklet reads a copy of ``A``."""
     sdfg = device_scalar_bound_through_a_host_map()
-    ppl.Pipeline([LaunchingMapsToLoops(map_guids(sdfg, "blocks")), OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([PrepareForOffloading(host_maps=map_guids(sdfg, "blocks")), OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     ((bump, state),) = [
         (node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Tasklet)
     ]
-    assert state.entry_node(bump) is None, "one host read needs no kernel"
+    assert not is_devicelevel_gpu(state.sdfg, state, bump), "one host read needs no kernel"
     (read,) = state.in_edges(bump)
     assert state.sdfg.arrays[read.data.data].storage != dtypes.StorageType.GPU_Global, read.data
 
@@ -194,19 +191,19 @@ def test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_me
 @pytest.mark.parametrize("in_condition", [False, True])
 def test_a_scalar_a_nested_body_reads_on_the_host_is_bound_to_host_memory(in_condition):
     sdfg = nested_body_reading_a_device_scalar(in_condition)
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
-    ((call, state),) = [
-        (node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.NestedSDFG)
-    ]
-    (edge,) = [edge for edge in state.in_edges(call) if edge.dst_conn == "e"]
-    assert sdfg.arrays[edge.data.data].storage == dtypes.StorageType.Default, edge.data
+    reads = [name for edge in sdfg.all_interstate_edges() for name in edge.data.used_arrays(sdfg.arrays)]
+    for block in sdfg.all_control_flow_blocks():
+        if isinstance(block, ConditionalBlock):
+            reads += [memlet.data for memlet in block.get_meta_read_memlets()]
+    assert reads and all(sdfg.arrays[name].storage == dtypes.StorageType.Default for name in reads), reads
 
 
 if __name__ == "__main__":
     test_a_map_around_a_host_issued_library_call_launches_it_from_the_host()
     test_a_map_around_an_in_kernel_reduce_is_the_kernel()
-    test_a_nested_sdfg_at_the_top_level_is_a_host_level_of_its_own()
+    test_a_nested_sdfg_at_the_top_level_is_inlined_and_its_map_is_the_kernel()
     test_a_device_element_a_body_reads_on_the_host_is_staged_on_the_host()
     test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_memory()
     test_a_scalar_a_nested_body_reads_on_the_host_is_bound_to_host_memory(False)

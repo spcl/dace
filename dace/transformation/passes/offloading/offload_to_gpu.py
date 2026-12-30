@@ -1,0 +1,89 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Places the data of an SDFG on the host and on the device, and copies it where it changes sides."""
+
+from typing import Any
+
+from ordered_set import OrderedSet
+
+import dace.transformation.passes.offloading.offloading_helpers as helpers
+from dace import data, dtypes, properties
+from dace.sdfg import SDFG
+from dace.sdfg import utils as sdutil
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.offloading.locations import Locations
+from dace.transformation.passes.offloading.placement import Placement
+from dace.transformation.passes.offloading.prepare_for_offloading import PrepareForOffloading
+from dace.transformation.passes.offloading.single_element import stage_kernel_ranges_on_host
+
+
+@properties.make_properties
+class OffloadToGPU(ppl.Pass):
+    """Transforms the whole SDFG to run on the GPU. Run it in a pipeline: ``PrepareForOffloading`` makes the
+    kernels and has the options, and this pass places the data and inserts the copies.
+
+    Supports loops, conditionals, ``break``, ``continue`` and ``return``. Raises ``NotImplementedError`` for control
+    flow that ``ControlFlowRaising`` cannot raise.
+    """
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False  # Offloading cannot be repeated
+
+    def depends_on(self) -> list[type[ppl.Pass]]:
+        return [PrepareForOffloading]
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> OrderedSet[str] | None:
+        """
+        :return: every container left in a GPU storage, qualified by its SDFG's id, or None if there is none.
+        """
+        # Host code and each kernel declare a constant locally, so it is a register on either side.
+        for name in sdfg.constants:
+            if name in sdfg.arrays:
+                sdfg.arrays[name].storage = dtypes.StorageType.Register
+        locations = Locations(sdfg)
+        wants = {state: locations.of_state(state) for state in sdfg.states()}
+        refuse_references(sdfg, OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu))
+        refuse_structures(sdfg)
+        Placement(sdfg, wants).apply()
+        stage_kernel_ranges_on_host(sdfg)
+        return (
+            OrderedSet(
+                f"{level.cfg_id}.{name}"
+                for level in sdfg.all_sdfgs_recursive()
+                for name in level.arrays
+                if helpers.is_array_stored_on_GPU(level, name)
+            )
+            or None
+        )
+
+
+def refuse_references(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
+    """Raise if device code accesses a reference, or if one is set to a container of ``on_device``: no copy can follow
+    the container it is set to."""
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            if not isinstance(node.desc(sdfg), data.Reference):
+                continue
+            if node.data in on_device or any(
+                helpers.with_views(state, OrderedSet([edge.data.data])) & on_device
+                for edge in state.in_edges_by_connector(node, "set")
+            ):
+                raise NotImplementedError(
+                    f"kernels cannot access the reference {node.data!r} or what it is set to: use the container instead"
+                )
+
+
+def refuse_structures(sdfg: SDFG) -> None:
+    """Raise if a kernel accesses a structure or a container of containers in host memory: only arrays are copied."""
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            origin = sdutil.get_last_view_node(state, node) if isinstance(node.desc(sdfg), data.View) else node
+            if (
+                origin is not None
+                and isinstance(origin.desc(sdfg), (data.Structure, data.ContainerArray))
+                and not helpers.is_array_stored_on_GPU(sdfg, origin.data)
+                and any(helpers.is_kernel(neighbor) for neighbor in state.neighbors(node))
+            ):
+                raise NotImplementedError(f"kernels cannot access {origin.data!r}, a structure in host memory")

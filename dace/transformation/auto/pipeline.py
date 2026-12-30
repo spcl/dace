@@ -14,7 +14,6 @@ from dace.transformation.auto.data_placement import (
     ApplyGPUStorage,
     MakeTransientsPersistent,
     MoveSmallArraysToStack,
-    OffloadToGPU,
 )
 from dace.transformation.auto.fusion import GreedySubgraphFusion, SimplifyAndFuseMaps, StencilFusion
 from dace.transformation.auto.library_nodes import ExpandLibraryNodes, SetFastImplementations
@@ -26,6 +25,7 @@ from dace.transformation.auto.parallelization import (
     MoveLoopsIntoMaps,
 )
 from dace.transformation.auto.wcr_tiling import TileWCRs
+from dace.transformation.passes.offloading import OffloadToGPU
 
 
 @properties.make_properties

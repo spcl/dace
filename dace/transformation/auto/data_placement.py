@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Auto-optimization passes that set where data is stored and when it is allocated, and offload SDFGs to devices."""
+"""Auto-optimization passes that set where data is stored and when it is allocated."""
 
 from typing import Any
 
@@ -46,46 +46,6 @@ class ApplyGPUStorage(ppl.Pass):
                 desc.storage = dtypes.StorageType.GPU_Global
                 modified.add(name)
         return modified or None
-
-
-@properties.make_properties
-@transformation.explicit_cf_compatible
-class OffloadToGPU(ppl.Pass):
-    """Transforms the whole SDFG to run on the GPU."""
-
-    CATEGORY: str = "Optimization"
-
-    host_maps = properties.ListProperty(
-        element_type=str,
-        default=None,
-        allow_none=True,
-        category="Applicability",
-        desc="GUIDs of maps that are not offloaded to the GPU.",
-    )
-    host_data = properties.ListProperty(
-        element_type=str,
-        default=None,
-        allow_none=True,
-        category="Applicability",
-        desc="Names of data that is not offloaded to the GPU.",
-    )
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Everything
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False  # Offloading cannot be repeated
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int:
-        """
-        Offloads the given SDFG.
-
-        :param sdfg: The SDFG to modify.
-        :param pipeline_results: The results of previous pipeline steps.
-        :return: 1, as the SDFG is offloaded once.
-        """
-        sdfg.apply_gpu_transformations(validate=False, host_maps=self.host_maps, host_data=self.host_data)
-        return 1
 
 
 @properties.make_properties

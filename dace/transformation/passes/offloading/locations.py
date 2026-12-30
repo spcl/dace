@@ -6,56 +6,35 @@ from typing import NamedTuple
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
-from dace import data, dtypes
 from dace.sdfg import SDFG, SDFGState, nodes
 
 
 class Wants(NamedTuple):
-    """The containers a state needs on the device and on the host; they never overlap in a settled state."""
+    """The containers a state needs on the device and on the host; they never overlap."""
 
     gpu: OrderedSet[str]
     cpu: OrderedSet[str]
 
 
 class Locations:
-    """The wants of the states of one SDFG.
-
-    A kernel wants what it accesses on the device, host code (a top-level tasklet, a map without a GPU schedule) on the
-    host. A state that wants a container on both sides is *hybrid*: it is recorded in ``hybrid_states`` and reported as
-    wanting all of them on the device, which is where wrapping its host code in size-1 maps puts them.
-    """
+    """The wants of the states of one SDFG: kernels want what they access on the device, host code on the host."""
 
     def __init__(self, sdfg: SDFG) -> None:
         self.sdfg: SDFG = sdfg
-        self.hybrid_states: OrderedSet[SDFGState] = OrderedSet()
 
     def of_state(self, state: SDFGState) -> Wants:
-        gpu: OrderedSet[str] = OrderedSet()
-        cpu: OrderedSet[str] = OrderedSet()
+        wants = Wants(OrderedSet(), OrderedSet())
         for node in state.scope_children()[None]:
-            if isinstance(node, nodes.MapEntry):
-                (gpu if node.schedule in dtypes.GPU_SCHEDULES else cpu).update(self.used_by_map(state, node))
-            elif isinstance(node, (nodes.LibraryNode, nodes.NestedSDFG)):
-                self.add_host_level_node(state, node, gpu, cpu)
-            elif isinstance(node, nodes.Tasklet):  # outside every map, so on the host
-                cpu |= self.used_by_node(state, node)
+            side = wants.gpu if helpers.is_kernel(node) else wants.cpu
+            if isinstance(node, (nodes.MapEntry, nodes.LibraryNode)):
+                side.update(self.used_by_kernel(state, node))
+            elif isinstance(node, nodes.Tasklet):
+                side.update(self.used_by_node(state, node))
             elif not isinstance(node, (nodes.MapExit, nodes.AccessNode)):
                 raise NotImplementedError(f"cannot offload {node} in state {state}: a {type(node).__name__}")
-
-        if gpu & cpu:
-            self.hybrid_states.add(state)
-            return Wants(gpu | cpu, OrderedSet())
-        return Wants(gpu, cpu)
-
-    def of_sdfg(self) -> Wants:
-        """What the whole SDFG wants: every state, and the host reads of its interstate edges and headers."""
-        gpu: OrderedSet[str] = OrderedSet()
-        cpu: OrderedSet[str] = OrderedSet()
-        for state in self.sdfg.states():
-            wants = self.of_state(state)
-            gpu |= wants.gpu
-            cpu |= wants.cpu
-        return Wants(gpu, cpu | helpers.control_flow_reads(self.sdfg, self.sdfg))
+        if wants.gpu & wants.cpu:
+            raise RuntimeError(f"state {state} uses {list(wants.gpu & wants.cpu)} on the host and in a kernel")
+        return wants
 
     def used_by_node(self, state: SDFGState, node: nodes.Node) -> OrderedSet[str]:
         names = OrderedSet(edge.data.data for edge in state.all_edges(node) if not edge.data.is_empty())
@@ -64,8 +43,10 @@ class Locations:
             arrays |= helpers.get_data_used_by_access_nodes(self.sdfg, state, node, downstream)
         return arrays
 
-    def used_by_map(self, state: SDFGState, entry: nodes.MapEntry) -> OrderedSet[str]:
-        """The arrays that the scope of ``entry`` accesses."""
+    def used_by_kernel(self, state: SDFGState, entry: nodes.MapEntry | nodes.LibraryNode) -> OrderedSet[str]:
+        """The arrays that a library node or the scope of a map accesses."""
+        if isinstance(entry, nodes.LibraryNode):
+            return self.used_by_node(state, entry)
         used = helpers.get_data_used_by_access_nodes(self.sdfg, state, entry, downstream=False)
         used |= helpers.get_data_used_by_access_nodes(self.sdfg, state, state.exit_node(entry), downstream=True)
         for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes():
@@ -74,28 +55,3 @@ class Locations:
             elif isinstance(node, nodes.Tasklet):
                 used |= self.used_by_node(state, node)
         return used
-
-    def add_host_level_node(
-        self, state: SDFGState, node: nodes.Node, gpu: OrderedSet[str], cpu: OrderedSet[str]
-    ) -> None:
-        """A library node at a host level goes where its schedule runs; a nested SDFG where its body wants its
-        bound arrays. An element bound to a scalar that the body only reads can stay on the device: the host gets a
-        copy (:func:`~dace.transformation.passes.offloading.single_element.bind_body`)."""
-        if isinstance(node, nodes.LibraryNode):
-            (gpu if node.schedule in dtypes.GPU_SCHEDULES else cpu).update(self.used_by_node(state, node))
-            return
-        inner = Locations(node.sdfg).of_sdfg()
-        on_device: OrderedSet[str] = OrderedSet()
-        on_host: OrderedSet[str] = OrderedSet()
-        for edge in state.all_edges(node):
-            connector = edge.dst_conn if edge.dst is node else edge.src_conn
-            if edge.data.is_empty() or not helpers.is_array(edge.data.data, self.sdfg):
-                continue
-            if connector in inner.gpu:
-                on_device.add(edge.data.data)
-            elif connector in inner.cpu and (
-                not isinstance(node.sdfg.arrays[connector], data.Scalar) or connector in node.out_connectors
-            ):
-                on_host.add(edge.data.data)
-        gpu |= on_device
-        cpu |= on_host - on_device  # the body copies what it uses on both sides

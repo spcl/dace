@@ -41,10 +41,10 @@ Where = dict[str, bool]
 class Placement:
     """Place the containers of one SDFG, given what each of its states wants; run it with :meth:`apply`."""
 
-    def __init__(self, sdfg: SDFG, wants: dict[SDFGState, Wants], overlapping: OrderedSet[str]) -> None:
+    def __init__(self, sdfg: SDFG, wants: dict[SDFGState, Wants]) -> None:
         self.sdfg = sdfg
         self.wants = wants
-        self.twins = Twins(sdfg, overlapping)
+        self.twins = Twins(sdfg)
         self.initial: Where = {
             name: helpers.is_array_stored_on_GPU(sdfg, name)
             for name, desc in sdfg.arrays.items()

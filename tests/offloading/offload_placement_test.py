@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Where ``OffloadToAccelerator`` places data and copies: one graph per defect, plus its numeric companion."""
+"""Where ``OffloadToGPU`` places data and copies: one graph per defect, plus its numeric companion."""
 
 import sys
 
@@ -14,7 +14,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import infer_types
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading import OffloadToGPU
 
 N = dace.symbol("N")
 LENGTH = 16
@@ -93,7 +93,7 @@ def two_host_tasklets_beside_a_kernel_then_an_interstate_read() -> dace.SDFG:
 def test_fusing_the_wrappers_does_not_validate_before_the_copies_exist():
     """CloudSC's ``pap``: the wrapper fusion validated a graph whose interstate edge still read ``B``."""
     sdfg = two_host_tasklets_beside_a_kernel_then_an_interstate_read()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
 
     mixed = next(state for state in sdfg.states() if state.label == "mixed")
@@ -114,7 +114,7 @@ def test_the_fused_wrappers_compute_what_the_host_tasklets_computed():
     import cupy  # GPU-only dependency; a CPU collection of this file must not need it
 
     sdfg = two_host_tasklets_beside_a_kernel_then_an_interstate_read()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     host_a = np.random.default_rng(7).random(16)
     arrays = {
         "A": cupy.asarray(host_a),
@@ -186,7 +186,7 @@ def fallback_arm_first_then_an_interstate_read() -> dace.SDFG:
 def test_a_join_hands_on_the_locations_its_later_arm_carries():
     """The edge after a conditional reads ``A`` where the later arm left it, and the copy for that read exists (QE vexx_k)."""
     sdfg = fallback_arm_first_then_an_interstate_read()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
 
     edge = next(edge for edge in sdfg.all_interstate_edges() if edge.dst.label == "after")
@@ -309,7 +309,7 @@ def kernel_then_host_staging_copy() -> dace.SDFG:
 def test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write():
     """The host issues the copy into ``s``, so ``s`` stays a scalar on the host (polybench durbin's ``host_alpha``)."""
     sdfg = kernel_then_host_staging_copy()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     assert isinstance(sdfg.arrays["s"], data.Scalar) and sdfg.arrays["s"].storage == dtypes.StorageType.Default
 
@@ -425,7 +425,7 @@ def read_on_both_sides_of_a_loop(A: dace.float64[N], B: dace.float64[N]):
 def test_an_array_that_nothing_writes_is_copied_once_when_its_reads_alternate_in_a_loop():
     """A kernel and a branch condition read ``A`` in every iteration."""
     sdfg = read_on_both_sides_of_a_loop.to_sdfg(simplify=True)
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     assert [copy for copy in copies(sdfg) if "A" in copy] == [("A", "gpu_A", sdfg)]
 
@@ -450,7 +450,7 @@ def cpu_heap_sdfg() -> dace.SDFG:
 def test_a_kernel_uses_and_the_pass_reports_the_device_copies_of_arrays_on_the_heap():
     """Asserted on the graph: a kernel that kept the host array would still validate (npbench vadv)."""
     sdfg = cpu_heap_sdfg()
-    placed = OffloadToAccelerator().apply_pass(sdfg, {})
+    placed = ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})["OffloadToGPU"]
     sdfg.validate()
     assert placed is not None and {name.split(".", 1)[1] for name in placed} == {"gpu_A", "gpu_B"}, placed
     ((entry, state),) = [(n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
@@ -488,7 +488,7 @@ def test_the_placement_does_not_recurse_once_per_block():
     """
     sdfg = empty_chain_then_kernel(LONG_CHAIN)
     # The chain is structured already; ControlFlowRaising, which the pipeline would run first, is quadratic in it.
-    OffloadToAccelerator().apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     assert sdfg.start_block.label.startswith("copy_A_"), sdfg.start_block.label
     assert sdfg.number_of_nodes() == LONG_CHAIN + 3
 
@@ -533,7 +533,7 @@ def ordering_edge_after_a_kernel() -> dace.SDFG:
 def test_an_ordering_edge_does_not_make_a_scalar_device_written():
     """A scalar no kernel writes stays a by-value scalar: a device copy of it would be copied in mid-run."""
     sdfg = ordering_edge_after_a_kernel()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     assert isinstance(sdfg.arrays["s"], data.Scalar), sdfg.arrays["s"]
     assert not [name for name in sdfg.arrays if name != "s" and name.endswith("_s")], list(sdfg.arrays)
@@ -545,7 +545,7 @@ def test_a_graph_with_nothing_to_offload_reports_no_change():
     state = sdfg.add_state("host")
     one = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
     state.add_edge(one, "o", state.add_write("s"), None, dace.Memlet("s[0]"))
-    assert OffloadToAccelerator().apply_pass(sdfg, {}) is None
+    assert ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {}) is None
 
 
 def one_element_read_by_two_maps() -> dace.SDFG:
@@ -572,7 +572,7 @@ def test_a_single_element_two_maps_read_stays_outside_both():
     """Moving the copy into the first map left the second reading a node inside the first one's scope,
     and the scope tree put ``times_B`` under ``scale_C``."""
     sdfg = one_element_read_by_two_maps()
-    OffloadToAccelerator().apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     state = next(state for state in sdfg.states() if state.label == "main")
     scopes = state.scope_dict()
@@ -608,7 +608,7 @@ def kernel_with_a_one_iteration_inner_map() -> dace.SDFG:
 @pytest.mark.gpu
 def test_a_length_one_local_of_a_one_iteration_map_computes_what_numpy_computes():
     sdfg = kernel_with_a_one_iteration_inner_map()
-    OffloadToAccelerator().apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     A = np.random.default_rng(3).random(256)
     B = np.zeros(256)
     sdfg(A=A, B=B)
@@ -645,7 +645,7 @@ def host_accumulator_beside_a_kernel_in_a_loop() -> dace.SDFG:
 def test_a_host_accumulator_is_copied_once_each_way_and_not_wrapped():
     """A device array that only host code uses: no kernel per iteration, and no copy in the loop."""
     sdfg = host_accumulator_beside_a_kernel_in_a_loop()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     body = next(state for state in sdfg.states() if state.label == "body")
     (bump,) = [node for node in body.nodes() if isinstance(node, dace.nodes.Tasklet) and node.label == "bump"]
@@ -658,7 +658,7 @@ def test_a_host_accumulator_beside_a_kernel_computes_what_numpy_computes():
     import cupy  # GPU-only dependency; a CPU collection of this file must not need it
 
     sdfg = host_accumulator_beside_a_kernel_in_a_loop()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     A = cupy.asarray(np.arange(64, dtype=np.float64))
     PE = cupy.zeros(1)
     sdfg(A=A, PE=PE)
@@ -694,7 +694,7 @@ def kernel_with_a_shared_tile() -> dace.SDFG:
 # Reproducer (never remove): a tile in shared memory became a register of each thread (1ae2f04579)
 def test_a_shared_memory_transient_keeps_its_storage():
     sdfg = kernel_with_a_shared_tile()
-    OffloadToAccelerator().apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     assert sdfg.arrays["tile"].storage == dtypes.StorageType.GPU_Shared
 
@@ -721,7 +721,7 @@ def column_major_input() -> dace.SDFG:
 # matched (ICON velocity tendencies, ac20c6ffd0)
 def test_a_device_twin_keeps_the_layout_of_its_home():
     sdfg = column_major_input()
-    OffloadToAccelerator().apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     home, twin = sdfg.arrays["A"], sdfg.arrays["gpu_A"]
     assert (twin.strides, twin.total_size) == (home.strides, home.total_size), (twin.strides, home.strides)
@@ -761,7 +761,7 @@ def register_array_two_kernels_share() -> dace.SDFG:
 # Reproducer (never remove): two kernels got a register array, which is on the stack of the host (ICON, ac20c6ffd0)
 def test_a_register_array_two_kernels_share_is_device_memory():
     sdfg = register_array_two_kernels_share()
-    OffloadToAccelerator().apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     assert sdfg.arrays["tmp"].storage == dtypes.StorageType.GPU_Global
 
@@ -769,7 +769,7 @@ def test_a_register_array_two_kernels_share_is_device_memory():
 @pytest.mark.gpu
 def test_a_register_array_two_kernels_share_computes_what_numpy_computes():
     sdfg = register_array_two_kernels_share()
-    OffloadToAccelerator().apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     a = np.random.default_rng(0).random(LENGTH)
     b = np.zeros(LENGTH)
     sdfg(A=a, B=b)
@@ -798,7 +798,7 @@ def test_thread_block_maps_stay_and_share_their_buffer():
     )
     sdfg.validate()
 
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     assert [entry.map.schedule, first.map.schedule, second.map.schedule] == [
         dtypes.ScheduleType.GPU_Device,
@@ -829,7 +829,7 @@ def test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register():
     state.add_edge(state.add_read("A"), None, call, "A", dace.Memlet(f"A[0:{LENGTH}]"))
     state.add_edge(call, "A", state.add_write("A"), None, dace.Memlet(f"A[0:{LENGTH}]"))
 
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     infer_types.set_default_schedule_and_storage_types(sdfg)
     assert body.arrays["scratch"].storage == dtypes.StorageType.Register
@@ -879,14 +879,14 @@ def host_code_beside_a_kernel(writes: bool) -> dace.SDFG:
 # Reproducer (never remove): the wrapper of host code wrote back an array it only read (#2553)
 def test_an_array_that_wrapped_code_only_reads_is_not_copied_back():
     sdfg = host_code_beside_a_kernel(writes=False)
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     assert not is_written(sdfg, "A")
 
 
 def test_an_array_that_wrapped_code_writes_is_no_constant_argument():
     sdfg = host_code_beside_a_kernel(writes=True)
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     code = "\n".join(source.clean_code for source in sdfg.generate_code())
     wrappers = [line for line in code.splitlines() if "__global__" in line and "size1_wrap" in line]
     assert wrappers and not any("const double * __restrict__ gpu_A" in line for line in wrappers), wrappers
@@ -921,7 +921,7 @@ def test_the_scalars_in_the_body_of_a_kernel_stay_scalars():
     state.add_nedge(state.add_read("A"), reduce, dace.Memlet(f"A[0:{LENGTH}]"))
     state.add_nedge(reduce, state.add_write("total"), dace.Memlet("total[0]"))
 
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     assert isinstance(sdfg.arrays["total"], data.Array), "the kernel writes it"
     assert isinstance(body.arrays["local"], data.Scalar), "each thread has its own"
 
@@ -951,7 +951,7 @@ def test_a_view_of_two_arrays_does_not_mix_them_up():
     state.add_edge(write, "views", state.add_write("B"), None, dace.Memlet(f"B[{whole}]"))
     sdfg.validate()
 
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     kernels = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
     assert [entry.map.label for entry in kernels] == ["kernel_map"], "the tasklet stays on the host"

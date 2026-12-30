@@ -8,7 +8,7 @@ import dace
 from dace import nodes
 from dace.dtypes import ScheduleType
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import LaunchingMapsToLoops, OffloadToAccelerator
+from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 
 W = dace.symbol("W")
 H = dace.symbol("H")
@@ -33,7 +33,7 @@ def spmv(
 
 def offload_with_the_outer_map_as_kernel(sdfg: dace.SDFG) -> None:
     """The maps of one iteration around the others are meant to be kernels, not loops that launch them."""
-    ppl.Pipeline([LaunchingMapsToLoops(small_map_size=0), OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([PrepareForOffloading(small_map_size=0), OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.simplify()
 
 

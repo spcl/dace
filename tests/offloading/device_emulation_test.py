@@ -36,8 +36,7 @@ from shared_graphs import (
 import dace
 from dace import Memlet, dtypes
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
-from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
+from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 
 N = dace.symbol("N")
 LENGTH = 8
@@ -84,7 +83,7 @@ def offloaded_on_the_host(sdfg: dace.SDFG) -> dace.SDFG:
     """``sdfg`` offloaded and emulated; a map labelled ``host`` becomes a loop."""
     off = copy.deepcopy(sdfg)
     off.name = f"{sdfg.name}_offloaded"
-    ppl.Pipeline([LaunchingMapsToLoops(map_guids(off, "host")), OffloadToAccelerator()]).apply_pass(off, {})
+    ppl.Pipeline([PrepareForOffloading(host_maps=map_guids(off, "host")), OffloadToGPU()]).apply_pass(off, {})
     emulate_device(off).validate()
     return off
 

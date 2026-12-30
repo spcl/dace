@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Facts about containers and nodes shared by the offloading phases."""
 
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable
 
 import sympy
 from ordered_set import OrderedSet
@@ -12,7 +12,7 @@ from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge, MultiConnectorEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion
 from dace.transformation.passes.move_array_out_of_kernel import Scope, find_kernel
 
 #: Connectors the Python frontend wires to ``__pystate`` around a callback, to block reordering.
@@ -49,24 +49,10 @@ def holds(node: nodes.Node, predicate: Callable[[nodes.Node], bool]) -> bool:
     return predicate(node)
 
 
-def host_level_nested_sdfgs(state: SDFGState) -> list[nodes.NestedSDFG]:
-    """The nested SDFGs outside every map of ``state``: one in a map is device code."""
-    return [node for node in state.scope_children()[None] if isinstance(node, nodes.NestedSDFG)]
-
-
-def host_levels(sdfg: SDFG) -> Iterator[SDFG]:
-    """``sdfg`` and every SDFG nested in it outside all maps, outer ones first. The caller may change each before it asks
-    for the next."""
-    yield sdfg
-    for state in list(sdfg.states()):
-        for node in host_level_nested_sdfgs(state):
-            yield from host_levels(node.sdfg)
-
-
-def is_device_work(node: nodes.Node) -> bool:
-    """A map or library node scheduled on the device, or a nested SDFG holding one."""
-    return holds(
-        node, lambda n: isinstance(n, (nodes.MapEntry, nodes.LibraryNode)) and n.schedule in dtypes.GPU_SCHEDULES
+def is_kernel(node: nodes.Node) -> bool:
+    """A map, at its entry or exit, or a library node that is scheduled on the device."""
+    return (
+        isinstance(node, (nodes.EntryNode, nodes.ExitNode, nodes.LibraryNode)) and node.schedule in dtypes.GPU_SCHEDULES
     )
 
 
@@ -90,14 +76,6 @@ def header_reads(sdfg: SDFG, block: ControlFlowBlock) -> OrderedSet[str]:
     if not isinstance(block, (ConditionalBlock, LoopRegion)):
         return OrderedSet()
     return OrderedSet(memlet.data for memlet in block.get_meta_read_memlets() if memlet.data in sdfg.arrays)
-
-
-def control_flow_reads(sdfg: SDFG, region: ControlFlowRegion) -> OrderedSet[str]:
-    """What the interstate edges and the loop and branch headers in ``region`` read, at any depth."""
-    reads = interstate_reads(sdfg, region.all_interstate_edges(recursive=True))
-    for block in (region, *region.all_control_flow_blocks(recursive=True)):
-        reads |= header_reads(sdfg, block)
-    return reads
 
 
 def is_array_stored_on_GPU(sdfg: SDFG, array_name: str) -> bool:
@@ -205,7 +183,7 @@ def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
     for state in sdfg.states():
         scopes = state.scope_dict()
         for node in state.nodes():
-            if isinstance(node, (nodes.MapExit, nodes.LibraryNode)) and node.schedule in dtypes.GPU_SCHEDULES:
+            if is_kernel(node) and not isinstance(node, nodes.EntryNode):
                 for edge in state.out_edges(node):
                     if edge.data.is_empty() or not isinstance(edge.dst, nodes.AccessNode):
                         continue
@@ -229,3 +207,14 @@ def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[Scope | None]]:
         for node in state.data_nodes():
             touching.setdefault(node.data, OrderedSet()).add(find_kernel(scopes, scopes[node], state, None))
     return touching
+
+
+def with_views(state: SDFGState, names: OrderedSet[str]) -> OrderedSet[str]:
+    """``names``, the views of them in ``state``, and the containers behind those that are views."""
+    found = OrderedSet(names)
+    for node in state.data_nodes():
+        if isinstance(node.desc(state.sdfg), data.View):
+            origin = sdutil.get_last_view_node(state, node)
+            if origin is not None and (node.data in names or origin.data in names):
+                found |= [node.data, origin.data]
+    return found

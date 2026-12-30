@@ -6,19 +6,18 @@ from copy import deepcopy
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
-from dace import Memlet, data, dtypes, subsets
+from dace import Memlet, data, dtypes
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation.passes.analysis import FindSingleUseData
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertScalarsToLengthOneArrays,
-    descriptor_is_read,
 )
 
 
-def device_written_scalars_to_arrays(sdfg: SDFG) -> bool:
-    """A kernel takes a scalar by value, so one that a kernel writes becomes a length-1 array. Returns whether any did."""
+def device_written_scalars_to_arrays(sdfg: SDFG) -> None:
+    """A kernel takes a scalar by value, so one that a kernel writes becomes a length-1 array."""
     names = OrderedSet(
         name for name in helpers.data_written_by_device_code(sdfg) if isinstance(sdfg.arrays[name], data.Scalar)
     )
@@ -27,7 +26,6 @@ def device_written_scalars_to_arrays(sdfg: SDFG) -> bool:
         if opaque:
             raise NotImplementedError(f"kernels cannot write the opaque scalars {opaque}")
         ConvertScalarsToLengthOneArrays(recursive=False, preserve_abi=True, filter=names).apply_pass(sdfg, {})
-    return bool(names)
 
 
 def stage_on_host(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge) -> None:
@@ -90,43 +88,3 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
             state.add_edge(entry, out_conn, access, None, deepcopy(element))
             for edge in readers:
                 state.add_edge(access, None, edge.dst, edge.dst_conn, edge.data)
-
-
-def bind_body(sdfg: SDFG, state: SDFGState, node: nodes.NestedSDFG) -> None:
-    """Gives each array that ``node`` binds the storage of the outer one, and the host code in it a host copy of each
-    scalar bound to the device."""
-    for edge in state.all_edges(node):
-        name = edge.dst_conn if edge.dst is node else edge.src_conn
-        if edge.data.is_empty() or name not in node.sdfg.arrays:
-            continue
-        inner = node.sdfg.arrays[name]
-        if not isinstance(inner, data.Scalar):
-            inner.storage = sdfg.arrays[edge.data.data].storage
-        elif (
-            edge.dst is node
-            and helpers.is_array_stored_on_GPU(sdfg, edge.data.data)
-            and descriptor_is_read(node.sdfg, name)
-        ):
-            stage_on_host(sdfg, state, edge)
-            inner.storage = dtypes.StorageType.Default
-
-
-def overlapping_connectors(state: SDFGState, node: nodes.NestedSDFG) -> OrderedSet[str]:
-    """The connectors of ``node`` that take one container of which ``node`` writes a part through another connector, unless
-    both name it alike and the parts are disjoint."""
-    bound: dict[str, tuple[str, Memlet]] = {}
-    for edge in state.all_edges(node):
-        if edge.data.is_empty():
-            continue
-        connector, access = (edge.dst_conn, edge.src) if edge.dst is node else (edge.src_conn, edge.dst)
-        origin = sdutil.get_last_view_node(state, access) or access if isinstance(access, nodes.AccessNode) else None
-        bound[connector] = (origin.data if origin else edge.data.data, edge.data)
-    found: OrderedSet[str] = OrderedSet()
-    for written in node.out_connectors:
-        container, memlet = bound[written]
-        for other, (other_container, taken) in bound.items():
-            if other == written or other_container != container:
-                continue
-            if taken.data != memlet.data or subsets.intersects(taken.subset, memlet.subset) is not False:
-                found |= [written, other]
-    return found

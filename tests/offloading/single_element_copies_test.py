@@ -10,7 +10,7 @@ from shared_graphs import copy_that_adds_to_an_array, dots_added_up_by_a_host_ma
 import dace
 from dace import Memlet
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToAccelerator
+from dace.transformation.passes.offloading import OffloadToGPU
 from dace.transformation.passes.offloading.single_element import read_elements_in_kernels
 
 LENGTH = 16
@@ -87,7 +87,7 @@ def test_an_ordering_edge_into_a_scalar_is_not_a_copy():
 @pytest.mark.parametrize("build", [copy_that_adds_to_an_array, dots_added_up_by_a_host_map])
 def test_no_copy_accumulates(build):
     sdfg = build()
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     accumulating = [
         edge
@@ -107,7 +107,7 @@ def test_no_copy_accumulates(build):
 @pytest.mark.parametrize("written_by_a_kernel", [False, True])
 def test_the_host_reads_a_kernel_range_from_host_memory(written_by_a_kernel):
     sdfg = kernel_range_read_from_an_array(written_by_a_kernel)
-    ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     ((entry, state),) = [
         (node, state)
