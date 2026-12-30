@@ -146,7 +146,8 @@ def test_an_in_program_cumulative_table_proves_its_segments():
     ]
     assert [(str(f.lo), str(f.hi), str(f.width)) for f in segments] == [("0", "N - 1", "W")]
     ParallelizeLoops().apply_pass(sdfg, {})
-    assert len([r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]) == 1
+    # The loop that fills the table is parallel too, since its running offset has a closed form (i * W)
+    assert not [r for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)]
     canonical = dace.program(built_update).to_sdfg(simplify=True)
     canonicalize(canonical, target="cpu")
     assert not conditionals(canonical)
