@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Unit tests for the GPU to-device transformation."""
 
+import copy
+
 import numpy as np
 import pytest
 
@@ -264,6 +266,48 @@ def test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output():
     sdfg.validate()
 
 
+def partial_write_sdfg(case: str) -> dace.SDFG:
+    """A state that writes only a part of the 16 elements of ``A``, or adds to them."""
+    sdfg = dace.SDFG(f"partial_write_{case}")
+    sdfg.add_array("A", [16], dace.float64)
+    state = sdfg.add_state()
+    if case == "reduction":
+        sdfg.add_array("B", [16, 2], dace.float64)
+        reduce = state.add_reduce("lambda a, b: a + b", axes=[1], identity=None)
+        state.add_edge(state.add_read("B"), None, reduce, None, dace.Memlet("B[0:16, 0:2]"))
+        state.add_edge(reduce, None, state.add_write("A"), None, dace.Memlet("A[0:16]"))
+        return sdfg
+    # 16 iterations that write 16 elements, but skip A[1] and A[14]
+    write = {"o": dace.Memlet("A[2*i + 3*j]")}
+    if case == "nested_sdfg":  # The memlet outside names all 16 elements
+        inner = dace.SDFG("gaps_inside")
+        inner.add_array("A", [16], dace.float64)
+        inner.add_state().add_mapped_tasklet(
+            "gaps", {"i": "0:4", "j": "0:4"}, {}, "o = 1.0", write, external_edges=True
+        )
+        nested = state.add_nested_sdfg(inner, {}, {"A"})
+        state.add_edge(nested, "A", state.add_write("A"), None, dace.Memlet("A[0:16]"))
+    else:
+        state.add_mapped_tasklet("gaps", {"i": "0:4", "j": "0:4"}, {}, "o = 1.0", write, external_edges=True)
+    return sdfg
+
+
+# Reproducer (never remove): the device copy of an array that was only partly written was not filled before it
+@pytest.mark.gpu
+@pytest.mark.parametrize("case", ("nested_sdfg", "reduction", "gaps"))
+def test_a_partial_write_keeps_the_other_elements(case):
+    sdfg = partial_write_sdfg(case)
+    arguments = {"A": np.arange(16.0) + 2}
+    if case == "reduction":
+        arguments["B"] = np.ones((16, 2))
+    expected = {name: value.copy() for name, value in arguments.items()}
+    copy.deepcopy(sdfg)(**expected)
+
+    sdfg.apply_transformations(GPUTransformSDFG)
+    sdfg(**arguments)
+    assert np.array_equal(arguments["A"], expected["A"])
+
+
 if __name__ == "__main__":
     test_toplevel_transient_lifetime()
     test_scalar_to_symbol_in_nested_sdfg()
@@ -279,3 +323,5 @@ if __name__ == "__main__":
             test_free_tasklet(transient, scalar)
     test_gpu_local_storage_of_a_nested_sdfg_row()
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()
+    for case in ("nested_sdfg", "reduction", "gaps"):
+        test_a_partial_write_keeps_the_other_elements(case)
