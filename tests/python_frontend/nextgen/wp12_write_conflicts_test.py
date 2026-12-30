@@ -246,6 +246,37 @@ def test_reduction_stays_parallel(function):
     assert "Sequential" not in schedules and resolutions
 
 
+def _tickets(a, b, c, k):
+    for i in dace.map[0:N]:
+        if k[0] < 1000:
+            c[i] = dace.atomic.add(k, 0, 1) >= 0
+        dace.atomic.max(k, 0, 1)
+
+
+def _claimed_slots(a, b, c, k):
+    for i in dace.map[0:N]:
+        with dace.tasklet:
+            count >> k(-1, lambda x, y: x + y)[0]
+            out >> c(-1)[:]
+            slot = count = 1
+            out[slot] = 1
+
+
+@pytest.mark.parametrize("function", [_tickets, _claimed_slots])
+def test_atomic_updates_with_old_value_are_not_reported(function):
+    """These programs synchronize the iterations themselves."""
+    program = dace.program(function)
+    arguments = _arguments() | {"k": np.zeros(N, np.int64)}
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*write conflict.*")
+        sdfg = program.to_sdfg(*arguments.values(), simplify=True)
+    maps = [node.map for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+    assert maps and all(each.schedule == dace.ScheduleType.Default for each in maps)
+    sdfg(**arguments)
+    assert arguments["k"][0] == N
+    assert arguments["c"].sum() == N
+
+
 def _same_constant(a, b, c, k):
     for i in dace.map[0 : N - 3]:
         b[i] = 7

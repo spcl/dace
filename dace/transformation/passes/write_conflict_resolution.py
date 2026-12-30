@@ -399,6 +399,14 @@ class _Access:
         return bool(_self_reads(self.state, self.edge, self.edge.data.data, _written(self.state, self.edge)))
 
 
+def _may_use_old_value(edge: MultiConnectorEdge[Memlet]) -> bool:
+    """
+    Whether an edge is an atomic update with an old value that the tasklet passes on (see ``dace.atomic``). Programs use
+    such updates to synchronize iterations, so they are correct in any order by themselves.
+    """
+    return edge.data.wcr is not None and isinstance(edge.src, nodes.Tasklet) and len(edge.src.out_connectors) > 1
+
+
 def _written(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str:
     """The subset that an edge writes."""
     return str(edge.data.get_dst_subset(edge, state) or edge.data.subset)
@@ -664,6 +672,8 @@ def _related_accesses(
     reductions: list[tuple[str, nodes.EntryNode | None, _Access, _Access]] = []
     for data_name, writes in accesses.items():
         if len(writes) < 2 and not any(is_conflicting(write) for write in writes):
+            continue
+        if any(_may_use_old_value(write.edge) for write in writes):
             continue
         # Iterations of the scope that owns a transient, and of those around it, have their own copy
         owner = _owning_scope(sdfg, data_name)
@@ -935,6 +945,8 @@ def _classify_and_resolve(
     data_name = edge.data.data
     subset = edge.data.get_dst_subset(edge, state) or edge.data.subset
     location = ConflictReport(state=state.label, data=data_name, subset=str(subset), reason="")
+    if _may_use_old_value(edge):
+        return None
 
     # References break the assumption every step below relies on -- that a read
     # and a write of the same element name the same container. A reference
@@ -956,7 +968,7 @@ def _classify_and_resolve(
         location.decidable = False
         return location
 
-    if _writes_through_pointer(edge) or _writes_somewhere_in(edge, state):
+    if _writes_somewhere_in(edge, state):
         location.reason = (
             "the written element is chosen at runtime (a data-dependent index), so a "
             "collision can be neither proved nor ruled out"
@@ -1094,7 +1106,7 @@ def _resolve_inside(
         return location
     inner_sdfg = node.sdfg
     reports: list[ConflictReport] = []
-    writes_constants = False
+    is_harmless = False
     for inner_state in inner_sdfg.states():
         for access in inner_state.data_nodes():
             if access.data != connector:
@@ -1108,9 +1120,9 @@ def _resolve_inside(
                 report = _classify_and_resolve(inner_state, inner, inner_sdfg, aliased)
                 if report is not None:
                     reports.append(report)
-                elif _writes_constant(inner):
-                    writes_constants = True
-    if not reports and writes_constants:
+                else:
+                    is_harmless = True
+    if not reports and is_harmless:
         return None
     if not reports:
         # Nothing recognizable in there: report the write as the caller saw it.
@@ -1331,31 +1343,20 @@ def _view_write_subsets(state: SDFGState, view: nodes.AccessNode) -> list:
     return result
 
 
-def _writes_through_pointer(edge: MultiConnectorEdge[Memlet]) -> bool:
-    """
-    Whether a write goes through a whole-array POINTER connector, which means
-    the element it targets is chosen by the tasklet's own code
-    (``__arr[__ind0] = __val0``, the shape a frontend emits for a scatter).
-
-    The memlet then names the whole container, so nothing in the graph says
-    which element each iteration writes: a collision can be neither proved nor
-    ruled out.
-    """
-    if not isinstance(edge.src, nodes.Tasklet) or edge.src_conn is None:
-        return False
-    return isinstance(edge.src.out_connectors.get(edge.src_conn), dtypes.pointer)
-
-
 def _writes_somewhere_in(edge: MultiConnectorEdge[Memlet], state: SDFGState) -> bool:
     """
-    Whether a write touches FEWER elements than its subset spans — the
-    signature of "somewhere in here", which is how a scatter through an index
-    array is expressed (subset ``A[0:N]``, volume 1).
+    Whether the graph does not say which elements of the subset a write
+    touches, so that a collision can be neither proved nor ruled out.
 
-    Such a memlet deliberately does not say which element is written, so a
-    collision depends on the index values and cannot be settled statically.
+    A tasklet that writes to a subset with several elements chooses one in its
+    own code (``__arr[__ind0] = __val0``, the shape a frontend emits for a
+    scatter). Other nodes write FEWER elements than the subset spans (subset
+    ``A[0:N]``, volume 1).
     """
     subset = edge.data.get_dst_subset(edge, state) or edge.data.subset
+    if isinstance(edge.src, nodes.Tasklet):
+        is_pointer = isinstance(edge.src.out_connectors.get(edge.src_conn), dtypes.pointer)
+        return is_pointer or (subset is not None and symbolic.as_number(subset.num_elements()) != 1)
     if subset is None or edge.data.volume is None:
         return False
     try:

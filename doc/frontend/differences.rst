@@ -114,8 +114,8 @@ Updates in maps
 
 In the classic frontend, only augmented assignments (``a[0] += b[i]``) are atomic in a map. Other forms of the same
 update, such as ``a[0] = a[0] + b[i]``, ``a[0] = max(a[0], b[i])``, or ``if b[i] > a[0]: a[0] = b[i]``, compile without a
-warning, but lose updates if several iterations run at the same time. The default frontend makes them atomic, and warns
-about updates for which this is not possible (see :ref:`updates-in-maps`). The programs are in
+warning, but lose updates if several iterations run at the same time. The default frontend makes them atomic. If this
+is not possible, it runs the map sequentially and warns about it (see :ref:`updates-in-maps`). The programs are in
 ``tests/python_frontend/nextgen/accumulation_wcr_test.py``.
 
 
