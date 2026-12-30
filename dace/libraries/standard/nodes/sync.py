@@ -456,9 +456,20 @@ def nowait_violations(state: dace.SDFGState) -> list[tuple[nodes.MapEntry, nodes
 def cross_state_violations(sdfg: dace.SDFG) -> list[tuple[str, str, str, str]]:
     """``(loop, later, container, why)`` where a worksharing loop of ``sdfg``, run by a team with explicit barriers, ends
     its state with no barrier behind it and a later state or an inter-state edge, reached with no barrier in between,
-    shares ``container`` with it, by the rule of :func:`nowait_violations`."""
+    shares ``container`` with it, by the rule of :func:`nowait_violations`.
+
+    A loop left open at the end of a nested SDFG of the team body is not followed into the outer state.
+    """
     from dace.sdfg.utils import inline_control_flow_regions  # Avoid import loop
 
+    # The copy below is for a loop with no barrier behind it in its state; without one there is nothing to follow
+    if all(
+        any(is_team_barrier(n) for n in reached(state.exit_node(entry), state.successors))
+        for state in sdfg.all_states()
+        for entry in state.nodes()
+        if is_worksharing(state, entry)
+    ):
+        return []
     flat = copy.deepcopy(sdfg)
     inline_control_flow_regions(flat)
     found = OrderedSet()
