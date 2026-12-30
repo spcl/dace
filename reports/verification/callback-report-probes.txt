@@ -1,6 +1,242 @@
 Python callbacks: classic frontend compared with the new frontend
 
-=== Tests that pass with one frontend and fail with the other: 322 ===
+=== Tests that pass with one frontend and fail with the other: 392 ===
+callback_mutates_array_then_native_reads
+    classic wrong, new ok
+native_writes_then_callback_reads
+    classic wrong, new ok
+callback_on_local_array
+    classic wrong, new ok
+callback_keeps_reference
+    classic wrong, new ok
+callback_returns_dynamic_array
+    classic rejected, new ok
+callback_returns_varying_types
+    classic rejected, new ok
+callback_result_feeds_native
+    classic rejected, new ok
+python_objects_through_native_code
+    classic rejected, new ok
+repeated_calls_not_merged
+    classic rejected, new ok
+argument_evaluation_order
+    classic rejected, new ok
+short_circuit_skips_callbacks
+    classic rejected, new ok
+callback_in_conditional_branch
+    classic wrong, new ok
+time_and_random_are_live
+    classic rejected, new ok
+exception_from_callback_propagates
+    classic wrong, new ok
+exception_from_callback_caught
+    classic rejected, new ok
+exception_in_nested_native_call
+    classic wrong, new ok
+cleanup_runs_after_callback_error
+    classic wrong, new ok
+global_array_mutated_between_calls
+    classic rejected, new ok
+closures_with_different_captures
+    classic rejected, new ok
+view_survives_rebinding_of_base_reviewer
+    classic wrong, new ok
+overlap_through_name_alias_reviewer
+    classic rejected, new ok
+index_array_aliases_target_reviewer
+    classic wrong, new ok
+conditional_import_alias_reviewer
+    classic rejected, new ok
+callback_exception_stops_later_writes_reviewer
+    classic wrong, new ok
+callback_result_keeps_its_type_reviewer
+    classic rejected, new ok
+fallback_of_branch_containing_return_reviewer
+    classic rejected, new ok
+lowering_core_f8_if_array
+    classic wrong, new ok
+lowering_mechanisms_f3_index_view_aliases_target
+    classic wrong, new ok
+lowering_mechanisms_f5_mask_rank
+    classic rejected, new ok
+lowering_mechanisms_f6_size_one_axis
+    classic rejected, new ok
+lowering_rules_f4_callback_result_array
+    classic rejected, new ok
+lowering_rules_f6_break_in_fallback_if
+    classic rejected, new ok
+lowering_rules_f7_range_start_from_callback
+    classic rejected, new ok
+canonical_pipeline_f4_break_in_match_case
+    classic wrong, new ok
+canonical_pipeline_f5_unpack_generator
+    classic rejected, new ok
+canonical_pipeline_f6_loop_variable_in_region
+    classic wrong, new ok
+canonical_pipeline_f7_user_prange
+    classic wrong, new ok
+canonical_pipeline_f8_return_in_try
+    classic rejected, new ok
+canonical_pipeline_f9_chain_in_generator
+    classic rejected, new ok
+canonical_pipeline_f10_generator_header_call
+    classic rejected, new ok
+canonical_pipeline_f13_shadowed_range
+    classic rejected, new ok
+canonical_pipeline_f14_match_guard_capture
+    classic wrong, new ok
+canonical_pipeline_f15_dict_display_order
+    classic rejected, new ok
+semantics_f7_view_of_overwritten_local
+    classic wrong, new ok
+semantics_f8_local_hint
+    classic wrong, new ok
+toplevel_frontend_f3_local_import_value
+    classic rejected, new ok
+non_frontend_f4_combiner_in_tasklet
+    classic wrong, new ok
+tests_f7_recursive_program
+    classic rejected, new ok
+architecture_f7_option_changed_between_calls
+    classic wrong, new ok
+partial_named_sin
+    classic rejected, new ok
+length_then_element
+    classic rejected, new ok
+integer_then_ufunc
+    classic rejected, new ok
+length_then_filled_array
+    classic rejected, new ok
+declared_variable_kept_in_loop
+    classic wrong, new ok
+declared_variable_kept
+    classic wrong, new ok
+context_manager_with_arguments
+    classic wrong, new ok
+context_manager_in_loop
+    classic wrong, new ok
+persistent_array_in_object
+    classic wrong, new ok
+persistent_array_in_dictionary
+    classic rejected, new ok
+persistent_array_kept
+    classic wrong, new ok
+rebound_argument_in_empty_loop
+    classic rejected, new ok
+rebound_parameter_in_loop
+    classic wrong, new ok
+callback_assigns_variable_of_empty_loop
+    classic rejected, new ok
+callback_reads_variable_of_empty_loop
+    classic rejected, new ok
+loop_variable_in_later_callback
+    classic rejected, new ok
+break_in_loop_over_list
+    classic rejected, new ok
+continue_and_else_in_loop_over_list
+    classic rejected, new ok
+unused_results_in_branch
+    classic rejected, new ok
+parameters_named_like_keywords
+    classic rejected, new ok
+modified_parameter_named_like_keyword
+    classic rejected, new ok
+nested_program_with_symbolic_part
+    classic rejected, new ok
+callback_with_text_hint
+    classic wrong, new ok
+callback_with_text_hint_returned
+    classic wrong, new ok
+negative_and_step_slices
+    classic rejected, new ok
+ellipsis_newaxis
+    classic rejected, new ok
+name_alias_is_same_array
+    classic wrong, new ok
+rebinding_does_not_mutate_caller
+    classic wrong, new ok
+overlapping_reversed_assign
+    classic rejected, new ok
+out_of_bounds_read
+    classic exc-mismatch, new ok
+out_of_bounds_write
+    classic exc-mismatch, new ok
+out_of_bounds_slice_clamps
+    classic rejected, new ok
+runtime_negative_index
+    classic wrong, new ok
+integer_array_read
+    classic rejected, new ok
+integer_array_augassign_duplicates
+    classic wrong, new ok
+add_at_duplicates
+    classic rejected, new ok
+boolean_mask_read
+    classic rejected, new ok
+boolean_mask_assign
+    classic rejected, new ok
+mixed_basic_advanced_axis_order
+    classic rejected, new ok
+boolean_mask_2d_and_where
+    classic rejected, new ok
+arithmetic_broadcasting
+    classic rejected, new ok
+integer_true_div_and_power
+    classic rejected, new ok
+int8_wraparound
+    classic wrong, new ok
+promotion_rules
+    classic rejected, new ok
+nan_inf_semantics
+    classic rejected, new ok
+integer_array_div_by_zero
+    classic rejected, new ok
+ufuncs_and_methods
+    classic rejected, new ok
+complex_arrays
+    classic rejected, new ok
+scalar_extraction_types
+    classic rejected, new ok
+array_truthiness_error
+    classic exc-mismatch, new ok
+reductions_axis_keepdims
+    classic rejected, new ok
+reduction_result_dtypes
+    classic rejected, new ok
+runtime_sized_creation
+    classic rejected, new ok
+reshape_transpose_views
+    classic rejected, new ok
+concatenate_stack_dynamic
+    classic rejected, new ok
+data_dependent_sizes
+    classic rejected, new ok
+shape_attributes
+    classic rejected, new ok
+iterate_over_array
+    classic rejected, new ok
+zero_dim_and_numpy_scalars
+    classic rejected, new ok
+array_shape_changes_on_rebinding
+    classic rejected, new ok
+recompile_on_new_shape_and_dtype
+    classic rejected, new ok
+matmul_dot_einsum
+    classic rejected, new ok
+linalg_solvers
+    classic rejected, new ok
+fft_random_misc
+    classic rejected, new ok
+stencil_2d_with_boundaries
+    classic wrong, new ok
+convergence_loop
+    classic rejected, new ok
+nested_function_kernel
+    classic rejected, new ok
+structured_particles
+    classic rejected, new ok
+bool_arithmetic
+    classic wrong, new ok
 chained_comparison
     classic rejected, new ok
 round_half_even
@@ -9,8 +245,14 @@ int_truncation
     classic rejected, new ok
 complex_numbers
     classic rejected, new ok
+int_div_by_zero
+    classic wrong, new ok
+float_div_by_zero
+    classic wrong, new ok
 math_module
     classic rejected, new ok
+truthiness
+    classic wrong, new ok
 loop_var_after_loop
     classic rejected, new ok
 loop_bound_modified_in_body
@@ -89,6 +331,8 @@ global_statement
     classic rejected, new ok
 import_inside_function
     classic rejected, new ok
+class_instances
+    classic rejected, new ok
 mutate_object_argument
     classic rejected, new ok
 dataclass_use
@@ -96,6 +340,8 @@ dataclass_use
 class_defined_inside
     classic rejected, new ok
 call_method_on_argument
+    classic rejected, new ok
+dunder_protocols
     classic rejected, new ok
 try_except_finally
     classic rejected, new ok
@@ -106,12 +352,14 @@ raise_propagates
 raise_after_mutation
     classic wrong, new ok
 key_error
-    classic exc-mismatch, new ok
+    classic wrong, new ok
 finally_overrides_return
     classic rejected, new ok
 with_statement
     classic rejected, new ok
 exception_in_loop_else
+    classic rejected, new ok
+isinstance_dispatch
     classic rejected, new ok
 optional_argument
     classic rejected, new ok
@@ -125,115 +373,11 @@ print_formatting
     classic rejected, new ok
 lambda_in_expression
     classic rejected, new ok
+slices_and_objects
+    classic rejected, new ok
 async_await
     classic rejected, new ok
 eval_exec_locals
-    classic rejected, new ok
-negative_and_step_slices
-    classic rejected, new ok
-ellipsis_newaxis
-    classic rejected, new ok
-name_alias_is_same_array
-    classic wrong, new ok
-rebinding_does_not_mutate_caller
-    classic wrong, new ok
-overlapping_reversed_assign
-    classic rejected, new ok
-runtime_negative_index
-    classic wrong, new ok
-integer_array_read
-    classic rejected, new ok
-add_at_duplicates
-    classic rejected, new ok
-boolean_mask_read
-    classic rejected, new ok
-boolean_mask_assign
-    classic rejected, new ok
-mixed_basic_advanced_axis_order
-    classic rejected, new ok
-boolean_mask_2d_and_where
-    classic rejected, new ok
-arithmetic_broadcasting
-    classic rejected, new ok
-integer_true_div_and_power
-    classic rejected, new ok
-promotion_rules
-    classic rejected, new ok
-nan_inf_semantics
-    classic rejected, new ok
-integer_array_div_by_zero
-    classic rejected, new ok
-ufuncs_and_methods
-    classic rejected, new ok
-complex_arrays
-    classic rejected, new ok
-array_truthiness_error
-    classic exc-mismatch, new ok
-reductions_axis_keepdims
-    classic rejected, new ok
-runtime_sized_creation
-    classic rejected, new ok
-reshape_transpose_views
-    classic rejected, new ok
-concatenate_stack_dynamic
-    classic rejected, new ok
-data_dependent_sizes
-    classic rejected, new ok
-shape_attributes
-    classic rejected, new ok
-iterate_over_array
-    classic rejected, new ok
-array_shape_changes_on_rebinding
-    classic rejected, new ok
-recompile_on_new_shape_and_dtype
-    classic rejected, new ok
-fft_random_misc
-    classic rejected, new ok
-stencil_2d_with_boundaries
-    classic wrong, new ok
-convergence_loop
-    classic rejected, new ok
-nested_function_kernel
-    classic rejected, new ok
-structured_particles
-    classic rejected, new ok
-callback_mutates_array_then_native_reads
-    classic wrong, new ok
-native_writes_then_callback_reads
-    classic wrong, new ok
-callback_on_local_array
-    classic wrong, new ok
-callback_keeps_reference
-    classic wrong, new ok
-callback_returns_dynamic_array
-    classic rejected, new ok
-callback_returns_varying_types
-    classic rejected, new ok
-callback_result_feeds_native
-    classic rejected, new ok
-python_objects_through_native_code
-    classic rejected, new ok
-repeated_calls_not_merged
-    classic rejected, new ok
-argument_evaluation_order
-    classic rejected, new ok
-short_circuit_skips_callbacks
-    classic rejected, new ok
-callback_in_conditional_branch
-    classic wrong, new ok
-time_and_random_are_live
-    classic rejected, new ok
-exception_from_callback_propagates
-    classic wrong, new ok
-exception_from_callback_caught
-    classic rejected, new ok
-exception_in_nested_native_call
-    classic exc-mismatch, new ok
-cleanup_runs_after_callback_error
-    classic wrong, new ok
-global_array_mutated_between_calls
-    classic rejected, new ok
-closures_with_different_captures
     classic rejected, new ok
 rebinding_alias_to_scalar_zero_fills_argument
     classic rejected, new ok
@@ -251,6 +395,8 @@ index_array_aliases_target
     classic rejected, new ok
 array_identity_test
     classic rejected, new ok
+scatter_duplicates_last_wins
+    classic wrong, new ok
 tuple_captures_values_not_names
     classic rejected, new ok
 list_literal_in_loop
@@ -303,67 +449,185 @@ loop_bound_from_callback_nested
     classic rejected, new ok
 attribute_set_by_callee
     classic wrong, new ok
-positional_ufunc_output
-    classic ok, new wrong
-view_survives_rebinding_of_base_reviewer
+symbolic_broadcast_size_one
+    classic rejected, new ok
+boolean_mask_keeps_rank
+    classic rejected, new ok
+callback_returns_varying_types__0
+    classic rejected, new ok
+callback_returns_varying_types__1
+    classic rejected, new ok
+callback_returns_varying_types__2
+    classic rejected, new ok
+python_objects_through_native_code__0
+    classic rejected, new ok
+python_objects_through_native_code__1
+    classic rejected, new ok
+ellipsis_newaxis__2
+    classic rejected, new ok
+ellipsis_newaxis__3
+    classic rejected, new ok
+name_alias_is_same_array__2
     classic wrong, new ok
-overlap_through_name_alias_reviewer
-    classic rejected, new ok
-index_array_aliases_target_reviewer
+out_of_bounds_slice_clamps__0
     classic wrong, new ok
-conditional_import_alias_reviewer
-    classic rejected, new ok
-callback_exception_stops_later_writes_reviewer
+out_of_bounds_slice_clamps__1
     classic wrong, new ok
-callback_result_keeps_its_type_reviewer
+out_of_bounds_slice_clamps__2
     classic rejected, new ok
-fallback_of_branch_containing_return_reviewer
+boolean_mask_read__0
     classic rejected, new ok
-lowering_core_f3_positional_out
-    classic ok, new wrong
-lowering_core_f8_if_array
+boolean_mask_read__1
+    classic rejected, new ok
+boolean_mask_read__2
+    classic rejected, new ok
+boolean_mask_2d_and_where__0
+    classic rejected, new ok
+boolean_mask_2d_and_where__1
+    classic rejected, new ok
+boolean_mask_2d_and_where__2
+    classic rejected, new ok
+boolean_mask_2d_and_where__3
+    classic rejected, new ok
+arithmetic_broadcasting__0
+    classic rejected, new ok
+integer_true_div_and_power__1
+    classic rejected, new ok
+integer_true_div_and_power__2
+    classic rejected, new ok
+int8_wraparound__2
+    classic rejected, new ok
+int8_wraparound__3
     classic wrong, new ok
-lowering_mechanisms_f3_index_view_aliases_target
+promotion_rules__0
+    classic rejected, new ok
+promotion_rules__1
+    classic rejected, new ok
+promotion_rules__2
+    classic rejected, new ok
+promotion_rules__3
+    classic rejected, new ok
+promotion_rules__4
+    classic rejected, new ok
+promotion_rules__6
+    classic rejected, new ok
+complex_arrays__0
+    classic rejected, new ok
+complex_arrays__1
+    classic rejected, new ok
+complex_arrays__2
+    classic rejected, new ok
+complex_arrays__3
+    classic rejected, new ok
+complex_arrays__4
+    classic rejected, new ok
+complex_arrays__5
+    classic rejected, new ok
+scalar_extraction_types__0
+    classic rejected, new ok
+scalar_extraction_types__1
+    classic rejected, new ok
+scalar_extraction_types__5
+    classic rejected, new ok
+reduction_result_dtypes__1
+    classic rejected, new ok
+runtime_sized_creation__0
+    classic rejected, new ok
+runtime_sized_creation__1
+    classic rejected, new ok
+runtime_sized_creation__2
+    classic rejected, new ok
+runtime_sized_creation__3
+    classic rejected, new ok
+runtime_sized_creation__4
+    classic rejected, new ok
+runtime_sized_creation__5
+    classic rejected, new ok
+runtime_sized_creation__6
+    classic rejected, new ok
+runtime_sized_creation__7
+    classic rejected, new ok
+runtime_sized_creation__8
+    classic rejected, new ok
+reshape_transpose_views__0
     classic wrong, new ok
-lowering_rules_f4_callback_result_array
+reshape_transpose_views__1
     classic rejected, new ok
-lowering_rules_f6_break_in_fallback_if
-    classic rejected, new ok
-lowering_rules_f7_range_start_from_callback
-    classic rejected, new ok
-canonical_pipeline_f4_break_in_match_case
+reshape_transpose_views__2
     classic wrong, new ok
-canonical_pipeline_f5_unpack_generator
+reshape_transpose_views__3
     classic rejected, new ok
-canonical_pipeline_f6_loop_variable_in_region
+reshape_transpose_views__4
+    classic rejected, new ok
+reshape_transpose_views__5
+    classic rejected, new ok
+concatenate_stack_dynamic__0
     classic wrong, new ok
-canonical_pipeline_f7_user_prange
+concatenate_stack_dynamic__1
+    classic rejected, new ok
+concatenate_stack_dynamic__3
+    classic rejected, new ok
+concatenate_stack_dynamic__4
     classic wrong, new ok
-canonical_pipeline_f8_return_in_try
+data_dependent_sizes__0
     classic rejected, new ok
-canonical_pipeline_f9_chain_in_generator
+data_dependent_sizes__1
     classic rejected, new ok
-canonical_pipeline_f10_generator_header_call
+data_dependent_sizes__2
     classic rejected, new ok
-canonical_pipeline_f13_shadowed_range
+data_dependent_sizes__3
     classic rejected, new ok
-canonical_pipeline_f14_match_guard_capture
+data_dependent_sizes__4
+    classic rejected, new ok
+data_dependent_sizes__5
+    classic rejected, new ok
+data_dependent_sizes__6
+    classic rejected, new ok
+data_dependent_sizes__7
+    classic rejected, new ok
+shape_attributes__2
     classic wrong, new ok
-canonical_pipeline_f15_dict_display_order
+shape_attributes__5
     classic rejected, new ok
-semantics_f7_view_of_overwritten_local
+shape_attributes__6
     classic wrong, new ok
-semantics_f8_local_hint
+shape_attributes__7
     classic wrong, new ok
-semantics_f12_cmath_sqrt
-    classic wrong, new ok
-toplevel_frontend_f3_local_import_value
+shape_attributes__8
     classic rejected, new ok
-non_frontend_f6_exception_in_map
-    classic wrong, new ok
-tests_f7_recursive_program
+shape_attributes__9
     classic rejected, new ok
-architecture_f7_option_changed_between_calls
+shape_attributes__10
+    classic rejected, new ok
+zero_dim_and_numpy_scalars__0
+    classic rejected, new ok
+zero_dim_and_numpy_scalars__1
+    classic rejected, new ok
+zero_dim_and_numpy_scalars__2
+    classic rejected, new ok
+zero_dim_and_numpy_scalars__3
+    classic rejected, new ok
+zero_dim_and_numpy_scalars__4
+    classic rejected, new ok
+zero_dim_and_numpy_scalars__5
+    classic rejected, new ok
+zero_dim_and_numpy_scalars__6
+    classic rejected, new ok
+zero_dim_and_numpy_scalars__7
+    classic rejected, new ok
+recompile_on_new_shape_and_dtype__2
+    classic rejected, new ok
+matmul_dot_einsum__3
+    classic rejected, new ok
+linalg_solvers__0
+    classic rejected, new ok
+linalg_solvers__1
+    classic rejected, new ok
+linalg_solvers__3
+    classic rejected, new ok
+bool_arithmetic__0
+    classic wrong, new ok
+bool_arithmetic__2
     classic wrong, new ok
 complex_numbers__0
     classic rejected, new ok
@@ -477,6 +741,20 @@ import_inside_function__1
     classic rejected, new ok
 import_inside_function__2
     classic rejected, new ok
+class_instances__0
+    classic rejected, new ok
+class_instances__1
+    classic rejected, new ok
+class_instances__2
+    classic rejected, new ok
+class_instances__3
+    classic rejected, new ok
+class_instances__4
+    classic rejected, new ok
+class_instances__5
+    classic rejected, new ok
+class_instances__6
+    classic rejected, new ok
 dataclass_use__0
     classic rejected, new ok
 dataclass_use__1
@@ -485,200 +763,34 @@ dataclass_use__2
     classic rejected, new ok
 dataclass_use__3
     classic rejected, new ok
+dunder_protocols__0
+    classic rejected, new ok
+dunder_protocols__1
+    classic rejected, new ok
+dunder_protocols__2
+    classic rejected, new ok
+dunder_protocols__3
+    classic rejected, new ok
+dunder_protocols__4
+    classic rejected, new ok
 dunder_protocols__5
+    classic rejected, new ok
+slices_and_objects__0
     classic rejected, new ok
 slices_and_objects__1
     classic rejected, new ok
+slices_and_objects__2
+    classic rejected, new ok
 slices_and_objects__3
     classic rejected, new ok
-ellipsis_newaxis__2
-    classic rejected, new ok
-ellipsis_newaxis__3
-    classic rejected, new ok
-name_alias_is_same_array__2
-    classic wrong, new ok
-out_of_bounds_slice_clamps__2
-    classic rejected, new ok
-boolean_mask_read__0
-    classic rejected, new ok
-boolean_mask_read__1
-    classic rejected, new ok
-boolean_mask_read__2
-    classic rejected, new ok
-boolean_mask_2d_and_where__0
-    classic rejected, new ok
-boolean_mask_2d_and_where__1
-    classic rejected, new ok
-boolean_mask_2d_and_where__2
-    classic rejected, new ok
-boolean_mask_2d_and_where__3
-    classic rejected, new ok
-arithmetic_broadcasting__0
-    classic rejected, new ok
-integer_true_div_and_power__1
-    classic rejected, new ok
-integer_true_div_and_power__2
-    classic rejected, new ok
-int8_wraparound__2
-    classic rejected, new ok
-promotion_rules__0
-    classic rejected, new ok
-promotion_rules__1
-    classic rejected, new ok
-promotion_rules__2
-    classic rejected, new ok
-promotion_rules__3
-    classic rejected, new ok
-promotion_rules__4
-    classic rejected, new ok
-promotion_rules__6
-    classic rejected, new ok
-complex_arrays__0
-    classic rejected, new ok
-complex_arrays__1
-    classic rejected, new ok
-complex_arrays__2
-    classic rejected, new ok
-complex_arrays__3
-    classic rejected, new ok
-complex_arrays__4
-    classic rejected, new ok
-complex_arrays__5
-    classic rejected, new ok
-scalar_extraction_types__5
-    classic rejected, new ok
-reduction_result_dtypes__1
-    classic rejected, new ok
-runtime_sized_creation__0
-    classic rejected, new ok
-runtime_sized_creation__1
-    classic rejected, new ok
-runtime_sized_creation__2
-    classic rejected, new ok
-runtime_sized_creation__3
-    classic rejected, new ok
-runtime_sized_creation__4
-    classic rejected, new ok
-runtime_sized_creation__5
-    classic rejected, new ok
-runtime_sized_creation__6
-    classic rejected, new ok
-runtime_sized_creation__7
-    classic rejected, new ok
-runtime_sized_creation__8
-    classic rejected, new ok
-reshape_transpose_views__0
-    classic wrong, new ok
-reshape_transpose_views__1
-    classic rejected, new ok
-reshape_transpose_views__2
-    classic wrong, new ok
-reshape_transpose_views__3
-    classic rejected, new ok
-reshape_transpose_views__4
-    classic rejected, new ok
-reshape_transpose_views__5
-    classic rejected, new ok
-concatenate_stack_dynamic__0
-    classic wrong, new ok
-concatenate_stack_dynamic__1
-    classic rejected, new ok
-concatenate_stack_dynamic__3
-    classic rejected, new ok
-concatenate_stack_dynamic__4
-    classic wrong, new ok
-data_dependent_sizes__0
-    classic rejected, new ok
-data_dependent_sizes__1
-    classic rejected, new ok
-data_dependent_sizes__2
-    classic rejected, new ok
-data_dependent_sizes__3
-    classic rejected, new ok
-data_dependent_sizes__4
-    classic rejected, new ok
-data_dependent_sizes__5
-    classic rejected, new ok
-data_dependent_sizes__6
-    classic rejected, new ok
-data_dependent_sizes__7
-    classic rejected, new ok
-shape_attributes__2
-    classic wrong, new ok
-shape_attributes__5
-    classic rejected, new ok
-shape_attributes__6
-    classic wrong, new ok
-shape_attributes__7
-    classic wrong, new ok
-shape_attributes__8
-    classic rejected, new ok
-shape_attributes__9
-    classic rejected, new ok
-shape_attributes__10
-    classic rejected, new ok
-zero_dim_and_numpy_scalars__0
-    classic rejected, new ok
-zero_dim_and_numpy_scalars__1
-    classic rejected, new ok
-zero_dim_and_numpy_scalars__2
-    classic rejected, new ok
-zero_dim_and_numpy_scalars__3
-    classic rejected, new ok
-zero_dim_and_numpy_scalars__4
-    classic rejected, new ok
-zero_dim_and_numpy_scalars__5
-    classic rejected, new ok
-zero_dim_and_numpy_scalars__7
-    classic rejected, new ok
-recompile_on_new_shape_and_dtype__2
-    classic rejected, new ok
-matmul_dot_einsum__3
-    classic rejected, new ok
-callback_returns_varying_types__0
-    classic rejected, new ok
-callback_returns_varying_types__1
-    classic rejected, new ok
-callback_returns_varying_types__2
-    classic rejected, new ok
-python_objects_through_native_code__0
-    classic rejected, new ok
-python_objects_through_native_code__1
+slices_and_objects__4
     classic rejected, new ok
 
-=== Tests with other differences between the outcomes: 14 ===
-int8_wraparound
-    classic exc-mismatch, new wrong
-reduction_result_dtypes
-    classic rejected, new wrong
-zero_dim_and_numpy_scalars
-    classic rejected, new wrong
-symbolic_broadcast_size_one
-    classic rejected, new wrong
-boolean_mask_keeps_rank
-    classic rejected, new wrong
-lowering_mechanisms_f5_mask_rank
-    classic rejected, new wrong
-tests_f1_stream_shift
-    classic wrong, new crash
-dunder_protocols__4
-    classic rejected, new wrong
-slices_and_objects__4
-    classic rejected, new wrong
-out_of_bounds_slice_clamps__0
-    classic wrong, new rejected
-out_of_bounds_slice_clamps__1
-    classic wrong, new rejected
-int8_wraparound__3
-    classic exc-mismatch, new wrong
-scalar_extraction_types__0
-    classic rejected, new wrong
-zero_dim_and_numpy_scalars__6
-    classic rejected, new wrong
+=== Tests with other differences between the outcomes: none ===
 
 === Programs that only one frontend compiles: none ===
 
-=== Programs with MORE callbacks in the new frontend, both frontends pass: 2 ===
+=== Programs with MORE callbacks in the new frontend, both frontends pass: 7 ===
 toplevel_frontend_f7_rebound_array_attribute
     toplevel_frontend_f7_rebound_array_attribute: classic 0 (ok), new 4 (ok)
         new: [structure-member] Assignment to unsupported attribute "self.cur" (in File "tests/pytho | __unpack0
@@ -692,29 +804,62 @@ toplevel_frontend_f2_pandas_callback
         new: [detected-callback] call to Python callback "pandas_DataFrame" | pandas.DataFrame({'a': A})
         new: [unknown-call:__anf1.describe] no lowering for call "__anf1.describe" | pandas.DataFrame({'a': A}).describe()
         new: [detected-callback] call to Python callback "print" | print(pandas.DataFrame({'a': A}).describe().shape)
+linalg_solvers__2
+    linalg_solvers__2: classic 1 (ok), new 3 (ok)
+        classic: (no reason)
+        new: [unknown-call:numpy.linalg.solve] no lowering for call "numpy.linalg.solve": OpenBLAS, which Solve nodes use, is not install | numpy.linalg.solve(S, b)
+        new: [unknown-call:numpy.linalg.cholesky] no lowering for call "numpy.linalg.cholesky": OpenBLAS, which Cholesky nodes use, is not i | numpy.linalg.cholesky(S)
+        new: [detected-callback] call to Python callback "numpy_linalg_eigvalsh" | numpy.linalg.eigvalsh(S)
+linalg_solvers__4
+    linalg_solvers__4: classic 2 (ok), new 4 (ok)
+        classic: 2 x (no reason)
+        new: [unknown-call:numpy.linalg.solve] no lowering for call "numpy.linalg.solve": OpenBLAS, which Solve nodes use, is not install | numpy.linalg.solve(S, b)
+        new: [unknown-call:numpy.linalg.cholesky] no lowering for call "numpy.linalg.cholesky": OpenBLAS, which Cholesky nodes use, is not i | numpy.linalg.cholesky(S)
+        new: [detected-callback] call to Python callback "numpy_linalg_eigvalsh" | numpy.linalg.eigvalsh(S)
+        new: [detected-callback] call to Python callback "numpy_linalg_det" | numpy.linalg.det(S)
+linalg_solvers__5
+    linalg_solvers__5: classic 2 (ok), new 4 (ok)
+        classic: 2 x (no reason)
+        new: [unknown-call:numpy.linalg.solve] no lowering for call "numpy.linalg.solve": OpenBLAS, which Solve nodes use, is not install | numpy.linalg.solve(S, b)
+        new: [unknown-call:numpy.linalg.cholesky] no lowering for call "numpy.linalg.cholesky": OpenBLAS, which Cholesky nodes use, is not i | numpy.linalg.cholesky(S)
+        new: [detected-callback] call to Python callback "numpy_linalg_eigvalsh" | numpy.linalg.eigvalsh(S)
+        new: [detected-callback] call to Python callback "numpy_linalg_norm" | numpy.linalg.norm(S)
+linalg_solvers__6
+    linalg_solvers__6: classic 2 (ok), new 4 (ok)
+        classic: 2 x (no reason)
+        new: [unknown-call:numpy.linalg.solve] no lowering for call "numpy.linalg.solve": OpenBLAS, which Solve nodes use, is not install | numpy.linalg.solve(S, b)
+        new: [unknown-call:numpy.linalg.cholesky] no lowering for call "numpy.linalg.cholesky": OpenBLAS, which Cholesky nodes use, is not i | numpy.linalg.cholesky(S)
+        new: [detected-callback] call to Python callback "numpy_linalg_eigvalsh" | numpy.linalg.eigvalsh(S)
+        new: [detected-callback] call to Python callback "numpy_linalg_norm" | numpy.linalg.norm(b, 1)
+linalg_solvers__7
+    linalg_solvers__7: classic 2 (ok), new 4 (ok)
+        classic: 2 x (no reason)
+        new: [unknown-call:numpy.linalg.solve] no lowering for call "numpy.linalg.solve": OpenBLAS, which Solve nodes use, is not install | numpy.linalg.solve(S, b)
+        new: [unknown-call:numpy.linalg.cholesky] no lowering for call "numpy.linalg.cholesky": OpenBLAS, which Cholesky nodes use, is not i | numpy.linalg.cholesky(S)
+        new: [detected-callback] call to Python callback "numpy_linalg_eigvalsh" | numpy.linalg.eigvalsh(S)
+        new: [detected-callback] call to Python callback "numpy_linalg_matrix_rank" | numpy.linalg.matrix_rank(S)
 
-=== Programs with MORE callbacks in the new frontend, at least one does not pass: 18 ===
-stencil_2d_with_boundaries
-    stencil_2d_with_boundaries: classic 0 (wrong), new 2 (ok)
-        new: [unknown-call:u.copy] no lowering for call "u.copy" | u.copy()
-        new: [unknown-call:v.copy] no lowering for call "v.copy" | v.copy()
+=== Programs with MORE callbacks in the new frontend, at least one does not pass: 21 ===
 exception_in_nested_native_call
-    exception_in_nested_native_call: classic 0 (exc-mismatch), new 2 (ok)
+    exception_in_nested_native_call: classic 0 (wrong), new 2 (ok)
         new: [opaque-syntax:FunctionDef] Unsupported statement: def inner(k): | def inner(k):
         new: [loop-stability] The value of "tot" in the next iteration of a loop is only known in Python (in File "/home | for i in range(0, 5, 1):
 canonical_pipeline_f7_user_prange
     canonical_pipeline_f7_user_prange: classic 0 (wrong), new 2 (ok)
         new: [unknown-call:probes_findings.prange] no lowering for call "probes_findings.prange" | prange(6)
         new: [iteration] The type of the items of "__anf0" is not known. Type hints of the object, for example of t | for i in prange(6):
-return_none_paths
-    return_none_paths: classic 0 (wrong), new 1 (ok)
-        new: [return-value] "1" is returned as a Python object, because the program does not return the same type and | 1
-key_error
-    key_error: classic 0 (exc-mismatch), new 1 (ok)
-        new: [pyobject-propagation] the type of "d" is not known | d['missing']
-array_truthiness_error
-    array_truthiness_error: classic 0 (exc-mismatch), new 1 (ok)
-        new: [pyobject-propagation] "A" is an array | bool(A > 3)
+int8_wraparound
+    int8_wraparound: classic 0 (wrong), new 2 (ok)
+        new: [operator] The Python integer 200 is out of bounds for int8_t (in File "tests/p | A + 200
+        new: [type-inference] Cannot infer type of expression: __anf2.dtype.itemsize (in File "tes | (A + 200).dtype.itemsize
+stencil_2d_with_boundaries
+    stencil_2d_with_boundaries: classic 0 (wrong), new 2 (ok)
+        new: [unknown-call:u.copy] no lowering for call "u.copy" | u.copy()
+        new: [unknown-call:v.copy] no lowering for call "v.copy" | v.copy()
+int8_wraparound__3
+    int8_wraparound__3: classic 0 (wrong), new 2 (ok)
+        new: [operator] The Python integer 200 is out of bounds for int8_t (in File "tests/p | A + 200
+        new: [type-inference] Cannot infer type of expression: __anf1.dtype.itemsize (in File "tes | (A + 200).dtype.itemsize
 callback_mutates_array_then_native_reads
     callback_mutates_array_then_native_reads: classic 1 (wrong), new 2 (ok)
         classic: (no reason)
@@ -735,21 +880,35 @@ callback_keeps_reference
 cleanup_runs_after_callback_error
     cleanup_runs_after_callback_error: classic 0 (wrong), new 1 (ok)
         new: [opaque-syntax:Try] Unsupported statement: try: | try:
-return_none_or_array
-    return_none_or_array: classic 0 (wrong), new 1 (ok)
-        new: [return-value] "A + 1" is returned as a Python object, because the program does not return the same type | A + 1
 lowering_core_f8_if_array
     lowering_core_f8_if_array: classic 0 (wrong), new 1 (ok)
         new: [pyobject-propagation] "A" is an array | bool(A)
 canonical_pipeline_f4_break_in_match_case
     canonical_pipeline_f4_break_in_match_case: classic 0 (wrong), new 1 (ok)
         new: [opaque-syntax:Match] Unsupported statement: match {'negative': bool(A[i] < 0)}: | 0; while True:
-semantics_f12_cmath_sqrt
-    semantics_f12_cmath_sqrt: classic 0 (wrong), new 1 (ok)
-        new: [unknown-call:cmath.sqrt] no lowering for call "cmath.sqrt" | sqrt(x)
-tests_f1_array_shift
-    tests_f1_array_shift: classic 0 (wrong), new 1 (wrong)
-        new: [uncategorized] Expression statement | tmp << A
+declared_variable_kept_in_loop
+    declared_variable_kept_in_loop: classic 1 (wrong), new 2 (ok)
+        classic: (no reason)
+        new: [loop-stability] Python may keep the array "x", for which each iteration of a loop needs new memory (in Fil | for i in range(0, 3, 1):
+        new: [pyobject-propagation] the type of "x" is not known | x + 1
+out_of_bounds_read
+    out_of_bounds_read: classic 0 (exc-mismatch), new 1 (ok)
+        new: [index-out-of-range] Index out of range in "A[10]": axis 0 of this access spans [10, 10], but the container has | A[10]
+out_of_bounds_write
+    out_of_bounds_write: classic 0 (exc-mismatch), new 1 (ok)
+        new: [index-out-of-range] Index out of range in "A[12]": axis 0 of this access spans [12, 12], but the container has | 1.0
+array_truthiness_error
+    array_truthiness_error: classic 0 (exc-mismatch), new 1 (ok)
+        new: [pyobject-propagation] "A" is an array | bool(A > 3)
+return_none_paths
+    return_none_paths: classic 0 (wrong), new 1 (ok)
+        new: [return-value] "1" is returned as a Python object, because the program does not return the same type and | 1
+key_error
+    key_error: classic 0 (wrong), new 1 (ok)
+        new: [pyobject-propagation] the type of "d" is not known | d['missing']
+return_none_or_array
+    return_none_or_array: classic 0 (wrong), new 1 (ok)
+        new: [return-value] "A + 1" is returned as a Python object, because the program does not return the same type | A + 1
 concatenate_stack_dynamic__4
     concatenate_stack_dynamic__4: classic 2 (wrong), new 3 (ok)
         classic: 2 x (no reason)
@@ -765,20 +924,24 @@ shape_attributes__7
 
 === Programs with FEWER callbacks in the new frontend, both frontends pass: none ===
 
-=== Programs with FEWER callbacks in the new frontend, at least one does not pass: none ===
+=== Programs with FEWER callbacks in the new frontend, at least one does not pass: 1 ===
+declared_variable_kept
+    declared_variable_kept: classic 2 (wrong), new 1 (ok)
+        classic: 2 x (no reason)
+        new: [detected-callback] call to Python callback "KEPT_append" | KEPT.append(x)
 
 === Totals ===
-Tests compared:                                                                        186
-... of which use a program:                                                            186
-Tests with equal numbers of callbacks:                                                 166
-Tests with MORE callbacks in the new frontend, both frontends pass:                      2
-Tests with MORE callbacks in the new frontend, at least one does not pass:              18
+Tests compared:                                                                        214
+... of which use a program:                                                            214
+Tests with equal numbers of callbacks:                                                 185
+Tests with MORE callbacks in the new frontend, both frontends pass:                      7
+Tests with MORE callbacks in the new frontend, at least one does not pass:              21
 Tests with FEWER callbacks in the new frontend, both frontends pass:                     0
-Tests with FEWER callbacks in the new frontend, at least one does not pass:              0
-Tests that pass with one frontend and fail with the other:                             322
-Tests that only one frontend can run (not compared):                                   280
+Tests with FEWER callbacks in the new frontend, at least one does not pass:              1
+Tests that pass with one frontend and fail with the other:                             392
+Tests that only one frontend can run (not compared):                                   318
 Programs that only one frontend compiles (not compared):                                 0
-Callbacks of the classic frontend:                                                      59
-Callbacks of the new frontend:                                                          87
+Callbacks of the classic frontend:                                                      81
+Callbacks of the new frontend:                                                         123
 Programs that run entirely in Python, classic frontend:                                  0
 Programs that run entirely in Python, new frontend:                                      0

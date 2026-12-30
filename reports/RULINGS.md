@@ -37,3 +37,32 @@
     frontend less conservative about what callbacks do to transient data.
 12. CI must print a report of every difference in the number of generated callbacks between the two frontends (next to
     checking that both are correct), in the CI logs, so that overly strict callback generation is visible.
+
+## Rulings of 2026-12-29 (after integration)
+
+13. The exit after a failed callback stays an explicit branch on the `__exception` scalar in the SDFG (WP5's design).
+14. Strict mode (`frontend.strict_fallback`, used by tests and probes) keeps turning off both the whole-program
+    fallback and the one-statement retries after a late failure: an invalid SDFG is a defect that tests must show.
+15. `dace.readonly` means that the function neither modifies nor keeps its arguments.
+16. WP10 to WP13 and a defects package (WP16) go ahead on top of `fix/integrated`.
+Note on item 5 (no edits under `dace/transformation`): `dace/transformation/passes/write_conflict_resolution.py` is a
+file this pull request itself adds. WP12, and only WP12, may edit that one file; every transformation that exists on
+`main` stays untouched. (Lead's reading of the ruling; reported to the maintainer.)
+
+## Rulings of 2026-12-29, evening (answers to the questions of WP10 and WP11)
+
+17. In a callback, `1 / x` with `x` a NumPy scalar that is zero gives `inf` as in CPython. Accepted.
+18. Lists with mixed element types are a topic for a future pull request; DaCe does not support mixed types. If a type
+    hint gives the element type and the list holds more than one type, the behaviour is undefined (the frontend treats
+    the list as the hinted type and adds no checks and no callbacks for it). If the type is known to be a `Union`, the
+    value is a Python object.
+19. The result type of power operations ALWAYS follows Python and is floating point, unless the frontend can prove that
+    both operands are integral and the exponent is nonnegative. This holds for the classic frontend too ("This should
+    have also been the case in Classic"). (Maintainer's words: "unless we can prove both are integral and nonnegative";
+    the lead reads "nonnegative" as a condition on the exponent, because Python gives an integer for `(-2) ** 3`.)
+20. `A[idx] op= v` with repeated indices follows NumPy (each index updated once), although that is slower. DaCe must
+    also offer an update function for the accumulating form (every occurrence counts), so that the fast parallel
+    lowering stays reachable.
+21. Slice bounds follow the treatment of negative indices: the frontend tries to prove that a bound is in range and
+    nonnegative; if it cannot, it uses the `pyindex` function (the fast negative offset) for the bound. No run-time
+    clamping with `min`/`max`.
