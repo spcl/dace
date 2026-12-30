@@ -439,18 +439,26 @@ def conversion_survives_fold(state: SDFGState, node: nodes.AccessNode, dtype: dt
     return True
 
 
-def reads_end_before_write(graph: SDFGState, copied: nodes.AccessNode, write: nodes.AccessNode) -> bool:
-    """Whether every scope and code node that reads ``copied`` ends before a writer of ``write`` starts. A read that is
-    a copy itself does not count: it is made when its source is visited, also after the fold."""
+def read_ends(graph: SDFGState, copied: nodes.AccessNode, copies: bool) -> list[nodes.Node]:
+    """The nodes at which the reads of ``copied`` are done, also those through views.
+
+    :param copies: Whether a read that is a copy itself counts. It is made when its source is visited.
+    """
     pending, ends = [copied], []
     while pending:
         for edge in data_out_edges(graph, pending.pop()):
-            if isinstance(edge.dst, nodes.AccessNode):
-                if isinstance(edge.dst.desc(graph.sdfg), data.View):
-                    pending.append(edge.dst)
-            else:
+            if not isinstance(edge.dst, nodes.AccessNode):
                 ends.append(graph.exit_node(edge.dst) if isinstance(edge.dst, nodes.EntryNode) else edge.dst)
-    pending, starts = [write], []
+            elif isinstance(edge.dst.desc(graph.sdfg), data.View):
+                pending.append(edge.dst)
+            elif copies:
+                ends.append(edge.dst)
+    return list(dict.fromkeys(ends))
+
+
+def write_starts(graph: SDFGState, written: nodes.AccessNode) -> list[nodes.Node]:
+    """The nodes at which the writes of ``written`` start, also those through views."""
+    pending, starts = [written], []
     while pending:
         for edge in graph.in_edges(pending.pop()):
             if edge.data.is_empty():
@@ -459,7 +467,7 @@ def reads_end_before_write(graph: SDFGState, copied: nodes.AccessNode, write: no
                 pending.append(edge.src)
             else:
                 starts.append(graph.entry_node(edge.src) if isinstance(edge.src, nodes.ExitNode) else edge.src)
-    return all(nx.has_path(graph.nx, end, start) for end in ends for start in starts)
+    return list(dict.fromkeys(starts))
 
 
 def order_write_guards(graph: SDFGState, in_array: nodes.AccessNode) -> None:
@@ -1334,6 +1342,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
             ]
             if len(accesses) > 0:
                 if graph.in_degree(true_in_array) > 0 or any(graph.in_degree(a) > 0 for a in accesses):
+                    ends = read_ends(graph, out_array, copies=self.leaves_view(sdfg, a_subset))
                     # We need to ensure that a data race will not happen if we
                     # remove in_array.
                     # First, we simplify the graph
@@ -1370,17 +1379,19 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                         # possible to have data races. Abort.
                         if not (has_bward_path or has_fward_path):
                             return False
-                        # If there is a forward path then a must not be a direct
-                        # successor of the (true) out_array.
-                        try:
-                            if has_fward_path and a in G.successors(true_out_array):
-                                return False
-                        except NetworkXError:
-                            return False
-                        # The copy kept the old value for its readers. Without it they read in_array, so they must
-                        # be done when the write starts.
-                        if has_fward_path and not reads_end_before_write(graph, out_array, a):
-                            return False
+                        # The copy kept the old value for its readers. Without it they read in_array, so they must be
+                        # done when the write starts. ``apply`` orders them, unless a path from the write to a reader
+                        # or a scope boundary between them forbids the edge.
+                        if has_fward_path:
+                            orderable = graph.entry_node(a) is graph.entry_node(out_array)
+                            for start in write_starts(graph, a):
+                                if start is out_array:
+                                    return False  # A copy back into the source
+                                for end in ends:
+                                    if nx.has_path(graph.nx, start, end):
+                                        return False
+                                    if not orderable and not nx.has_path(graph.nx, end, start):
+                                        return False
 
         # Make sure that both arrays are using the same storage location
         # and are of the same type (e.g., Stream->Stream)
@@ -1490,11 +1501,47 @@ class RedundantSecondArray(pm.SingleStateTransformation):
 
         return True
 
+    def leaves_view(self, sdfg: SDFG, a_subset: subsets.Range | None) -> bool:
+        """Whether ``apply`` turns ``out_array`` into a view, because the copied subset has another shape."""
+        return bool(a_subset) and not _subset_has_shape(a_subset, self.out_array.desc(sdfg).shape)
+
+    def order_readers(self, graph: SDFGState, sdfg: SDFG) -> None:
+        """Order the readers of ``out_array`` before each later write that may overlap what they read."""
+        in_array, out_array = self.in_array, self.out_array
+        a_subset, _ = _validate_subsets(graph.edges_between(in_array, out_array)[0], sdfg.arrays)
+        source, read_subsets = in_array, [a_subset]
+        if isinstance(in_array.desc(sdfg), data.View):
+            source = sdutil.get_last_view_node(graph, in_array)
+            read_subsets = [e.data.get_src_subset(e, graph) for e in data_out_edges(graph, source)]
+        writes = [
+            n
+            for n in graph.data_nodes()
+            if n.data == source.data and n is not source and nx.has_path(graph.nx, source, n)
+        ]
+        if not writes:
+            return
+        facts = SymbolResolver().facts_at(graph, out_array)
+        ends = read_ends(graph, out_array, copies=self.leaves_view(sdfg, a_subset))
+        for write in writes:
+            written = [e.data.get_dst_subset(e, graph) for e in graph.in_edges(write) if not e.data.is_empty()]
+            if all(
+                w is not None and subsets.intersects(read, w, facts) is symbolic.Truth.FALSE
+                for read in read_subsets
+                for w in written
+            ):
+                continue
+            for start in write_starts(graph, write):
+                for end in ends:
+                    if not nx.has_path(graph.nx, end, start) and not nx.has_path(graph.nx, start, end):
+                        graph.add_order(end, start)
+
     def apply(self, graph: SDFGState, sdfg: SDFG):
         in_array = self.in_array
         out_array = self.out_array
         in_desc = sdfg.arrays[in_array.data]
         out_desc = sdfg.arrays[out_array.data]
+
+        self.order_readers(graph, sdfg)
 
         # Mirror of RedundantArray: nested SDFGs reading the removed container read the one behind it
         to_widen: dict[nodes.NestedSDFG, list[str]] = {}
