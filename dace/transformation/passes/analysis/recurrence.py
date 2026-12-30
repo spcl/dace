@@ -398,12 +398,13 @@ def fold_identity(op: str | ScanOp, dtype: dtypes.typeclass) -> Any:
         return 1 if integral else 1.0
     if op in ("and", "or"):
         return (op == "and") if dtype == dtypes.bool_ else int(op == "and")
-    if op in ("min", "max"):
+    if op in ("min", "max", "min_or_nan", "max_or_nan"):
+        minimum = op.startswith("min")
         if integral:
             info = numpy.iinfo(nptype)
-            return int(info.max if op == "min" else info.min)
+            return int(info.max if minimum else info.min)
         if numpy.issubdtype(nptype, numpy.floating):
-            return float("inf") if op == "min" else float("-inf")
+            return float("inf") if minimum else float("-inf")
     return None
 
 

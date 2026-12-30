@@ -26,6 +26,7 @@ import dace
 from dace import SDFG, SDFGState, data, dtypes, nodes, properties, subsets, symbolic
 from dace import memlet as mm
 from dace.codegen.targets.framecode import written_before_read
+from dace.frontend.operations import NAN_PROPAGATING_NAMES, NAN_PROPAGATING_WCR
 from dace.libraries.standard.nodes.reduce import Reduce
 from dace.sdfg import graph as gr
 from dace.sdfg.analysis.injectivity import write_subset_is_injective
@@ -64,6 +65,7 @@ from dace.transformation.passes.parallelization.parallelize_loops import ProbeSe
 #: fold of the read array over the accumulator.
 _REDUCE_WCR = {op: f"lambda a, b: {op}(a, b)" for op in ("min", "max")}
 _REDUCE_WCR |= {op: f"lambda a, b: a {op} b" for op in ("+", "*", "^", "&", "|")}
+_REDUCE_WCR |= {name: NAN_PROPAGATING_WCR[kind] for kind, name in NAN_PROPAGATING_NAMES.items()}
 _REDUCE_WCR |= {"or": _REDUCE_WCR["|"], "and": _REDUCE_WCR["&"]}
 
 

@@ -6,6 +6,7 @@ Contains replacements for NumPy ufuncs.
 
 import dace  # noqa
 from dace.frontend.common import op_repository as oprepo
+from dace.frontend.operations import NAN_PROPAGATING_WCR
 from dace.frontend.python import astutils
 from dace.frontend.python.nested_call import NestedCall
 from dace.frontend.python.replacements.utils import (
@@ -1411,6 +1412,31 @@ def replace_connector(code: str, connector: str, replacement: str) -> str:
     return re.sub(r"\b" + re.escape(connector) + r"\b", lambda _: replacement, code)
 
 
+def extremum_wcr(op: str, dtype: dtypes.typeclass) -> str:
+    """The WCR of numpy's ``min`` or ``max`` of ``dtype`` elements: a NaN among floating-point ones is the result."""
+    if dtype.base_type not in dtypes.FLOAT_TYPES:
+        return f"lambda x, y: {op}(x, y)"
+    kind = dtypes.ReductionType.Min_Or_NaN if op == "min" else dtypes.ReductionType.Max_Or_NaN
+    return NAN_PROPAGATING_WCR[kind]
+
+
+def extremum_code(op: str, inputs: list[UfuncInput], types: list[dtypes.typeclass]) -> str:
+    """The tasklet code of ``numpy.minimum`` or ``numpy.maximum``: NaN if an operand is NaN. Only an operand that can be
+    NaN takes a test. Not spelled ``max(a, b)``, which keeps a NaN in ``a`` on the CPU and drops it on a GPU."""
+    better = "<" if op == "min" else ">"
+    first, second = (
+        dtype.base_type in dtypes.FLOAT_TYPES and not (isinstance(value, Number) and value == value)
+        for value, dtype in zip(inputs, types, strict=True)
+    )
+    if first and second:
+        return f"__out = __in2 if (__in2 != __in2 or __in2 {better} __in1) else __in1"
+    if first:
+        return f"__out = __in2 if __in2 {better} __in1 else __in1"
+    if second:
+        return f"__out = __in1 if __in1 {better} __in2 else __in2"
+    return f"__out = {op}(__in1, __in2)"
+
+
 def _set_tasklet_params(
     ufunc_impl: dict[str, Any], inputs: list[UfuncInput], casting: list[dtypes.typeclass] = None
 ) -> dict[str, Any]:
@@ -1732,6 +1758,17 @@ def implement_ufunc(
     # Create output data (if needed)
     outputs = _create_output(sdfg, inputs, outputs, out_shape, result_type, name_hint=visitor.get_target_name())
 
+    if ufunc_name in ("minimum", "maximum"):
+        types = [
+            sdfg.arrays[arg].dtype
+            if isinstance(arg, str)
+            else sym_type(arg, visitor.symbol_types())
+            if isinstance(arg, sp.Basic)
+            else dtypes.dtype_to_typeclass(type(arg))
+            for arg in inputs
+        ]
+        ufunc_impl = {**ufunc_impl, "code": extremum_code(ufunc_name[:3], inputs, types)}
+
     # Set tasklet parameters
     tasklet_params = _set_tasklet_params(ufunc_impl, inputs, casting=casting)
 
@@ -1953,6 +1990,9 @@ def implement_ufunc_reduce(
     # numpy accumulates add and multiply of bool and integers in the widest integer of the same signedness
     if ufunc_name in ("add", "multiply"):
         result_type = cumulative_dtype(result_type)
+
+    if ufunc_name in ("minimum", "maximum"):
+        ufunc_impl = {**ufunc_impl, "reduce": extremum_wcr(ufunc_name[:3], result_type)}
 
     # Create output data (if needed)
     outputs = _create_output(

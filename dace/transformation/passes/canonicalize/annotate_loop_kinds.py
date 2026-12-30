@@ -79,6 +79,8 @@ REDUCTION_SYMBOLS = {
     dtypes.ReductionType.Product: "*",
     dtypes.ReductionType.Min: "min",
     dtypes.ReductionType.Max: "max",
+    dtypes.ReductionType.Min_Or_NaN: "min_or_nan",
+    dtypes.ReductionType.Max_Or_NaN: "max_or_nan",
     dtypes.ReductionType.Logical_And: "&&",
     dtypes.ReductionType.Logical_Or: "||",
     dtypes.ReductionType.Bitwise_And: "&",

@@ -802,6 +802,8 @@ TERM_JOINS = {
     dtypes.ReductionType.Product: "({} * {})",
     dtypes.ReductionType.Min: "min({}, {})",
     dtypes.ReductionType.Max: "max({}, {})",
+    dtypes.ReductionType.Min_Or_NaN: "({1} if ({1} != {1} or {1} < {0}) else {0})",
+    dtypes.ReductionType.Max_Or_NaN: "({1} if ({1} != {1} or {1} > {0}) else {0})",
 }
 
 

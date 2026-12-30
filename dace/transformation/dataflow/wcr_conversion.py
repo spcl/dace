@@ -13,6 +13,7 @@ from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, nodes, subsets, symbolic
 from dace import graphlib as nx
+from dace.frontend.operations import NAN_PROPAGATING_NAMES, NAN_PROPAGATING_WCR, nan_propagating_fold
 from dace.frontend.python import astutils
 from dace.optionals import required
 from dace.sdfg import utils as sdutil
@@ -721,7 +722,7 @@ def wcr_augassign_body(wcr_str: str) -> str:
     )
     # Logical_And / Logical_Or reductions: ``lambda a, b: a and b``
     is_boolop = isinstance(lam.body, ast.BoolOp) and len(lam.body.values) == 2
-    if not (is_binop or is_minmax or is_boolop):
+    if not (is_binop or is_minmax or is_boolop or nan_propagating_fold(lam.body) is not None):
         raise NotImplementedError
     acc_name, new_name = (a.arg for a in lam.args.args)
 
@@ -818,6 +819,8 @@ def wcr_operator(wcr: str) -> str | None:
         op, operands = body.func.id, body.args
         if body.keywords:
             return None
+    elif (fold := nan_propagating_fold(body)) is not None:
+        op, operands = NAN_PROPAGATING_NAMES[fold[0]], fold[1:]
     else:
         return None
     names = [o.id if isinstance(o, ast.Name) else None for o in operands]
@@ -827,7 +830,11 @@ def wcr_operator(wcr: str) -> str | None:
 
 
 def wcr_lambda(op: str) -> str:
-    """The WCR of the update operator ``op``: a binary or boolean operator, or ``min``/``max``."""
+    """The WCR of the update operator ``op``: a binary or boolean operator, ``min``/``max``, or one of them that
+    propagates NaN."""
+    kind = next((kind for kind, name in NAN_PROPAGATING_NAMES.items() if name == op), None)
+    if kind is not None:
+        return NAN_PROPAGATING_WCR[kind]
     return f"lambda a,b: {op}(a, b)" if op in ("min", "max") else f"lambda a,b: a {op} b"
 
 
@@ -970,6 +977,8 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
             and not rhs.keywords
         ):
             op, operands = rhs.func.id, tuple(rhs.args)
+        elif (fold := nan_propagating_fold(rhs)) is not None:
+            op, operands = NAN_PROPAGATING_NAMES[fold[0]], fold[1:]
         else:
             return None
         orders = (operands,) if op == "-" else (operands, operands[::-1])
