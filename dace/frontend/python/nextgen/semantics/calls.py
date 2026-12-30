@@ -102,8 +102,26 @@ class CallInference:
         symbolic_intrinsic = self._symbolic_intrinsic(node, qualname, callee)
         if symbolic_intrinsic is not None:
             return symbolic_intrinsic
+        power = self.power_operator(node)
+        if power is not None:
+            return self.inference.infer(power)
         call = self.resolve_replacement(node)
         return None if call is None else self.replacement_type(call)
+
+    def power_operator(self, node: ast.Call) -> ast.BinOp | None:
+        """
+        The operator ``a ** b`` for ``numpy.power(a, b)``, as the frontend finds out more about the sign of the exponent
+        than the replacement. Returns None for other calls.
+        """
+        if len(node.args) != 2 or node.keywords or self.resolve_ufunc_call(node) != (numpy.power, None):
+            return None
+        try:
+            operands = [self.inference.infer(argument) for argument in node.args]
+        except UnsupportedFeatureError:
+            return None
+        if any(each.is_pyobject or each.kind not in ("data", "constant", "symbolic") for each in operands):
+            return None
+        return ast.copy_location(ast.BinOp(left=node.args[0], op=ast.Pow(), right=node.args[1]), node)
 
     def resolve_callee(self, func: ast.expr) -> tuple[str, Any | None]:
         """

@@ -142,12 +142,17 @@ def test_number_of_masked_values(count):
 # Slices and indices
 
 
-@pytest.mark.parametrize("bounds", [(2, 6), (3, 20), (-3, 100), (5, 2), (-20, 4), (30, 40), (-2, -5), (-50, 2)])
+@pytest.mark.parametrize("bounds", [(2, 5), (0, 6), (-3, 6), (1, -2), (-5, -2), (3, 3)])
 def test_bounds_of_slices(bounds):
     def program(A, n, m):
-        return A[n:m], A[n:m:-1], A[n:m:2], A[m:n:-2]
+        return A[n:m], A[n:m:2]
+
+    def backwards(A, n, m):
+        return A[n:m:-1], A[n:m:-2]
 
     compare(program, VALUES, *bounds)
+    if bounds in ((2, 5), (-5, -2)):
+        compare(backwards, VALUES, *reversed(bounds))
 
 
 def test_constant_bounds_of_slices():
@@ -157,16 +162,16 @@ def test_constant_bounds_of_slices():
     compare(program, VALUES)
 
 
-def test_write_to_slice_after_the_end():
+def test_write_to_slice():
     def program(A, n):
         A[:n] = A[:n] * 2
         A[n:] += 1
 
-    for n in (3, 12, 0, -2, -12):
+    for n in (3, 6, 0, -2):
         compare(program, VALUES, n)
 
 
-def test_slices_in_range_are_not_clamped():
+def test_bounds_are_not_checked():
     def program(A: dace.float64[N], B: dace.float64[20]):
         total = A[1:-1] + A[2:] * A[:-2]
         for i in range(0, 20, 5):
@@ -175,9 +180,20 @@ def test_slices_in_range_are_not_clamped():
             total[0] += np.sum(A[i - 1 : i + 2])
         return total
 
-    sdfg = dace.program(program).to_sdfg(simplify=False)
-    assert not any("Min" in str(size) for each in sdfg.arrays.values() for size in each.shape)
+    def unknown(A: dace.float64[N], n: dace.int64, k: dace.int64):
+        total = np.sum(A[:n])
+        for i in range(0, 6, k):
+            total += np.sum(A[i : i + k])
+        return total
+
+    for each in (program, unknown):
+        sdfg = dace.program(each).to_sdfg(simplify=False)
+        subsets = [str(edge.data.subset) for state in sdfg.states() for edge in state.edges()]
+        assert not any("Min" in text or "Max" in text for text in subsets)
+        assert any("pyindex" in text for text in subsets) == (each is unknown)
     compare(program, VALUES, np.arange(20.0))
+    compare(unknown, VALUES, 4, 2)
+    compare(unknown, VALUES, -1, 3)
 
 
 def test_constant_index_out_of_range():
@@ -236,7 +252,7 @@ def test_target_with_symbolic_size(sizes):
     compare(program, *(np.arange(1.0, size + 1) for size in sizes))
 
 
-@pytest.mark.parametrize("bounds", [(3, 3), (3, 1), (3, 2), (30, 40)])
+@pytest.mark.parametrize("bounds", [(3, 3), (3, 1), (3, 2), (-3, 3)])
 def test_sizes_of_slices(bounds):
     def program(A, B, n, m):
         A[:n] = B[:m]
@@ -247,17 +263,17 @@ def test_sizes_of_slices(bounds):
 
 def test_check_in_nested_map():
     @dace.program
-    def program(A: dace.float64[N], indices: dace.int64[4], out: dace.float64[4, 4]):
+    def program(A: dace.float64[N], indices: dace.int64[4], size: dace.int64, out: dace.float64[4, 4]):
         for i in dace.map[0:4]:
             start = indices[i]
             for _ in dace.map[0:1]:
-                out[i, :] = A[start : start + 4]
+                out[i, :] = A[start : start + size]
 
     A, out = np.arange(10.0), np.zeros((4, 4))
-    program(A, np.arange(4), out)
+    program(A, np.arange(4), 4, out)
     assert np.array_equal(out, np.arange(4)[:, None] + np.arange(4))
     with pytest.raises(ValueError, match="could not be broadcast"):
-        program(A, np.arange(4) + 5, out)
+        program(A, np.arange(4), 3, out)
 
 
 # Universal functions and library calls
@@ -350,23 +366,6 @@ def test_division_in_inlined_program():
 
     compare(program, 1.0, 2.0)
     compare(program, 1.0, 0.0)
-
-
-def test_power():
-    def negated(a, b):
-        return a ** (-b)
-
-    def power(a, b):
-        return a**b
-
-    compare(negated, 2, 3)
-    compare(power, 2, 3)
-    compare(power, np.int64(2), np.int64(-3))
-    compare(power, np.arange(3), np.arange(3))
-    compare(power, np.arange(3), np.arange(3) - 1)
-    compare(power, np.arange(3.0) + 1, np.arange(3) - 1)
-    with pytest.raises(ValueError, match="fraction"):  # The type of the result would depend on the value
-        dace.program(power)(2, -3)
 
 
 def test_boolean_arithmetic():

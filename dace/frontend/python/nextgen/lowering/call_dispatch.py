@@ -37,7 +37,7 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
 
     :param target: The assignment target expression, or None for a bare call.
     """
-    from dace.frontend.python.nextgen.lowering.rules import calls  # Deferred: rules import this module
+    from dace.frontend.python.nextgen.lowering.rules import assign, calls  # Deferred: rules import this module
 
     qualname, callee = state.inference.calls.resolve_callee(call.func)
     if hasattr(call.func, "rebound_value"):
@@ -61,6 +61,8 @@ def lower_call(target: ast.expr | None, call: ast.Call, statement: ast.stmt, sta
         calls.lower_nested_call(target, call, callee, statement, state)
         return
     with state.attempt(statement, keep_type=True) as attempt:
+        if target is None and assign.lower_ufunc_at(call, statement, state):
+            return
         if _lower_registry_call(target, call, qualname, statement, state):
             return
         attempt.rollback()
@@ -289,6 +291,11 @@ def _lower_registry_call(
                 with assigned(target, call, inferred, statement, state) as (target_access, call):
                     elementwise.emit_cast(target_access, cast_dtype, call.args[0], statement, state)
                 return True
+
+    power = state.inference.calls.power_operator(call)
+    if power is not None and target is not None:
+        dispatch.compute(replacement_calls.target_access(target, inferred, statement, state), power, statement, state)
+        return True
 
     # Universal functions are operations on each element, unless they are called through a method
     # (``numpy.add.reduce``) or with arguments such as ``where=``, which replacements implement

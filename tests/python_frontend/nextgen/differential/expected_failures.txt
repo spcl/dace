@@ -16,9 +16,11 @@ int_factorial_overflow                               wrong        none
 # probes_callbacks
 
 # probes_reviewers
+runtime_slice_bounds_clamp                           wrong        none  # documented difference (ruling 21): run-time bounds of slices are not clamped
 
 # probes_findings
 non_frontend_f6_exception_in_map                     flaky        none  # documented difference: other threads complete their iterations; found since the harness compares arguments after exceptions
+lowering_core_f4_slice_clamp                         wrong        none  # documented difference (ruling 21): run-time bounds of slices are not clamped
 semantics_f8_callback_return_hint                    rejected     none  # documented difference: a callback's return hint is checked
 tests_f1_array_shift                                 wrong        WP13
 tests_f1_stream_shift                                crash        WP13

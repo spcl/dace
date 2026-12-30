@@ -333,8 +333,6 @@ def _iteration_bounds(
         symbolic.replace_symbols(symbolic.pystr_to_symbolic(each), state.context.symbols)
         for each in (first, last, step)
     )
-    if (last - first).is_Integer and step.is_Integer and step != 0:  # The last iteration may be before the bound
-        last = first + max(int(last - first) // int(step), 0) * step
     if step.is_negative:
         first, last = last, first
     low, high = (

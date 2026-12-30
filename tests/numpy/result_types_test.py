@@ -44,32 +44,41 @@ def test_operators_with_other_types(types):
     _check(operators, _values(types[0]), _values(types[1])[::-1].copy())
 
 
-@pytest.mark.parametrize("dtype", (np.uint8, np.int32, np.int64))
-def test_integer_power(dtype):
-    """Powers of integers are integers, which double precision could not represent."""
+def test_integer_power():
+    """Powers of integers are integers, which double precision could not represent, if the exponent is unsigned."""
 
     def power(a, b):
         return a**b, 3**b, np.power(a, b)
 
-    exponents = np.array([[5, 4, 3], [2, 1, 0]], dtype)
-    if dtype == np.int64:
-        exponents[0, 2] = 39
-    _check(power, _values(dtype), exponents)
+    exponents = np.array([[5, 4, 3], [2, 1, 0]], np.uint8)
+    _check(power, _values(np.uint8), exponents)
+    exponents[0, 2] = 39
+    _check(lambda a, b: a**b, _values(np.int64), exponents)
+
+
+@pytest.mark.parametrize("dtype", (np.int32, np.int64))
+def test_power_of_unknown_sign(dtype):
+    """As opposed to NumPy, the result has a floating-point type unless the exponent is known to be nonnegative."""
+
+    @dace.program
+    def power(a, b, n):
+        return a**b, np.power(a, b), a**n, 2**b, n**n
+
+    a, b = np.array([1, 2, 4], dtype), np.array([-1, 3, -2], dtype)
+    results = power(a, b, dtype(-3))
+    assert all(result.dtype == np.float64 for result in results)
+    for result, expected in zip(results, (a ** b.astype(float), a ** b.astype(float), a**-3.0, 2.0**b, (-3.0) ** -3)):
+        assert np.allclose(result, expected)
 
 
 def test_negative_literal_power():
-    """NumPy raises an error in this case, and so does the default frontend."""
+    """NumPy raises an error in this case."""
 
     @dace.program
     def inverse(a: dace.int32[4]):
         return a**-1
 
-    values = np.array([1, 2, 4, 5], np.int32)
-    if dace.Config.get_bool("frontend", "use_nextgen"):
-        with pytest.raises(ValueError, match="negative integer powers"):
-            inverse(values)
-    else:
-        assert np.allclose(inverse(values), [1, 0.5, 0.25, 0.2])
+    assert np.allclose(inverse(np.array([1, 2, 4, 5], np.int32)), [1, 0.5, 0.25, 0.2])
 
 
 def test_negative_unsigned_integer():

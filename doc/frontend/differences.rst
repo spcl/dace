@@ -96,14 +96,11 @@ The classic frontend compiles the following programs without an error or a warni
      - An error, as in NumPy
      - The fractions are lost
    * - ``a[indices] += 1``, where ``indices`` contains an index twice
-     - Adds 1 once, as in NumPy. Use ``np.add.at`` or a loop to add it for each occurrence.
+     - Adds 1 once, as in NumPy. ``np.add.at(a, indices, 1)`` adds it for each occurrence, in parallel.
      - Adds 1 for each occurrence
    * - ``a[indices] = b``, where ``indices`` contains an index twice
      - The last value remains
      - Any one of the values remains
-   * - ``a[n:m]``, where ``m`` is larger than the size of the array
-     - The slice ends with the array
-     - Reads memory outside of the array
    * - ``parts = np.split(a, 2)``, followed by a write to ``parts[0]``
      - ``a`` changes, because the parts are views
      - ``a`` keeps its values
@@ -182,9 +179,18 @@ What still differs from Python
 - Functions that a program calls can assign new numbers to attributes and global variables, but if they replace an array or
   another object that the program uses afterwards, there is an error (see :ref:`rebound-values`).
 - Integers have a fixed size, so that large values overflow as they do in NumPy.
-- An index that is outside of an array when the program runs does not raise an ``IndexError``. The bounds of slices are
-  limited to the array, but if they only depend on a symbolic size (``a[2:-2]`` for an array of size ``N``), the array is
-  assumed to be large enough.
+- The type of ``a ** b`` cannot depend on the value of ``b``. The power of two integers is a floating-point number, unless
+  the frontend can prove that ``b`` is not negative: a literal, a value with an unsigned type, the variable of a loop with
+  a known range, a symbol with this assumption, or a value after ``assert b >= 0``. In Python, ``2 ** b`` is an integer for
+  ``b = 3``. NumPy keeps the type of integer arrays and raises an error for negative exponents. This rule applies to both
+  Python frontends. To use a power as a size or index, add the assertion.
+- An index that is outside of an array when the program runs does not raise an ``IndexError``. In the same way, the bounds
+  of slices are not limited to the array: ``a[n:m]`` reads memory outside of the array if ``m`` is larger than its size. In
+  Python, the slice ends with the array. Negative bounds have the same meaning as in Python, and constant bounds are
+  limited to arrays with a constant size.
+- ``np.add.at(a, indices, b)`` and the same method of ``multiply``, ``minimum``, ``maximum``, ``bitwise_and``,
+  ``bitwise_or``, ``bitwise_xor``, ``logical_and`` and ``logical_or`` update the array in any order, which can change
+  rounding errors.
 - Two arrays with different symbolic sizes can be broadcast if one of the sizes is 1 when the program runs. If the sizes do
   not fit, there is a ``ValueError``, also for an array without elements and one with a single element.
 - ``not a`` and ``a and b`` of arrays are computed for each element.

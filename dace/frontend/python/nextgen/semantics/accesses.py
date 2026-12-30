@@ -12,8 +12,6 @@ import dataclasses
 from collections.abc import Hashable
 from typing import TYPE_CHECKING, Any
 
-import sympy
-
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
@@ -126,19 +124,13 @@ class AccessInference:
             defined = self.context.defined_view(names | {name.split(".")[0] for name in names})
             node, index_types = self._name_array_index_expressions(node, defined)
             node = ModuloConverter().visit(astutils.copy_tree(node))
-            defined = {
-                **defined,
-                **symbolic.MODULO_FUNCTIONS,
-                "pyindex": symbolic.pyindex,
-                "Min": sympy.Min,
-                "Max": sympy.Max,
-            }
+            defined = {**defined, **symbolic.MODULO_FUNCTIONS, "pyindex": symbolic.pyindex}
             shim = LocationShim(self.context.filename)
             is_nonnegative = self.context.is_nonnegative
             access = ParseMemlet(shim, defined, node, partial_boolean_index=True, is_nonnegative=is_nonnegative)
             subset = self._substitute_known_scalars(access.subset)
             if isinstance(node, ast.Subscript):
-                subset = self._clamp_slices(subset, access)
+                subset = self._fold_slices(subset, access)
             return dataclasses.replace(access, subset=subset), index_types
         except UnsupportedFeatureError:
             raise
@@ -173,87 +165,28 @@ class AccessInference:
         substituted.replace(symbolic.symbol_replacements(values))
         return substituted
 
-    def _clamp_slices(self, subset: subsets.Range, access: MemletExpr) -> subsets.Range:
+    def _fold_slices(self, subset: subsets.Range, access: MemletExpr) -> subsets.Range:
         """
-        Limits the bounds of slices to the array as Python does, unless they are known to be in range: ``A[n:m]`` of an
-        array of size ``N`` ends at ``min(m, N)``.
+        Limits constant bounds of slices to dimensions of a constant size, as Python does: ``A[2:100]`` ends with the
+        array. Other bounds are not checked when the program runs.
         """
         base = self.context.resolve(access.name)
         if base is None or base.kind != "container" or not access.slice_dims:
             return subset
         shape, ranges = self.context.containers[base.container].shape, list(subset.ranges)
         for axis in access.slice_dims:
-            start, end, step = ranges[axis]
-            if axis not in access.arrdims and not (start == 0 and end == shape[axis] - 1):
-                start, stop = self._clamped_bounds(start, end + 1, shape[axis])
-                ranges[axis] = (start, stop - 1, step)
-        return subsets.Range(ranges)
-
-    def _clamped_bounds(
-        self, start: symbolic.SymbolicType, stop: symbolic.SymbolicType, size: symbolic.SymbolicType
-    ) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType]:
-        """
-        Limits the bounds of a slice to ``0 <= start <= stop <= size``.
-
-        If they only depend on the size itself (``A[2:-2]`` or ``A[1:N - 1]``) and on loops, the array is assumed to be
-        large enough, since the ranges of maps and the sizes of temporaries would be too complex to analyze otherwise.
-        """
-        assumed = {
-            name
-            for name in symbolic.symlist(size)
-            if not name.startswith("__") and name not in self.context.deferred_symbols
-        }
-
-        def is_nonnegative(value: symbolic.SymbolicType) -> bool | None:
-            for extremum in value.atoms(sympy.Min, sympy.Max) if isinstance(value, sympy.Basic) else ():
-                factor = sympy.expand(value).coeff(extremum)
-                if not factor.is_number or factor == 0:
-                    continue
-                # A minimum is not negative if all of its arguments are not, for a maximum one is enough
-                each = [is_nonnegative(value.subs(extremum, argument)) for argument in extremum.args]
-                is_minimum = isinstance(extremum, sympy.Min) == bool(factor > 0)
-                return (all if is_minimum else any)(each) or None
-            sign = self.context.is_nonnegative(value, size)
-            if sign is not None or not assumed:
-                return sign
-            lowest = self._lowest_value(value)
-            if lowest is None or not assumed.issuperset(symbolic.symlist(lowest)):
-                return None
-            return None if self.context.is_nonnegative(lowest, size) is False else True
-
-        def clamped(bound: symbolic.SymbolicType) -> symbolic.SymbolicType:
-            # ``pyindex`` expects an index that is not before the first element
-            for index in bound.atoms(symbolic.pyindex) if isinstance(bound, sympy.Basic) else ():
-                if index.args[1] == size and not isinstance(index.args[0], sympy.Max):
-                    bound = bound.subs(index, symbolic.pyindex(sympy.Max(index.args[0], -size), size))
-            sign, remaining = is_nonnegative(bound), is_nonnegative(size - bound)
-            if sign is False:
-                return sympy.Integer(0)
-            if remaining is False or bound == size:
-                return size
-            bound = bound if remaining else sympy.Min(bound, size)
-            return bound if sign else sympy.Max(bound, 0)
-
-        order = is_nonnegative(stop - start)  # Clamping does not change the order
-        start, stop = clamped(start), clamped(stop)
-        return start, start if order is False else stop if order else sympy.Max(start, stop)
-
-    def _lowest_value(self, value: symbolic.SymbolicType) -> symbolic.SymbolicType | None:
-        """
-        The lowest value of an expression in the loops and maps around it, or None if it is not a linear function of
-        their variables or a range is not known.
-        """
-        for name, (low, high) in reversed(self.context.active_symbols.items()):
-            variable = symbolic.symlist(value).get(name)
-            if variable is None:
+            size = symbolic.as_integer(shape[axis])
+            if size is None or axis in access.arrdims:
                 continue
-            slope = sympy.expand(value).coeff(variable)
-            bound = low if slope.is_positive else high
-            rest = sympy.expand(value - slope * variable)
-            if not slope.is_number or bound is None or name in symbolic.symlist(rest):
-                return None
-            value = rest + slope * bound
-        return value
+            start, end, step = ranges[axis]
+            bounds = [symbolic.as_integer(bound) for bound in (start, end + 1)]
+            begin, stop = (None if bound is None else min(max(bound, 0), size) for bound in bounds)
+            if begin is not None:
+                start = begin
+            if stop is not None:
+                end = (stop if begin is None else max(stop, begin)) - 1
+            ranges[axis] = (start, end, step)
+        return subsets.Range(ranges)
 
     def _forward_reversed_slices(self, node: ast.Name | ast.Subscript) -> ast.Name | ast.Subscript:
         """

@@ -174,13 +174,35 @@ def _is_op_boolean(op: str):
     return False
 
 
+def _is_nonnegative(argument: data.Data | dtypes.typeclass | Number | sp.Basic) -> bool:
+    """Whether an operand is known to be nonnegative, from its value, its type, or the assumptions of its symbols."""
+    if isinstance(argument, (Number, np.bool_)):
+        return bool(argument >= 0)
+    if symbolic.issymbolic(argument):
+        if getattr(argument, "is_nonnegative", False):
+            return True
+        dtype = sym_type(argument)
+    else:
+        dtype = argument.dtype if isinstance(argument, data.Data) else argument
+    return np.dtype(dtype.type).kind in "bu"
+
+
 def result_type(
-    arguments: Sequence[str | Number | symbolic.symbol | sp.Basic], operator: str = None
+    arguments: Sequence[str | Number | symbolic.symbol | sp.Basic],
+    operator: str = None,
+    nonnegative_exponent: bool | None = None,
 ) -> tuple[list[dtypes.typeclass] | dtypes.typeclass | str, ...]:
     """The type of the result of ``operator`` on ``arguments``, and the casts of the arguments to it. The type is the one
     in NumPy 2, regardless of the installed version: a Python number adopts the type of the other operands, unless it does not fit it: it is then a 64-bit operand (as a
-    C++ literal), rather than a value cast to a narrower type."""
-    restype, casting = _result_type(arguments, operator)
+    C++ literal), rather than a value cast to a narrower type.
+
+    As opposed to NumPy, powers of integers are floating-point numbers as in Python, unless the exponent is known to be
+    nonnegative.
+
+    :param nonnegative_exponent: Whether the caller knows that the exponent of a power is nonnegative. If None, only the
+        argument itself is considered.
+    """
+    restype, casting = _result_type(arguments, operator, nonnegative_exponent)
     if isinstance(restype, dtypes.typeclass) and np.issubdtype(restype.type, np.integer):
         limits = np.iinfo(restype.type)
         widened = [
@@ -190,7 +212,7 @@ def result_type(
             for arg in arguments
         ]
         if any(w is not a for w, a in zip(widened, arguments)):
-            return _result_type(widened, operator)
+            return _result_type(widened, operator, nonnegative_exponent)
     return restype, casting
 
 
@@ -205,7 +227,9 @@ def _computation_type(dtype: dtypes.typeclass) -> str:
 
 
 def _result_type(
-    arguments: Sequence[str | Number | symbolic.symbol | sp.Basic], operator: str = None
+    arguments: Sequence[str | Number | symbolic.symbol | sp.Basic],
+    operator: str = None,
+    nonnegative_exponent: bool | None = None,
 ) -> tuple[list[dtypes.typeclass] | dtypes.typeclass | str, ...]:
 
     datatypes = []
@@ -308,8 +332,11 @@ def _result_type(
                     restype = dtypes.int64
 
             exponent = arguments[1] if operator == "Pow" and is_integer else None
-            if isinstance(exponent, Number) and exponent < 0:
-                restype = dtypes.float64  # NumPy raises an error, but the power of a Python integer is a fraction
+            if exponent is not None:
+                if nonnegative_exponent is None:
+                    nonnegative_exponent = _is_nonnegative(exponent)
+                if not nonnegative_exponent:
+                    restype = dtypes.float64
 
             if dtype1 != restype:
                 left_cast = _computation_type(restype)

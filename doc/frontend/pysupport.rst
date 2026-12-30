@@ -147,9 +147,8 @@ Nested ``async`` functions run in a callback. As in Python, calling an ``async``
 6.5 The power (**) operator
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Supported. The power of two Python integers is an integer, or a fraction if the exponent is known to be negative or has a
-minus sign (``a ** -b``). If another exponent is negative when the program runs, there is a ``ValueError``, because the
-type of the result cannot change. Use ``float(a) ** b`` in this case.
+Supported. The power of two integers has the type float64, unless the exponent is known to be nonnegative. See
+:ref:`frontend-differences`.
 
 6.6 Unary arithmetic and bitwise operations
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
