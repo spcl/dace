@@ -25,7 +25,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import dealias, infer_types, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
+from dace.transformation.passes.offloading.size1_wrappers import wrap_region_in_size1_map
 from dace.transformation.passes.offloading.taskloop import is_taskloop_map, small_operands, taskloop_maps
 
 #: The ICON blocking triple the taskloop shape is named after.
@@ -766,7 +766,7 @@ def test_the_wrapper_leaves_an_ordering_edge_without_a_connector():
     """An empty memlet ORDERS. Given a connector it becomes a data edge with no data behind it, and
     connector type inference then trips over the ``None`` descriptor (npbench cholesky2)."""
     sdfg, state, region = region_with_an_ordering_edge()
-    OffloadToAccelerator()._wrap_region_in_size1_map(state, set(region))
+    wrap_region_in_size1_map(state, set(region))
 
     empty = [edge for edge in state.edges() if edge.data is not None and edge.data.is_empty()]
     assert empty, "the ordering edge was dropped, not rewired"

@@ -17,6 +17,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapFusionVertical, ReduceExpansion
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
+from dace.transformation.passes.offloading.split_kernels import bypass_ordering_tasklets, restore_ordering_tasklets
 from dace.transformation.subgraph import MultiExpansion, SubgraphFusion
 
 N, L, F = (dace.symbol(name) for name in ("N", "L", "F"))
@@ -171,9 +172,9 @@ def test_an_ordering_tasklet_bypassed_for_a_declined_fission_is_put_back():
     state.add_nedge(a, relay, dace.Memlet())
     state.add_nedge(relay, b, dace.Memlet())
     before = [(e.src, e.dst) for e in state.edges()]
-    bypassed = OffloadToAccelerator.bypass_ordering_tasklets(state, [a, relay, b])
+    bypassed = bypass_ordering_tasklets(state, [a, relay, b])
     assert relay not in state.nodes() and [(e.src, e.dst) for e in state.edges()] == [(a, b)]
-    OffloadToAccelerator.restore_ordering_tasklets(state, bypassed)
+    restore_ordering_tasklets(state, bypassed)
     assert relay in state.nodes() and [(e.src, e.dst) for e in state.edges()] == before
     sdfg.validate()
 
@@ -397,7 +398,7 @@ def test_a_map_filling_an_array_a_loop_walks_stays_in_its_kernel():
 
 
 # Reproducer (never remove): splitting a kernel also collapsed the kernels beside it that happen to name their parameter
-# alike, OffloadToAccelerator.fission_kernels_over_maps (4c93428a96)
+# alike, split_kernels.fission_kernels_over_maps (4c93428a96)
 def test_splitting_a_kernel_leaves_the_kernels_beside_it_alone():
     def offloaded(param: str) -> list[int]:
         sdfg = sibling_maps_sdfg()

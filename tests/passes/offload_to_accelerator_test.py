@@ -44,6 +44,7 @@ from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.finalize.finalize import finalize_for_target, offload_to_gpu
 from dace.transformation.passes.loop_specialization import SPECIALIZATION_FALLBACK_PIN
 from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
+from dace.transformation.passes.offloading.size1_wrappers import remove_all_outer_access_nodes_from_group
 from tests.corpus.tsvc import tsvc
 
 
@@ -1257,7 +1258,7 @@ def test_an_access_node_a_code_node_outside_writes_stays_out_of_the_wrapped_grou
     state.add_edge(written, None, use, "_r", dace.Memlet("rtrans[0]"))
     state.add_edge(use, "_b", state.add_write("beta"), None, dace.Memlet("beta[0]"))
     group = OrderedSet([read, written, use])
-    OffloadToAccelerator()._remove_all_outer_access_nodes_from_group(state, group)
+    remove_all_outer_access_nodes_from_group(state, group)
     assert written not in group and read in group and use in group
 
 
@@ -1504,7 +1505,7 @@ def test_the_sequential_arm_of_a_guarded_loop_keeps_its_host_copies():
     of the arm. What separates the two is the loop: a fallback is a LoopRegion inside a conditional,
     while nbody's is an ordinary loop with no conditional above it.
     """
-    from dace.transformation.passes.offloading.offload_to_accelerator import in_sequential_specialization_arm
+    from dace.transformation.passes.offloading.paths import in_sequential_specialization_arm
 
     sdfg = canonicalized_with_gpu_inputs(scaled_stride_update.to_sdfg(simplify=True))
     conditionals = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]

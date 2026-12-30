@@ -25,9 +25,9 @@ from dace.transformation.passes.offloading.host_maps import (
 )
 from dace.transformation.passes.offloading.offload_to_accelerator import (
     OffloadToAccelerator,
-    in_sequential_specialization_arm,
 )
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
+from dace.transformation.passes.offloading.paths import in_sequential_specialization_arm
 from dace.transformation.passes.parallelization.wavefront.skew import WAVEFRONT_PIN
 
 NB = dace.symbol("NB")

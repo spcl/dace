@@ -215,3 +215,14 @@ def get_new_map_identifiers(state: SDFGState, map_label: str, map_param: str):
         new_param = f"{map_param}_{suffix}"
 
     return new_label, new_param
+
+
+def host_connector_data(state: SDFGState) -> OrderedSet[str]:
+    """Containers ``state``'s library nodes reach through host-resident connectors, scalars included."""
+    return OrderedSet(
+        edge.data.data
+        for node in state.nodes()
+        if isinstance(node, nodes.LibraryNode) and node.host_connectors
+        for edge in state.all_edges(node)
+        if not edge.data.is_empty() and (edge.src_conn if edge.src is node else edge.dst_conn) in node.host_connectors
+    )

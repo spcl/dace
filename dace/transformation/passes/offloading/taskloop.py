@@ -15,6 +15,7 @@ from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.state import SDFGState, SymbolResolver
 from dace.transformation.helpers import get_parent_map_and_loop_scopes
+from dace.transformation.passes.offloading.offloading_helpers import has_GPU_schedule
 
 
 def is_computation(node: nodes.Node) -> bool:
@@ -181,3 +182,19 @@ def taskloop_maps(sdfg: SDFG) -> OrderedSet:
                 if isinstance(node, nodes.MapEntry) and is_taskloop_map(state, node, scope_children):
                     found.add(node)
     return found
+
+
+def is_device_work(node: nodes.Node) -> bool:
+    """The rule for what a host scope launches rather than runs: its device work.
+
+    GPU maps/library nodes and nested SDFGs that launch count as device work; free host work touching device
+    arrays beside them is wrapped into one size-1 kernel per connected run. A nested SDFG whose device-wide
+    calls sit under its own loops is per-element host work, while one issuing a call at its level stays a
+    host level and must not be wrapped into one thread.
+    """
+    if isinstance(node, (nodes.MapEntry, nodes.MapExit, nodes.LibraryNode)):
+        return has_GPU_schedule(node)
+    if not isinstance(node, nodes.NestedSDFG):
+        return False
+    issued = ((n, body) for body in node.sdfg.states() for n in body.scope_children()[None])
+    return any(is_device_wide_libnode(n, body) for n, body in issued) or sdfg_only_launches(node.sdfg)

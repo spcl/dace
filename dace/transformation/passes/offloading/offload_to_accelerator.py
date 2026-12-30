@@ -2,8 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Decide accelerator placement, propagate wanted CPU/GPU locations, then insert copies where they change."""
 
-from collections import deque
-from collections.abc import Iterator, MutableSet
+from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from copy import deepcopy
 from typing import Any
@@ -34,21 +33,15 @@ from dace.sdfg.state import (
     is_read,
     is_written,
 )
-from dace.symbolic_facts import is_small_extent
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.dataflow import MapCollapse, MapFission, TrivialMapElimination
-from dace.transformation.helpers import (
-    isolate_nested_sdfg,
-    nest_sdfg_subgraph,
-    nest_state_subgraph,
-)
+from dace.transformation.dataflow import TrivialMapElimination
+from dace.transformation.helpers import isolate_nested_sdfg, nest_sdfg_subgraph
 from dace.transformation.interstate.map_loop_interchange import isolate_map
-from dace.transformation.interstate.sdfg_nesting import InlineSDFG
 from dace.transformation.passes import FuseMaps
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.analysis.analysis import has_wcr_in_edge, writes_whole_array
 from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
-from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards, move_guards_into_maps
+from dace.transformation.passes.canonicalize.guards import hoist_map_invariant_guards
 from dace.transformation.passes.canonicalize.require_structured_control_flow import require_structured_control_flow
 from dace.transformation.passes.constant_tables import ConstantTables
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import (
@@ -69,20 +62,26 @@ from dace.transformation.passes.offloading.host_maps import (
     holds_fallback_loop,
     host_maps,
     maps_pinned_by_host_loops,
+    maps_within,
 )
 from dace.transformation.passes.offloading.offloading_helpers import (
     callback_symbol_names,
     enclosing_kernel,
     get_data_used_by_access_nodes,
-    get_new_map_identifiers,
     get_schedule,
     has_GPU_schedule,
+    host_connector_data,
     is_array,
     is_callback_tasklet,
     is_length1_array,
     is_scalar,
     is_stream,
     is_view,
+)
+from dace.transformation.passes.offloading.paths import (
+    in_sequential_specialization_arm,
+    runs_in_every_version,
+    runs_on_every_path,
 )
 from dace.transformation.passes.offloading.placement import (
     Placement,
@@ -93,82 +92,24 @@ from dace.transformation.passes.offloading.placement import (
     rename_in_state,
     twin_name,
 )
+from dace.transformation.passes.offloading.size1_wrappers import (
+    convex_pieces,
+    insert_access_between_adjacent_maps,
+    reads_host_pins_into_scalars,
+    remove_all_outer_access_nodes_from_group,
+    stage_host_pin_reads,
+    subgraphs_after_removing_partition_nodes,
+    wrap_region_in_size1_map,
+)
+from dace.transformation.passes.offloading.split_kernels import fission_kernels_over_maps
 from dace.transformation.passes.offloading.taskloop import (
     encloses_device_wide_libnode,
-    is_device_wide_libnode,
+    is_device_work,
     is_fixed_size_host_call,
-    sdfg_only_launches,
     taskloop_maps,
 )
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.transformation import explicit_cf_compatible
-
-
-def maps_within(sdfg: SDFG, outer: AbstractSet[nodes.MapEntry]) -> OrderedSet[nodes.MapEntry]:
-    """The maps ``outer`` and every map in their scopes, nested SDFGs included."""
-    found: OrderedSet[nodes.MapEntry] = OrderedSet()
-    for state in (state for nested in sdfg.all_sdfgs_recursive() for state in nested.states()):
-        for entry in [node for node in state.nodes() if node in outer]:
-            for node in state.scope_subgraph(entry, include_exit=False).nodes():
-                if isinstance(node, nodes.MapEntry):
-                    found.add(node)
-                elif isinstance(node, nodes.NestedSDFG):
-                    found |= OrderedSet(n for n, _ in node.sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
-    return found
-
-
-def in_sequential_specialization_arm(block) -> bool:
-    """Whether ``block`` is inside the sequential arm of a guarded specialization.
-
-    A fallback LoopRegion pinned by ``pinned_by`` is host code owning its own copies; only a top-level
-    loop marker counts, not any loop under a conditional.
-    """
-    current = block
-    while current is not None:
-        # A branch owns the arm when its top level holds the pinned fallback loop; copy states sit beside it.
-        if (
-            isinstance(current, ControlFlowRegion)
-            and isinstance(current.parent_graph, ConditionalBlock)
-            and holds_fallback_loop(current)
-        ):
-            return True
-        current = current.parent_graph
-    return False
-
-
-def runs_on_every_path(block) -> bool:
-    """Whether ``block`` runs on every path through its SDFG: no conditional around it, only loops that provably
-    iterate, and no conditional edge, break, continue or return on the way."""
-    region = block.parent_graph
-    while True:
-        if not isinstance(region, SDFG) and (
-            not isinstance(region, LoopRegion) or not loop_analysis.loop_provably_at_least_one_iteration(region)
-        ):
-            return False
-        if any(not edge.data.is_unconditional() for edge in region.edges()):
-            return False
-        if any(isinstance(b, (BreakBlock, ContinueBlock, ReturnBlock)) for b in region.all_control_flow_blocks()):
-            return False
-        if isinstance(region, SDFG):
-            return True
-        region = region.parent_graph
-
-
-def runs_in_every_version(block) -> bool:
-    """:func:`runs_on_every_path`, or at the top level of the parallel arm of a guarded specialization that does: its
-    other arm runs the same loop in order, so no guard of the program decides whether ``block`` runs."""
-    arm = block.parent_graph
-    conditional = arm.parent_graph if arm is not None else None
-    if not isinstance(conditional, ConditionalBlock):
-        return runs_on_every_path(block)
-    others = [branch for _, branch in conditional.branches if branch is not arm]
-    return (
-        len(others) == 1
-        and holds_fallback_loop(others[0])
-        and not holds_fallback_loop(arm)
-        and all(edge.data.is_unconditional() for edge in arm.edges())
-        and runs_on_every_path(conditional)
-    )
 
 
 def few_trips(loop: LoopRegion, facts: symbolic.Facts) -> bool:
@@ -240,7 +181,7 @@ class OffloadToAccelerator(ppl.Pass):
             self.cache_scopes(sdfg)
         if self.hoist_kernel_guards(sdfg):
             self.cache_scopes(sdfg)
-        if self.fission_kernels_over_maps(sdfg):
+        if fission_kernels_over_maps(self.kernel_maps(sdfg)):
             self.cache_scopes(sdfg)
         self.assign_schedules(sdfg)
         if self.lift_serial_loops_beside_kernels(sdfg):
@@ -623,7 +564,7 @@ class OffloadToAccelerator(ppl.Pass):
             if isinstance(region, LoopRegion):
                 if region not in self._host_only_loops:
                     self._host_only_loops[region] = not any(
-                        self.is_device_work(node) for body in region.states() for node in body.nodes()
+                        is_device_work(node) for body in region.states() for node in body.nodes()
                     )
                 return self._host_only_loops[region]
             region = region.parent_graph
@@ -962,8 +903,8 @@ class OffloadToAccelerator(ppl.Pass):
                 tasklets = self.fill_device_twin(sdfg, state, tasklets, name, twin_states)
             regions.setdefault(state, OrderedSet()).update(tasklets)
         for state, region in regions.items():
-            for piece in self.convex_pieces(state, region):
-                self._wrap_region_in_size1_map(state, piece)
+            for piece in convex_pieces(state, region):
+                wrap_region_in_size1_map(state, piece)
         if regions:
             self.cache_scopes(sdfg)
 
@@ -1303,7 +1244,7 @@ class OffloadToAccelerator(ppl.Pass):
                 continue
             state = nest_sdfg_subgraph(sdfg, SubgraphView(loop.parent_graph, [loop]))
             body = OrderedSet(node for node in state.nodes() if isinstance(node, nodes.NestedSDFG))
-            self._wrap_region_in_size1_map(state, body)
+            wrap_region_in_size1_map(state, body)
             lifted = True
         return lifted
 
@@ -1333,7 +1274,7 @@ class OffloadToAccelerator(ppl.Pass):
         while not isinstance(outer, (LoopRegion, SDFG)):
             outer = outer.parent_graph
         if not isinstance(outer, LoopRegion) or not any(
-            self.is_device_work(node) for node, parent in outer.all_nodes_recursive()
+            is_device_work(node) for node, parent in outer.all_nodes_recursive()
         ):
             return False
         # Cost rule: one thread for a short nest or direct array-slice sweep (copies move the whole array);
@@ -1386,280 +1327,6 @@ class OffloadToAccelerator(ppl.Pass):
                     break
             else:
                 return changed
-
-    def fission_kernels_over_maps(self, sdfg: SDFG) -> bool:
-        """Split a kernel whose body has a map beside other work into one kernel per part, each collapsed with its map.
-
-        Separates per-thread sequential maps (and per-level guards/counts) so each map becomes a kernel over its
-        own axes; the non-offloaded CPU form stays one parallel region. Returns whether any kernel was split.
-        """
-        changed = False
-        for state, entry in self.kernel_maps(sdfg):
-            children = state.scope_children()[entry]
-            inner = [node for node in children if isinstance(node, nodes.MapEntry)]
-            body = self.nested_body_with_maps(children)
-            if body is not None:
-                # A nested whole body splits per ordered block; fission widens values handed to later blocks.
-                if not MapFission.can_be_applied_to(state.sdfg, map_entry=entry, nested_sdfg=body, expr_index=1):
-                    continue
-            else:
-                # A map beside other work splits too; access nodes between parts mark kernel boundaries
-                # widened by fission along the kernel's axes.
-                parts = [node for node in children if not isinstance(node, (nodes.MapExit, nodes.AccessNode))]
-                if not inner or len(parts) < 2:
-                    continue
-                # Handing data between parts pays a launch each, so require two wide maps walked sequentially, or one
-                # that fills an array a later part reads: that array is in memory either way, and the split only moves
-                # its axis onto the threads. A wide reduction feeding scalar work stays one block per row.
-                linked = any(isinstance(node, nodes.AccessNode) for node in children) or any(
-                    edge.data.wcr is not None for edge in state.in_edges(state.exit_node(entry))
-                )
-                lone = linked and self.wide_maps(state, entry, inner) < 2
-                producers = self.array_producers(state, entry, inner) if lone else []
-                if lone and not producers:
-                    continue
-                # A nested part walking a wide map cannot collapse and stays one kernel; later tiling may
-                # parallelize its rows.
-                nested_maps = [
-                    node
-                    for child in children
-                    if isinstance(child, nodes.NestedSDFG)
-                    for node, parent in child.sdfg.all_nodes_recursive()
-                    if isinstance(node, nodes.MapEntry)
-                ]
-                if linked and self.wide_maps(state, entry, nested_maps) > 0:
-                    continue
-                # A transient between parts also named inside a part's inner map cannot split: MapFission widens
-                # that inner memlet once per scope, so the parts stay one kernel.
-                between = OrderedSet(
-                    node.data
-                    for node in children
-                    if isinstance(node, nodes.AccessNode)
-                    and any(edge.dst is not state.exit_node(entry) for edge in state.out_edges(node))
-                )
-                if any(
-                    isinstance(node, nodes.AccessNode) and node.data in between
-                    for map_entry in inner
-                    for node in state.scope_subgraph(map_entry, include_entry=False, include_exit=False).nodes()
-                ):
-                    continue
-                # A transient sized by kernel parameters has no widened form over the kernel axes; parts stay
-                # one kernel.
-                params = OrderedSet(entry.map.params)
-                if any(
-                    isinstance(node, nodes.AccessNode)
-                    and params & OrderedSet(str(free) for free in state.sdfg.arrays[node.data].free_symbols)
-                    for node in children
-                ):
-                    continue
-                # An empty ordering tasklet is not a part (fission would launch it); restore it if fission declines.
-                bypassed = self.bypass_ordering_tasklets(state, children)
-                if not MapFission.can_be_applied_to(state.sdfg, map_entry=entry):
-                    self.restore_ordering_tasklets(state, bypassed)
-                    continue
-                readers = self.readers_to_nest(state, entry, producers) if producers else []
-                if readers and not self.shares_outside(state, entry, readers):
-                    nest_state_subgraph(state.sdfg, state, SubgraphView(state, readers))
-            parent = state.entry_node(entry)
-            siblings = OrderedSet(state.scope_children()[parent])
-            if body is not None:
-                MapFission.apply_to(state.sdfg, map_entry=entry, nested_sdfg=body, expr_index=1, annotate=False)
-            else:
-                MapFission.apply_to(state.sdfg, map_entry=entry, annotate=False)
-            # MapFission propagated this state, the only one it changed: inlining below composes those memlets
-            changed = True
-            # A part holding one map and nothing else becomes one kernel over both; nested body parts sit inside it.
-            places = [(state, parent)] if body is None else [(part_state, None) for part_state in body.sdfg.states()]
-            for part_state, scope in places:
-                for part in list(part_state.scope_children()[scope]):
-                    if not isinstance(part, nodes.MapEntry) or part in siblings:
-                        continue
-                    self.inline_part_body(part_state, part)
-                    held = [node for node in part_state.scope_children()[part] if isinstance(node, nodes.MapEntry)]
-                    if len(held) == 1 and MapCollapse.can_be_applied_to(
-                        part_state.sdfg, outer_map_entry=part, inner_map_entry=held[0]
-                    ):
-                        MapCollapse.apply_to(part_state.sdfg, outer_map_entry=part, inner_map_entry=held[0])
-        return changed
-
-    @staticmethod
-    def nested_body_with_maps(children: list[nodes.Node]) -> nodes.NestedSDFG | None:
-        """The nested SDFG that is a kernel's whole body when >=2 top-level blocks hold maps and no transient
-        links them (fission would widen a kernel-local buffer to a global one)."""
-        inside = [node for node in children if not isinstance(node, nodes.MapExit)]
-        if len(inside) != 1 or not isinstance(inside[0], nodes.NestedSDFG):
-            return None
-        body = inside[0]
-        holding = [
-            block
-            for block in body.sdfg.nodes()
-            if any(isinstance(node, nodes.MapEntry) for node, parent in block.all_nodes_recursive())
-        ]
-        # One state with a map beside other work splits only when no part reads what a map part writes.
-        if len(holding) == 1 and len(body.sdfg.nodes()) == 1 and isinstance(holding[0], SDFGState):
-            state = holding[0]
-            top = state.scope_children()[None]
-            parts = [node for node in top if not isinstance(node, (nodes.AccessNode, nodes.MapExit))]
-            outputs = [edge.dst for node in top if isinstance(node, nodes.MapExit) for edge in state.out_edges(node)]
-            if len(parts) < 2 or any(state.out_degree(node) > 0 for node in outputs):
-                return None
-            return body
-        if len(holding) < 2:
-            return None
-        seen: set[str] = set()
-        for block in body.sdfg.nodes():
-            names = {
-                node.data
-                for node, parent in block.all_nodes_recursive()
-                if isinstance(node, nodes.AccessNode)
-                and parent.sdfg is body.sdfg
-                and body.sdfg.arrays[node.data].transient
-            }
-            if names & seen:
-                return None
-            seen |= names
-        return body
-
-    @staticmethod
-    def wide_maps(state: SDFGState, entry: nodes.MapEntry, inner: list[nodes.MapEntry]) -> int:
-        """How many of the maps ``inner`` in the kernel ``entry`` span more than a small extent. A map whose range
-        reads data (a CSR row ``A_row[i]:A_row[i + 1]``) is irregular work a thread block shares, not a wide map."""
-        facts = SymbolResolver().facts_at(state, entry)
-        return sum(
-            not any(not conn.startswith("IN_") for conn in node.in_connectors)
-            and not all(is_small_extent(symbolic.pystr_to_symbolic(size), facts) for size in node.map.range.size())
-            for node in inner
-        )
-
-    def array_producers(
-        self, state: SDFGState, entry: nodes.MapEntry, inner: list[nodes.MapEntry]
-    ) -> list[nodes.MapEntry]:
-        """The wide maps of ``inner`` that write, without reducing, an array the rest of the kernel reads; none if a
-        part walks such an array in a loop. Fission widens the array with the kernel axes leading, so one thread would
-        walk it with their extent as its stride."""
-        found: list[nodes.MapEntry] = []
-        for part in inner:
-            if not self.wide_maps(state, entry, [part]):
-                continue
-            for edge in state.out_edges(state.exit_node(part)):
-                filled = edge.dst
-                if edge.data.wcr is not None or not isinstance(filled, nodes.AccessNode):
-                    continue
-                if not isinstance(state.sdfg.arrays[filled.data], data.Array):
-                    continue
-                readers = [read.dst for read in state.out_edges(filled) if read.dst is not state.exit_node(entry)]
-                if any(
-                    isinstance(region, LoopRegion)
-                    for reader in readers
-                    if isinstance(reader, nodes.NestedSDFG)
-                    for region in reader.sdfg.all_control_flow_regions(recursive=True)
-                ):
-                    return []
-                if readers:
-                    found.append(part)
-        return list(dict.fromkeys(found))
-
-    @staticmethod
-    def readers_to_nest(state: SDFGState, entry: nodes.MapEntry, producers: list[nodes.MapEntry]) -> list[nodes.Node]:
-        """What kernel ``entry`` does beside ``producers`` and what feeds them, to nest so that fission keeps it one
-        part; nothing if it is one part already."""
-        before = set()
-        for part in producers:
-            before |= set(state.scope_subgraph(part).nodes())
-        pending = list(producers)
-        while pending:
-            for edge in state.in_edges(pending.pop()):
-                if edge.src is not entry and edge.src not in before:
-                    before.add(edge.src)
-                    pending.append(edge.src)
-        exit_ = state.exit_node(entry)
-        # What the producers fill and what leaves the kernel stays between the parts, outside the nest
-        rest = [
-            node
-            for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
-            if node not in before
-            and not (
-                isinstance(node, nodes.AccessNode)
-                and (
-                    any(edge.src in before for edge in state.in_edges(node))
-                    or all(edge.dst is exit_ for edge in state.out_edges(node))
-                )
-            )
-        ]
-        return rest if sum(not isinstance(node, nodes.AccessNode) for node in rest) > 1 else []
-
-    @staticmethod
-    def shares_outside(state: SDFGState, entry: nodes.MapEntry, readers: list[nodes.Node]) -> bool:
-        """Whether fission would widen an array for the parts of the kernel ``entry`` that something outside of the
-        kernel accesses too, once ``readers`` are nested. Fission keeps an array between the parts as it is while every
-        access names its own iteration's part, but a nested SDFG takes the whole array. An array whose access nodes in
-        the kernel all move into the nest is not between the parts: it leaves through the kernel's exit unwidened."""
-        inside = set(state.scope_subgraph(entry).nodes())
-        ends = OrderedSet(end for node in readers for edge in state.all_edges(node) for end in (edge.src, edge.dst))
-        taken = {node.data for node in ends if isinstance(node, nodes.AccessNode)}
-        between = {node.data for node in inside - set(readers) if isinstance(node, nodes.AccessNode)}
-        return any(
-            node.data in taken & between and node not in inside
-            for other in state.sdfg.states()
-            for node in other.data_nodes()
-        )
-
-    @staticmethod
-    def bypass_ordering_tasklets(
-        state: SDFGState, children: list[nodes.Node]
-    ) -> list[tuple[nodes.Tasklet, list[MultiConnectorEdge[Memlet]], list[MultiConnectorEdge[Memlet]]]]:
-        """Replace empty ordering tasklets among ``children`` by predecessor-to-successor ordering edges; return
-        per replaced tasklet its old edges and the edges added in its place."""
-        relays = [
-            node
-            for node in children
-            if isinstance(node, nodes.Tasklet)
-            and not node.in_connectors
-            and not node.out_connectors
-            and not node.code.as_string.strip()
-            and state.in_degree(node) > 0
-            and state.out_degree(node) > 0
-        ]
-        bypassed = []
-        for relay in relays:
-            removed = list(state.all_edges(relay))
-            added = [
-                state.add_nedge(before, after, Memlet())
-                for before in OrderedSet(edge.src for edge in state.in_edges(relay))
-                for after in OrderedSet(edge.dst for edge in state.out_edges(relay))
-                if not any(edge.data.is_empty() for edge in state.edges_between(before, after))
-            ]
-            state.remove_node(relay)
-            bypassed.append((relay, removed, added))
-        return bypassed
-
-    @staticmethod
-    def restore_ordering_tasklets(
-        state: SDFGState,
-        bypassed: list[tuple[nodes.Tasklet, list[MultiConnectorEdge[Memlet]], list[MultiConnectorEdge[Memlet]]]],
-    ) -> None:
-        """Undo :meth:`bypass_ordering_tasklets`: drop the added ordering edges, put each tasklet and its edges back."""
-        for relay, removed, added in reversed(bypassed):
-            for edge in added:
-                state.remove_edge(edge)
-            state.add_node(relay)
-            for edge in removed:
-                state.add_edge(edge.src, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
-
-    @staticmethod
-    def inline_part_body(state: SDFGState, part: nodes.MapEntry) -> None:
-        """Push the guards of the nested SDFG a fissioned kernel part holds into its maps and inline it, so the map
-        it holds sits right under the part."""
-        held = [node for node in state.scope_children()[part] if isinstance(node, nodes.NestedSDFG)]
-        if len(held) != 1:
-            return
-        while True:
-            moved = move_guards_into_maps(held[0].sdfg)
-            inlined = held[0].sdfg.apply_transformations_repeated([InlineSDFG], validate=False)
-            if not moved and not inlined:
-                break
-        if InlineSDFG.can_be_applied_to(state.sdfg, nested_sdfg=held[0]):
-            InlineSDFG.apply_to(state.sdfg, nested_sdfg=held[0])
 
     def assign_schedules(self, sdfg: SDFG, host_level: bool = True) -> None:
         """``GPU_Device`` at a host level, ``Sequential`` below one; a taskloop keeps its body host-level.
@@ -1748,7 +1415,7 @@ class OffloadToAccelerator(ppl.Pass):
                 pinned = node in self._host_pinned
                 if not (pinned or isinstance(node, nodes.LibraryNode)) or has_GPU_schedule(node):
                     continue
-                if not any(self.is_device_work(other) or other in launchers for other in top if other is not node):
+                if not any(is_device_work(other) or other in launchers for other in top if other is not node):
                     continue
                 if pinned:
                     isolated = isolate_map(state, node)
@@ -2206,168 +1873,6 @@ class OffloadToAccelerator(ppl.Pass):
     # STEP 3: Intermediate Representation
     # OPTIMIZATION: a size-1 map is cheaper than the copies around host work beside a kernel
 
-    def _wrap_region_in_size1_map(
-        self, state: SDFGState, region_nodes: AbstractSet[nodes.Node]
-    ) -> tuple[nodes.MapEntry, nodes.MapExit] | None:
-        if not region_nodes:
-            return None
-        map_label, map_param = get_new_map_identifiers(state, "size1_wrap_region", "__wrap_i")
-        map_entry, map_exit = state.add_map(
-            name=map_label, ndrange={map_param: "0:1"}, schedule=dtypes.ScheduleType.GPU_Device
-        )
-
-        def route(edges: list[MultiConnectorEdge], scope: nodes.EntryNode | nodes.ExitNode, prefix: str) -> None:
-            index = 0
-            for edge in edges:
-                state.remove_edge(edge)
-                outer, inner = deepcopy(edge.data), deepcopy(edge.data)
-                # An empty memlet ORDERS; it carries no data and so may not carry a connector.
-                if edge.data.is_empty():
-                    state.add_nedge(edge.src, scope, outer)
-                    state.add_nedge(scope, edge.dst, inner)
-                    continue
-                into, out_of = f"IN_{prefix}_{index}", f"OUT_{prefix}_{index}"
-                scope.add_in_connector(into)
-                scope.add_out_connector(out_of)
-                index += 1
-                state.add_edge(edge.src, edge.src_conn, scope, into, outer)
-                state.add_edge(scope, out_of, edge.dst, edge.dst_conn, inner)
-
-        route([e for n in region_nodes for e in state.in_edges(n) if e.src not in region_nodes], map_entry, "REGION_IN")
-        # A root or a leaf of the region has no edge to route; ordered after the entry and before the exit, it is in scope
-        for node in region_nodes:
-            if state.in_degree(node) == 0:
-                state.add_nedge(map_entry, node, Memlet())
-        route(
-            [e for n in region_nodes for e in state.out_edges(n) if e.dst not in region_nodes], map_exit, "REGION_OUT"
-        )
-        for node in region_nodes:
-            if state.out_degree(node) == 0:
-                state.add_nedge(node, map_exit, Memlet())
-
-        return map_entry, map_exit
-
-    def _subgraphs_after_removing_partition_nodes(
-        self, state: SDFGState, partition_nodes: AbstractSet[nodes.Node], scope_entry=None, scope_children=None
-    ) -> list[OrderedSet[nodes.Node]]:
-        """Connected components of nodes in one state-graph scope after removing ``partition_nodes``.
-
-        ``scope_entry`` is the partitioned map or None for top level; connectivity is undirected without leaving
-        the scope (edges out land on boundary entry/exit nodes, not members).
-        """
-        visited: OrderedSet[nodes.Node] = OrderedSet()
-        components: list[OrderedSet[nodes.Node]] = []
-        if scope_children is None:
-            scope_children = state.scope_children()
-        members = scope_children[scope_entry]
-        scope_nodes = OrderedSet(members)
-        remaining_nodes = [n for n in members if n not in partition_nodes]
-
-        for start in remaining_nodes:
-            if start in visited:
-                continue
-
-            comp: OrderedSet[nodes.Node] = OrderedSet()
-            queue = deque([start])
-            visited.add(start)
-
-            while queue:
-                u = queue.popleft()
-                comp.add(u)
-
-                neighbors = OrderedSet(e.dst for e in state.out_edges(u)) | OrderedSet(e.src for e in state.in_edges(u))
-                for v in neighbors:
-                    if v in partition_nodes or v in visited or v not in scope_nodes:
-                        continue
-                    visited.add(v)
-                    queue.append(v)
-
-            components.append(comp)
-
-        return components
-
-    def convex_pieces(self, state: SDFGState, partition: OrderedSet[nodes.Node]) -> list[OrderedSet[nodes.Node]]:
-        """``partition`` split so no dataflow path leaves a piece and re-enters it.
-
-        Re-entry count along paths yields pieces; otherwise one wrapper around two tasklets joined by a shared
-        read would feed a kernel between them and wait on it.
-        """
-        if not partition or not reenters(state, partition):
-            return [partition] if partition else []
-        reentries: dict[nodes.Node, int] = {}
-        for node in sdutil.dfs_topological_sort(state):
-            inside = node in partition
-            counts = [
-                reentries[e.src] + (1 if inside and e.src not in partition else 0)
-                for e in state.in_edges(node)
-                if e.src in reentries
-            ]
-            if inside or counts:
-                reentries[node] = max(counts, default=0)
-        pieces: dict[int, OrderedSet[nodes.Node]] = {}
-        for node in partition:
-            pieces.setdefault(reentries[node], OrderedSet()).add(node)
-        result: list[OrderedSet[nodes.Node]] = []
-        for key in sorted(pieces):
-            piece = pieces[key]
-            self._remove_all_outer_access_nodes_from_group(state, piece)
-            # Dropping an access node a later piece reads can cut a path through it: split what is left again.
-            result += self.convex_pieces(state, piece)
-        return result
-
-    def _remove_all_outer_access_nodes_from_group(self, state: SDFGState, group: MutableSet[nodes.Node]):
-        def outer(group: MutableSet[nodes.Node]) -> OrderedSet[nodes.Node]:
-            # An access node written by outside code stays outside even if ordering-tied to the group:
-            # wrapping would let the entry take data straight from that code node.
-            written_outside = OrderedSet(
-                node
-                for node in group
-                if isinstance(node, nodes.AccessNode)
-                and any(
-                    e.src not in group and not isinstance(e.src, nodes.AccessNode) and not e.data.is_empty()
-                    for e in state.in_edges(node)
-                )
-            )
-            # Likewise an access node read by outside code: the exit would end its path there, not at data.
-            read_outside = OrderedSet(
-                node
-                for node in group
-                if isinstance(node, nodes.AccessNode)
-                and any(
-                    e.dst not in group and not isinstance(e.dst, nodes.AccessNode) and not e.data.is_empty()
-                    for e in state.out_edges(node)
-                )
-            )
-            outer_nodes = OrderedSet(n for n in group if all(e.src not in group for e in state.in_edges(n)))
-            outer_nodes |= OrderedSet(n for n in group if all(e.dst not in group for e in state.out_edges(n)))
-            return (
-                OrderedSet(node for node in outer_nodes if isinstance(node, nodes.AccessNode))
-                | written_outside
-                | read_outside
-            )
-
-        nodes_to_remove = outer(group)
-        while nodes_to_remove:
-            group -= nodes_to_remove
-            nodes_to_remove = outer(group)
-
-    def _insert_access_between_adjacent_maps(self, state: SDFGState, map_exit: nodes.MapExit) -> None:
-        # avoid illegal direct map-to-map connections by routing through an access node.
-        for edge in list(state.out_edges(map_exit)):
-            if not isinstance(edge.dst, nodes.MapEntry):
-                continue
-            if edge.data is None or edge.data.is_empty() or edge.data.data is None:
-                continue
-
-            src, src_conn, dst, dst_conn = edge.src, edge.src_conn, edge.dst, edge.dst_conn
-            access = state.add_access(edge.data.data)
-            out_memlet = deepcopy(edge.data)
-            in_memlet = deepcopy(edge.data)
-
-            state.remove_edge(edge)
-            state.add_edge(src, src_conn, access, None, out_memlet)
-            state.add_edge(access, None, dst, dst_conn, in_memlet)
-
     def host_level_scopes(self, state: SDFGState, scope_children: dict) -> list:
         """Every scope of ``state`` running as host code: the top level and the body of each taskloop and
         host map (not below a kernel)."""
@@ -2386,35 +1891,6 @@ class OffloadToAccelerator(ppl.Pass):
         for scope_entry in scopes:
             new_maps |= self.wrap_free_computation(sdfg, state, scope_entry)
         return new_maps
-
-    def is_device_work(self, node: nodes.Node) -> bool:
-        """The rule for what a host scope launches rather than runs: its device work.
-
-        GPU maps/library nodes and nested SDFGs that launch count as device work; free host work touching device
-        arrays beside them is wrapped into one size-1 kernel per connected run. A nested SDFG whose device-wide
-        calls sit under its own loops is per-element host work, while one issuing a call at its level stays a
-        host level and must not be wrapped into one thread.
-        """
-        if isinstance(node, (nodes.MapEntry, nodes.MapExit, nodes.LibraryNode)):
-            return has_GPU_schedule(node)
-        if not isinstance(node, nodes.NestedSDFG):
-            return False
-        issued = ((n, body) for body in node.sdfg.states() for n in body.scope_children()[None])
-        return any(is_device_wide_libnode(n, body) for n, body in issued) or sdfg_only_launches(node.sdfg)
-
-    @staticmethod
-    def reads_host_pins_into_scalars(sdfg: SDFG, state: SDFGState, node: nodes.Node, pinned: AbstractSet[str]) -> bool:
-        """Whether ``node`` reads host-pinned data (:func:`host_connector_data`) and writes only scalars."""
-        if not isinstance(node, nodes.Tasklet):
-            return False
-        reads = [edge.data.data for edge in state.in_edges(node) if not edge.data.is_empty()]
-        writes = [edge.data.data for edge in state.out_edges(node) if not edge.data.is_empty()]
-        return (
-            any(name in pinned for name in reads)
-            and all(name in pinned or is_scalar(name, sdfg) for name in reads)
-            and bool(writes)
-            and all(is_scalar(name, sdfg) for name in writes)
-        )
 
     def split_off_host_scalar_tasklets(self, sdfg: SDFG) -> bool:
         """Move the tasklets that only compute host scalars, such as the flags a kernel branches on, into a host
@@ -2565,52 +2041,19 @@ class OffloadToAccelerator(ppl.Pass):
             for state, edge in readers
         )
 
-    def stage_host_pin_reads(self, sdfg: SDFG, state: SDFGState, scope_entry=None) -> None:
-        """Route every single-element read of host-pinned data by host work to be wrapped through a scalar.
-
-        A host tasklet reading a host-pinned result while writing an array would be wrapped into a kernel that
-        dereferences the host pointer; a preceding scalar tasklet is kept out of the kernel and passed by value.
-        Only direct reads at this scope's level count; a read through a scope entry is device code.
-        """
-        pinned = host_connector_data(state)
-        if not pinned:
-            return
-        for node in list(state.scope_children()[scope_entry]):
-            if not isinstance(node, nodes.Tasklet) or self.reads_host_pins_into_scalars(sdfg, state, node, pinned):
-                continue
-            for edge in list(state.in_edges(node)):
-                name = edge.data.data
-                if (
-                    name not in pinned
-                    or not isinstance(edge.src, nodes.AccessNode)
-                    or edge.data.is_empty()
-                    or edge.data.dynamic
-                    or edge.data.subset.num_elements() != 1
-                ):
-                    continue
-                scalar = sdfg.add_scalar(
-                    f"{name}_host_elem", sdfg.arrays[name].dtype, transient=True, find_new_name=True
-                )[0]
-                load = state.add_tasklet(f"load_{scalar}", {"__inp"}, {"__out"}, "__out = __inp")
-                staged = state.add_access(scalar)
-                state.remove_edge(edge)
-                state.add_edge(edge.src, edge.src_conn, load, "__inp", deepcopy(edge.data))
-                state.add_edge(load, "__out", staged, None, Memlet(data=scalar, subset="0"))
-                state.add_edge(staged, None, node, edge.dst_conn, Memlet(data=scalar, subset="0"))
-
     def wrap_free_computation(self, sdfg: SDFG, state: SDFGState, scope_entry=None):
-        """Lift the host work of one hybrid host scope into kernels (:meth:`is_device_work`).
+        """Lift the host work of one hybrid host scope into kernels (:func:`is_device_work`).
 
         Taskloop/host maps, callbacks and caller-kept host library nodes are boundaries like device work so closing a
         partition does not drag their whole body or run a host expansion in a one-thread kernel.
         """
-        self.stage_host_pin_reads(sdfg, state, scope_entry)
+        stage_host_pin_reads(sdfg, state, scope_entry)
         scope_children = state.scope_children()
         members = scope_children[scope_entry]
         partition_nodes: OrderedSet[nodes.Node] = OrderedSet(
             node
             for node in members
-            if self.is_device_work(node)
+            if is_device_work(node)
             or isinstance(node, nodes.LibraryNode)
             or node in self._callbacks
             or (
@@ -2625,7 +2068,7 @@ class OffloadToAccelerator(ppl.Pass):
             # The scope's own exit is its boundary, and scope_children lists it beside the body.
             partition_nodes.add(required(state.exit_node(scope_entry)))
 
-        partitions = self._subgraphs_after_removing_partition_nodes(state, partition_nodes, scope_entry, scope_children)
+        partitions = subgraphs_after_removing_partition_nodes(state, partition_nodes, scope_entry, scope_children)
         new_maps: OrderedSet[tuple[nodes.MapEntry, nodes.MapExit]] = OrderedSet()
 
         # each partition is wrapped into a map
@@ -2643,50 +2086,21 @@ class OffloadToAccelerator(ppl.Pass):
             # the host pointer, while the scalar reaches kernels by value.
             pinned = host_connector_data(state)
             partition -= OrderedSet(
-                node for node in partition if self.reads_host_pins_into_scalars(sdfg, state, node, pinned)
+                node for node in partition if reads_host_pins_into_scalars(sdfg, state, node, pinned)
             )
 
             # reduce partition to nodes which need to go into wrap
-            self._remove_all_outer_access_nodes_from_group(state, partition)
+            remove_all_outer_access_nodes_from_group(state, partition)
 
             # Wrap every piece before the fix-ups: two pieces of one partition can be adjacent.
-            wrappers = [
-                required(self._wrap_region_in_size1_map(state, piece)) for piece in self.convex_pieces(state, partition)
-            ]
+            wrappers = [required(wrap_region_in_size1_map(state, piece)) for piece in convex_pieces(state, partition)]
             for map_entry, map_exit in wrappers:
                 new_maps.add((map_entry, map_exit))
 
                 # Avoid illegal direct map-to-map connections by routing through an access node.
-                self._insert_access_between_adjacent_maps(state, map_exit)
+                insert_access_between_adjacent_maps(state, map_exit)
 
         return new_maps
-
-
-def host_connector_data(state: SDFGState) -> OrderedSet[str]:
-    """Containers ``state``'s library nodes reach through host-resident connectors, scalars included."""
-    return OrderedSet(
-        edge.data.data
-        for node in state.nodes()
-        if isinstance(node, nodes.LibraryNode) and node.host_connectors
-        for edge in state.all_edges(node)
-        if not edge.data.is_empty() and (edge.src_conn if edge.src is node else edge.dst_conn) in node.host_connectors
-    )
-
-
-def reenters(state: SDFGState, region: AbstractSet[nodes.Node]) -> bool:
-    """Whether a dataflow path leaves ``region`` and comes back into it."""
-    frontier = [e.dst for node in region for e in state.out_edges(node) if e.dst not in region]
-    seen: OrderedSet[nodes.Node] = OrderedSet()
-    while frontier:
-        node = frontier.pop()
-        if node in seen:
-            continue
-        seen.add(node)
-        for edge in state.out_edges(node):
-            if edge.dst in region:
-                return True
-            frontier.append(edge.dst)
-    return False
 
 
 def fold_constant_tables(sdfg: SDFG, host_maps_spec: HostMapSpec = None) -> None:
