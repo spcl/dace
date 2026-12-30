@@ -171,6 +171,30 @@ def test_a_reset_of_a_scalar_counter_is_not_dropped():
     assert cnt[0] == n
 
 
+@dace.program
+def counter_over_a_filled_array(a: dace.int64[N], start: dace.int64[N], cnt: dace.int64[1]):
+    doubled = np.zeros_like(a)
+    n = 0
+    for i in range(N):
+        if a[i] > 0:
+            doubled[i] = a[i] * 2
+        start[i] = n
+        n = n + doubled[i]
+    cnt[0] = n
+
+
+# Reproducer (never remove): the increments loop dropped the state that fills the addend (review of LiftScans)
+def test_a_scalar_counter_over_an_array_the_loop_fills_sums_the_new_values():
+    sdfg = counter_over_a_filled_array.to_sdfg(simplify=False)
+    canonicalize(sdfg, validate=True)
+    a = np.random.default_rng(2).integers(-5, 6, 37)
+    start, cnt = np.zeros(37, np.int64), np.zeros(1, np.int64)
+    sdfg(a=a, start=start, cnt=cnt, N=37)
+    steps = np.where(a > 0, 2 * a, 0)
+    np.testing.assert_array_equal(start, np.cumsum(steps) - steps)
+    assert cnt[0] == steps.sum()
+
+
 if __name__ == "__main__":
     test_loop_to_reduce_lifts_a_guarded_scalar_tasklet_accumulator()
     test_lift_scans_lifts_a_guarded_scalar_counter_accumulator()

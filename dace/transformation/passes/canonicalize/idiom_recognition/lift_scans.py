@@ -3525,14 +3525,13 @@ class LiftScans(ppl.Pass):
                 region = region.parent_graph
             if nested:
                 continue
-            kept = {
-                name for name in self.conditions_read(loop) if name in sdfg.arrays and scalar_like(sdfg.arrays[name])
+            addends = {
+                edge.data.data for edge in state.in_edges(tasklet) if edge is not acc_edge and not edge.data.is_empty()
             }
-            for edge in state.in_edges(tasklet):
-                if edge is acc_edge or edge.data is None or edge.data.is_empty():
-                    continue
-                if edge.data.data in sdfg.arrays and scalar_like(sdfg.arrays[edge.data.data]):
-                    kept.add(edge.data.data)
+            # Phase 1 runs what the tests and the addends read, from every state of the body that produces it
+            kept = self.control_slice(sdfg, loop, {counter}, addends)
+            if kept is None or counter in kept:
+                continue
             staging = tuple(
                 n.data for n in chain if isinstance(n, nodes.AccessNode) and n.data != counter and n.data in sdfg.arrays
             )
@@ -3560,7 +3559,7 @@ class LiftScans(ppl.Pass):
                 True,
                 None,
                 False,
-                frozenset(kept),
+                kept,
                 False,
                 update_tasklet=tasklet,
                 update_state_label=state.label,
@@ -3843,14 +3842,18 @@ class LiftScans(ppl.Pass):
                         read |= {n.id for n in ast.walk(ast.parse(code.as_string)) if isinstance(n, ast.Name)}
         return read
 
-    def control_slice(self, sdfg: SDFG, loop: LoopRegion, moving: set[str]) -> frozenset[str] | None:
-        """Control slice of a body segment."""
+    def control_slice(
+        self, sdfg: SDFG, loop: LoopRegion, moving: set[str], also_read: set[str] | frozenset[str] = frozenset()
+    ) -> frozenset[str] | None:
+        """The containers that the loop writes and its tests, assignments or ``also_read`` read, with what their writers
+        read in turn; ``None`` when phase 1 cannot recompute them."""
         written = written_data(list(loop.nodes()))
         read = self.conditions_read(loop)
         for region in loop.all_control_flow_regions():
             for edge in region.edges():
                 for rhs in edge.data.assignments.values():
                     read |= names_in(rhs)
+        read |= also_read
         needed = read & written
         while True:
             reached: set[str] = set()
