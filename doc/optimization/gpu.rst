@@ -21,13 +21,17 @@ To utilize GPUs, DaCe provides two basic elements:
 
 The :class:`~dace.transformation.passes.offloading.offload_to_accelerator.OffloadToAccelerator` pass takes an
 existing SDFG and turns it into a GPU program. Run it with :func:`~dace.sdfg.sdfg.SDFG.apply_gpu_transformations`.
-Top-level maps and library nodes become kernels; maps inside a kernel are sequential, except thread-block maps. The pass decides placement
-from the whole control flow, not per kernel, and inserts a copy where an array changes between host and device:
-loops, conditionals, ``break``, ``continue`` and ``return`` are supported, and the copies of a branch stay inside it.
-The control flow must be structured: the pass runs ``ControlFlowRaising`` first, and an ``UnstructuredControlFlow``
-region it cannot raise, or a block leaving through several or a conditional interstate edge, raises
-``NotImplementedError``. ``host_maps`` names maps that become loops on the host, so the maps under them become the
-kernels. A map holding a callback or a library call that only the host can issue always becomes a loop.
+Top-level maps and library nodes become kernels. Maps inside a kernel are sequential, except thread-block maps.
+The pass follows the whole control flow and copies an array where it changes between host and device. The copies of a
+branch stay inside it. The pass raises ``NotImplementedError`` for control flow that ``ControlFlowRaising`` cannot
+raise to loops and conditionals.
+
+Two options keep work on the host. ``host_maps`` takes the GUIDs of maps, and ``host_data`` takes the names of data. The
+maps inside a map of ``host_maps`` become kernels, unless you name them too. Some maps only launch kernels, so they
+always become loops on the host:
+
+    * a map with fewer than 128 iterations around a larger map (``LaunchingMapsToLoops.small_map_size``);
+    * a map around a callback, or around a library call that only the host can issue.
 
 **Threads**: Each Map scope that has a ``GPU_Device`` schedule will create a GPU kernel call. The number of blocks,
 and threads in each block, are determined by the Map's parameters. The number of elements in a ``GPU_Device`` map will
