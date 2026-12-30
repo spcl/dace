@@ -9,7 +9,6 @@ from dace import Memlet, dtypes
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
-from dace.transformation.passes import FoldConstantTables
 
 N = dace.symbol("N")
 
@@ -192,14 +191,6 @@ def test_an_unknown_host_map_is_refused():
         sdfg.apply_gpu_transformations(host_maps=["no_such_map"])
 
 
-# Reproducer (never remove): one literal written to an array of symbolic size crashed the folding (#2553)
-def test_an_array_of_symbolic_size_is_no_constant_table():
-    sdfg = dace.SDFG("symbolic_size")
-    sdfg.add_transient("table", [N], dace.float64)
-    add_host_copy(sdfg.add_state(), "3.0", "table[0]")
-    assert FoldConstantTables().apply_pass(sdfg, {}) is None
-
-
 if __name__ == "__main__":
     test_an_argument_named_as_a_twin_is_left_alone()
     test_a_return_keeps_a_length_one_result()
@@ -212,4 +203,3 @@ if __name__ == "__main__":
     test_a_container_bound_twice_and_used_on_both_sides_is_refused()
     test_a_nested_sdfg_beside_a_kernel_on_the_same_array_is_offloaded()
     test_an_unknown_host_map_is_refused()
-    test_an_array_of_symbolic_size_is_no_constant_table()

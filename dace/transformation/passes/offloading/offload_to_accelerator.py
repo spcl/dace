@@ -10,7 +10,7 @@ from dace.sdfg.memlet_utils import memlet_to_map
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.helpers import isolate_nested_sdfg
-from dace.transformation.passes import FoldConstantTables, FullMapFusion
+from dace.transformation.passes import FullMapFusion
 from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 from dace.transformation.passes.offloading.locations import Locations, Wants
 from dace.transformation.passes.offloading.placement import Placement
@@ -57,7 +57,6 @@ class OffloadToAccelerator(ppl.Pass):
         callbacks = helpers.callback_symbol_names(sdfg)
         for level in helpers.host_levels(sdfg):
             refuse_references(level)
-            FoldConstantTables().apply_pass(level, {})
             isolate_callbacks(level, callbacks)
             accumulating_copies_to_code(level)
         assign_schedules(sdfg)

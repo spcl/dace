@@ -82,15 +82,6 @@ Memlet Consolidation
    :show-inheritance:
 
 
-Constant Table Folding
-----------------------
-
-.. automodule:: dace.transformation.passes.fold_constant_tables
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
-
 Memlet Access Policies (Loop-Carried Address Cursors)
 -----------------------------------------------------
 
