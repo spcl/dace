@@ -5,8 +5,8 @@ import numpy as np
 
 import dace
 
-# Define a symbol to be used in the SDFG
-T = dace.symbol("T")
+# Define a positive iteration-count symbol so symbolic analysis can simplify bounds better
+T = dace.symbol("T", positive=True)
 
 # Create an empty SDFG
 sdfg = dace.SDFG("cflow")

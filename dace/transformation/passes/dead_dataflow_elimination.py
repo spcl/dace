@@ -11,7 +11,6 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg
 from dace.sdfg.state import ControlFlowBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes import analysis as ap
 
 PROTECTED_NAMES = {"__pystate"}  #: A set of names that are not allowed to be erased
@@ -19,7 +18,6 @@ PROTECTED_NAMES = {"__pystate"}  #: A set of names that are not allowed to be er
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DeadDataflowElimination(ppl.ControlFlowRegionPass):
     """
     Removes unused computations from SDFG states.
@@ -99,6 +97,22 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
             for node in sdutil.dfs_topological_sort(state, reverse=True):
                 if self._is_node_dead(node, sdfg, state, dead_nodes, no_longer_used, access_sets[state]):
                     dead_nodes.append(node)
+
+            # Data that a live view writes to stays (the view writes through it). It precedes the view in the
+            # backward traversal, so the view's liveness is only known now (and a view of a view revives the next).
+            revived = True
+            while revived:
+                revived = False
+                for node in dead_nodes:
+                    if isinstance(node, nodes.AccessNode) and any(
+                        isinstance(e.src, nodes.AccessNode)
+                        and isinstance(sdfg.arrays[e.src.data], data.View)
+                        and e.src not in dead_nodes
+                        for e in state.in_edges(node)
+                    ):
+                        dead_nodes.remove(node)
+                        revived = True
+                        break
 
             # Scope exit nodes are only dead if their corresponding entry nodes are
             live_nodes = set()
@@ -242,8 +256,19 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         # * Library nodes being dead depend on configuration (and side-effects)
 
         # Check that all successors are dead
-        if any(succ not in dead_nodes for succ in state.successors(node)):
-            return False
+        live_edges = [e for e in state.out_edges(node) if e.dst not in dead_nodes]
+        if live_edges:
+            # An empty memlet from data to a scope exit does not read the data, but only keeps the node in the scope
+            if not isinstance(node, nodes.AccessNode) or any(
+                not isinstance(e.dst, nodes.ExitNode) or not e.data.is_empty() for e in live_edges
+            ):
+                return False
+            # Other nodes of the same data may read it
+            if any(
+                other is not node and other.root_data == node.root_data and state.out_degree(other) > 0
+                for other in state.data_nodes()
+            ):
+                return False
 
         # Determine on a case-by-case basis
         if isinstance(node, nodes.LibraryNode):
@@ -268,7 +293,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
 
             # If access node is persistent, mark as dead only if self.remove_persistent_memory is set
             if not self.remove_persistent_memory:
-                if desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+                if desc.lifetime.outlives_call:
                     return False
 
             # If data will be used later, cannot remove

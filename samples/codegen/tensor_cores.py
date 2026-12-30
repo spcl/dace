@@ -106,9 +106,10 @@ class TensorCoreCodegen(TargetCodeGenerator):
             )
             declaration_stream.write(f"{ctype} {name};", cfg, state_id, node)
 
-        # Add the ctype to defined_vars so that the codegen can properly pass
-        # fragments to functions as an object reference.
-        self._dispatcher.defined_vars.add(name, DefinedType.Object, ctype)
+        # Add the type to defined_vars so that the codegen can properly pass
+        # fragments to functions as an object reference. Fragments are not a
+        # data type in DaCe, so we refer to the C++ type as an opaque type.
+        self._dispatcher.defined_vars.add(name, DefinedType.Object, dace.dtypes.opaque(ctype))
 
     def deallocate_array(
         self,
@@ -281,7 +282,7 @@ def extend_dace():
 ############################################################################
 # Sample code that uses tensor cores
 
-N = dace.symbol("N")
+N = dace.symbol("N", positive=True)
 
 
 @dace.program

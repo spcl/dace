@@ -12,6 +12,9 @@ from dace import subsets, symbolic
 from dace.codegen.common import sym2cpp
 from dace.properties import DictProperty, ListProperty
 from dace.sdfg.infer_types import infer_connector_types
+from dace.sdfg.state import LoopRegion
+from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.analysis import StatePropagation
 
 
 def test_symbolic_serialization_roundtrip_preserves_metadata():
@@ -612,6 +615,38 @@ def _mul_with_sqrt_coeff():
     return 3 * sympy.sqrt(2) * symbolic.symbol("tsqrt")
 
 
+def _sum_with_symbolic_limits():
+    size, index = symbolic.symbol("size", dace.int64), symbolic.symbol("index")
+    return sympy.Sum(sympy.ceiling(2 ** (size - index - 1)), (index, 0, size - 1))
+
+
+def _nested_sum():
+    size, row, column = (symbolic.symbol(name, dace.int64) for name in ("size", "row", "column"))
+    return 2 * sympy.Sum(sympy.ceiling(size / (row + column)), (row, 1, column), (column, 1, size)) + 1
+
+
+def _product_with_symbolic_limits():
+    size, index = symbolic.symbol("size", dace.int64), symbolic.symbol("index")
+    return sympy.Product(index**2 + 1, (index, 1, size))
+
+
+def _piecewise_geometric_sum():
+    base = symbolic.symbol("base", dace.int64, positive=True)
+    size, index = symbolic.symbol("size", dace.int64, positive=True), symbolic.symbol("index")
+    result = sympy.Sum(base ** (size - index - 1), (index, 0, size - 1)).doit()
+    assert result.has(sympy.Piecewise)
+    return result
+
+
+def _piecewise_with_logical_conditions():
+    first, second, third = (symbolic.symbol(name) for name in ("first", "second", "third"))
+    return sympy.Piecewise(
+        (first, sympy.And(first > 0, second > 0, third > 0)),
+        (second, sympy.Or(first > 1, sympy.And(second > 1, third > 1))),
+        (third, True),
+    )
+
+
 CEILING_AND_SIMILAR = {
     "ceiling_triangular": _ceiling_triangular,
     "floor_triangular": _floor_triangular,
@@ -622,7 +657,34 @@ CEILING_AND_SIMILAR = {
     "mul_with_transcendental_coeff": _mul_with_transcendental_coeff,
     "mul_with_imaginary_unit": _mul_with_imaginary_unit,
     "mul_with_sqrt_coeff": _mul_with_sqrt_coeff,
+    "sum_with_symbolic_limits": _sum_with_symbolic_limits,
+    "nested_sum": _nested_sum,
+    "product_with_symbolic_limits": _product_with_symbolic_limits,
+    "piecewise_geometric_sum": _piecewise_geometric_sum,
+    "piecewise_with_logical_conditions": _piecewise_with_logical_conditions,
 }
+
+
+@pytest.mark.parametrize("cast", ("int", "float", "double"))
+@pytest.mark.parametrize("argument", ("n", "0.5*n", "n + 1"))
+def test_casts_of_symbolic_expressions_are_kept(cast: str, argument: str):
+    """A cast of an expression with symbols is neither replaced by another function nor removed."""
+    expression = symbolic.pystr_to_symbolic(f"{cast}({argument}) + 1")
+    serialized = symbolic.serialize_symbolic(expression)
+    restored = symbolic.deserialize_symbolic(serialized)
+    assert restored == expression
+    assert symbolic.serialize_symbolic(restored) == serialized
+    assert symbolic.symstr(restored, cpp_mode=True) == symbolic.symstr(expression, cpp_mode=True)
+
+
+def test_cast_of_floating_point_symbol_is_kept():
+    """Without the cast, the expression would have another value."""
+    symbol = symbolic.symbol("x", dace.float64)
+    expression = symbolic.pystr_to_symbolic("int(x)", symbol_map={"x": symbol})
+    restored = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(expression))
+    assert restored.func.__name__ == "int"
+    (argument,) = restored.args
+    assert argument.name == "x" and argument.dtype == dace.float64
 
 
 @pytest.mark.parametrize("build", CEILING_AND_SIMILAR.values(), ids=list(CEILING_AND_SIMILAR))
@@ -717,12 +779,69 @@ def test_sdfg_json_roundtrip_is_fixed_point():
     assert json.dumps(j1, sort_keys=True) == json.dumps(j2, sort_keys=True)
 
 
+@pytest.mark.parametrize(
+    "build",
+    [
+        _sum_with_symbolic_limits,
+        _product_with_symbolic_limits,
+        _piecewise_with_logical_conditions,
+    ],
+)
+def test_tuple_arguments_roundtrip_to_equal_expression(build):
+    """The limits of a sum or product and the branches of a piecewise expression must keep their SymPy types."""
+    expr = build()
+    restored = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(expr))
+    assert type(restored) is type(expr)
+    assert restored == expr
+    replacements = dict.fromkeys(expr.free_symbols, 3)
+    assert restored.subs(replacements).doit() == expr.subs(replacements).doit()
+
+
+def test_state_propagation_of_power_loop_json_roundtrip():
+    """
+    The number of executions of a loop whose range is a power of an outer iterator is a sum with no closed form.
+
+    The propagation pass is applied directly, so that the test does not depend on when DaCe chooses to run it.
+    """
+    base = dace.symbol("base", dtype=dace.int64, integer=True, positive=True)
+    size = dace.symbol("size", dtype=dace.int64, integer=True, positive=True)
+
+    @dace.program
+    def power_loop(values: dace.float64[20]):
+        for row in range(size):
+            for column in range(base ** (size - row - 1)):
+                values[row] += column
+
+    def inner_loop_executions(sdfg: dace.SDFG) -> sympy.Basic:
+        (inner_loop,) = [
+            region
+            for region in sdfg.all_control_flow_regions()
+            if isinstance(region, LoopRegion) and isinstance(region.parent_graph, LoopRegion)
+        ]
+        return inner_loop.start_block.executions
+
+    sdfg = power_loop.to_sdfg(simplify=True)
+    Pipeline([StatePropagation()]).apply_pass(sdfg, {})
+    assert inner_loop_executions(sdfg).has(sympy.Sum)
+
+    before = sdfg.to_json()
+    restored_sdfg = dace.SDFG.from_json(before)
+    assert json.dumps(before, sort_keys=True) == json.dumps(restored_sdfg.to_json(), sort_keys=True)
+
+    # Match symbols by name: SDFG serialization gives them the data types that the SDFG declares
+    executions = inner_loop_executions(restored_sdfg)
+    assert executions.has(sympy.Sum)
+    values = {"base": 2, "size": 4}
+    concrete_executions = executions.subs({symbol: values[symbol.name] for symbol in executions.free_symbols})
+    assert concrete_executions.doit() == 2**3 + 2**2 + 2**1 + 2**0
+
+
 def test_operator_derived_int_floor_roundtrip_preserves_integerness():
-    """The ``__int_floor`` class that Python ``//`` parses to must survive
+    """The ``__int_floor`` class older SDFG files store must survive
     ``serialize_symbolic`` -> ``deserialize_symbolic`` with its ``is_integer``
     assumption intact, so downstream simplifications and type inferences that
     rely on the floor being an integer are not silently lost."""
-    expr = symbolic.pystr_to_symbolic("upper_i // 2")
+    expr = symbolic.deserialize_symbolic("__int_floor($upper_i, 2)")
     assert expr.func.__name__ == "__int_floor"
     assert expr.is_integer is True
 
@@ -732,7 +851,7 @@ def test_operator_derived_int_floor_roundtrip_preserves_integerness():
     assert restored.is_integer is True
 
 
-@pytest.mark.parametrize("expr_str", ["a // b", "a & b", "a | b", "a ^ b", "~a", "a << b", "a >> b"])
+@pytest.mark.parametrize("expr_str", ["a & b", "a | b", "a ^ b", "~a", "a << b", "a >> b"])
 def test_operator_derived_function_roundtrip_preserves_class_identity(expr_str):
     """Every ``__``-prefixed operator-derived class must round-trip through
     serialization to the same class (not an opaque ``sympy.Function``),
@@ -747,14 +866,14 @@ def test_operator_derived_function_roundtrip_preserves_class_identity(expr_str):
 
 
 def test_ceiling_of_roundtripped_floor_division_simplifies():
-    """The symbolic expression: ``ceiling(__int_floor(a, b) - c)`` must collapse
-    back to ``__int_floor(a, b) - c`` after a serialize/deserialize round-trip,
-    because the round-tripped ``__int_floor`` still carries ``is_integer=True``
+    """The symbolic expression: ``ceiling(py_floor(a, b) - c)`` must collapse
+    back to ``py_floor(a, b) - c`` after a serialize/deserialize round-trip,
+    because the round-tripped ``py_floor`` still carries ``is_integer=True``
     and sympy's ``ceiling._eval`` returns a known-integer argument unchanged."""
     # ``symbol // 2`` is SymPy's ``floor`` (only ``SymExpr`` defines ``__floordiv__``), which is
     # integer on its own; the operator class only appears when the expression is parsed.
     expr = symbolic.pystr_to_symbolic("upper_i // 2 - lower_i")
-    assert any(type(f).__name__ == "__int_floor" for f in expr.atoms(sympy.Function))
+    assert any(type(f) is symbolic.py_floor for f in expr.atoms(sympy.Function))
 
     restored = symbolic.deserialize_symbolic(symbolic.serialize_symbolic(expr))
     ceiling_of_restored = sympy.ceiling(restored)

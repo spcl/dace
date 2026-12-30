@@ -17,6 +17,7 @@ from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SymbolResolver
 from dace.transformation.helpers import unsqueeze_memlet
+from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 
 
 def names_in_subtree(sdfg: SDFG) -> set[str]:
@@ -1127,16 +1128,18 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     if remove_symbol_aliases(sdfg, folded):
         # Internal names that clashed were renamed, possibly along with entries of the mapping
         folded = foldable()
-    # A symbol's type is part of its identity, so the inner symbols become the parent's as it types them
+    # A symbol's type and assumptions are part of its identity, so the inner symbols become the parent's
+    # with both properties intact
     if symbols is None:
         symbols = SymbolResolver()
     parent_types = symbols.defined_at(sdfg.parent, parent_node)
     replacements = {}
-    for outer in folded.values():
+    for inner, outer in folded.items():
+        outer_expr = parent_node.symbol_mapping[inner]
         if outer in parent_types and not isinstance(parent_types[outer], dtypes.callback):
-            replacements[outer] = symbolic.symbol(outer, parent_types[outer])
-        else:  # Callbacks (and symbols of unknown type) are passed along by name
-            replacements[outer] = symbolic.pystr_to_symbolic(outer)
+            replacements[outer] = symbolic.symbol(outer, parent_types[outer], **outer_expr.assumptions0)
+        else:  # Callbacks (and symbols of unknown type) are passed along unchanged
+            replacements[outer] = outer_expr
     typed = {inner: replacements[outer] for inner, outer in folded.items()}
     symbolic.safe_replace(typed, lambda m: sdfg.replace_dict(m))
 
@@ -1196,6 +1199,10 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     """
     if sdfg.parent is None:
         return
+
+    # A dtype-only mismatch becomes a converting copy before a connector is retyped into a view of the parent's
+    # descriptor; only this call's edges are rewired, so integrating many calls stays linear.
+    CastNestedSDFGArguments().cast_arguments(sdfg.parent, sdfg.parent_nsdfg_node)
     if symbols is None:
         symbols = SymbolResolver()
 

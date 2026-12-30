@@ -419,8 +419,7 @@ def view(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, dtype, type
     # Also, keep in mind that `old_size * (orig_bytes // view_bytes)` is different.
     # E.g., if `orig_bytes == 1 and view_bytes == 2`: `old_size * (1 // 2) == old_size * 0`.
     newshape = list(desc.shape)
-    # int_floor, never `//`: on a symbolic stride `//` builds sympy `floor(expr / d)`, whose argument
-    # sym2cpp prints WITHOUT the floor, leaving each term of the sum to truncate on its own.
+    # int_floor (C `/`), not `//`: `//` prints as the slower py_floor, and strides are nonnegative.
     newstrides = [
         symbolic.int_floor(s * orig_bytes, view_bytes) if i != contigdim else s for i, s in enumerate(desc.strides)
     ]

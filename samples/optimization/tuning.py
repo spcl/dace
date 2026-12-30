@@ -17,7 +17,7 @@ dtype = dace.float64
 REPS = 10
 
 # Define symbols
-M, K, N = tuple(dace.symbol(name) for name in ("M", "K", "N"))
+M, K, N = tuple(dace.symbol(name, positive=True) for name in ("M", "K", "N"))
 
 
 # Our program is a simple matrix multiplication with unknown dimensions
