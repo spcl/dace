@@ -291,7 +291,7 @@ def small_count(count: Any, facts: symbolic.Facts) -> bool:
         return True
     if not symbolic.issymbolic(count):
         return False
-    if {str(free) for free in sympy.sympify(count).free_symbols} == {symbolic.NUM_THREADS_SYMBOL}:
+    if one_per_thread(count):
         return True
     upper = symbolic.numeric_bounds(count)[1]
     if upper is not None and upper < SMALL_CONSTANT_EXTENT:
@@ -299,12 +299,18 @@ def small_count(count: Any, facts: symbolic.Facts) -> bool:
     return at_most_one_trip(count, lambda: facts)
 
 
+def one_per_thread(count: Any) -> bool:
+    """Whether an iteration count is over the thread count alone."""
+    return {str(free) for free in sympy.sympify(count).free_symbols} == {symbolic.NUM_THREADS_SYMBOL}
+
+
 def sequential_reason(state: SDFGState, entry: nodes.MapEntry, count: Any, facts: symbolic.Facts) -> str | None:
     """Why the host map of ``entry``, ``count`` iterations, runs on one thread: too few iterations
-    (:func:`small_count`), or ranges read from data inside a sequential loop (:func:`data_segments`) with only a
+    (:func:`small_count`; one iteration per thread is enough where each is large work: a pass shared out blocks), or
+    ranges read from data inside a sequential loop (:func:`data_segments`) with only a
     small extent besides, which would fork once per trip over a few elements; ``None`` when a team shares it out. A
     data segment times a large extent (``0:notcnv`` bands of ``0:nnr`` grid points) is large work."""
-    if small_count(count, facts):
+    if small_count(count, facts) and not (one_per_thread(count) and large_body(state, entry, facts)):
         return SMALL_REASON.format(count=count)
     loop = innermost_loop(state, across_nested=True)
     if loop is None or short_loop(loop, facts):

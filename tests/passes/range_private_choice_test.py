@@ -675,7 +675,8 @@ def test_range_private_copy_is_on_stack_zeroes_without_dividing_and_commits_with
     assert "force_range_private[" in code, code
     assert "aligned_new_array" not in code, code
     assert "copyprivate" not in code and "malloc(" not in code and "free(" not in code, code
-    assert "if (__shared[0] != 0)" in code, code
+    assert "if ((copied != 0))" in code, code  # the barrier of the commit
+    assert "#pragma omp for" in code and "add_back" in code, code
     init_lines = [line for line in code.splitlines() if "force_range_private_init" in line]
     assert init_lines and not any("/ 3" in line or "% 3" in line for line in init_lines), init_lines
 
