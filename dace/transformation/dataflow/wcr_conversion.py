@@ -1009,14 +1009,18 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
         any_order: bool = False,
     ) -> tuple[str, MultiConnectorEdge[Memlet], ast.expr] | None:
         """``(op, inedge, inc)`` for ``out = in <op> inc`` where ``in`` reads ``out``'s element; ``None`` otherwise.
-        Without ``sdfg`` the element counts as a float, so ``max(inc, in)`` is no update."""
+        The element's type is ``sdfg``'s, else the type of ``in``. Without either, ``max(inc, in)`` is no update."""
         assign = AugAssignToWCR.assignment(tasklet, outedge.src_conn)
         if assign is None:
             return None
         # A C++ tasklet keeps main's reading of its ``min``/``max``: either order updates
         any_order = any_order or tasklet.language is not dtypes.Language.Python
-        dtype = None if sdfg is None else sdfg.arrays[outedge.data.data].dtype
         for edge in inedges:
+            if sdfg is not None:
+                dtype = sdfg.arrays[outedge.data.data].dtype
+            else:
+                dtype = tasklet.in_connectors[edge.dst_conn]
+                dtype = None if dtype.type is None else dtype
             # The accumulator reads the element written: ``A[i,j] = A[i,k] * A[k,j]`` is no update of ``A[i,j]``
             found = AugAssignToWCR.increment(assign.value, edge.dst_conn, dtype, any_order)
             if found is not None and reads_written_element(edge, outedge):

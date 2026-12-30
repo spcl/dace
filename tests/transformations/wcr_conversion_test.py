@@ -1135,13 +1135,25 @@ def test_python_update_reads_the_update_of_a_python_tasklet_only():
 
 
 # Reproducer (never remove): the three-argument call of released dace-fortran raised TypeError (2.0.0a11, CI fortran)
-@pytest.mark.parametrize("code, is_update", [("o = max(x, m)", False), ("o = max(m, x)", True), ("o = x + m", True)])
-def test_python_update_without_an_sdfg_takes_the_element_for_a_float(code: str, is_update: bool):
+@pytest.mark.parametrize(
+    "dtype, code, is_update",
+    [
+        (None, "o = max(x, m)", False),
+        (None, "o = max(m, x)", True),
+        (None, "o = x + m", True),
+        (dace.float64, "o = max(x, m)", False),
+        (dace.float64, "o = max(m, x)", True),
+        (dace.int64, "o = max(x, m)", True),
+        (dace.int64, "o = max(m, x)", True),
+    ],
+    ids=str,
+)
+def test_python_update_without_an_sdfg_reads_the_type_of_the_connector(dtype, code: str, is_update: bool):
     sdfg = dace.SDFG("python_update_three_arguments")
-    sdfg.add_array("M", [1], dace.int64)
-    sdfg.add_array("X", [1], dace.int64)
+    sdfg.add_array("M", [1], dtype or dace.int64)
+    sdfg.add_array("X", [1], dtype or dace.int64)
     state = sdfg.add_state()
-    tasklet = state.add_tasklet("t", {"x", "m"}, {"o"}, code)
+    tasklet = state.add_tasklet("t", {"x": dtype, "m": dtype}, {"o": dtype}, code)
     reads = [
         state.add_edge(state.add_read("X"), None, tasklet, "x", dace.Memlet("X[0]")),
         state.add_edge(state.add_read("M"), None, tasklet, "m", dace.Memlet("M[0]")),
