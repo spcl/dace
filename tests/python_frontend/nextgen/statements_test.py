@@ -341,7 +341,7 @@ def test_context_manager() -> None:
             a[0] = value
             a[1] = 3
 
-    _check(manager, _array(), callbacks=1)
+    _check(manager, _array(), callbacks=2)  # Before and after the body, which is compiled
 
 
 def test_context_manager_with_runtime_argument() -> None:

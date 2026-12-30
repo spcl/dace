@@ -10,7 +10,7 @@ import sys
 import threading
 import types as pytypes
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from typing import TYPE_CHECKING, Any, ForwardRef, Union, get_args, get_origin
 
 import sympy
@@ -18,7 +18,7 @@ import sympy
 from dace import data, dtypes, hooks, symbolic
 from dace.config import Config
 from dace.data import Array, Data, create_datadescriptor
-from dace.frontend.python import astutils, cached_program, newast, parse_session, preprocessing, return_hints
+from dace.frontend.python import astutils, cached_program, folding, newast, parse_session, preprocessing, return_hints
 from dace.frontend.python import common as pycommon
 from dace.frontend.python.call_analysis import ReboundValue
 from dace.sdfg import SDFG
@@ -44,6 +44,9 @@ ArgTypes = dict[str, Data]
 
 #: The number of closures with which a program looks for a cached version of itself
 _MAX_CLOSURES = 8
+
+#: How often a program that cannot be compiled is compiled again because it uses other global variables
+_MAX_FAILURES = 4
 
 
 class _RunningPrograms(threading.local):
@@ -279,7 +282,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         #: unless the program is being parsed (see :meth:`_retry_with_callbacks`).
         self._interpreted: dict[tuple[Any, ...], Exception] | None = None
         #: The calls that may keep an array for which there was already a warning, while :attr:`_interpreted` is not None
-        self._reported_kept_arrays: set[Any] | None = None
+        self._reported_warnings: set[Any] | None = None
         self._statement_locations: set[tuple[Any, ...]] = set()  #: The statements of the last parsed schedule tree
         #: Parameters that the program modifies (see :meth:`_modified_lists`), or None if this is not known yet
         self._modified_parameters: set[str] | None = None
@@ -351,8 +354,9 @@ class DaceProgram(pycommon.SDFGConvertible):
         self.rebound_values: frozenset[ReboundValue] = frozenset()
         self._rebound_versions: dict[frozenset[ReboundValue], DaceProgram] = {}
 
-        #: The types of arguments with which the program cannot be compiled, so that Python runs it
-        self._failures: set[cached_program.ProgramCacheKey] = set()
+        #: The types of arguments with which the program cannot be compiled, so that Python runs it, and the values that
+        #: it used from outside of the function each time
+        self._failures: dict[cached_program.ProgramCacheKey, set[Hashable]] = {}
         self._has_warned_about_fallback = False
 
     def with_rebound_values(self, rebound_values: frozenset[ReboundValue]) -> "DaceProgram":
@@ -373,7 +377,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             result.closure_array_keys, result.closure_constant_keys = set(), set()
             result._closure, result._folded = None, []
             result._cache = result._new_cache()
-            result._failures = set()
+            result._failures = {}
             self._rebound_versions[rebound_values] = result
         return result
 
@@ -477,6 +481,24 @@ class DaceProgram(pycommon.SDFGConvertible):
             return cached_program.ProgramCacheKey(argtypes, {}, {}, specified)
         except Exception:  # Compiling the program raises the same error
             return None
+
+    def _has_failed(self, key: cached_program.ProgramCacheKey | None) -> bool:
+        """
+        Whether the program could not be compiled for the given types of arguments. It is only compiled again if a value
+        outside of the function is another one, and not for values that change in every call.
+        """
+        failed = self._failures.get(key, ())
+        return len(failed) >= _MAX_FAILURES or bool(failed) and self._outer_values() in failed
+
+    def _outer_values(self) -> Hashable:
+        """Identifies the global and outer variables that the program uses, and the attributes of these objects."""
+        values = {**_get_locals_and_globals(self.f), self.objname: self.methodobj}
+        values = {name: value for name, value in values.items() if name in self._used_names or name == self.objname}
+        for name, value in list(values.items()):
+            if not isinstance(value, (pytypes.ModuleType, pytypes.FunctionType)):
+                attributes = getattr(value, "__dict__", {})
+                values.update((f"{name}.{each}", attributes[each]) for each in self._used_names & attributes.keys())
+        return frozenset((name, folding.fingerprint(value)) for name, value in values.items())
 
     def _warn_about_fallback(self, reason: Exception) -> None:
         if self._has_warned_about_fallback:
@@ -849,6 +871,9 @@ class DaceProgram(pycommon.SDFGConvertible):
             if aname not in self.constant_args:
                 result[aname] = arg
         result.update(kwargs)
+        for name, container in pycommon.containers_of_keywords(self.argnames).items():
+            if name in result and container in sdfg.arg_names:
+                result[container] = result.pop(name)
 
         # Add closure arguments to the call
         result.update(self.__sdfg_closure__())
@@ -921,7 +946,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             return self._call_compiled(args, kwargs, attempt)
 
         failure_key = self._failure_key(args, kwargs) if self._failures else None
-        if failure_key is None or failure_key not in self._failures:
+        if not self._has_failed(failure_key):
             try:
                 return self._call_compiled(args, dict(kwargs), attempt)
             except (pycommon.DaceUsageError, Warning):
@@ -932,7 +957,7 @@ class DaceProgram(pycommon.SDFGConvertible):
                 self._warn_about_fallback(reason)
             failure_key = self._failure_key(args, kwargs)
             if failure_key is not None:
-                self._failures.add(failure_key)
+                self._failures.setdefault(failure_key, set()).add(self._outer_values())
         # Not in the handler, so that errors in the function do not refer to the reason of the fallback
         return self._call_in_python(args, kwargs)
 
@@ -1008,7 +1033,7 @@ class DaceProgram(pycommon.SDFGConvertible):
         from dace.frontend.python.nextgen import late_failures  # Imports this module
 
         self._interpreted = {}
-        self._reported_kept_arrays = set()
+        self._reported_warnings = set()
         try:
             while True:
                 try:
@@ -1023,7 +1048,7 @@ class DaceProgram(pycommon.SDFGConvertible):
                         raise
                     self._interpreted[location] = error
         finally:
-            self._interpreted = self._reported_kept_arrays = None
+            self._interpreted = self._reported_warnings = None
 
     def _parse_and_run(
         self,
@@ -1659,7 +1684,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             debug=debug,
             no_callbacks=self.no_callbacks,
             interpreted=self._interpreted,
-            reported=self._reported_kept_arrays,
+            reported=self._reported_warnings,
             return_hint=self.return_hint(),
         )
 
@@ -1825,7 +1850,9 @@ class DaceProgram(pycommon.SDFGConvertible):
             raise
 
         # Set SDFG argument names, filtering out constants
-        sdfg.arg_names = [a for a in self.argnames if a in argtypes]
+        is_renamed = Config.get_bool("frontend", "use_nextgen")
+        containers = pycommon.containers_of_keywords(self.argnames) if is_renamed else {}
+        sdfg.arg_names = [containers.get(a, a) for a in self.argnames if a in argtypes]
 
         # TODO: Add to parsed SDFG cache
 

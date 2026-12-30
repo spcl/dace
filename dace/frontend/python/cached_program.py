@@ -143,7 +143,7 @@ class DaceProgramCache:
         self.evaluate_folded = evaluate_folded or (lambda constants: ())
         self.eval_callback = evaluate
         self.size = size or config.Config.get("frontend", "cache_size")
-        self.cache: OrderedDict[ProgramCacheKey, ProgramCacheEntry] = LimitedSizeDict(size_limit=size)
+        self.cache: OrderedDict[ProgramCacheKey, ProgramCacheEntry] = LimitedSizeDict(size_limit=self.size)
 
     def clear(self):
         """Clears the program cache."""

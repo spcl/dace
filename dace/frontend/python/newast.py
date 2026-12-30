@@ -5166,8 +5166,9 @@ class ProgramVisitor(ExtNodeVisitor):
         # Otherwise, try to find a default implementation for the SDFG
         elif not found_ufunc:
             func = oprepo.Replacements.get(funcname)
-            if func is None:
-                nm = rname(node)
+            nm = rname(node)
+            # A function of the user can have the name of a replacement, such as ``log``
+            if func is None or nm in self.closure.callbacks:
                 if nm in self.closure.callbacks:
                     self._check_callback_allowed(node, funcname)
                     warnings.warn(

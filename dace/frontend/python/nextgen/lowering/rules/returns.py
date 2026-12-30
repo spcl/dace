@@ -17,7 +17,6 @@ are only known when the program runs, a callback checks the value, and raises a 
 """
 
 import ast
-import warnings
 from typing import Any
 
 import numpy
@@ -33,7 +32,6 @@ from dace.frontend.python.nextgen.lowering import dispatch, replacement_calls
 from dace.frontend.python.nextgen.lowering.access import DataAccess, resolve_access, resolve_symbol_names
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, static_values
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement, rule
-from dace.frontend.python.nextgen.semantics.context import ProgramContext
 from dace.frontend.python.nextgen.semantics.joins import promoted_scalar_type
 from dace.frontend.python.nextgen.semantics.return_form import ReturnForm
 from dace.memlet import Memlet
@@ -783,19 +781,19 @@ def returns_in(body: list[ast.stmt]) -> list[ast.Return]:
     return result
 
 
-def warn_about_missing_results(program: ast.FunctionDef, context: ProgramContext, is_hinted: bool = False) -> None:
+def warn_about_missing_results(program: ast.FunctionDef, state: LoweringState, is_hinted: bool = False) -> None:
     """
     Warns about results that Python and compiled programs treat differently: paths without a ``return`` statement if
     other paths return a value, and new values for the names of arguments, which do not change the arguments.
 
     :param program: The canonical program.
-    :param context: The context of the program, before lowering.
+    :param state: The lowering state, before lowering.
     :param is_hinted: Whether the program has a type hint for its result, so that a missing one is an error.
     """
-    nodes = list(ast.walk(program))
+    context, nodes = state.context, list(ast.walk(program))
     if any(isinstance(node, ast.Return) and node.value is not None for node in nodes):
         if not is_hinted and not always_returns(program.body):
-            warnings.warn(
+            state.emitter.warn(
                 f'{context.filename}:{program.lineno}: "{program.name}" does not return a value on every path. It '
                 "returns a Python object, which is None on the other paths, instead of an array. This needs a callback."
             )
@@ -807,7 +805,7 @@ def warn_about_missing_results(program: ast.FunctionDef, context: ProgramContext
         if not isinstance(context.containers.get(name), data.Array):
             continue
         if not any(node.id == name and node.lineno > statement.lineno for node in names):
-            warnings.warn(
+            state.emitter.warn(
                 f'{context.filename}:{statement.lineno}: The new value of "{name}" is not used. As in Python, assigning '
                 f'to the name of an argument does not change the argument. To change its elements, use "{name}[:] = ...".'
             )
@@ -867,6 +865,7 @@ def own_returned_arrays(root: tn.ScheduleTreeRoot, state: LoweringState) -> None
                 continue
             source = copy.memlet.data
             result = state.context.add_container("__owned_object", data.Scalar(dtypes.pyobject()))
+            state.context.aliases.record_reference(result, source)
             code = ast.parse(f"{result} = {tn.OWN_ARRAYS}(__value)").body
             names = {"__value": source, result: result}
             node = tn.PythonCallbackNode(

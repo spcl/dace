@@ -13,7 +13,7 @@ import numpy
 
 from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils, iterators
-from dace.frontend.python.common import DaceSyntaxError, DaceUsageError
+from dace.frontend.python.common import CPP_KEYWORDS, DaceSyntaxError, DaceUsageError
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symbolic_expression
@@ -31,6 +31,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
     loop_carried,
     static_values,
 )
+from dace.frontend.python.nextgen.lowering.mechanisms.conditional_rebinding import track_assignments
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.semantics.context import BindingSnapshot
 from dace.frontend.python.nextgen.semantics.inferred import is_fractional
@@ -195,11 +196,19 @@ def _check_names(expression: ast.expr, state: LoweringState) -> None:
 
 @rule(ast.While)
 def lower_while(statement: ast.While, state: LoweringState) -> None:
+    tracked = track_assignments(statement, state)
+    if tracked is not None:
+        state.lower_body(tracked)
+        return
     loop_carried.lower_loop(statement, lambda s: _lower_while_loop(statement, s), state, set())
 
 
 @rule(ast.For)
 def lower_for(statement: ast.For, state: LoweringState) -> None:
+    tracked = track_assignments(statement, state)
+    if tracked is not None:
+        state.lower_body(tracked)
+        return
     if cpa.is_range_iterator(statement.iter, state.context.globals):
         arguments = [_convert_python_object(argument, "int", dtypes.int64, state) for argument in statement.iter.args]
         # Surrounding loops can lower the statement again, so it must not change
@@ -300,9 +309,10 @@ def _is_forward(step: str, state: LoweringState) -> bool | None:
 def _iteration_symbol(name: str, state: LoweringState) -> str:
     """
     Returns the symbol for the variable of a loop or map. It has another name if a container has the same name (``i = 1``
-    before the loop), which SDFGs do not support, or an enclosing loop, whose value would change.
+    before the loop), which SDFGs do not support, or an enclosing loop, whose value would change, or if the name is a
+    keyword in C++.
     """
-    if name in state.context.containers or name in state.context.active_symbols:
+    if name in CPP_KEYWORDS or name in state.context.containers or name in state.context.active_symbols:
         return state.context.fresh_name(f"{name}_")
     return name
 

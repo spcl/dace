@@ -12,7 +12,6 @@ Options:
     before=f(i)        run before call i (e.g. change a global between calls)
     reset=f()          reset module state; run before the CPython pass and again before the DaCe pass
     state=f()          return extra observable state (globals, logs) to compare after all calls
-                       (arguments are not compared when both sides raise; record them in ``state`` if they matter)
     requires='pkg'     skip the probe if this package is not installed
     program=f()        build the callable to run on the DaCe side, instead of ``dace.program(probe)``. For programs
                        that CPython cannot run (explicit tasklets, legacy syntax, hand-written SDFGs): the probe
@@ -97,8 +96,8 @@ def same(a, b):
             return bool(np.array_equal(a, b))
         except Exception:
             return False
-    if isinstance(a, bool) or isinstance(b, bool):
-        return bool(a) == bool(b) and isinstance(a, (bool, int)) and isinstance(b, (bool, int))
+    if isinstance(a, bool) or isinstance(b, bool):  # C++ stores a truth value as 0 or 1
+        return isinstance(a, (bool, int)) and isinstance(b, (bool, int)) and int(a) == int(b)
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         if isinstance(a, float) or isinstance(b, float):
             if math.isnan(a) and math.isnan(b):
@@ -203,17 +202,16 @@ def run_probe(name, nextgen=True):
             if a['exc'] != b['exc']:
                 status = max_status(status, 'exc-mismatch')
                 problems.append('%sCPython raises %s, DaCe raises %s: %s' % (tag, a['exc'], b['exc'], b['exc_msg'][:160]))
-            continue
-        if 'exc' in a:
+        elif 'exc' in a:
             status = max_status(status, 'wrong')
             problems.append('%sCPython raises %s(%s) but DaCe returned %s' % (tag, a['exc'], a['exc_msg'][:60], _short(b.get('ret'))))
             continue
-        if 'exc' in b:
+        elif 'exc' in b:
             status = max_status(status, 'rejected')
             problems.append('%sDaCe raised %s: %s' % (tag, b['exc'], b['exc_msg'][:260]))
             res['traceback_tail'] = b['tb'][-900:]
             continue
-        if not same(a['ret'], b['ret']):
+        elif not same(a['ret'], b['ret']):
             status = max_status(status, 'wrong')
             problems.append('%sreturn: CPython %s, DaCe %s' % (tag, _short(a['ret']), _short(b['ret'])))
         for k, (x, y) in enumerate(zip(a['args'], b['args'])):

@@ -474,8 +474,8 @@ def test_compile_failure_falls_back(monkeypatch):
         assert program(np.ones(10)) == 2
 
 
-def test_invalid_cpp_falls_back():
-    """The name of the argument is a keyword in C++, which is not a wrong use of DaCe."""
+def test_cpp_keyword_as_argument():
+    """The name of the argument is a keyword in C++, which is not a wrong use of DaCe, and does not need a fallback."""
 
     @dace.program
     def program(double: F10):
@@ -483,7 +483,8 @@ def test_invalid_cpp_falls_back():
         return double[2]
 
     with dace.config.set_temporary("optimizer", "automatic_simplification", value=False):
-        with pytest.warns(UserWarning, match="runs the entire program(.|\n)*CompilationError"):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
             assert program(np.ones(10)) == 2
 
 

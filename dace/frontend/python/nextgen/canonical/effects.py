@@ -52,7 +52,7 @@ SHADOWED, ARRAY = ShadowedName(), ShadowedName()
 _ARRAY_PROPERTIES = frozenset({"shape", "ndim", "size", "dtype", "itemsize", "nbytes"})
 
 #: Methods of arrays that change the array
-_MODIFYING_METHODS = frozenset({"byteswap", "fill", "itemset", "partition", "put", "resize", "setfield", "setflags", "sort"})
+MODIFYING_METHODS = frozenset({"byteswap", "fill", "itemset", "partition", "put", "resize", "setfield", "setflags", "sort"})
 
 
 def may_have_effects(node: ast.AST | None, global_vars: dict[str, Any]) -> bool:
@@ -100,7 +100,7 @@ def _is_pure_call(call: ast.Call, global_vars: dict[str, Any]) -> bool:
     if any(isinstance(argument, ast.Starred) for argument in call.args):
         return False
     if isinstance(call.func, ast.Attribute) and _is_array(call.func.value, global_vars):
-        return hasattr(numpy.ndarray, call.func.attr) and call.func.attr not in _MODIFYING_METHODS
+        return hasattr(numpy.ndarray, call.func.attr) and call.func.attr not in MODIFYING_METHODS
     function = _resolve(call.func, global_vars)
     if (function is min or function is max) and len(call.args) > 1:
         return True

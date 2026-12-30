@@ -8,6 +8,7 @@ import functools
 import importlib
 import inspect
 import itertools
+import math
 import numbers
 import re
 import sys
@@ -433,6 +434,29 @@ class DeadCodeEliminator(ast.NodeTransformer):
         return node
 
 
+def is_replaced_by_name(name: str, function: Any) -> bool:
+    """
+    Checks whether the replacement registry contains a function under the name that a program calls it by.
+
+    DaCe registers some functions of Python, ``math`` and NumPy without their module, such as ``log`` and ``sum``. A
+    user can give these names to any other function or callable object, which is then not replaced.
+
+    :param name: The name in the program.
+    :param function: The function or callable object that the name stands for.
+    """
+    from dace.frontend.common import op_repository as oprepo
+
+    implementation = oprepo.Replacements.get(name)
+    if implementation is None:
+        return False
+    if "." in name or not implementation.__module__.startswith("dace."):
+        return True
+    if any(getattr(module, name, None) is function for module in (builtins, math, numpy)):
+        return True
+    module = getattr(function, "__module__", None) or type(function).__module__
+    return module.split(".")[0] == "dace"
+
+
 def has_replacement(callobj: Callable, parent_object: Any | None = None, node: ast.AST | None = None) -> bool:
     """
     Returns True if the function/operator replacement repository
@@ -472,15 +496,15 @@ def has_replacement(callobj: Callable, parent_object: Any | None = None, node: a
     # Functions
     # Special case: Constructor method (e.g., numpy.ndarray)
     if classname == "type":
-        cbqualname = astutils.rname(node)
-        if oprepo.Replacements.get(cbqualname) is not None:
+        if is_replaced_by_name(astutils.rname(node), parent_object):
             return True
     full_func_name = callobj.__module__ + "." + callobj.__qualname__
     if oprepo.Replacements.get(full_func_name) is not None:
         return True
 
     # Also try the function as it is called in the AST
-    return oprepo.Replacements.get(astutils.rname(node)) is not None
+    called = parent_object if callobj.__name__ == "__call__" else callobj
+    return is_replaced_by_name(astutils.rname(node), called)
 
 
 def is_forced_callback(names: Iterable[str], is_undecorated: bool = False) -> bool:
@@ -1381,6 +1405,39 @@ class GlobalResolver(astutils.ExtNodeTransformer, astutils.ASTHelperMixin):
             )
 
 
+class _NewContextManager:
+    """
+    Creates the context manager of ``with Timer(3.0):`` whenever the program reaches the statement. Parsing the program
+    must not call ``Timer``, which can have effects, and many context managers can only be used once.
+    """
+
+    def __init__(self, expression: ast.expr, closure: SDFGClosure) -> None:
+        """
+        :raises SyntaxError: If the expression uses variables of the program, or if compiled code would not follow the
+            settings of the context manager.
+        """
+        self._namespace = closure.namespace
+        self._source = folding.original_source(expression, {name: a[0] for name, a in closure.closure_arrays.items()})
+        used = set(folding.compile_expression(self._source)[1])
+        code = self._namespace.function.__code__
+        known = self._namespace.parameters | self._namespace.kept.keys() | self._namespace.imported.keys()
+        if used & {*code.co_varnames, *code.co_cellvars} - known:
+            raise SyntaxError("The context manager depends on variables of the program")
+        function = folding.original_source(expression.func, {})
+        if function.replace(".", "").isidentifier() and self._namespace.evaluate(function) is numpy.errstate:
+            raise SyntaxError("The body raises errors or shows warnings, depending on the context manager")
+        self._active: list[Any] = []
+
+    def enter(self) -> Any:
+        manager = self._namespace.evaluate(self._source)
+        result = manager.__enter__()
+        self._active.append(manager)
+        return result
+
+    def exit(self) -> None:
+        self._active.pop().__exit__(None, None, None)
+
+
 class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
     """
     Since exceptions are disabled in dace programs, AST with ``with`` statements
@@ -1436,6 +1493,9 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
                 break
 
             for mgrname, mgr in reversed(self.context_managers[stmt]):
+                if isinstance(mgr, _NewContextManager):
+                    result.append(ast.copy_location(ast.Expr(self._call(f"{mgrname}_exit", mgr.exit, stmt)), stmt))
+                    continue
                 # Call __exit__ (without exception management all three arguments are set to None)
                 exit_call = ast.copy_location(ast.parse(f"{mgrname}.__exit__(None, None, None)").body[0], stmt)
                 exit_call.value = self._register_callback(exit_call.value, mgr.__exit__)
@@ -1445,20 +1505,20 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
 
         return result
 
+    def _call(self, name: str, function: Callable[..., Any], node: ast.With) -> ast.Call:
+        """Creates a callback without arguments and a call to it."""
+        name = utils.find_new_name(name, self.resolver.closure.callbacks)
+        self.resolver.closure.callbacks[name] = (name, function, False)
+        return ast.fix_missing_locations(ast.copy_location(ast.Call(ast.Name(name, ast.Load()), [], []), node))
+
     def _add_entries(self, node: ast.With) -> list[ast.AST]:
         result = []
         ctx_mgr_names = []
         for i, item in enumerate(node.items):
             # Check if manager is parse-time evaluatable
             try:
-                if isinstance(item.context_expr, ast.Call) and isinstance(item.context_expr.func, ast.Name):
-                    fname = item.context_expr.func.id
-                    if fname in self.resolver.closure.callbacks:
-                        newglobals = copy.copy(self.globals)
-                        newglobals[fname] = self.resolver.closure.callbacks[fname][1]
-                        ctxmgr = astutils.evalnode(item.context_expr, newglobals)
-                    else:
-                        ctxmgr = astutils.evalnode(item.context_expr, self.globals)
+                if isinstance(item.context_expr, ast.Call):
+                    ctxmgr = _NewContextManager(item.context_expr, self.resolver.closure)
                 else:
                     ctxmgr = astutils.evalnode(item.context_expr, self.globals)
             except SyntaxError:
@@ -1468,17 +1528,19 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
                 )
 
             # Create manager as part of closure
-            mgr_name = utils.find_new_name(
-                f"__with_{item.context_expr.qualname if hasattr(item.context_expr, 'qualname') else item.context_expr.id}",
-                self.names,
-            )
-            mgr = self.resolver.global_value_to_node(ctxmgr, node, mgr_name, keep_object=True)
-            ctx_mgr_names.append((mgr.id, ctxmgr))
+            qualname = getattr(item.context_expr, "qualname", None) or astutils.rname(item.context_expr)
+            mgr_name = utils.find_new_name("__with_" + re.sub(r"\W", "_", qualname), self.names)
             self.names.add(mgr_name)
+            if isinstance(ctxmgr, _NewContextManager):
+                ctx_mgr_names.append((mgr_name, ctxmgr))
+                enter_call = ast.copy_location(ast.Expr(self._call(f"{mgr_name}_enter", ctxmgr.enter, node)), node)
+            else:
+                mgr = self.resolver.global_value_to_node(ctxmgr, node, mgr_name, keep_object=True)
+                ctx_mgr_names.append((mgr.id, ctxmgr))
 
-            # Call __enter__
-            enter_call = ast.copy_location(ast.parse(f"{mgr.id}.__enter__()").body[0], node)
-            enter_call.value = self._register_callback(enter_call.value, ctxmgr.__enter__)
+                # Call __enter__
+                enter_call = ast.copy_location(ast.parse(f"{mgr.id}.__enter__()").body[0], node)
+                enter_call.value = self._register_callback(enter_call.value, ctxmgr.__enter__)
             if item.optional_vars is not None:
                 enter_call = ast.copy_location(
                     ast.Assign(targets=[item.optional_vars], value=enter_call.value, type_comment=None), node
@@ -1492,7 +1554,12 @@ class ContextManagerInliner(ast.NodeTransformer, astutils.ASTHelperMixin):
     def visit_With(self, node: ast.With):
         # Avoid parsing "with dace.tasklet"
         try:
-            evald = self.resolver.evaluate(node.items[0].context_expr, self.globals)
+            manager = node.items[0].context_expr
+            if isinstance(manager, ast.Call):  # The arguments may be wrong, which is an error later on
+                function = self.resolver.evaluate(manager.func, self.globals)
+                if function is dace.tasklet or function is dace.named:
+                    return self.generic_visit(node)
+            evald = self.resolver.evaluate(manager, self.globals)
             if evald is dace.tasklet or evald is dace.named or isinstance(evald, (dace.tasklet, dace.named)):
                 return self.generic_visit(node)
         except SyntaxError:
@@ -1650,6 +1717,8 @@ class LoopUnroller(ast.NodeTransformer):
 
         if explicitly_requested and cannot_unroll:
             raise DaceUsageError(None, node, 'Cannot unroll loop due to "break", "continue", or "else" statements.')
+        if node.orelse:
+            return node
 
         if self.keep_ranges and not explicitly_requested and _changes_items(node):
             return node  # Each iteration would read the new value, but the items were evaluated before the loop
@@ -1784,6 +1853,15 @@ class LoopUnroller(ast.NodeTransformer):
             elembody = [astutils.copy_tree(stmt) for stmt in node.body]
             replace = astutils.ASTFindReplace(dict(zip(to_replace, elem)))
             new_body.extend(replace.visit(stmt) for stmt in elembody)
+
+        if cannot_unroll:
+            # Without the loop, ``break`` would leave the surrounding one. Conditions with the elements of the loop can
+            # be known, so that no such statement remains (``for x in objects: if x.skip: break``)
+            remaining = ast.Module([astutils.copy_tree(stmt) for stmt in new_body], [])
+            cflow_finder = _FindBreakContinueStmts()
+            cflow_finder.visit(ConditionalCodeResolver(self.globals, self.resolver).visit(remaining))
+            if cflow_finder.has_cflow:
+                return node
 
         return new_body
 

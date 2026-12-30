@@ -213,16 +213,20 @@ class AnalyzedValue:
     :class:`dace.frontend.python.folding.FoldedValue`.
     """
 
-    def __init__(self, value: ReboundValue) -> None:
+    def __init__(self, value: ReboundValue, has_contents: bool) -> None:
+        """
+        :param has_contents: Whether the functions use the contents of a container, or only store something in it.
+        """
         self.value = value
-        self.key = "analyzed", id(value.owner), value.name
+        self.identify = folding.contents_fingerprint if has_contents else folding.fingerprint
+        self.key = "analyzed", has_contents, id(value.owner), value.name
 
     def __deepcopy__(self, memo: dict) -> "AnalyzedValue":
         return self
 
     def fingerprint(self, constants: dict[str, Any] | None = None) -> Any:
         try:
-            return folding.contents_fingerprint(current_value(self.value))
+            return self.identify(current_value(self.value))
         except Exception as error:  # A cell without a value
             return "error", type(error)
 
@@ -730,7 +734,8 @@ class ReboundValueReader(ast.NodeTransformer):
         """
         for value in uses.read:
             if leads_to_objects(value):
-                entry = AnalyzedValue(value)
+                is_container = value.name is None and not isinstance(value.owner, types.CellType)
+                entry = AnalyzedValue(value, is_container or value in uses.used)
                 self.closure.folded.setdefault(entry.key, entry)
 
     def _specialize(self, node: ast.Call) -> None:

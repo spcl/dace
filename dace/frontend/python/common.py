@@ -9,6 +9,25 @@ from typing import Any, Optional
 from dace import data, utils
 from dace.sdfg.sdfg import SDFG
 
+#: Names that Python programs can use, but variables in generated code cannot
+CPP_KEYWORDS = frozenset(
+    "alignas alignof and_eq asm auto bitand bitor bool case catch char compl const const_cast constexpr decltype "
+    "default delete do double dynamic_cast enum explicit export extern float friend goto inline int long mutable "
+    "namespace new noexcept not_eq nullptr operator or_eq private protected public register reinterpret_cast "
+    "restrict short signed sizeof static static_assert static_cast struct switch template this thread_local throw "
+    "typedef typeid typename union unsigned using virtual void volatile wchar_t xor xor_eq".split()
+)
+
+
+def containers_of_keywords(arguments: Iterable[str]) -> dict[str, str]:
+    """
+    The names of the containers for those arguments of a program whose name is a keyword in C++, such as ``double``.
+
+    :param arguments: The names of all arguments.
+    """
+    arguments = list(arguments)
+    return {name: utils.find_new_name(f"{name}_", arguments) for name in arguments if name in CPP_KEYWORDS}
+
 
 class DaceSyntaxError(Exception):
     def __init__(self, visitor, node: ast.AST, message: str):

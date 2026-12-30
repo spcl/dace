@@ -474,29 +474,16 @@ def _lower_name_assign(
         state.context.bind_constant(target.id, inferred.value)
         return
 
-    previous, previous_name = state.context.resolve(target.id), None
-    target_access = prepare_name_target(target, inferred, state, statement)
-    state.typed_targets[target.id] = target_access.container
-    if (
-        previous is not None
-        and previous.kind == "container"
-        and previous.container != target_access.container
-        and any(isinstance(node, ast.Name) and node.id == target.id for node in ast.walk(value))
-    ):
-        # The value reads the previous container of the name (``x = x + 0.5`` with an integer x)
-        previous_name = state.context.fresh_name(f"__previous_{target.id}")
-        state.context.bindings[previous_name] = previous
-        rename = astutils.ASTFindReplace({target.id: ast.Name(previous_name)})
-        value = statement.value = rename.visit(astutils.copy_tree(value))
-    # Record compile-time values for use in shapes and subsets (``C[k]`` after ``k = i * N + j``). This is only correct
-    # for temporaries and names in ``foldable_scalar_names``, which are assigned once.
-    facts = state.context.name_facts
-    is_temporary = target.id.startswith(("__anf", "__unpack")) and target.id not in facts.reassigned
-    is_foldable = is_temporary or target.id in facts.foldable
-    state.context.record_value(target_access.container, _compile_time_scalar_value(inferred) if is_foldable else None)
-    dispatch.lower_computation(target_access, value, statement, state)
-    if previous_name is not None:  # Only this statement uses the name, so it must not count as another one of the array
-        state.context.bindings.pop(previous_name, None)
+    with replacement_calls.assigned_target(target, value, inferred, statement, state) as (target_access, value):
+        statement.value = value
+        # Record compile-time values for use in shapes and subsets (``C[k]`` after ``k = i * N + j``). This is only
+        # correct for temporaries and names in ``foldable_scalar_names``, which are assigned once.
+        facts = state.context.name_facts
+        is_temporary = target.id.startswith(("__anf", "__unpack")) and target.id not in facts.reassigned
+        is_foldable = is_temporary or target.id in facts.foldable
+        compile_time_value = _compile_time_scalar_value(inferred) if is_foldable else None
+        state.context.record_value(target_access.container, compile_time_value)
+        dispatch.lower_computation(target_access, value, statement, state)
 
 
 def _compile_time_scalar_value(inferred: Inferred) -> Any | None:

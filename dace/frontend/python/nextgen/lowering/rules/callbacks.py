@@ -32,6 +32,7 @@ from dace.config import Config
 from dace.frontend.python import astutils, iterators, rebound_values, return_hints
 from dace.frontend.python.common import DaceSyntaxError, DaceUsageError, InvalidProgram
 from dace.frontend.python.nextgen.canonical.cpa import OpaqueStmt
+from dace.frontend.python.nextgen.canonical.effects import MODIFYING_METHODS
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
@@ -123,6 +124,8 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     _create_modified_lists(statements, flow, statement, state)
     inputs = _CallbackInputs(statement, flow, state)
     kept = _names_with_same_type(statements, flow, state)
+    objects = _kept_results(kept, statements, flow, state)
+    kept -= objects
     shared = {
         name
         for name in flow.bound - kept
@@ -132,11 +135,15 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     }
     for name in sorted(kept - flow.modified):
         _separate_array(name, name in flow.reads | unassigned, flow.reads, statement, state)
+    live = state.context.live_names
+    for name in unassigned - flow.reads - kept:
+        if not live.contains(name, live.current()):  # Nothing uses the value, which may be a symbol of an earlier loop
+            inputs.values[name] = ast.Constant(value=None)
     # The inputs must be known before the names refer to the results
     for name in sorted(flow.reads | unassigned):
         inputs.add(name)
     for name in sorted(flow.bound - kept):
-        _replace_container(name, name in shared, inputs, statement, state)
+        _replace_container(name, name in shared, inputs, statement, state, is_object=name in objects)
     for each in statements:
         for node in ast.walk(each):
             inputs.unify_compared_arrays(node)
@@ -467,6 +474,39 @@ def _names_with_same_type(statements: list[ast.stmt], flow: NameFlow, state: Low
     return result | candidates.keys()
 
 
+def _kept_results(
+    names: set[str], statements: list[ast.stmt], flow: NameFlow, state: LoweringState
+) -> set[str]:
+    """
+    Finds the arrays that a callback both creates and passes to a function that may keep them. If the declared container
+    of the name received a copy of the result, the kept array would miss later changes. The name refers to the object.
+
+    :param names: The names whose container the callback could write.
+    """
+    if not Config.get_bool("frontend", "callbacks_may_keep_arrays"):
+        return set()
+    context, live = state.context, state.context.live_names.current()
+    calls = [call for call in _calls(statements) if not _is_readonly_call(call, state)]
+    _, only_updated = _assigned_values(statements, flow, state)
+    result = set()
+    for name in names - only_updated:
+        if not isinstance(context.containers[context.container_of(name)], data.Array):
+            continue
+        first = next((i for i, each in enumerate(statements) if name in name_flow(each).bound), 0)
+        if isinstance(statements[first], ast.Assign):  # Reads the previous value (``x = f(x)``)
+            first += 1
+        received = [call for call in calls if any(call is each for each in _calls(statements[first:]))]
+        if received and (live is None or name in live) and _may_reach(name, received, statements, lambda _: True):
+            result.add(name)
+            receiver = kept_arrays.describe(name, calls, statements[0], state)
+            state.emitter.report_kept(
+                receiver,
+                f'the statements after line {getattr(statements[0], "lineno", 0)} access "{receiver.array}" in the '
+                "Python interpreter, although its type is declared, since they must use the same array as the function",
+            )
+    return result
+
+
 def _assigned_values(
     statements: list[ast.stmt], flow: NameFlow, state: LoweringState
 ) -> tuple[dict[str, list[ast.expr]], set[str]]:
@@ -537,6 +577,7 @@ def _replace_container(
     inputs: "_CallbackInputs",
     statement: OpaqueStmt,
     state: LoweringState,
+    is_object: bool = False,
 ) -> None:
     """
     Gives a name that a callback assigns a new container, since the previous one of the name can only store values of
@@ -547,12 +588,13 @@ def _replace_container(
     :param inputs: The inputs of the callback, which include the previous value if the callback uses it.
     :param statement: The statement that runs in the callback.
     :param state: The active lowering state.
+    :param is_object: Whether the name must refer to the Python object, although its type is declared.
     """
     context = state.context
     binding = context.resolve(name)
     descriptor = context.containers[binding.container] if binding is not None and binding.container else None
-    inferred_container = state.typed_targets.get(name)
-    result = _declared_descriptor(name, statement, state)
+    inferred_container = state.typed_targets.get(name) if not is_object else None
+    result = _declared_descriptor(name, statement, state) if not is_object else None
     if descriptor is None or inferred_container is not None:
         pass
     elif isinstance(descriptor.dtype, dtypes.pyobject) and isinstance(descriptor, data.Scalar) and result is None:
@@ -566,8 +608,8 @@ def _replace_container(
         code = previous
         # The object must not refer to memory of the program, unless something else refers to the array as well
         is_array = descriptor is not None and not isinstance(descriptor, data.Scalar)
-        is_object = inferred_container is None and result is None
-        if is_array and is_object and not is_shared:
+        is_untyped = inferred_container is None and result is None
+        if is_array and is_untyped and not is_shared:
             code = f"{previous}.copy()"
         inputs.values[name] = ast.parse(code, mode="eval").body
     if inferred_container is not None:
@@ -729,6 +771,11 @@ def _is_readonly_call(call: ast.Call, state: LoweringState) -> bool:
         name, callee = state.inference.calls.resolve_callee(call.func)
     if is_readonly(callee):
         return True
+    if isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name) and len(call.args) <= 1:
+        binding, method = state.context.resolve(call.func.value.id), call.func.attr
+        descriptor = state.context.containers.get(binding.container) if binding is not None else None
+        if isinstance(descriptor, data.Array) and not isinstance(descriptor.dtype, dtypes.pyobject):
+            return hasattr(numpy.ndarray, method) and method not in MODIFYING_METHODS  # For example, ``x.tolist()``
     try:
         if callee in READONLY_FUNCTIONS:
             return "key" not in keywords and "default" not in keywords
