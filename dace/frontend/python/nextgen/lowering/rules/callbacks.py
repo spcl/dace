@@ -36,7 +36,7 @@ from dace.frontend.python.nextgen.canonical.effects import MODIFYING_METHODS
 from dace.frontend.python.nextgen.canonical.name_flow import NameFlow, name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
 from dace.frontend.python.nextgen.lowering.access import DataAccess
-from dace.frontend.python.nextgen.lowering.mechanisms import iteration, kept_arrays
+from dace.frontend.python.nextgen.lowering.mechanisms import iteration, kept_arrays, numpy_scalars
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, rule
 from dace.frontend.python.nextgen.provenance import describe_statement
 from dace.frontend.python.nextgen.semantics import none_tests
@@ -87,6 +87,10 @@ READONLY_NUMPY_FUNCTIONS = frozenset(
     "random.random random.random_sample random.seed random.standard_normal random.uniform".split()
 )
 
+#: In classes, Python changes names that start with two underscores, unless they end with them as well. In callbacks,
+#: names of the frontend have this suffix in classes, and refer to the same object as the name without it.
+_NAME_IN_CLASS = "_in_class__"
+
 #: What Python calls for augmented assignments
 _IN_PLACE_OPERATORS = {
     ast.Add: operator.iadd,
@@ -116,7 +120,8 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
             _leave_program(state)
             return
     _report_callback(statement, state)
-    statements = [_reconstitute_source(original, state) for original in statement.originals]
+    statements = [*_passed_functions(statement), *statement.originals]
+    statements = [_reconstitute_source(original, state) for original in statements]
     flow = name_flow(statements)
 
     # Conditionally assigned names keep their value, or are None if they had none
@@ -164,6 +169,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         inputs=list(inputs.containers),
         outputs=sorted(flow.bound),
         symbols=list(inputs.symbols),
+        numpy_scalars=inputs.numpy_scalars,
         result_hints=_result_hints(flow.bound, statement, state),
         modifies_arrays=not all(_is_readonly_call(call, state) for call in _calls(statements)) or bool(flow.modified),
     )
@@ -189,6 +195,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
         previous = node
     for name in node.outputs:
         state.context.record_value(node.names[name])
+        state.context.numpy_scalars[node.names[name]] = False
     if accesses:
         state.context.callback_accesses.append((previous, accesses))
     for container, receiver in received.items():
@@ -616,9 +623,6 @@ def _replace_container(
         context.bind(name, inferred_container)
     else:
         _add_result(name, result, statement, state)
-        if descriptor is not None:
-            # The program did not depend on the type of the result, so that other callbacks can use it like any object
-            context.untyped_call_results.discard(context.container_of(name))
 
 
 def _create_modified_lists(
@@ -672,11 +676,7 @@ def _add_result(
         descriptor = data.Scalar(dtypes.pyobject())
     container = state.context.add_container(name, descriptor)
     state.context.bind(name, container)
-    # Only the result of a call can be typed by the user, through an annotation or a return type hint
     if not is_typed and _callee_name(statement) is not None:
-        # The elements of an unpacked result (``a, b = f()``) are objects as well, and lists cannot have a declared type
-        if not name.startswith("__unpack") and not state.context.sequences.is_list(name):
-            state.context.untyped_call_results.add(container)
         _record_object_type(container, statement, state)
 
 
@@ -713,7 +713,10 @@ def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode, state: 
     if len(set(names.values())) != len(names) and (previous.outputs or node.outputs):
         return False
     attributes = ("names", "inputs", "outputs", "symbols", "modifies_arrays", "reachable_arrays", "code", "reason")
-    state.context.revision.record_attributes(previous, *attributes, "result_hints")
+    state.context.revision.record_attributes(previous, *attributes, "result_hints", "numpy_scalars")
+    # The interpreter already has the object if both callbacks use a name
+    scalars = {name: each for name, each in node.numpy_scalars.items() if name not in previous.names}
+    previous.numpy_scalars = {**previous.numpy_scalars, **scalars}
     previous.names = names
     previous.inputs += [name for name in node.inputs if name not in previous.outputs and name not in previous.inputs]
     previous.outputs += [name for name in node.outputs if name not in previous.outputs]
@@ -827,6 +830,7 @@ class _CallbackInputs:
         self.state = state
         self.containers: dict[str, str] = {}  #: Names that are passed as an argument, and their containers
         self.symbols: dict[str, str] = {}  #: Names that are passed as an argument, and their symbols
+        self.numpy_scalars: dict[str, str] = {}  #: Names of containers that are NumPy scalars, and their types
         #: Names that are assigned at the start of the callback, in this order
         self.values: dict[str, ast.expr] = {}
 
@@ -838,6 +842,11 @@ class _CallbackInputs:
         :raises UnsupportedFeatureError: If the program defines the name, but its value cannot be passed to a callback.
         """
         if name in self.containers or name in self.symbols or name in self.values:
+            return
+        if name.endswith(_NAME_IN_CLASS):
+            source = name.removesuffix(_NAME_IN_CLASS)
+            self.add(source)
+            self.values[name] = ast.Name(id=source, ctx=ast.Load())
             return
         context = self.state.context
         binding = context.resolve(name)
@@ -867,10 +876,13 @@ class _CallbackInputs:
                 self.values[name] = ast.Name(id=existing, ctx=ast.Load())
                 return
         self.containers[name] = container
+        scalar_type = numpy_scalars.scalar_type(container, self.state)
+        if scalar_type is not None:
+            self.numpy_scalars[name] = scalar_type
 
     def rename(self, name: str, new_name: str) -> None:
         """Changes the name of an argument, also where the values of other names use it."""
-        for arguments in (self.containers, self.symbols):
+        for arguments in (self.containers, self.symbols, self.numpy_scalars):
             if name in arguments:
                 arguments[new_name] = arguments.pop(name)
         replacement = astutils.ASTFindReplace({name: ast.Name(new_name, ast.Load())})
@@ -921,6 +933,10 @@ class _CallbackInputs:
         value = _global_value(name, self.state)
         if isinstance(value, symbolic.symbol):
             self.symbols[name] = str(value)
+        elif isinstance(value, slice):
+            self._add_value(name, value)
+        elif isinstance(value, ast.FunctionDef):  # The caller has to run this call in a callback
+            self._fail(f'uses "{name}", which is a nested function of the caller')
         elif value is not None:
             constant = _constant_reference(value, self.state, name)
             if constant != name:
@@ -936,10 +952,17 @@ class _CallbackInputs:
 
     def _add_value(self, name: str, value: Any) -> None:
         """Adds a name that refers to a compile-time value, which can be an expression."""
-        from dace.frontend.python.nextgen.semantics.inferred import is_literal_constant  # Avoid import loop
+        from dace.frontend.python.nextgen.semantics.inferred import (  # Avoid import loop
+            is_literal_constant,
+            is_symbolic_slice,
+        )
 
         if symbolic.issymbolic(value):
             value = astutils.symbolic_ast(value)  # The callback receives the values of the symbols
+        elif is_symbolic_slice(value):
+            function = ast.Name(id=_constant_reference(slice, self.state), ctx=ast.Load())
+            parts = [astutils.symbolic_ast(each) for each in (value.start, value.stop, value.step)]
+            value = ast.Call(func=function, args=parts, keywords=[])
         if isinstance(value, ast.expr):
             self._add_names_of(value)
             self.values[name] = astutils.copy_tree(value)
@@ -1198,6 +1221,13 @@ def _is_same_object(first: object, second: object) -> bool:
     return isinstance(first, created) and type(first) is type(second) and first == second
 
 
+def _passed_functions(statement: OpaqueStmt) -> list[ast.stmt]:
+    """The nested functions that a statement contains as arguments, where preprocessing inserts their definitions."""
+    nodes = (node for original in statement.originals for node in ast.walk(original))
+    values = [node.value for node in nodes if isinstance(node, ast.Constant)]
+    return list({value.name: value for value in values if isinstance(value, ast.FunctionDef)}.values())
+
+
 def _is_struct_field(node: ast.Attribute, state: LoweringState) -> bool:
     """Whether an attribute access names a field of a struct-typed container."""
     if not isinstance(node.value, ast.Name):
@@ -1216,6 +1246,7 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
 
     - Objects that preprocessing embedded as constants become names again.
     - Markers of canonicalization, such as :class:`OpaqueStmt`, become their original statements.
+    - Names that the frontend created are changed in classes (see :data:`_NAME_IN_CLASS`).
     - Fields of containers with a struct type (``a.x``) become subscripts (``a['x']``), as in NumPy.
     - ``A = A + b`` becomes ``A += b`` if it was one, since Python updates an array ``A`` in place. If canonicalization
       had to read ``A`` before (``t = A; A = t + b``), it becomes ``A = operator.iadd(t, b)``.
@@ -1250,6 +1281,15 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             subscript = ast.Subscript(value=node.value, slice=ast.Constant(value=node.attr), ctx=node.ctx)
             return ast.copy_location(subscript, node)
 
+        def visit_ClassDef(self, node: ast.ClassDef) -> ast.stmt:
+            self.generic_visit(node)
+            flow = name_flow(node.body)
+            names = {name for name in flow.reads - flow.bound if name.startswith("__") and not name.endswith("__")}
+            for each in (each for part in node.body for each in ast.walk(part)):
+                if isinstance(each, ast.Name) and each.id in names:
+                    each.id += _NAME_IN_CLASS
+            return node
+
         def visit_Call(self, node: ast.Call) -> ast.expr:
             # The name of an embedded callable can be the whole call expression. Only the function is needed here.
             restored = self._restore_constant(node.func)
@@ -1273,6 +1313,8 @@ def _reconstitute_source(statement: ast.stmt, state: LoweringState) -> ast.stmt:
             """Returns the source expression of an embedded object, or None for literals and other expressions."""
             if not isinstance(node, ast.Constant) or is_literal_constant(node.value):
                 return None
+            if isinstance(node.value, ast.FunctionDef):
+                return ast.Name(id=node.value.name, ctx=ast.Load())
             qualname = getattr(node, "qualname", None)
             if qualname is not None:
                 try:

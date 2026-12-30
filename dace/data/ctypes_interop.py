@@ -49,7 +49,7 @@ def make_ctypes_argument(
     :return: The argument converted to the appropriate ctypes type.
     """
     # Import here to avoid circular imports
-    from dace.data.core import Array, ContainerArray, Structure
+    from dace.data.core import Array, ContainerArray, Scalar, Structure
 
     if allow_views is None:
         no_view_arguments = not config.Config.get_bool("compiler", "allow_view_arguments")
@@ -58,7 +58,9 @@ def make_ctypes_argument(
     a = name or "<unknown>"
 
     result = arg
-    is_array = dtypes.is_array(arg)
+    # Callbacks receive the array itself, whose elements can be anything. Return values are pointers to objects
+    is_object = isinstance(argtype, Scalar) and isinstance(argtype.dtype, dtypes.pyobject) and "__return" not in a
+    is_array = dtypes.is_array(arg) and not is_object
     is_ndarray = isinstance(arg, np.ndarray)
     is_dtArray = isinstance(argtype, Array)
     if not is_array and is_dtArray:
@@ -142,7 +144,7 @@ def make_ctypes_argument(
     actype = argtype.dtype.as_ctypes()
 
     try:
-        if dtypes.is_array(result):  # `c_void_p` is subclass of `ctypes._SimpleCData`.
+        if dtypes.is_array(result) and not is_object:  # `c_void_p` is subclass of `ctypes._SimpleCData`.
             result = ctypes.c_void_p(dtypes.array_interface_ptr(result, argtype.storage))
         elif not isinstance(result, (ctypes._SimpleCData, ctypes._Pointer)):
             result = actype(result)

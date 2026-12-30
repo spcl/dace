@@ -24,7 +24,6 @@ from dace.frontend.python.nextgen.lowering.access import (
 from dace.frontend.python.nextgen.lowering.mechanisms import (
     advanced_indexing,
     elementwise,
-    opaque_values,
     overlap,
     static_values,
 )
@@ -44,7 +43,6 @@ def lower_computation(
         value = static_values.fold_static_subscripts(value, state)
         python_object = python_object_operand(value, state)
         if python_object is not None:
-            opaque_values.reject_opaque_slice(value, statement, state)
             reason = f'the type of "{state.context.describe_expression(python_object)}" is not known'
             raise UnsupportedFeatureError(reason, category="pyobject-propagation")
         reversed_views = [] if target.is_scalar_access else _reversed_views_in(value, state)

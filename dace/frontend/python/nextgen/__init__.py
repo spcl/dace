@@ -8,7 +8,7 @@ import ast
 import copy
 import dataclasses
 from typing import Any
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from dace import data
 from dace.cli.progress import OptionalProgressBar
@@ -79,6 +79,7 @@ def build_schedule_tree(
     return_form: ReturnForm | None = None,
     reported: set[Any] | None = None,
     return_hint: ReturnHint | None = None,
+    number_lists: Iterable[str] = (),
 ) -> tn.ScheduleTreeRoot:
     """
     Builds a verified schedule tree from a preprocessed Python program.
@@ -104,6 +105,7 @@ def build_schedule_tree(
         a ``return`` statement that disagrees with a previous one.
     :param reported: Warnings that were already shown (see :meth:`.TreeEmitter.show_warnings`).
     :param return_hint: The return type hint of the program. All ``return`` statements must fit it.
+    :param number_lists: The names of arguments that are Python lists, although their type is an array.
     :return: A verified :class:`ScheduleTreeRoot`.
     :raises CallbackNotAllowedError: If the program, or a function that it calls, needs a callback that is not allowed.
     """
@@ -128,6 +130,7 @@ def build_schedule_tree(
         context.no_callbacks = name if no_callbacks else None
         context.live_names = LiveNames(known_names, context.revision)
         context.name_facts = name_facts(program.body)
+        context.number_lists |= set(number_lists)
         context.callback_callables.update(
             {name: interpreter_callable(function) for name, function in (callbacks or {}).items()}
         )
@@ -180,6 +183,7 @@ def build_schedule_tree(
             return_form=context.return_form,
             reported=reported,
             return_hint=return_hint,
+            number_lists=number_lists,
         )
 
     # Lowering finds the results in the session of the outermost program

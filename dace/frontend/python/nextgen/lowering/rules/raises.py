@@ -87,6 +87,7 @@ def _raise_node(statement: OpaqueStmt, state: LoweringState) -> tn.RaiseNode | N
         names={**inputs.containers, **inputs.symbols},
         inputs=list(inputs.containers),
         symbols=list(inputs.symbols),
+        numpy_scalars=inputs.numpy_scalars,
         modifies_arrays=False,
         description=f'File "{state.context.filename}", line {raised.lineno}: '
         + describe_statement(raised, state.context.expression_sources),

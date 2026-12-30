@@ -62,6 +62,7 @@ from dace.frontend.python.nextgen.lowering.rules.returns import (
     returns_in,
 )
 from dace.frontend.python.nextgen.provenance import EXPRESSION_SOURCE_ATTRIBUTE
+from dace.frontend.python.nextgen.semantics.inferred import is_symbolic_slice
 from dace.frontend.python.nextgen.semantics.values import StaticSequence
 from dace.frontend.python.return_hints import ReturnHint
 from dace.sdfg.analysis.schedule_tree import frontend_nodes
@@ -661,6 +662,10 @@ def _map_arguments(
             specialization.append((parameter, type(inferred.value).__name__, repr(inferred.value)))
         elif inferred.kind == "static":
             constants = state.inference.sequence_constants(inferred.value)
+            if any(map(is_symbolic_slice, constants)):
+                raise state.context.unsupported(
+                    f'Slice object in an argument of "{callee.name}"', argument, "inline-fallback:arguments"
+                )
             callee_globals[parameter] = tuple(constants) if inferred.value.kind == "tuple" else constants
             specialization.append((parameter, "static", repr(callee_globals[parameter])))
         else:

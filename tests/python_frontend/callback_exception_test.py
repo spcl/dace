@@ -11,14 +11,14 @@ import dace
 
 def fail(value):
     try:
-        return 1 / (value - value)
+        return 1 / float(value - value)
     except ZeroDivisionError:
         raise ValueError("raised by callback") from None
 
 
 def make_object(value):
     try:
-        return {"value": 1 / (value - value)}
+        return {"value": 1 / float(value - value)}
     except ZeroDivisionError:
         raise KeyError("no object") from None
 

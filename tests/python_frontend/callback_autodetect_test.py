@@ -1119,6 +1119,11 @@ def test_disallowed_callback_slice():
         a = callbackfunc(arr)
         return arr + a[:20]
 
+    if dace.Config.get_bool("frontend", "use_nextgen"):
+        with pytest.raises(TypeError, match="not subscriptable"):  # As in Python
+            callback_in_condition(np.ones(20))
+        return
+
     with pytest.raises(DaceSyntaxError, match="cannot be sliced"):
         with pytest.warns(match="Automatically creating callback"):
             with pytest.warns(match="Cannot infer return type"):

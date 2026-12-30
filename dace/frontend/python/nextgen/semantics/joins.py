@@ -123,6 +123,8 @@ def merge_branches(
         if reference_merge:
             merged_descriptor = data.Reference.view(merged_descriptor)
         merged = state.context.add_container(name, merged_descriptor)
+        scalars = state.context.numpy_scalars
+        scalars[merged] = all(scalars.get(container, False) for container in path_containers if container is not None)
 
         for index, container in enumerate(path_containers):
             if container is None or container == merged:

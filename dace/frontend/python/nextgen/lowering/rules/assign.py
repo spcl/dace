@@ -39,6 +39,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms import (
     advanced_indexing,
     conflict,
     elementwise,
+    numpy_scalars,
     overlap,
     static_values,
 )
@@ -59,6 +60,14 @@ def _aliasing_required(statement: ast.stmt) -> bool:
 
 @rule(ast.Assign)
 def lower_assign(statement: ast.Assign, state: LoweringState) -> None:
+    target = statement.targets[0]
+    is_numpy = isinstance(target, ast.Name) and numpy_scalars.is_numpy_scalar(statement.value, state)
+    _lower_assign(statement, state)
+    if isinstance(target, ast.Name):
+        numpy_scalars.record_assignment(target.id, is_numpy, state)
+
+
+def _lower_assign(statement: ast.Assign, state: LoweringState) -> None:
     if hasattr(statement, "declared_result"):
         from dace.frontend.python.nextgen.lowering.rules.returns import lower_declared_result  # Avoid import loop
 

@@ -147,6 +147,11 @@ def is_literal_constant(value: Any) -> bool:
     return False
 
 
+def is_symbolic_slice(value: Any) -> bool:
+    """Whether a value is a ``slice`` object whose bounds or step are only known at run time."""
+    return isinstance(value, slice) and any(map(symbolic.issymbolic, (value.start, value.stop, value.step)))
+
+
 #: Ranks of kinds: a literal only changes the type of other operands if its own kind is higher (see NEP 50)
 _WEAK_SCALAR_RANKS = {bool: 0, int: 1, float: 2, complex: 3}
 

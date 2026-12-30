@@ -548,6 +548,8 @@ def _write_back(
                 source, definition = store_value(name, binding, value, statement, state)
                 new_nodes.append(definition)
             _check_copy(name, targets[name], source, point, statement, state)
+            scalars = state.context.numpy_scalars
+            scalars[targets[name]] = scalars.get(targets[name], False) and scalars.get(source, False)
             new_nodes.append(assignment_node(targets[name], source, state.context.containers))
             position = len(point.scope.children)
             if point.node is not None:

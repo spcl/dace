@@ -546,6 +546,8 @@ class ScheduleTreeScope(ScheduleTreeNode):
 
 #: The name that the code of callbacks uses for :func:`own_arrays`
 OWN_ARRAYS = "dace_own_arrays"
+#: The name that the code of callbacks uses for ``numpy``, which cannot refer to a variable of the program
+NUMPY = "dace_numpy"
 
 
 def own_arrays(value: Any) -> Any:
@@ -658,6 +660,7 @@ def build_synthesized_callback(source: str, name: str, namespace: dict[str, Any]
     # resolve it -- inside the callback ABI, where nothing could report why.
     namespace.setdefault("__builtins__", builtins)
     namespace.setdefault(OWN_ARRAYS, own_arrays)
+    namespace.setdefault(NUMPY, np)
     return types.FunctionType(function_code[0], namespace, name)
 
 
@@ -1074,6 +1077,8 @@ class PythonCodeNode(ContainerAccessNode):
     inputs: list[str] = field(default_factory=list)  #: Names of containers that the code reads
     outputs: list[str] = field(default_factory=list)  #: Names of containers that the code assigns
     symbols: list[str] = field(default_factory=list)  #: Names of symbols that the code reads
+    #: The types of inputs that are NumPy scalars, instead of Python numbers with the same C type (``"float64"``)
+    numpy_scalars: dict[str, str] = field(default_factory=dict)
     #: The function and the type hint that define the type of a name in ``outputs``, for errors if a value has another type
     result_hints: dict[str, tuple[str, str]] = field(default_factory=dict)
     modifies_arrays: bool = True  #: Whether the code may modify the contents of its input arrays
@@ -1102,7 +1107,8 @@ class PythonCodeNode(ContainerAccessNode):
         parameters = ", ".join(self.inputs + self.symbols)
         result = f"return {', '.join(self.outputs)}" if self.outputs else "pass"
         definition = ast.parse(f"def {self.outlined_function_name}({parameters}): {result}")
-        definition.body[0].body[:0] = self.code.code
+        conversions = [f"{name} = {NUMPY}.{dtype}({name})" for name, dtype in self.numpy_scalars.items()]
+        definition.body[0].body[:0] = ast.parse("\n".join(conversions)).body + self.code.code
         if self.result_hints:  # As the documentation, which is a part of the source code and of the function
             hints = [self.result_hints.get(name) for name in self.outputs]
             definition.body[0].body.insert(0, ast.Expr(ast.Constant(f"{dtypes.callback.RESULT_HINTS}{hints!r}")))
