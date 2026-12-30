@@ -1,21 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Scope-emission strategies (RAII bracket managers) for the new GPU codegen."""
 
-from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
-from dace import dtypes, subsets, symbolic
+from dace import dtypes, subsets
 from dace.codegen import common
-from dace.codegen.dispatcher import DefinedType, TargetDispatcher
+from dace.codegen.dispatcher import DefinedType
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.targets.cpp import sym2cpp
 from dace.codegen.targets.cuda import (
-    _named_idx,
-    _topy,
-    _widen_register,
-    chiplet_block_index,
+    block_index_definitions,
     kernel_launch_qualifiers,
-    prod,
 )
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg.scope import is_in_scope
@@ -26,166 +21,131 @@ if TYPE_CHECKING:
     from dace.codegen.targets.new_gpu import KernelSpec, NewGPUCodeGen
 
 
-class ScopeGenerationStrategy(ABC):
-    """Generates the code of the maps of one GPU schedule, ``SCHEDULE``."""
+def dispatch_and_deallocate(
+    codegen: "NewGPUCodeGen",
+    sdfg: SDFG,
+    cfg: ControlFlowRegion,
+    dfg_scope: ScopeSubgraphView,
+    state_id: int,
+    entry_node: nodes.MapEntry,
+    function_stream: CodeIOStream,
+    callsite_stream: CodeIOStream,
+) -> None:
+    codegen._dispatcher.dispatch_subgraph(
+        sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream, skip_entry_node=True
+    )
+    codegen._frame.deallocate_arrays_in_scope(sdfg, cfg, entry_node, function_stream, callsite_stream)
 
-    SCHEDULE: dtypes.ScheduleType = None
 
-    def __init__(self, codegen: "NewGPUCodeGen"):
-        self.codegen: NewGPUCodeGen = codegen
-        self._dispatcher: TargetDispatcher = codegen._dispatcher
-        self._current_kernel_spec: KernelSpec = codegen._current_kernel_spec
+def kernel_signature(kernel: "KernelSpec") -> str:
+    maxnreg, launch_bounds = kernel_launch_qualifiers(kernel.kernel_map_entry, kernel.block_dims)
+    return f"__global__ void {maxnreg} {launch_bounds} {kernel.kernel_name}({', '.join(kernel.args_typed)}) "
 
-    @abstractmethod
-    def generate(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg_scope: ScopeSubgraphView,
-        state_id: int,
-        function_stream: CodeIOStream,
-        callsite_stream: CodeIOStream,
-    ):
-        raise NotImplementedError("Abstract class")
 
-    def dispatch_and_deallocate(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg_scope: ScopeSubgraphView,
-        state_id: int,
-        entry_node: nodes.MapEntry,
-        function_stream: CodeIOStream,
-        callsite_stream: CodeIOStream,
-    ):
-        """Common tail of every ``generate``: dispatch the inner subgraph,
-        then deallocate scope-local arrays."""
-        self._dispatcher.dispatch_subgraph(
-            sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream, skip_entry_node=True
+def generate_kernel_scope(
+    codegen: "NewGPUCodeGen",
+    sdfg: SDFG,
+    cfg: ControlFlowRegion,
+    dfg_scope: ScopeSubgraphView,
+    state_id: int,
+    function_stream: CodeIOStream,
+    callsite_stream: CodeIOStream,
+) -> None:
+    """Writes a kernel: its parameters from the block index, and its body."""
+    with ScopeManager(cfg, dfg_scope, state_id, callsite_stream) as scope_manager:
+        scope_manager.open(prefix=kernel_signature(codegen._current_kernel_spec))
+        # Device code cannot read a host ``constexpr`` array at file scope
+        codegen._frame.generate_constants(sdfg, callsite_stream)
+
+        kernel_spec = codegen._current_kernel_spec
+        kernel_entry_node = kernel_spec.kernel_map_entry  # == dfg_scope.source_nodes()[0]
+        codegen.define_range_inputs(sdfg, cfg, state_id, kernel_entry_node, callsite_stream)
+
+        index_types = kernel_spec.index_types
+        chiplets, chunk = codegen._kernel_chiplet_count, codegen._kernel_chiplet_chunk
+        for param, expression in block_index_definitions(kernel_entry_node.map, index_types, chiplets, chunk):
+            dtype = index_types[param]
+            definition = f"{dtype.ctype} {param} = {expression};"
+            callsite_stream.write(definition, cfg, state_id, kernel_entry_node)
+            codegen._dispatcher.defined_vars.add(param, DefinedType.Scalar, dtype)
+
+        codegen._frame.allocate_arrays_in_scope(sdfg, cfg, kernel_entry_node, function_stream, callsite_stream)
+        if chiplets > 1:  # Leaves out the blocks that pad the grid
+            last = kernel_entry_node.map.range[-1][1]
+            scope_manager.open(condition=f"{kernel_entry_node.map.params[-1]} < {sym2cpp(last + 1)}")
+
+        dispatch_and_deallocate(
+            codegen, sdfg, cfg, dfg_scope, state_id, kernel_entry_node, function_stream, callsite_stream
         )
-        self.codegen._frame.deallocate_arrays_in_scope(sdfg, cfg, entry_node, function_stream, callsite_stream)
 
 
-class KernelScopeGenerator(ScopeGenerationStrategy):
-    SCHEDULE = dtypes.ScheduleType.GPU_Device
+def generate_warp_scope(
+    codegen: "NewGPUCodeGen",
+    sdfg: SDFG,
+    cfg: ControlFlowRegion,
+    dfg_scope: ScopeSubgraphView,
+    state_id: int,
+    function_stream: CodeIOStream,
+    callsite_stream: CodeIOStream,
+) -> None:
+    """Writes a warp map in a thread-block map: each warp runs one iteration."""
+    with ScopeManager(cfg, dfg_scope, state_id, callsite_stream) as scope_manager:
+        scope_manager.open()
+        kernel_spec = codegen._current_kernel_spec
+        block_dims = kernel_spec.block_dims
+        warpSize = common.gpu_warp_size()
 
-    def generate(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg_scope: ScopeSubgraphView,
-        state_id: int,
-        function_stream: CodeIOStream,
-        callsite_stream: CodeIOStream,
-    ):
-
-        with ScopeManager(cfg, dfg_scope, state_id, callsite_stream) as scope_manager:
-            scope_manager.open(prefix=self.kernel_signature(dfg_scope))
-            # Device code cannot read a host ``constexpr`` array at file scope
-            self.codegen._frame.generate_constants(sdfg, callsite_stream)
-
-            kernel_spec = self._current_kernel_spec
-            kernel_entry_node = kernel_spec.kernel_map_entry  # == dfg_scope.source_nodes()[0]
-            self.codegen.define_range_inputs(sdfg, cfg, state_id, kernel_entry_node, callsite_stream)
-
-            index_types = kernel_spec.index_types
-            chiplets, chunk = self.codegen._kernel_chiplet_count, self.codegen._kernel_chiplet_chunk
-            for param, expression in block_index_definitions(kernel_entry_node.map, index_types, chiplets, chunk):
-                dtype = index_types[param]
-                definition = f"{dtype.ctype} {param} = {expression};"
-                callsite_stream.write(definition, cfg, state_id, kernel_entry_node)
-                self._dispatcher.defined_vars.add(param, DefinedType.Scalar, dtype)
-
-            self.codegen._frame.allocate_arrays_in_scope(sdfg, cfg, kernel_entry_node, function_stream, callsite_stream)
-            if chiplets > 1:  # Leaves out the blocks that pad the grid
-                last = kernel_entry_node.map.range[-1][1]
-                scope_manager.open(condition=f"{kernel_entry_node.map.params[-1]} < {sym2cpp(last + 1)}")
-
-            self.dispatch_and_deallocate(
-                sdfg, cfg, dfg_scope, state_id, kernel_entry_node, function_stream, callsite_stream
-            )
-
-    def kernel_signature(self, dfg_scope: ScopeSubgraphView) -> str:
-        kernel_name = self._current_kernel_spec.kernel_name
-        kernel_args = self._current_kernel_spec.args_typed
-        block_dims = self._current_kernel_spec.block_dims
+        state_dfg = cfg.state(state_id)
         node = dfg_scope.source_nodes()[0]
+        scope_map = node.map
 
-        maxnreg, launch_bounds = kernel_launch_qualifiers(node, block_dims)
+        map_range = subsets.Range(scope_map.range[::-1])  # Reversed for potential better performance
+        warp_dim = len(map_range)
 
-        return f"__global__ void {maxnreg} {launch_bounds} {kernel_name}({', '.join(kernel_args)}) "
+        # These sizes and bounds may be symbolic.
+        num_threads_in_block = product(block_dims)
+        warp_dim_bounds = [max_elem + 1 for max_elem in map_range.max_element()]
+        num_warps = product(warp_dim_bounds)
 
+        id_type = common.gpu_thread_id_type()
 
-class WarpScopeGenerator(ScopeGenerationStrategy):
-    SCHEDULE = dtypes.ScheduleType.GPU_Warp
+        check_warp_map(sdfg, state_dfg, node, num_warps, num_threads_in_block, warpSize)
 
-    def generate(
-        self,
-        sdfg: SDFG,
-        cfg: ControlFlowRegion,
-        dfg_scope: ScopeSubgraphView,
-        state_id: int,
-        function_stream: CodeIOStream,
-        callsite_stream: CodeIOStream,
-    ):
+        flat_thread_idx_expr = codegen._get_thread_id()
+        threadID_name = "ThreadId_%s_%d_%d_%d" % (
+            scope_map.label,
+            cfg.cfg_id,
+            state_dfg.block_id,
+            state_dfg.node_id(node),
+        )
 
-        with ScopeManager(cfg, dfg_scope, state_id, callsite_stream) as scope_manager:
-            scope_manager.open()
-            kernel_spec = self._current_kernel_spec
-            block_dims = kernel_spec.block_dims
-            warpSize = common.gpu_warp_size()
+        callsite_stream.write(
+            f"{id_type.ctype} {threadID_name} = ({flat_thread_idx_expr}) / {warpSize};", cfg, state_id, node
+        )
+        codegen._dispatcher.defined_vars.add(threadID_name, DefinedType.Scalar, id_type)
 
-            state_dfg = cfg.state(state_id)
-            node = dfg_scope.source_nodes()[0]
-            scope_map = node.map
+        # Compute the map indices (the warp indices), in reverse parameter order.
+        for i in range(warp_dim):
+            var_name = scope_map.params[-i - 1]
+            expr = warp_index_expr(threadID_name, warp_dim_bounds, i)
+            callsite_stream.write(f"{id_type.ctype} {var_name} = {expr};", cfg, state_id, node)
+            codegen._dispatcher.defined_vars.add(var_name, DefinedType.Scalar, id_type)
 
-            map_range = subsets.Range(scope_map.range[::-1])  # Reversed for potential better performance
-            warp_dim = len(map_range)
+        codegen._frame.allocate_arrays_in_scope(sdfg, cfg, node, function_stream, callsite_stream)
 
-            # These sizes and bounds may be symbolic.
-            num_threads_in_block = product(block_dims)
-            warp_dim_bounds = [max_elem + 1 for max_elem in map_range.max_element()]
-            num_warps = product(warp_dim_bounds)
+        # Guard conditions for warp execution.
+        if num_warps * warpSize != num_threads_in_block:
+            condition = f"{threadID_name} < {sym2cpp(num_warps)}"
+            scope_manager.open(condition)
 
-            id_type = common.gpu_thread_id_type()
+        warp_range = [(start, end + 1, stride) for start, end, stride in map_range.ranges]
 
-            check_warp_map(sdfg, state_dfg, node, num_warps, num_threads_in_block, warpSize)
-
-            flat_thread_idx_expr = self.codegen._get_thread_id()
-            threadID_name = "ThreadId_%s_%d_%d_%d" % (
-                scope_map.label,
-                cfg.cfg_id,
-                state_dfg.block_id,
-                state_dfg.node_id(node),
-            )
-
-            callsite_stream.write(
-                f"{id_type.ctype} {threadID_name} = ({flat_thread_idx_expr}) / {warpSize};", cfg, state_id, node
-            )
-            self._dispatcher.defined_vars.add(threadID_name, DefinedType.Scalar, id_type)
-
-            # Compute the map indices (the warp indices), in reverse parameter order.
-            for i in range(warp_dim):
-                var_name = scope_map.params[-i - 1]
-                expr = warp_index_expr(threadID_name, warp_dim_bounds, i)
-                callsite_stream.write(f"{id_type.ctype} {var_name} = {expr};", cfg, state_id, node)
-                self._dispatcher.defined_vars.add(var_name, DefinedType.Scalar, id_type)
-
-            self.codegen._frame.allocate_arrays_in_scope(sdfg, cfg, node, function_stream, callsite_stream)
-
-            # Guard conditions for warp execution.
-            if num_warps * warpSize != num_threads_in_block:
-                condition = f"{threadID_name} < {sym2cpp(num_warps)}"
+        for var_name, (start, _, stride) in zip(scope_map.params[::-1], warp_range):
+            condition = strided_range_guard(var_name, start, stride)
+            if condition:
                 scope_manager.open(condition)
 
-            warp_range = [(start, end + 1, stride) for start, end, stride in map_range.ranges]
-
-            for var_name, (start, _, stride) in zip(scope_map.params[::-1], warp_range):
-                condition = strided_range_guard(var_name, start, stride)
-                if condition:
-                    scope_manager.open(condition)
-
-            self.dispatch_and_deallocate(sdfg, cfg, dfg_scope, state_id, node, function_stream, callsite_stream)
+        dispatch_and_deallocate(codegen, sdfg, cfg, dfg_scope, state_id, node, function_stream, callsite_stream)
 
 
 def check_warp_map(sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, num_warps, num_threads, warp_size: int) -> None:
@@ -257,29 +217,3 @@ def strided_range_guard(var_name: str, start, stride) -> str:
         expr = var_name if start == 0 else f"({var_name} - ({sym2cpp(start)}))"
         terms.append(f"{expr} % ({sym2cpp(stride)}) == 0")
     return " && ".join(terms)
-
-
-def block_index_definitions(
-    gpu_map: nodes.Map, index_types: dict[str, dtypes.typeclass], chiplets: int, chunk: symbolic.SymbolicType
-) -> list[tuple[str, str]]:
-    """``(parameter, expression)`` for every parameter of a kernel map.
-
-    The last parameter runs over ``x``. Those past the third share ``z``.
-    """
-    ranges = gpu_map.range.ranges[::-1]
-    sizes = gpu_map.range.size()[::-1]
-    result = []
-    for dim, (param, (begin, _, step)) in enumerate(zip(gpu_map.params[::-1], ranges)):
-        index = _widen_register(f"blockIdx.{_named_idx(min(dim, 2))}", index_types[param])
-        if dim == 0 and chiplets > 1:
-            index = chiplet_block_index(index, chiplets, chunk)
-        if dim >= 2 and len(ranges) > 3:
-            index = f"({index} / ({_topy(prod(sizes[dim + 1 :]))}))"
-        if dim > 2:
-            index = f"({index} % ({_topy(sizes[dim])}))"
-        if step != 1:
-            index = f"({_topy(step)} * {index})"
-        if begin != 0:
-            index = f"({index} + {_topy(begin)})"
-        result.append((param, index))
-    return result

@@ -1,4 +1,6 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+
+import re
 
 import networkx as nx
 import numpy as np
@@ -290,9 +292,7 @@ if res[neighbor] == -1:
     state.add_memlet_path(s_frontier_io, front_out, memlet=dace.Memlet.simple(front_out.data, "0"))
 
 
-@pytest.mark.gpu
-@pytest.mark.old_gpu_codegen_only  # uses SDFG Stream data descriptors (not supported by new GPU codegen)
-def test_persistent_fusion():
+def _bfs_in_persistent_kernels() -> dace.SDFG:
     sdfg, s_init = _make_sdfg()
 
     sdfg.apply_gpu_transformations(validate=False, simplify=False)  # Only validate after fusion
@@ -313,6 +313,12 @@ def test_persistent_fusion():
     transform.apply(sdfg)
 
     sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.gpu
+def test_persistent_fusion():
+    sdfg = _bfs_in_persistent_kernels()
 
     V = 1024
     E = 2048
@@ -347,7 +353,6 @@ def test_persistent_fusion():
 
 
 @pytest.mark.gpu
-@pytest.mark.old_gpu_codegen_only  # uses SDFG Stream data descriptors (not supported by new GPU codegen)
 def test_persistent_fusion_interstate():
     N = dace.symbol("N", dtype=dace.int64)
 
@@ -430,6 +435,19 @@ def test_persistent_fusion_rejects_return():
     assert not GPUPersistentKernel.can_be_applied(sdfg, SubgraphView(sdfg, kernel_blocks))
 
 
+# Reproducer (never remove): the search read its counter without waiting for the updates, and emptied undeclared queues
+# (#2259, the tests above with the new generator)
+def test_the_search_waits_for_its_counters_and_empties_its_queues():
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        code = "".join(c.clean_code for c in _bfs_in_persistent_kernels().generate_code() if c.language == "cu")
+    update = code.index("reduce_atomic(count2")
+    assert "this_grid().sync()" in code[update : code.index("= count2[0]", update)]
+    queues = re.findall(r"auto &__stream = (\w+);", code)
+    assert len(queues) == 2
+    for queue in queues:
+        assert re.search(rf"\b{queue}\.push\(", code)
+
+
 # Actual execution
 
 if __name__ == "__main__":
@@ -437,3 +455,4 @@ if __name__ == "__main__":
     test_persistent_fusion_interstate()
     test_persistent_fusion_keeps_data_used_in_regions_outside()
     test_persistent_fusion_rejects_return()
+    test_the_search_waits_for_its_counters_and_empties_its_queues()

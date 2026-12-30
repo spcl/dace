@@ -280,6 +280,18 @@ def test_pooled_array_is_freed_once(implementation, lifetime):
         assert frees[0] > code.index("__dace_exit_"), "a persistent pooled array is released before exit"
 
 
+# Reproducer (never remove): the instrumentation of a state that releases a pooled array ended twice (#2259 review 4, 1)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_timed_state_that_releases_a_pooled_array_ends_once(implementation):
+    sdfg = pooled_through_two_states(dace.AllocationLifetime.Global)
+    for state in sdfg.states():
+        state.instrument = dace.InstrumentationType.Timer
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = next(obj.clean_code for obj in sdfg.generate_code() if obj.title == "Frame")
+    begins, ends = (re.findall(rf"auto (__dace_{when}\w*)", code) for when in ("tbegin", "tend"))
+    assert begins and len(ends) == len(set(ends)) == len(begins)
+
+
 def add_pooled_kernels(state: dace.SDFGState) -> None:
     """``pooled[j] = j`` and ``A[j] = pooled[j]``, in one kernel each."""
     pooled = state.add_access("pooled")
@@ -408,3 +420,5 @@ if __name__ == "__main__":
     test_memory_pool_multistate()
     for branch_condition in (0, 1):
         test_memory_pool_if_states(branch_condition)
+    for generator in ("old", "new"):
+        test_a_timed_state_that_releases_a_pooled_array_ends_once(generator)

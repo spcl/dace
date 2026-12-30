@@ -1,13 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The pass order of the preprocessing pipeline, and ``wire_gpu_stream`` run twice."""
+"""The wiring of the GPU stream: run twice, on a nested SDFG, and with stream numbers on nodes."""
 
 import pytest
 
 import dace
 from dace import SDFG, dtypes
 from dace.memlet import Memlet
-from dace.sdfg.utils import dfs_topological_sort
-from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     is_stream_wiring_applied,
@@ -68,18 +67,15 @@ def test_a_node_may_only_ask_for_stream_0(stream):
         wire_gpu_stream(sdfg)
 
 
-def test_preprocess_pipeline_lists_its_passes_in_execution_order():
-    """The passes of GPUCodegenPreprocessPipeline run in the order it lists them, up to ReinferConnectorTypes, the
-    last; the dependencies the pipeline appends after it may run in between."""
-    pipeline = GPUCodegenPreprocessPipeline()
-    names = [type(p).__name__ for p in pipeline.passes]
-    listed = pipeline.passes[: names.index("ReinferConnectorTypes") + 1]
-    executed = [p for p in dfs_topological_sort(pipeline._make_dependency_graph()) if any(p is q for q in listed)]
-    assert [type(p).__name__ for p in executed] == [type(p).__name__ for p in listed]
+def test_the_stream_is_wired_on_the_root_only():
+    outer, inner = dace.SDFG("outer"), dace.SDFG("inner")
+    inner._parent_sdfg = outer
+    with pytest.raises(ValueError, match="root SDFG"):
+        GPUStreamWiring().apply_pass(inner, {})
 
 
 if __name__ == "__main__":
-    test_preprocess_pipeline_lists_its_passes_in_execution_order()
+    test_the_stream_is_wired_on_the_root_only()
     test_pipeline_idempotent_on_simple_sdfg()
     for stream_id in (None, 0, 1):
         test_a_node_may_only_ask_for_stream_0(stream_id)

@@ -128,16 +128,61 @@ def test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thre
     assert lower(sdfg) == 2
     code = next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
 
-    guards = (
-        r"if \(blockIdx\.x == 0 && threadIdx\.x == 0 && threadIdx\.y == 0 && threadIdx\.z == 0\)",
-        r"if \(\(?\(?__dace_blk == 0\)? && \(?__dace_tid == 0\)?\)?\)",
-    )
-    write = code.index("f = 1;")
-    assert any(match.start() < write for guard in guards for match in re.finditer(guard, code))
+    old = dace.Config.get("compiler", "cuda", "implementation") == "old"
+    if old:
+        guard = "if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0)"
+        assert code.index(guard) < code.index("f = 1;")
+    else:
+        # The first block runs a thread-block map of one iteration, which calls the function with the write
+        write = re.search(r"DACE_DFI void (\w+)\([^)]*\) \{[^}]*f = 1;", code)
+        assert re.search(
+            rf"if \(+__dace_blk == 0\)+ \{{.*if \(__dace_once < 1\) \{{.*{write.group(1)}\(", code, re.DOTALL
+        )
     # The old generator ends every state with a grid barrier. Nothing here reads what another block wrote.
-    syncs_grid = dace.Config.get("compiler", "cuda", "implementation") == "old"
-    assert ("LaunchCooperativeKernel" in code) == syncs_grid
-    assert ("this_grid().sync();" in code) == syncs_grid
+    assert ("LaunchCooperativeKernel" in code) == old
+    assert ("this_grid().sync();" in code) == old
+
+
+# Reproducer (never remove): a chain of tasklets that one thread runs was refused for a missing barrier (#2259 review 4, 2)
+@pytest.mark.new_gpu_codegen_only
+def test_one_thread_may_read_what_it_wrote_outside_the_maps():
+    sdfg = persistent_kernel(tiled=False, name="serial_chain")
+    for name in ("first", "second"):
+        sdfg.add_array(name, [1], dace.int32, storage=GPU_GLOBAL)
+    state, kernel = sdfg.start_state, kernel_of(sdfg)
+    body = dace.SDFG("chain")
+    for name in ("first", "second"):
+        body.add_array(name, [1], dace.int32, storage=GPU_GLOBAL)
+    chain = body.add_state()
+    start = chain.add_tasklet("start", {}, {"o"}, "o = 1")
+    between = chain.add_access("first")
+    increase = chain.add_tasklet("increase", {"i"}, {"o"}, "o = i + 1")
+    chain.add_edge(start, "o", between, None, dace.Memlet("first[0]"))
+    chain.add_edge(between, None, increase, "i", dace.Memlet("first[0]"))
+    chain.add_edge(increase, "o", chain.add_write("second"), None, dace.Memlet("second[0]"))
+    call = state.add_nested_sdfg(body, {}, {"first", "second"})
+    state.add_nedge(kernel, call, dace.Memlet())
+    for name in ("first", "second"):
+        state.add_memlet_path(
+            call, state.exit_node(kernel), state.add_write(name), src_conn=name, memlet=dace.Memlet(f"{name}[0]")
+        )
+    code = next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
+    assert "LaunchKernel" in code and "dim3(32, 1, 1)" in code
+
+
+# Reproducer (never remove): a persistent kernel in a map of the host was not lowered (#2259 review 4, 4)
+def test_a_persistent_kernel_in_a_host_map_is_lowered():
+    sdfg = persistent_kernel(tiled=False, name="in_host_map")
+    state, kernel = sdfg.start_state, kernel_of(sdfg)
+    entry, exit_node = state.add_map("host", {"k": "0:2"}, schedule=dace.dtypes.ScheduleType.Sequential)
+    for edge in state.in_edges(kernel):
+        state.remove_edge(edge)
+        state.add_edge_pair(entry, kernel, edge.src, edge.data, internal_connector=edge.dst_conn)
+    for edge in state.out_edges(state.exit_node(kernel)):
+        state.remove_edge(edge)
+        state.add_edge_pair(exit_node, edge.src, edge.dst, edge.data, internal_connector=edge.src_conn)
+    sdfg.validate()
+    assert lower(sdfg) == 2
 
 
 @pytest.mark.gpu
@@ -279,6 +324,9 @@ if __name__ == "__main__":
     for tiled in [False, True]:
         test_a_device_map_of_a_persistent_kernel_becomes_a_grid_stride_loop(tiled)
     test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thread()
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        test_one_thread_may_read_what_it_wrote_outside_the_maps()
+    test_a_persistent_kernel_in_a_host_map_is_lowered()
     test_a_thread_block_map_with_a_dynamic_range_runs_in_each_thread_of_a_thread_strided_loop()
     for tiled in [False, True]:
         test_the_lowered_persistent_kernel_computes_each_element_once(tiled)

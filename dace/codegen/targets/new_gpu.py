@@ -13,18 +13,18 @@ from dace.codegen.exceptions import CodegenError
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.targets import cpp
 from dace.codegen.targets.cpp import mangle_dace_state_struct_name, ptr, sym2cpp
-from dace.codegen.targets.cuda import CUDACodeGen, dynamic_shared_memory_request, mark_device_queues
-from dace.codegen.targets.new_gpu_scopes import KernelScopeGenerator, WarpScopeGenerator
-from dace.frontend import operations
+from dace.codegen.targets.cuda import CUDACodeGen, accumulate_call, mark_device_queues, shared_to_global_1d
+from dace.codegen.targets.new_gpu_scopes import generate_kernel_scope, generate_warp_scope
 from dace.libraries.standard.environments.cuda import CooperativeLaunch
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, ScopeSubgraphView, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.sdfg.scope import is_in_scope, scope_contains_scope
+from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation import gpu_helpers
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
+from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import copy_site
 from dace.transformation.passes.gpu_specialization.insert_kernel_barriers import InsertKernelBarriers
 
 if TYPE_CHECKING:
@@ -46,11 +46,6 @@ GPU_STREAM = common.gpu_stream_expr(0)
 
 #: The stream parameter of a kernel wrapper
 KERNEL_STREAM_ARG = "gpu_stream"
-
-
-def copy_site(state: SDFGState, src_node: nodes.Node, dst_node: nodes.Node) -> nodes.Node:
-    """The node whose scope runs a copy: the source, or the destination if it lies inside the scope of the source."""
-    return dst_node if scope_contains_scope(state.scope_dict(), src_node, dst_node) else src_node
 
 
 @registry.autoregister_params(name="new_gpu")
@@ -153,9 +148,7 @@ class NewGPUCodeGen(CUDACodeGen):
 
             self._in_device_code = True
 
-            KernelScopeGenerator(codegen=self).generate(
-                sdfg, cfg, dfg_scope, state_id, kernel_function_stream, kernel_stream
-            )
+            generate_kernel_scope(self, sdfg, cfg, dfg_scope, state_id, kernel_function_stream, kernel_stream)
 
             self._localcode.write(scope_entry_stream.getvalue())
             self._localcode.write(kernel_stream.getvalue() + "\n")
@@ -179,7 +172,7 @@ class NewGPUCodeGen(CUDACodeGen):
         if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
             self.generate_devicelevel_scope(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
         elif schedule == dtypes.ScheduleType.GPU_Warp:
-            WarpScopeGenerator(codegen=self).generate(sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
+            generate_warp_scope(self, sdfg, cfg, dfg_scope, state_id, function_stream, callsite_stream)
         else:
             raise NotImplementedError(
                 f"GPU code generation does not implement {schedule.name} maps nested in a kernel "
@@ -204,13 +197,8 @@ class NewGPUCodeGen(CUDACodeGen):
 
             data_desc = sdfg.arrays[name]
             self._in_device_code = False
-            host_ptrname = cpp.ptr(name, data_desc, sdfg, self._frame)
-
-            is_global: bool = data_desc.lifetime.outlives_sdfg
-            defined_type, dtype = dispatcher.defined_vars.get(host_ptrname, is_global=is_global)
-            read_only = name in kernel_constants or dispatcher.defined_vars.is_read_only(
-                host_ptrname, is_global=is_global
-            )
+            defined_type, dtype, read_only = self.host_definition(name, data_desc, sdfg)
+            read_only = read_only or name in kernel_constants
 
             self._in_device_code = True
             device_ptrname = cpp.ptr(name, data_desc, sdfg, self._frame)
@@ -301,11 +289,6 @@ class NewGPUCodeGen(CUDACodeGen):
         kernel_args_as_input = kernel_spec.args_as_input
         kernel_launch_args_typed = kernel_spec.kernel_wrapper_args_typed
 
-        grid_dims = kernel_spec.grid_dims
-        block_dims = kernel_spec.block_dims
-        gdims = ", ".join(sym2cpp(grid_dims))
-        bdims = ", ".join(sym2cpp(block_dims))
-
         self._localcode.write(
             f"""
             DACE_EXPORTED void __dace_runkernel_{kernel_name}({", ".join(kernel_launch_args_typed)});
@@ -320,44 +303,17 @@ class NewGPUCodeGen(CUDACodeGen):
 
         self.define_range_inputs(sdfg, cfg, state_id, scope_entry, self._localcode)
 
-        # Skips the launch of a grid not statically non-empty when it is empty at runtime
-        single_dimchecks = [f"(({sym2cpp(gdim)}) <= 0)" for gdim in grid_dims if (gdim > 0) != True]
-
-        dimcheck = " || ".join(single_dimchecks)
-
-        if dimcheck:
-            self._localcode.write(
-                f"""
-                    if ({dimcheck}) {{
-                        return;
-                    }}""",
-                cfg,
-                state_id,
-                scope_entry,
-            )
-
-        # The bytes of dynamic shared memory the kernel uses (see ``gpu_shared_memory.PlanSharedMemory``)
-        dynsmem_size = scope_entry._cuda_dynamic_shared_memory
-        self._localcode.write(
-            dynamic_shared_memory_request(kernel_name, scope_entry._cuda_static_shared_memory, dynsmem_size),
+        self.write_kernel_launch(
+            kernel_name,
+            scope_entry,
+            kernel_spec.grid_dims,
+            kernel_spec.block_dims,
+            ["(void *)&" + arg for arg in kernel_args_as_input],
+            KERNEL_STREAM_ARG,
+            kernel_spec.synchronizes_grid,
             cfg,
             state_id,
-            scope_entry,
         )
-        # A grid barrier needs every block resident at once, which only a cooperative launch guarantees
-        launch = "LaunchCooperativeKernel" if kernel_spec.synchronizes_grid else "LaunchKernel"
-        kargs = ", ".join(["(void *)&" + arg for arg in kernel_args_as_input]) or "nullptr"
-        self._localcode.write(
-            f"""
-            void  *{kernel_name}_args[] = {{ {kargs} }};
-            gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), dim3({bdims}), {kernel_name}_args, {sym2cpp(dynsmem_size)}, {KERNEL_STREAM_ARG});
-            """,
-            cfg,
-            state_id,
-            scope_entry,
-        )
-
-        self._localcode.write(f'DACE_KERNEL_LAUNCH_CHECK(__err, "{kernel_name}", {gdims}, {bdims});\n')
 
         self._localcode.write("}", cfg, state_id, scope_entry)
 
@@ -441,14 +397,9 @@ class NewGPUCodeGen(CUDACodeGen):
                 f"Block-level reduction copy {src_node.data} -> {dst_node.data} ({src.storage} -> {dst.storage}, "
                 f"shape {copy_shape}): only a static 1-D GPU_Shared -> GPU_Global one is implemented"
             )
-        redtype = operations.detect_reduction_type(edge.data.wcr)
-        if redtype == dtypes.ReductionType.Custom:
-            accum, custom = "::template Accum", [cpp.unparse_cr(sdfg, edge.data.wcr, dst.dtype)]
-        else:
-            accum, custom = f"::template Accum<dace::ReductionType::{redtype.name}>", []
-        bdims = ", ".join(sym2cpp(b) for b in self._current_kernel_spec.block_dims)
-        args = ", ".join([src_expr, sym2cpp(src_strides[0]), dst_expr, sym2cpp(dst_strides[0])] + custom)
-        return f"dace::SharedToGlobal1D<{dst.dtype.ctype}, {bdims}, {sym2cpp(copy_shape[0])}, true>{accum}({args});"
+        accumulate, custom = accumulate_call(sdfg, edge.data.wcr, dst.dtype)
+        args = [src_expr, sym2cpp(src_strides[0]), dst_expr, sym2cpp(dst_strides[0]), *custom]
+        return shared_to_global_1d(dst.dtype, self._block_dims, copy_shape[0], True, accumulate, args)
 
     def state_dispatch_predicate(self, sdfg, state):
         """Return True iff this codegen should drive code emission for ``state``.
@@ -476,27 +427,14 @@ class NewGPUCodeGen(CUDACodeGen):
         callsite_stream: CodeIOStream,
         generate_state_footer: bool = False,
     ):
-        self._frame.generate_state(sdfg, cfg, state, function_stream, callsite_stream)
-
-        # Release the pooled arrays this state uses last. Its kernels may still run, so the release goes to the stream.
+        self._frame.generate_state(sdfg, cfg, state, function_stream, callsite_stream, generate_state_footer=False)
         if not self._in_device_code:
-            backend = self.backend
-            for (pool_sdfg, name), (pool_state, _) in self.pool_release.items():
-                if (pool_sdfg is not sdfg) or (pool_state is not state):
-                    continue
+            self.release_pooled_arrays(sdfg, state, callsite_stream)
+        self.finish_state(sdfg, cfg, state, function_stream, callsite_stream)
 
-                data_descriptor = pool_sdfg.arrays[name]
-                ptrname = ptr(name, data_descriptor, pool_sdfg, self._frame)
-
-                if isinstance(data_descriptor, dt.Array) and data_descriptor.start_offset != 0:
-                    ptrname = f"({ptrname} - {sym2cpp(data_descriptor.start_offset)})"
-
-                callsite_stream.write(f"DACE_GPU_CHECK({backend}FreeAsync({ptrname}, {GPU_STREAM}));\n", pool_sdfg)
-                self._emit_sync(callsite_stream)
-
-        for instr in self._frame._dispatcher.instrumentation.values():
-            if instr is not None:
-                instr.on_state_end(sdfg, cfg, state, callsite_stream, function_stream)
+    def pool_free_statement(self, ptrname: str) -> str:
+        # The kernels of the state may still run, so the release goes to their stream
+        return f"DACE_GPU_CHECK({self.backend}FreeAsync({ptrname}, {GPU_STREAM}));\n"
 
     def generate_node(
         self,

@@ -9,7 +9,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, data, dtypes, subsets, symbolic
-from dace.libraries.standard.environments.cuda import BlockBarrier, BlockCollective
+from dace.libraries.standard.environments.cuda import BlockBarrier, BlockCollective, QueueReset
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import scope_contains_scope
@@ -61,11 +61,14 @@ class Effects:
     block_collective: bool = False
     #: Its writes complete by an event that their readers wait for, so a barrier does not make them visible
     own_event: bool = False
+    #: It empties the queues it writes to
+    queue_reset: bool = False
 
 
 TASKLET_EFFECTS: dict[str, Effects] = {
     BlockBarrier.full_class_path(): Effects(block_barrier=True),
     BlockCollective.full_class_path(): Effects(block_collective=True),
+    QueueReset.full_class_path(): Effects(queue_reset=True),
 }
 
 
@@ -176,20 +179,21 @@ class KernelAccesses:
         return min((self.levels.get(name, Level.GRID) for name in names), default=Level.GRID)
 
     def solve(self) -> tuple[dict[Any, Level], OrderedSet]:
-        levels = {fact.target: Level.GRID for fact in self.facts}
         changing = OrderedSet(fact.target for fact in self.facts if fact.changes)
         common = OrderedSet(s for fact in self.facts for s in (fact.target, *fact.sources) if self.is_common(s))
+        levels = {fact.target: Level.GRID for fact in self.facts}
+        for container in common:
+            # All threads that read one element of it get the same value, but each pops its own from a queue
+            levels[container] = Level.THREAD if self.is_queue(container) else self.widest
         before = None
         while before != (levels, len(changing)):
             before = (dict(levels), len(changing))
             for fact in self.facts:
-                sources = [levels.get(source, Level.GRID) for source in fact.sources]
-                levels[fact.target] = min([levels[fact.target], fact.limit, *sources])
+                if fact.target not in common:
+                    sources = [levels.get(source, Level.GRID) for source in fact.sources]
+                    levels[fact.target] = min([levels[fact.target], fact.limit, *sources])
                 if any(source in changing for source in fact.sources):
                     changing.add(fact.target)
-            for container in common:
-                # All threads that read one element of it get the same value, but each pops its own from a queue
-                levels[container] = Level.THREAD if self.is_queue(container) else self.widest
         return levels, changing | common
 
     def learn_scope(self, state: SDFGState, scope: nodes.EntryNode | None, controls: tuple, maps: dict) -> None:
@@ -199,7 +203,8 @@ class KernelAccesses:
                 self.learn_map(state, node, controls, maps)
             elif isinstance(node, nodes.NestedSDFG):
                 for symbol, value in node.symbol_mapping.items():
-                    sources = self.names(state.sdfg, symbolic.symlist(value), state)
+                    # A mapping may hold strings, in which ``symlist`` finds no symbols
+                    sources = self.names(state.sdfg, symbolic.symlist(symbolic.pystr_to_symbolic(value)), state)
                     self.facts.append(Fact((node.sdfg, symbol), sources))
                     if (state.sdfg, str(value)) in self.axes:
                         self.axes[(node.sdfg, symbol)] = self.axes[(state.sdfg, str(value))]
@@ -368,7 +373,8 @@ class KernelAccesses:
             found |= self.reads(state.sdfg, edge.data.free_symbols, node.label, state)
             kind = READ if edge.dst is node else self.write_kind(state, edge)
             for access in self.access(state, node, edge.data.data, kind, edge.data.subset):
-                found.add(replace(access, own_event=effects.own_event))
+                kind = WRITE if effects.queue_reset else access.kind
+                found.add(replace(access, kind=kind, own_event=effects.own_event))
         if effects.block_barrier:
             found.add(
                 Access((state.sdfg, f"scratch memory of {node.guid}"), WRITE, node.label, Level.BLOCK, collective=True)
@@ -382,6 +388,7 @@ class KernelAccesses:
             block_barrier=any(e.block_barrier for e in declared),
             block_collective=any(e.block_collective for e in declared),
             own_event=any(e.own_event for e in declared),
+            queue_reset=any(e.queue_reset for e in declared),
         )
 
     def is_block_collective(self, state: SDFGState, node: nodes.Node) -> bool:
@@ -504,10 +511,15 @@ def used_names(edge: Any) -> OrderedSet:
     return OrderedSet() if edge.data.is_empty() else OrderedSet([edge.data.data, *map(str, edge.data.free_symbols)])
 
 
+def copy_site(state: SDFGState, source: nodes.AccessNode, target: nodes.AccessNode) -> nodes.AccessNode:
+    """The end whose scope runs a copy between access nodes: the target if it lies in a scope below the source."""
+    scopes = state.scope_dict()
+    is_staged_in = scopes[source] is not scopes[target] and scope_contains_scope(scopes, source, target)
+    return target if is_staged_in else source
+
+
 def direct_copies(state: SDFGState, node: nodes.AccessNode) -> Iterable[tuple[Any, nodes.AccessNode, nodes.AccessNode]]:
     """The :func:`access_node_edges` that run where ``node`` is, not at their other end."""
-    scopes = state.scope_dict()
     for edge, source, target in access_node_edges(state, node):
-        is_staged_in = scopes[source] is not scopes[target] and scope_contains_scope(scopes, source, target)
-        if node is (target if is_staged_in else source):
+        if node is copy_site(state, source, target):
             yield edge, source, target

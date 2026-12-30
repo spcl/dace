@@ -106,6 +106,28 @@ def same_iteration(inner_maps: list[InnerMap]) -> bool:
     return True
 
 
+def writes_beside(state: SDFGState, scope: nodes.EntryNode | None, inner_maps: OrderedSet[nodes.MapEntry]) -> bool:
+    """Whether code in ``scope`` that is not in one of ``inner_maps`` writes memory that threads share. A kernel that
+    absorbs the maps would run this code once per iteration of them, and beside threads that still write its inputs."""
+    for node in state.scope_children()[scope]:
+        if isinstance(node, nodes.EntryNode):
+            if node not in inner_maps and writes_beside(state, node, inner_maps):
+                return True
+        elif isinstance(node, nodes.NestedSDFG):
+            if any(writes_beside(nested, None, inner_maps) for nested in node.sdfg.states()):
+                return True
+        elif not isinstance(node, nodes.ExitNode):
+            for edge in state.out_edges(node):
+                target = state.memlet_path(edge)[-1].dst
+                if edge.data.is_empty() or not isinstance(target, nodes.AccessNode):
+                    continue
+                if isinstance(node, nodes.AccessNode) and sdutil.get_view_edge(state, target) is edge:
+                    continue
+                if target.desc(state).storage in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES:
+                    return True
+    return False
+
+
 def separate_device_maps(sdfg: SDFG) -> None:
     """Moves each top-level ``GPU_Device`` map of a state of ``sdfg``, with what it needs, into a state of its own."""
     for state in list(sdfg.states()):
@@ -146,8 +168,8 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
 
     The kernel absorbs the parameters of the maps below it; siblings sharing a parameter get the bounding box of
     their ranges, and each guard keeps the iterations its body owns. Bounds must be evaluable where the kernel is
-    launched. Siblings that touch the same elements in different iterations cannot share a kernel: the kernel is split
-    into one kernel per sibling, or, if it cannot be split, they stay nested and code generation synchronizes the grid
+    launched. Siblings that touch the same elements in different iterations cannot share a kernel, nor can other code
+    of the kernel that writes shared or global memory: the kernel is split into one kernel per part, or, if it cannot be split, they stay nested and code generation synchronizes the grid
     between them. ``GPU_Device`` maps in a ``GPU_Persistent`` kernel are :class:`LowerPersistentGPUMaps`' work.
     """
 
@@ -282,7 +304,18 @@ def split(state: SDFGState, kernel: nodes.MapEntry) -> None:
         # Fission splits a nested SDFG at its states
         matched["nested_sdfg"] = children[0]
         separate_device_maps(children[0].sdfg)
+    # Fission cannot order its parts by an edge without data
+    scopes = [(state, kernel)] if len(matched) == 1 else [(part, None) for part in children[0].sdfg.states()]
+    ordered = any(
+        edge.data.is_empty() and isinstance(edge.dst, (nodes.CodeNode, nodes.EntryNode))
+        for part, scope in scopes
+        for node in part.scope_children()[scope]
+        if isinstance(node, (nodes.CodeNode, nodes.ExitNode)) and node is not state.exit_node(kernel)
+        for edge in part.out_edges(node)
+    )
     try:
+        if ordered:
+            raise ValueError("The parts are ordered by edges without data")
         MapFission.apply_to(state.sdfg, expr_index=len(matched) - 1, verify=True, **matched)
     except ValueError:
         warnings.warn(
@@ -347,7 +380,7 @@ def lower_kernel(state: SDFGState, kernel: nodes.MapEntry) -> int:
     """Absorbs the device maps below ``kernel`` one layer at a time; a layer that cannot share it splits it."""
     lowered = 0
     while inner_maps := list(gpu_maps_below(state, kernel)):
-        if not same_iteration(inner_maps):
+        if not same_iteration(inner_maps) or writes_beside(state, kernel, OrderedSet(m for _, m in inner_maps)):
             split(state, kernel)
             return lowered
         lowered += absorb(state, kernel, inner_maps)

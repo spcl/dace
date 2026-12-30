@@ -14,7 +14,7 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import StateSubgraphView
-from dace.transformation import helpers, transformation
+from dace.transformation import gpu_helpers, helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.lower_nested_gpu_device_maps import has_map, is_gpu_device_map
 from dace.utils import find_new_name
@@ -25,9 +25,6 @@ THREAD_POSITION = {
     "tid": "threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)",
     "nthr": "blockDim.x * blockDim.y * blockDim.z",
 }
-
-#: The label of the state that reads :data:`THREAD_POSITION`
-GRID_POSITION_STATE = "persistent_ids"
 
 
 def is_persistent_map(node: nodes.Node) -> bool:
@@ -71,13 +68,7 @@ class LowerPersistentGPUMaps(ppl.Pass):
         return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes))
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
-        kernels = [
-            (state, node)
-            for nsdfg in sdfg.all_sdfgs_recursive()
-            for state in nsdfg.states()
-            for node in state.scope_children()[None]
-            if is_persistent_map(node)
-        ]
+        kernels = [(state, kernel) for _, state, kernel in gpu_helpers.gpu_kernels(sdfg) if is_persistent_map(kernel)]
         # Names are fresh in the whole tree, so they are unique and the same on every run of the same SDFG
         taken = OrderedSet(name for nsdfg in sdfg.all_sdfgs_recursive() for name in (*nsdfg.symbols, *nsdfg.arrays))
         labels = OrderedSet()
@@ -153,12 +144,9 @@ def lower_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> int:
 
 def add_grid_position(call: nodes.NestedSDFG, kernel: nodes.Map) -> tuple[SDFGState, dict[str, str]]:
     """Passes the block and the number of blocks of ``kernel`` to its body, and adds a start state that reads the
-    :data:`THREAD_POSITION` once, unless there is one; returns that state and the symbols, by the keys ``blk``, ``nblk``, ``tid`` and
+    :data:`THREAD_POSITION` once; returns that state and the symbols, by the keys ``blk``, ``nblk``, ``tid`` and
     ``nthr``."""
     body = call.sdfg
-    known = {key: f"__dace_{key}" for key in ("blk", "nblk", *THREAD_POSITION)}
-    if body.start_block.label == GRID_POSITION_STATE and body.symbols.keys() >= OrderedSet(known.values()):
-        return body.start_block, known
     taken = OrderedSet(body.symbols) | OrderedSet(body.arrays) | OrderedSet(body.free_symbols)
     ids: dict[str, str] = {}
     for key in ("blk", "nblk", *THREAD_POSITION):
@@ -169,7 +157,7 @@ def add_grid_position(call: nodes.NestedSDFG, kernel: nodes.Map) -> tuple[SDFGSt
     call.symbol_mapping[ids["blk"]] = symbolic.pystr_to_symbolic(kernel.params[0])
     call.symbol_mapping[ids["nblk"]] = kernel.range.size()[0]
     start = body.start_block
-    id_state = body.add_state(GRID_POSITION_STATE, is_start_block=True)
+    id_state = body.add_state("persistent_ids", is_start_block=True)
     assignments = {ids[key]: f"{ids[key]}_value" for key in THREAD_POSITION}
     body.add_edge(id_state, start, InterstateEdge(assignments=assignments))
     tasklet = id_state.add_tasklet(

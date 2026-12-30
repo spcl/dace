@@ -86,3 +86,23 @@ class BlockCollective:
     init_code = ""
     finalize_code = ""
     dependencies = [CUDA]
+
+
+@dace.library.environment
+class QueueReset:
+    """Of a tasklet that empties the queue it writes to, which any thread may have pushed to before."""
+
+    cmake_minimum_version = None
+    cmake_packages = []
+    cmake_variables = {}
+    cmake_includes = []
+    cmake_libraries = []
+    cmake_compile_flags = []
+    cmake_link_flags = []
+    cmake_files = []
+
+    headers = []
+    state_fields = []
+    init_code = ""
+    finalize_code = ""
+    dependencies = [CUDA]

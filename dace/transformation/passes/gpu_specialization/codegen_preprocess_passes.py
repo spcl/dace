@@ -126,34 +126,8 @@ class ReinferConnectorTypes(ppl.Pass):
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return False
 
-    @staticmethod
-    def connector_types(sdfg: SDFG) -> dict[Any, Any]:
-        """Every connector type, keyed by ``(node, direction, connector)``; inference does not report its changes."""
-        snapshot: dict[Any, Any] = {}
-        for node, _ in sdfg.all_nodes_recursive():
-            if not isinstance(node, nodes.Node):
-                continue
-            for cname, ctype in node.in_connectors.items():
-                snapshot[(node, "in", cname)] = ctype
-            for cname, ctype in node.out_connectors.items():
-                snapshot[(node, "out", cname)] = ctype
-        return snapshot
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """Returns the number of connectors whose type changed, or ``None``."""
-
-        before = self.connector_types(sdfg)
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool:
         invalidate_array_connectors(sdfg)
         for nsdfg in sdfg.all_sdfgs_recursive():
             infer_types.infer_connector_types(nsdfg)
-        after = self.connector_types(sdfg)
-
-        # A sentinel, not ``None``: ``typeclass.__ne__(None)`` is False, so an added connector would not count.
-        missing = object()
-        changed = sum(
-            1
-            for key in before.keys() | after.keys()
-            if before.get(key, missing) is not after.get(key, missing)
-            and before.get(key, missing) != after.get(key, missing)
-        )
-        return changed or None
+        return True

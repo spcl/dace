@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """GPU maps that run in strides of the thread block or of the grid (``Map.gpu_grid_strided``)."""
 
+import re
+
 import numpy as np
 import pytest
 
@@ -56,7 +58,7 @@ def test_block_strided_maps():
     _mark_strided(sdfg, ["k"])
     code = _code(sdfg)
     assert "dim3(64, 1, 1)" in code  # The thread block of the kernel, not the width of the maps
-    assert "total_acc[" in code  # Each thread accumulates in a register...
+    assert re.search(r"reduce\(&?total_acc\b", code)  # Each thread accumulates in a register...
     assert "warp_combine(" in code  # ...and the threads of a warp combine their updates of the total
 
     import cupy as cp  # Only GPU tests use CuPy
@@ -181,7 +183,7 @@ def test_block_strided_moving_updates():
     sdfg = strided_bins.to_sdfg(simplify=True)
     _to_gpu(sdfg, ["i"], [64, 1, 1])
     _mark_strided(sdfg, ["j"])
-    assert "_acc[" not in _code(sdfg)
+    assert "bins_acc" not in _code(sdfg)
 
     import cupy as cp  # Only GPU tests use CuPy
 

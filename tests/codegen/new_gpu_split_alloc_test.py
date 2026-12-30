@@ -65,5 +65,13 @@ def test_split_scope_lifetime_transient_across_states():
         sdfg.compile()
 
 
+# Reproducer (never remove): "Variable tmp has not been defined" for an array the loop sizes (GPU job 968467)
+def test_kernels_receive_an_array_declared_apart_from_its_allocation():
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        code = "".join(c.clean_code for c in build_split_scope_transient_sdfg().generate_code())
+    assert code.count("(__state, Z, tmp, length,") == code.count("(__state, C, out, tmp, length,") == 1
+
+
 if __name__ == "__main__":
+    test_kernels_receive_an_array_declared_apart_from_its_allocation()
     test_split_scope_lifetime_transient_across_states()

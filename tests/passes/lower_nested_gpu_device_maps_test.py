@@ -183,10 +183,15 @@ def test_gpu_maps_nested_three_deep_become_one_kernel_computing_each_iteration_o
     assert np.array_equal(A, expected)
 
 
-def test_ordering_edges_around_an_absorbed_map_are_preserved():
+def kernel_with_ordered_neighbors(global_neighbors: bool) -> dace.SDFG:
+    """An inner map between the tasklets ``before`` and ``after``, ordered by edges without data. The tasklets write
+    global memory or registers."""
     sdfg = dace.SDFG("ordering_around_absorbed_map")
     for name, size in (("A", 1), ("B", 4), ("C", 1)):
-        sdfg.add_array(name, [size], dace.int32, storage=GPU_GLOBAL)
+        if name == "B" or global_neighbors:
+            sdfg.add_array(name, [size], dace.int32, storage=GPU_GLOBAL)
+        else:
+            sdfg.add_scalar(name, dace.int32, storage=dace.StorageType.Register, transient=True)
     state = sdfg.add_state()
     outer, outer_exit = state.add_map("outer", {"k": "0:1"}, schedule=GPU_DEVICE)
     before = state.add_tasklet("before", {}, {"out": dace.int32}, "out = 1")
@@ -194,18 +199,36 @@ def test_ordering_edges_around_an_absorbed_map_are_preserved():
     body = state.add_tasklet("body", {}, {"out": dace.int32}, "out = 2")
     after = state.add_tasklet("after", {}, {"out": dace.int32}, "out = 3")
     state.add_memlet_path(outer, before, memlet=dace.Memlet())
-    state.add_memlet_path(before, outer_exit, state.add_write("A"), src_conn="out", memlet=dace.Memlet("A[k]"))
     state.add_nedge(before, inner, dace.Memlet())
     state.add_memlet_path(inner, body, memlet=dace.Memlet())
     state.add_memlet_path(body, inner_exit, state.add_write("B"), src_conn="out", memlet=dace.Memlet("B[i]"))
     state.add_nedge(inner_exit, after, dace.Memlet())
-    state.add_memlet_path(after, outer_exit, state.add_write("C"), src_conn="out", memlet=dace.Memlet("C[k]"))
+    for tasklet, name in ((before, "A"), (after, "C")):
+        if global_neighbors:
+            state.add_memlet_path(
+                tasklet, outer_exit, state.add_write(name), src_conn="out", memlet=dace.Memlet(f"{name}[k]")
+            )
+        else:
+            written = state.add_write(name)
+            state.add_edge(tasklet, "out", written, None, dace.Memlet(f"{name}[0]"))
+            state.add_nedge(written, outer_exit, dace.Memlet())
+    return sdfg
 
+
+def test_ordering_edges_around_an_absorbed_map_are_preserved():
+    sdfg = kernel_with_ordered_neighbors(global_neighbors=False)
     lower(sdfg)
-
+    (state,) = sdfg.states()
     guarded = next(n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
+    before, after = (next(n for n in state.nodes() if n.label == label) for label in ("before", "after"))
     assert any(e.data.is_empty() for e in state.edges_between(before, guarded))
     assert any(e.data.is_empty() for e in state.edges_between(guarded, after))
+
+
+def test_a_kernel_whose_parts_are_ordered_without_data_is_not_split():
+    sdfg = kernel_with_ordered_neighbors(global_neighbors=True)
+    with pytest.warns(UserWarning, match="cannot be split"):
+        assert LowerNestedGPUDeviceMaps().apply_pass(sdfg, {}) is None
 
 
 def build_inner_kernel_with_range(
@@ -504,11 +527,58 @@ def test_sibling_bounds_carrying_an_overapproximation_are_unioned():
 # Persistent kernels ###################################################################################################
 
 
+# Reproducer (never remove): code beside a nested device map ran once per iteration of that map (#2259 review 4, 3)
+@pytest.mark.parametrize("beside", ("before", "after"))
+def test_a_kernel_with_other_writes_beside_a_nested_map_is_split(beside):
+    sdfg = dace.SDFG(f"beside_{beside}")
+    for name, shape in (("x", [8]), ("S", [8]), ("T", [8, 16])):
+        sdfg.add_array(name, shape, dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    device = dace.ScheduleType.GPU_Device
+    entry, exit_node = state.add_map("kernel", {"i": "0:8"}, schedule=device)
+    inner, inner_exit = state.add_map("inner", {"j": "0:16"}, schedule=device)
+    fill = state.add_tasklet(
+        "fill", {} if beside == "after" else {"s"}, {"t"}, "t = j" if beside == "after" else "t = s"
+    )
+    table = state.add_access("T")
+    if beside == "after":
+        # S[i] reads two elements that other iterations of the inner map write
+        use = state.add_tasklet("use", {"a", "b"}, {"s"}, "s = a + b")
+        state.add_nedge(entry, inner, dace.Memlet())
+        state.add_nedge(inner, fill, dace.Memlet())
+        state.add_memlet_path(fill, inner_exit, table, src_conn="t", memlet=dace.Memlet("T[i, j]"))
+        for connector, index in (("a", 0), ("b", 15)):
+            state.add_edge(table, None, use, connector, dace.Memlet(f"T[i, {index}]"))
+        state.add_memlet_path(use, exit_node, state.add_write("S"), src_conn="s", memlet=dace.Memlet("S[i]"))
+    else:
+        # S[i] is accumulated once per i, not once per (i, j)
+        use = state.add_tasklet("use", {"a"}, {"s"}, "s = a")
+        total = state.add_access("S")
+        state.add_memlet_path(state.add_read("x"), entry, use, dst_conn="a", memlet=dace.Memlet("x[i]"))
+        state.add_edge(use, "s", total, None, dace.Memlet("S[i]", wcr="lambda a, b: a + b"))
+        state.add_memlet_path(total, inner, fill, dst_conn="s", memlet=dace.Memlet("S[i]"))
+        state.add_memlet_path(fill, inner_exit, exit_node, table, src_conn="t", memlet=dace.Memlet("T[i, j]"))
+    sdfg.validate()
+    LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert sum(isinstance(n, dace.nodes.MapEntry) for n, _ in sdfg.all_nodes_recursive()) == 2
+    (serial,) = (
+        entry
+        for entry, parent in sdfg.all_nodes_recursive()
+        if isinstance(entry, dace.nodes.MapEntry)
+        and any(isinstance(n, dace.nodes.Tasklet) and n.label == "use" for n in parent.scope_subgraph(entry).nodes())
+    )
+    assert serial.map.range.num_elements() == 8, "the code beside the map runs once per i"
+
+
 if __name__ == "__main__":
+    for order in ("before", "after"):
+        test_a_kernel_with_other_writes_beside_a_nested_map_is_split(order)
     test_inner_kernel_with_internal_inout_node_lowers_clean()
     for in_nested_sdfg in [False, True]:
         test_gpu_maps_nested_three_deep_become_one_kernel_computing_each_iteration_once(in_nested_sdfg)
     test_ordering_edges_around_an_absorbed_map_are_preserved()
+    test_a_kernel_whose_parts_are_ordered_without_data_is_not_split()
     for inner_range, symbol_mapping, expected in [
         ("5:10", None, ("5", "9")),
         ("0:M", {"__k": "__k", "M": "N", "N": "M"}, ("0", "N - 1")),

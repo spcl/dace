@@ -325,6 +325,30 @@ def test_only_a_pop_of_the_whole_block_gives_all_threads_the_same_count(chunk):
     assert barriers(sdfg) == [SyncScope.BLOCK]
 
 
+# Reproducer (never remove): what a C++ tasklet wrote to shared memory was taken to differ for each thread that reads it
+# (#2259, breadth-first search in a persistent kernel)
+def test_all_threads_read_the_same_from_an_element_of_shared_memory():
+    def build(inner):
+        write = inner.add_state(is_start_block=True)
+        block_map(write, "A[t]", "S[t]")
+        for tasklet in [node for node in write.nodes() if isinstance(node, dace.nodes.Tasklet)]:
+            tasklet.code = CodeBlock(tasklet.code.as_string + ";", dtypes.Language.CPP)
+        read = inner.add_state_after(write, "read")
+        assign(read, "S[0]", "v[0]")
+        block = ConditionalBlock("has_work")
+        inner.add_node(block)
+        inner.add_edge(read, block, dace.InterstateEdge())
+        arm = ControlFlowRegion("arm", sdfg=inner)
+        block.add_branch(CodeBlock("v > 0"), arm)
+        again = arm.add_state("again", is_start_block=True)
+        block_map(again, "A[t]", "S[t]")
+        block_map(arm.add_state_after(again, "use"), f"S[{THREADS - 1} - t]", "B[t]")
+
+    sdfg = kernel("agree", build)
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert barriers(sdfg) == [SyncScope.BLOCK] * 3
+
+
 def diverging_branch(accesses: Callable[[dace.SDFGState], None], label: str) -> dace.SDFG:
     """A kernel that writes ``S``, runs ``accesses`` only in thread 0, and reads ``S`` again."""
 
@@ -545,6 +569,7 @@ if __name__ == "__main__":
     test_a_map_waits_before_it_overwrites_what_every_thread_loads()
     test_copies_without_a_use_need_no_barrier()
     test_code_of_every_thread_waits_for_the_map_whose_result_it_reads()
+    test_all_threads_read_the_same_from_an_element_of_shared_memory()
     for memory in "SB":
         test_a_map_waits_only_for_elements_of_other_threads(memory, "t", 0)
         test_a_map_waits_only_for_elements_of_other_threads(memory, f"{THREADS - 1} - t", 1)
