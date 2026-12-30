@@ -4,7 +4,6 @@
 from collections import defaultdict
 from copy import deepcopy as dc
 
-import sympy
 from ordered_set import OrderedSet
 
 from dace import data, dtypes, memlet, propagate_memlets_sdfg, symbolic
@@ -42,8 +41,8 @@ def _overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
             if isinstance(write.src, nodes.Tasklet) and not _writes_without_gaps(state, write, node):
                 break
             volume, size = write.data.volume, write.data.get_dst_subset(write, state).num_elements()
-            if volume / size != sympy.floor(volume / size):
-                break
+            if not symbolic.simplify(volume / size).is_integer:
+                break  # Not certain that each element is written the same number of times
             if isinstance(write.src, nodes.AccessNode) and isinstance(write.src.desc(state.sdfg), data.View):
                 # If the view is of the written container, the memlet only describes the viewed elements
                 view_edge = sdutil.get_view_edge(state, write.src)
@@ -76,7 +75,7 @@ def _writes_without_gaps(state: SDFGState, write: MultiConnectorEdge, target: no
         if len(used) > 1:
             return False
         if used:
-            slope = sympy.diff(begin, used[0])
+            slope = begin.diff(used[0])
             if slope.has(used[0]) or (abs(slope * steps[str(used[0])]) <= length) != True:
                 return False
             moved.append(str(used[0]))

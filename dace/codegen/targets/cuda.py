@@ -44,9 +44,10 @@ from dace.sdfg import (
     scope_contains_scope,
 )
 from dace.sdfg import utils as sdutil
+from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import get_node_schedule
-from dace.sdfg.state import ControlFlowRegion, ReturnBlock, StateSubgraphView
+from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, ReturnBlock, StateSubgraphView
 from dace.transformation import gpu_helpers
 from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
@@ -135,22 +136,6 @@ def mark_device_queues(sdfg: SDFG) -> None:
             if popped:
                 for alias in aliases:
                     alias._use_gpu_queue = True
-
-
-def runs_once_in_every_call(state: SDFGState) -> bool:
-    """Whether every call of the program runs ``state`` exactly once if ``state`` cannot reach itself: a state of the
-    outermost SDFG that lies on each path through it."""
-    sdfg = state.sdfg
-    if state.parent_graph is not sdfg or sdfg.parent_sdfg is not None:
-        return False
-    if any(isinstance(block, ReturnBlock) for block in sdfg.all_control_flow_blocks()):
-        return False
-    if state is sdfg.start_block:
-        return True
-    others = sdfg.nx.copy()
-    others.remove_node(state)
-    skipping = nx.descendants(others, sdfg.start_block) | {sdfg.start_block}
-    return not any(sink in skipping for sink in sdfg.sink_nodes())
 
 
 def cpu_to_gpu_cpred(sdfg, state, src_node, dst_node):
@@ -442,17 +427,20 @@ class CUDACodeGen(TargetCodeGenerator):
 
             reachable = reachability[sdfg.cfg_id]
             access_sets = access_nodes[sdfg.cfg_id]
+            # Only a state that every call runs may free an array early. The other arrays are freed at the end of their
+            # lifetime, as a call may skip or repeat the state.
+            always_run: set[ControlFlowBlock] = set()
+            returns = any(isinstance(block, ReturnBlock) for block in sdfg.all_control_flow_blocks())
+            if sdfg.parent_sdfg is None and not returns:
+                always_run = {sdfg.start_block} | cfg_analysis.all_postdominators(sdfg)[sdfg.start_block]
             for state in sdfg.states():
-                # Find all data descriptors that will no longer be used after this state. A state in a loop reaches
-                # itself. An array without such a state, or with one that a call may skip or repeat, is freed at the
-                # end of its lifetime.
+                if state not in always_run:
+                    continue
+                # Find all data descriptors that will no longer be used after this state (a state in a loop reaches itself)
                 last_state_arrays: set[str] = {
                     s
                     for s in access_sets
-                    if s in pooled
-                    and state in access_sets[s]
-                    and not access_sets[s] & reachable[state]
-                    and runs_once_in_every_call(state)
+                    if s in pooled and state in access_sets[s] and not access_sets[s] & reachable[state]
                 }
 
                 anodes = list(state.data_nodes())
