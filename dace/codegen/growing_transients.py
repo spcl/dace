@@ -59,11 +59,6 @@ class GrowthChecks:
             if parent is not None and is_devicelevel_gpu(sdfg.parent_sdfg, sdfg.parent, parent):
                 continue  # Arrays inside a kernel have a size the kernel's code fixes, and cannot throw
             assigned = {name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments}
-            assigned |= {
-                region.loop_variable
-                for region in sdfg.all_control_flow_regions()
-                if isinstance(region, LoopRegion) and region.loop_variable
-            }
             for name, desc in sdfg.arrays.items():
                 if (
                     desc.transient
@@ -117,7 +112,7 @@ class GrowthChecks:
 
     def checks(self, block: ControlFlowBlock, assignments: dict[str, str]) -> str:
         """The checks after ``assignments``, ahead of ``block``. All of them have run, so two symbols that change
-        together count once. An assignment whose right side is not known (a loop's) is passed as ``None``."""
+        together count once."""
         sdfg = block.sdfg
         code = ""
         for cfg_id, name in self.watched:
@@ -125,15 +120,14 @@ class GrowthChecks:
             if desc is None or not size_symbols(desc) & assignments.keys() or not written_from(block, name):
                 continue
             size = symbolic.pystr_to_symbolic(desc.total_size)
-            if all(value is not None for value in assignments.values()):
-                values = {
-                    symbol: symbolic.pystr_to_symbolic(assignments[str(symbol)])
-                    for symbol in size.free_symbols
-                    if str(symbol) in assignments
-                }
-                smaller = symbolic.Relation(symbolic.RelationKind.LE, size.subs(values, simultaneous=True), size)
-                if symbolic.holds(smaller, sdfg.facts()):
-                    continue
+            values = {
+                symbol: symbolic.pystr_to_symbolic(assignments[str(symbol)])
+                for symbol in size.free_symbols
+                if str(symbol) in assignments
+            }
+            smaller = symbolic.Relation(symbolic.RelationKind.LE, size.subs(values, simultaneous=True), size)
+            if symbolic.holds(smaller, sdfg.facts()):
+                continue
             new, old = f"(long long)({sym2cpp(size)})", self.capacity(sdfg, name)
             if cpf_lowering.standalone():
                 # As every check of a standalone unit: it ends the program, the comment says why

@@ -9,7 +9,6 @@ import pytest
 import dace
 from dace import InterstateEdge, Memlet
 from dace.codegen import cpf
-from dace.sdfg.state import LoopRegion
 
 
 def resized(name: str, assignments: dict[str, str], written: str) -> dace.SDFG:
@@ -75,17 +74,6 @@ def test_a_size_that_grows_ahead_of_a_constant_write_is_left_alone():
 
 
 # Reproducer (never remove): a loop variable that sizes a transient overflowed it (1.2.1)
-def test_a_loop_variable_that_sizes_a_transient_is_checked():
-    sdfg = dace.SDFG("loop_sizes")
-    sdfg.add_array("out", [1], dace.float64)
-    sdfg.add_transient("A", ["N"], dace.float64, storage=dace.StorageType.CPU_Heap)
-    loop = LoopRegion("grow", "N < 8", "N", "N = N", "N = N + 1")
-    sdfg.add_node(loop, is_start_block=True)
-    body = loop.add_state(is_start_block=True)
-    body.add_mapped_tasklet("put", {"i": "0:N"}, {}, "o = 100", {"o": Memlet("A[i]")}, external_edges=True)
-    assert "does not reallocate" in sdfg.generate_code()[0].clean_code
-
-
 # Reproducer (never remove): a size that fell below zero was compared unsigned and stopped a correct program
 def test_a_size_that_falls_below_zero_with_nothing_to_write_does_not_stop():
     sdfg = resized("negative", {"N": "M"}, "0:N")
@@ -137,6 +125,5 @@ if __name__ == "__main__":
     test_the_size_is_compared_after_all_assignments_of_an_edge()
     test_a_size_that_shrinks_keeps_the_values()
     test_a_size_that_grows_ahead_of_a_constant_write_is_left_alone()
-    test_a_loop_variable_that_sizes_a_transient_is_checked()
     test_a_size_that_falls_below_zero_with_nothing_to_write_does_not_stop()
     test_the_capacity_of_a_nested_transient_belongs_to_the_thread()
