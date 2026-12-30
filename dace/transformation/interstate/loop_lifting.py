@@ -13,7 +13,6 @@ from dace.transformation.interstate.loop_detection import DetectLoop
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
     def can_be_applied(
         self,
@@ -243,5 +242,4 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
         # Connect the loop to everything after the loop.
         graph.add_edge(to_connect, after, InterstateEdge(assignments=exit_edge.data.assignments))
 
-        sdfg.root_sdfg.using_explicit_control_flow = True
         sdfg.invalidate_cfg_list()

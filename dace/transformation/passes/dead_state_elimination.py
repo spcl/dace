@@ -17,11 +17,9 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.validation import InvalidSDFGInterstateEdgeError, InvalidSDFGNodeError
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DeadStateElimination(ppl.Pass):
     """
     Removes all unreachable states (e.g., due to a branch that will never be taken) from an SDFG.

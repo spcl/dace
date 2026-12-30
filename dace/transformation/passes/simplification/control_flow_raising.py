@@ -24,7 +24,6 @@ from dace.sdfg.state import (
 )
 from dace.sdfg.utils import dfs_conditional
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.interstate.loop_lifting import LoopLifting
 from dace.transformation.passes.pattern_matching import get_transformation_metadata, match_patterns
 
@@ -60,7 +59,6 @@ def _branches_are_separate(
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ControlFlowRaising(ppl.Pass):
     """
     Raises all detectable control flow that can be expressed with native SDFG structures, such as loops and branching.
@@ -281,7 +279,6 @@ class ControlFlowRaising(ppl.Pass):
         lifted = n_cond_regions_post - n_cond_regions_pre
         if lifted:
             sdfg.invalidate_cfg_list()
-            sdfg.root_sdfg.using_explicit_control_flow = True
         return lifted
 
     def _lift_unstructured(self, sdfg: SDFG) -> int:

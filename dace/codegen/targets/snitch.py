@@ -8,7 +8,7 @@ import sympy as sp
 import dace
 from dace import config, data, dtypes, registry, subsets, symbolic
 from dace.codegen.common import update_persistent_desc
-from dace.codegen.dispatcher import DefinedType
+from dace.codegen.dispatcher import DefinedType, VariableType
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
 from dace.codegen.targets import cpp
@@ -311,9 +311,11 @@ class SnitchCodeGen(TargetCodeGenerator):
             # If pointer, also point to output
             defined_type, _ = self.dispatcher.defined_vars.get(edge.data.data)
             base_ptr = cpp.cpp_ptr_expr(sdfg, edge.data, defined_type, codegen=self)
-            callsite_stream.write(f"{cdtype.ctype} {edge.src_conn} = {base_ptr};", cfg, state_id, src_node)
+            callsite_stream.write(
+                f"{VariableType(cdtype).declare(edge.src_conn)} = {base_ptr};", cfg, state_id, src_node
+            )
         else:
-            callsite_stream.write(f"{cdtype.ctype} {edge.src_conn};", cfg, state_id, src_node)
+            callsite_stream.write(f"{VariableType(cdtype).declare(edge.src_conn)};", cfg, state_id, src_node)
 
     def memlet_definition(self, sdfg, memlet, output, local_name, conntype=None, allow_shadowing=False, codegen=None):
         # TODO: Robust rule set
@@ -331,12 +333,13 @@ class SnitchCodeGen(TargetCodeGenerator):
         is_pointer = isinstance(conntype, dtypes.pointer)
 
         # Allocate variable type
-        memlet_type = conntype.dtype.ctype
+        memlet_type = VariableType(conntype)
 
         desc = sdfg.arrays[memlet.data]
         ptr = self.ptr(memlet.data, desc, sdfg)
 
-        var_type, ctypedef = self.dispatcher.defined_vars.get(memlet.data)
+        var_type, defined_dtype = self.dispatcher.defined_vars.get(memlet.data)
+        read_only = self.dispatcher.defined_vars.is_read_only(memlet.data)
         result = ""
         expr = (
             cpp.cpp_array_expr(sdfg, memlet, with_brackets=False, codegen=self)
@@ -356,38 +359,41 @@ class SnitchCodeGen(TargetCodeGenerator):
             if output:
                 if not memlet.dynamic or (memlet.dynamic and memlet.wcr is not None):
                     # Dynamic WCR memlets start uninitialized
-                    result += f"{memlet_type} {local_name};"
+                    result += f"{memlet_type.declare(local_name)};"
                     defined = DefinedType.Scalar
 
             else:
                 if not memlet.dynamic:
-                    if is_scalar:
-                        # We can pre-read the value
-                        result += f"{memlet_type} {local_name} = {expr};"
-                    else:
-                        # Pointer reference
-                        result += f"{ctypedef} {local_name} = {expr};"
+                    # Values can be read in advance, pointers refer to the original data
+                    if not is_scalar:
+                        memlet_type = VariableType(defined_dtype, read_only)
                 else:
                     # Variable number of reads: get a const reference that can
                     # be read if necessary
-                    memlet_type = f"{memlet_type} const"
-                    result += f"{memlet_type} &{local_name} = {expr};"
+                    memlet_type = VariableType(conntype, read_only=True, reference=True)
+                result += f"{memlet_type.declare(local_name)} = {expr};"
                 defined = DefinedType.Scalar if is_scalar else DefinedType.Pointer
         elif var_type in [DefinedType.Stream, DefinedType.StreamArray]:
             if not memlet.dynamic and memlet.num_accesses == 1:
                 if not output:
-                    result += f"{memlet_type} {local_name} = ({expr}).pop();"
+                    result += f"{memlet_type.declare(local_name)} = ({expr}).pop();"
                     defined = DefinedType.Scalar
             else:
                 # Just forward actions to the underlying object
-                memlet_type = ctypedef
-                result += f"{memlet_type} &{local_name} = {expr};"
+                memlet_type = VariableType(defined_dtype, read_only, reference=True)
+                result += f"{memlet_type.declare(local_name)} = {expr};"
                 defined = DefinedType.Stream
         else:
             raise TypeError(f"Unknown variable type: {var_type}")
 
         if defined is not None:
-            self.dispatcher.defined_vars.add(local_name, defined, memlet_type, allow_shadowing=allow_shadowing)
+            self.dispatcher.defined_vars.add(
+                local_name,
+                defined,
+                memlet_type.dtype,
+                allow_shadowing=allow_shadowing,
+                read_only=memlet_type.read_only,
+            )
 
         dbg(f'    memlet definition: "{result}"')
         return result
@@ -421,7 +427,7 @@ class SnitchCodeGen(TargetCodeGenerator):
         dbg(f'  arrsize "{arrsize}" arrsize_bytes "{arrsize_bytes}" alloc_name "{alloc_name}" nodedesc "{nodedesc}"')
 
         if isinstance(nodedesc, data.Array):
-            ctypedef = dtypes.pointer(nodedesc.dtype).ctype
+            ctypedef = dtypes.pointer(nodedesc.dtype)
 
             # catch Threadlocal storage
             if nodedesc.storage is dtypes.StorageType.CPU_ThreadLocal:
@@ -434,7 +440,7 @@ class SnitchCodeGen(TargetCodeGenerator):
                         state_id,
                         node,
                     )
-                    self.dispatcher.defined_vars.add_global(name, DefinedType.Pointer, f"{nodedesc.dtype.ctype} *")
+                    self.dispatcher.defined_vars.add_global(name, DefinedType.Pointer, dtypes.pointer(nodedesc.dtype))
                 # Allocate in each OpenMP thread
                 allocation_stream.write(
                     f"""
@@ -474,7 +480,7 @@ class SnitchCodeGen(TargetCodeGenerator):
                 )
                 self.dispatcher.defined_vars.add(name, DefinedType.Pointer, ctypedef)
         elif nodedesc.storage is dtypes.StorageType.CPU_Heap or nodedesc.storage is dtypes.StorageType.Snitch_TCDM:
-            ctypedef = dtypes.pointer(nodedesc.dtype).ctype
+            ctypedef = dtypes.pointer(nodedesc.dtype)
             declaration_stream.write(f'// allocate scalar storage "{nodedesc.storage}"')
             declaration_stream.write(f"{nodedesc.dtype.ctype} {name}[1];\n", cfg, state_id, node)
             self.dispatcher.defined_vars.add(name, DefinedType.Pointer, ctypedef)

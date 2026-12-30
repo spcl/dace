@@ -16,7 +16,6 @@ from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 from dace.transformation import transformation
 
 
-# NOTE: This class extends PatternTransformation directly in order to not show up in the matches
 def _is_exit_of(graph: ControlFlowRegion, exit_state: ControlFlowBlock, loop_nodes: list[ControlFlowBlock]) -> bool:
     """Whether every path from the blocks of a loop leads through its exit, which must post-dominate all of them."""
     postdominators = sdutil.postdominators(graph)
@@ -31,7 +30,7 @@ def _is_exit_of(graph: ControlFlowRegion, exit_state: ControlFlowBlock, loop_nod
     return True
 
 
-@transformation.explicit_cf_compatible
+# NOTE: This class extends PatternTransformation directly in order to not show up in the matches
 class DetectLoop(transformation.PatternTransformation):
     """Detects a for-loop construct from an SDFG."""
 

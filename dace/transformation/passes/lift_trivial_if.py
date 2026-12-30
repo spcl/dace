@@ -15,7 +15,6 @@ from dace.properties import CodeBlock
 from dace.sdfg.sdfg import ConditionalBlock
 from dace.sdfg.state import BreakBlock, ContinueBlock, ReturnBlock
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import move_branch_cfg_up_discard_conditions
 
 
@@ -117,7 +116,6 @@ def _trivial_cond_check_cached(code_string: str, val: bool) -> bool:
     return _constant_condition(code_string) is val
 
 
-@transformation.explicit_cf_compatible
 class LiftTrivialIf(ppl.Pass):
     """Remove ``ConditionalBlock`` nodes whose condition is provably constant.
 
