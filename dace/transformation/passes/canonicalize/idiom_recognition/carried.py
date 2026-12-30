@@ -395,7 +395,7 @@ def convert_logical_updates(loop: LoopRegion) -> int:
                 ]
                 ast.fix_missing_locations(ast.Module(body=renamed, type_ignores=[]))
                 tasklet.code.code = renamed
-            found = AugAssignToWCR.update(sdfg, tasklet, value_edges(state.in_edges(tasklet)), write)
+            found = AugAssignToWCR.update(tasklet, value_edges(state.in_edges(tasklet)), write, sdfg)
             if found is None or found[0] not in ("or", "and") or found[1].data.data != name:
                 tasklet.code = original_code
                 if temp_edge is not None:
