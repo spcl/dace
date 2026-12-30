@@ -104,7 +104,7 @@ def test_fusing_the_wrappers_does_not_validate_before_the_copies_exist():
     assert len(wrappers) == 1, f"the two size-1 wrappers were not fused: {wrappers}"
     assert next(iter(wrappers)).map.schedule == dtypes.ScheduleType.GPU_Device
     edge = next(edge for edge in sdfg.all_interstate_edges() if edge.dst.label == "after")
-    assert set(edge.data.used_arrays(sdfg.arrays)) == {"B_host"}, edge.data.assignments
+    assert set(edge.data.used_arrays(sdfg.arrays)) == {"host_B"}, edge.data.assignments
 
 
 @pytest.mark.gpu
@@ -188,7 +188,7 @@ def test_a_join_hands_on_the_locations_its_later_arm_carries():
     sdfg.validate()
 
     edge = next(edge for edge in sdfg.all_interstate_edges() if edge.dst.label == "after")
-    assert set(edge.data.used_arrays(sdfg.arrays)) == {"A_host"}, edge.data.assignments
+    assert set(edge.data.used_arrays(sdfg.arrays)) == {"host_A"}, edge.data.assignments
     assert copy_blocks_for(sdfg, "A") == ["copy_A_to_host"], "the host read needs exactly one copy of A"
 
 
@@ -243,15 +243,17 @@ def free_computation_with_a_reading_and_a_sourceless_tasklet() -> dace.SDFG:
     return sdfg
 
 
-def test_a_wrapped_region_puts_every_root_under_its_entry():
-    """A size-1 wrapper holds the whole region: a root left outside makes an edge run from inside the map to outside it."""
+def test_the_host_tasklets_that_touch_an_array_beside_a_kernel_are_wrapped():
+    """``seed`` touches no array: it stays on the host, and the wrapper of ``combine`` takes its scalar by value."""
     sdfg = free_computation_with_a_reading_and_a_sourceless_tasklet()
     sdfg.apply_gpu_transformations(validate=False, simplify=False)
     sdfg.validate()
-    state = next(s for s in sdfg.states() if s.label == "mixed")
-    scopes = state.scope_dict()
-    wrapped = next(n for n in state.nodes() if isinstance(n, dace.sdfg.nodes.Tasklet) and n.label == "seed")
-    assert scopes[wrapped] is not None, "a tasklet that reads nothing was left outside its wrapper"
+    wrapped = {
+        node.label: state.entry_node(node) is not None
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.sdfg.nodes.Tasklet)
+    }
+    assert wrapped["scale"] and wrapped["combine"] and not wrapped["seed"], wrapped
 
 
 ROWS = dace.symbol("ROWS")
@@ -314,7 +316,7 @@ def kernel_then_host_staging_copy() -> dace.SDFG:
 
 def test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write():
     """The staged host Scalar downstream of the kernel's output is written by a copy the host issues,
-    so it may stay by value (polybench durbin's ``alpha_host``)."""
+    so it may stay by value (polybench durbin's ``host_alpha``)."""
     sdfg = kernel_then_host_staging_copy()
 
     written = helpers.data_written_by_device_code(sdfg)
@@ -431,7 +433,7 @@ def test_a_read_only_array_both_sides_read_is_copied_exactly_once():
     assert len(copies) == 1, f"expected one copy of a read-only array, got {copies}"
     assert copies[0].endswith("_to_host"), f"the copy must bring idx down to the host: {copies[0]}"
     assert sdfg.arrays["idx"].storage == dace.StorageType.GPU_Global, "the device side keeps the original"
-    assert sdfg.arrays["idx_host"].storage != dace.StorageType.GPU_Global, "the host side must be host memory"
+    assert sdfg.arrays["host_idx"].storage != dace.StorageType.GPU_Global, "the host side must be host memory"
 
 
 def test_a_host_only_array_is_staged_once_each_way_and_not_wrapped():
@@ -592,7 +594,7 @@ def test_the_pass_reports_what_it_placed_on_the_device():
     """A Pipeline reads the result as "did anything change", so an offload must not answer None."""
     sdfg = cpu_heap_sdfg()
     placed = OffloadToAccelerator().apply_pass(sdfg, {})
-    assert placed is not None and {name.split(".", 1)[1] for name in placed} == {"A_gpu", "B_gpu"}, placed
+    assert placed is not None and {name.split(".", 1)[1] for name in placed} == {"gpu_A", "gpu_B"}, placed
 
 
 def test_a_graph_with_nothing_to_offload_reports_no_change():
@@ -848,7 +850,7 @@ def test_a_device_twin_keeps_the_layout_of_its_home():
     sdfg = column_major_input()
     OffloadToAccelerator().apply_pass(sdfg, {})
     sdfg.validate()
-    home, twin = sdfg.arrays["A"], sdfg.arrays[helpers.twin_name("A", True)]
+    home, twin = sdfg.arrays["A"], sdfg.arrays["gpu_A"]
     assert (twin.strides, twin.total_size) == (home.strides, home.total_size), (twin.strides, home.strides)
 
 
@@ -1013,7 +1015,7 @@ def test_an_array_that_wrapped_code_writes_is_no_constant_argument():
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
     code = "\n".join(source.clean_code for source in sdfg.generate_code())
     wrappers = [line for line in code.splitlines() if "__global__" in line and "size1_wrap" in line]
-    assert wrappers and not any("const double * __restrict__ A_gpu" in line for line in wrappers), wrappers
+    assert wrappers and not any("const double * __restrict__ gpu_A" in line for line in wrappers), wrappers
     assert is_written(sdfg, "A")
 
 
@@ -1091,7 +1093,7 @@ if __name__ == "__main__":
     test_an_interstate_read_does_not_hand_the_next_state_the_device_name()
     test_fusing_the_wrappers_does_not_validate_before_the_copies_exist()
     test_a_join_hands_on_the_locations_its_later_arm_carries()
-    test_a_wrapped_region_puts_every_root_under_its_entry()
+    test_the_host_tasklets_that_touch_an_array_beside_a_kernel_are_wrapped()
     test_a_copy_hands_its_destination_the_side_of_its_source()
     test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write()
     test_a_scalar_a_kernel_writes_and_a_later_state_reads_is_device_resident()

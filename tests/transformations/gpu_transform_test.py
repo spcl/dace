@@ -197,7 +197,7 @@ def test_write_through_view(write):
 
 
 def test_copy_view_to_output():
-    """A view of an input is not a view of the output that it is copied to."""
+    """A copy through a view that no kernel uses stays on the host."""
     sdfg = dace.SDFG("copy_view_to_output")
     sdfg.add_array("A", [8], dace.float64)
     sdfg.add_array("B", [2, 2], dace.float64)
@@ -207,7 +207,7 @@ def test_copy_view_to_output():
     state.add_edge(state.add_read("A"), None, view, "views", dace.Memlet("A[0:4]"))
     state.add_nedge(view, state.add_write("B"), dace.Memlet("V[0:2, 0:2] -> [0:2, 0:2]"))
     sdfg.apply_gpu_transformations(simplify=False)
-    assert _copied_to_gpu(sdfg) == {"A"}
+    assert _copied_to_gpu(sdfg) == set()
 
 
 @pytest.mark.gpu

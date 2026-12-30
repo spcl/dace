@@ -10,7 +10,6 @@ import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, data, dtypes, subsets
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import Edge
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 
 
@@ -47,17 +46,12 @@ class Twins:
             desc = self.sdfg.arrays[name].clone()
             desc.storage = dtypes.StorageType.GPU_Global if on_gpu else dtypes.StorageType.Default
             desc.transient = True
-            self.names[name] = self.sdfg.add_datadesc(helpers.twin_name(name, on_gpu), desc, find_new_name=True)
+            self.names[name] = self.sdfg.add_datadesc(f"{'gpu' if on_gpu else 'host'}_{name}", desc, find_new_name=True)
         return self.names[name]
 
     def host_names(self, names: Iterable[str]) -> dict[str, str]:
         """What host code reads in place of those of ``names`` that live on the device."""
         return {name: self.of(name) for name in names if helpers.is_array_stored_on_GPU(self.sdfg, name)}
-
-    def rename_interstate_reads(self, edges: list[Edge], reads: OrderedSet[str]) -> None:
-        for name, twin in self.host_names(reads).items():
-            for edge in edges:
-                edge.data.replace(name, twin)
 
     def rename_in_state(self, state: SDFGState, where: dict[str, bool]) -> None:
         """Point ``state``'s accesses at the twin of every container that is on the side it does not live on, and those of
@@ -101,7 +95,7 @@ class Twins:
         writes once, at the SDFG's entry, unless it is optional: a branch may guard it.
         """
         written = OrderedSet(
-            node.data for state in self.sdfg.states() for node in state.data_nodes() if helpers.is_written(state, node)
+            node.data for state in self.sdfg.states() for node in state.data_nodes() if node.has_writes(state)
         )
         fills: dict[bool, OrderedSet[str]] = {True: OrderedSet(), False: OrderedSet()}
         for copy in copies:

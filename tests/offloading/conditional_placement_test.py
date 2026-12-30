@@ -91,7 +91,7 @@ def test_the_path_that_skips_the_arm_copies_what_the_kernel_after_it_reads():
     guard = next(block for block in sdfg.nodes() if isinstance(block, ConditionalBlock))
     (next_block,) = sdfg.successors(guard)
 
-    assert ("A", "A_gpu") in copies(sdfg.nodes()), (
+    assert ("A", "gpu_A") in copies(sdfg.nodes()), (
         "no copy of A to the device outside the arm: the skipping path has none"
     )
     assert next_block.label.startswith("copy_A_"), next_block.label
@@ -102,9 +102,9 @@ def test_the_copies_of_a_one_armed_conditional_stay_inside_its_arm():
     guard = next(block for block in sdfg.nodes() if isinstance(block, ConditionalBlock))
     ((_, arm),) = guard.branches
 
-    outside = [copy for copy in copies(sdfg.nodes()) if "A" in copy and "A_gpu" in copy]
+    outside = [copy for copy in copies(sdfg.nodes()) if "A" in copy and "gpu_A" in copy]
     assert not outside, "a copy outside the conditional"
-    assert ("A", "A_gpu") in copies(arm.nodes()) and ("A_gpu", "A") in copies(arm.nodes()), copies(arm.nodes())
+    assert ("A", "gpu_A") in copies(arm.nodes()) and ("gpu_A", "A") in copies(arm.nodes()), copies(arm.nodes())
 
 
 def later_arm_writes_then_gap_then_host_read() -> dace.SDFG:
@@ -150,7 +150,7 @@ def test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data()
     }
     assert not undeclared, undeclared
     read = next(state for state in sdfg.states() if state.label == "read_T")
-    (read_T,) = [node for node in read.data_nodes() if node.data.startswith("T")]
+    (read_T,) = [node for node in read.data_nodes() if node.data in ("T", "host_T")]
     assert sdfg.arrays[read_T.data].storage != dace.StorageType.GPU_Global
     assert ("T", read_T.data) in copies(sdfg.states()), copies(sdfg.states())
 
@@ -228,7 +228,7 @@ def test_a_loop_before_a_host_reading_edge_is_followed_by_its_copy_back():
     after = sdfg.successors(loop)
     assert len(after) == 1 and isinstance(after[0], dace.SDFGState), after
     copied = {e.data.data for e in after[0].edges()}
-    assert "A_gpu" in copied, copied
+    assert "gpu_A" in copied, copied
 
 
 @pytest.mark.gpu

@@ -78,14 +78,14 @@ def seq_copies(sdfg: dace.SDFG) -> collections.Counter:
         if not (isinstance(state, dace.SDFGState) and isinstance(node, dace.nodes.AccessNode)):
             continue
         for edge in state.out_edges(node):
-            if isinstance(edge.dst, dace.nodes.AccessNode) and {node.data, edge.dst.data} == {"seq", "seq_host"}:
+            if isinstance(edge.dst, dace.nodes.AccessNode) and {node.data, edge.dst.data} == {"seq", "host_seq"}:
                 region = state.parent_graph
                 found[(node.data, edge.dst.data, "top" if region is sdfg else region.label)] += 1
     return found
 
 
 def test_a_container_nothing_writes_is_filled_once_at_the_entry():
-    assert seq_copies(offloaded()) == collections.Counter({("seq", "seq_host", "top"): 1})
+    assert seq_copies(offloaded()) == collections.Counter({("seq", "host_seq", "top"): 1})
 
 
 @pytest.mark.gpu

@@ -10,6 +10,12 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, Ret
 N = dace.symbol("N")
 
 
+def map_guids(sdfg: dace.SDFG, label: str) -> list[str]:
+    """The GUIDs of the maps of ``sdfg`` with that label, nested SDFGs included."""
+    maps = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
+    return [entry.guid for entry in maps if entry.map.label == label]
+
+
 def host_write_then_kernel_arm() -> dace.SDFG:
     """``if c > 0: A[0] = 5; B = A + 1`` (a host state, then a kernel), then ``C = 2 * A`` in a kernel."""
     sdfg = dace.SDFG("host_write_then_kernel_arm")

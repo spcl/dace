@@ -55,6 +55,21 @@ class OffloadToGPU(ppl.Pass):
 
     CATEGORY: str = "Optimization"
 
+    host_maps = properties.ListProperty(
+        element_type=str,
+        default=None,
+        allow_none=True,
+        category="Applicability",
+        desc="GUIDs of maps that are not offloaded to the GPU.",
+    )
+    host_data = properties.ListProperty(
+        element_type=str,
+        default=None,
+        allow_none=True,
+        category="Applicability",
+        desc="Names of data that is not offloaded to the GPU.",
+    )
+
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
 
@@ -69,7 +84,7 @@ class OffloadToGPU(ppl.Pass):
         :param pipeline_results: The results of previous pipeline steps.
         :return: 1, as the SDFG is offloaded once.
         """
-        sdfg.apply_gpu_transformations(validate=False)
+        sdfg.apply_gpu_transformations(validate=False, host_maps=self.host_maps, host_data=self.host_data)
         return 1
 
 

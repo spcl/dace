@@ -6,6 +6,7 @@ import pytest
 
 import dace
 from dace import Memlet, dtypes
+from dace.libraries import blas
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
@@ -52,14 +53,14 @@ def offload(sdfg: dace.SDFG) -> list[tuple[str, str]]:
     return [(a.data, b.data) for a, b in ends if isinstance(a, nodes.AccessNode) and isinstance(b, nodes.AccessNode)]
 
 
-# Reproducer (never remove): the array x_gpu of the program served as device memory for x, and was overwritten (#2553)
+# Reproducer (never remove): the array gpu_x of the program served as device memory for x, and was overwritten (#2553)
 def test_an_argument_named_as_a_twin_is_left_alone():
-    sdfg = program("x", "x_host", "x_gpu")
-    add_kernel(sdfg.add_state(), "o = a + b", {"a": "x[i]", "b": "x_host[i]"}, "x_gpu[i]")
+    sdfg = program("x", "host_x", "gpu_x")
+    add_kernel(sdfg.add_state(), "o = a + b", {"a": "x[i]", "b": "host_x[i]"}, "gpu_x[i]")
     copies = offload(sdfg)
-    assert ("x", "x_gpu") not in copies, copies
+    assert ("x", "gpu_x") not in copies, copies
     assert len(copies) == 3 and all(
-        sdfg.arrays[name].storage == dace.StorageType.Default for name in ("x_host", "x_gpu")
+        sdfg.arrays[name].storage == dace.StorageType.Default for name in ("host_x", "gpu_x")
     )
 
 
@@ -184,11 +185,102 @@ def test_a_nested_sdfg_beside_a_kernel_on_the_same_array_is_offloaded():
     assert [n.map.schedule for n in kernels] == [dace.ScheduleType.GPU_Device] * 2
 
 
-def test_an_unknown_host_map_is_refused():
-    sdfg = program("A")
-    add_kernel(sdfg.add_state(), "o = 1.0", {}, "A[i]")
-    with pytest.raises(ValueError, match="no_such_map"):
-        sdfg.apply_gpu_transformations(host_maps=["no_such_map"])
+def scalar_or_stream_read_by_a_kernel(source: str) -> tuple[dace.SDFG, dace.SDFGState, nodes.AccessNode]:
+    """``s = source[0]``, then ``B[i] = s`` in a map."""
+    sdfg = program("A", "B")
+    sdfg.add_stream("S", dace.float64, buffer_size=N)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state(is_start_block=True)
+    scalar = state.add_access("s")
+    state.add_nedge(state.add_read(source), scalar, Memlet(f"{source}[0]"))
+    ends = {"a": Memlet("s[0]")}, "o = a", {"o": Memlet("B[i]")}
+    state.add_mapped_tasklet("kernel", {"i": "0:N"}, *ends, input_nodes={"s": scalar}, external_edges=True)
+    return sdfg, state, scalar
+
+
+# Reproducer (never remove): the write of a scalar moved into a kernel, and a branch read it uninitialized (#2553)
+def test_a_scalar_that_a_branch_reads_is_not_written_in_a_kernel():
+    sdfg, state, scalar = scalar_or_stream_read_by_a_kernel("A")
+    branch, arm = ConditionalBlock("branch"), ControlFlowRegion("arm", sdfg=sdfg)
+    sdfg.add_node(branch)
+    sdfg.add_edge(state, branch, dace.InterstateEdge())
+    branch.add_branch(CodeBlock("s > 0"), arm)
+    add_kernel(arm.add_state(is_start_block=True), "o = 1.0", {}, "B[i]")
+    offload(sdfg)
+    assert state.scope_dict()[scalar] is None
+
+
+# Reproducer (never remove): the pop of a stream moved into a kernel, which popped once per iteration (#2553)
+def test_a_stream_is_popped_once_in_front_of_a_kernel():
+    sdfg, state, scalar = scalar_or_stream_read_by_a_kernel("S")
+    offload(sdfg)
+    assert state.scope_dict()[scalar] is None
+
+
+# Reproducer (never remove): a tile that the threads of a block share became a register of each thread (#2553)
+def test_a_tile_shared_by_the_blocks_in_two_nested_sdfgs_is_no_register():
+    sdfg = program("A", "B")
+    sdfg.add_transient("tile", [8], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"b": "0:N"})
+    tile = state.add_access("tile")
+    for label, source, target in (("fill", "A[j]", "tile[j]"), ("use", "tile[7 - j]", "B[j]")):
+        body = dace.SDFG(label)
+        read, write = source.split("[")[0], target.split("[")[0]
+        for name in (read, write):
+            body.add_array(name, sdfg.arrays[name].shape, dace.float64)
+        body.add_state().add_mapped_tasklet(
+            "threads",
+            {"j": "0:8"},
+            {"x": Memlet(source)},
+            "y = x",
+            {"y": Memlet(target)},
+            schedule=dace.ScheduleType.GPU_ThreadBlock,
+            external_edges=True,
+        )
+        call = state.add_nested_sdfg(body, {read}, {write})
+        if label == "fill":
+            state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="A", memlet=Memlet("A[0:N]"))
+            state.add_edge(call, "tile", tile, None, Memlet("tile[0:8]"))
+        else:
+            state.add_edge(tile, None, call, "tile", Memlet("tile[0:8]"))
+            state.add_memlet_path(call, exit_node, state.add_write("B"), src_conn="B", memlet=Memlet("B[0:N]"))
+    offload(sdfg)
+    assert sdfg.arrays["tile"].storage != dace.StorageType.Register
+
+
+# Reproducer (never remove): the host read device memory through a reference to what a kernel wrote (#2553)
+def test_a_reference_to_what_a_kernel_writes_is_refused():
+    sdfg = program("A", "B")
+    sdfg.add_reference("r", [N], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    add_kernel(state, "o = 2.0", {}, "A[i]")
+    point = sdfg.add_state_after(state)
+    point.add_edge(point.add_read("A"), None, point.add_write("r"), "set", Memlet("A[0:N]"))
+    add_host_copy(sdfg.add_state_after(point), "r[2]", "B[0]")
+    with pytest.raises(NotImplementedError, match="reference 'r'"):
+        offload(sdfg)
+
+
+# Reproducer (never remove): host tasklets on both sides of a dot product shared a wrapper, a cycle (spcl/dace #2877)
+def test_host_tasklets_on_both_sides_of_device_work_stay_apart():
+    sdfg = program("A", "X", "Y")
+    sdfg.add_transient("d", [1], dace.float64)
+    state = sdfg.add_state()
+    shared, x, d = state.add_read("A"), state.add_access("X"), state.add_access("d")
+    before = state.add_tasklet("before", {"a"}, {"o"}, "o = a")
+    after = state.add_tasklet("after", {"a", "s"}, {"o"}, "o = a + s")
+    dot = blas.Dot("dot", n=N)
+    state.add_edge(shared, None, before, "a", Memlet("A[0]"))
+    state.add_edge(shared, None, after, "a", Memlet("A[1]"))
+    state.add_edge(before, "o", x, None, Memlet("X[0]"))
+    state.add_edge(x, None, dot, "_x", Memlet("X[0:N]"))
+    state.add_edge(shared, None, dot, "_y", Memlet("A[0:N]"))
+    state.add_edge(dot, "_result", d, None, Memlet("d[0]"))
+    state.add_edge(d, None, after, "s", Memlet("d[0]"))
+    state.add_edge(after, "o", state.add_write("Y"), None, Memlet("Y[0]"))
+    offload(sdfg)
+    sdfg.validate()
 
 
 if __name__ == "__main__":
@@ -202,4 +294,8 @@ if __name__ == "__main__":
     test_a_reference_in_a_kernel_is_refused()
     test_a_container_bound_twice_and_used_on_both_sides_is_refused()
     test_a_nested_sdfg_beside_a_kernel_on_the_same_array_is_offloaded()
-    test_an_unknown_host_map_is_refused()
+    test_a_scalar_that_a_branch_reads_is_not_written_in_a_kernel()
+    test_a_stream_is_popped_once_in_front_of_a_kernel()
+    test_a_tile_shared_by_the_blocks_in_two_nested_sdfgs_is_no_register()
+    test_a_reference_to_what_a_kernel_writes_is_refused()
+    test_host_tasklets_on_both_sides_of_device_work_stay_apart()

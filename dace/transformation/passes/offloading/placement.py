@@ -31,18 +31,12 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
+from dace.transformation.helpers import gpu_map_has_explicit_threadblocks
 from dace.transformation.passes.offloading.locations import Wants
 from dace.transformation.passes.offloading.twins import Copy, Twins, place_views_and_streams
 
 #: Container name -> True when it is on the device, False on the host.
 Where = dict[str, bool]
-
-#: Lifetimes of transients that keep their value between two calls.
-OUTLIVE_THE_CALL = (
-    dtypes.AllocationLifetime.Persistent,
-    dtypes.AllocationLifetime.External,
-    dtypes.AllocationLifetime.Global,
-)
 
 
 class Placement:
@@ -59,7 +53,7 @@ class Placement:
         }
         # Never placed: a transient that one kernel holds, and a shared-memory or register container that no device
         # code uses. The first is a register, unless thread-block maps can share it: then code generation decides.
-        touching, with_blocks = helpers.kernels_touching(sdfg)
+        touching = helpers.kernels_touching(sdfg)
         on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
         self.scope_local = OrderedSet(
             name
@@ -74,8 +68,10 @@ class Placement:
         )
         for name in self.scope_local:
             desc = sdfg.arrays[name]
-            if desc.storage == dtypes.StorageType.Default and touching[name][0] not in with_blocks:
-                desc.storage = dtypes.StorageType.Register
+            if desc.storage == dtypes.StorageType.Default:
+                kernel, state = touching[name][0]
+                if not gpu_map_has_explicit_threadblocks(state, kernel):
+                    desc.storage = dtypes.StorageType.Register
         self.fixed_storage = OrderedSet(self.scope_local)
         self.copies: list[Copy] = []
         # A transient that outlives the call is found, and left, where the program uses it first.
@@ -83,7 +79,7 @@ class Placement:
         self.first_uses(sdfg, first)
         for name, on_gpu in first.items():
             desc = sdfg.arrays[name]
-            if desc.transient and desc.lifetime in OUTLIVE_THE_CALL and name not in self.scope_local:
+            if desc.transient and desc.lifetime.outlives_sdfg and name not in self.scope_local:
                 self.place_transient(name, on_gpu)
                 self.initial[name] = on_gpu
 
@@ -105,7 +101,8 @@ class Placement:
             reads = self.edge_reads(region, block)
             if reads:  # an interstate edge is host code: copy right after the block it leaves
                 self.move(current, dict.fromkeys(reads, False), region, blocks[index - 1], before=False)
-                self.twins.rename_interstate_reads(region.in_edges(block), reads)
+                for edge in region.in_edges(block):
+                    edge.data.replace_dict(self.twins.host_names(reads), replace_keys=False)
             if isinstance(block, SDFGState):
                 self.visit_state(region, block, current)
             elif isinstance(block, ReturnBlock):

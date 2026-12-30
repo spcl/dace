@@ -1,27 +1,26 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Facts about containers and nodes shared by the offloading phases."""
 
-import re
-from collections.abc import Callable, Container, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 
 import sympy
 from ordered_set import OrderedSet
 
-from dace import data, dtypes, subsets
+from dace import data, dtypes, subsets, symbolic
 from dace.libraries.standard import nodes as stdnodes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.sdfg import scope as sdscope
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes.move_array_out_of_kernel import Scope, find_kernel
 
 #: Connectors the Python frontend wires to ``__pystate`` around a callback, to block reordering.
 PYSTATE_CONNECTORS = frozenset({"__istate", "__ostate"})
 
 #: Expansions of a library node that emit code for inside a kernel; any other chosen expansion is a call
 #: only host code can issue (a cub device reduce, a vendor BLAS call).
-IN_KERNEL_IMPLEMENTATIONS = frozenset({"pure", "pure-seq", "CUDA (block)", "CUDA (block allreduce)"})
+IN_KERNEL_IMPLEMENTATIONS = frozenset({"auto", "pure", "pure-seq", "CUDA (block)", "CUDA (block allreduce)"})
 
 
 def callback_symbol_names(sdfg: SDFG) -> OrderedSet[str]:
@@ -34,14 +33,13 @@ def callback_symbol_names(sdfg: SDFG) -> OrderedSet[str]:
     )
 
 
-def is_callback_tasklet(node: nodes.Node, callbacks: Container[str]) -> bool:
+def is_callback_tasklet(node: nodes.Node, callbacks: OrderedSet[str]) -> bool:
     """A tasklet calling back into Python (``__pystate`` connectors or a ``dace.callback`` symbol): host only."""
     if not isinstance(node, nodes.Tasklet):
         return False
     if PYSTATE_CONNECTORS.intersection(node.in_connectors) or PYSTATE_CONNECTORS.intersection(node.out_connectors):
         return True
-    # Whole names: ``float`` calls no callback ``f``
-    return any(name in callbacks for name in re.findall(r"[A-Za-z_]\w*", node.code.as_string or ""))
+    return bool(symbolic.symbols_in_code(node.code.as_string, callbacks))
 
 
 def holds(node: nodes.Node, predicate: Callable[[nodes.Node], bool]) -> bool:
@@ -106,32 +104,6 @@ def is_array_stored_on_GPU(sdfg: SDFG, array_name: str) -> bool:
     return sdfg.arrays[array_name].storage in GPU_RESIDENT_STORAGES
 
 
-def twin_name(name: str, on_gpu: bool) -> str:
-    """The copy of ``name`` on one side; a ``__return`` twin is a buffer, so it leaves the reserved namespace."""
-    side = "gpu" if on_gpu else "host"
-    return f"buffer{name}_{side}" if name.startswith("__return") else f"{name}_{side}"
-
-
-def is_read_on_the_host(sdfg: SDFG, name: str) -> bool:
-    """Host code in ``sdfg``, or in an SDFG nested in it, reads ``name``: through an access node outside every kernel,
-    on an interstate edge, or in a loop header or branch condition."""
-    for nested in sdfg.all_sdfgs_recursive():
-        for state in nested.states():
-            if any(
-                node.data == name and state.out_degree(node) > 0 and not sdscope.is_devicelevel_gpu(nested, state, node)
-                for node in state.data_nodes()
-            ):
-                return True
-        if any(name in edge.data.used_arrays(nested.arrays) for edge in nested.all_interstate_edges()):
-            return True
-        if any(
-            name in region.used_symbols(all_symbols=False, with_contents=False)
-            for region in nested.all_control_flow_regions()
-        ):
-            return True
-    return False
-
-
 def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
     """
     Checks whether a state overwrites a data container completely, such that its previous contents are not necessary.
@@ -148,6 +120,8 @@ def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
         for write in state.memlet_tree(edge):
             if write.data.dynamic or write.data.wcr is not None:
                 break
+            if isinstance(write.src, (nodes.NestedSDFG, nodes.LibraryNode)):
+                break  # its memlet is what it may write, and it may keep old values
             volume, size = write.data.volume, write.data.get_dst_subset(write, state).num_elements()
             if volume / size != sympy.floor(volume / size):
                 break
@@ -173,16 +147,6 @@ def is_array(data_name: str, sdfg: SDFG) -> bool:
     )
 
 
-def enclosing_kernel(scopes: dict[nodes.Node, nodes.Node | None], node: nodes.Node) -> nodes.MapEntry | None:
-    """The kernel around ``node``, or None outside every kernel."""
-    scope = scopes[node]
-    while scope is not None:
-        if isinstance(scope, nodes.MapEntry) and scope.map.schedule in dtypes.GPU_KERNEL_SCHEDULES:
-            return scope
-        scope = scopes[scope]
-    return None
-
-
 def get_data_used_by_access_nodes(sdfg: SDFG, state: SDFGState, node: nodes.Node, downstream: bool) -> OrderedSet[str]:
     """Arrays reachable from ``node`` through access nodes, along copies and ordering edges."""
     arrays: OrderedSet[str] = OrderedSet()
@@ -206,64 +170,34 @@ def get_data_used_by_access_nodes(sdfg: SDFG, state: SDFGState, node: nodes.Node
     return arrays
 
 
-def is_written(state: SDFGState, node: nodes.AccessNode) -> bool:
-    """An edge into ``node`` carries data; an empty one only orders."""
-    return any(not edge.data.is_empty() for edge in state.in_edges(node))
-
-
-def data_written_by(sdfg: SDFG, state: SDFGState, node: nodes.Node) -> OrderedSet[str]:
-    """The arrays and scalars that the edges out of ``node`` write, directly or through a view."""
-    written: OrderedSet[str] = OrderedSet()
-    for edge in state.out_edges(node):
-        if edge.data.is_empty() or not isinstance(edge.dst, nodes.AccessNode):
-            continue
-        access = edge.dst
-        if isinstance(sdfg.arrays[access.data], data.View):
-            access = sdutil.get_last_view_node(state, access) or access
-        if is_array(access.data, sdfg) or isinstance(sdfg.arrays[access.data], data.Scalar):
-            written.add(access.data)
-    return written
-
-
 def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
-    """Descriptors a kernel writes that outlive it: through its exit, or inside it and accessed elsewhere too."""
-    touching, _ = kernels_touching(sdfg)
+    """The arrays and scalars a kernel writes that outlive it: through its exit, or inside it and accessed elsewhere too."""
+    touching = kernels_touching(sdfg)
     written: OrderedSet[str] = OrderedSet()
     for state in sdfg.states():
         scopes = state.scope_dict()
         for node in state.nodes():
             if isinstance(node, (nodes.MapExit, nodes.LibraryNode)) and node.schedule in dtypes.GPU_SCHEDULES:
-                written |= data_written_by(sdfg, state, node)
-            elif isinstance(node, nodes.AccessNode) and enclosing_kernel(scopes, node) and is_written(state, node):
-                if len(touching[node.data]) > 1:
+                for edge in state.out_edges(node):
+                    if edge.data.is_empty() or not isinstance(edge.dst, nodes.AccessNode):
+                        continue
+                    access = edge.dst
+                    if isinstance(access.desc(sdfg), data.View):
+                        access = sdutil.get_last_view_node(state, access) or access
+                    if is_array(access.data, sdfg) or isinstance(access.desc(sdfg), data.Scalar):
+                        written.add(access.data)
+            elif isinstance(node, nodes.AccessNode) and node.has_writes(state) and len(touching[node.data]) > 1:
+                if find_kernel(scopes, scopes[node], state, None) is not None:
                     written.add(node.data)
     return written
 
 
-def refuse_by_value_scalars_the_device_writes(sdfg: SDFG) -> None:
-    """Raise if a Scalar a kernel writes would reach that kernel by value, which discards the write."""
-    offenders = [
-        name
-        for name in data_written_by_device_code(sdfg)
-        if isinstance(sdfg.arrays[name], data.Scalar) and sdfg.arrays[name].storage != dtypes.StorageType.GPU_Global
-    ]
-    if offenders:
-        raise ValueError(
-            f"device code writes {offenders}, still Scalars in host storage; a kernel takes those "
-            "by value, so the write would be lost"
-        )
-
-
-def kernels_touching(sdfg: SDFG) -> tuple[dict[str, OrderedSet[nodes.MapEntry | None]], OrderedSet[nodes.MapEntry]]:
-    """The kernels each container of ``sdfg`` is accessed in, None for an access outside every kernel, and the kernels
-    with thread-block maps."""
-    touching: dict[str, OrderedSet[nodes.MapEntry | None]] = {}
-    with_blocks: OrderedSet[nodes.MapEntry | None] = OrderedSet()
+def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[Scope | None]]:
+    """The kernels each container of ``sdfg`` is accessed in, with their states; None for an access outside every
+    kernel."""
+    touching: dict[str, OrderedSet[Scope | None]] = {}
     for state in sdfg.states():
         scopes = state.scope_dict()
-        for node in state.nodes():
-            if isinstance(node, nodes.AccessNode):
-                touching.setdefault(node.data, OrderedSet()).add(enclosing_kernel(scopes, node))
-            elif isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_THREAD_SCHEDULES:
-                with_blocks.add(enclosing_kernel(scopes, node))
-    return touching, with_blocks
+        for node in state.data_nodes():
+            touching.setdefault(node.data, OrderedSet()).add(find_kernel(scopes, scopes[node], state, None))
+    return touching

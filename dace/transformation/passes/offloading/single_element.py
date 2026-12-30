@@ -1,7 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Single-element containers: which form each takes across the host/device boundary, and where its copy happens."""
 
-from collections import Counter
 from copy import deepcopy
 
 from ordered_set import OrderedSet
@@ -11,7 +10,11 @@ from dace import Memlet, data, dtypes, subsets
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
-from dace.transformation.passes.length_one_array_scalar_conversion import ConvertScalarsToLengthOneArrays
+from dace.transformation.passes.analysis import FindSingleUseData
+from dace.transformation.passes.length_one_array_scalar_conversion import (
+    ConvertScalarsToLengthOneArrays,
+    descriptor_is_read,
+)
 
 
 def device_written_scalars_to_arrays(sdfg: SDFG) -> bool:
@@ -29,7 +32,7 @@ def device_written_scalars_to_arrays(sdfg: SDFG) -> bool:
 def stage_on_host(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge) -> None:
     """Copies the element that ``edge`` reads into a host scalar, which the edge's destination reads in its place."""
     name, desc = sdfg.add_scalar(
-        f"{edge.dst_conn}_host",
+        f"host_{edge.dst_conn}",
         sdfg.arrays[edge.data.data].dtype,
         transient=True,
         storage=dtypes.StorageType.Default,
@@ -56,23 +59,23 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
 
     Not for a dynamic input of the map or for an edge that only orders. If the state writes ``A`` again, the kernel would
     read the new value. If anything else reads ``s``, it would miss the copy when the map has no iteration."""
-    uses = Counter(node.data for state in sdfg.states() for node in state.data_nodes())
-    uses.update(helpers.control_flow_reads(sdfg, sdfg))
+    single_use = FindSingleUseData().apply_pass(sdfg, {})[sdfg]
     for state in sdfg.states():
         for access in list(state.data_nodes()):
             if state.in_degree(access) != 1 or state.out_degree(access) != 1 or access.desc(sdfg).total_size != 1:
                 continue
-            if uses[access.data] != 1 or not access.desc(sdfg).transient:
+            if access.data not in single_use or not access.desc(sdfg).transient:
                 continue
             (copy,), (read,) = state.in_edges(access), state.out_edges(access)
             if (
                 not isinstance(copy.src, nodes.AccessNode)
+                or isinstance(copy.src.desc(sdfg), data.Stream)  # each read pops
                 or copy.data.get_src_subset(copy, state) is None
                 or not isinstance(read.dst, nodes.MapEntry)
                 or not (read.dst_conn or "").startswith("IN_")
                 or isinstance(access.desc(sdfg), data.View)
                 or any(
-                    node.data == copy.src.data and node is not copy.src and helpers.is_written(state, node)
+                    node.data == copy.src.data and node is not copy.src and node.has_writes(state)
                     for node in state.data_nodes()
                 )
             ):
@@ -101,7 +104,7 @@ def bind_body(sdfg: SDFG, state: SDFGState, node: nodes.NestedSDFG) -> None:
         elif (
             edge.dst is node
             and helpers.is_array_stored_on_GPU(sdfg, edge.data.data)
-            and helpers.is_read_on_the_host(node.sdfg, name)
+            and descriptor_is_read(node.sdfg, name)
         ):
             stage_on_host(sdfg, state, edge)
             inner.storage = dtypes.StorageType.Default

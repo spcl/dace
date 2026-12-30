@@ -3249,24 +3249,25 @@ class SDFG(ControlFlowRegion):
             return 0
         return sum(len(v) for v in results.values())
 
-    def apply_gpu_transformations(self, validate=True, simplify=True, host_maps=None):
+    def apply_gpu_transformations(
+        self,
+        validate: bool = True,
+        simplify: bool = True,
+        host_maps: Sequence[str] | None = None,
+        host_data: Sequence[str] | None = None,
+    ) -> None:
         """Offloads the SDFG to the accelerator with ``OffloadToAccelerator``, in place.
 
-        :param validate: validate the SDFG afterwards.
-        :param simplify: simplify the SDFG afterwards.
-        :param host_maps: labels of maps to run as host loops, so the maps under them become the kernels.
+        :param validate: Validate the SDFG afterwards.
+        :param simplify: Simplify the SDFG afterwards.
+        :param host_maps: GUIDs of maps that are not offloaded. The maps in them are, unless they are named too.
+        :param host_data: Names of data that is not offloaded, and with it all code that accesses it.
         """
         # Avoiding import loops
         from dace.transformation import pass_pipeline as ppl
-        from dace.transformation.passes.offloading import OffloadToAccelerator
-        from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
+        from dace.transformation.passes.offloading import LaunchingMapsToLoops, OffloadToAccelerator
 
-        labels = {node.map.label for node, _ in self.all_nodes_recursive() if isinstance(node, nd.MapEntry)}
-        unknown = [label for label in host_maps or [] if label not in labels]
-        if unknown:
-            raise ValueError(f"host_maps names {unknown}, which no map is labeled")
-        LaunchingMapsToLoops(host_maps or []).apply_pass(self, {})
-        ppl.Pipeline([OffloadToAccelerator()]).apply_pass(self, {})
+        ppl.Pipeline([LaunchingMapsToLoops(host_maps), OffloadToAccelerator(host_maps, host_data)]).apply_pass(self, {})
         if simplify:
             self.simplify()
         if validate:

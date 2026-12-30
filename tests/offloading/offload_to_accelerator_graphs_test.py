@@ -589,7 +589,7 @@ def test_a_device_copy_stays_below_a_host_state_that_writes_the_array():
     order = states_in_execution_order(sdfg)
     labels = [state.label for state in order]
     seeded_at = next(index for index, state in enumerate(order) if state.label == "seed_b")
-    copied_at = next(index for index, state in enumerate(order) if writes_container(state, "B_gpu"))
+    copied_at = next(index for index, state in enumerate(order) if writes_container(state, "gpu_B"))
     assert copied_at > seeded_at, f"B was copied to the device before the host wrote it: {labels}"
 
 
@@ -633,7 +633,7 @@ def test_a_never_written_input_is_not_copied_back_to_the_host():
 
     states = list(sdfg.states())
     labels = [state.label for state in states]
-    assert any(writes_container(state, "A_gpu") for state in states), (
+    assert any(writes_container(state, "gpu_A") for state in states), (
         f"the read-only array was not staged onto the device at all: {labels}"
     )
     assert any(writes_container(state, "B") for state in states), f"the written array was not copied back: {labels}"
@@ -645,7 +645,7 @@ def test_a_container_nothing_touches_is_left_where_it_started():
     sdfg = read_only_input_sdfg()
     ppl.Pipeline([OtA()]).apply_pass(sdfg, {})
 
-    assert "C_gpu" not in sdfg.arrays, f"an untouched array was given a device twin: {sorted(sdfg.arrays)}"
+    assert "gpu_C" not in sdfg.arrays, f"an untouched array was given a device twin: {sorted(sdfg.arrays)}"
     assert sdfg.arrays["C"].storage == dace.StorageType.Default, (
         f"an untouched array was moved off the host: {sdfg.arrays['C'].storage}"
     )
@@ -935,7 +935,7 @@ def test_an_early_return_copies_the_written_array_back_first(return_after_arm: b
     writers = [
         block
         for block in way_in
-        if isinstance(block, dace.SDFGState) and (writes_container(block, "A") or writes_container(block, "A_gpu"))
+        if isinstance(block, dace.SDFGState) and (writes_container(block, "A") or writes_container(block, "gpu_A"))
     ]
     assert writers and writes_container(writers[-1], "A"), (
         f"the last write of A before the return is not the copy to the host: {[block.label for block in writers]}"

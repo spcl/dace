@@ -25,6 +25,7 @@ from shared_graphs import (
     kernel_overwriting_the_element_it_divides_by,
     kernel_range_read_from_an_array,
     loop_until_a_sum_is_small,
+    map_guids,
     nested_body_reading_a_device_scalar,
     nested_kernel_reading_a_host_value,
     transient_filled_by_copies_in_a_loop,
@@ -58,7 +59,7 @@ def emulate_device(sdfg: dace.SDFG) -> dace.SDFG:
     twins = [
         name
         for name, desc in sdfg.arrays.items()
-        if name.endswith(("_gpu", "_host"))
+        if name.startswith(("gpu_", "host_"))
         and desc.transient
         and desc.dtype == dace.float64
         and not isinstance(desc, dace.data.View)
@@ -83,7 +84,7 @@ def offloaded_on_the_host(sdfg: dace.SDFG) -> dace.SDFG:
     """``sdfg`` offloaded and emulated; a map labelled ``host`` becomes a loop."""
     off = copy.deepcopy(sdfg)
     off.name = f"{sdfg.name}_offloaded"
-    ppl.Pipeline([LaunchingMapsToLoops(["host"]), OffloadToAccelerator()]).apply_pass(off, {})
+    ppl.Pipeline([LaunchingMapsToLoops(map_guids(off, "host")), OffloadToAccelerator()]).apply_pass(off, {})
     emulate_device(off).validate()
     return off
 

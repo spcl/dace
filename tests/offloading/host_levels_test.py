@@ -6,7 +6,7 @@ import sys
 
 import numpy as np
 import pytest
-from shared_graphs import nested_body_reading_a_device_scalar
+from shared_graphs import map_guids, nested_body_reading_a_device_scalar
 
 import dace
 from dace import dtypes
@@ -179,7 +179,7 @@ def device_scalar_bound_through_a_host_map() -> dace.SDFG:
 def test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_memory():
     """The body of a map that becomes a loop is a host level: its host tasklet reads a copy of ``A``."""
     sdfg = device_scalar_bound_through_a_host_map()
-    ppl.Pipeline([LaunchingMapsToLoops(["blocks"]), OffloadToAccelerator()]).apply_pass(sdfg, {})
+    ppl.Pipeline([LaunchingMapsToLoops(map_guids(sdfg, "blocks")), OffloadToAccelerator()]).apply_pass(sdfg, {})
     sdfg.validate()
     ((bump, state),) = [
         (node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Tasklet)

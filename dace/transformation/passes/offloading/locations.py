@@ -20,15 +20,14 @@ class Wants(NamedTuple):
 class Locations:
     """The wants of the states of one SDFG.
 
-    A kernel wants what it accesses on the device, host code (a top-level tasklet, a callback) on the host. A state that
+    A kernel wants what it accesses on the device, host code (a top-level tasklet, a map without a GPU schedule) on the
+    host. A state that
     wants a container on both sides is *hybrid*: it is recorded in ``hybrid_states`` and reported as wanting all
     of them on the device, which is where wrapping its host code in size-1 maps puts them.
     """
 
-    __slots__ = ("hybrid_states", "sdfg")
-
     def __init__(self, sdfg: SDFG) -> None:
-        self.sdfg = sdfg
+        self.sdfg: SDFG = sdfg
         self.hybrid_states: OrderedSet[SDFGState] = OrderedSet()
 
     def of_state(self, state: SDFGState) -> Wants:
@@ -36,13 +35,13 @@ class Locations:
         cpu: OrderedSet[str] = OrderedSet()
         for node in state.scope_children()[None]:
             if isinstance(node, nodes.MapEntry):
-                gpu |= self.used_by_kernel(state, node)
+                (gpu if node.schedule in dtypes.GPU_SCHEDULES else cpu).update(self.used_by_map(state, node))
             elif isinstance(node, (nodes.LibraryNode, nodes.NestedSDFG)):
                 self.add_host_level_node(state, node, gpu, cpu)
             elif isinstance(node, nodes.Tasklet):  # outside every map, so on the host
                 cpu |= self.used_by_node(state, node)
             elif not isinstance(node, (nodes.MapExit, nodes.AccessNode)):
-                raise RuntimeError(f"Unknown node {node} of type {type(node).__name__} in state {state}.")
+                raise NotImplementedError(f"cannot offload {node} in state {state}: a {type(node).__name__}")
 
         if gpu & cpu:
             self.hybrid_states.add(state)
@@ -66,7 +65,7 @@ class Locations:
             arrays |= helpers.get_data_used_by_access_nodes(self.sdfg, state, node, downstream)
         return arrays
 
-    def used_by_kernel(self, state: SDFGState, entry: nodes.MapEntry) -> OrderedSet[str]:
+    def used_by_map(self, state: SDFGState, entry: nodes.MapEntry) -> OrderedSet[str]:
         """The arrays that the scope of ``entry`` accesses."""
         used = helpers.get_data_used_by_access_nodes(self.sdfg, state, entry, downstream=False)
         used |= helpers.get_data_used_by_access_nodes(self.sdfg, state, state.exit_node(entry), downstream=True)

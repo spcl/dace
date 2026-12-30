@@ -8,6 +8,7 @@ import sys
 
 import numpy as np
 import pytest
+from shared_graphs import map_guids
 
 import dace
 from dace.sdfg import nodes
@@ -62,11 +63,11 @@ def loop_variables(sdfg: dace.SDFG) -> list[str]:
     ]
 
 
-def outer_map_label(sdfg: dace.SDFG) -> str:
-    """The label of the map over ``jb`` -- the one whose body is the kernel."""
+def outer_map(sdfg: dace.SDFG) -> nodes.MapEntry:
+    """The map over ``jb`` -- the one whose body is the kernel."""
     for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and parent.entry_node(node) is None and "jb" in node.map.params:
-            return node.map.label
+            return node
     raise AssertionError("no top-level jb map in the gather kernel")
 
 
@@ -77,7 +78,7 @@ def zekinh_sdfg() -> dace.SDFG:
 def test_without_host_maps_the_outer_map_is_the_kernel():
     """The control: with nothing named, the outer map is offloaded and its body is sequential."""
     sdfg = zekinh_sdfg()
-    outer = outer_map_label(sdfg)
+    outer = outer_map(sdfg).map.label
     assert LaunchingMapsToLoops().apply_pass(sdfg, {}) is None
     ppl.Pipeline([OffloadToAccelerator()]).apply_pass(sdfg, {})
 
@@ -91,20 +92,100 @@ def test_without_host_maps_the_outer_map_is_the_kernel():
 def test_a_named_map_becomes_a_loop_and_its_body_becomes_the_kernel():
     """The ICON shape: ``jb`` launches, so it is a loop on the host and ``jk``/``jc`` become the kernels."""
     sdfg = zekinh_sdfg()
-    outer = outer_map_label(sdfg)
-    ppl.Pipeline([LaunchingMapsToLoops([outer]), OffloadToAccelerator()]).apply_pass(sdfg, {})
+    outer = outer_map(sdfg)
+    ppl.Pipeline([LaunchingMapsToLoops([outer.guid]), OffloadToAccelerator()]).apply_pass(sdfg, {})
 
     assert loop_variables(sdfg) == ["jb"]
     schedules = map_schedules(sdfg)
-    assert outer not in schedules
+    assert outer.map.label not in schedules
     assert schedules and all(s == dace.ScheduleType.GPU_Device for s in schedules.values()), schedules
 
 
-def test_host_maps_rejects_anything_that_is_not_a_list_of_labels():
-    entry = next(n for n, _ in zekinh_sdfg().all_nodes_recursive() if isinstance(n, nodes.MapEntry))
-    for spec in ([entry], "nblks"):
-        with pytest.raises(TypeError, match="list of map labels"):
-            LaunchingMapsToLoops(spec)
+def map_around_a_map(outer: str, inner: str) -> dace.SDFG:
+    """``A[i, j] += 1`` for ``i`` in ``0:outer`` and, in a map of its own, ``j`` in ``0:inner``."""
+    sdfg = dace.SDFG("map_around_a_map")
+    sdfg.add_array("A", [outer, inner], dace.float64)
+    state = sdfg.add_state()
+    outer_entry, outer_exit = state.add_map("outer", {"i": f"0:{outer}"})
+    inner_entry, inner_exit = state.add_map("inner", {"j": f"0:{inner}"})
+    task = state.add_tasklet("add", {"a"}, {"b"}, "b = a + 1")
+    read, write = state.add_read("A"), state.add_write("A")
+    state.add_memlet_path(read, outer_entry, inner_entry, task, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
+    state.add_memlet_path(task, inner_exit, outer_exit, write, src_conn="b", memlet=dace.Memlet("A[i, j]"))
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize(
+    ("outer", "inner", "kernel"),
+    [
+        ("4", "NLEV", "inner"),
+        ("4", "128", "inner"),
+        ("4", "8", "outer"),
+        ("128", "NLEV", "outer"),
+        ("NB", "NLEV", "outer"),
+    ],
+)
+def test_a_small_map_around_a_larger_one_is_no_kernel(outer, inner, kernel):
+    sdfg = map_around_a_map(outer, inner)
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert [label for label, s in map_schedules(sdfg).items() if s == dace.ScheduleType.GPU_Device] == [kernel]
+    assert loop_variables(sdfg) == (["i"] if kernel == "inner" else [])
+
+
+def test_a_small_map_that_is_scheduled_on_the_device_stays_the_kernel():
+    sdfg = map_around_a_map("4", "NLEV")
+    map_nodes = {n.map.label: n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)}
+    map_nodes["outer"].map.schedule = dace.ScheduleType.GPU_Device
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert map_schedules(sdfg)["outer"] == dace.ScheduleType.GPU_Device
+
+
+def host_map_between_kernels() -> dace.SDFG:
+    """``B = 2 * A; C = 2 * B; D = 2 * C`` in one state."""
+    sdfg = dace.SDFG("host_map_between_kernels")
+    for name in "ABCD":
+        sdfg.add_array(name, [NLEV], dace.float64)
+    state = sdfg.add_state()
+    accesses = {name: state.add_access(name) for name in "ABCD"}
+    for label, source, target in (("first", "A", "B"), ("middle", "B", "C"), ("last", "C", "D")):
+        state.add_mapped_tasklet(
+            label,
+            {"i": "0:NLEV"},
+            {"x": dace.Memlet(f"{source}[i]")},
+            "y = 2 * x",
+            {"y": dace.Memlet(f"{target}[i]")},
+            input_nodes=accesses,
+            output_nodes=accesses,
+            external_edges=True,
+        )
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("option", ["host_maps", "host_data"])
+def test_a_host_map_between_kernels_uses_host_memory(option):
+    """The map stays a parallel map on the host. ``C`` on the host takes ``last`` with it, which reads ``C`` too."""
+    sdfg = host_map_between_kernels()
+    if option == "host_maps":
+        sdfg.apply_gpu_transformations(host_maps=map_guids(sdfg, "middle_map"))
+        on_host = {"middle_map"}
+    else:
+        sdfg.apply_gpu_transformations(host_data=["C"])
+        on_host = {"middle_map", "last_map"}
+    for node, state in sdfg.all_nodes_recursive():
+        if not isinstance(node, nodes.MapEntry):
+            continue
+        kept = node.map.label in on_host
+        assert (node.map.schedule == dace.ScheduleType.GPU_Device) != kept, node
+        for edge in (*state.in_edges(node), *state.out_edges(state.exit_node(node))):
+            assert (state.sdfg.arrays[edge.data.data].storage == dace.StorageType.GPU_Global) != kept, edge.data
+
+
+def test_unknown_host_maps_and_host_data_are_refused():
+    for options in ({"host_maps": ["no_such_guid"]}, {"host_data": ["no_such_array"]}):
+        with pytest.raises(ValueError, match="no_such"):
+            zekinh_sdfg().apply_gpu_transformations(**options)
 
 
 def test_a_frontend_callback_is_never_offloaded():
@@ -249,7 +330,7 @@ def zekinh_inputs(nb: int = 3, nlev: int = 4, nproma: int = 5) -> dict:
 def test_a_named_host_map_hands_its_kernels_device_memory():
     """The arrays that enter and leave the kernels under ``jb`` are the device twins."""
     sdfg = zekinh_sdfg()
-    sdfg.apply_gpu_transformations(host_maps=[outer_map_label(sdfg)], simplify=False)
+    sdfg.apply_gpu_transformations(host_maps=[outer_map(sdfg).guid], simplify=False)
     kernels = [
         (node, state)
         for node, state in sdfg.all_nodes_recursive()
@@ -266,7 +347,7 @@ def test_a_named_host_map_hands_its_kernels_device_memory():
 @pytest.mark.gpu
 def test_a_named_host_map_computes_what_numpy_computes():
     sdfg = zekinh_sdfg()
-    sdfg.apply_gpu_transformations(host_maps=[outer_map_label(sdfg)])
+    sdfg.apply_gpu_transformations(host_maps=[outer_map(sdfg).guid])
     args = zekinh_inputs()
     nb, nlev, nproma = args["z_ekinh"].shape
     sdfg(**args, NB=nb, NLEV=nlev, NPROMA=nproma)
@@ -282,7 +363,13 @@ def test_a_named_host_map_computes_what_numpy_computes():
 if __name__ == "__main__":
     test_without_host_maps_the_outer_map_is_the_kernel()
     test_a_named_map_becomes_a_loop_and_its_body_becomes_the_kernel()
-    test_host_maps_rejects_anything_that_is_not_a_list_of_labels()
+    for case in (("4", "NLEV", "inner"), ("4", "128", "inner"), ("4", "8", "outer"), ("128", "NLEV", "outer")):
+        test_a_small_map_around_a_larger_one_is_no_kernel(*case)
+    test_a_small_map_around_a_larger_one_is_no_kernel("NB", "NLEV", "outer")
+    test_a_small_map_that_is_scheduled_on_the_device_stays_the_kernel()
+    test_a_host_map_between_kernels_uses_host_memory("host_maps")
+    test_a_host_map_between_kernels_uses_host_memory("host_data")
+    test_unknown_host_maps_and_host_data_are_refused()
     test_a_frontend_callback_is_never_offloaded()
     test_a_map_around_a_callback_becomes_a_loop()
     test_a_callback_beside_kernels_reads_and_writes_host_memory()

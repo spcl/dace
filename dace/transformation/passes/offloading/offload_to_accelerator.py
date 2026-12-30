@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+from collections.abc import Sequence
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -6,10 +7,11 @@ from ordered_set import OrderedSet
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, data, dtypes, properties, subsets
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.memlet_utils import memlet_to_map
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.helpers import isolate_nested_sdfg
+from dace.transformation.helpers import isolate_nested_sdfg, nest_state_subgraph
 from dace.transformation.passes import FullMapFusion
 from dace.transformation.passes.offloading.launching_maps_to_loops import LaunchingMapsToLoops
 from dace.transformation.passes.offloading.locations import Locations, Wants
@@ -23,17 +25,27 @@ from dace.transformation.passes.offloading.single_element import (
 )
 from dace.transformation.passes.offloading.size1_wrappers import wrap_host_code
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class OffloadToAccelerator(ppl.Pass):
     """Turns top-level maps and library nodes into kernels and copies a container where it changes side.
 
     Supports loops, conditionals, ``break``, ``continue`` and ``return``. Does not support unstructured control
     flow that ``ControlFlowRaising`` cannot raise: raises ``NotImplementedError``.
     """
+
+    host_maps = properties.ListProperty(element_type=str, default=[], desc="GUIDs of maps that are not offloaded.")
+    host_data = properties.ListProperty(
+        element_type=str,
+        default=[],
+        desc="Names of data that stays on the host, and with it all code that accesses it.",
+    )
+
+    def __init__(self, host_maps: Sequence[str] | None = None, host_data: Sequence[str] | None = None) -> None:
+        super().__init__()
+        self.host_maps = list(host_maps or [])
+        self.host_data = list(host_data or [])
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -54,14 +66,11 @@ class OffloadToAccelerator(ppl.Pass):
                 "OffloadToAccelerator requires structured control flow, which ControlFlowRaising "
                 f"could not produce: these blocks branch through interstate edges: {offending}"
             )
-        callbacks = helpers.callback_symbol_names(sdfg)
-        for level in helpers.host_levels(sdfg):
-            refuse_references(level)
-            isolate_callbacks(level, callbacks)
-            accumulating_copies_to_code(level)
-        assign_schedules(sdfg)
+        unknown = [name for name in self.host_data if name not in sdfg.arrays]
+        if unknown:
+            raise ValueError(f"host_data names {unknown}, which {sdfg.label} does not have")
+        self.schedule_level(sdfg, OrderedSet(self.host_data), helpers.callback_symbol_names(sdfg))
         self.offload_level(sdfg, OrderedSet())
-        helpers.refuse_by_value_scalars_the_device_writes(sdfg)
         return (
             OrderedSet(
                 f"{level.cfg_id}.{name}"
@@ -72,6 +81,54 @@ class OffloadToAccelerator(ppl.Pass):
             or None
         )
 
+    def schedule_level(self, sdfg: SDFG, host_data: OrderedSet[str], callbacks: OrderedSet[str]) -> None:
+        """Schedules the maps and library nodes of a host level ``GPU_Device`` unless they stay on the host, those below
+        them ``Sequential``, then does the same in every nested SDFG at it. Host code that stays gets states of its own."""
+        accumulating_copies_to_code(sdfg)
+        host_nodes = self.nodes_kept_on_host(sdfg, host_data, callbacks)
+        for state in sdfg.states():
+            for node, scope in state.scope_dict().items():
+                if scope is not None:
+                    sequentialize(node)
+                elif isinstance(node, (nodes.MapEntry, nodes.LibraryNode)) and node not in host_nodes:
+                    node.schedule = dtypes.ScheduleType.GPU_Device
+        isolate_host_nodes(sdfg, host_nodes)
+        for state in sdfg.states():
+            for node in helpers.host_level_nested_sdfgs(state):
+                bound = OrderedSet(
+                    edge.dst_conn if edge.dst is node else edge.src_conn
+                    for edge in state.all_edges(node)
+                    if edge.data.data in host_data
+                )
+                self.schedule_level(node.sdfg, bound, callbacks)
+
+    def nodes_kept_on_host(
+        self, sdfg: SDFG, host_data: OrderedSet[str], callbacks: OrderedSet[str]
+    ) -> OrderedSet[nodes.Node]:
+        """The nodes outside every map of ``sdfg`` that no kernel may hold: callbacks, the maps of ``host_maps``, and what
+        accesses ``host_data``."""
+        locations = Locations(sdfg)
+        kept: OrderedSet[nodes.Node] = OrderedSet()
+        for state in sdfg.states():
+            viewed = OrderedSet(
+                sdutil.get_last_view_node(state, node).data
+                for node in state.data_nodes()
+                if node.data in host_data and isinstance(node.desc(sdfg), data.View)
+            )
+            for node in state.scope_children()[None]:
+                used: OrderedSet[str] = OrderedSet()
+                if isinstance(node, nodes.MapEntry):
+                    used = locations.used_by_map(state, node)
+                elif isinstance(node, (nodes.Tasklet, nodes.LibraryNode)):
+                    used = locations.used_by_node(state, node)
+                if (
+                    used & (host_data | viewed)
+                    or helpers.is_callback_tasklet(node, callbacks)
+                    or (isinstance(node, nodes.MapEntry) and node.guid in self.host_maps)
+                ):
+                    kept.add(node)
+        return kept
+
     def offload_level(self, sdfg: SDFG, overlapping: OrderedSet[str]) -> None:
         """Places the data of one host level, then of every nested SDFG at it.
 
@@ -81,7 +138,9 @@ class OffloadToAccelerator(ppl.Pass):
         for name in sdfg.constants:
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
-        Placement(sdfg, self.settle(sdfg), overlapping).apply()
+        wants = self.settle(sdfg)
+        refuse_references(sdfg, OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu))
+        Placement(sdfg, wants, overlapping).apply()
         stage_kernel_ranges_on_host(sdfg)
 
         for state in sdfg.states():
@@ -131,21 +190,24 @@ def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
     return found
 
 
-def isolate_callbacks(sdfg: SDFG, callbacks: OrderedSet[str]) -> None:
-    """Splits each state so that no callback shares it with a map, a library node or a nested SDFG. A copy between
-    host and device then fits between the callback and the kernels."""
+def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
+    """Splits each state so that no node of ``host_nodes`` shares it with a map, a library node or a nested SDFG that may
+    run on the device. A copy between host and device then fits between them."""
     pending = list(sdfg.states())
     while pending:
         state = pending.pop()
         top_level = state.scope_children()[None]
-        callback = next((node for node in top_level if helpers.is_callback_tasklet(node, callbacks)), None)
-        if callback is None or not any(
-            isinstance(node, (nodes.EntryNode, nodes.LibraryNode, nodes.NestedSDFG)) for node in top_level
+        kept = next((node for node in top_level if node in host_nodes), None)
+        if kept is None or not any(
+            isinstance(node, (nodes.EntryNode, nodes.LibraryNode, nodes.NestedSDFG)) and node not in host_nodes
+            for node in top_level
         ):
             continue
-        if not isolate_nested_sdfg(state, callback, test_if_applicable=True):
-            raise NotImplementedError(f"State {state} cannot be split around the callback {callback}")
-        before, _, after = isolate_nested_sdfg(state, callback)
+        if isinstance(kept, nodes.MapEntry):
+            kept = nest_state_subgraph(sdfg, state, state.scope_subgraph(kept))
+        if not isolate_nested_sdfg(state, kept, test_if_applicable=True):
+            raise NotImplementedError(f"State {state} cannot be split around {kept}, which stays on the host")
+        before, _, after = isolate_nested_sdfg(state, kept)
         pending += [before, after]
 
 
@@ -161,17 +223,17 @@ def isolate_body(state: SDFGState) -> bool:
     return False
 
 
-def refuse_references(sdfg: SDFG) -> None:
-    """Raise if a map or library node accesses a reference: no copy can follow the container it is set to."""
+def refuse_references(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
+    """Raise if device code accesses a reference, or if one is set to a container of ``on_device``: no copy can follow
+    the container it is set to."""
     for state in sdfg.states():
         for node in state.data_nodes():
-            if isinstance(node.desc(sdfg), data.Reference) and any(
-                isinstance(end, (nodes.EntryNode, nodes.ExitNode, nodes.LibraryNode))
-                for edge in state.all_edges(node)
-                for end in (edge.src, edge.dst)
-            ):
+            if not isinstance(node.desc(sdfg), data.Reference):
+                continue
+            sources = OrderedSet(edge.data.data for edge in state.in_edges_by_connector(node, "set"))
+            if node.data in on_device or sources & on_device:
                 raise NotImplementedError(
-                    f"kernels cannot access the reference {node.data!r}: access its container instead"
+                    f"kernels cannot access the reference {node.data!r} or what it is set to: use the container instead"
                 )
 
 
@@ -207,16 +269,9 @@ def accumulating_copies_to_code(sdfg: SDFG) -> None:
             )
 
 
-def assign_schedules(sdfg: SDFG, host_level: bool = True) -> None:
-    """Schedules the maps and library nodes of a host level ``GPU_Device`` and those below one ``Sequential``, except
-    the thread-block maps."""
-    for state in sdfg.states():
-        for node, scope in state.scope_dict().items():
-            on_device = host_level and scope is None
-            if isinstance(node, (nodes.MapEntry, nodes.LibraryNode)):
-                if on_device:
-                    node.schedule = dtypes.ScheduleType.GPU_Device
-                elif node.schedule not in dtypes.GPU_THREAD_SCHEDULES:
-                    node.schedule = dtypes.ScheduleType.Sequential
-            elif isinstance(node, nodes.NestedSDFG):
-                assign_schedules(node.sdfg, on_device)
+def sequentialize(node: nodes.Node) -> None:
+    """Schedules a node below a map ``Sequential``, nested SDFGs included, except the thread-block maps."""
+    inner = node.sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG) else [(node, None)]
+    for found, _ in inner:
+        if isinstance(found, (nodes.MapEntry, nodes.LibraryNode)) and found.schedule not in dtypes.GPU_THREAD_SCHEDULES:
+            found.schedule = dtypes.ScheduleType.Sequential
