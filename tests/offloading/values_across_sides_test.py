@@ -17,6 +17,7 @@ from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.auto.data_placement import ApplyGPUStorage
 from dace.transformation.interstate import StateFusion
+from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 
 N = dace.symbol("N")
@@ -288,7 +289,41 @@ def test_a_program_runs_without_its_optional_argument(present: bool):
     assert not present or np.array_equal(a, want_a)
 
 
+# Reproducer (never remove): the host copy of the device argument ``x`` took the name of another argument, and overwrote it
+# (review of #2553, H1)
+def test_an_argument_named_as_a_copy_is_refused():
+    sdfg = dace.SDFG("argument_named_as_a_copy")
+    sdfg.add_array("x", [N], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    for name in ("x_host", "out"):
+        sdfg.add_array(name, [N], dace.float64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state(is_start_block=True)
+    add = body.add_tasklet("add", {"a", "b"}, {"c"}, "c = a + b")
+    body.add_edge(body.add_read("x"), None, add, "a", dace.Memlet("x[i]"))
+    body.add_edge(body.add_read("x_host"), None, add, "b", dace.Memlet("x_host[i]"))
+    body.add_edge(add, "c", body.add_write("out"), None, dace.Memlet("out[i]"))
+    with pytest.raises(NotImplementedError, match="'x_host'.*rename it"):
+        OffloadToAccelerator().apply_pass(sdfg, {})
+
+
+# Reproducer (never remove): a kernel wrote the device copy of a reference, which nothing brought back to the container it
+# refers to (review of #2553, M4)
+def test_a_reference_in_a_kernel_is_refused():
+    sdfg = dace.SDFG("reference_in_a_kernel")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_reference("r", [N], dace.float64)
+    state = sdfg.add_state("set", is_start_block=True)
+    state.add_edge(state.add_read("A"), None, state.add_write("r"), "set", dace.Memlet("A[0:N]"))
+    kernel = sdfg.add_state_after(state, "kernel")
+    kernel.add_mapped_tasklet("two", {"i": "0:N"}, {}, "o = 2.0", {"o": dace.Memlet("r[i]")}, external_edges=True)
+    with pytest.raises(NotImplementedError, match="references"):
+        OffloadToAccelerator().apply_pass(sdfg, {})
+
+
 if __name__ == "__main__":
+    test_an_argument_named_as_a_copy_is_refused()
+    test_a_reference_in_a_kernel_is_refused()
     test_an_early_return_hands_back_what_the_host_wrote()
     test_a_host_write_between_two_kernels_reaches_the_device()
     test_a_branch_reads_an_array_that_the_device_overwrites_later()
