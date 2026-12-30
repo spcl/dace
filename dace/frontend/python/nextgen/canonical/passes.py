@@ -1758,13 +1758,12 @@ class ANFTransform(_BodyTransformer):
             _check_named_expressions(statement)
             if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
                 self._flatten_assignment(statement, hoisted)
-            elif cpa.has_annotated_memlet(statement):
-                # The volume looks like a function call, but remains in the statement
-                for operand in (statement.value.left, statement.value.right):
-                    if isinstance(operand, ast.Subscript):
-                        operand.slice = self._flatten_index(operand.slice, hoisted)
+            elif isinstance(statement, ast.Expr) and isinstance(statement.value, ast.BinOp):
+                # Nothing uses the result (``a << b``), but the operator can raise an exception or change an object
+                self._flatten(statement.value, hoisted, level="atom")
+                return hoisted
             elif isinstance(statement, ast.Expr) and (
-                isinstance(statement.value, (ast.Call, ast.BinOp)) or let_parts(statement.value) is not None
+                isinstance(statement.value, ast.Call) or let_parts(statement.value) is not None
             ):
                 statement.value = self._flatten(statement.value, hoisted, level="flat")
             elif isinstance(statement, ast.If):

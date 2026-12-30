@@ -117,14 +117,14 @@ def test_native(function: Callable[..., Any]) -> None:
         assert np.allclose(np.squeeze(expected_value), np.squeeze(value))
 
 
-def test_stream_operators() -> None:
+def test_stream_methods() -> None:
     @dace.program
     def through_stream(a: dace.float64[8]):
         stream = dace.define_stream(dace.float64, 8)
         result = np.zeros(8)
         for i in dace.map[0:8]:
-            stream << a[i]
-        stream >> result
+            stream.push(a[i])
+        result[:] = stream.pop()
         return result
 
     assert _count_callbacks(through_stream.to_schedule_tree()) == 0

@@ -8,8 +8,9 @@ These implement the *call* surface for streams -- ``stream.push(value)`` and
 emits for an access-node-to-access-node copy involving a
 :class:`~dace.data.Stream` (see ``codegen.targets.cpu.CPUCodeGen._emit_copy``).
 
-Memlets between two containers (``A[i] >> ostream(-1)``, ``ostream >> oarray``)
-have the same meaning.
+They are the way to access streams outside of tasklets. There, ``A[i] >>
+ostream(-1)`` and ``ostream >> oarray`` are shift operators as in Python, and
+only the classic frontend treats them as memlets.
 """
 
 from numbers import Number
@@ -73,6 +74,7 @@ def _stream_push(
     if isinstance(value, str) and value in sdfg.arrays:
         if isinstance(sdfg.arrays[value], data.Stream):
             raise DaceUsageError(None, None, f"'{stream}.push' does not support pushing a stream ('{value}').")
+        memlet.other_subset = subsets.Range.from_array(sdfg.arrays[value])  # Without it, only one element is pushed
         state.add_nedge(state.add_read(value), wnode, memlet)
     elif isinstance(value, (Number, sp.Expr)) or symbolic.issymbolic(value):
         tasklet = state.add_tasklet(f"_push_{stream}_", {}, {"__out"}, f"__out = {symbolic.symstr(value)}")

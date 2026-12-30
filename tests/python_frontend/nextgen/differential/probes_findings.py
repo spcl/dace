@@ -534,42 +534,24 @@ def non_frontend_f6_exception_in_map(A: dace.float64[16]):
 # --------------------------------------------------------------------------------------------------- tests
 
 
-def _stream_shifts():
-
-    @dace.program
-    def push_every_element(A: dace.float32[N]):
-        ostream = dace.define_stream(dace.float32, N)
-        oarray = dace.define_local([N], dace.float32)
-        for i in dace.map[0:N]:
-            A[i] >> ostream(-1)
-        ostream >> oarray
-        return np.sum(oarray)
-
-    return push_every_element
+@probe('fd.legacy', lambda: (np.arange(1, 9, dtype=np.float32), ))
+def tests_f1_stream_shift(A: dace.float32[8]):
+    """tests F1 (canonicalization of shift statements): `A[i] >> ostream(-1)`, a memlet outside of a tasklet, became a
+    callback that waited for an element of the stream, so that the program never returned instead of raising an error."""
+    ostream = dace.define_stream(dace.float32, 8)
+    oarray = dace.define_local([8], dace.float32)
+    for i in dace.map[0:8]:
+        A[i] >> ostream(-1)
+    ostream >> oarray
+    return oarray
 
 
-@probe('fd.legacy', lambda: (np.arange(1, 9, dtype=np.float32), ), program=_stream_shifts)
-def tests_f1_stream_shift(A):
-    """tests F1 (canonicalization of shift statements): the statement `A[i] >> ostream(-1)`, a memlet between two
-    containers, became a callback that evaluates Python's shift operator, and the program never returned."""
-    return np.sum(A)
-
-
-def _array_shift():
-
-    @dace.program
-    def array_shift(A: dace.int64[8], B: dace.int64[8]):
-        tmp = np.zeros(8, dtype=np.int64)
-        tmp << A
-        B[:] = tmp + 1
-
-    return array_shift
-
-
-@probe('fd.legacy', lambda: (np.arange(8), np.zeros(8, dtype=np.int64)), program=_array_shift)
-def tests_f1_array_shift(A, B):
-    """tests F1: the copy `tmp << A` of integer arrays silently did nothing."""
-    B[:] = A + 1
+@probe('fd.legacy', lambda: (np.arange(8), np.zeros(8, dtype=np.int64)))
+def tests_f1_array_shift(A: dace.int64[8], B: dace.int64[8]):
+    """tests F1: outside of a tasklet, `tmp << A` is a shift whose result is not used, as in Python."""
+    tmp = np.zeros(8, dtype=np.int64)
+    tmp << A
+    B[:] = tmp + 1
 
 
 def _recursive_program():
