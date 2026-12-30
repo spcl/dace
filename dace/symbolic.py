@@ -4810,11 +4810,7 @@ class CppPrinter(DacePrinter):
             lowered = self._mpr_call("ipow", arguments, self.c_argument_types(expr.args))
             if lowered is not None:
                 return lowered
-            base, count = arguments
-            if expr.args[0].is_Integer and not expr.args[1].is_Integer:
-                # A literal takes the count's type, as in NumPy: ``ipow(2, k)`` of a 64-bit ``k`` is not a 32-bit product
-                base = f"(({base}) + 0 * ({count}))"
-            return f"dace::math::ipow({base}, {count})"
+            return "dace::math::ipow(%s, %s)" % (arguments[0], arguments[1])
         if str(expr.func) == "IfExpr":
             cond, tval, fval = (self._print(a) for a in expr.args)
             return "((%s) ? (%s) : (%s))" % (cond, tval, fval)

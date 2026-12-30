@@ -877,6 +877,14 @@ namespace dace {
             }
         }
 
+        // ``ipow(2, k)`` of a 64-bit ``k`` is a 64-bit product: a narrower integer base takes the exponent's type
+        template <typename T, typename U,
+                  std::enable_if_t<std::is_integral<T>::value && std::is_integral<U>::value && (sizeof(U) > 4) &&
+                                   (sizeof(U) > sizeof(T))> * = nullptr>
+        DACE_CONSTEXPR DACE_HDFI U ipow(const T a, const U b) {
+            return ipow(static_cast<U>(a), static_cast<unsigned int>(b));
+        }
+
         // ``a ** b``. An integral exponent multiplies, and takes the reciprocal for a negative ``b``; an integral
         // base with a signed exponent gives a double, as the frontend types ``int ** signed int`` (``2 ** -1`` is
         // ``0.5``). Any other exponent falls back to ``std::pow``.

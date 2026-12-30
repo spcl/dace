@@ -1481,13 +1481,54 @@ class CPPUnparser:
             self.dispatch(ast.Constant(value))
         return True
 
+    def widen_shifted_literal(self, t: ast.BinOp) -> bool:
+        """Print ``1 << s`` with the literal in the type of a 64-bit ``s``, as NumPy computes it. A narrower count is
+        left to the plain operator, as is ``sym2cpp`` text, which carries no types."""
+        if self.c_operators or not isinstance(t.op, ast.LShift):
+            return False
+        if not _is_int_literal(t.left) or _is_int_literal(t.right):
+            return False
+        width = self.count_width(t.right)
+        if width == "":
+            return False
+        literal, count = self.render(t.left), self.render(t.right)
+        if width is not None:
+            literal = self.typecast(dtypes.dtype_to_typeclass(np.dtype(width).type).ctype, literal)
+        elif cpf_lowering.standalone_c():
+            literal = f"((__typeof__(1 + ({count})))({literal}))"
+        else:
+            literal = f"decltype(1 + ({count}))({literal})"
+        self.write(f"({literal} << {count})")
+        return True
+
+    def count_width(self, node: ast.AST) -> str | None:
+        """``"int64"``/``"uint64"`` for a 64-bit integer expression, ``""`` for a narrower one, None where a type is
+        unknown. Reads the declared types, which :meth:`c_type` widens for symbols."""
+        if isinstance(node, ast.Name):
+            name = self.locals.c_types.get(node.id) or self.c_scalar_type(self.c_name_dtype(node.id))
+        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            pointer = self.c_name_dtype(node.value.id)
+            name = self.c_scalar_type(pointer.base_type) if isinstance(pointer, dtypes.pointer) else None
+        elif isinstance(node, (ast.BinOp, ast.UnaryOp, ast.IfExp)):
+            if isinstance(node, ast.BinOp):
+                parts = [node.left] if isinstance(node.op, (ast.LShift, ast.RShift)) else [node.left, node.right]
+            else:
+                parts = [node.operand] if isinstance(node, ast.UnaryOp) else [node.body, node.orelse]
+            widths = [self.count_width(part) for part in parts]
+            if None in widths:
+                return None
+            return "uint64" if "uint64" in widths else "int64" if "int64" in widths else ""
+        else:
+            name = self.c_type(node)
+        if name is None:
+            return None
+        return name if name in ("int64", "uint64") else ""
+
     def _BinOp(self, t):
         if self.write_integer_literals(t) or self._complex_literal_fold(t):
             return
-        if isinstance(t.op, ast.LShift) and _is_int_literal(t.left) and not _is_int_literal(t.right):
-            # A literal takes the count's type, as in NumPy: ``1 << s`` of a 64-bit ``s`` shifts 64 bits
-            zero = ast.BinOp(left=ast.Constant(value=0), op=ast.Mult(), right=t.right)
-            t = ast.BinOp(left=ast.BinOp(left=t.left, op=ast.Add(), right=zero), op=t.op, right=t.right)
+        if self.widen_shifted_literal(t):
+            return
         if self._is_floored(t.op):
             self._modulo_call(self.floored_functions[type(t.op)], t.left, t.right)
         # Operations that require a function call
@@ -1801,11 +1842,6 @@ class CPPUnparser:
     def _Call(self, t: ast.Call):
         if cpf_lowering.standalone_c() and self.c_decltype_complex(t):
             return
-        if isinstance(t.func, ast.Name) and t.func.id == "ipow" and len(t.args) == 2 and _is_int_literal(t.args[0]):
-            if not _is_int_literal(t.args[1]):
-                zero = ast.BinOp(left=ast.Constant(value=0), op=ast.Mult(), right=t.args[1])
-                widened = ast.BinOp(left=t.args[0], op=ast.Add(), right=zero)
-                t = ast.Call(func=t.func, args=[widened, t.args[1]], keywords=[])
         # ``z.real()`` / ``z.imag()``, the ``std::complex`` member spelling a tasklet may carry (dace-fortran's
         # ``DBLE(z)``): ``_Attribute`` would add a second pair of parentheses
         if isinstance(t.func, ast.Attribute) and t.func.attr in ("real", "imag") and not t.args and not t.keywords:
