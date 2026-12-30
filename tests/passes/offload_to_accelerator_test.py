@@ -1014,7 +1014,7 @@ def kernel_with_a_one_iteration_inner_map() -> dace.SDFG:
 def eliminate_and_scalarize(sdfg: dace.SDFG) -> None:
     """The pass's post-offload cleanup, on a graph already in post-offload shape."""
     offloader = OffloadToAccelerator()
-    offloader.host_code.cache_scopes(sdfg)
+    offloader._host_code.cache_scopes(sdfg)
     offloader.scalarize_locals_of_removed_trivial_maps(sdfg)
 
 

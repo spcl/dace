@@ -71,13 +71,13 @@ class OffloadToAccelerator(ppl.Pass):
 
     def __init__(self, host_maps: HostMapSpec = None) -> None:
         super().__init__()
-        self.host_maps: HostMapSpec = host_maps
-        self.host_code: HostCode = HostCode()
-        self.entry_copies: EntryCopies = EntryCopies()
+        self._host_maps: HostMapSpec = host_maps
+        self._host_code: HostCode = HostCode()
+        self._entry_copies: EntryCopies = EntryCopies()
         #: Signature arrays whose entry value nothing reads, so staging them down is dead work
-        self.no_copy_in_needed: OrderedSet[str] = OrderedSet()
+        self._no_copy_in_needed: OrderedSet[str] = OrderedSet()
         #: Arguments of a nested SDFG that are overlapping parts of one container (:func:`~.placement.join_connectors`)
-        self.overlapping_arguments: OrderedSet[str] = OrderedSet()
+        self._overlapping_arguments: OrderedSet[str] = OrderedSet()
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
@@ -94,40 +94,40 @@ class OffloadToAccelerator(ppl.Pass):
         # The copy analysis reads each region as a line of blocks; callers run ControlFlowRaising first (depends_on).
         require_structured_control_flow(sdfg, "OffloadToAccelerator")
 
-        self.host_code.cache_scopes(sdfg)
+        self._host_code.cache_scopes(sdfg)
 
-        if lift_accumulating_copies(self.host_code, sdfg):
-            self.host_code.cache_scopes(sdfg)
+        if lift_accumulating_copies(self._host_code, sdfg):
+            self._host_code.cache_scopes(sdfg)
 
         # Heuristic schedule assignment for maps and library nodes.
-        self.host_code.find_taskloops(sdfg, self.host_maps)
-        if perform_host_map_accumulations(self.host_code, sdfg):
-            self.host_code.cache_scopes(sdfg)
-        if isolate_small_kernel_axes(self.host_code, sdfg):
-            self.host_code.cache_scopes(sdfg)
-        if hoist_kernel_guards(self.host_code, sdfg):
-            self.host_code.cache_scopes(sdfg)
-        if fission_kernels_over_maps(self.host_code.kernel_maps(sdfg)):
-            self.host_code.cache_scopes(sdfg)
+        self._host_code.find_taskloops(sdfg, self._host_maps)
+        if perform_host_map_accumulations(self._host_code, sdfg):
+            self._host_code.cache_scopes(sdfg)
+        if isolate_small_kernel_axes(self._host_code, sdfg):
+            self._host_code.cache_scopes(sdfg)
+        if hoist_kernel_guards(self._host_code, sdfg):
+            self._host_code.cache_scopes(sdfg)
+        if fission_kernels_over_maps(self._host_code.kernel_maps(sdfg)):
+            self._host_code.cache_scopes(sdfg)
         self.assign_schedules(sdfg)
-        if lift_serial_loops_beside_kernels(self.host_code, sdfg):
-            self.host_code.cache_scopes(sdfg)
-        if isolate_callbacks(self.host_code, sdfg):
-            self.host_code.cache_scopes(sdfg)
-        if isolate_host_library_nodes(self.host_code, sdfg):
-            self.host_code.cache_scopes(sdfg)
-        if read_launch_ranges_on_host(self.host_code, sdfg):
-            self.host_code.cache_scopes(sdfg)
+        if lift_serial_loops_beside_kernels(self._host_code, sdfg):
+            self._host_code.cache_scopes(sdfg)
+        if isolate_callbacks(self._host_code, sdfg):
+            self._host_code.cache_scopes(sdfg)
+        if isolate_host_library_nodes(self._host_code, sdfg):
+            self._host_code.cache_scopes(sdfg)
+        if read_launch_ranges_on_host(self._host_code, sdfg):
+            self._host_code.cache_scopes(sdfg)
 
         # Before placement: the flags state is host code, so what it reads gets a host copy.
-        if split_off_host_scalar_tasklets(self.host_code, sdfg):
+        if split_off_host_scalar_tasklets(self._host_code, sdfg):
             self.fuse_adjacent_maps(sdfg)
-            self.host_code.cache_scopes(sdfg)
+            self._host_code.cache_scopes(sdfg)
 
         # Read before copy placement: staging renames the accesses this inspects.
-        self.no_copy_in_needed = overwritten_before_any_read(sdfg)
+        self._no_copy_in_needed = overwritten_before_any_read(sdfg)
 
-        self.entry_copies = read_arguments_from_host_copies(self.host_code, sdfg)
+        self._entry_copies = read_arguments_from_host_copies(self._host_code, sdfg)
         self.place_and_copy(sdfg)
         self.offload_host_level_bodies(sdfg)
         self.scalarize_locals_of_removed_trivial_maps(sdfg)
@@ -145,11 +145,11 @@ class OffloadToAccelerator(ppl.Pass):
         before = kernel_local_len1_arrays(sdfg)
         if not sdfg.apply_transformations_repeated(TrivialMapElimination, validate=False, validate_all=False):
             return
-        self.host_code.cache_scopes(sdfg)
+        self._host_code.cache_scopes(sdfg)
         freed = before - kernel_local_len1_arrays(sdfg)
         if freed:
             ConvertLengthOneArraysToScalars(recursive=True, filter=freed).apply_pass(sdfg, {})
-            self.host_code.cache_scopes(sdfg)
+            self._host_code.cache_scopes(sdfg)
 
     @staticmethod
     def fuse_adjacent_maps(sdfg: SDFG) -> None:
@@ -168,8 +168,8 @@ class OffloadToAccelerator(ppl.Pass):
         # Names already converted; signature descriptors are staged beside the ABI array and copied, so
         # track attempts or they are requested forever.
         attempted: OrderedSet[str] = OrderedSet()
-        initialize_device_tables_on_the_device(self.host_code, sdfg)
-        locations = Locations(self.host_code, self.entry_copies)
+        initialize_device_tables_on_the_device(self._host_code, sdfg)
+        locations = Locations(self._host_code, self._entry_copies)
 
         # A round converts a name it has not tried (``attempted`` only grows) or wraps host work into kernels, which
         # exposes the containers they write: at most two changes per container, then a round that changes nothing.
@@ -185,7 +185,7 @@ class OffloadToAccelerator(ppl.Pass):
             new_maps: OrderedSet[tuple[nodes.MapEntry, nodes.MapExit]] = OrderedSet()
             if locations.hybrid_states:
                 for state in locations.hybrid_states:
-                    new_maps |= make_size1_map_wrappers(self.host_code, sdfg, state)
+                    new_maps |= make_size1_map_wrappers(self._host_code, sdfg, state)
 
             if new_maps:
                 # No validation: host reads of device storage are renamed only by ``Placement``
@@ -202,14 +202,14 @@ class OffloadToAccelerator(ppl.Pass):
             gpu_written = data_written_by_device_code(sdfg)
 
             to_len1_arrays = (
-                (all_scalars & gpu_written) | scalars_staging_device_data(self.host_code, sdfg, gpu_written)
+                (all_scalars & gpu_written) | scalars_staging_device_data(self._host_code, sdfg, gpu_written)
             ) - attempted
             # ``__return`` stays by reference: the caller reads the result back through it.
             to_scalars = {
                 name
                 for name in (all_len1arrays - gpu_written) - attempted
                 # An argument copied to the host is read there already: staging it as a scalar copies it twice
-                if not name.startswith("__return") and name not in self.entry_copies.arguments
+                if not name.startswith("__return") and name not in self._entry_copies.arguments
             }
             attempted |= to_len1_arrays | to_scalars
             # Track what conversions REWROTE, not requests: declined descriptors stay declined each round,
@@ -226,8 +226,8 @@ class OffloadToAccelerator(ppl.Pass):
                 )
                 # The scalars of a body that launches kernels too: its host work can then run where its arrays are. Not
                 # those in a kernel, which each thread has for itself.
-                self.host_code.cache_scopes(sdfg)
-                for body in self.host_code.host_bodies(sdfg):
+                self._host_code.cache_scopes(sdfg)
+                for body in self._host_code.host_bodies(sdfg):
                     rewritten |= ConvertScalarsToLengthOneArrays(recursive=False).apply_pass(body, {}) or OrderedSet()
                 # Kernel-written scalars must be placed by location, not left pinned as a Register handed by value.
                 for name in to_len1_arrays & rewritten:
@@ -246,7 +246,7 @@ class OffloadToAccelerator(ppl.Pass):
 
             # Track wrappers BUILT, not requests: a declined partition is a fixed point, not progress.
             if rewritten or new_maps:  # sdfg has been changed
-                self.host_code.cache_scopes(sdfg)
+                self._host_code.cache_scopes(sdfg)
                 continue  # repeat phases 2 - 4
 
             break  # else the sides are right for the current SDFG
@@ -261,10 +261,10 @@ class OffloadToAccelerator(ppl.Pass):
         Placement(
             sdfg,
             wants,
-            self.no_copy_in_needed,
-            self.entry_copies.arguments,
-            self.entry_copies.state,
-            self.overlapping_arguments,
+            self._no_copy_in_needed,
+            self._entry_copies.arguments,
+            self._entry_copies.state,
+            self._overlapping_arguments,
         ).apply()
 
     def offload_host_level_bodies(self, sdfg: SDFG) -> None:
@@ -274,19 +274,19 @@ class OffloadToAccelerator(ppl.Pass):
         device arrays, which the level's analysis does not place within.
         """
         # Copy states are new; cached scopes predate them.
-        self.host_code.cache_scopes(sdfg)
+        self._host_code.cache_scopes(sdfg)
         for state in sdfg.states():
-            for node in self.host_code.host_level_nested_sdfgs(state, None):
+            for node in self._host_code.host_level_nested_sdfgs(state, None):
                 overlapping = join_connectors(state, node)
                 stage_device_scalar_bindings(sdfg, state, node)
                 inherit_binding_storage(sdfg, state, node)
                 body = type(self)()
-                body.overlapping_arguments = overlapping
+                body._overlapping_arguments = overlapping
                 # Found tree-wide by ``find_taskloops``: a host map or pinned map of the body is one of these.
-                body.host_code = dataclasses.replace(self.host_code, scopes={}, scope_children={})
+                body._host_code = dataclasses.replace(self._host_code, scopes={}, scope_children={})
                 # The body places its own level, so it needs the state ``apply_pass`` seeds.
-                body.no_copy_in_needed = overwritten_before_any_read(node.sdfg)
-                body.host_code.cache_scopes(node.sdfg)
+                body._no_copy_in_needed = overwritten_before_any_read(node.sdfg)
+                body._host_code.cache_scopes(node.sdfg)
                 body.place_and_copy(node.sdfg)
                 body.offload_host_level_bodies(node.sdfg)
 
@@ -300,13 +300,13 @@ class OffloadToAccelerator(ppl.Pass):
         """
 
         def walk(state: SDFGState, entry, host_level: bool) -> None:
-            for node in self.host_code.scope_children[state].get(entry, ()):
+            for node in self._host_code.scope_children[state].get(entry, ()):
                 if isinstance(node, nodes.MapEntry):
                     if host_level and node.map.schedule == dtypes.ScheduleType.GPU_Device:
                         # Already offloaded: its interior, including thread-block maps, is resolved.
                         continue
-                    pinned = node in self.host_code.pinned
-                    is_kernel = self.host_code.is_kernel(node, host_level)
+                    pinned = node in self._host_code.pinned
+                    is_kernel = self._host_code.is_kernel(node, host_level)
                     was_sequential = node.map.schedule == dtypes.ScheduleType.Sequential
                     self.set_schedule(
                         node, dtypes.ScheduleType.GPU_Device if is_kernel else dtypes.ScheduleType.Sequential
@@ -321,7 +321,7 @@ class OffloadToAccelerator(ppl.Pass):
                         )
                         is None
                     ):
-                        inner = self.host_code.host_maps_under(state, node)
+                        inner = self._host_code.host_maps_under(state, node)
                         if inner is not None:
                             node.map.schedule = dtypes.ScheduleType.CPU_Multicore
                             for scope in inner:  # one parallel region: the outermost map is the threaded one
