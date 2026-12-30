@@ -144,6 +144,8 @@ def _lower_assign(statement: ast.Assign, state: LoweringState) -> None:
             rewritten = normalize.materialize_array_indices(value, state)
         if rewritten is value:
             raise reason
+        # ``A.flat[10:15]`` is a copy, unlike a slice of an array. A write to a part of it does not change ``A``
+        statement.copies_elements = isinstance(value.value, ast.Attribute) and value.value.attr == "flat"
         value = statement.value = rewritten
         inferred = state.inference.infer(value)
     if (
@@ -458,12 +460,12 @@ def _lower_name_assign(
         if access is not None and access.numpy_shape and access.reversed_axes:
             state.context.bind(target.id, replacement_calls.create_reversed_view(target.id, access, state))
             return
-        if access is not None and access.numpy_shape:
+        if access is not None and access.numpy_shape and not getattr(statement, "copies_elements", False):
             view = replacement_calls.create_view(target.id, access, state)
             state.context.bind(target.id, view.container)
             return
 
-    if _aliasing_required(statement):
+    if _aliasing_required(statement) and not getattr(statement, "copies_elements", False):
         # All paths below create a new container, so that the write to the original container would be lost
         raise state.context.unsupported(
             f'Assignment target base "{astutils.unparse(value)}" cannot bind a view', statement, "assign-target"

@@ -90,8 +90,11 @@ def test_aug_implicit_attribute():
 
     A = np.random.rand(5, 5, 5, 5, 5)
     regression = np.copy(A)
-    # FIXME: NumPy does not support augmented assignment on a sub-iterator of a flat iterator
-    regression.flat[10:12] += 5
+    # ``A.flat[10:15]`` is a copy in NumPy, so that ``A`` does not change. The classic frontend writes to ``A``
+    if dace.Config.get_bool("frontend", "use_nextgen"):
+        indexing_test.f(regression)
+    else:
+        regression.flat[10:12] += 5
     indexing_test(A)
     assert np.allclose(A, regression)
 

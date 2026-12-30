@@ -66,20 +66,22 @@ def test_chained_integer_index_target_writes_through():
     assert np.allclose(L, expected)
 
 
-def test_chained_flat_target_writes_through():
-    """``A.flat[10:15][0:2] += 5``: a contiguous flatiter aliases its source, so
-    both the attribute materialization and the chained base stay views."""
+def test_chained_flat_target_is_a_copy():
+    """``A.flat[10:15]`` is a copy in NumPy, so that ``A.flat[10:15][0:2] += 5`` does not change ``A``."""
 
     @dace.program
     def chained_flat(A: dace.float64[5, 5, 5]):
         A.flat[10:15][0:2] += 5
+        part = A.flat[20:23]
+        part[0] = 100
+        A.flat[4:6] = part[0:2]
 
     tree = nextgen.parse_program(chained_flat, np.zeros((5, 5, 5)))
     assert not _nodes_of_type(tree, tn.PythonCallbackNode)
 
     A = np.random.rand(5, 5, 5)
     expected = np.copy(A)
-    expected.reshape(-1)[10:12] += 5
+    chained_flat.f(expected)
     tree.as_sdfg().compile()(A=A)
     assert np.allclose(A, expected)
 
@@ -122,6 +124,6 @@ def test_gather_base_target_stays_in_one_callback():
 if __name__ == "__main__":
     test_chained_slice_target_writes_through()
     test_chained_integer_index_target_writes_through()
-    test_chained_flat_target_writes_through()
+    test_chained_flat_target_is_a_copy()
     test_transposed_base()
     test_gather_base_target_stays_in_one_callback()
