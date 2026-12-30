@@ -30,6 +30,7 @@ from dace.frontend.python.nextgen.lowering.mechanisms.allocations import insert_
 from dace.frontend.python.nextgen.lowering.mechanisms.dead_temporaries import drop_unread_symbolic_temporaries
 from dace.frontend.python.nextgen.lowering.mechanisms.iteration_symbols import unify_iteration_symbols
 from dace.frontend.python.nextgen.lowering.mechanisms.kept_arrays import allocate_kept_arrays, connect_kept_arrays
+from dace.frontend.python.nextgen.lowering.mechanisms.needless_checks import remove_needless_checks
 from dace.frontend.python.nextgen.lowering.mechanisms.reachable_arrays import (
     connect_accessed_arrays,
     connect_reachable_arrays,
@@ -215,6 +216,7 @@ def build_schedule_tree(
         return restart(symbolic_arguments)
     state.emitter.raise_rejected_callbacks()
 
+    remove_needless_checks(root, context.callback_callables)
     convert_return_values(root, context.untyped_returns)
     remove_unused_results(root)
     own_returned_arrays(root, state)

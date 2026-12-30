@@ -178,8 +178,7 @@ def lower_opaque(statement: OpaqueStmt, state: LoweringState) -> None:
     node.reachable_arrays = _arrays_of_objects(inputs, state)
 
     # Extend a callback that runs directly before this one, instead of calling the interpreter twice
-    children = state.emitter.current_scope.children
-    previous = children[-1] if children else None
+    previous = _previous_node(statement, state)
     received = _kept_by_callback(statements, flow, inputs, statement, state)
     is_separate = isinstance(previous, tn.PythonCallbackNode) and _receives_result(previous, node, received, state)
     accesses = [call.closure_arrays for each in statement.originals for call in _calls([each]) if _has_accesses(call)]
@@ -681,16 +680,42 @@ def _add_result(
         _record_object_type(container, statement, state)
 
 
+def _previous_node(statement: OpaqueStmt, state: LoweringState) -> tn.ScheduleTreeNode | None:
+    """
+    The node that runs directly before a statement. A check of values and the call that it belongs to can be in one
+    callback, although one of them is in the scope of a called function.
+    """
+
+    def last_node(children: list[tn.ScheduleTreeNode]) -> tn.ScheduleTreeNode | None:
+        for child in reversed(children):
+            if not isinstance(child, tn.FunctionCallScope):
+                return child
+            if child.children:
+                has_return = any(isinstance(node, tn.ReturnNode) for node in child.preorder_traversal())
+                return None if has_return else last_node(child.children)
+        return None
+
+    scope = state.emitter.current_scope
+    if all(map(_is_refresh, statement.originals)):
+        return last_node(scope.children)
+    if scope.children:
+        return scope.children[-1]
+    while isinstance(scope, tn.FunctionCallScope) and len(scope.parent.children) == 1:
+        scope = scope.parent
+    previous = scope.parent.children[-2] if isinstance(scope, tn.FunctionCallScope) else None
+    if not isinstance(previous, tn.PythonCallbackNode):
+        return None
+    last = rebound_values.called_function(previous.code.code[-1], state.context.callback_callables)
+    return previous if rebound_values.is_start_of_check(last) else None
+
+
 def _is_check_of_call(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode, state: LoweringState) -> bool:
     """Whether one of two callbacks only checks the values of attributes before or after the call in the other one."""
-
-    def function_of(statement: ast.stmt) -> Any:
-        call = statement.value if isinstance(statement, ast.Expr) else None
-        is_name = isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-        return state.context.callback_callables.get(call.func.id) if is_name else None
-
-    is_start = rebound_values.is_start_of_check(function_of(previous.code.code[-1]))
-    return is_start or rebound_values.is_end_of_check(function_of(node.code.code[0]))
+    callables = state.context.callback_callables
+    first, last = (
+        rebound_values.called_function(each, callables) for each in (previous.code.code[-1], node.code.code[0])
+    )
+    return rebound_values.is_start_of_check(first) or rebound_values.is_end_of_check(last)
 
 
 def _merge(previous: tn.PythonCallbackNode, node: tn.PythonCallbackNode, state: LoweringState) -> bool:

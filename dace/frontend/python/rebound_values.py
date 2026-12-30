@@ -189,6 +189,18 @@ def is_end_of_check(function: Any) -> bool:
     return isinstance(function, _GuardFunction) and function.function is _check
 
 
+def called_function(statement: ast.stmt, callables: dict[str, Any]) -> Any:
+    """The function that a statement calls without using its result, or None for other statements."""
+    call = statement.value if isinstance(statement, ast.Expr) else None
+    is_name = isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+    return callables.get(call.func.id) if is_name else None
+
+
+def guard_of(function: Any) -> ValueGuard | None:
+    """The guard whose values a function saves or compares, or None for other functions."""
+    return function.guard if isinstance(function, _GuardFunction) else None
+
+
 def _remember(guard: ValueGuard) -> None:
     _SAVED.stack.append({value: current_value(value) for value in guard.values})
 
@@ -452,10 +464,9 @@ class ReboundValueReader(ast.NodeTransformer):
         self.has_changed = False
         is_new = not hasattr(node, "rebound_positions")
         node.rebound_positions = True
-        if not is_new:
+        if not is_new or isinstance(node, ast.Return):  # Nothing can check the values after a ``return``
             return [node]
-        before, after = self._placeholder(node, is_before=True), self._placeholder(node)
-        return [before, node] if isinstance(node, ast.Return) else [before, node, after]
+        return [self._placeholder(node, is_before=True), node, self._placeholder(node)]
 
     def _placeholder(self, node: ast.stmt, is_before: bool = False) -> _Placeholder:
         result = ast.copy_location(_Placeholder(), node)
@@ -540,7 +551,8 @@ class ReboundValueReader(ast.NodeTransformer):
         if not has_changed or hasattr(node, "rebound_positions"):
             return [node]
         node.rebound_positions = True
-        node.body.insert(0, self._placeholder(node))
+        # Each check belongs to one start, also in the next iteration and after the loop
+        node.body[:0] = [self._placeholder(node), self._placeholder(node, is_before=True)]
         return [self._placeholder(node, is_before=True), node, self._placeholder(node)]
 
     def _changing_statements(self, body: list[ast.stmt]) -> Iterator[ast.stmt]:
