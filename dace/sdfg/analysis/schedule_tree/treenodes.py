@@ -707,6 +707,7 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         callback_objects: dict[str, Any] | None = None,
         callback_sources: dict[str, str] | None = None,
         folded_constants: set[str] | None = None,
+        resolve_write_conflicts: bool = False,
     ) -> None:
         super().__init__(children=children, parent=None)
 
@@ -729,6 +730,10 @@ class ScheduleTreeRoot(ScheduleTreeScope):
         #: repository, where they would be dead declarations. Empty for a tree
         #: derived from an existing SDFG, whose scalar constants are genuine.
         self.folded_constants = folded_constants if folded_constants is not None else set()
+        #: Whether the conversion to an SDFG makes concurrent writes to the same element safe (see
+        #: ``ResolveWriteConflicts``). A frontend sets this for programs in which maps have the meaning of loops. A tree
+        #: that was created from an SDFG keeps its dataflow and schedules as they are.
+        self.resolve_write_conflicts = resolve_write_conflicts
 
     @property
     def arrays(self) -> dict[str, data.Data]:

@@ -148,6 +148,7 @@ def build_schedule_tree(
             folded_constants=context.folded_constants,
             callback_mapping=dict(callback_mapping or {}),
             arg_names=list(arg_names or argtypes.keys()),
+            resolve_write_conflicts=True,
         )
         return LoweringState(context, TreeEmitter(root, context.revision, context.aliases))
 

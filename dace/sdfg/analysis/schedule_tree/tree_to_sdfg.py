@@ -1664,7 +1664,8 @@ def from_schedule_tree(
     _declare_symbol_types(result)
 
     # Whether writes conflict is a property of the finished dataflow, and is decided on the subsets of one iteration
-    ResolveWriteConflicts().resolve(created)
+    if stree.resolve_write_conflicts:
+        ResolveWriteConflicts().resolve(created)
     propagated = {call for call in calls if any(state.executions != 0 for state in call.sdfg.states())}
     propagation.propagate_memlets_sdfg(result, propagated=propagated)
 
