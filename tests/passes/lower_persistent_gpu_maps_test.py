@@ -227,6 +227,7 @@ def test_a_library_node_in_a_persistent_kernel_strides_over_the_grid(implementat
     with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
         code = next(obj.clean_code for obj in fill_in_persistent_kernel().generate_code() if obj.language == "cu")
     assert re.search(r"for \(\w+ \w+ = .*__dace_blk.*__dace_tid.*\+= \(?__dace_nblk \* __dace_nthr", code)
+    assert "blockIdx.x == 0" not in code and "__dace_blk == 0" not in code, "one thread would run the loop of the grid"
 
 
 # Reproducer (never remove): the function that sizes a kernel used a symbol that it did not know (#2259 review 5, 1)
