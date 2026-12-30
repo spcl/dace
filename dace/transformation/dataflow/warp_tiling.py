@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
+import ast
 import copy
 
 import numpy as np
@@ -7,7 +8,8 @@ import numpy as np
 from dace import SDFG, Memlet, SDFGState, dtypes, nodes, properties, subsets, symbolic
 from dace import graphlib as nx
 from dace.frontend.operations import detect_reduction_type
-from dace.libraries.standard.block_reduce import block_allreduce_code, block_redop
+from dace.frontend.python.astutils import ASTFindReplace
+from dace.libraries.standard.block_reduce import block_allreduce_code, block_redop, fold_over_warp
 from dace.sdfg import dealias
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
@@ -21,6 +23,13 @@ def lane_identity_literal(dtype: dtypes.typeclass, identity: int | float | np.nu
     if np.issubdtype(dtype.type, np.integer):
         return f"dace.{dtype.to_string()}({int(identity)})"
     return f"dace.{dtype.to_string()}({float(identity)!r})"
+
+
+def applied_wcr(wcr: str, old: str, new: str) -> str:
+    """The body of the reduction ``wcr`` for the names ``old`` and ``new``, as Python."""
+    function = ast.parse(wcr, mode="eval").body
+    first, second = (arg.arg for arg in function.args.args)
+    return ast.unparse(ASTFindReplace({first: old, second: new}).visit(function.body))
 
 
 def bind_lane_symbol(inner: SDFG, lane_sdfg: SDFG, name: str = "__tid") -> None:
@@ -151,7 +160,7 @@ class WarpTiling(xf.SingleStateTransformation):
         dtype=bool,
         default=False,
         category="Parameters",
-        desc="Fold the lanes' partials with the gpucub block collective even at 32 lanes, not dace::warpReduce",
+        desc="Fold the lanes' partials with the gpucub block collective even at 32 lanes, not warp shuffles",
     )
     replicate_maps = properties.Property(
         dtype=bool,
@@ -262,7 +271,6 @@ class WarpTiling(xf.SingleStateTransformation):
                     redtype = detect_reduction_type(out_edge.data.wcr)
                     if redtype == dtypes.ReductionType.Custom:
                         raise NotImplementedError
-                    credtype = "dace::ReductionType::" + str(redtype)[str(redtype).find(".") + 1 :]
 
                     # One element: each lane folds its strided share into a private partial that
                     # starts at the op's IDENTITY (starting it at the accumulator's value would count
@@ -286,20 +294,22 @@ class WarpTiling(xf.SingleStateTransformation):
                         e.data.data = name
                         e.data.subset = subsets.Range([(0, 0, 1)])
 
-                    functor = block_redop(redtype, ctype)
+                    partial = newnode
+                    language = dtypes.Language.CPP
                     if self.warp_size == 32 and not self.block_collective:
-                        code = f"{ctype} __start = __acc;\n__out = {functor}(__start, dace::warpReduce<{credtype}, {ctype}>::reduce(__a));"
+                        partial = fold_over_warp(nstate, newnode, out_edge.data.wcr, self.warp_size)
+                        code = f"__out = {applied_wcr(out_edge.data.wcr, '__acc', '__a')}"
+                        language = dtypes.Language.Python
                     else:
+                        functor = block_redop(redtype, ctype)
                         total = f"__lanes_{name}"
                         code = (
                             f"{ctype} __start = __acc;\n{ctype} {total};\n"
                             + block_allreduce_code(name, ctype, self.warp_size, "__a", functor, total)
                             + f"\n__out = {functor}(__start, {total});"
                         )
-                    wrt = nstate.add_tasklet(
-                        "lanereduce", {"__a": None, "__acc": None}, {"__out"}, code, dtypes.Language.CPP
-                    )
-                    nstate.add_edge(newnode, None, wrt, "__a", Memlet(name))
+                    wrt = nstate.add_tasklet("lanereduce", {"__a": None, "__acc": None}, {"__out"}, code, language)
+                    nstate.add_edge(partial, None, wrt, "__a", Memlet(name))
                     acc_memlet = copy.deepcopy(out_edge.data)
                     acc_memlet.wcr = None
                     # Every lane writes its fold once: a plain element write, a value connector even into a

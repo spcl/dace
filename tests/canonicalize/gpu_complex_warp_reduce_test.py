@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A complex reduction inside a GPU kernel compiles: the warp shuffle splits a complex value into its parts.
 
-The vendor lane-xor shuffles take arithmetic types only, so ``dace::warpReduce<Sum, complex128>`` did not compile
+The vendor lane-xor shuffles take arithmetic types only, so the warp fold of a ``complex128`` did not compile
 on HIP (fft_3d's checksum ``np.sum`` over complex values).
 """
 
