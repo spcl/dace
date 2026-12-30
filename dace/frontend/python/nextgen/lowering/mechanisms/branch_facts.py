@@ -7,7 +7,7 @@ In ``if i > 0: a[i - 1]``, the index is never negative, so that it does not need
 """
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
 
@@ -62,21 +62,44 @@ def assume_false_from_here(condition: ast.expr, state: LoweringState) -> None:
     _add(condition, False, unchanged & context.containers.keys(), state)
 
 
-def record_sign(name: str, value: ast.expr, state: LoweringState) -> None:
-    """Adds that a scalar is not negative, if this is known about the only value that the program assigns to it."""
+def record_value(name: str, value: ast.expr, state: LoweringState) -> None:
+    """
+    Adds what is known about the only value that the program assigns to a scalar: that it is not negative, or that
+    ``min(a, b)`` is not larger than ``a`` and ``b``.
+    """
     binding = state.context.resolve(name)
     if binding is None or binding.kind != "container" or binding.container in state.context.symbolic_scalar_values:
         return
     descriptor = state.context.containers[binding.container]
     if not isinstance(descriptor, data.Scalar) or descriptor.dtype not in dtypes.INTEGER_TYPES:
         return
+    result, known = symbolic.symbol(binding.container), []
     try:
-        is_known = state.inference.is_never_negative(value)
+        if state.inference.is_never_negative(value):
+            known.append(result)
+        function = state.inference.calls.resolve_callee(value.func)[0] if isinstance(value, ast.Call) else None
+        if function in ("min", "max"):
+            limits = [each for each in map(_constant_integer(state), value.args) if each is not None]
+            known += [limit - result if function == "min" else result - limit for limit in limits]
     except UnsupportedFeatureError:
         return
-    if is_known:
-        expressions = state.context.nonnegative_expressions
-        state.context.nonnegative_expressions = [*expressions, symbolic.symbol(binding.container)]
+    state.context.nonnegative_expressions = [*state.context.nonnegative_expressions, *known]
+
+
+def _constant_integer(state: LoweringState) -> Callable[[ast.expr], sympy.Expr | None]:
+    """Returns a function that converts an integer to a symbolic expression, if its value cannot change later."""
+
+    def convert(node: ast.expr) -> sympy.Expr | None:
+        inferred = state.inference.infer(node)
+        if state.inference.dtype_of(inferred) not in dtypes.INTEGER_TYPES:
+            return None
+        if inferred.kind in ("constant", "symbolic"):
+            return symbolic.pystr_to_symbolic(inferred.value)
+        if isinstance(node, ast.Name) and node.id not in state.context.assigned_source_names:
+            return symbolic.symbol(state.context.container_of(node.id))
+        return None
+
+    return convert
 
 
 def transfer(container: str, symbol: str, state: LoweringState) -> None:

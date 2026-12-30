@@ -12,6 +12,7 @@ import dace
 from dace.frontend.python.common import DaceUsageError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import ConditionalBlock
+from dace.transformation.interstate import LoopToMap
 
 N = dace.symbol("N")
 P = dace.symbol("P")
@@ -126,7 +127,181 @@ def test_incomplete_last_block():
         pytest.raises(IndexError, match=r'"[AB]\[i:i \+ k\]" is out of range: 8:12 in dimension 0 of size 10'),
     ):
         program(A, B, 10, 4)
-    assert np.array_equal(B, [*range(0, 16, 2), 0, 0])  # The blocks before it
+    assert not B.any()  # The program checks the last block before the loop
+
+
+def _loops(function, *args, checks=True) -> tuple[int, int]:
+    """The number of checks in loops and maps, and how often ``LoopToMap`` applies to the loops."""
+    with _options(checks):
+        program = dace.program(function)
+        tree = program.to_schedule_tree(*args)
+        sdfg = program.to_sdfg(*args)
+    raises = [node for node in tree.preorder_traversal() if isinstance(node, tn.RaiseNode)]
+    inside = [node for node in raises if any(isinstance(each, (tn.LoopScope, tn.MapScope)) for each in _scopes(node))]
+    return len(inside), sdfg.apply_transformations_repeated(LoopToMap)
+
+
+def _constant_bounds(A, B, k):
+    for i in range(4):
+        B[i, :k] = A[i, :k] * 2
+
+
+def _stencil(A: dace.float64[4, N], B: dace.float64[4, N], k):
+    for i in range(4):
+        B[i, 2:-2] = A[i, 2:-2] * k
+
+
+def _symbolic_blocks(A: dace.float64[4, N], B: dace.float64[4, N], k):
+    assert k > 0
+    for i in range(0, A.shape[1], k):
+        B[:, i : i + k] = A[:, i : i + k]
+
+
+@pytest.mark.parametrize("function", (_constant_bounds, _stencil))
+def test_loop_to_map_with_hoisted_check(function):
+    arguments = np.arange(32.0).reshape(4, 8), np.zeros((4, 8)), 4
+    assert _loops(function, *arguments) == _loops(function, *arguments, checks=False) == (0, 1)
+    _compare(function, *arguments)
+
+
+def test_hoisted_check_raises():
+    A, B = np.ones((4, 8)), np.zeros((4, 8))
+    for function in (_constant_bounds, _symbolic_blocks):
+        assert _loops(function, A, B, 4)[0] == 0
+        _compare(function, A, B, 4)
+    with _options():
+        with pytest.raises(IndexError, match=r'"[AB]\[i, :k\]" is out of range: 0:9 in dimension 1 of size 8'):
+            dace.program(_constant_bounds)(A, B, 9)
+        with pytest.raises(IndexError, match=r"6:9 in dimension 1 of size 8"):
+            dace.program(_symbolic_blocks)(A, B, 3)
+        with pytest.raises(IndexError, match=r"2:-1 in dimension 1 of size 1"):
+            dace.program(_stencil)(A[:, :1].copy(), B[:, :1].copy(), 1)
+
+
+def test_hoisted_check_of_loop_without_iterations():
+    """Python does not evaluate a slice if the loop has no iterations."""
+
+    def forwards(A: dace.float64[N], n: dace.int64, k: dace.int64):
+        for i in range(n):
+            A[:k] += i
+            for j in range(i, i):
+                A[j : j + 50] = 1
+
+    def step(A: dace.float64[N], n: dace.int64, k: dace.int64):
+        for i in range(n, 0, k):
+            A[i : i + 2] += i
+
+    assert _loops(forwards, np.zeros(5), 0, 20)[0] == _loops(step, np.zeros(5), 3, -1)[0] == 0
+    _compare(forwards, np.arange(5.0), 0, 20)
+    _compare(step, np.arange(5.0), 3, -1)
+    _compare(step, np.arange(5.0), 9, 1)
+    with _options():
+        with pytest.raises(IndexError, match="0:20 in dimension 0 of size 5"):
+            dace.program(forwards)(np.arange(5.0), 1, 20)
+        with pytest.raises(IndexError, match="4:6 in dimension 0 of size 5"):
+            dace.program(step)(np.arange(5.0), 4, -1)
+
+
+def test_checks_that_stay_in_loops():
+    def branch(A: dace.float64[N], n: dace.int64):
+        for i in range(4):
+            if A[i] > 100:
+                A[:n] = 1
+
+    def early_exit(A: dace.float64[N], n: dace.int64):
+        for i in range(8):
+            if i == n:
+                break
+            A[i : i + 2] += 1
+
+    def later_exit(A: dace.float64[N], n: dace.int64):
+        for i in range(8):
+            A[i : i + 2] += 1
+            if i == n:
+                break
+
+    def changing(A: dace.float64[N], n: dace.int64):
+        for i in range(3):
+            A[:n] += i
+            n = n + 1
+
+    def nonlinear(A: dace.float64[N], n: dace.int64):
+        for i in range(4):
+            A[i * (3 - i) : i * (3 - i) + n] += 1
+
+    def data(A: dace.float64[N], n: dace.int64):
+        ends = np.arange(4) + n
+        for i in range(4):
+            A[: ends[i]] += 1
+
+    for function in (branch, early_exit, later_exit, changing, nonlinear, data):
+        assert _loops(function, np.zeros(6), 2)[0] > 0
+        _compare(function, np.arange(6.0), 2)
+    _compare(branch, np.arange(6.0), 20)
+
+
+def test_hoisted_check_of_element():
+    """The element that is a bound is read before the loop, unless the loop changes it."""
+
+    def constant(A: dace.float64[N], ends: dace.int64[2]):
+        for i in range(4):
+            A[: ends[1]] += i
+
+    def changing(A: dace.float64[N], ends: dace.int64[2]):
+        for i in range(3):
+            A[: ends[1]] += i
+            ends[1] += 1
+
+    assert _loops(constant, np.zeros(6), np.array([1, 2]))[0] == 0
+    assert _loops(changing, np.zeros(6), np.array([1, 2]))[0] > 0
+    _compare(constant, np.arange(6.0), np.array([1, 5]))
+    _compare(changing, np.arange(6.0), np.array([1, 4]))
+    with _options(), pytest.raises(IndexError, match="0:7 in dimension 0 of size 6"):
+        dace.program(constant)(np.arange(6.0), np.array([1, 7]))
+
+
+def test_nested_loops_and_maps():
+    def program(A: dace.float64[N, N], n: dace.int64, k: dace.int64):
+        for i in range(n):
+            for j in dace.map[0:n]:
+                A[i : i + k, j : j + 1] += 1
+
+    assert _loops(program, np.zeros((6, 6)), 3, 2)[0] == 0
+    with _options():
+        A = np.zeros((6, 6))
+        dace.program(program)(A, 5, 2)
+        with pytest.raises(IndexError, match="4:7 in dimension 0 of size 6, 0:1 in dimension 1 of size 6"):
+            dace.program(program)(A, 5, 3)
+        with pytest.raises(IndexError, match="is out of range"):
+            dace.program(program)(A, 7, 0)
+
+
+def test_minimum_as_bound():
+    """The size is larger than one of the arguments of ``min``, so that no check is necessary."""
+
+    def program(A: dace.float64[N], k: dace.int64):
+        assert k > 0
+        for i in range(0, A.shape[0], k):
+            A[i : min(i + k, A.shape[0])] = i
+
+    assert _checks(program, np.zeros(10), 3) == 1  # The assertion
+    _compare(program, np.arange(10.0), 3)
+
+
+@pytest.mark.parametrize("n", (3, 2))
+def test_negative_bound_before_start(n):
+    def constant(A: dace.float64[2]):
+        return A[-3:]
+
+    def symbolic(A: dace.float64[N]):
+        A[-3:] += 1
+
+    assert "the bound -3 is not in a dimension of size 2" in _error(constant)
+    if n == 3:
+        _compare(symbolic, np.arange(3.0))
+    else:
+        with _options(), pytest.raises(IndexError, match="-1:2 in dimension 0 of size 2"):
+            dace.program(symbolic)(np.arange(2.0))
 
 
 def test_blocks_without_check():
@@ -321,6 +496,32 @@ def test_float_for_integer(function, purpose):
     message = _error(function, np.zeros(20), 3)
     assert f'Expected an integer as {purpose}, but "2 ** n" has type float64.' in message
     assert "convert it (int(...), dace.int64(...), np.int64(...)) or assign it to an integer variable" in message
+
+
+def test_division_for_integer():
+    def size(A: dace.float64[N]):
+        return np.zeros(N / 2)
+
+    def simplified(A: dace.float64[N]):
+        return np.zeros(4 * N / 2)
+
+    def bound(A: dace.float64[N]):
+        A[: N / 2] = 1
+
+    def loop(A: dace.float64[N]):
+        for i in range(A.shape[0] / 2):
+            A[i] = 1
+
+    def correct(A: dace.float64[N]):
+        return np.zeros(A.shape[0] // 2) + np.zeros(int(A.shape[0] / 2))
+
+    message = _error(size)
+    assert 'Expected an integer as the size of an array, but "N / 2" has type float64.' in message
+    assert 'If it is an integer, use "N // 2", convert it (int(...),' in message
+    assert 'use "4 * N // 2"' in _error(simplified)
+    assert 'as a bound of a slice, but "N / 2" has type float64' in _error(bound)
+    assert 'use "A.shape[0] // 2"' in _error(loop)
+    _compare(correct, np.ones(7))
 
 
 def test_float_for_integer_in_loops():

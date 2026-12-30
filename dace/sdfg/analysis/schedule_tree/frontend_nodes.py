@@ -184,7 +184,7 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
         if name not in sdfg.symbols:
             sdfg.add_symbol(name, callback_type)
         sdfg.callback_mapping.setdefault(name, root.callback_mapping.get(name, name))
-        if PYTHON_STATE not in sdfg.arrays:
+        if not is_raise and PYTHON_STATE not in sdfg.arrays:
             sdfg.add_scalar(PYTHON_STATE, dtypes.int32, transient=True)
 
         returns_value = bool(output_types) and callback_type.is_scalar_function()
@@ -209,20 +209,19 @@ class FrontendNodeConverter(tn.ScheduleNodeVisitor):
 
         tasklet = nodes.Tasklet(
             f"callback_{next(self._label_numbers)}",
-            {**{f"__in_{c}": connector_type(c, False) for c in node.read_containers}, "__istate": dtypes.int32},
-            {
-                **{f"__out_{c}": connector_type(c, not returns_value) for c in written},
-                "__ostate": dtypes.int32,
-            },
+            {f"__in_{c}": connector_type(c, False) for c in node.read_containers},
+            {f"__out_{c}": connector_type(c, not returns_value) for c in written},
             code,
             side_effects=True,
         )
         tasklet.callback_reason = node.reason  # Not serialized, for tests/callback_report.py
         in_memlets = {f"__in_{c}": Memlet.from_array(c, containers[c]) for c in node.read_containers}
-        in_memlets["__istate"] = Memlet(data=PYTHON_STATE, subset="0")
         out_memlets = {f"__out_{c}": Memlet.from_array(c, containers[c]) for c in written}
-        out_memlets["__ostate"] = Memlet(data=PYTHON_STATE, subset="0")
-        if not is_raise:
+        if not is_raise:  # The program ends after a ``raise`` statement, which does not run Python code itself
+            tasklet.add_in_connector("__istate", dtypes.int32)
+            tasklet.add_out_connector("__ostate", dtypes.int32)
+            in_memlets["__istate"] = Memlet(data=PYTHON_STATE, subset="0")
+            out_memlets["__ostate"] = Memlet(data=PYTHON_STATE, subset="0")
             tasklet.add_out_connector(EXCEPTION_OUTPUT, dtypes.bool_)
             out_memlets[EXCEPTION_OUTPUT] = Memlet(data=EXCEPTION_FLAG, subset="0")
 

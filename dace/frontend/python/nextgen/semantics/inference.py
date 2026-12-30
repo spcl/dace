@@ -8,6 +8,7 @@ rules call it when they need a type, and there is no separate pass. Data accesse
 """
 
 import ast
+import contextlib
 import numbers
 from typing import Any
 
@@ -579,8 +580,11 @@ class InferenceService:
             return self.is_never_negative(node.right) and (
                 isinstance(node.op, ast.Mod) or self.is_never_negative(node.left)
             )
-        if isinstance(node, ast.Call) and len(node.args) == 1:
+        if isinstance(node, ast.Call) and node.args:
             name, _ = self.calls.resolve_callee(node.func)
+            if name in ("min", "max") and len(node.args) > 1:
+                results = map(self.is_never_negative, node.args)
+                return all(results) if name == "min" else any(results)
             if name in ("abs", "len", "numpy.abs", "numpy.absolute"):
                 return True
             is_conversion = name.rsplit(".", 1)[-1] in ("int", "int32", "int64")
@@ -620,20 +624,31 @@ class InferenceService:
                 if isinstance(element, ast.expr):
                     self.require_integer(element, purpose)
             return
+        source = self.context.expression_sources.get(node.id, node) if isinstance(node, ast.Name) else node
         if inferred.is_data:
             dtype = inferred.descriptor.dtype if isinstance(inferred.descriptor, data.Scalar) else None
-            is_floating = dtype in dtypes.FLOAT_TYPES
         else:
-            # Sizes such as ``N / 2`` are integers by convention
-            dtype, is_floating = dtypes.float64, self.context.has_floating_power(inferred.value)
-        if is_floating:
-            raise DaceUsageError(
-                None,
-                node,
-                f'Expected an integer as {purpose}, but "{self.context.describe_expression(node)}" has type '
-                f"{dtype.to_string()}.\nIf it is an integer, convert it (int(...), dace.int64(...), np.int64(...)) or "
-                "assign it to an integer variable (m: dace.int64 = ...).",
-            )
+            dtype = self.dtype_of(inferred)
+            if dtype in dtypes.INTEGER_TYPES and isinstance(
+                source, ast.BinOp
+            ):  # ``4 * N / 2`` is simplified to ``2 * N``
+                with contextlib.suppress(UnsupportedFeatureError):
+                    dtype = self.dtype_of(self.infer(source))
+        if dtype not in dtypes.FLOAT_TYPES:
+            return
+        text = self.context.describe_expression(node)
+        advice = "convert it (int(...), dace.int64(...), np.int64(...)) or assign it to an integer variable"
+        if isinstance(source, ast.BinOp) and isinstance(source.op, ast.Div):
+            operands = [self.dtype_of(self.infer(each)) for each in (source.left, source.right)]
+            if all(each in dtypes.INTEGER_TYPES for each in operands):
+                quotient = ast.BinOp(left=source.left, op=ast.FloorDiv(), right=source.right)
+                advice = f'use "{self.context.describe_expression(quotient)}", {advice}'
+        raise DaceUsageError(
+            None,
+            node,
+            f'Expected an integer as {purpose}, but "{text}" has type {dtype.to_string()}.\nIf it is an integer, {advice} '
+            "(m: dace.int64 = ...).",
+        )
 
     def is_integer_power(self, node: ast.expr) -> bool:
         """Whether an expression is a power of integers that may be an integer: the exponent is not a negative literal."""

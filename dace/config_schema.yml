@@ -873,8 +873,8 @@ required:
                     If enabled, a program raises an ``IndexError`` before it uses
                     a slice whose bounds are outside of the array. Only bounds
                     that may be out of range according to the surrounding loops
-                    and maps, conditions, and assertions are checked, once for
-                    each evaluation of the slice. If disabled, such slices access
+                    and maps, conditions, and assertions are checked, before
+                    the surrounding loops if possible. If disabled, such slices access
                     memory outside of the array. Slices that are always out of
                     range are errors in both cases. Only applies to the new
                     Python frontend.
