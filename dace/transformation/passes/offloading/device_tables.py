@@ -83,7 +83,11 @@ def device_tables(
             for edge in state.in_edges(node):
                 if edge.data.is_empty():
                     continue
-                if not looped and fills_from_scalars(sdfg, state, scopes, edge.src):
+                if (
+                    not looped
+                    and edge.src not in host_code.callbacks
+                    and fills_from_scalars(sdfg, state, scopes, edge.src)
+                ):
                     fills.setdefault(node.data, {}).setdefault(state, OrderedSet()).add(edge.src)
                     touched.add(False)
                 else:

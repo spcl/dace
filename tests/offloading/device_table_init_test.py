@@ -257,3 +257,19 @@ def test_the_table_filled_on_the_device_computes_what_numpy_computes(host_read):
     np.testing.assert_array_equal(y, x * table[np.arange(N) % len(TABLE)])
     if host_read == "tasklet":
         np.testing.assert_array_equal(first, [s])
+
+
+# Reproducer (never remove): a callback that sets an element of the table was moved into a kernel (seed 1026)
+def test_a_callback_that_fills_a_table_stays_on_the_host():
+    sdfg = fill_then_kernel()
+    sdfg.add_symbol("from_python", dace.callback(dace.float64, dace.float64))
+    (fill,) = [state for state in sdfg.states() if state.label == "fill"]
+    (scalar,) = [node for node in fill.nodes() if isinstance(node, dace.nodes.Tasklet) and node.in_connectors]
+    scalar.code.as_string = "out = from_python(inp)"
+    sdfg.apply_gpu_transformations(simplify=False)
+    calls = [
+        (state, node)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.Tasklet) and "from_python" in node.code.as_string
+    ]
+    assert [state.entry_node(node) for state, node in calls] == [None]
