@@ -1320,6 +1320,14 @@ def _set_tasklet_params(
     return dict(name=name, inputs=inp_connectors, outputs=out_connectors, code=code)
 
 
+def _nested_name(nested_sdfg: SDFG, name: str) -> str:
+    """
+    Returns the name of the container in a nested SDFG that stands for a container of the SDFG around it. The names of
+    return values are only valid for the values that an SDFG returns, which are never views of another container.
+    """
+    return nested_sdfg._find_new_name(f"__outer{name}" if name.startswith("__return") else name)
+
+
 def _create_subgraph(
     visitor: ProgramVisitor,
     sdfg: SDFG,
@@ -1412,7 +1420,7 @@ def _create_subgraph(
                     if not (isinstance(arg, str) and arg in sdfg.arrays.keys()) or arg in nested_sdfg_inputs:
                         continue
                     arg_data = sdfg.arrays[arg]
-                    conn_name = nested_sdfg._find_new_name(arg)
+                    conn_name = _nested_name(nested_sdfg, arg)
                     nested_sdfg_inputs[arg] = (conn_name, input_indices[idx])
                     if isinstance(arg_data, data.Scalar):
                         nested_sdfg.add_scalar(conn_name, arg_data.dtype)
@@ -1423,7 +1431,7 @@ def _create_subgraph(
 
                 for arg in outputs:
                     arg_data = sdfg.arrays[arg]
-                    conn_name = nested_sdfg._find_new_name(arg)
+                    conn_name = _nested_name(nested_sdfg, arg)
                     nested_sdfg_outputs[arg] = (conn_name, output_indices)
                     if isinstance(arg_data, data.Scalar):
                         nested_sdfg.add_scalar(conn_name, arg_data.dtype)
@@ -2018,8 +2026,8 @@ def implement_ufunc_accumulate(
     output_idx = ",".join([f"__i{i}" if i != axis else f"0:{shape[i]}" for i in range(len(shape))])
 
     nested_sdfg = SDFG(state.label + "_for_loop")
-    inpconn = nested_sdfg._find_new_name(arg)
-    outconn = nested_sdfg._find_new_name(outputs[0])
+    inpconn = _nested_name(nested_sdfg, arg)
+    outconn = _nested_name(nested_sdfg, outputs[0])
     shape = [datadesc.shape[axis]]
     out_desc = sdfg.arrays[outputs[0]]
     nested_sdfg.add_array(inpconn, shape, datadesc.dtype, strides=[datadesc.strides[axis]])
