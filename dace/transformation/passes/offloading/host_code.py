@@ -2,15 +2,13 @@
 """Separates host code from kernels. Code that must stay on the host gets states without kernels. A tasklet that shares
 data with a kernel becomes a kernel with one iteration."""
 
-from copy import deepcopy
-
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, data, dtypes, subsets
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.memlet_utils import memlet_to_map
-from dace.transformation.helpers import isolate_nested_sdfg, nest_state_subgraph
+from dace.transformation.helpers import isolate_nested_sdfg, nest_state_subgraph, reconnect_edge_through_map
 from dace.transformation.passes.fusion_inline import InlineSDFGs
 from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
 from dace.transformation.passes.offloading.locations import Locations
@@ -146,23 +144,18 @@ def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
 
 def wrap_in_size1_map(state: SDFGState, node: nodes.CodeNode) -> None:
     entry, exit_node = state.add_map("size1_wrap_region", {"__wrap_i": "0:1"}, schedule=dtypes.ScheduleType.GPU_Device)
-    for edge in state.in_edges(node):
+    edges = state.all_edges(node)
+    if all(edge.data.is_empty() for edge in state.in_edges(node)):
+        state.add_nedge(entry, node, Memlet())
+    if all(edge.data.is_empty() for edge in state.out_edges(node)):
+        state.add_nedge(node, exit_node, Memlet())
+    for edge in edges:
+        enters = edge.dst is node
+        if not edge.data.is_empty():
+            reconnect_edge_through_map(state, edge, entry if enters else exit_node, keep_src=enters)
+            continue
         state.remove_edge(edge)
-        if edge.data.is_empty():
+        if enters:
             state.add_nedge(edge.src, entry, edge.data)
         else:
-            state.add_edge_pair(
-                entry, node, edge.src, edge.data, deepcopy(edge.data), None, edge.dst_conn, edge.src_conn
-            )
-    for edge in state.out_edges(node):
-        state.remove_edge(edge)
-        if edge.data.is_empty():
             state.add_nedge(exit_node, edge.dst, edge.data)
-        else:
-            state.add_edge_pair(
-                exit_node, node, edge.dst, edge.data, deepcopy(edge.data), None, edge.src_conn, edge.dst_conn
-            )
-    if state.in_degree(node) == 0:
-        state.add_nedge(entry, node, Memlet())
-    if state.out_degree(node) == 0:
-        state.add_nedge(node, exit_node, Memlet())

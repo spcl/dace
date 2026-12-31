@@ -9,7 +9,6 @@ from dace import data, subsets, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
 from dace.transformation.passes.fusion_inline import InlineSDFGs
 
@@ -53,11 +52,13 @@ def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector:
 
     viewed = [found.src if edge.dst is nested else found.dst for edge, found in zip(edges, view_edges)]
     container = viewed[0].data
-    whole, part = window(state, view_edges[0], viewed[0], views[0])
+    view_edge = view_edges[0]
+    of_container = view_edge.data.get_src_subset if view_edge.src is viewed[0] else view_edge.data.get_dst_subset
+    elements = deepcopy(of_container(view_edge, state) or subsets.Range.from_array(sdfg.arrays[container]))
     desc = sdfg.arrays[container].clone()
     desc.transient = False
     # The nested SDFG may use the same symbol names for other values, so the outer symbols get new names.
-    used = OrderedSet(str(symbol) for symbol in [*desc.free_symbols, *whole.free_symbols, *part.free_symbols])
+    used = OrderedSet(str(symbol) for symbol in [*desc.free_symbols, *elements.free_symbols])
     types = state.symbols_defined_at(nested)
     renamed: dict[str, str] = {}
     for name in used:
@@ -65,29 +66,10 @@ def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector:
         inner.add_symbol(renamed[name], types[name])
         nested.symbol_mapping[renamed[name]] = symbolic.symbol(name, types[name])
     symbolic.safe_replace(renamed, lambda names: replace_properties_dict(desc, names))
-    for subset in (whole, part):
-        symbolic.safe_replace(renamed, subset.replace)
+    symbolic.safe_replace(renamed, elements.replace)
     argument = inner.add_datadesc(f"viewed_{connector}", desc, find_new_name=True)
 
-    view_desc = data.View.view(inner.arrays[connector])
-    view_desc.transient = True
-    inner.arrays[connector] = view_desc
-    for inside, node in accesses:
-        memlet = Memlet(data=argument, subset=whole, other_subset=part)
-        reads = inside.out_edges(node)
-        if node.has_writes(inside):
-            source = inside.add_access(argument)
-            inside.add_edge(node, "views", source, None, deepcopy(memlet))
-            if not reads:
-                continue
-            # A view has only one edge to its container, so the reads get a second node.
-            node = inside.add_access(connector)
-            for edge in reads:
-                inside.remove_edge(edge)
-                inside.add_edge(node, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
-        else:
-            source = inside.add_read(argument)
-        inside.add_edge(source, None, node, "views", deepcopy(memlet))
+    sdutil.convert_to_view(inner, connector, argument, elements)
 
     for edge, view, target in zip(edges, views, viewed):
         memlet = Memlet.from_array(container, sdfg.arrays[container])
@@ -101,16 +83,3 @@ def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector:
         if len(state.all_edges(view)) == 1:  # nothing else uses the view
             state.remove_node(view)
     return True
-
-
-def window(
-    state: SDFGState, edge: MultiConnectorEdge, viewed: nodes.AccessNode, view: nodes.AccessNode
-) -> tuple[subsets.Range, subsets.Range]:
-    """The elements of the container that ``edge`` maps to ``view``, and their place in the view."""
-    of_source, of_target = edge.data.get_src_subset(edge, state), edge.data.get_dst_subset(edge, state)
-    of_viewed, of_view = (of_source, of_target) if edge.src is viewed else (of_target, of_source)
-    sdfg = state.sdfg
-    return (
-        deepcopy(of_viewed or subsets.Range.from_array(viewed.desc(sdfg))),
-        deepcopy(of_view or subsets.Range.from_array(view.desc(sdfg))),
-    )

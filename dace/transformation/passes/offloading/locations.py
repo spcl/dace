@@ -43,11 +43,9 @@ class Locations:
         return wants
 
     def used_by_node(self, state: SDFGState, node: nodes.Node) -> OrderedSet[str]:
-        names = OrderedSet(edge.data.data for edge in state.all_edges(node) if not edge.data.is_empty())
-        arrays = OrderedSet(name for name in names if helpers.is_array(name, self.sdfg))
-        for downstream in (False, True):
-            arrays |= get_data_used_by_access_nodes(self.sdfg, state, node, downstream)
-        return arrays
+        return get_data_used_by_access_nodes(self.sdfg, state, node, downstream=False) | get_data_used_by_access_nodes(
+            self.sdfg, state, node, downstream=True
+        )
 
     def used_by_kernel(self, state: SDFGState, entry: nodes.MapEntry | nodes.LibraryNode) -> OrderedSet[str]:
         """The arrays that a library node or the scope of a map accesses."""
@@ -68,8 +66,7 @@ class Locations:
         wants = {state: self.of_state(state) for state in self.sdfg.states()}
         gpu = OrderedSet(name for state in wants.values() for name in state.gpu)
         cpu = OrderedSet(name for state in wants.values() for name in state.cpu)
-        for region in self.sdfg.all_control_flow_regions():
-            cpu |= helpers.interstate_reads(self.sdfg, region.edges()) | helpers.header_reads(self.sdfg, region)
+        cpu |= helpers.control_flow_reads(self.sdfg)
         copies = [
             (state, names)
             for state in wants

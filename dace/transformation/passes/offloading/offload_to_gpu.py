@@ -96,9 +96,7 @@ def refuse_none_tests_beside_reads(sdfg: SDFG) -> None:
 
 def refuse_views_in_control_flow(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
     """Raises if a condition or an interstate edge reads a view of data that a kernel uses."""
-    reads: OrderedSet[str] = OrderedSet()
-    for region in sdfg.all_control_flow_regions():
-        reads |= helpers.interstate_reads(sdfg, region.edges()) | helpers.header_reads(sdfg, region)
+    reads = helpers.control_flow_reads(sdfg)
     for state in sdfg.states():
         for node in state.data_nodes():
             if (

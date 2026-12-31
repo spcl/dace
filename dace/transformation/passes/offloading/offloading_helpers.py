@@ -70,6 +70,14 @@ def header_reads(sdfg: SDFG, block: ControlFlowBlock) -> OrderedSet[str]:
     return reads - only_tested_for_none([part for code in block.get_meta_codeblocks() for part in code.code])
 
 
+def control_flow_reads(sdfg: SDFG) -> OrderedSet[str]:
+    """The containers whose data any condition, loop header or interstate edge reads."""
+    reads: OrderedSet[str] = OrderedSet()
+    for region in sdfg.all_control_flow_regions():
+        reads |= interstate_reads(sdfg, region.edges()) | header_reads(sdfg, region)
+    return reads
+
+
 def none_tests(code: Iterable[ast.AST]) -> list[str]:
     """The names that ``code`` compares with None, once for each comparison."""
     return [
@@ -133,9 +141,8 @@ def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[Scope | None]]:
         scopes = state.scope_dict()
         for node in state.data_nodes():
             touching.setdefault(node.data, OrderedSet()).add(find_kernel(scopes, scopes[node], state, None))
-    for region in sdfg.all_control_flow_regions():
-        for name in interstate_reads(sdfg, region.edges()) | header_reads(sdfg, region):
-            touching.setdefault(name, OrderedSet()).add(None)
+    for name in control_flow_reads(sdfg):
+        touching.setdefault(name, OrderedSet()).add(None)
     return touching
 
 

@@ -55,11 +55,8 @@ class Twins:
             name for name in names if name in where and helpers.is_array_stored_on_GPU(self.sdfg, name) != where[name]
         )
         rename = {name: self.of(name) for name in helpers.with_views(state, away)}
-        for access in state.data_nodes():
-            access.data = rename.get(access.data, access.data)
-        for edge in state.edges():
-            if not edge.data.is_empty():
-                edge.data.data = rename.get(edge.data.data, edge.data.data)
+        if rename:
+            state.replace_dict(rename)
 
     def insert_copy_state(self, copy: Copy) -> None:
         label = f"copy_{'_'.join(sorted(copy.names))}_{'to_gpu' if copy.to_gpu else 'to_host'}"

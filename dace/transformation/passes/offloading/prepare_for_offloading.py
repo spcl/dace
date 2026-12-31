@@ -10,7 +10,7 @@ import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import dtypes, properties
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.propagation import propagate_memlets_scope
-from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
+from dace.sdfg.state import UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.fold_constant_tables import FoldConstantTables
 from dace.transformation.passes.full_map_fusion import FullMapFusion
@@ -118,7 +118,14 @@ def refuse_unsupported_control_flow(sdfg: SDFG) -> None:
         raise NotImplementedError(
             f"InlineSDFGs could not inline {nested}: offloading supports nested SDFGs only inside maps"
         )
-    offending = [block.label for block in unstructured_control_flow(sdfg)]
+    offending = [
+        block.label
+        for region in sdfg.all_control_flow_regions(recursive=True)
+        for block in region.nodes()
+        if isinstance(region, UnstructuredControlFlow)
+        or len(region.out_edges(block)) > 1
+        or any(not edge.data.is_unconditional() for edge in region.out_edges(block))
+    ]
     if offending:
         raise NotImplementedError(
             "offloading requires structured control flow, which ControlFlowRaising could not produce: these blocks "
@@ -126,38 +133,19 @@ def refuse_unsupported_control_flow(sdfg: SDFG) -> None:
         )
 
 
-def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
-    """Finds unstructured regions, and blocks with several outgoing edges or a conditional one. Searches nested SDFGs
-    too."""
-    found: list[ControlFlowBlock] = []
-    for region in sdfg.all_control_flow_regions(recursive=True):
-        if isinstance(region, UnstructuredControlFlow):
-            found.append(region)
-        elif isinstance(region, ControlFlowRegion):
-            for block in region.nodes():
-                out_edges = region.out_edges(block)
-                if len(out_edges) > 1 or (out_edges and not out_edges[0].data.is_unconditional()):
-                    found.append(block)
-    return found
-
-
 def schedule_kernels(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
     """Schedules the outermost maps and library nodes as ``GPU_Device``, except ``host_nodes``. The nodes inside a map
-    become sequential."""
+    become sequential, except thread-block maps."""
     if scheduled := [node.label for node in host_nodes if helpers.is_kernel(node)]:
         raise ValueError(f"host_maps or host_data keep {scheduled} on the host, but they have a GPU schedule")
     for state in sdfg.states():
-        for node, scope in state.scope_dict().items():
-            if scope is not None:
-                sequentialize(node)
-            elif isinstance(node, (nodes.MapEntry, nodes.LibraryNode)) and node not in host_nodes:
+        for node in state.scope_children()[None]:
+            if isinstance(node, (nodes.MapEntry, nodes.LibraryNode)) and node not in host_nodes:
                 node.schedule = dtypes.ScheduleType.GPU_Device
-
-
-def sequentialize(node: nodes.Node) -> None:
-    """Makes a node inside a map sequential, including the content of a nested SDFG. Thread-block maps keep their
-    schedule."""
-    inner = node.sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG) else [(node, None)]
-    for found, _ in inner:
-        if isinstance(found, (nodes.MapEntry, nodes.LibraryNode)) and found.schedule not in dtypes.GPU_THREAD_SCHEDULES:
-            found.schedule = dtypes.ScheduleType.Sequential
+            if isinstance(node, nodes.MapEntry):
+                for inner, _ in state.scope_subgraph(node, False, False).all_nodes_recursive():
+                    if (
+                        isinstance(inner, (nodes.MapEntry, nodes.LibraryNode))
+                        and inner.schedule not in dtypes.GPU_THREAD_SCHEDULES
+                    ):
+                        inner.schedule = dtypes.ScheduleType.Sequential
