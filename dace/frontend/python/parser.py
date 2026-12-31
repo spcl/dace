@@ -697,7 +697,7 @@ class DaceProgram(pycommon.SDFGConvertible):
             for nsdfg in sdfg.all_sdfgs_recursive():
                 if nsdfg.parent_nsdfg_node is not None:
                     nsdfg.parent_nsdfg_node.validate_mapped_types(nsdfg.parent, resolver)
-                    nsdfg.parent_nsdfg_node.validate_premises(nsdfg.parent, resolver)
+                    nsdfg.parent_nsdfg_node.drop_unproven_premises(nsdfg.parent, resolver)
 
         # Apply simplification pass automatically
         if not cached and (

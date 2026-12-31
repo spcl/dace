@@ -191,6 +191,14 @@ class SymbolRepo:
         """Removes the relations that use ``name``."""
         self.relations = OrderedSet(r for r in self.relations if name not in relation_names(r))
 
+    def drop(self, relation: Relation) -> None:
+        """Removes one of the :meth:`declared_relations`."""
+        for name, predicates in list(self.predicates.items()):
+            kept = frozenset(p for p in predicates if predicate_relations([p], symbolic.symbol(name)) != [relation])
+            if kept != predicates:
+                self.set_predicates(name, kept)
+        self.relations.discard(relation)
+
     def remove(self, name: str) -> None:
         """Removes a declared name. Keeps relations that use it."""
         self.require_declared(name)

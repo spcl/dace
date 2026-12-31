@@ -15,6 +15,7 @@ from dace import symbolic
 H = dace.symbol("H")
 K = dace.symbol("K")
 N = dace.symbol("N")
+P = dace.symbol("P", positive=True)
 
 
 @dace.program
@@ -98,9 +99,54 @@ def test_a_premise_of_a_callee_over_the_callers_symbols_is_checked_at_the_call()
         window_fill(x=np.zeros(1), N=8, H=9)
 
 
-def test_a_premise_of_a_callee_over_an_iterator_must_be_proven():
-    with pytest.raises(Exception, match="Declare it on the caller"):
-        prefix_fills.to_sdfg(simplify=False)
+@dace.program
+def add_one(x: dace.float64[P]):
+    x[:] = x + 1.0
+
+
+@dace.program
+def two_calls(x: dace.float64[P], y: dace.float64[N]):
+    add_one(x)
+    n = (N - 3) // 2 + 1
+    if (n - 1) * 2 >= N - 2:
+        n = n - 1
+    part = np.zeros((n,))
+    add_one(part)
+    y[:n] = part
+
+
+# Reproducer (never remove): a size that the caller computes may be zero, so the call was refused, and the caller could not
+# declare it (squeezenet)
+def test_a_premise_that_the_caller_cannot_prove_is_dropped_for_that_call():
+    with pytest.warns(UserWarning, match="which its caller cannot prove"):
+        sdfg = two_calls.to_sdfg(simplify=False)
+    positive = symbolic.Relation(symbolic.RelationKind.LT, 0, P)
+    nested = [callee for callee in sdfg.all_sdfgs_recursive() if callee is not sdfg]
+    promises = [relation for callee in nested for relation in callee.symbol_repo.declared_relations()]
+    assert len(nested) > 1 and promises == [positive]
+    # The other call, and the program that is called, keep it
+    assert positive in add_one.to_sdfg(simplify=False).symbol_repo.declared_relations()
+
+    x, y = np.zeros(4), np.zeros(9)
+    two_calls(x=x, y=y, P=4, N=9)
+    assert np.array_equal(x, np.ones(4)) and np.array_equal(y, [1, 1, 1, 1, 0, 0, 0, 0, 0]), y
+
+
+def test_a_premise_of_a_callee_over_an_iterator_is_dropped():
+    x = np.zeros(5)
+    prefix_fills(x=x, N=5)
+    assert np.array_equal(x, [1, 1, 1, 1, 0]), x
+
+
+@dace.program
+def fill_nothing(x: dace.float64[N]):
+    for i in range(3, 5):
+        nonempty_fill(x[: 3 - i])
+
+
+def test_a_false_premise_of_a_callee_is_an_error():
+    with pytest.raises(Exception, match="the caller passes values for which"):
+        fill_nothing.to_sdfg(simplify=False)
 
 
 if __name__ == "__main__":
@@ -109,4 +155,6 @@ if __name__ == "__main__":
     test_comparisons_joined_by_and_are_each_a_relation()
     test_an_assert_on_data_is_still_skipped()
     test_a_premise_of_a_callee_over_the_callers_symbols_is_checked_at_the_call()
-    test_a_premise_of_a_callee_over_an_iterator_must_be_proven()
+    test_a_premise_that_the_caller_cannot_prove_is_dropped_for_that_call()
+    test_a_premise_of_a_callee_over_an_iterator_is_dropped()
+    test_a_false_premise_of_a_callee_is_an_error()

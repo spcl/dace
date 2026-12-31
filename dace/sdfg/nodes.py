@@ -1125,16 +1125,22 @@ class NestedSDFG(CodeNode):
             return number
         return dace.symbolic.provable_expression(value)
 
-    def validate_premises(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
-        """Raises ``ValueError`` if a premise of the nested SDFG is not provable here. Accepts any premise where no execution
-        reaches the node."""
+    def unproven_premises(
+        self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver"
+    ) -> list[tuple["dace.symbolic.Relation", "dace.symbolic.Relation", dace.symbolic.Truth]]:
+        """The premises of the nested SDFG that are not provable here: as declared, over the symbols of ``state``, and
+        whether they are known to be false. Accepts any premise where no execution reaches the node.
+
+        :raises ValueError: The value of a symbol in a premise is no integer arithmetic.
+        """
         premises = self.sdfg.symbol_repo.declared_relations()
         checked = [r for r in premises if dace.symbolic.relation_names(r) <= self.symbol_mapping.keys()]
         if not checked:
-            return
+            return []
         facts = symbols.facts_at(state, self)
         if not facts.reachable:
-            return
+            return []
+        unproven = []
         for relation in checked:
             values = {name: self.symbol_mapping[name] for name in sorted(dace.symbolic.relation_names(relation))}
             mapped = {name: self.provable_value(name, value) for name, value in values.items()}
@@ -1146,8 +1152,14 @@ class NestedSDFG(CodeNode):
                         f'as "//", or assign the value to a symbol and declare the premise on that symbol.'
                     )
             outer = relation.replaced(mapped)
-            if dace.symbolic.holds(outer, facts):
-                continue
+            truth = dace.symbolic.ask(outer, facts)
+            if truth is not dace.symbolic.Truth.TRUE:
+                unproven.append((relation, outer, truth))
+        return unproven
+
+    def validate_premises(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
+        """Raises ``ValueError`` if a premise of the nested SDFG is not provable here."""
+        for _, outer, _ in self.unproven_premises(state, symbols):
             text = dace.symbolic.relation_text(outer)
             examples = [
                 f'dace.symbol("{name}", {predicate.name.lower()}=True)'
@@ -1159,6 +1171,24 @@ class NestedSDFG(CodeNode):
             raise ValueError(
                 f"{self.label} needs {text}. Declare it on the caller, for example {' or '.join(examples)}."
             )
+
+    def drop_unproven_premises(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
+        """Removes the premises of the nested SDFG that are not provable here, so that nothing relies on them. For an SDFG
+        that belongs to this call alone.
+
+        :raises ValueError: A premise is false here.
+        """
+        for relation, outer, truth in self.unproven_premises(state, symbols):
+            if truth is dace.symbolic.Truth.FALSE:
+                raise ValueError(
+                    f"{self.label} needs {dace.symbolic.relation_text(relation)}, but the caller passes values for which "
+                    f"{dace.symbolic.relation_text(outer)} is false."
+                )
+            warnings.warn(
+                f"{self.label} assumes {dace.symbolic.relation_text(relation)}, which its caller cannot prove. This call is "
+                "compiled without the assumption"
+            )
+            self.sdfg.symbol_repo.drop(relation)
 
 
 # ------------------------------------------------------------------------------
