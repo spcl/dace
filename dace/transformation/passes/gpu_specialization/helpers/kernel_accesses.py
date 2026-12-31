@@ -136,8 +136,10 @@ def changing_targets(facts: Iterable[Fact]) -> OrderedSet:
 class KernelAccesses:
     """The accesses of one kernel. A name is the pair of its SDFG and itself, for a container that of its owner."""
 
-    def __init__(self, state: SDFGState, kernel: nodes.MapEntry, containers: Containers):
+    def __init__(self, state: SDFGState, kernel: nodes.MapEntry, containers: Containers, with_private: bool = False):
         self.container = containers
+        #: Whether memory of one thread counts as well
+        self.with_private = with_private
         inside = state.scope_subgraph(kernel, include_entry=False).all_nodes_recursive()
         #: Whether the blocks run the same code and share its iterations. Those of one device map are independent.
         self.blocks_share_work = kernel.map.schedule == dtypes.ScheduleType.GPU_Persistent or any(
@@ -316,7 +318,7 @@ class KernelAccesses:
         for name in names:
             if str(name).split(".")[0] in sdfg.arrays:
                 container = self.container(sdfg, str(name), state)
-                if self.is_common(container):
+                if self.with_private or self.is_common(container):
                     found.add(Access(container, READ, where, self.reach(container)))
         return found
 
@@ -430,7 +432,7 @@ class KernelAccesses:
         """The access of ``node`` to ``subset`` of ``name``, or to unknown elements; empty for private memory."""
         container = self.container(state.sdfg, name, state)
         desc = state.sdfg.arrays[name]
-        if not self.is_common(container) or (
+        if not (self.with_private or self.is_common(container)) or (
             container is UNKNOWN and desc.storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
         ):
             return OrderedSet()

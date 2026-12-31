@@ -15,6 +15,7 @@ from dace.libraries.standard.nodes.compute_persistent_kernel_range import (
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, propagation
 from dace.sdfg import utils as sdutil
+from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import StateSubgraphView
 from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
@@ -222,11 +223,17 @@ def stride_device_maps(body: SDFG, id_state: SDFGState | None, ids: dict[str, st
     blk, nblk, tid, nthr = (symbolic.pystr_to_symbolic(ids[k]) for k in ("blk", "nblk", "tid", "nthr"))
     lowered = 0
     for inner_state in [s for s in body.states() if s is not id_state]:
-        for call in [n for n in inner_state.scope_children()[None] if isinstance(n, nodes.NestedSDFG)]:
+        # Also those in sequential maps, which every thread runs
+        outermost = [
+            node
+            for node in inner_state.nodes()
+            if not is_in_scope(body, inner_state, node, [dtypes.ScheduleType.GPU_Device])
+        ]
+        for call in [n for n in outermost if isinstance(n, nodes.NestedSDFG)]:
             if has_map(call.sdfg, (dtypes.ScheduleType.GPU_Device,)):
                 forward_symbols(inner_state, call, list(ids.values()))
                 lowered += stride_device_maps(call.sdfg, None, ids)
-        for entry in [n for n in inner_state.scope_children()[None] if is_gpu_device_map(n)]:
+        for entry in [n for n in outermost if is_gpu_device_map(n)]:
             if len(entry.map.params) != 1:
                 raise NotImplementedError(f"The device map {entry.map.label} of a persistent kernel is not 1D")
             begin, end, step = entry.map.range[0]

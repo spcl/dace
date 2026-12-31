@@ -106,7 +106,7 @@ def inner_accesses(state: SDFGState, entry: nodes.MapEntry, varying: OrderedSet)
 def accesses_beside(
     accesses: KernelAccesses, state: SDFGState, scope: nodes.EntryNode | None, inner_maps: OrderedSet[nodes.MapEntry]
 ) -> OrderedSet[Access]:
-    """What the code in ``scope`` outside of ``inner_maps``, control flow included, accesses in memory that threads share."""
+    """What the code in ``scope`` outside of ``inner_maps``, control flow included, accesses."""
     found = OrderedSet()
     for node in children(state, scope):
         if node in inner_maps:
@@ -128,18 +128,21 @@ def accesses_beside(
 
 def can_share_kernel(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> bool:
     """Whether ``kernel`` may absorb ``inner_maps``, so that each of its iterations runs one iteration of them, and the code
-    beside them, on its own. That code may then not write memory that threads share, or read what the maps write. The
+    beside them, on its own. That code may then not write memory that threads share, or access what the maps write. The
     accesses of the maps to a container that one of them writes must have one subset, which tells the iteration, or all
     accumulate with the same operation. A parameter that only some of the maps have would repeat the others."""
     if len({frozenset(entry.map.params) for _, entry in inner_maps}) > 1:
         return False
-    accesses = KernelAccesses(state, kernel, Containers())
+    accesses = KernelAccesses(state, kernel, Containers(), with_private=True)
     beside = accesses_beside(accesses, state, kernel, OrderedSet(entry for _, entry in inner_maps))
-    if any(access.kind != READ for access in beside):
+    if any(access.kind != READ and accesses.is_common(access.container) for access in beside):
         return False
     inside = OrderedSet(access for map_state, entry in inner_maps for access in accesses.of(map_state, entry))
     written = OrderedSet(access.container for access in inside if access.kind != READ)
-    if written and (UNKNOWN in written or any(a.container is UNKNOWN or a.container in written for a in beside)):
+    if any(access.container in written for access in beside):
+        return False
+    written = OrderedSet(container for container in written if accesses.is_common(container))
+    if written and (UNKNOWN in written or any(access.container is UNKNOWN for access in beside)):
         return False
     by_container: dict[Any, list[tuple[tuple[SDFG, str], InnerAccess]]] = {}
     for map_state, entry in inner_maps:

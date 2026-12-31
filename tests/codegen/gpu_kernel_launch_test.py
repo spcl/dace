@@ -231,6 +231,20 @@ def test_a_kernel_without_arguments_has_a_valid_argument_list():
     assert re.search(r"_args\[\] = \{ nullptr \};", device), device
 
 
+# Reproducer (never remove): the launcher had two parameters of one name for data named like its stream (#2259 review 7)
+def test_data_may_be_named_gpu_stream():
+    sdfg = dace.SDFG("stream_name")
+    sdfg.add_array("gpu_stream", [64], dace.float64, storage=GLOBAL)
+    memlet = {"o": dace.Memlet("gpu_stream[i]")}
+    sdfg.add_state().add_mapped_tasklet(
+        "fill", {"i": "0:64"}, {}, "o = i", memlet, schedule=dtypes.ScheduleType.GPU_Device, external_edges=True
+    )
+    _, device = generated(sdfg, "new")
+    parameters = re.search(r"void __dace_runkernel_fill\w*\(([^)]*)\)", device).group(1).split(",")
+    names = [parameter.split()[-1].lstrip("*") for parameter in parameters]
+    assert "gpu_stream" in names and len(names) == len(set(names)), names
+
+
 def build_kernel_in_host_map_sdfg() -> dace.SDFG:
     """Outer ``blocks`` map stays Sequential (host); the inner ``kernel`` map is GPU_Device."""
     sdfg = dace.SDFG("kernel_in_host_map")
@@ -311,5 +325,6 @@ if __name__ == "__main__":
         test_an_array_that_other_threads_write_is_not_restricted(barrier)
     test_a_range_element_in_device_memory_is_read_after_the_stream_is_wired()
     test_gpu_work_added_after_the_stream_is_wired_is_refused()
+    test_data_may_be_named_gpu_stream()
     test_a_kernel_in_a_host_map_launches_on_the_stream_of_the_map()
     test_dynamic_range_bounds_reach_the_kernel()

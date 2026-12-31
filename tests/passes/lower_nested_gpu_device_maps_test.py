@@ -755,6 +755,28 @@ def test_a_kernel_whose_control_flow_reads_a_transient_is_not_split():
         assert LowerNestedGPUDeviceMaps().apply_pass(kernel_around("control", build), {}) is None
 
 
+# Reproducer (never remove): the maps shared a kernel, whose threads then compared their own element with 1, not the sum (#2259 review 7)
+def test_maps_do_not_share_a_kernel_that_reads_their_sum_in_private_memory():
+    def build(body):
+        body.add_scalar("total", dace.float64, storage=dace.StorageType.Register, transient=True)
+        clear = body.add_state(is_start_block=True)
+        clear.add_edge(
+            clear.add_tasklet("clear", {}, {"o"}, "o = 0"), "o", clear.add_write("total"), None, dace.Memlet("total[0]")
+        )
+        add = body.add_state_after(clear)
+        device_map(add, "j", 16, "A[i, j]", "total[0]", code="b = a", wcr="lambda x, y: x + y")
+        branch = ConditionalBlock("branch")
+        body.add_node(branch)
+        body.add_edge(add, branch, dace.InterstateEdge())
+        above = ControlFlowRegion("above", sdfg=body)
+        branch.add_branch(dace.properties.CodeBlock("total > 1"), above)
+        device_map(above.add_state(is_start_block=True), "j", 16, None, "B[i, j]", code="b = 1")
+
+    sdfg = kernel_around("private_sum", build)
+    with pytest.warns(UserWarning, match="cannot be split"):
+        assert not lower(sdfg)
+
+
 # Reproducer (never remove): the arguments of a kernel that is split, but absorbs nothing, had no type (#2259 review 6, 6)
 def test_the_kernels_of_a_split_have_typed_arguments():
     def build(body):
@@ -843,6 +865,7 @@ def test_a_range_with_a_host_map_parameter_runs(implementation):
 
 
 if __name__ == "__main__":
+    test_maps_do_not_share_a_kernel_that_reads_their_sum_in_private_memory()
     for build in DEPENDENT:
         test_maps_that_depend_on_other_iterations_do_not_share_a_kernel(build)
     for scalar in (False, True):

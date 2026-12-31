@@ -52,7 +52,7 @@ UNSUPPORTED_GPU_SCHEDULES = [schedule for schedule in dtypes.GPU_SCHEDULES if sc
 GPU_STREAM_EXPR = common.gpu_stream_expr(0)
 
 #: The stream parameter of a kernel wrapper
-KERNEL_STREAM_ARG = "gpu_stream"
+KERNEL_STREAM_ARG = "__dace_stream"
 
 
 @registry.autoregister_params(name="new_gpu")
@@ -546,7 +546,7 @@ class NewGPUCodeGen(CUDACodeGen):
 
 
 class KernelSpec:
-    """Kernel metadata (name, grid/block dims, argument forms, warp size) used by
+    """Kernel metadata (name, grid/block dims, argument forms) used by
     ``NewGPUCodeGen`` to emit the ``__global__`` and its host launch wrapper.
     """
 

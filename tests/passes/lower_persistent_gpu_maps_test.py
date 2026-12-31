@@ -326,6 +326,40 @@ def test_the_sizing_node_must_name_an_existing_kernel():
         state.remove_nodes_from(list(state.nodes()))
 
 
+def map_in_a_sequential_map(name: str) -> dace.SDFG:
+    """A persistent kernel that sets ``A[k, i] = 100 * k + i`` with a device map over ``i`` in a sequential map over ``k``."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [4, 100], dace.float64, storage=GPU_GLOBAL)
+    state = sdfg.add_state()
+    kernel, kernel_exit = state.add_map("kernel", {"ignore": "0:1"}, schedule=GPU_PERSISTENT)
+    loop, loop_exit = state.add_map("loop", {"k": "0:4"}, schedule=dace.dtypes.ScheduleType.Sequential)
+    device, device_exit = state.add_map("device", {"i": "0:100"}, schedule=GPU_DEVICE)
+    tasklet = state.add_tasklet("number", {}, {"o"}, "o = 100 * k + i")
+    state.add_memlet_path(kernel, loop, device, tasklet, memlet=dace.Memlet())
+    state.add_memlet_path(
+        tasklet, device_exit, loop_exit, kernel_exit, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[k, i]")
+    )
+    return sdfg
+
+
+# Reproducer (never remove): the pass refused a device map in a sequential map, which main compiles (#2259 review 7)
+def test_a_device_map_in_a_sequential_map_becomes_a_grid_stride_loop():
+    sdfg = map_in_a_sequential_map("in_loop")
+    assert lower(sdfg) == 2
+    assert "__dace_nblk" in {str(symbol) for symbol in strided_map(sdfg).map.range.free_symbols}
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_device_map_in_a_sequential_map_runs(implementation: str):
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A = cp.zeros((4, 100))
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        map_in_a_sequential_map(f"in_loop_{implementation}")(A=A)
+    assert np.array_equal(A.get(), np.arange(4)[:, None] * 100 + np.arange(100))
+
+
 def test_the_thread_index_is_linear_over_a_multidimensional_block():
     """Every thread of a 2D or 3D block takes its own iterations, not only the threads of its first row."""
     sdfg = persistent_kernel(tiled=False, name="linear_thread_index")
@@ -383,6 +417,9 @@ def test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol()
 
 
 if __name__ == "__main__":
+    test_a_device_map_in_a_sequential_map_becomes_a_grid_stride_loop()
+    for generator in ("old", "new"):
+        test_a_device_map_in_a_sequential_map_runs(generator)
     test_a_kernel_with_shared_memory_is_sized_once()
     for tiled in [False, True]:
         test_a_device_map_of_a_persistent_kernel_becomes_a_grid_stride_loop(tiled)
