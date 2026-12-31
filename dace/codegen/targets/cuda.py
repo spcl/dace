@@ -1263,8 +1263,10 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         :return: 2-tuple of the number of streams, events to create.
         """
         concurrent_streams = int(Config.get("compiler", "cuda", "max_concurrent_streams"))
-        if concurrent_streams < 0:
-            return 0, 0
+        # With the default stream only, streams are assigned as for one and renamed below, so that the host waits
+        default_only = concurrent_streams < 0
+        if default_only:
+            concurrent_streams = 1
 
         def increment(streams):
             if concurrent_streams > 0:
@@ -1397,6 +1399,11 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         max_streams = max(state_streams)
         max_events = max(state_events)
 
+        if default_only and sdfg.parent_sdfg is None:
+            for node, _ in sdfg.all_nodes_recursive():
+                if hasattr(node, "_cuda_stream"):
+                    node._cuda_stream = "nullptr"
+            return 0, 0
         return max_streams, max_events
 
     def _default_stream_unaware_gpu_callbacks(self, top_sdfg: SDFG):
