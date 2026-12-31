@@ -423,8 +423,11 @@ def evaluate_pure(node: ast.AST, values: dict[str, Any]) -> Any:
     :param values: The values of names.
     :raises SyntaxError: If the expression cannot be evaluated.
     """
-    if isinstance(node, ast.AST) and not isinstance(node, (ast.Name, ast.Constant)):
-        calls, operands = _calls_and_operands(node)  # One traversal, as most expressions are attributes of a name
+    owner = node
+    while isinstance(owner, ast.Attribute):  # Most expressions are names and their attributes, which need no checks
+        owner = owner.value
+    if isinstance(node, ast.AST) and not isinstance(owner, (ast.Name, ast.Constant)):
+        calls, operands = _calls_and_operands(node)
         for call in calls:
             # The function itself can be the result of a call, which is checked as well
             if next(_calls(call.func), None) is not None or not _is_pure(astutils.evalnode(call.func, values)):
