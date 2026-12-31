@@ -17,7 +17,7 @@ from packaging.version import parse as parse_version
 import dace
 import dace.serialize
 import dace.subsets as sbs
-from dace import symbolic
+from dace import journal, symbolic
 from dace.dtypes import DebugInfo, typeclass
 from dace.frontend.python.astutils import TaskletFreeSymbolVisitor, unparse
 from dace.symbolic import pystr_to_symbolic
@@ -229,6 +229,8 @@ class Property(Generic[T]):
         return getattr(obj, name)
 
     def __set__(self, obj, val: T):
+        if journal.open_journals:
+            journal.touch(obj)
         # If custom setter is specified, use it
         if self.setter:
             return self.setter(obj, val)

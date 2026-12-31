@@ -11,6 +11,7 @@ import networkx as nx
 from ordered_set import OrderedSet
 
 import dace.serialize
+from dace import journal
 from dace.dtypes import deduplicate
 
 
@@ -48,6 +49,8 @@ class Edge(Generic[T]):
 
     @data.setter
     def data(self, new_data: T):
+        if journal.open_journals:
+            journal.touch(self)
         self._data = new_data
 
     def __iter__(self):
@@ -80,6 +83,8 @@ class Edge(Generic[T]):
         return 3
 
     def reverse(self):
+        if journal.open_journals:
+            journal.touch(self)
         self._src, self._dst = self._dst, self._src
 
 
@@ -139,6 +144,8 @@ class MultiConnectorEdge(MultiEdge, Generic[T]):
 
     @src_conn.setter
     def src_conn(self, val):
+        if journal.open_journals:
+            journal.touch(self)
         self._src_conn = val
 
     @property
@@ -147,6 +154,8 @@ class MultiConnectorEdge(MultiEdge, Generic[T]):
 
     @dst_conn.setter
     def dst_conn(self, val):
+        if journal.open_journals:
+            journal.touch(self)
         self._dst_conn = val
 
     @property
@@ -155,6 +164,8 @@ class MultiConnectorEdge(MultiEdge, Generic[T]):
 
     @data.setter
     def data(self, new_data: T):
+        if journal.open_journals:
+            journal.touch(self)
         self._data = new_data
 
     def __iter__(self):
@@ -697,6 +708,52 @@ class OrderedDiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
     def out_edges(self, node: NodeT) -> list[Edge[EdgeT]]:
         return list(self._nodes[node][1].values())
 
+    def report_node_added(self, node: NodeT) -> None:
+        """
+        Reports to the open journal that a node was added to this graph.
+
+        The node collections of the networkx graph are its private attributes ``_node``, ``_succ`` and ``_pred``.
+
+        :param node: The node that the graph now has.
+        """
+        # The record of the graph object lets a rollback drop caches that are built from now on
+        journal.touch(self)
+        journal.added(self._nodes, node)
+        journal.added(self._nx._node, node)
+        journal.added(self._nx._succ, node)
+        journal.added(self._nx._pred, node)
+        journal.added(self._node_indices, node)
+        journal.appended(self._node_list)
+
+    def report_node_removal(self, node: NodeT) -> None:
+        """
+        Reports to the open journal that a node is about to be removed from this graph.
+
+        :param node: The node to remove.
+        """
+        journal.touch(self)
+        journal.removing(self._nodes, node)
+        journal.removing(self._nx._node, node)
+        journal.removing(self._nx._succ, node)
+        journal.removing(self._nx._pred, node)
+
+    def report_edge_change(self, src: NodeT, dst: NodeT) -> None:
+        """
+        Reports to the open journal that an edge between two nodes is about to be added to this graph or removed
+        from it. The report covers the collections of edges that each of the two nodes has; the collection of all
+        edges of the graph is reported separately, one edge at a time.
+
+        :param src: The source node of the edge.
+        :param dst: The destination node of the edge.
+        """
+        journal.touch(self)
+        if src in self._nodes:
+            successors = self._nx._succ[src]
+            # Of a multigraph, the edges from ``src`` to ``dst`` by key; otherwise the attributes of the edge
+            journal.touch(self._nodes[src][1], successors, successors.get(dst))
+        if dst in self._nodes:
+            journal.touch(self._nodes[dst][0], self._nx._pred[dst])
+
     def add_node(self, node: NodeT):
         if node in self._nodes:
             raise RuntimeError("Duplicate node added")
@@ -706,8 +763,12 @@ class OrderedDiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
             self._node_indices[node] = len(self._node_indices)
         if self._node_list is not None:
             self._node_list.append(node)
+        if journal.open_journals:
+            self.report_node_added(node)
 
     def add_edge(self, src: NodeT, dst: NodeT, data: EdgeT = None):
+        if journal.open_journals:
+            self.report_edge_change(src, dst)
         t = (src, dst)
         if t in self._edges:
             raise RuntimeError("Duplicate edge added")
@@ -717,12 +778,16 @@ class OrderedDiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
             self.add_node(dst)
         edge = Edge(src, dst, data)
         self._edges[t] = edge
+        if journal.open_journals:
+            journal.added(self._edges, t)
         self._nodes[src][1][t] = edge
         self._nodes[dst][0][t] = edge
         self._nx.add_edge(src, dst, data=data)
         return edge
 
     def remove_node(self, node: NodeT):
+        if journal.open_journals:
+            self.report_node_removal(node)
         try:
             for edge in self.all_edges(node):
                 self.remove_edge(edge)
@@ -734,6 +799,9 @@ class OrderedDiGraph(Graph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
             pass
 
     def remove_edge(self, edge: Edge[EdgeT]):
+        if journal.open_journals:
+            self.report_edge_change(edge.src, edge.dst)
+            journal.removing(self._edges, (edge.src, edge.dst))
         src = edge.src
         dst = edge.dst
         t = (src, dst)
@@ -800,6 +868,8 @@ class OrderedMultiDiGraph(OrderedDiGraph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
         self._node_list: list[NodeT] | None = None
 
     def add_edge(self, src: NodeT, dst: NodeT, data: EdgeT) -> MultiEdge[EdgeT]:
+        if journal.open_journals:
+            self.report_edge_change(src, dst)
         key = self._nx.add_edge(src, dst, data=data)
         edge = MultiEdge(src, dst, data, key)
         if src not in self._nodes:
@@ -809,9 +879,14 @@ class OrderedMultiDiGraph(OrderedDiGraph[NodeT, EdgeT], Generic[NodeT, EdgeT]):
         self._nodes[src][1][edge] = edge
         self._nodes[dst][0][edge] = edge
         self._edges[edge] = edge
+        if journal.open_journals:
+            journal.added(self._edges, edge)
         return edge
 
     def remove_edge(self, edge: MultiEdge[EdgeT]):
+        if journal.open_journals:
+            self.report_edge_change(edge.src, edge.dst)
+            journal.removing(self._edges, edge)
         del self._edges[edge]
         del self._nodes[edge.src][1][edge]
         del self._nodes[edge.dst][0][edge]
@@ -845,6 +920,8 @@ class OrderedMultiDiConnectorGraph(OrderedMultiDiGraph[NodeT, EdgeT], Generic[No
         super().__init__()
 
     def add_edge(self, src: NodeT, src_conn: str, dst: NodeT, dst_conn: str, data: EdgeT) -> MultiConnectorEdge[EdgeT]:
+        if journal.open_journals:
+            self.report_edge_change(src, dst)
         key = self._nx.add_edge(src, dst, data=data, src_conn=src_conn, dst_conn=dst_conn)
         edge = MultiConnectorEdge(src, src_conn, dst, dst_conn, data, key)
         if src not in self._nodes:
@@ -854,6 +931,8 @@ class OrderedMultiDiConnectorGraph(OrderedMultiDiGraph[NodeT, EdgeT], Generic[No
         self._nodes[src][1][edge] = edge
         self._nodes[dst][0][edge] = edge
         self._edges[edge] = edge
+        if journal.open_journals:
+            journal.added(self._edges, edge)
         return edge
 
     def add_nedge(self, src: NodeT, dst: NodeT, data: EdgeT) -> MultiConnectorEdge[EdgeT]:
@@ -861,6 +940,9 @@ class OrderedMultiDiConnectorGraph(OrderedMultiDiGraph[NodeT, EdgeT], Generic[No
         return self.add_edge(src, None, dst, None, data)
 
     def remove_edge(self, edge: MultiConnectorEdge[EdgeT]):
+        if journal.open_journals:
+            self.report_edge_change(edge.src, edge.dst)
+            journal.removing(self._edges, edge)
         del self._edges[edge]
         del self._nodes[edge.src][1][edge]
         del self._nodes[edge.dst][0][edge]
