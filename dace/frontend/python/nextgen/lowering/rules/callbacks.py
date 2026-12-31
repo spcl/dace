@@ -1051,8 +1051,8 @@ def _hint_of_call(value: ast.expr, state: LoweringState) -> Any | None:
         _, callee = state.inference.calls.resolve_callee(value.func)
     except Exception:
         return None
-    if hasattr(value.func, "rebound_value"):
-        callee = _global_value(value.func.id, state)
+    if isinstance(value.func, ast.Name) and (callee is None or hasattr(value.func, "rebound_value")):
+        callee = _global_value(value.func.id, state)  # Also a method of an object, which preprocessing gave a name
     if callee is len:
         return dtypes.int64
     if callee is next and value.args:

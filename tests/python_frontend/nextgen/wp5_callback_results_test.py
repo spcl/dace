@@ -268,6 +268,51 @@ def test_several_results():
         two_results()
 
 
+class HintedMethods:
+    """An object whose methods run in Python and have return type hints."""
+
+    def __init__(self) -> None:
+        self.factor = 0.5
+        self.enabled = True
+
+    @in_python
+    def get_factor(self) -> np.float64:
+        return np.float64(self.factor)
+
+    @in_python
+    def get_text(self) -> np.float64:
+        return "text"
+
+    @dace.method
+    def scale(self, A: dace.float64[4]):
+        if self.enabled:
+            factor: np.float64 = self.get_factor()
+            A[:] = A * factor
+        A[:] = A + np.power(factor * 2, 3)
+
+    @dace.method
+    def wrong_type(self, A: dace.float64[4]):
+        A[:] = A * self.get_text()
+
+
+def test_hint_of_method():
+    """The return type hint of a method types its result as the hint of a function does."""
+    methods = HintedMethods()
+    tree = methods.scale.to_schedule_tree()
+    (callback,) = [node for node in tree.preorder_traversal() if isinstance(node, tn.PythonCallbackNode)]
+    assert callback.code.as_string.strip().endswith("get_factor()")
+    sdfg = methods.scale.to_sdfg()
+    assert all(not isinstance(desc.dtype, dtypes.pyobject) for _, _, desc in sdfg.arrays_recursive())
+
+    A = np.arange(4.0)
+    methods.scale(A)
+    assert np.allclose(A, np.arange(4.0) * 0.5 + 1.0)
+
+    message = 'get_text" has the return type hint "float64", but returned a value of type str'
+    with pytest.raises(TypeError, match=message):
+        methods.wrong_type(np.ones(4))
+
+
 def test_hint_of_local_variable_is_ignored():
     @dace.program
     def annotation():
