@@ -289,19 +289,16 @@ def devicelevel_block_size(
     :return: A tuple of sizes or None if the node is not in device-level
              code.
     """
-
+    kernel_schedule = None
     while sdfg is not None:
         sdict = state.scope_dict()
         scope = sdict[node]
         while scope is not None:
-            if dtypes.is_dynamic_thread_block(scope.schedule):
-                # Dynamic thread-block map, use its configured value
-                return scope.schedule.dynamic_block_size
-            elif scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            if dtypes.is_static_thread_block(scope.schedule):
                 return tuple(scope.map.range.size())
-            elif scope.schedule == dtypes.ScheduleType.GPU_Device:
-                # No thread-block map, use config default
-                return tuple(int(s) for s in Config.get("compiler", "cuda", "default_block_size").split(","))
+            elif scope.schedule in dtypes.GPU_KERNEL_SCHEDULES:
+                # Kernel maps may be nested (e.g., in a persistent kernel): the outermost one is launched
+                kernel_schedule = scope.schedule
 
             scope = sdict[scope]
         # Traverse up nested SDFGs (which may be in states of control flow regions, e.g., branches)
@@ -310,4 +307,10 @@ def devicelevel_block_size(
         else:
             parent = None
         sdfg = parent
-    return None
+
+    if kernel_schedule is None:
+        return None
+    # No static thread-block map, use the size given in the kernel schedule or the config default
+    if kernel_schedule.block_size is not None:
+        return kernel_schedule.block_size + (1,) * (3 - len(kernel_schedule.block_size))
+    return tuple(int(s) for s in Config.get("compiler", "cuda", "default_block_size").split(","))

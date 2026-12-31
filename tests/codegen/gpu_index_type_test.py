@@ -83,7 +83,7 @@ def _one_dimensional(size: dace.symbol) -> dace.SDFG:
 
 def _spmv(step: int = 1, block_size: int = 128, fine_grained: bool = True) -> dace.SDFG:
     """A CSR sparse matrix-vector product with 64-bit row pointers, whose inner map is a dynamic thread-block map (of
-    the given thread-block size and scheduling)."""
+    the given scheduling) in a kernel of the given thread-block size."""
 
     @dace.program
     def spmv(
@@ -101,9 +101,9 @@ def _spmv(step: int = 1, block_size: int = 128, fine_grained: bool = True) -> da
     sdfg.apply_gpu_transformations()
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.Sequential:
-            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock(
-                dynamic=True, dynamic_block_size=(block_size, 1, 1), fine_grained=fine_grained
-            )
+            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True, dynamic_fine_grained=fine_grained)
+        elif isinstance(node, nodes.MapEntry):
+            node.map.schedule = dace.ScheduleType.GPU_Device(block_size=(block_size, 1, 1))
     return sdfg
 
 
@@ -227,7 +227,9 @@ def test_dynamic_map(step: int):
         assert re.search(r"int64_t j = \w+ \+ 2 \* j_idx;", code)
 
 
-def test_dynamic_map_default_types():
+@pytest.mark.parametrize("default_block_size", ["32,1,1", "8,4,1"])
+def test_dynamic_map_default_types(default_block_size: str):
+    """Without a block size in the kernel schedule, the configured default applies, as one dimension."""
 
     @dace.program
     def spmv32(
@@ -242,10 +244,10 @@ def test_dynamic_map_default_types():
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.Sequential:
             node.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True)
-    code = _cuda_code(sdfg)
-    assert "__shared__ __align__(16) int __dace_dynmap_state[8192];" in code
+    code = _cuda_code(sdfg, default_block_size=default_block_size)
+    assert "__shared__ __align__(16) int __dace_dynmap_state[2048];" in code
     assert "unsigned int __dace_dynmap_begin = 0, __dace_dynmap_end = 0;" in code
-    assert "dace::DynamicMap<true, 128>::schedule(" in code
+    assert "dace::DynamicMap<true, 32>::schedule(" in code
 
 
 def test_chiplet_distribution():
@@ -335,7 +337,8 @@ if __name__ == "__main__":
     test_persistent_map()
     test_dynamic_map(1)
     test_dynamic_map(2)
-    test_dynamic_map_default_types()
+    test_dynamic_map_default_types("32,1,1")
+    test_dynamic_map_default_types("8,4,1")
     test_chiplet_distribution()
     test_configured_64bit_index_type_widens_registers()
     test_indices_beyond_32_bits()

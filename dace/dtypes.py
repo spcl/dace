@@ -194,18 +194,13 @@ class ScheduleType(ExtensibleAttributeEnum):
         #: Schedule the iterations dynamically, load-balanced among the threads of the block (e.g., for a varying amount
         #: of work per iteration, as in graph traversal and sparse computation). One-dimensional maps only.
         dynamic: bool = False
-        #: Thread-block size ``(x, y, z)`` of a kernel whose thread-block maps are all dynamic, unless the kernel
-        #: schedule gives one.
-        dynamic_block_size: tuple[int, ...] = (128, 1, 1)
         #: Redistribute the combined work of the threads of a warp equally across the warp (fine-grained), rather than
         #: each warp working only on its own iterations (which may be imbalanced). Dynamic maps only.
-        fine_grained: bool = True
+        dynamic_fine_grained: bool = True
         #: Synchronize the threads of the block (``__syncthreads()``) after the map.
         force_syncthreads: bool = False
 
         def __post_init__(self):
-            # A frozen dataclass sets its fields through ``object.__setattr__``. JSON stores a tuple as a list.
-            object.__setattr__(self, "dynamic_block_size", tuple(int(size) for size in self.dynamic_block_size))
             if self.strided and self.dynamic:
                 raise ValueError("A thread-block map cannot be both strided and dynamic")
 

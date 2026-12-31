@@ -154,7 +154,7 @@ class LowerDynamicMapState(ppl.Pass):
             block_size = math.prod(
                 int(size) for size in gpu_helpers.kernel_dimensions(kernel_entry, kernel_scope).block_size
             )
-            fine_grained = any(entry.map.schedule.fine_grained for _, _, entry in dynamic_maps)
+            fine_grained = any(entry.map.schedule.dynamic_fine_grained for _, _, entry in dynamic_maps)
             elements = dynamic_map_state_elements(fine_grained, block_size)
             index_type = common.gpu_dynamic_map_index_type(kernel_sdfg, kernel_state, kernel_entry)
             state_names: dict[SDFG, str] = {}

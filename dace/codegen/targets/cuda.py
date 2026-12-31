@@ -2751,10 +2751,10 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 "For more information, see https://spcldace.readthedocs.io/en/latest/optimization/gpu.html"
             )
         if dims.linearized_default_ndims is not None:
-            block_ndim, grid_ndim = dims.linearized_default_ndims
+            block_ndim, supported_ndim = dims.linearized_default_ndims
             warnings.warn(
-                f"Default block size has more dimensions ({block_ndim}) than kernel dimensions "
-                f'({grid_ndim}) in map "{kernelmap_entry.map.label}". Linearizing block '
+                f"Default block size has more dimensions ({block_ndim}) than supported "
+                f'({supported_ndim}) in map "{kernelmap_entry.map.label}". Linearizing block '
                 f"size to {block_size}. Consider setting the ``block_size`` attribute of the kernel schedule."
             )
 
@@ -3130,7 +3130,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             dynmap_state_desc = sdfg.arrays[dynmap_state]
             index_type = dynmap_state_desc.dtype
             is_wide = index_type.bytes > 4
-            template_args = f"{'true' if scope_map.schedule.fine_grained else 'false'}"
+            template_args = f"{'true' if scope_map.schedule.dynamic_fine_grained else 'false'}"
             template_args += f", {total_block_size}"
             # The warp size and the index type default to 32 and 32 bits (see ``dynmap.cuh``)
             warp_size = common.gpu_warp_size()
