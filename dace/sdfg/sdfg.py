@@ -43,7 +43,7 @@ from dace.properties import (
 from dace.sdfg import nodes as nd
 from dace.sdfg.graph import SubgraphView, generate_element_id
 from dace.sdfg.replace import replace_properties_dict
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.type_inference import infer_expr_type
 from dace.sdfg.validation import InvalidSDFGError, validate_sdfg
 
@@ -1442,7 +1442,9 @@ class SDFG(ControlFlowRegion):
 
         :param name: The name of the data descriptor to remove.
         :param validate: If True, verifies that there are no access
-                         nodes that are using this data descriptor
+                         nodes that are using this data descriptor,
+                         and that nothing else reads it (see
+                         :meth:`data_read_without_access_nodes`),
                          prior to removing it.
         """
 
@@ -1458,6 +1460,11 @@ class SDFG(ControlFlowRegion):
                         raise ValueError(
                             f"Cannot remove data descriptor {name}: it is accessed by node {node} in state {state}."
                         )
+            if name in self.data_read_without_access_nodes():
+                raise ValueError(
+                    f"Cannot remove data descriptor {name}: it is read by an interstate edge, the condition or loop "
+                    "statement of a control flow block, or the symbol mapping of a nested SDFG."
+                )
 
         del self._arrays[name]
 
@@ -1670,6 +1677,29 @@ class SDFG(ControlFlowRegion):
         # Subtract exluded symbols
         return syms - exclude
 
+    def data_read_without_access_nodes(self) -> set[str]:
+        """
+        Determines which data containers of this SDFG are read other than through access nodes: by interstate edges,
+        by the conditions and loop statements of control flow blocks, and by the symbol mappings of nested SDFG nodes.
+
+        A container that has no access node, or only one, can still be in use because of such a read. Nested SDFGs are
+        not inspected: they read the containers of this SDFG through connectors and symbol mappings only.
+
+        :return: The names of the data containers that are read this way.
+        """
+        names: set[str] = set()
+        for edge in self.all_interstate_edges():
+            names |= edge.data.free_symbols
+        for cfr in self.all_control_flow_regions():
+            names |= cfr.used_symbols(all_symbols=True, with_contents=False)
+        for state in self.states():
+            for node in state.nodes():
+                if isinstance(node, nd.NestedSDFG):
+                    for value in node.symbol_mapping.values():
+                        names |= symbolic.free_symbols_and_functions(value)
+                        names |= set(symbolic.arrays(value))
+        return names & self.arrays.keys()
+
     def read_and_write_sets(self) -> tuple[set[AnyStr], set[AnyStr]]:
         """
         Determines what data containers are read and written in this SDFG.
@@ -1689,14 +1719,9 @@ class SDFG(ControlFlowRegion):
             read_set.update(rs.keys())
             write_set.update(ws.keys())
 
-        array_names = self.arrays.keys()
-        for edge in self.all_interstate_edges():
-            read_set |= edge.data.free_symbols & array_names
-
-        # By definition, data that is referenced by symbolic condition expressions
-        # (branching condition, loop condition, ...) is also part of the read set.
-        for cfr in self.all_control_flow_regions():
-            read_set |= cfr.used_symbols(all_symbols=True, with_contents=False) & array_names
+        # Data that interstate edges, conditions (branching condition, loop condition, ...) and symbol mappings
+        # reference is also part of the read set.
+        read_set |= self.data_read_without_access_nodes()
 
         return read_set, write_set
 
@@ -1879,23 +1904,8 @@ class SDFG(ControlFlowRegion):
         seen = {}
         shared = []
 
-        # If a transient is present in an inter-state edge, it is shared
-        for interstate_edge in self.all_interstate_edges():
-            for sym in interstate_edge.data.free_symbols:
-                if sym in self.arrays and self.arrays[sym].transient:
-                    seen[sym] = interstate_edge
-                    shared.append(sym)
-
-        # The same goes for the conditions of conditional blocks.
-        for block in self.all_control_flow_blocks():
-            if isinstance(block, ConditionalBlock):
-                for cond, _ in block.branches:
-                    if cond is not None:
-                        cond_symbols = set(map(str, dace.symbolic.symbols_in_ast(cond.code[0])))
-                        for sym in cond_symbols:
-                            if sym in self.arrays and self.arrays[sym].transient:
-                                seen[sym] = block
-                                shared.append(sym)
+        # A transient that an interstate edge, a condition, a loop statement or a symbol mapping reads is shared
+        shared.extend(name for name in sorted(self.data_read_without_access_nodes()) if self.arrays[name].transient)
 
         # If transient is accessed in more than one state, it is shared
         for state in self.states():

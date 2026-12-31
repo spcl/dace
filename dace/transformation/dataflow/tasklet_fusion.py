@@ -103,9 +103,10 @@ class TaskletFusion(pm.SingleStateTransformation):
         # Neither the first Tasklet nor the AccessNode may be used anywhere else.
         if graph.out_degree(t1) != 1 or graph.out_degree(data) != 1:
             return False
-        access_node_count = sum(1 for s in sdfg.nodes() for n in s.data_nodes() if n.data == data.data)
-        access_node_count += sum(1 for e in sdfg.edges() if data.data in e.data.free_symbols)
-        if access_node_count > 1:
+        if sum(1 for n in sdfg.data_nodes() if n.data == data.data) > 1:
+            return False
+        # Interstate edges, conditions, loop statements and symbol mappings read data without an access node.
+        if data.data in sdfg.data_read_without_access_nodes():
             return False
 
         # Try to parse the code to check that there is not more than one assignment.

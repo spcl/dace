@@ -472,11 +472,10 @@ class RedundantArray(pm.SingleStateTransformation):
 
         # Find occurrences in this and other states
         occurrences = [n for n in sdfg.data_nodes() if n.data == in_array.data]
-        occurrences.extend(
-            isedge for isedge in sdfg.all_interstate_edges() if in_array.data in isedge.data.free_symbols
-        )
-
         if len(occurrences) > 1:
+            return False
+        # Interstate edges, conditions, loop statements and symbol mappings read data without an access node.
+        if in_array.data in sdfg.data_read_without_access_nodes():
             return False
 
         # 2. Iterate over the e2 edges
@@ -1025,11 +1024,10 @@ class RedundantSecondArray(pm.SingleStateTransformation):
 
         # Find occurrences in this and other states
         occurrences = [n for n in sdfg.data_nodes() if n.data == out_array.data]
-        occurrences.extend(
-            isedge for isedge in sdfg.all_interstate_edges() if out_array.data in isedge.data.free_symbols
-        )
-
         if len(occurrences) > 1:
+            return False
+        # Interstate edges, conditions, loop statements and symbol mappings read data without an access node.
+        if out_array.data in sdfg.data_read_without_access_nodes():
             return False
 
         # Check whether the data copied from the first datanode cover

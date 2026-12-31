@@ -602,15 +602,9 @@ class FindSingleUseData(ppl.Pass):
                     single_use_data.add(data_name)  # Never seen -> Assume single use
                 previously_seen.add(data_name)
 
-        # By definition, data that is referenced by interstate edges is not single
-        #  use data, also remove it.
-        for edge in sdfg.all_interstate_edges():
-            single_use_data.difference_update(edge.data.free_symbols)
-
-        # By definition, data that is referenced by the conditions (branching condition,
-        #  loop condition, ...) is not single use data, also remove that.
-        for cfr in sdfg.all_control_flow_regions():
-            single_use_data.difference_update(cfr.used_symbols(all_symbols=True, with_contents=False))
+        # By definition, data that is referenced by interstate edges, by conditions (branching
+        #  condition, loop condition, ...) or by symbol mappings is not single use data.
+        single_use_data.difference_update(sdfg.data_read_without_access_nodes())
 
         return single_use_data
 
