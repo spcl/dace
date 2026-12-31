@@ -74,7 +74,71 @@ def test_control_flow_reads_the_value_that_a_kernel_computed(read_by: str, scala
     assert written_by_host_code
 
 
+def optional_on_the_device(condition: str) -> tuple[dace.SDFG, ConditionalBlock]:
+    sdfg = dace.SDFG("optional_on_the_device")
+    sdfg.add_array("A", [256], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.arrays["A"].optional = True
+    sdfg.add_array("B", [256], dace.float64)
+    before = sdfg.add_state(is_start_block=True)
+    branch = ConditionalBlock("given")
+    sdfg.add_node(branch)
+    sdfg.add_edge(before, branch, dace.InterstateEdge())
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    branch.add_branch(CodeBlock(condition), arm)
+    arm.add_state(is_start_block=True).add_mapped_tasklet(
+        "copy", {"i": "0:256"}, {"a": dace.Memlet("A[i]")}, "o = a", {"o": dace.Memlet("B[i]")}, external_edges=True
+    )
+    return sdfg, branch
+
+
+# Reproducer (never remove): ``A is not None`` tested the host copy, which always exists (offloading review)
+def test_a_none_test_reads_the_pointer_of_the_caller():
+    sdfg, branch = optional_on_the_device("A is not None")
+    sdfg.apply_gpu_transformations(simplify=False)
+    code = branch.branches[0][0].as_string
+    assert "A_host" not in code and "A" in code
+
+
+def test_a_none_test_beside_a_read_of_the_data_is_refused():
+    sdfg, _ = optional_on_the_device("(A is not None) and (A[0] > 0)")
+    with pytest.raises(NotImplementedError, match="against None"):
+        sdfg.apply_gpu_transformations(simplify=False)
+
+
+# Reproducer (never remove): the condition read the value from before the kernel (offloading review)
+def test_a_condition_on_a_view_reads_what_the_last_kernel_wrote():
+    sdfg = dace.SDFG("condition_on_a_view")
+    sdfg.add_array("A", [256], dace.float64)
+    sdfg.add_array("S", [1], dace.float64)
+    sdfg.add_view("v", [10], dace.float64)
+
+    def fill(state: dace.SDFGState) -> None:
+        state.add_mapped_tasklet("fill", {"i": "0:256"}, {}, "o = 1", {"o": dace.Memlet("A[i]")}, external_edges=True)
+
+    host = sdfg.add_state(is_start_block=True)
+    view, use = host.add_access("v"), host.add_tasklet("use", {"a"}, {"o"}, "o = a")
+    host.add_edge(host.add_read("A"), None, view, "views", dace.Memlet("A[10:20]"))
+    host.add_edge(view, None, use, "a", dace.Memlet("v[0]"))
+    host.add_edge(use, "o", host.add_write("S"), None, dace.Memlet("S[0]"))
+    kernel = sdfg.add_state_after(host)
+    fill(kernel)
+    branch = ConditionalBlock("positive")
+    sdfg.add_node(branch)
+    sdfg.add_edge(kernel, branch, dace.InterstateEdge())
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    branch.add_branch(CodeBlock("v[0] > 0"), arm)
+    fill(arm.add_state(is_start_block=True))
+    sdfg.apply_gpu_transformations(simplify=False)
+    (copy,) = sdfg.predecessors(branch)
+    assert ("A_gpu", "A") in {
+        (e.src.data, e.dst.data) for e in copy.edges() if isinstance(e.src, dace.nodes.AccessNode)
+    }
+
+
 if __name__ == "__main__":
     for reader in ("condition", "edge"):
         for is_scalar in (True, False):
             test_control_flow_reads_the_value_that_a_kernel_computed(reader, is_scalar)
+    test_a_none_test_reads_the_pointer_of_the_caller()
+    test_a_none_test_beside_a_read_of_the_data_is_refused()
+    test_a_condition_on_a_view_reads_what_the_last_kernel_wrote()
