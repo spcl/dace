@@ -2010,8 +2010,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             if variable_length_array and self.calling_codegen is self and not cpf_lowering.standalone():
                 raw = cpu.sized_stack_array(nodedesc.dtype, name, bound)
             elif not top_lifetime.outlives_sdfg and not cpf_lowering.standalone_c():
+                natural = variable_length_array or align_value is None
                 raw = cpu.uninitialized_stack_array(
-                    nodedesc.dtype, name, bound, f"alignof({nodedesc.dtype.ctype})" if variable_length_array else "64"
+                    nodedesc.dtype, name, bound, f"alignof({nodedesc.dtype.ctype})" if natural else str(align_value)
                 )
             declaration_stream.write(
                 raw or "%s%s %s[%s]%s;\n" % (prefix, nodedesc.dtype.ctype, name, bound, alignment),

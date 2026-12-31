@@ -57,12 +57,14 @@ def test_aligned_allocation_property():
             assert re.search(del_code.format(alignment=alignment), code)
 
 
-def _address_sdfg(name: str, storage: dace.StorageType, alignment: int, start_offset: int = 0) -> dace.SDFG:
+def _address_sdfg(
+    name: str, storage: dace.StorageType, alignment: int, start_offset: int = 0, dtype: dace.typeclass = dace.float64
+) -> dace.SDFG:
     """An SDFG that returns the address of the first element of a transient modulo 4096."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("address", [1], dace.uint64)
     desc = dace.data.Array(
-        dace.float64,
+        dtype,
         [33],
         transient=True,
         storage=storage,
@@ -77,7 +79,7 @@ def _address_sdfg(name: str, storage: dace.StorageType, alignment: int, start_of
     state.add_edge(write, "o", tmp, None, dace.Memlet("tmp[0]"))
     read = state.add_tasklet(
         "read",
-        {"p": dace.pointer(dace.float64)},
+        {"p": dace.pointer(dtype)},
         {"o"},
         "o = reinterpret_cast<uintptr_t>(p) % 4096;",
         dace.Language.CPP,
@@ -102,6 +104,14 @@ def test_allocated_address_is_aligned_before_the_start_offset(storage):
     address = np.zeros(1, np.uint64)
     sdfg(address=address)
     assert address[0] % 128 == 3 * 8
+
+
+# Reproducer (never remove): a complex stack array is raw bytes, which were aligned to 64 bytes whatever was asked for
+def test_a_complex_stack_array_has_the_alignment_it_asks_for():
+    register = dace.StorageType.Register
+    for alignment, text in ((1024, "alignas(1024)"), (0, "alignas(64)"), (-1, "alignas(alignof(dace::complex128))")):
+        sdfg = _address_sdfg(f"complex_stack_{abs(alignment)}", register, alignment, dtype=dace.complex128)
+        assert f"{text} unsigned char tmp_storage" in sdfg.generate_code()[0].clean_code
 
 
 def test_stack_array_without_alignment():
