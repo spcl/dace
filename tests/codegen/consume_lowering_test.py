@@ -249,6 +249,14 @@ def test_lowering_leaves_no_consume_scope():
     assert any(isinstance(n, dace.sdfg.state.LoopRegion) for n in all_nodes)
 
 
+# Reproducer (never remove): the tasklets of a queue on the CPU had a mark for GPU code, which linked CUDA (#2259 review 7)
+def test_lowering_on_the_cpu_needs_no_environment():
+    square = {"o": dace.Memlet("out[0]", wcr="lambda a, b: a + b")}
+    sdfg, _, _ = _fill_and_consume("cpu_queue", 8, 2, "o = s * s", square, {"out": ([1], dace.int32)})
+    assert LowerConsumeScopes().apply_pass(sdfg, {}) == 1
+    assert not any(node.environments for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Tasklet))
+
+
 def test_scope_body_uses_element():
     """A consume scope (not a single tasklet) uses the element as a symbol, in subscripts and control flow."""
     N = dace.symbol("N")
@@ -284,4 +292,5 @@ if __name__ == "__main__":
     test_condition_holding_at_start()
     test_consume_in_map()
     test_lowering_leaves_no_consume_scope()
+    test_lowering_on_the_cpu_needs_no_environment()
     test_scope_body_uses_element()
