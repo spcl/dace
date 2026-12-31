@@ -1,5 +1,5 @@
-"""Repros for defects found by reading the code, re-expressed as probes so the harness confirms each one
-independently against CPython. The docstring of each probe names the code location believed responsible."""
+"""Edge cases of Python and NumPy semantics: aliasing, containers, evaluation order, callbacks and array operations.
+The docstring of each probe states the expected behavior."""
 
 import typing
 
@@ -74,32 +74,32 @@ def get_n():
 # --------------------------------------------------------------------------- aliasing and rebinding
 
 
-@probe("rv.aliasing", V)
+@probe("edge.aliasing", V)
 def rebinding_alias_to_scalar_zero_fills_argument(A):
-    """semantics F1 (lowering/rules/assign.py:804): `b = A; b = 0` writes 0 into the caller's array."""
+    """`b = A; b = 0` rebinds `b` and does not write 0 into the caller's array."""
     b = A
     b = 0
     return b + A.sum()
 
 
-@probe("rv.aliasing", V)
+@probe("edge.aliasing", V)
 def rebinding_argument_to_scalar(A):
-    """semantics F1: `A = 0` must only rebind the local name."""
+    """`A = 0` only rebinds the local name."""
     A = 0
     return A
 
 
-@probe("rv.aliasing", V)
+@probe("edge.aliasing", V)
 def view_survives_rebinding_of_base(A):
-    """lowering-rules F2 (assign.py:793-798): the old container is reused although a view still refers to it."""
+    """A view keeps its values after the name of its base array is assigned again."""
     b = A[2:5]
     A = A + 1
     return b.sum(), A[2]
 
 
-@probe("rv.aliasing", V)
+@probe("edge.aliasing", V)
 def inlined_call_returns_alias(A):
-    """lowering-rules F1 (returns.py:224-254): a helper that returns its argument returns the same array."""
+    """A helper that returns its argument, or a view of it, returns the same memory."""
     B = ident(A)
     B[0] = 42.0
     C = head(A)
@@ -107,17 +107,17 @@ def inlined_call_returns_alias(A):
     return A[0], A[1]
 
 
-@probe("rv.aliasing", V)
+@probe("edge.aliasing", V)
 def overlap_through_name_alias(A):
-    """lowering-mechanisms F2 (mechanisms/overlap.py): overlap analysis does not follow `cur = A`."""
+    """The right-hand side of `A[1:] = cur[:-1]` is read before the assignment, also if `cur` is another name of `A`."""
     cur = A
     A[1:] = cur[:-1]
     return A.copy()
 
 
-@probe("rv.aliasing", V)
+@probe("edge.aliasing", V)
 def reversed_view_written_in_loop(A):
-    """lowering-core F2 (emitter.py:143-167): `B = A[::-1]` is treated as a copy."""
+    """`B = A[::-1]` is a view: writes to either array are visible through the other."""
     B = A[::-1]
     s = 0.0
     for i in range(3):
@@ -127,26 +127,26 @@ def reversed_view_written_in_loop(A):
     return s, A[9]
 
 
-@probe("rv.aliasing", V)
+@probe("edge.aliasing", V)
 def asarray_is_not_a_copy(A):
-    """toplevel F4 (replacements): numpy.asarray is registered like the copying numpy.array."""
+    """numpy.asarray returns its argument if it is an array, unlike numpy.array, which copies it."""
     B = np.asarray(A)
     B[0] = 77.0
     return A[0]
 
 
-@probe("rv.aliasing", VI)
+@probe("edge.aliasing", VI)
 def index_array_aliases_target(A):
-    """lowering-mechanisms F3: `A[A] = v` reads the indices while overwriting them."""
+    """An assignment whose index array is the target or a view of it reads the indices before it overwrites them."""
     A[A[::-1]] = 7
     B = np.arange(5)
     B[B] = B[::-1]
     return A.copy(), B
 
 
-@probe("rv.aliasing", V)
+@probe("edge.aliasing", V)
 def array_identity_test(A):
-    """semantics F9: `A is B` is compiled as an elementwise comparison."""
+    """`A is B` compares the identity of arrays, not their elements."""
     B = A
     C = A.copy()
     r = 0
@@ -157,9 +157,9 @@ def array_identity_test(A):
     return r
 
 
-@probe("rv.aliasing", lambda: (np.zeros(5), np.array([0, 0, 0, 2]), np.array([1.0, 2.0, 3.0, 4.0])))
+@probe("edge.aliasing", lambda: (np.zeros(5), np.array([0, 0, 0, 2]), np.array([1.0, 2.0, 3.0, 4.0])))
 def scatter_duplicates_last_wins(A, idx, vals):
-    """lowering-mechanisms F7: `A[idx] = B` with repeated indices must keep the last value."""
+    """`A[idx] = B` with repeated indices keeps the last value."""
     for rep in range(50):
         A[idx] = vals
         if A[0] != 3.0:
@@ -170,9 +170,9 @@ def scatter_duplicates_last_wins(A, idx, vals):
 # ------------------------------------------------------------------------- compile-time containers
 
 
-@probe("rv.static", V)
+@probe("edge.static", V)
 def tuple_captures_values_not_names(A):
-    """architecture F1 / semantics F3 (semantics/values.py:24-28): tuple elements are stored as expressions."""
+    """A tuple keeps the values that its elements had when it was created."""
     x = A[1]
     t = (x, A[2])
     x = x + 100.0
@@ -180,9 +180,9 @@ def tuple_captures_values_not_names(A):
     return t[0] + t[1]
 
 
-@probe("rv.static", V)
+@probe("edge.static", V)
 def list_literal_in_loop(A):
-    """architecture F1: `pair = [x, x]` re-reads x at each use."""
+    """`pair = [x, x]` keeps the value of `x` although a loop assigns `x` later."""
     x = 1.0
     pair = [x, x]
     for i in range(3):
@@ -190,9 +190,9 @@ def list_literal_in_loop(A):
     return pair[0] + x
 
 
-@probe("rv.static", V)
+@probe("edge.static", V)
 def list_append_then_use(A):
-    """architecture F1 / lowering-rules F5 (rules/callbacks.py:344-352): the list is re-created at every callback."""
+    """Later uses of a list see the element that was appended to it."""
     xs = [1, 2, 3]
     xs.append(4)
     for i in range(len(xs)):
@@ -200,9 +200,9 @@ def list_append_then_use(A):
     return len(xs)
 
 
-@probe("rv.static", V)
+@probe("edge.static", V)
 def list_alias_append(A):
-    """architecture F1: aliases of a list are separate copies."""
+    """Two names of one list refer to the same object."""
     xs = []
     ys = xs
     ys.append(A[1])
@@ -210,27 +210,27 @@ def list_alias_append(A):
     return len(xs)
 
 
-@probe("rv.static", V)
+@probe("edge.static", V)
 def list_accumulator(A):
-    """architecture F1: appends inside a loop are lost."""
+    """A list keeps the elements that a loop appends."""
     acc = [0.0]
     for i in range(4):
         acc.append(acc[-1] + A[i])
     return acc[-1]
 
 
-@probe("rv.static", V)
+@probe("edge.static", V)
 def list_item_assignment(A):
-    """architecture F3a (rules/callbacks.py:346): the callback rule itself raises instead of falling back."""
+    """A loop assigns the items of a list."""
     out = [None] * 3
     for i in range(3):
         out[i] = A[i] * 2
     return out[2]
 
 
-@probe("rv.static", lambda: ({1: 10, 0: 20}, np.array([5.0, 6.0, 7.0])))
+@probe("edge.static", lambda: ({1: 10, 0: 20}, np.array([5.0, 6.0, 7.0])))
 def unpacking_iterates(d, A3):
-    """canonical F5: `a, b = value` becomes value[0], value[1]; dicts unpack their keys, length must match."""
+    """`a, b = value` iterates over the value: dicts unpack their keys, and the length must match."""
     a, b = d
     try:
         p, q = A3  # ValueError: too many values to unpack
@@ -243,37 +243,37 @@ def unpacking_iterates(d, A3):
 # ------------------------------------------------------------------------- evaluation order / folding
 
 
-@probe("rv.order", V, reset=_reset, state=lambda: STATE["n"])
+@probe("edge.order", V, reset=_reset, state=lambda: STATE["n"])
 def lambda_argument_evaluated_once(A):
-    """canonical F1 (canonical/passes.py InlineLambdas): arguments are substituted textually."""
+    """The argument of a lambda is evaluated once, also if the lambda uses it twice."""
     sq = lambda v: v * v
     return sq(tick())
 
 
-@probe("rv.order", V, reset=_reset)
+@probe("edge.order", V, reset=_reset)
 def read_before_call_order(A):
-    """canonical F2: ANF hoists the call ahead of the earlier element read."""
+    """An element that is read before a call in the same expression has the value from before the call."""
     A[0] = 1.0
     return A[0] + bump(A)
 
 
-@probe("rv.order", V, reset=_reset, state=lambda: STATE["n"])
+@probe("edge.order", V, reset=_reset, state=lambda: STATE["n"])
 def augassign_index_evaluated_once(A):
-    """canonical F3: `A[nxt()] += 1` evaluates the index expression twice."""
+    """`A[nxt()] += 1` evaluates the index expression once."""
     A[nxt()] += 1.0
     return A[1], A[2]
 
 
-@probe("rv.order", VI)
+@probe("edge.order", VI)
 def chained_assignment_value(A):
-    """canonical F3: `A[0] = x = 2.7` on an int array must leave x == 2.7."""
+    """`A[0] = x = 2.7` on an int array must leave x == 2.7."""
     A[0] = x = 2.7
     return x, A[0]
 
 
-@probe("rv.order", V)
+@probe("edge.order", V)
 def for_else_break_in_handler(A):
-    """canonical F4 (canonical/exits.py): a break inside an except handler does not suppress the else clause."""
+    """A break inside an except handler suppresses the else clause of the loop."""
     r = 0
     for i in range(5):
         try:
@@ -287,9 +287,9 @@ def for_else_break_in_handler(A):
     return r
 
 
-@probe("rv.order", V)
+@probe("edge.order", V)
 def scalar_assigned_inside_try(A):
-    """semantics F2 (semantics/context.py:173-227): assignments inside opaque statements are invisible to folding."""
+    """A scalar that a `try` statement assigns has its new value after the statement."""
     k = 0
     try:
         k = k + 3
@@ -298,9 +298,9 @@ def scalar_assigned_inside_try(A):
     return A[k]
 
 
-@probe("rv.order", lambda: (np.arange(4.0), np.arange(4.0), 0))
+@probe("edge.order", lambda: (np.arange(4.0), np.arange(4.0), 0))
 def none_test_joined_over_branches(A, B, c):
-    """semantics F5 (context.py:50 same_meaning): the merge after `if` keeps the first branch's symbol."""
+    """After an `if` whose branches assign different `None` tests, the name has the result of the branch that ran."""
     if c > 0:
         present = A is not None
     else:
@@ -311,9 +311,9 @@ def none_test_joined_over_branches(A, B, c):
     return r
 
 
-@probe("rv.order", lambda: (np.array([2, 5]), 0))
+@probe("edge.order", lambda: (np.array([2, 5]), 0))
 def promoted_scalar_after_branches(idx, c):
-    """lowering-core F1 (lowering/registry.py:161-169): stale promoted_scalars rebinds n after the if/else."""
+    """After an `if` whose branches assign `n` and use it as a size, `n` has the value of the branch that ran."""
     if c > 0:
         n = idx[0]
         T1 = np.ones((n,))
@@ -323,17 +323,17 @@ def promoted_scalar_after_branches(idx, c):
     return n + 0
 
 
-@probe("rv.order", lambda: (3,))
+@probe("edge.order", lambda: (3,))
 def annotation_is_not_a_cast(a):
-    """semantics F8: type hints on locals act as casts."""
+    """The type hint of a local variable does not convert the values that are assigned to it later."""
     x: int = 0
     x = a * 0.5
     return x
 
 
-@probe("rv.order", lambda: (True,))
+@probe("edge.order", lambda: (True,))
 def conditional_import_alias(c):
-    """toplevel F3 (preprocessing.py ImportResolver): two imports under one alias both resolve to the first."""
+    """Two imports under one alias in different branches: `fn` is the function that the branch that ran has imported."""
     if c:
         from math import cos as fn
     else:
@@ -341,17 +341,17 @@ def conditional_import_alias(c):
     return fn(0.0)
 
 
-@probe("rv.order", lambda: (None, np.arange(4.0)))
+@probe("edge.order", lambda: (None, np.arange(4.0)))
 def optional_rebound_under_none_test(x, A):
-    """probe suite: after `if x is None: x = ...` the name is still treated as None."""
+    """After `if x is None: x = ...`, the name refers to the new value."""
     if x is None:
         x = A[1] * 2
     return x + 1
 
 
-@probe("rv.order", lambda: (3, np.arange(6.0)))
+@probe("edge.order", lambda: (3, np.arange(6.0)))
 def return_none_or_array(n, A):
-    """architecture F2 (rules/returns.py:32-34): `return None` on one path returns uninitialized memory."""
+    """A program returns None on one path and an array on the other."""
     if n > 2:
         return None
     return A + 1
@@ -360,10 +360,9 @@ def return_none_or_array(n, A):
 # ----------------------------------------------------------------------------------------- callbacks
 
 
-@probe("rv.callbacks", V, reset=_reset)
+@probe("edge.callbacks", V, reset=_reset)
 def callback_exception_stops_loop(A):
-    """non-frontend F1 / lowering-rules F3 (dtypes.py:1327-1337): after a callback raises, later callbacks
-    return 0 and native code keeps running; a loop controlled by the callback never ends."""
+    """An exception in a callback ends the loop that calls it, also if the loop condition depends on the callback."""
     i = 0
     while i < 5:
         i = check(i)
@@ -371,19 +370,18 @@ def callback_exception_stops_loop(A):
     return i
 
 
-@probe("rv.callbacks", V, reset=_reset)
+@probe("edge.callbacks", V, reset=_reset)
 def callback_exception_stops_later_writes(A):
-    """non-frontend F6: statements after the failing callback still execute before the exception surfaces."""
+    """Statements before a callback that raises an exception have run, and statements after it do not run."""
     A[0] = 1.0
     check(7)
     A[1] = 99.0
     return 0
 
 
-@probe("rv.callbacks", lambda: (4,), reset=_reset)
+@probe("edge.callbacks", lambda: (4,), reset=_reset)
 def callback_result_keeps_its_type(n):
-    """lowering-rules F4 (rules/callbacks.py:83-87): a callback result assigned to a bound name is forced
-    into the old type."""
+    """A callback result that is assigned to a bound name keeps its own type."""
     x = n
     x = get_float()
     B = np.zeros(3, dtype=np.int64)
@@ -391,10 +389,9 @@ def callback_result_keeps_its_type(n):
     return x, B
 
 
-@probe("rv.callbacks", lambda: (100000,), reset=_reset)
+@probe("edge.callbacks", lambda: (100000,), reset=_reset)
 def callback_keeps_program_array(n):
-    """non-frontend F2 / lowering-rules F8 (dtypes.py:1241-1251): an array allocated by the program and kept
-    by a callback points to freed memory once the program returns."""
+    """An array that the program allocates and a callback keeps is still valid after the program returns."""
     B = np.ones(n)
     keep(B)
     return 0
@@ -410,20 +407,18 @@ from harness import REGISTRY  # noqa: E402
 REGISTRY["callback_keeps_program_array"].state = _kept_after
 
 
-@probe("rv.callbacks", lambda: (1000,), reset=_reset)
+@probe("edge.callbacks", lambda: (1000,), reset=_reset)
 def write_seen_by_later_callback(n):
-    """non-frontend F3 (config frontend.conservative_callbacks=false): a write that only a later callback
-    observes is eliminated as dead."""
+    """A write that only a later callback observes is not eliminated."""
     B = np.ones(n)
     keep(B)
     B[0] = 100.0
     return kept_total()
 
 
-@probe("rv.callbacks", V, reset=_reset)
+@probe("edge.callbacks", V, reset=_reset)
 def fallback_of_branch_containing_return(A):
-    """lowering-rules F6 (lowering/fallback.py:39-56): an `if` that falls back at lowering time and contains
-    `return` becomes an invalid callback."""
+    """An `if` contains a `return`, and its branches assign arrays of different shapes."""
     c = 1
     if c > 0:
         x = np.zeros(3)
@@ -435,10 +430,9 @@ def fallback_of_branch_containing_return(A):
     return s
 
 
-@probe("rv.callbacks", V, reset=_reset)
+@probe("edge.callbacks", V, reset=_reset)
 def loop_bound_from_callback_nested(A):
-    """lowering-rules F7 (rules/control_flow.py:198-200): lower_for mutates the canonical AST, so a retried
-    loop has a dangling bound."""
+    """The bound of an inner loop is an object from a callback, and the outer loop changes the type of a scalar."""
     n = get_n()
     x = 0
     for i in range(2):
@@ -464,10 +458,9 @@ def set_scale(v):
         pass
 
 
-@probe("rv.callbacks", lambda: (np.ones(4), 5.0), reset=_reset)
+@probe("edge.callbacks", lambda: (np.ones(4), 5.0), reset=_reset)
 def attribute_set_by_callee(A, v):
-    """toplevel F1 (call_analysis.py): an attribute assigned in a callee through typing.cast is missed, so
-    the folded old value is used."""
+    """A callee assigns an attribute through typing.cast: the program uses the new value after the call."""
     set_scale(v)
     A *= MODEL.scale
     return A.copy()
@@ -478,9 +471,9 @@ def _grow_pending(i):
         PENDING.append(1)
 
 
-@probe("rv.callbacks", V, calls=2, before=_grow_pending, reset=_reset)
+@probe("edge.callbacks", V, calls=2, before=_grow_pending, reset=_reset)
 def folded_global_list_between_calls(A):
-    """toplevel F6 (parser.py cache key): a module-level list mutated between calls keeps its folded length."""
+    """A module-level list grows between calls: each call uses its current length."""
     if len(PENDING) > 0:
         return 1
     return 0
@@ -489,39 +482,39 @@ def folded_global_list_between_calls(A):
 # ----------------------------------------------------------------------------------- NumPy semantics
 
 
-@probe("rv.numpy", V)
+@probe("edge.numpy", V)
 def positional_ufunc_output(A):
-    """lowering-core F3 (lowering/call_dispatch.py:240,268-280): a positional `out` argument is never written."""
+    """A ufunc writes its result to a positional `out` argument."""
     D = np.zeros(10)
     C = np.add(A, A, D)
     return D.sum(), C.sum()
 
 
-@probe("rv.numpy", lambda: (np.arange(5.0), 2, 10))
+@probe("edge.numpy", lambda: (np.arange(5.0), 2, 10))
 def runtime_slice_bounds_clamp(A, n, m):
-    """lowering-core F4 (lowering/access.py:172-201): run-time slice bounds past the end are not clamped."""
+    """NumPy clamps run-time slice bounds past the end of the array. DaCe raises an IndexError."""
     B = A[n:m]
     return B.shape[0], B.sum()
 
 
-@probe("rv.numpy", lambda: (np.arange(6.0), np.array([10.0])))
+@probe("edge.numpy", lambda: (np.arange(6.0), np.array([10.0])))
 def symbolic_broadcast_size_one(A: dace.float64[N], B: dace.float64[M]):
-    """lowering-mechanisms F4 / semantics F6: differently named symbolic sizes are assumed equal."""
+    """Arrays whose sizes are different symbols are broadcast if one of the sizes is 1 at run time."""
     return A + B
 
 
-@probe("rv.numpy", lambda: (np.arange(6.0).reshape(6, 1).copy(),))
+@probe("edge.numpy", lambda: (np.arange(6.0).reshape(6, 1).copy(),))
 def boolean_mask_keeps_rank(A):
-    """lowering-mechanisms F5: a boolean mask over the first axis of a (6, 1) array must keep rank 2."""
+    """A boolean mask over the first axis of a (6, 1) array must keep rank 2."""
     m = A[:, 0] > 2.0
     B = np.zeros((6, 1))
     B[m] = A[m] * 2
     return A[m].shape, B
 
 
-@probe("rv.numpy", lambda: (np.arange(12.0).reshape(3, 4).copy(),))
+@probe("edge.numpy", lambda: (np.arange(12.0).reshape(3, 4).copy(),))
 def nested_loops_depth_five(A):
-    """lowering-mechanisms F10: correctness check for a deep loop nest (its lowering cost is measured separately)."""
+    """The result of a deep loop nest (loop_depth_test.py bounds the parse time of such nests)."""
     s = 0.0
     for a in range(2):
         for b in range(2):

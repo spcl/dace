@@ -1,4 +1,4 @@
-"""Time bound on parsing nested loops (lowering-mechanisms F10: the cost is exponential in the depth of the nest)."""
+"""Time bound on parsing nested loops (the time must not grow exponentially with the depth of the nest)."""
 
 import os
 import sys

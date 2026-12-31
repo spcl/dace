@@ -1,38 +1,37 @@
-# Probes that are known to fail: name, status, owner.
+# Probes that are known to fail: name, status.
 #
-# The owner names the work that fixes the probe; delete the line when it is merged. "none" marks documented differences
-# (see doc/frontend/differences.rst).
+# They are documented differences (see doc/frontend/differences.rst).
 # probe_test.py runs these probes as strict expected failures: delete the line of a probe that passes.
 # The status "flaky" marks a data race or a read of undefined memory whose result differs between runs; that probe may pass or fail.
 
 # probes_python
-index_error_out_of_bounds                            wrong        none
-int_big_arithmetic                                   wrong        none
-int_factorial_overflow                               wrong        none
+index_error_out_of_bounds                            wrong
+int_big_arithmetic                                   wrong
+int_factorial_overflow                               wrong
 
 # probes_numpy
 
-out_of_bounds_slice_clamps                           rejected     none  # documented difference: slices that are always outside of the array are errors
+out_of_bounds_slice_clamps                           rejected     # documented difference: slices that are always outside of the array are errors
 
 # probes_callbacks
 
-# probes_reviewers
-runtime_slice_bounds_clamp                           rejected     none  # documented difference: slices that are not in the array raise an IndexError instead of ending with it
+# probes_edge_cases
+runtime_slice_bounds_clamp                           rejected     # documented difference: slices that are not in the array raise an IndexError instead of ending with it
 
-# probes_findings
-non_frontend_f6_exception_in_map                     flaky        none  # documented difference: other threads complete their iterations; found since the harness compares arguments after exceptions
-lowering_core_f4_slice_clamp                         rejected     none  # documented difference: slices that are not in the array raise an IndexError instead of ending with it
-semantics_f8_callback_return_hint                    rejected     none  # documented difference: a callback's return hint is checked
+# probes_regressions
+callback_exception_in_map                            flaky        # documented difference: other threads complete their iterations
+slice_bounds_clamp_in_reduction                      rejected     # documented difference: slices that are not in the array raise an IndexError instead of ending with it
+callback_return_hint_mismatch                        rejected     # documented difference: a callback's return hint is checked
 
 # probes_split_python
 
 # probes_split_numpy
 
-out_of_bounds_slice_clamps__0                        rejected     none  # documented difference: slices that are always outside of the array are errors
-out_of_bounds_slice_clamps__1                        rejected     none  # documented difference: slices that are always outside of the array are errors
-out_of_bounds_slice_clamps__2                        rejected     none  # documented difference: slices that are always outside of the array are errors
+out_of_bounds_slice_clamps__0                        rejected     # documented difference: slices that are always outside of the array are errors
+out_of_bounds_slice_clamps__1                        rejected     # documented difference: slices that are always outside of the array are errors
+out_of_bounds_slice_clamps__2                        rejected     # documented difference: slices that are always outside of the array are errors
 
 # probes_split_callbacks
 
-# probes_integration
-blocks_with_incomplete_last_block                    rejected     none  # documented difference: slices that are not in the array raise an IndexError instead of ending with it
+# probes_combined
+blocks_with_incomplete_last_block                    rejected     # documented difference: slices that are not in the array raise an IndexError instead of ending with it

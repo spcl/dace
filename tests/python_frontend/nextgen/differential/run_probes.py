@@ -5,13 +5,14 @@
     python run_probes.py probes_python --classic                          # classic frontend, for comparison
     python run_probes.py probes_python --fallback                         # as users run it (see below)
     python run_probes.py probes_python -j 2 -o results.jsonl
-    python run_probes.py probes_numpy -k view --compare baseline.jsonl    # report changes against a baseline
+    python run_probes.py probes_numpy -k view --compare earlier.jsonl     # report changes since an earlier run
 
 Probes run with ``frontend.strict_fallback``: a program that cannot be compiled is ``rejected``. With ``--fallback``, the
 Python interpreter runs such a program instead, which is the default behavior of DaCe.
 
-With ``--compare``, every probe that ran and whose status or number of callbacks differs from the baseline is printed.
-The exit code is 1 if a probe that is ``ok`` in the baseline is not ``ok`` anymore.
+``--compare`` takes a result file that an earlier run has written with ``-o``. Every probe that ran and whose status or
+number of callbacks differs from that file is printed. The exit code is 1 if a probe that is ``ok`` in the file is not
+``ok`` anymore.
 """
 
 import argparse

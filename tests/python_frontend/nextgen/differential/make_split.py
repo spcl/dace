@@ -1,10 +1,10 @@
 """Generate probes_split_<module>.py: for every probe that did not pass and that returns a tuple, emit one probe
 per tuple element, so that one unsupported expression does not hide the status of the others.
 
-    python make_split.py baseline.jsonl
+    python make_split.py results.jsonl      # a result file that run_probes.py has written with -o
 
-The modules are written next to this file. Only the modules in MODULES are split: the other probes are repros of one
-defect each.
+The modules are written next to this file. Only the modules in MODULES are split: the other probes test one
+behavior each.
 """
 
 import ast

@@ -2,12 +2,12 @@
 or hang in generated code fails one test instead of the session.
 
     pytest probe_test.py                            # everything (about 11 minutes with two jobs of run_probes.py, longer here)
-    pytest probe_test.py -k "rv_"                   # only the probes derived from code reading
+    pytest probe_test.py -k "np_indexing"           # only the probes of one category
     PROBE_FRONTEND=classic pytest probe_test.py     # same probes through the classic frontend
 
-``expected_failures.txt`` lists the probes that are known to fail, with their status and owner. They are strict expected
-failures: a probe that starts to pass fails the run until its line is deleted. Only the status ``flaky`` (a data race)
-allows both outcomes.
+``expected_failures.txt`` lists the probes that are known to fail, with their status. They are strict expected failures:
+a probe that starts to pass fails the run until its line is deleted. Only the status ``flaky`` (a data race) allows
+both outcomes.
 """
 
 import os
@@ -24,27 +24,27 @@ MODULES = [
     "probes_python",
     "probes_numpy",
     "probes_callbacks",
-    "probes_reviewers",
-    "probes_findings",
+    "probes_edge_cases",
+    "probes_regressions",
     "probes_split_python",
     "probes_split_numpy",
     "probes_split_callbacks",
-    "probes_integration",
+    "probes_combined",
 ]
 CLASSIC = os.environ.get("PROBE_FRONTEND", "nextgen") == "classic"
 TIMEOUT = 150
 
 
 def read_expected_failures():
-    """Returns {probe name: (status, owner)} from ``expected_failures.txt``."""
+    """Returns {probe name: status} from ``expected_failures.txt``."""
     result = {}
     with open(os.path.join(HERE, "expected_failures.txt")) as f:
         for line in f:
             line = line.split("#")[0].strip()
             if line:
-                name, status, owner = line.split()
+                name, status = line.split()
                 assert name not in result, 'duplicate line for probe "%s"' % name
-                result[name] = (status, owner)
+                result[name] = status
     return result
 
 
@@ -56,8 +56,8 @@ def _cases():
     for module, name in PROBES:
         marks = []
         if name in EXPECTED_FAILURES and not CLASSIC:
-            status, owner = EXPECTED_FAILURES[name]
-            marks.append(pytest.mark.xfail(strict=status != "flaky", reason="%s, owner: %s" % (status, owner)))
+            status = EXPECTED_FAILURES[name]
+            marks.append(pytest.mark.xfail(strict=status != "flaky", reason=status))
         category = harness.REGISTRY[name].category.replace(".", "_")
         yield pytest.param(module, name, marks=marks, id="%s.%s" % (category, name))
 
