@@ -93,7 +93,7 @@ def transactional(function: Function) -> Function:
     return wrapper
 
 
-def would_apply(function: Callable[..., Any], *args: Any, **kwargs: Any) -> bool | Refusal:
+def can_be_applied(function: Callable[..., Any], *args: Any, **kwargs: Any) -> bool | Refusal:
     """
     Tells whether a safe change applies, without keeping the change: the change is made and then undone.
 

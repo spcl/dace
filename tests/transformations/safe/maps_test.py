@@ -11,7 +11,7 @@ import dace
 from dace import SDFG, Memlet, SDFGState, serialize, subsets
 from dace.sdfg import nodes
 from dace.transformation.refusal import Refusal
-from dace.transformation.safe.composition import checking_intermediate_validity, transactional, would_apply
+from dace.transformation.safe.composition import can_be_applied, checking_intermediate_validity, transactional
 from dace.transformation.safe.maps import (
     expand_map_dimensions,
     interchange_maps,
@@ -481,7 +481,7 @@ def test_merge_refuses_dependent_range():
     refusal = interchange_maps(state, outer_entry, inner_entry)
     assert refusal.reason == "The two maps cannot be merged into one"
     assert refusal.cause.reason == "The range of the inner map depends on a parameter of the outer map"
-    assert would_apply(interchange_maps, state, outer_entry, inner_entry) == refusal
+    assert can_be_applied(interchange_maps, state, outer_entry, inner_entry) == refusal
     assert serialize.dumps(sdfg.to_json()) == before
 
 
@@ -544,17 +544,17 @@ def test_invalid_intermediate_is_recorded():
 
     sdfg, state, _ = make_program("invalid_intermediate")
     with checking_intermediate_validity() as failures:
-        assert would_apply(disconnect_tasklet, state) is True
+        assert can_be_applied(disconnect_tasklet, state) is True
     assert [name for name, _ in failures] == ["disconnect_tasklet"]
     sdfg.validate()
 
 
-def test_would_apply_changes_nothing():
-    sdfg, state, map_entry = make_program("would_apply")
+def test_can_be_applied_changes_nothing():
+    sdfg, state, map_entry = make_program("can_be_applied")
     before = serialize.dumps(sdfg.to_json())
-    assert would_apply(split_map, state, map_entry, 1) is True
-    assert would_apply(permute_map_dimensions, state, map_entry, ["j", "k", "i"]) is True
-    assert not would_apply(split_map, state, map_entry, 3)
+    assert can_be_applied(split_map, state, map_entry, 1) is True
+    assert can_be_applied(permute_map_dimensions, state, map_entry, ["j", "k", "i"]) is True
+    assert not can_be_applied(split_map, state, map_entry, 3)
     assert serialize.dumps(sdfg.to_json()) == before
     assert map_entries(state) == [map_entry]
 
@@ -591,4 +591,4 @@ if __name__ == "__main__":
     test_refusal_after_changes_undoes_them()
     test_intermediate_validity_of_interchange()
     test_invalid_intermediate_is_recorded()
-    test_would_apply_changes_nothing()
+    test_can_be_applied_changes_nothing()
