@@ -2674,6 +2674,20 @@ def get_constant_data(
         raise Exception(f"Unsupported scope type for get_constant_data: {type(scope)}")
 
 
+def assigns_symbol(sdfg: SDFG, name: str) -> bool:
+    """
+    Whether an SDFG gives a symbol its own value (on an interstate edge or as a loop variable), rather than only reading
+    the value from its caller. Nested SDFGs are not considered, since symbols do not flow out of them.
+
+    :param sdfg: The SDFG to check.
+    :param name: The symbol name.
+    :return: True if the SDFG assigns the symbol.
+    """
+    if any(isinstance(cfr, LoopRegion) and cfr.loop_variable == name for cfr in sdfg.all_control_flow_regions()):
+        return True
+    return any(name in edge.data.assignments for edge in sdfg.all_interstate_edges())
+
+
 def get_used_symbols(
     scope: SDFG | ControlFlowRegion | SDFGState | nd.MapEntry | nd.NestedSDFG,
     parent_state: SDFGState | None = None,

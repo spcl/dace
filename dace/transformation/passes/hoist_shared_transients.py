@@ -2,15 +2,14 @@
 """Hoists the transients of nested SDFGs whose storage outlives a single call (Persistent, External and Global)."""
 
 import copy
-import re
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 
-import sympy as sp
-
-from dace import SDFG, Memlet, SDFGState, data, dtypes, properties, symbolic
-from dace.sdfg import nodes
+from dace import SDFG, Memlet, data, dtypes, properties, symbolic
 from dace.sdfg.replace import replace_properties_dict
+from dace.sdfg.scope import scope_path
+from dace.sdfg.utils import assigns_symbol
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
 
@@ -26,197 +25,86 @@ _LOCAL_STORAGES = (
 )
 
 
-def is_shared_transient(desc: data.Data) -> bool:
+def _is_fixed_symbol(sdfg: SDFG, name: str) -> bool:
     """
-    Returns True if the given descriptor is a transient whose storage outlives one call of its SDFG.
+    Whether a symbol has the same value throughout a call of an SDFG, from its beginning. Only such symbols may be used
+    in the size of a container that is allocated outside of the SDFG.
 
-    :param desc: The data descriptor.
-    :return: True for a transient with Persistent, External or Global lifetime.
+    This excludes symbols in ``sdfg.symbols`` that the SDFG assigns itself, even if they also have an initial value from
+    the caller: with ``M = 2 * M`` on an interstate edge, a container of size ``M`` would be allocated with the wrong size.
+
+    :param sdfg: The SDFG in which the symbol is used.
+    :param name: The symbol name.
+    :return: True for constants, and for symbols of the SDFG that are never assigned.
     """
-    return desc.transient and desc.lifetime.outlives_sdfg
+    return name in sdfg.constants_prop or (name in sdfg.symbols and not assigns_symbol(sdfg, name))
 
 
-def has_nested_shared_transients(sdfg: SDFG) -> bool:
+def _substitute(desc: data.Data, values: Mapping[str, symbolic.SymbolicType]) -> None:
     """
-    Quickly checks whether any SDFG nested (at any depth) in the given SDFG owns a shared transient.
-
-    :param sdfg: The SDFG to scan.
-    :return: True if some nested SDFG owns a Persistent, External or Global transient.
-    """
-    return any(
-        is_shared_transient(desc)
-        for nsdfg in sdfg.all_sdfgs_recursive()
-        if nsdfg is not sdfg
-        for desc in nsdfg.arrays.values()
-    )
-
-
-def _uses_outside_dataflow(sdfg: SDFG, name: str) -> bool:
-    """
-    Conservatively checks whether a container is named outside of dataflow (on interstate edges, in control-flow
-    region code such as loop conditions, or in nested SDFG symbol mappings) of a single SDFG level.
-
-    :param sdfg: The SDFG to check (nested SDFGs are not entered).
-    :param name: The container name.
-    :return: True if the name appears as a token in any of these places.
-    """
-    pattern = re.compile(rf"\b{re.escape(name)}\b")
-    for edge in sdfg.all_interstate_edges():
-        if name in edge.data.read_symbols():
-            return True
-    for region in sdfg.all_control_flow_regions():
-        for block in region.get_meta_codeblocks():
-            if pattern.search(block.as_string):
-                return True
-    for state in sdfg.states():
-        for node in state.nodes():
-            if isinstance(node, nodes.NestedSDFG) and any(pattern.search(str(v)) for v in node.symbol_mapping.values()):
-                return True
-    return False
-
-
-def _access_kind(sdfg: SDFG, name: str) -> tuple[bool, bool]:
-    """
-    Determines how a single SDFG level uses a container.
-
-    :param sdfg: The SDFG that owns the container (nested SDFGs are reached through its access nodes).
-    :param name: The container name.
-    :return: A ``(read, written)`` pair. An unused container counts as read, so that it gets an input connector.
-    """
-    read = written = False
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            if node.data != name:
-                continue
-            read |= state.out_degree(node) > 0
-            written |= state.in_degree(node) > 0
-    if not read and _uses_outside_dataflow(sdfg, name):
-        read = True
-    if not written:
-        read = True
-    return read, written
-
-
-def _global_symbols(sdfg: SDFG) -> set[str]:
-    """
-    Returns the symbols that are defined at the very beginning of a nested SDFG and do not change during it, i.e.,
-    the symbols a container allocated once for this SDFG level may use in its shape.
-
-    :param sdfg: The nested SDFG.
-    :return: The set of symbol names.
-    """
-    return set(sdfg.parent_nsdfg_node.symbol_mapping.keys()) | set(sdfg.constants_prop.keys())
-
-
-def _substitute_in_place(desc: data.Data, mapping: dict[str, symbolic.SymbolicType]) -> None:
-    """
-    Substitutes symbols in the shape, strides, offsets and total size of a descriptor.
+    Substitutes symbols in the size and layout of a descriptor.
 
     :param desc: The descriptor (modified in place).
-    :param mapping: Maps symbol names to their replacement expressions.
+    :param values: Maps symbol names to their values.
     """
-    if not mapping:
-        return
-    symrepl = {
-        symbolic.symbol(k): (v if isinstance(v, sp.Basic) else symbolic.pystr_to_symbolic(str(v)))
-        for k, v in mapping.items()
-    }
-    replace_properties_dict(desc, {}, symrepl)
+    names = {str(s) for s in desc.free_symbols}
+    used = {name: value for name, value in values.items() if name in names}
+    symbolic.safe_replace(used, lambda replacements: replace_properties_dict(desc, replacements))
 
 
-def _substitute(desc: data.Data, mapping: dict[str, symbolic.SymbolicType]) -> data.Data:
+def _descriptors_up_to(top: SDFG, sdfg: SDFG, name: str) -> list[data.Data] | None:
     """
-    Returns a copy of a descriptor with symbols substituted in its shape, strides, offsets and total size.
+    Computes the descriptor of a container at each SDFG level from its owner to the top-level SDFG, in the symbols of
+    that level. The SDFGs are not modified.
 
-    :param desc: The descriptor.
-    :param mapping: Maps symbol names to their replacement expressions.
-    :return: The substituted copy.
-    """
-    result = copy.deepcopy(desc)
-    _substitute_in_place(result, mapping)
-    return result
-
-
-def _used_constants(sdfg: SDFG, desc: data.Data) -> dict[str, object]:
-    """
-    Returns the constants of an SDFG level that a descriptor uses as symbols.
-
-    :param sdfg: The SDFG level.
-    :param desc: The descriptor.
-    :return: Maps each such constant's name to its value.
-    """
-    fsyms = {str(s) for s in desc.free_symbols}
-    return {k: v for k, v in sdfg.constants.items() if k in fsyms}
-
-
-def _hoisting_chain(sdfg: SDFG, top: SDFG, top_symbols: set[str], name: str) -> list[data.Data] | None:
-    """
-    Computes the descriptor of a container as seen from each SDFG level between its owner and the top-level SDFG.
-
-    :param sdfg: The nested SDFG that owns the container.
     :param top: The top-level SDFG.
-    :param top_symbols: The symbols defined for the whole run of ``top`` (its free symbols and constants).
+    :param sdfg: The nested SDFG that owns the container.
     :param name: The container name.
-    :return: The descriptors at the levels ``sdfg.parent_sdfg``, its parent, ..., ``top`` (in that order), or None
-             if a symbol of the descriptor is not defined for the whole run of one of the levels (e.g., a map
-             parameter or an interstate-edge assignment), in which case the container cannot be hoisted.
+    :return: One new descriptor for each of ``sdfg``, its parent, ..., ``top`` (in that order), or None if the size
+             depends on a symbol that is not fixed at one of the levels (see :func:`_is_fixed_symbol`), or that is
+             defined by a scope around a nested SDFG node (e.g., a map parameter).
     """
-    desc = sdfg.arrays[name]
-    result = []
-    cur = sdfg
-    while cur is not top:
-        fsyms = {str(s) for s in desc.free_symbols}
-        if not fsyms <= _global_symbols(cur):
-            return None
-        desc = _substitute(desc, _used_constants(cur, desc))
-        nsdfg_node = cur.parent_nsdfg_node
-        mapping = {k: v for k, v in nsdfg_node.symbol_mapping.items() if k in {str(s) for s in desc.free_symbols}}
-        desc = _substitute(desc, mapping)
-        cur = cur.parent_sdfg
+    desc = copy.deepcopy(sdfg.arrays[name])
+    result = [desc]
+    while all(_is_fixed_symbol(sdfg, str(s)) for s in desc.free_symbols):
+        if sdfg is top:
+            return result
+        # The descriptor of a connector may only use symbols of the symbol mapping, so constants become values
+        _substitute(desc, sdfg.constants)
+        desc = copy.deepcopy(desc)
+        node, state, sdfg = sdfg.parent_nsdfg_node, sdfg.parent, sdfg.parent_sdfg
+        _substitute(desc, node.symbol_mapping)
         result.append(desc)
-    fsyms = {str(s) for s in desc.free_symbols}
-    if not fsyms <= top_symbols:
-        return None
-    return result
+
+        used_symbols = {str(s) for s in desc.free_symbols}
+        scopes = state.scope_dict()
+        if any(used_symbols & entry.new_symbols(sdfg, state, {}).keys() for entry in scope_path(scopes, scopes[node])):
+            return None
+    return None
 
 
-def _connect(state: SDFGState, nsdfg_node: nodes.NestedSDFG, conn: str, outer: str, read: bool, written: bool) -> None:
+def _connect_to_parent(sdfg: SDFG, name: str, outer_name: str, read: bool, written: bool) -> None:
     """
-    Connects a nested SDFG node to the full range of an outer container, routing through all enclosing scopes.
+    Passes a whole container of the parent SDFG to a nested SDFG, through all scopes around the nested SDFG node.
 
-    :param state: The state containing the nested SDFG node.
-    :param nsdfg_node: The nested SDFG node.
-    :param conn: The connector name (the container's name in the nested SDFG).
-    :param outer: The container name in the SDFG that contains ``state``.
+    :param sdfg: The nested SDFG.
+    :param name: The container name in the nested SDFG.
+    :param outer_name: The container name in the parent SDFG.
     :param read: Whether to add an input connector.
     :param written: Whether to add an output connector.
     """
-    outer_desc = state.sdfg.arrays[outer]
-    scope_dict = state.scope_dict()
-    entries = []
-    scope = scope_dict[nsdfg_node]
-    while scope is not None:
-        entries.append(scope)
-        scope = scope_dict[scope]
+    state, node = sdfg.parent, sdfg.parent_nsdfg_node
+    desc = sdfg.parent_sdfg.arrays[outer_name]
+    scopes = state.scope_dict()
+    entries = scope_path(scopes, scopes[node])
     if read:
-        nsdfg_node.add_in_connector(conn)
-        state.add_memlet_path(
-            state.add_read(outer),
-            *reversed(entries),
-            nsdfg_node,
-            memlet=Memlet.from_array(outer, outer_desc),
-            dst_conn=conn,
-        )
+        node.add_in_connector(name)
+        path = [state.add_read(outer_name), *reversed(entries), node]
+        state.add_memlet_path(*path, memlet=Memlet.from_array(outer_name, desc), dst_conn=name)
     if written:
-        exits = [state.exit_node(e) for e in entries]
-        nsdfg_node.add_out_connector(conn, force=True)
-        state.add_memlet_path(
-            nsdfg_node,
-            *exits,
-            state.add_write(outer),
-            memlet=Memlet.from_array(outer, outer_desc),
-            src_conn=conn,
-        )
+        node.add_out_connector(name, force=True)
+        path = [node, *(state.exit_node(entry) for entry in entries), state.add_write(outer_name)]
+        state.add_memlet_path(*path, memlet=Memlet.from_array(outer_name, desc), src_conn=name)
 
 
 @dataclass(unsafe_hash=True)
@@ -238,12 +126,12 @@ class HoistSharedTransients(ppl.Pass):
     container). The node gets an input connector if the nested SDFG reads ``t`` (or does not use it at all) and an
     output connector if it writes ``t``.
 
-    Limitations: a container stays nested (with a warning) if a symbol of its shape is not defined for the whole run
-    of some enclosing SDFG level (e.g., it is a map parameter or assigned on an interstate edge), or if its connector
-    name is already taken on the nested SDFG node. Views and references (always ``Automatic``-lifetime), and containers
-    in thread- or processing-element-local storage (registers, thread-local, GPU shared memory), are never hoisted.
-    Neither are distributed descriptors (e.g., process grids), which do not have contents.
-    The SDFG the pass is applied to is the top level: if it is itself nested, its own shared transients stay.
+    Limitations: a container stays nested (with a warning) if its size depends on a symbol that is not defined, or that
+    changes, during the whole run of some enclosing SDFG level (e.g., it is a map parameter or assigned on an interstate
+    edge), or if its connector name is already taken on the nested SDFG node. Views and references (always
+    ``Automatic``-lifetime), and containers in thread- or processing-element-local storage (registers, thread-local, GPU
+    shared memory), are never hoisted. Neither are distributed descriptors (e.g., process grids), which do not have
+    contents. The SDFG the pass is applied to is the top level: if it is itself nested, its own shared transients stay.
     """
 
     CATEGORY: str = "Canonicalization"
@@ -265,30 +153,23 @@ class HoistSharedTransients(ppl.Pass):
         :return: A dictionary mapping ``(cfg_id of the nested SDFG, container name)`` to the name of the hoisted
                  container in ``sdfg``, or None if nothing was hoisted.
         """
-        candidates = [
-            (nsdfg, name)
-            for nsdfg in sdfg.all_sdfgs_recursive()
-            if nsdfg is not sdfg
-            for name, desc in nsdfg.arrays.items()
-            if is_shared_transient(desc)
+        shared = [
+            (owner, name)
+            for owner, name, desc in sdfg.arrays_recursive()
+            if owner is not sdfg and desc.transient and desc.lifetime.outlives_sdfg
         ]
-        if not candidates:
-            return None
-
-        top_symbols = set(sdfg.free_symbols) | set(sdfg.constants_prop.keys())
         result: dict[tuple[int, str], str] = {}
-        for nsdfg, name in candidates:
-            hoisted = self._hoist(sdfg, top_symbols, nsdfg, name)
+        for owner, name in shared:
+            hoisted = self._hoist(sdfg, owner, name)
             if hoisted is not None:
-                result[(nsdfg.cfg_id, name)] = hoisted
+                result[(owner.cfg_id, name)] = hoisted
         return result or None
 
-    def _hoist(self, top: SDFG, top_symbols: set[str], nsdfg: SDFG, name: str) -> str | None:
+    def _hoist(self, top: SDFG, nsdfg: SDFG, name: str) -> str | None:
         """
         Hoists one shared transient of a nested SDFG to the top-level SDFG.
 
         :param top: The top-level SDFG.
-        :param top_symbols: The symbols defined for the whole run of ``top``.
         :param nsdfg: The nested SDFG that owns the container.
         :param name: The container name.
         :return: The name of the hoisted container in ``top``, or None if the container was left in place.
@@ -296,51 +177,36 @@ class HoistSharedTransients(ppl.Pass):
         desc = nsdfg.arrays[name]
         if isinstance(desc, (data.View, data.Reference, data.DistributedDescriptor)) or desc.storage in _LOCAL_STORAGES:
             return None
-        if not isinstance(desc, (data.Array, data.Scalar)) or isinstance(desc, data.ContainerArray):
-            warnings.warn(
-                f"HoistSharedTransients: {type(desc).__name__} '{name}' in nested SDFG '{nsdfg.name}' is not "
-                "supported and stays nested"
-            )
-            return None
+
+        descriptors = None
         node = nsdfg.parent_nsdfg_node
-        if name in node.in_connectors or name in node.out_connectors:
-            warnings.warn(
-                f"HoistSharedTransients: connector '{name}' already exists on nested SDFG node '{node.label}'; "
-                "the container stays nested"
-            )
-            return None
-        chain = _hoisting_chain(nsdfg, top, top_symbols, name)
-        if chain is None:
-            warnings.warn(
-                f"HoistSharedTransients: the shape of '{name}' in nested SDFG '{nsdfg.name}' uses a symbol that "
-                "is not defined for the whole program; the container stays nested"
-            )
+        if not isinstance(desc, (data.Array, data.Scalar)) or isinstance(desc, data.ContainerArray):
+            reason = f"containers of type {type(desc).__name__} are not supported"
+        elif name in node.in_connectors or name in node.out_connectors:
+            reason = f"nested SDFG node '{node.label}' already has a connector with this name"
+        else:
+            reason = "its size uses a symbol that is not defined for, or changes during, the whole program"
+            descriptors = _descriptors_up_to(top, nsdfg, name)
+        if descriptors is None:
+            warnings.warn(f"HoistSharedTransients: '{name}' stays in nested SDFG '{nsdfg.name}': {reason}")
             return None
 
-        read, written = _access_kind(nsdfg, name)
-        lifetime = desc.lifetime
+        # The container becomes an argument of all SDFGs but the top-level one
+        for level_desc in descriptors:
+            level_desc.transient = False
+            level_desc.lifetime = dtypes.AllocationLifetime.Automatic
+        descriptors[-1].transient = True
+        descriptors[-1].lifetime = desc.lifetime
+
+        # An unused container counts as read, so that it gets a connector
+        read_set, write_set = nsdfg.read_and_write_sets()
+        written = name in write_set
+        read = name in read_set or not written
+
+        nsdfg.arrays[name] = descriptors[0]
         base_name = f"{nsdfg.name}_{name}"
-
-        # The innermost level: the container becomes an argument. A connector's descriptor may use only symbols of the
-        # symbol mapping, so constants are written as their values.
-        _substitute_in_place(desc, _used_constants(nsdfg, desc))
-        desc.transient = False
-        desc.lifetime = dtypes.AllocationLifetime.Automatic
-
-        conn = name
-        cur = nsdfg
-        for outer_desc in chain:
-            node = cur.parent_nsdfg_node
-            state = cur.parent
-            parent = cur.parent_sdfg
-            if parent is top:
-                outer_desc.transient = True
-                outer_desc.lifetime = lifetime
-            else:
-                outer_desc.transient = False
-                outer_desc.lifetime = dtypes.AllocationLifetime.Automatic
-            outer = parent.add_datadesc(base_name, outer_desc, find_new_name=True)
-            _connect(state, node, conn, outer, read, written)
-            conn = outer
-            cur = parent
-        return conn
+        for outer_desc in descriptors[1:]:
+            outer_name = nsdfg.parent_sdfg.add_datadesc(base_name, outer_desc, find_new_name=True)
+            _connect_to_parent(nsdfg, name, outer_name, read, written)
+            nsdfg, name = nsdfg.parent_sdfg, outer_name
+        return name

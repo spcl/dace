@@ -10,9 +10,10 @@ import pytest
 
 import dace
 from dace import SDFG, InterstateEdge, Memlet
+from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes import CanonicalizationPipeline, HoistSharedTransients
-from dace.transformation.passes.hoist_shared_transients import has_nested_shared_transients
 
 
 def _mode_sdfg(name: str, lifetime: dace.AllocationLifetime) -> SDFG:
@@ -53,6 +54,14 @@ def _wrap(name: str, inner: SDFG) -> SDFG:
     return sdfg
 
 
+def _has_nested_shared_transients(sdfg: SDFG) -> bool:
+    """Whether an SDFG nested in the given one owns a transient whose storage outlives a call."""
+    return any(
+        owner is not sdfg and desc.transient and desc.lifetime.outlives_sdfg
+        for owner, _, desc in sdfg.arrays_recursive()
+    )
+
+
 def _nested_sdfgs(sdfg: SDFG) -> list[SDFG]:
     return [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg]
 
@@ -75,7 +84,7 @@ def test_persistent_across_calls():
     result = HoistSharedTransients().apply_pass(sdfg, {})
     assert result is not None and len(result) == 1
     sdfg.validate()
-    assert not has_nested_shared_transients(sdfg)
+    assert not _has_nested_shared_transients(sdfg)
 
     hoisted = next(iter(result.values()))
     assert sdfg.arrays[hoisted].transient
@@ -96,7 +105,7 @@ def test_external():
     result = HoistSharedTransients().apply_pass(sdfg, {})
     assert result is not None
     sdfg.validate()
-    assert not has_nested_shared_transients(sdfg)
+    assert not _has_nested_shared_transients(sdfg)
     hoisted = next(iter(result.values()))
     assert sdfg.arrays[hoisted].transient
     assert sdfg.arrays[hoisted].lifetime == dace.AllocationLifetime.External
@@ -124,7 +133,7 @@ def test_two_levels():
     result = HoistSharedTransients().apply_pass(sdfg, {})
     assert result is not None and len(result) == 1
     sdfg.validate()
-    assert not has_nested_shared_transients(sdfg)
+    assert not _has_nested_shared_transients(sdfg)
 
     hoisted = next(iter(result.values()))
     assert sdfg.arrays[hoisted].transient
@@ -175,7 +184,7 @@ def test_in_map(lifetime):
     result = HoistSharedTransients().apply_pass(sdfg, {})
     assert result is not None
     sdfg.validate()
-    assert not has_nested_shared_transients(sdfg)
+    assert not _has_nested_shared_transients(sdfg)
     hoisted = next(iter(result.values()))
     assert sdfg.arrays[hoisted].transient and sdfg.arrays[hoisted].lifetime == lifetime
 
@@ -268,11 +277,126 @@ def test_symbol_not_available():
     outer.add_nedge(node, mx, Memlet())
     before = json.dumps(sdfg.to_json())
 
-    with pytest.warns(UserWarning, match="not defined for the whole program"):
+    with pytest.warns(UserWarning, match="not defined for, or changes during, the whole program"):
         result = HoistSharedTransients().apply_pass(sdfg, {})
     assert result is None
     assert json.dumps(sdfg.to_json()) == before
     assert inner.arrays["p"].transient
+
+
+def _two_dimensional_sdfg() -> SDFG:
+    """A nested SDFG with a persistent container of size ``M x N``."""
+    inner = SDFG("inner")
+    inner.add_symbol("M", dace.int64)
+    inner.add_symbol("N", dace.int64)
+    inner.add_array("a", [1], dace.float64)
+    inner.add_array("p", ["M", "N"], dace.float64, transient=True, lifetime=dace.AllocationLifetime.Persistent)
+    state = inner.add_state(is_start_block=True)
+    state.add_nedge(state.add_read("a"), state.add_write("p"), Memlet("p[0, 0]"))
+    return inner
+
+
+def test_swapped_symbols():
+    """The symbol mapping is applied simultaneously."""
+    sdfg = SDFG("hoist_swapped_symbols")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [1], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    node = state.add_nested_sdfg(_two_dimensional_sdfg(), {"a"}, set(), symbol_mapping={"M": "N + 1", "N": "M"})
+    state.add_edge(state.add_read("A"), None, node, "a", Memlet("A[0]"))
+
+    result = HoistSharedTransients().apply_pass(sdfg, {})
+    assert result is not None
+    sdfg.validate()
+    M, N = dace.symbol("M"), dace.symbol("N")
+    assert sdfg.arrays[next(iter(result.values()))].shape == (N + 1, M)
+
+
+@pytest.mark.parametrize("in_loop", [False, True])
+def test_reassigned_symbol(in_loop):
+    """
+    If a symbol has an initial value, but changes before the call, the size of the container is not known at the
+    beginning of the program.
+    """
+    sdfg = SDFG("hoist_reassigned_symbol")
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [1], dace.float64)
+    if in_loop:
+        loop = LoopRegion("loop", "M < 8", "M", "M = 1", "M = M + 1")
+        sdfg.add_node(loop, is_start_block=True)
+        state = loop.add_state("call", is_start_block=True)
+    else:
+        state = sdfg.add_state("call")
+        sdfg.add_edge(sdfg.add_state("start", is_start_block=True), state, InterstateEdge(assignments={"M": "2 * M"}))
+    inner = _two_dimensional_sdfg()
+    node = state.add_nested_sdfg(inner, {"a"}, set(), symbol_mapping={"M": "M", "N": "N"})
+    state.add_edge(state.add_read("A"), None, node, "a", Memlet("A[0]"))
+    sdfg.validate()
+
+    with pytest.warns(UserWarning, match="not defined for, or changes during, the whole program"):
+        assert HoistSharedTransients().apply_pass(sdfg, {}) is None
+    assert inner.arrays["p"].transient
+
+
+def test_map_parameter_with_the_name_of_a_symbol():
+    """The size depends on the map parameter, not on the symbol of the same name."""
+    sdfg = SDFG("hoist_shadowed_symbol")
+    sdfg.add_symbol("i", dace.int64)
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [1], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    me, mx = state.add_map("m", {"i": "1:8"})
+    inner = _two_dimensional_sdfg()
+    node = state.add_nested_sdfg(inner, {"a"}, set(), symbol_mapping={"M": "i", "N": "N"})
+    state.add_memlet_path(state.add_read("A"), me, node, dst_conn="a", memlet=Memlet("A[0]"))
+    state.add_nedge(node, mx, Memlet())
+
+    with pytest.warns(UserWarning, match="not defined for, or changes during, the whole program"):
+        assert HoistSharedTransients().apply_pass(sdfg, {}) is None
+    assert inner.arrays["p"].transient
+
+
+@pytest.mark.parametrize("use", ["interstate_edge", "loop_condition", "branch_condition", "other_container"])
+def test_read_in_control_flow(use):
+    """A container that is written in dataflow and only read in control flow is both an input and an output."""
+    inner = SDFG("inner")
+    inner.add_array("a", [1], dace.float64)
+    inner.add_scalar("p", dace.float64, transient=True, lifetime=dace.AllocationLifetime.Persistent)
+    inner.add_scalar("p_other", dace.float64, transient=True)
+    before = inner.add_state("before", is_start_block=True)
+    after = inner.add_state("after")
+    after.add_nedge(after.add_read("a"), after.add_write("p"), Memlet("a[0]"))
+    if use == "interstate_edge":
+        inner.add_edge(before, after, InterstateEdge("p < 1"))
+    elif use == "other_container":
+        before.add_nedge(before.add_read("a"), before.add_write("p_other"), Memlet("a[0]"))
+        inner.add_edge(before, after, InterstateEdge("p_other < 1"))
+    else:
+        if use == "loop_condition":
+            block = LoopRegion("loop", "p < 1")
+            block.add_state("body", is_start_block=True)
+            inner.add_node(block)
+        else:
+            block = ConditionalBlock("branch")
+            inner.add_node(block)
+            branch = ControlFlowRegion("body", sdfg=inner)
+            branch.add_state("body_state", is_start_block=True)
+            block.add_branch(CodeBlock("p < 1"), branch)
+        inner.add_edge(before, block, InterstateEdge())
+        inner.add_edge(block, after, InterstateEdge())
+
+    sdfg = SDFG(f"hoist_control_flow_{use}")
+    sdfg.add_array("A", [1], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    node = state.add_nested_sdfg(inner, {"a"}, set())
+    state.add_edge(state.add_read("A"), None, node, "a", Memlet("A[0]"))
+
+    assert HoistSharedTransients().apply_pass(sdfg, {}) is not None
+    sdfg.validate()
+    assert "p" in node.out_connectors
+    assert ("p" in node.in_connectors) == (use != "other_container")
 
 
 def test_nothing_to_hoist():
@@ -310,7 +434,7 @@ def test_idempotent():
 
 
 def test_frontend():
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
 
     @dace.program
     def swap_with_last(x: dace.float64[N], y: dace.float64[N]):
@@ -325,7 +449,7 @@ def test_frontend():
 
     sdfg = caller.to_sdfg(simplify=False)
     sdfg.validate()
-    assert not has_nested_shared_transients(sdfg)
+    assert not _has_nested_shared_transients(sdfg)
     assert any(desc.transient and desc.lifetime == dace.AllocationLifetime.Persistent for desc in sdfg.arrays.values())
 
     A = np.random.rand(5)
@@ -344,6 +468,12 @@ if __name__ == "__main__":
     test_symbolic_shape()
     test_constant_shape()
     test_symbol_not_available()
+    test_swapped_symbols()
+    test_reassigned_symbol(False)
+    test_reassigned_symbol(True)
+    test_map_parameter_with_the_name_of_a_symbol()
+    for use in ("interstate_edge", "loop_condition", "branch_condition", "other_container"):
+        test_read_in_control_flow(use)
     test_nothing_to_hoist()
     test_process_grid_stays_nested()
     test_idempotent()

@@ -596,17 +596,12 @@ def _warn_wcr_read_in_parallel_scope(state: "dace.sdfg.SDFGState", scope: dict) 
     :param scope: The scope dictionary of ``state`` (see ``SDFGState.scope_dict``).
     """
     from dace.sdfg import nodes as nd  # Avoid import loops
-
-    def enclosing_scopes(node: nd.Node) -> list[nd.EntryNode]:
-        result = []
-        while (node := scope.get(node)) is not None:
-            result.append(node)
-        return result
+    from dace.sdfg.scope import scope_path
 
     sdfg = state.sdfg
     for node in state.data_nodes():
         wcr_subsets = [e.data.dst_subset for e in state.in_edges(node) if e.data.wcr is not None]
-        entries = enclosing_scopes(node) if wcr_subsets else []
+        entries = scope_path(scope, scope[node]) if wcr_subsets else []
         if not entries:
             continue
 
@@ -632,7 +627,7 @@ def _warn_wcr_read_in_parallel_scope(state: "dace.sdfg.SDFGState", scope: dict) 
         ):
             accesses = [(st, n) for st in sdfg.states() for n in st.data_nodes() if n.data == node.data]
             if all(st is state for st, _ in accesses):
-                common = set(entries).intersection(*(enclosing_scopes(n) for _, n in accesses))
+                common = set(entries).intersection(*(scope_path(scope, scope[n]) for _, n in accesses))
                 entries = [entry for entry in entries if entry not in common]
 
         inner_symbols: set[str] = set()
