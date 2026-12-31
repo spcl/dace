@@ -2333,9 +2333,11 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                     # A DefinedType.Pointer registers the POINTER type, as every other allocation
                     # site does; the element type here makes consumers that adopt the defined type
                     # (``emit_memlet_reference``) declare the parameter one indirection short.
-                    self._dispatcher.defined_vars.add(
-                        inner_name, DefinedType.Pointer, dtypes.pointer(desc.dtype), allow_shadowing=True
-                    )
+                    if isinstance(desc, dt.Stream):
+                        defined_type, dtype = DefinedType.Stream, argument.dtype
+                    else:
+                        defined_type, dtype = DefinedType.Pointer, dtypes.pointer(desc.dtype)
+                    self._dispatcher.defined_vars.add(inner_name, defined_type, dtype, allow_shadowing=True)
                     extra_call_args.append(outer_name)
                     extra_call_args_typed.append(argument.declare(inner_name))
                     extra_kernel_args.append(f"(void *)&{inner_name}")
