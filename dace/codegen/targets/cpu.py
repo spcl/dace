@@ -680,6 +680,12 @@ class CPUCodeGen(TargetCodeGenerator):
                 allocation_stream.write(f"{alloc_name} += {cpp.sym2cpp(nodedesc.start_offset)};\n", cfg, state_id, node)
 
             return
+        elif nodedesc.storage == dtypes.StorageType.Register and nodedesc.dtype == dtypes.gpuStream_t:
+            # The stream array aliases the context's streams; a pointer, so nested SDFGs take ``gpuStream_t*``
+            ctypedef = dtypes.pointer(dtypes.gpuStream_t)
+            allocation_stream.write(f"{ctypedef.ctype} {name} = __state->gpu_context->streams;", cfg, state_id, node)
+            define_var(name, DefinedType.Pointer, ctypedef)
+            return
         elif nodedesc.storage == dtypes.StorageType.Register:
             ctypedef = dtypes.pointer(nodedesc.dtype)
             if nodedesc.start_offset != 0:
