@@ -101,6 +101,32 @@ def test_an_element_that_moves_into_a_kernel_leaves_host_memory():
         assert sdfg.generate_code()
 
 
+# Reproducer (never remove): a kernel that uses only scalars did not count as a kernel (fuzzing of #2553, seed 2190)
+def test_host_code_that_shares_a_scalar_with_a_kernel_of_scalars_joins_it():
+    sdfg = dace.SDFG("kernel_of_scalars")
+    for name in "mt":
+        sdfg.add_scalar(name, dace.float64, transient=True)
+    sdfg.add_array("A", [N], dace.float64)
+    fill = sdfg.add_state(is_start_block=True)
+    first = fill.add_tasklet("first", {}, {"o"}, "o = 1")
+    fill.add_edge(first, "o", fill.add_write("m"), None, dace.Memlet("m[0]"))
+    state = sdfg.add_state_after(fill)
+    host = state.add_tasklet("host", {}, {"o"}, "o = 2")
+    before, after = state.add_access("t"), state.add_access("t")
+    state.add_edge(host, "o", before, None, dace.Memlet("t[0]"))
+    entry, exit_node = state.add_map("kernel", {"i": "0:1"})
+    copy = state.add_tasklet("copy", {"a"}, {"o"}, "o = a")
+    state.add_memlet_path(state.add_read("m"), entry, copy, dst_conn="a", memlet=dace.Memlet("m[0]"))
+    state.add_memlet_path(copy, exit_node, after, src_conn="o", memlet=dace.Memlet("t[0]"))
+    state.add_nedge(before, entry, dace.Memlet())
+    use = sdfg.add_state_after(state)
+    use.add_mapped_tasklet(
+        "use", {"i": "0:N"}, {"a": dace.Memlet("t[0]")}, "o = a", {"o": dace.Memlet("A[i]")}, external_edges=True
+    )
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert host in state.nodes() and state.entry_node(host) is not None
+
+
 if __name__ == "__main__":
     for program in PROGRAMS:
         for simplify in (True, False):
@@ -108,3 +134,4 @@ if __name__ == "__main__":
         # test_a_loop_of_kernels_computes_the_same_on_the_gpu(program)  # needs a GPU
     test_an_array_that_only_bounds_a_map_stays_on_the_host()
     test_an_element_that_moves_into_a_kernel_leaves_host_memory()
+    test_host_code_that_shares_a_scalar_with_a_kernel_of_scalars_joins_it()

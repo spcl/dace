@@ -116,11 +116,13 @@ def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
         for state in sdfg.states()
     }
     for state, used in in_kernels.items():
-        loops = enclosing_loops(state)
-        if not used and loops and not any(node in host_nodes for node in state.nodes()):
+        if not helpers.kernels_of(state):
+            loops = enclosing_loops(state)
+            if not loops or any(node in host_nodes for node in state.nodes()):
+                continue
             used = OrderedSet(name for other in loops[0].states() for name in in_kernels[other])
-        if not used:
-            continue
+            if not used:
+                continue
         on_device[state] = OrderedSet(used)
         for node in state.scope_children()[None]:
             if isinstance(node, nodes.Tasklet):
