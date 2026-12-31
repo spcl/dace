@@ -366,19 +366,30 @@ _PATHS = (ast.Name, ast.Attribute, ast.Subscript)
 _INSPECTING_BUILTINS = (callable, getattr, hasattr, isinstance, issubclass, type)
 
 
-def _operands(node: ast.AST) -> Iterator[ast.expr]:
-    """The operands of all operators in an expression that are not the result of another operator."""
+def _calls_and_operands(node: ast.AST) -> tuple[list[ast.Call], list[ast.expr]]:
+    """
+    Finds the calls in an expression, and the operands of all operators that are not the result of another operator.
+
+    :raises SyntaxError: If the expression contains ``await``, ``yield``, or an assignment.
+    """
+    calls: list[ast.Call] = []
+    operands: list[ast.expr] = []
     for each in ast.walk(node):
-        operands: list[ast.expr] = []
-        if isinstance(each, ast.BinOp):
-            operands = [each.left, each.right]
+        if isinstance(each, ast.Call):
+            calls.append(each)
+        elif isinstance(each, ast.BinOp):
+            operands += [operand for operand in (each.left, each.right) if isinstance(operand, _PATHS)]
         elif isinstance(each, ast.UnaryOp):
-            operands = [each.operand]
+            if isinstance(each.operand, _PATHS):
+                operands.append(each.operand)
         elif isinstance(each, ast.BoolOp):
-            operands = each.values
-        elif isinstance(each, ast.Compare) and not all(isinstance(op, (ast.Is, ast.IsNot)) for op in each.ops):
-            operands = [each.left, *each.comparators]
-        yield from (each for each in operands if isinstance(each, _PATHS))
+            operands += [operand for operand in each.values if isinstance(operand, _PATHS)]
+        elif isinstance(each, ast.Compare):
+            if not all(isinstance(op, (ast.Is, ast.IsNot)) for op in each.ops):
+                operands += [operand for operand in (each.left, *each.comparators) if isinstance(operand, _PATHS)]
+        elif isinstance(each, (ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr)):
+            raise SyntaxError
+    return calls, operands
 
 
 #: The special methods of operators and conditions
@@ -412,11 +423,9 @@ def evaluate_pure(node: ast.AST, values: dict[str, Any]) -> Any:
     :param values: The values of names.
     :raises SyntaxError: If the expression cannot be evaluated.
     """
-    if isinstance(node, ast.AST):
-        for each in ast.walk(node):
-            if isinstance(each, (ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr)):
-                raise SyntaxError
-        for call in _calls(node):
+    if isinstance(node, ast.AST) and not isinstance(node, (ast.Name, ast.Constant)):
+        calls, operands = _calls_and_operands(node)  # One traversal, as most expressions are attributes of a name
+        for call in calls:
             # The function itself can be the result of a call, which is checked as well
             if next(_calls(call.func), None) is not None or not _is_pure(astutils.evalnode(call.func, values)):
                 raise SyntaxError
@@ -425,7 +434,7 @@ def evaluate_pure(node: ast.AST, values: dict[str, Any]) -> Any:
                 for argument in arguments:
                     if isinstance(argument, _PATHS) and has_special_methods(astutils.evalnode(argument, values)):
                         raise SyntaxError
-        for operand in _operands(node):
+        for operand in operands:
             if has_special_methods(astutils.evalnode(operand, values)):
                 raise SyntaxError
     return astutils.evalnode(node, values)
