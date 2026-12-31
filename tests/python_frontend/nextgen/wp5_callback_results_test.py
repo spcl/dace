@@ -268,6 +268,30 @@ def test_several_results():
         two_results()
 
 
+@in_python
+def tuple_hint() -> tuple[int, float]:
+    return VALUE[0], VALUE[1]
+
+
+@dace.program
+def unpacked_results():
+    x, y = tuple_hint()
+    return x + y
+
+
+def test_unpacked_results_of_tuple_hint():
+    """The return type hint of a tuple types each name that the result is unpacked into."""
+    (callback,) = _callbacks(unpacked_results)
+    assert all("+" not in line for line in callback.code.as_string.splitlines())
+    VALUE[:] = [2, 1.5]
+    assert unpacked_results() == 3.5
+    VALUE[:] = [2.5, 1.5]
+    with pytest.raises(
+        TypeError, match='tuple_hint" has the return type hint "int", but returned a value of type float'
+    ):
+        unpacked_results()
+
+
 class HintedMethods:
     """An object whose methods run in Python and have return type hints."""
 

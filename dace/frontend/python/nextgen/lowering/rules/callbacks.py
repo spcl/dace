@@ -1021,12 +1021,15 @@ def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState)
 
     for original in statement.originals:
         for node in ast.walk(original):
-            if not (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id == name
-            ):
+            if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+                continue
+            target = node.targets[0]
+            if isinstance(target, ast.Tuple):
+                # The hint of a tuple declares each of its elements (``x, y = f()`` with ``def f() -> tuple[int, float]``)
+                descriptor = _element_hint_descriptor(name, target, node.value, state)
+                if descriptor is not None:
+                    return descriptor
+            if not isinstance(target, ast.Name) or target.id != name:
                 continue
             descriptor = annotation_descriptor(getattr(node, "annotation", None), state, declarations_only=True)
             if descriptor is not None:
@@ -1041,6 +1044,20 @@ def _declared_descriptor(name: str, statement: OpaqueStmt, state: LoweringState)
 def _return_hint_descriptor(value: ast.expr, state: LoweringState) -> data.Data | None:
     """Returns the descriptor from the return type hint of the function that a value calls, or None if there is none."""
     return hint_descriptor(_hint_of_call(value, state))
+
+
+def _element_hint_descriptor(name: str, target: ast.Tuple, value: ast.expr, state: LoweringState) -> data.Data | None:
+    """
+    Returns the descriptor of a name in a tuple that is assigned the result of a function, from the return type hint of
+    the function (``tuple[int, float]``), or None if the hint does not define it.
+    """
+    hint = _hint_of_call(value, state)
+    if typing.get_origin(hint) is not tuple or len(typing.get_args(hint)) != len(target.elts):
+        return None
+    for element, element_hint in zip(target.elts, typing.get_args(hint)):
+        if isinstance(element, ast.Name) and element.id == name:
+            return hint_descriptor(element_hint)
+    return None
 
 
 def _hint_of_call(value: ast.expr, state: LoweringState) -> Any | None:
