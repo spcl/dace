@@ -8,11 +8,9 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import ConditionalBlock, ContinueBlock, LoopRegion
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ContinueToCondition(ppl.Pass):
     """
     Converts all continue statements in a loop to a condition in the loop.

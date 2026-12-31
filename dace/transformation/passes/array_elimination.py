@@ -13,7 +13,6 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.sdfg.validation import InvalidSDFGNodeError
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.dataflow import (
     RedundantArray,
     RedundantReadSlice,
@@ -28,7 +27,6 @@ from dace.transformation.transformation import SingleStateTransformation
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ArrayElimination(ppl.Pass):
     """
     Merges and removes arrays and their corresponding accesses. This includes redundant array copies, unnecessary views,

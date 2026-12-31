@@ -7,6 +7,7 @@ functionality to registered code generators based on user-defined predicates.
 
 import contextlib
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from enum import auto
 
 from dace import attr_enum, config, dtypes, nodes
@@ -34,6 +35,81 @@ class DefinedType(attr_enum.ExtensibleAttributeEnum):
     StreamArray = auto()  # An array of Streams
 
 
+@dataclass(frozen=True)
+class VariableType:
+    """
+    The type with which a variable is declared in the generated code: a data type and how the variable accesses it.
+
+    Whether data may be written is a property of each variable, not of the data type: the same array is writable in one
+    function and read-only in another. Type objects are also shared throughout an SDFG, so they never carry qualifiers.
+    """
+
+    dtype: dtypes.typeclass  #: The data type, without the reference
+    read_only: bool = False  #: The data cannot be written through this variable
+    reference: bool = False  #: The variable is a C++ reference
+    restrict: bool = False  #: No other pointer accesses the data that is written through this pointer
+
+    @staticmethod
+    def of_argument(desc: dt.Data) -> "VariableType":
+        """Returns the type of a function argument with which a data container is passed."""
+        if isinstance(desc, dt.Stream):
+            return VariableType(dtypes.opaque(desc.as_arg(name="").strip()))
+        # Data in global GPU memory is always passed as a pointer
+        if isinstance(desc, dt.Array) or desc.storage == dtypes.StorageType.GPU_Global:
+            may_alias = isinstance(desc, dt.Array) and desc.may_alias
+            return VariableType(dtypes.pointer(desc.dtype), restrict=not may_alias)
+        return VariableType(desc.dtype)
+
+    @property
+    def is_pointer(self) -> bool:
+        """Whether the variable itself is a pointer (rather than a value or a reference to one)."""
+        return isinstance(self.dtype, dtypes.pointer) and not self.reference
+
+    def __str__(self) -> str:
+        return self.declare("")
+
+    def declare(self, name: str) -> str:
+        """
+        Returns the C++ declaration of a variable of this type, without an initial value.
+
+        The name is not always at the end of a declaration: a function pointer is declared as ``double (*name)(int)``.
+        Use this method rather than writing the type in front of a name.
+
+        :param name: The name of the variable. An empty string returns the C++ type.
+        """
+        # Operators are added from the name outwards, and the data type then decides where to place the result
+        declarator = name
+        if self.restrict:
+            declarator = dtypes.prepend_to_declarator("__restrict__", declarator)
+        if self.reference:
+            declarator = dtypes.prepend_to_declarator("&", declarator)
+        if self.is_pointer:
+            declarator = dtypes.prepend_to_declarator("*", declarator)
+
+        # The data that is read-only is what the variable refers to: the elements behind a pointer, the referenced
+        # object, or the value itself.
+        accessed = self.dtype.base_type if self.is_pointer else self.dtype
+        if not self.read_only:
+            return accessed.as_arg(declarator)
+        if isinstance(accessed, (dtypes.pointer, dtypes.callback)):
+            # The pointer is constant and not what it points to: ``T* const*`` and not ``const T**``, to which C++ does
+            # not convert a ``T**``. Similarly, ``const`` before a function pointer would refer to its return type.
+            return accessed.as_arg(dtypes.prepend_to_declarator(" const", declarator))
+        return "const " + accessed.as_arg(declarator)
+
+
+@dataclass(frozen=True)
+class _Definition:
+    """An entry in ``DefinedMemlets``."""
+
+    defined_type: DefinedType
+    dtype: dtypes.typeclass
+    read_only: bool
+
+    def __str__(self) -> str:
+        return f"{VariableType(self.dtype, self.read_only)} ({self.defined_type.name})"
+
+
 class DefinedMemlets:
     """Keeps track of the type of defined memlets to ensure that they are
     referenced correctly in nested scopes and SDFGs.
@@ -41,7 +117,7 @@ class DefinedMemlets:
     """
 
     def __init__(self):
-        self._scopes = [(None, {}, True), (None, {}, True)]
+        self._scopes: list[tuple[object, dict[str, _Definition], bool]] = [(None, {}, True), (None, {}, True)]
 
     def enter_scope(self, parent, can_access_parent=True):
         self._scopes.append((parent, {}, can_access_parent))
@@ -58,7 +134,27 @@ class DefinedMemlets:
         except KeyError:
             return False
 
-    def get(self, name: str, ancestor: int = 0, is_global: bool = False) -> tuple[DefinedType, str]:
+    def get(self, name: str, ancestor: int = 0, is_global: bool = False) -> tuple[DefinedType, dtypes.typeclass]:
+        """
+        Returns how a variable is defined and its data type.
+
+        :param name: The name of the variable.
+        :param ancestor: The number of inner scopes to skip.
+        :param is_global: Search all outer scopes.
+        :raises KeyError: If the variable is not defined.
+        """
+        definition = self._find(name, ancestor, is_global)
+        return definition.defined_type, definition.dtype
+
+    def is_read_only(self, name: str, ancestor: int = 0, is_global: bool = False) -> bool:
+        """
+        Returns whether the data of a variable cannot be written through that variable.
+
+        :see: get
+        """
+        return self._find(name, ancestor, is_global).read_only
+
+    def _find(self, name: str, ancestor: int, is_global: bool) -> _Definition:
         for parent, scope, can_access_parent in reversed(self._scopes):
             last_parent = parent
             if ancestor > 0:
@@ -87,15 +183,43 @@ class DefinedMemlets:
 
         raise KeyError(f"Variable {name} has not been defined")
 
-    def add(self, name: str, dtype: DefinedType, ctype: str, ancestor: int = 0, allow_shadowing: bool = False):
+    @staticmethod
+    def _define(name: str, defined_type: DefinedType, dtype: dtypes.typeclass, read_only: bool) -> _Definition:
         if not isinstance(name, str):
             raise TypeError(f"Variable name type cannot be {type(name).__name__}")
+        if not isinstance(dtype, dtypes.typeclass):
+            raise TypeError(
+                f"The type of variable {name} must be a data type, not {type(dtype).__name__} ({dtype}). Use "
+                "``dtypes.opaque`` for C++ types that are not data types in DaCe."
+            )
+        return _Definition(defined_type, dtype, read_only)
+
+    def add(
+        self,
+        name: str,
+        defined_type: DefinedType,
+        dtype: dtypes.typeclass,
+        ancestor: int = 0,
+        allow_shadowing: bool = False,
+        read_only: bool = False,
+    ) -> None:
+        """
+        Defines a variable in the current scope.
+
+        :param name: The name of the variable.
+        :param defined_type: How the variable is defined.
+        :param dtype: The data type of the variable (e.g., a pointer type for an array).
+        :param ancestor: The number of inner scopes to skip.
+        :param allow_shadowing: Allow another definition with the same name in outer scopes.
+        :param read_only: The data of the variable cannot be written through this variable.
+        """
+        definition = self._define(name, defined_type, dtype, read_only)
         if name.startswith("__state->"):
-            return self.add_global(name, dtype, ctype)
+            return self.add_global(name, defined_type, dtype, read_only)
 
         for _, scope, can_access_parent in reversed(self._scopes):
             if name in scope:
-                err_str = f"Shadowing variable {name} from type {scope[name]} to {dtype}"
+                err_str = f"Shadowing variable {name} from type {scope[name]} to {definition}"
                 if allow_shadowing or config.Config.get_bool("compiler", "allow_shadowing"):
                     if not allow_shadowing:
                         print("WARNING: " + err_str)
@@ -103,16 +227,15 @@ class DefinedMemlets:
                     raise cgx.CodegenError(err_str)
             if not can_access_parent:
                 break
-        self._scopes[-1 - ancestor][1][name] = (dtype, ctype)
+        self._scopes[-1 - ancestor][1][name] = definition
 
-    def add_global(self, name: str, dtype: DefinedType, ctype: str) -> None:
+    def add_global(
+        self, name: str, defined_type: DefinedType, dtype: dtypes.typeclass, read_only: bool = False
+    ) -> None:
         """
         Adds a global variable (top scope)
         """
-        if not isinstance(name, str):
-            raise TypeError(f"Variable name type cannot be {type(name).__name__}")
-
-        self._scopes[0][1][name] = (dtype, ctype)
+        self._scopes[0][1][name] = self._define(name, defined_type, dtype, read_only)
 
     def remove(self, name: str, ancestor: int = 0, is_global: bool = False) -> None:
         for parent, scope, can_access_parent in reversed(self._scopes):

@@ -51,7 +51,6 @@ def writers_of(state: SDFGState, group: Iterable[nodes.AccessNode]) -> list[node
     return [writer for node in group for writer in state.predecessors(node)]
 
 
-@transformation.explicit_cf_compatible
 class StateFusion(transformation.MultiStateTransformation):
     """Implements the state-fusion transformation.
 

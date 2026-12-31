@@ -15,7 +15,6 @@ from dace.sdfg.utils import set_nested_sdfg_parent_references
 from dace.transformation import helpers, transformation
 
 
-@transformation.explicit_cf_compatible
 class ConditionMapInterchange(transformation.MultiStateTransformation):
     """
     If one or multiple maps are surrounded by a conditional block, moves the conditional block into the nested SDFG of maps.

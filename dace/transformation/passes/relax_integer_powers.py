@@ -22,7 +22,6 @@ from dace.sdfg.analysis.intervals import Bounds, Ranges, SignFacts, proven_nonne
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.symbolic import ipow
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.analysis import loop_analysis
 
 
@@ -250,7 +249,6 @@ def nested_ranges(nsdfg: nodes.NestedSDFG, ranges: Ranges) -> Ranges:
     return inner
 
 
-@transformation.explicit_cf_compatible
 class RelaxIntegerPowers(ppl.Pass):
     """Lower non-negative-integer ``Pow`` to ``ipow`` across the SDFG's size, subscript and bound expressions."""
 

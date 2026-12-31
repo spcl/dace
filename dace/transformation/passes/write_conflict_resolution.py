@@ -76,7 +76,6 @@ from dace.subsets import Range, Subset
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import loop_to_map
 from dace.transformation.passes.analysis import loop_analysis
-from dace.transformation.transformation import explicit_cf_compatible
 
 #: Binary operators that may become a conflict-resolution lambda, which applies updates in any order. ``-`` and ``/`` are
 #: sums and products of the inverse. Other operators are not order-independent: ``(30 % 17) % 27 != (30 % 27) % 17`` and
@@ -127,7 +126,6 @@ class ConflictReport:
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class ResolveWriteConflicts(ppl.Pass):
     """
     Find writes that concurrent iterations of a parallel scope may aim at the
