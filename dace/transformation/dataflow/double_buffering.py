@@ -9,6 +9,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
+from dace.transformation.refusal import Refusal
 
 
 class DoubleBuffering(transformation.SingleStateTransformation):
@@ -33,7 +34,7 @@ class DoubleBuffering(transformation.SingleStateTransformation):
 
         # Only one dimensional maps are allowed
         if len(map_entry.map.params) != 1:
-            return False
+            return Refusal("The map does not have exactly one dimension", map_entry)
 
         # Verify the map can be transformed to a for-loop
         m2for = MapToForLoop()
@@ -44,8 +45,9 @@ class DoubleBuffering(transformation.SingleStateTransformation):
             {MapToForLoop.map_entry: self.subgraph[DoubleBuffering.map_entry]},
             expr_index,
         )
-        if not m2for.can_be_applied(graph, expr_index, sdfg, permissive):
-            return False
+        conversion = m2for.can_be_applied(graph, expr_index, sdfg, permissive)
+        if not conversion:
+            return Refusal("The map cannot be converted to a for-loop", map_entry, cause=conversion)
 
         # Verify that all directly-connected internal access nodes point to
         # transient arrays
@@ -54,11 +56,17 @@ class DoubleBuffering(transformation.SingleStateTransformation):
             if isinstance(edge.dst, nodes.AccessNode):
                 desc = sdfg.arrays[edge.dst.data]
                 if not isinstance(desc, data.Array) or not desc.transient:
-                    return False
+                    return Refusal(
+                        "The map entry leads directly to a container that is not a transient array", map_entry, edge.dst
+                    )
                 else:
                     # To avoid duplicate matches, only match the first transient
                     if first and edge.dst != transient:
-                        return False
+                        return Refusal(
+                            "The matched transient is not the first one that the map entry leads to",
+                            transient,
+                            edge.dst,
+                        )
                     first = False
 
         return True

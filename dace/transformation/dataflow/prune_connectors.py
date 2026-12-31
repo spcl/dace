@@ -6,6 +6,7 @@ from dace.sdfg import nodes, utils
 from dace.sdfg.analysis import cfg
 from dace.transformation import helpers
 from dace.transformation import transformation as pm
+from dace.transformation.refusal import Refusal
 
 
 @properties.make_properties
@@ -22,16 +23,16 @@ class PruneConnectors(pm.SingleStateTransformation):
     def expressions(cls):
         return [utils.node_path_graph(cls.nsdfg)]
 
-    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
+    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool | Refusal:
 
         prune_in, prune_out = self._get_prune_sets(graph)
         if not prune_in and not prune_out:
-            return False
+            return Refusal("The nested SDFG uses all of its connectors", self.nsdfg)
 
         # If the nested SDFG at global scope we must check if we can isolate it.
         if graph.scope_dict()[self.nsdfg] is None:
             if not helpers.isolate_nested_sdfg(state=graph, nsdfg_node=self.nsdfg, test_if_applicable=True):
-                return False
+                return Refusal("The nested SDFG cannot be isolated in a state of its own", self.nsdfg)
 
         return True
 
@@ -170,13 +171,13 @@ class PruneSymbols(pm.SingleStateTransformation):
             unremovable_symbols.update(e.data.free_symbols)
         return unremovable_symbols
 
-    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
+    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool | Refusal:
 
         nsdfg: nodes.NestedSDFG = self.nsdfg
         if len(PruneSymbols._candidates(nsdfg)) > 0:
             return True
 
-        return False
+        return Refusal("The nested SDFG uses all symbols of its symbol mapping", nsdfg)
 
     def apply(self, graph: SDFGState, sdfg: SDFG):
         nsdfg = self.nsdfg

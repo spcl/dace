@@ -6,6 +6,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.transformation import transformation as pm
+from dace.transformation.refusal import Refusal
 
 
 class RedundantArrayCopyingIn(pm.SingleStateTransformation):
@@ -28,21 +29,25 @@ class RedundantArrayCopyingIn(pm.SingleStateTransformation):
 
         # Safety first (could be relaxed)
         if not (graph.out_degree(in_array) == 1 and graph.in_degree(med_array) == 1 and graph.out_degree(med_array)):
-            return False
+            return Refusal(
+                "The first access node is also read elsewhere, or the second one is also written elsewhere",
+                in_array,
+                med_array,
+            )
 
         # Make sure that the removal candidates are transient
         if not (in_array.desc(sdfg).transient and med_array.desc(sdfg).transient):
-            return False
+            return Refusal("The first or the second container is not transient", in_array, med_array)
 
         # Make sure that both arrays are using the same storage location
         if in_array.desc(sdfg).storage != out_array.desc(sdfg).storage:
-            return False
+            return Refusal("The first and last containers are not in the same storage", in_array, out_array)
 
         # Only apply if arrays are of same shape (no need to modify memlet subset)
         if len(in_array.desc(sdfg).shape) != len(out_array.desc(sdfg).shape) or any(
             i != o for i, o in zip(in_array.desc(sdfg).shape, out_array.desc(sdfg).shape)
         ):
-            return False
+            return Refusal("The first and last containers have different shapes", in_array, out_array)
 
         return True
 
@@ -87,20 +92,20 @@ class RedundantArrayCopying(pm.SingleStateTransformation):
 
         # Ensure out degree is one (only one target, which is out_array)
         if graph.out_degree(in_array) != 1:
-            return False
+            return Refusal("The first access node does not have exactly one outgoing edge", in_array)
 
         # Make sure that the removal candidate is a transient variable
         if not permissive and not out_array.desc(sdfg).transient:
-            return False
+            return Refusal("The last container is not transient", out_array)
 
         # Make sure that the middle access node is not transient. We do this to ensure that everything copied from
         # B -> A is either copied in from A, or uninitialized memory.
         if not permissive and not med_array.desc(sdfg).transient:
-            return False
+            return Refusal("The middle container is not transient", med_array)
 
         # Make sure that both arrays are using the same storage location
         if in_array.desc(sdfg).storage != out_array.desc(sdfg).storage:
-            return False
+            return Refusal("The first and last containers are not in the same storage", in_array, out_array)
 
         # Find occurrences in this and other states
         # (This could be relaxed)
@@ -118,7 +123,7 @@ class RedundantArrayCopying(pm.SingleStateTransformation):
         if len(in_array.desc(sdfg).shape) != len(out_array.desc(sdfg).shape) or any(
             i != o for i, o in zip(in_array.desc(sdfg).shape, out_array.desc(sdfg).shape)
         ):
-            return False
+            return Refusal("The first and last containers have different shapes", in_array, out_array)
 
         return True
 
@@ -175,7 +180,11 @@ class RedundantArrayCopying2(pm.SingleStateTransformation):
             if isinstance(dst, nodes.AccessNode) and dst != out_array and dst.data == out_array.data:
                 found += 1
 
-        return found > 0
+        if found == 0:
+            return Refusal(
+                "The first access node leads to no other access node of the second container", in_array, out_array
+            )
+        return True
 
     def apply(self, graph, sdfg):
         in_array = self.in_array
@@ -213,7 +222,9 @@ class RedundantArrayCopying3(pm.SingleStateTransformation):
             if isinstance(dst, nodes.AccessNode) and dst != out_array and dst.data == out_array.data:
                 found += 1
 
-        return found > 0
+        if found == 0:
+            return Refusal("The map entry leads to no other access node of the container", map_entry, out_array)
+        return True
 
     def apply(self, graph, sdfg):
         map_entry = self.map_entry

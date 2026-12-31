@@ -4,6 +4,7 @@
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation as pm
+from dace.transformation.refusal import Refusal
 
 
 class TensorflowRedundantArray(pm.SingleStateTransformation):
@@ -23,21 +24,21 @@ class TensorflowRedundantArray(pm.SingleStateTransformation):
 
         # Just to be sure, check for the OP name in the out array
         if not ("ReadVariable" in out_array.data or "control_dependency" in out_array.data):
-            return False
+            return Refusal("The output is neither the result of a variable read nor a control dependency", out_array)
 
         # Make sure that the candidate is a transient variable
         if not in_array.desc(sdfg).transient:
-            return False
+            return Refusal("The input container is not transient", in_array.data)
 
         # Make sure that both arrays are using the same storage location
         if in_array.desc(sdfg).storage != out_array.desc(sdfg).storage:
-            return False
+            return Refusal("The two containers are in different storage locations", in_array.data, out_array.data)
 
         # Only apply if arrays are of same shape (no need to modify subset)
         if len(in_array.desc(sdfg).shape) != len(out_array.desc(sdfg).shape) or any(
             i != o for i, o in zip(in_array.desc(sdfg).shape, out_array.desc(sdfg).shape)
         ):
-            return False
+            return Refusal("The two containers have different shapes", in_array.data, out_array.data)
 
         return True
 

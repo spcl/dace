@@ -12,6 +12,7 @@ from dace.sdfg import dealias, nodes
 from dace.sdfg import graph as gr
 from dace.transformation import helpers
 from dace.transformation import transformation as xf
+from dace.transformation.refusal import Refusal
 
 
 class DeduplicateAccess(xf.SingleStateTransformation):
@@ -41,22 +42,28 @@ class DeduplicateAccess(xf.SingleStateTransformation):
 
         # Two nodes must be ordered (avoid duplicates/nondeterminism)
         if nid1 >= nid2:
-            return False
+            return Refusal("The two nodes are matched in the opposite order", node1, node2)
 
         # Two nodes must belong to same connector
         edges1 = {e.src_conn for e in graph.edges_between(map_entry, node1)}
         edges2 = {e.src_conn for e in graph.edges_between(map_entry, node2)}
         if len(edges1 & edges2) == 0:
-            return False
+            return Refusal(
+                "The two nodes do not read from the same connector of the map entry", node1, node2, map_entry
+            )
 
         # For each common connector
         for conn in edges1 & edges2:
             # Deduplication: Only apply to first pair of edges
             node_ids = [graph.node_id(e.dst) for e in graph.out_edges(map_entry) if e.src_conn == conn]
             if any(nid < nid1 for nid in node_ids):
-                return False
+                return Refusal(
+                    "Another node that reads from the same connector comes before the first node", conn, node1
+                )
             if any(nid < nid2 for nid in node_ids if nid != nid1):
-                return False
+                return Refusal(
+                    "Another node that reads from the same connector comes before the second node", conn, node2
+                )
 
             # Matching condition: Bounding box union of subsets is smaller than
             # adding the subset sizes

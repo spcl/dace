@@ -92,7 +92,7 @@ def test_applyto_pattern_2():
     )
     with pytest.raises(
         ValueError,
-        match=r'Transformation cannot be applied on the given subgraph \("can_be_applied" failed\)',
+        match=r"Transformation cannot be applied on the given subgraph: .",
     ):
         MapFusionVertical.apply_to(
             sdfg, verify=True, first_map_exit=map_exit_1, array=tmp, second_map_entry=map_entry_2
@@ -120,7 +120,7 @@ def test_applyto_subgraph_2():
 
     with pytest.raises(
         ValueError,
-        match=r'Transformation cannot be applied on the given subgraph \("can_be_applied" failed\)',
+        match=r"Transformation cannot be applied on the given subgraph: .",
     ):
         SubgraphFusion.apply_to(sdfg, state.nodes())
 

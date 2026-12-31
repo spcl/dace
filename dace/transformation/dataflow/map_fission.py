@@ -17,6 +17,7 @@ from dace.sdfg.propagation import propagate_memlets_state, propagate_subset
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import pystr_to_symbolic
 from dace.transformation import helpers, transformation
+from dace.transformation.refusal import Refusal
 
 
 class MapFission(transformation.SingleStateTransformation):
@@ -269,9 +270,10 @@ class MapFission(transformation.SingleStateTransformation):
         return found
 
     @staticmethod
-    def remove_iteration_slice_views(nsdfg: sd.SDFG, params: list[str]) -> bool:
+    def remove_iteration_slice_views(nsdfg: sd.SDFG, params: list[str]) -> bool | Refusal:
         """Folds every view in ``nsdfg`` whose window moves with the map parameters into the memlets that use it, as
-        fission widens the containers it reaches but not such a window. Returns whether all of them were folded."""
+        fission widens the containers it reaches but not such a window. Returns True if all of them were folded and
+        the reason otherwise."""
         from dace.transformation.dataflow.redundant_array import RemoveSliceView  # Avoid import loop
 
         for state in nsdfg.states():
@@ -281,8 +283,11 @@ class MapFission(transformation.SingleStateTransformation):
                 view_edge = sdutil.get_view_edge(state, node)
                 if view_edge is None or not set(params) & set(map(str, view_edge.data.free_symbols)):
                     continue
-                if not RemoveSliceView.can_be_applied_to(nsdfg, view=node):
-                    return False
+                removable = RemoveSliceView.can_be_applied_to(nsdfg, view=node)
+                if not removable:
+                    return Refusal(
+                        "A view that moves with the map parameters cannot be removed", node, params, cause=removable
+                    )
                 RemoveSliceView.apply_to(nsdfg, view=node, verify=False)
         return True
 
@@ -353,7 +358,7 @@ class MapFission(transformation.SingleStateTransformation):
         # If the map is dynamic-ranged, the resulting border arrays would be
         # dynamically sized
         if sd.has_dynamic_map_inputs(graph, map_node):
-            return False
+            return Refusal("The range of the map depends on data", map_node)
 
         if expr_index == 0:  # Map with subgraph
             subgraphs = [graph.scope_subgraph(map_node, include_entry=False, include_exit=False)]
@@ -361,11 +366,15 @@ class MapFission(transformation.SingleStateTransformation):
             nsdfg_node = dcpy(self.nested_sdfg)
             # Make sure there are no other internal nodes in the map, but the access nodes it leaves through
             if len({e.dst for e in graph.out_edges(map_node)}) > 1:
-                return False
+                return Refusal("The map entry leads to other nodes than the nested SDFG", map_node, self.nested_sdfg)
             map_exit = graph.exit_node(map_node)
             body = set(graph.scope_children()[map_node]) - {map_exit, self.nested_sdfg}
             if body - set(self.reduction_nodes(graph, self.nested_sdfg, map_exit)):
-                return False
+                return Refusal(
+                    "The map contains other nodes than the nested SDFG and the reductions it writes to",
+                    map_node,
+                    self.nested_sdfg,
+                )
 
             # Get NestedSDFG control flow components
             nsdfg_node.sdfg.reset_cfg_list()
@@ -375,7 +384,7 @@ class MapFission(transformation.SingleStateTransformation):
             if any(
                 isinstance(cfg, ConditionalBlock) for cfg in nsdfg_node.sdfg.all_control_flow_regions(recursive=True)
             ):
-                return False
+                return Refusal("The nested SDFG contains a conditional block", self.nested_sdfg)
 
             if len(nsdfg_node.sdfg.nodes()) == 1:
                 child = nsdfg_node.sdfg.nodes()[0]
@@ -388,13 +397,17 @@ class MapFission(transformation.SingleStateTransformation):
                             conditions.append(c)
                 for cond in conditions:
                     if any(p in cond.get_free_symbols() for p in map_node.map.params):
-                        return False
+                        return Refusal("A condition in the nested SDFG depends on a map parameter", cond, map_node)
                     for s in cond.get_free_symbols():
                         for e in graph.edges_by_connector(self.nested_sdfg, s):
                             if any(p in e.data.free_symbols for p in map_node.map.params):
-                                return False
+                                return Refusal(
+                                    "A condition in the nested SDFG reads a value that depends on a map parameter",
+                                    s,
+                                    map_node,
+                                )
                     if any(p in cond.get_free_symbols() for p in map_node.map.params):
-                        return False
+                        return Refusal("A condition in the nested SDFG depends on a map parameter", cond, map_node)
             # Reject if any interstate edge inside the nested SDFG has an
             # assignment that depends on the map iterator, either directly or
             # through a nested-SDFG input connector whose incoming memlet
@@ -414,13 +427,22 @@ class MapFission(transformation.SingleStateTransformation):
                     except Exception:
                         pass
                 if assign_free & map_params:
-                    return False
+                    return Refusal(
+                        "An interstate edge of the nested SDFG assigns a value that depends on a map parameter",
+                        ise.data,
+                        map_node,
+                    )
                 if assign_free & inputs_dep_on_map:
-                    return False
+                    return Refusal(
+                        "An interstate edge of the nested SDFG reads an input that depends on a map parameter",
+                        ise.data,
+                        map_node,
+                    )
 
             helpers.nest_sdfg_control_flow(nsdfg_node.sdfg)
-            if not self.remove_iteration_slice_views(nsdfg_node.sdfg, list(map_node.map.params)):
-                return False
+            views_removed = self.remove_iteration_slice_views(nsdfg_node.sdfg, list(map_node.map.params))
+            if not views_removed:
+                return views_removed
 
             subgraphs = list(nsdfg_node.sdfg.nodes())
 
@@ -432,7 +454,7 @@ class MapFission(transformation.SingleStateTransformation):
             snodes = sg.nodes()
             # Test that the subgraphs have more than one computational component
             if expr_index == 0 and len(snodes) > 0 and len(components) <= 1:
-                return False
+                return Refusal("The map contains no more than one computational component", map_node)
 
             # Test that the components are connected by transients that are not
             # used anywhere else
@@ -450,7 +472,7 @@ class MapFission(transformation.SingleStateTransformation):
                     ndesc = nsdfg_node.sdfg.arrays[array]
 
                 if ndesc.transient is False:
-                    return False
+                    return Refusal("A container between two components of the map is not transient", array, map_node)
 
             # In subgraphs, make sure transients are not used/allocated
             # in other scopes or states
@@ -465,7 +487,11 @@ class MapFission(transformation.SingleStateTransformation):
                     for e in sg.out_edges(component_out):
                         if isinstance(e.dst, nodes.AccessNode):
                             if e.dst.data in not_subgraph:
-                                return False
+                                return Refusal(
+                                    "A container that a component of the map writes to is also used outside the map",
+                                    e.dst,
+                                    map_node,
+                                )
 
         # A copy between a border transient and another container leaves the new maps whole; widening the transient
         # by the map dimensions in front must not pair them with other dimensions of that container. ``apply`` turns
@@ -473,7 +499,7 @@ class MapFission(transformation.SingleStateTransformation):
         nsdfg = nsdfg_node.sdfg if expr_index == 1 else None
         for state, e in self._misordered_lifted_copies(graph, sdfg, nsdfg, subgraphs, border_arrays):
             if self._copy_indices(state, e) is None:
-                return False
+                return Refusal("A copy in the map does not pair the dimensions of its two containers in order", e.data)
 
         return True
 

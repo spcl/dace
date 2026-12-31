@@ -14,6 +14,7 @@ from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation as xf
+from dace.transformation.refusal import Refusal
 
 
 def get_post_state(sdfg: SDFG, state: SDFGState):
@@ -154,30 +155,34 @@ class StreamingMemory(xf.SingleStateTransformation):
             sdutil.node_path_graph(cls.exit, cls.access),
         ]
 
-    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
+    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool | Refusal:
         access = self.access
         # Make sure the access node is only accessed once (read or write),
         # and not at the same time
         if graph.out_degree(access) > 0 and graph.in_degree(access) > 0:
-            return False
+            return Refusal("The access node is both read and written", access)
 
         # If already a stream, skip
         if isinstance(sdfg.arrays[access.data], data.Stream):
-            return False
+            return Refusal("The container is already a stream", access)
         # If does not exist on off-chip memory, skip
         if sdfg.arrays[access.data].storage not in [
             dtypes.StorageType.CPU_Heap,
             dtypes.StorageType.CPU_Pinned,
             dtypes.StorageType.GPU_Global,
         ]:
-            return False
+            return Refusal(
+                "The container is not stored in CPU heap, CPU pinned, or GPU global memory",
+                access,
+                sdfg.arrays[access.data].storage,
+            )
 
         # Only free nodes are allowed (search up the SDFG tree)
         curstate = graph
         node = access
         while curstate is not None:
             if curstate.entry_node(node) is not None:
-                return False
+                return Refusal("The access node, or a nested SDFG that contains it, is inside a scope", node)
             if curstate.parent.parent_nsdfg_node is None:
                 break
             node = curstate.parent.parent_nsdfg_node
@@ -188,7 +193,7 @@ class StreamingMemory(xf.SingleStateTransformation):
         for edge in edges:
             mpath = graph.memlet_path(edge)
             if len(mpath) != len(list(graph.memlet_tree(edge))):
-                return False
+                return Refusal("The memlet path of an edge of the access node branches", edge.data, access)
 
             # The innermost end of the path must have a clearly defined memory
             # access pattern
@@ -202,7 +207,10 @@ class StreamingMemory(xf.SingleStateTransformation):
                     and not (isinstance(dtype, dtypes.vector) and innermost_edge.data.volume == dtype.veclen)
                 )
             ):
-                return False
+                return Refusal(
+                    "The innermost memlet of a path does not move exactly one element, or is dynamic",
+                    innermost_edge.data,
+                )
 
             # Check if any of the maps has a dynamic range
             # These cases can potentially work but some nodes (and perhaps
@@ -210,7 +218,7 @@ class StreamingMemory(xf.SingleStateTransformation):
             for pe in mpath:
                 node = pe.dst if expr_index == 0 else graph.entry_node(pe.src)
                 if isinstance(node, nodes.MapEntry) and sdutil.has_dynamic_map_inputs(graph, node):
-                    return False
+                    return Refusal("The range of a map on the memlet path depends on dynamic inputs", node)
 
         # If already applied on this memlet and this is the I/O component, skip
         if expr_index == 0:
@@ -219,7 +227,7 @@ class StreamingMemory(xf.SingleStateTransformation):
             other_node = self.exit
             other_node = graph.entry_node(other_node)
         if other_node.label.startswith("__s"):
-            return False
+            return Refusal("The map was already created by this transformation to access memory", other_node)
 
         ## Check Memory Buffering Properties
         if self.use_memory_buffering:
@@ -228,17 +236,25 @@ class StreamingMemory(xf.SingleStateTransformation):
 
             # Type has to divide target bytes
             if self.memory_buffering_target_bytes % desc.dtype.bytes != 0:
-                return False
+                return Refusal(
+                    "The number of bytes per memory access is not a multiple of the size of the data type",
+                    self.memory_buffering_target_bytes,
+                    desc.dtype,
+                )
 
             # Target bytes has to be >= size of data type
             if self.memory_buffering_target_bytes < desc.dtype.bytes:
-                return False
+                return Refusal(
+                    "The number of bytes per memory access is smaller than the size of the data type",
+                    self.memory_buffering_target_bytes,
+                    desc.dtype,
+                )
 
             strides = list(desc.strides)
 
             # Last stride has to be one
             if strides[-1] != 1:
-                return False
+                return Refusal("The stride of the last dimension of the container is not one", access, strides[-1])
 
             vector_size = int(self.memory_buffering_target_bytes / desc.dtype.bytes)
             strides.pop()  # Remove last element since we already checked it
@@ -246,7 +262,12 @@ class StreamingMemory(xf.SingleStateTransformation):
             # Other strides have to be divisible by vector size
             for stride in strides:
                 if is_int(stride) and stride % vector_size != 0:
-                    return False
+                    return Refusal(
+                        "A stride of the container is not a multiple of the number of elements per memory access",
+                        stride,
+                        access,
+                        vector_size,
+                    )
 
             # Check if map has the right access pattern
             # Stride 1 access by innermost loop, innermost loop counter has to be divisible by vector size
@@ -283,10 +304,14 @@ class StreamingMemory(xf.SingleStateTransformation):
                     # Check is correct access pattern
                     # Correct ranges in map
                     if is_int(ranges[-1][1]) and (ranges[-1][1] + 1) % vector_size != 0:
-                        return False
+                        return Refusal(
+                            "The end of the innermost map dimension plus one is not a multiple of the number of elements per memory access",
+                            ranges[-1],
+                            vector_size,
+                        )
 
                     if ranges[-1][2] != 1:
-                        return False
+                        return Refusal("The step of the innermost map dimension is not one", ranges[-1])
 
                     # Correct access in array
                     if isinstance(edge_subset[-1], symbol) and str(edge_subset[-1]) == map_subset[-1]:
@@ -300,10 +325,20 @@ class StreamingMemory(xf.SingleStateTransformation):
                                 counter += 1
 
                         if counter != 1:
-                            return False
+                            return Refusal(
+                                "The last index of the innermost memlet does not contain the innermost map parameter exactly once",
+                                edge_subset[-1],
+                                innermost_edge.data,
+                                map_subset[-1],
+                            )
 
                     else:
-                        return False
+                        return Refusal(
+                            "The last index of the innermost memlet is neither the innermost map parameter nor a sum that contains it",
+                            edge_subset[-1],
+                            innermost_edge.data,
+                            map_subset[-1],
+                        )
 
         return True
 
@@ -631,18 +666,18 @@ class StreamingComposition(xf.SingleStateTransformation):
     def expressions(cls) -> list[gr.SubgraphView]:
         return [sdutil.node_path_graph(cls.first, cls.access, cls.second)]
 
-    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
+    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool | Refusal:
         access = self.access
         # import pdb
         # pdb.set_trace()
         # Make sure the access node is only accessed once (read or write),
         # and not at the same time
         if graph.in_degree(access) > 1 or graph.out_degree(access) > 1:
-            return False
+            return Refusal("The access node has more than one input or more than one output", access)
         # If already a stream, skip
         desc = sdfg.arrays[access.data]
         if isinstance(desc, data.Stream):
-            return False
+            return Refusal("The container is already a stream", access)
 
         # If this check is in the code, almost all applications of StreamingComposition must be permissive
         # if not permissive and desc.transient:
@@ -653,7 +688,7 @@ class StreamingComposition(xf.SingleStateTransformation):
         node = access
         while curstate is not None:
             if curstate.entry_node(node) is not None:
-                return False
+                return Refusal("The access node, or a nested SDFG that contains it, is inside a scope", node)
             if curstate.parent.parent_nsdfg_node is None:
                 break
             node = curstate.parent.parent_nsdfg_node
@@ -661,7 +696,7 @@ class StreamingComposition(xf.SingleStateTransformation):
 
         # Array must not be used anywhere else in the state
         if any(n is not access and n.data == access.data for n in graph.data_nodes()):
-            return False
+            return Refusal("The container has other access nodes in the state", access)
 
         # Only one memlet path on each direction is allowed
         # TODO: Relax so that repeated application of
@@ -671,24 +706,40 @@ class StreamingComposition(xf.SingleStateTransformation):
         first_mpath = graph.memlet_path(first_edge)
         second_mpath = graph.memlet_path(second_edge)
         if len(first_mpath) != len(list(graph.memlet_tree(first_edge))):
-            return False
+            return Refusal("The memlet path that writes the container branches", first_edge.data)
         if len(second_mpath) != len(list(graph.memlet_tree(second_edge))):
-            return False
+            return Refusal("The memlet path that reads the container branches", second_edge.data)
 
         # The innermost ends of the paths must have a clearly defined memory
         # access pattern and no WCR
         first_iedge = first_mpath[0]
         second_iedge = second_mpath[-1]
         if first_iedge.data.subset.num_elements() != 1:
-            return False
+            return Refusal(
+                "The innermost memlet that writes the container has a subset of more or less than one element",
+                first_iedge.data,
+            )
         if first_iedge.data.volume != 1:
-            return False
+            return Refusal(
+                "The innermost memlet that writes the container does not move exactly one element",
+                first_iedge.data,
+                first_iedge.data.volume,
+            )
         if first_iedge.data.wcr is not None:
-            return False
+            return Refusal(
+                "The innermost memlet that writes the container uses write-conflict resolution", first_iedge.data
+            )
         if second_iedge.data.subset.num_elements() != 1:
-            return False
+            return Refusal(
+                "The innermost memlet that reads the container has a subset of more or less than one element",
+                second_iedge.data,
+            )
         if second_iedge.data.volume != 1:
-            return False
+            return Refusal(
+                "The innermost memlet that reads the container does not move exactly one element",
+                second_iedge.data,
+                second_iedge.data.volume,
+            )
 
         ##################################################################
         # The memory access pattern must be exactly the same
@@ -700,13 +751,23 @@ class StreamingComposition(xf.SingleStateTransformation):
         # Check map ranges
         for (_, frng), (_, srng) in zip(ranges_first, ranges_second):
             if frng != srng:
-                return False
+                return Refusal(
+                    "The maps around the write and the read of the container have different ranges", frng, srng
+                )
 
         # Check memlets for equivalence
         if len(first_iedge.data.subset) != len(second_iedge.data.subset):
-            return False
+            return Refusal(
+                "The write and the read of the container have different numbers of dimensions",
+                first_iedge.data,
+                second_iedge.data,
+            )
         if not _do_memlets_correspond(first_iedge.data, second_iedge.data, ranges_first, ranges_second):
-            return False
+            return Refusal(
+                "The write and the read access the elements of the container in different orders",
+                first_iedge.data,
+                second_iedge.data,
+            )
 
         return True
 

@@ -8,6 +8,7 @@ from dace.properties import CodeBlock
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion
 from dace.transformation import transformation as xf
+from dace.transformation.refusal import Refusal
 
 
 @properties.make_properties
@@ -33,15 +34,17 @@ class ConditionFusion(xf.MultiStateTransformation):
         # Case 1: Consecutive conditional blocks
         if expr_index == 0:
             if len(graph.successors(self.cblck1)) != 1:
-                return False
+                return Refusal("The first conditional block does not have exactly one successor", self.cblck1)
             if len(graph.predecessors(self.cblck2)) != 1:
-                return False
+                return Refusal("The second conditional block does not have exactly one predecessor", self.cblck2)
             if len(graph.edges_between(self.cblck1, self.cblck2)) != 1:
-                return False
+                return Refusal(
+                    "The two conditional blocks are not connected by exactly one edge", self.cblck1, self.cblck2
+                )
 
             edge = graph.edges_between(self.cblck1, self.cblck2)[0]
             if edge.data.condition.as_string != "1":
-                return False
+                return Refusal("The edge between the two conditional blocks has a condition", edge)
             modified_symbols = edge.data.assignments.keys()
             for e in self.cblck1.all_interstate_edges():
                 modified_symbols |= e.data.assignments.keys()
@@ -50,26 +53,32 @@ class ConditionFusion(xf.MultiStateTransformation):
                 cnd is not None and cnd.get_free_symbols() & modified_symbols != set()
                 for cnd, _ in self.cblck2.branches
             ):
-                return False
+                return Refusal(
+                    "A condition of the second conditional block reads a symbol assigned in or after the first one",
+                    self.cblck2,
+                    self.cblck1,
+                )
 
             return True
 
         # Case 2: Nested conditional blocks
         if expr_index == 1:
             if len(graph.predecessors(self.cblck1)) != 0:
-                return False
+                return Refusal("The inner conditional block has predecessors", self.cblck1)
             if len(graph.successors(self.cblck1)) != 0:
-                return False
+                return Refusal("The inner conditional block has successors", self.cblck1)
 
             parent_cfg = self.cblck1.parent_graph
             if parent_cfg is None:
-                return False
+                return Refusal("The conditional block has no parent region", self.cblck1)
             parent_cfg = parent_cfg.parent_graph
             if not isinstance(parent_cfg, ConditionalBlock):
-                return False
+                return Refusal(
+                    "The conditional block is not nested directly in a branch of another conditional block", self.cblck1
+                )
             return True
 
-        return False
+        return Refusal("The transformation has no pattern with this index", expr_index)
 
     def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):
         if self.expr_index == 0:

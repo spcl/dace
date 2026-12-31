@@ -40,7 +40,7 @@ def test_a_map_output_into_an_enclosing_exit_is_not_fused():
     subgraph = SubgraphView(state, [n for e in inner for n in state.scope_subgraph(e).nodes()])
     fusion = SubgraphFusion()
     fusion.disjoint_subsets = True
-    assert fusion.can_be_applied(state, subgraph) is False
+    assert not fusion.can_be_applied(state, subgraph)
 
 
 if __name__ == "__main__":

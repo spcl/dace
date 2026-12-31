@@ -16,6 +16,7 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import helpers, transformation
 from dace.transformation.dataflow.tiling import MapTiling
+from dace.transformation.refusal import Refusal
 
 
 def to_3d_dims(dim_sizes: list) -> list:
@@ -126,12 +127,14 @@ class AddThreadBlockMap(transformation.SingleStateTransformation):
 
         # Only applicable to GPU_Device maps
         if map_entry.map.schedule != dtypes.ScheduleType.GPU_Device:
-            return False
+            return Refusal("The map does not have the GPU_Device schedule", map_entry, map_entry.map.schedule)
 
         # Check if any inner maps are GPU-scheduled (e.g., GPU_ThreadBlock)
         for _, inner_entry in helpers.get_internal_scopes(state, map_entry):
             if inner_entry.map.schedule in dtypes.GPU_SCHEDULES:
-                return False  # Already has GPU-scheduled inner scope — does not apply
+                return Refusal(
+                    "The map contains a map that already has a GPU schedule", map_entry, inner_entry
+                )  # Already has GPU-scheduled inner scope — does not apply
 
         # Check if the map is nested inside another GPU-scheduled map
         parent_map_tuple = helpers.get_parent_map(state, map_entry)
@@ -139,7 +142,9 @@ class AddThreadBlockMap(transformation.SingleStateTransformation):
             parent_map, parent_state = parent_map_tuple
 
             if parent_map.map.schedule in dtypes.GPU_SCHEDULES:
-                return False  # Nested inside a GPU scope — does not apply
+                return Refusal(
+                    "The map is nested in a map that already has a GPU schedule", map_entry, parent_map
+                )  # Nested inside a GPU scope — does not apply
 
             parent_map_tuple = helpers.get_parent_map(parent_state, parent_map)
 

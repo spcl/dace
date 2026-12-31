@@ -16,6 +16,7 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.sdfg.utils import set_nested_sdfg_parent_references
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 class ConditionMapInterchange(transformation.MultiStateTransformation):
@@ -33,7 +34,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
         # The conditional block should only contain one condition
         # Empty else branches can be preprocessed away
         if len(self.cond_block.branches) != 1:
-            return False
+            return Refusal("The conditional block does not have exactly one branch", self.cond_block)
         branch: ControlFlowRegion = self.cond_block.branches[0][1]
 
         # Each state in the branch is either empty or only contains maps
@@ -47,7 +48,9 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
                         for n in set(state.successors(node)) | set(state.predecessors(node))
                     )
                 ):
-                    return False
+                    return Refusal(
+                        "A node outside of a map is connected to nodes other than map entries and exits", node
+                    )
 
         return True
 

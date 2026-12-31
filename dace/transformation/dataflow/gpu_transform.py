@@ -10,6 +10,7 @@ from dace.sdfg.graph import SubgraphView
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.transformation import helpers, transformation
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -49,13 +50,13 @@ class GPUTransformMap(transformation.SingleStateTransformation):
 
             # Map schedules that are disallowed to transform to GPUs
             if candidate_map.schedule in [dtypes.ScheduleType.MPI] + dtypes.GPU_SCHEDULES:
-                return False
+                return Refusal("The map has an MPI or GPU schedule", map_entry, candidate_map.schedule)
             if sd.is_devicelevel_gpu(sdfg, graph, map_entry):
-                return False
+                return Refusal("The map is already inside a GPU kernel", map_entry)
 
             # Dynamic map ranges cannot become kernels
             if sd.has_dynamic_map_inputs(graph, map_entry):
-                return False
+                return Refusal("The range of the map depends on dynamic inputs", map_entry)
 
             # Ensure that map does not include internal arrays that are
             # allocated on non-default space
@@ -66,14 +67,16 @@ class GPUTransformMap(transformation.SingleStateTransformation):
                     and node.desc(sdfg).storage != dtypes.StorageType.Default
                     and node.desc(sdfg).storage != dtypes.StorageType.Register
                 ):
-                    return False
+                    return Refusal(
+                        "The map contains a container whose storage is neither Default nor Register", map_entry, node
+                    )
 
             # If one of the outputs is a stream, do not match
             map_exit = graph.exit_node(map_entry)
             for edge in graph.out_edges(map_exit):
                 dst = graph.memlet_path(edge)[-1].dst
                 if isinstance(dst, nodes.AccessNode) and isinstance(sdfg.arrays[dst.data], data.Stream):
-                    return False
+                    return Refusal("An output of the map is a stream", map_entry, dst)
 
             return True
         elif expr_index == 1:
@@ -81,7 +84,7 @@ class GPUTransformMap(transformation.SingleStateTransformation):
 
             # Disallow GPU transformation if already in device-level code
             if sd.is_devicelevel_gpu(sdfg, graph, reduce):
-                return False
+                return Refusal("The reduction is already inside a GPU kernel", reduce)
 
             return True
 

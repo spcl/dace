@@ -13,6 +13,7 @@ from dace.properties import Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation as pm
+from dace.transformation.refusal import Refusal
 
 
 class PythonConnectorRenamer(ast.NodeTransformer):
@@ -87,40 +88,46 @@ class TaskletFusion(pm.SingleStateTransformation):
     def expressions(cls):
         return [sdutil.node_path_graph(cls.t1, cls.data, cls.t2)]
 
-    def can_be_applied(self, graph: dace.SDFGState, expr_index: int, sdfg: dace.SDFG, permissive: bool = False) -> bool:
+    def can_be_applied(
+        self, graph: dace.SDFGState, expr_index: int, sdfg: dace.SDFG, permissive: bool = False
+    ) -> bool | Refusal:
         t1 = self.t1
         data = self.data
         t2 = self.t2
 
         # Both Tasklets must have the same language.
         if t1.language != t2.language:
-            return False
+            return Refusal("The two tasklets are written in different languages", t1, t2)
 
         # The AccessNode between the Tasklets must be a scalar.
         if data.desc(sdfg).total_size != 1:
-            return False
+            return Refusal("The container between the tasklets has more than one element", data)
 
         # Neither the first Tasklet nor the AccessNode may be used anywhere else.
         if graph.out_degree(t1) != 1 or graph.out_degree(data) != 1:
-            return False
+            return Refusal(
+                "The first tasklet or the container between the tasklets does not have exactly one outgoing edge",
+                t1,
+                data,
+            )
         if sum(1 for n in sdfg.data_nodes() if n.data == data.data) > 1:
-            return False
+            return Refusal("The container between the tasklets has other access nodes", data)
         # Interstate edges, conditions, loop statements and symbol mappings read data without an access node.
         if data.data in sdfg.data_read_without_access_nodes():
-            return False
+            return Refusal("The container between the tasklets is also read without an access node", data)
 
         # Try to parse the code to check that there is not more than one assignment.
         try:
             if t1.language == Language.Python:
                 if len(t1.code.code) != 1:
-                    return False
+                    return Refusal("The first tasklet does not consist of exactly one statement", t1)
                 if len(t1.code.code[0].targets) != 1:
-                    return False
+                    return Refusal("The first tasklet does not assign to exactly one target", t1)
             elif t1.language == Language.CPP:
                 if not re.match(r"^[_A-Za-z0-9]+\s*=[^;]*;?$", t1.code.as_string):
-                    return False
+                    return Refusal("The first tasklet does not consist of exactly one assignment", t1)
         except:
-            return False
+            return Refusal("The code of the first tasklet cannot be analyzed", t1)
 
         return True
 

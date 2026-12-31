@@ -8,6 +8,7 @@ from dace import data, dtypes, properties, subsets, symbolic
 from dace.sdfg import SDFG, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 def change_storage(sdfg: SDFG, storage: dtypes.StorageType):
@@ -54,10 +55,14 @@ class CopyToDevice(transformation.SingleStateTransformation):
             ) or (
                 isinstance(path[-1].dst, nodes.AccessNode) and isinstance(sdfg.arrays[path[-1].dst.data], data.Stream)
             ):
-                return False
+                return Refusal("An input or output of the nested SDFG is a stream", nested_sdfg, edge.data)
             # WCR outputs with arrays are not allowed
             if edge.data.wcr is not None and edge.data.subset.num_elements() != 1:
-                return False
+                return Refusal(
+                    "An output of the nested SDFG is a write-conflict resolution on more than one element",
+                    nested_sdfg,
+                    edge.data,
+                )
 
         return True
 

@@ -986,7 +986,7 @@ def test_mapfission_refuses_conditional_component_stays_valid():
                 for e in st.out_edges(me)
             )
             if has_cond:
-                assert MapFission.can_be_applied_to(sdfg, map_entry=me) is False
+                assert not MapFission.can_be_applied_to(sdfg, map_entry=me)
 
     sdfg.apply_transformations_repeated(MapFission)
     sdfg.validate()

@@ -16,6 +16,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import AbstractControlFlowRegion, SDFGState
 from dace.transformation import helpers as xfh
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 gpu_storage = [dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared, dtypes.StorageType.CPU_Pinned]
 
@@ -207,7 +208,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
         for node, _ in sdfg.all_nodes_recursive():
             # Consume scopes are currently unsupported
             if isinstance(node, (nodes.ConsumeEntry, nodes.ConsumeExit)):
-                return False
+                return Refusal("The SDFG contains a consume scope", node)
 
         for state in sdfg.states():
             schildren = state.scope_children()
@@ -217,7 +218,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
                 if isinstance(node, nodes.CodeNode) and any(
                     isinstance(e.dst, nodes.CodeNode) for e in state.out_edges(node)
                 ):
-                    return False
+                    return Refusal("A code node outside of any scope is connected directly to another code node", node)
         return True
 
     def _get_marked_inputs_and_outputs(self, state, entry_node) -> list:

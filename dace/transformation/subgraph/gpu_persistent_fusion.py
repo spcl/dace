@@ -8,6 +8,7 @@ from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import AbstractControlFlowRegion, ReturnBlock
+from dace.transformation.refusal import Refusal
 from dace.transformation.transformation import SubgraphTransformation
 
 
@@ -73,7 +74,7 @@ class GPUPersistentKernel(SubgraphTransformation):
     @staticmethod
     def can_be_applied(sdfg: SDFG, subgraph: SubgraphView):
         if not set(subgraph.nodes()).issubset(set(sdfg.nodes())):
-            return False
+            return Refusal("The subgraph contains blocks that are not at the top level of the SDFG", sdfg)
 
         subgraph_blocks = set()
         for nd in subgraph.nodes():
@@ -84,27 +85,30 @@ class GPUPersistentKernel(SubgraphTransformation):
 
         # A return inside the kernel would only leave the nested kernel SDFG, not the SDFG
         if any(isinstance(blk, ReturnBlock) for blk in subgraph_blocks):
-            return False
+            return Refusal("The subgraph contains a return, which would only leave the kernel")
 
         # All states need to be GPU states
         for state in subgraph_states:
-            if not GPUPersistentKernel.is_gpu_state(sdfg, state):
-                return False
+            result = GPUPersistentKernel.is_gpu_state(sdfg, state)
+            if not result:
+                return Refusal("A state of the subgraph cannot run on the GPU", state, cause=result)
 
         # for now exactly one inner and one outer entry state
         entry_states_in, entry_states_out = GPUPersistentKernel.get_entry_states(sdfg, subgraph)
-        if len(entry_states_in) != 1 or len(entry_states_out) > 1:
-            return False
+        if len(entry_states_in) != 1:
+            return Refusal("The subgraph is not entered through exactly one block", entry_states_in)
+        if len(entry_states_out) > 1:
+            return Refusal("More than one block outside of the subgraph leads into it", entry_states_out)
 
         entry_state_in = entry_states_in.pop()
         if len(entry_states_out) == 1 and len(sdfg.edges_between(entry_states_out.pop(), entry_state_in)) > 1:
-            return False
+            return Refusal("More than one edge leads into the entry block of the subgraph", entry_state_in)
 
         # for now only one outside state allowed, multiple inner exit states
         # allowed
         _, exit_states_out = GPUPersistentKernel.get_exit_states(sdfg, subgraph)
         if len(exit_states_out) > 1:
-            return False
+            return Refusal("The subgraph leads to more than one block outside of it", exit_states_out)
 
         # check reachability
         front = [entry_state_in]
@@ -117,7 +121,7 @@ class GPUPersistentKernel(SubgraphTransformation):
             reachable.update(unseen)
 
         if reachable != set(subgraph.nodes()):
-            return False
+            return Refusal("Some blocks of the subgraph cannot be reached from its entry block", entry_state_in)
 
         return True
 
@@ -331,7 +335,7 @@ class GPUPersistentKernel(SubgraphTransformation):
             sdfg.validate()
 
     @staticmethod
-    def is_gpu_state(sdfg: SDFG, state: SDFGState) -> bool:
+    def is_gpu_state(sdfg: SDFG, state: SDFGState) -> bool | Refusal:
 
         # Valid storrage types
         gpu_accessible = [
@@ -346,7 +350,11 @@ class GPUPersistentKernel(SubgraphTransformation):
                 type(node.desc(sdfg)) in [dace.data.Array, dace.data.Stream]
                 and node.desc(sdfg).storage not in gpu_accessible
             ):
-                return False
+                return Refusal(
+                    "A container is in a storage location that the GPU cannot access",
+                    node.data,
+                    node.desc(sdfg).storage,
+                )
 
         gpu_fused_schedules = [
             ScheduleType.Default,
@@ -357,7 +365,7 @@ class GPUPersistentKernel(SubgraphTransformation):
 
         for schedule in [n.map.schedule for n in state.nodes() if isinstance(n, nodes.MapEntry)]:
             if schedule not in gpu_fused_schedules:
-                return False
+                return Refusal("A map has a schedule that cannot be part of a GPU kernel", schedule)
 
         return True
 

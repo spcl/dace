@@ -14,6 +14,7 @@ from dace.sdfg import SDFG, SDFGState, dealias, graph, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import helpers
 from dace.transformation import transformation as pm
+from dace.transformation.refusal import Refusal
 
 # Helper methods #############################################################
 
@@ -286,19 +287,19 @@ class RedundantArray(pm.SingleStateTransformation):
 
         # Ensure out degree is one (only one target, which is out_array)
         if graph.out_degree(in_array) != 1:
-            return False
+            return Refusal("The access node to remove does not have exactly one outgoing edge", in_array)
 
         # Ensure it is not an isolated copy
         if graph.in_degree(in_array) == 0:
-            return False
+            return Refusal("Nothing writes to the access node to remove", in_array)
 
         # Make sure that the candidate is a transient variable
         if not in_desc.transient:
-            return False
+            return Refusal("The container to remove is not transient", in_array)
 
         # Skip structure views
         if isinstance(in_desc, data.StructureView) or isinstance(out_desc, data.StructureView):
-            return False
+            return Refusal("One of the two containers is a view of a structure", in_array, out_array)
 
         # 1. Get edge e1 and extract subsets for arrays A and B
         e1 = graph.edges_between(in_array, out_array)[0]
@@ -306,7 +307,7 @@ class RedundantArray(pm.SingleStateTransformation):
             a1_subset, b_subset = _validate_subsets(e1, sdfg.arrays)
         except (NotImplementedError, ValueError) as ex:
             warnings.warn(f"validate_subsets failed: {ex}")
-            return False
+            return Refusal("The source and destination subsets of the copy cannot be determined", e1)
 
         # Find the true in desc (in case in_array is a view).
         true_in_array = in_array
@@ -314,7 +315,7 @@ class RedundantArray(pm.SingleStateTransformation):
         if isinstance(in_desc, data.View):
             true_in_array = sdutil.get_last_view_node(graph, in_array)
             if not true_in_array:
-                return False
+                return Refusal("The container behind the first view cannot be determined", in_array)
             true_in_desc = sdfg.arrays[true_in_array.data]
         # Find the true out_desc (in case out_array is a view).
         true_out_array = out_array
@@ -323,14 +324,14 @@ class RedundantArray(pm.SingleStateTransformation):
         if isinstance(out_desc, data.View):
             true_out_array = sdutil.get_last_view_node(graph, out_array)
             if not true_out_array:
-                return False
+                return Refusal("The container behind the second view cannot be determined", out_array)
             true_out_desc = sdfg.arrays[true_out_array.data]
             true_out_subsets = [e.data.get_dst_subset(e, graph) for e in graph.in_edges(true_out_array)]
 
         # Fail in the case of A -> V(A) or V(A) -> A
         is_array_to_view = isinstance(in_desc, data.View) ^ isinstance(out_desc, data.View)
         if true_in_array is true_out_array and is_array_to_view:
-            return False
+            return Refusal("One of the two containers is a view of the other one", in_array, out_array)
 
         if not permissive:
             # Make sure the memlet covers the removed array
@@ -338,7 +339,7 @@ class RedundantArray(pm.SingleStateTransformation):
             subset.squeeze()
             shape = [sz for sz in in_desc.shape if sz != 1]
             if not _subset_has_shape(subset, shape):
-                return False
+                return Refusal("The copy does not read the whole container to remove", a1_subset, in_array)
 
             # NOTE: Library node check
             # The transformation must not apply in non-permissive mode if in_array is
@@ -364,10 +365,19 @@ class RedundantArray(pm.SingleStateTransformation):
                                 if isinstance(desc, data.View):
                                     n = sdutil.get_last_view_node(graph, b.src)
                                     if not n:
-                                        return False
+                                        return Refusal(
+                                            "A library node reads a view whose container cannot be determined",
+                                            a.src,
+                                            b.src,
+                                        )
                                     desc = sdfg.arrays[n.data]
                                     if desc is true_out_desc:
-                                        return False
+                                        return Refusal(
+                                            "A library node writes to the container to remove and reads the other one",
+                                            a.src,
+                                            in_array,
+                                            n,
+                                        )
 
             # In non-permissive mode, check if the state has two or more access nodes
             # for the output array. Definitely one of them (out_array) is a
@@ -390,7 +400,7 @@ class RedundantArray(pm.SingleStateTransformation):
                             subset, _ = _validate_subsets(e, sdfg.arrays, src_name=a.data)
                         except (NotImplementedError, ValueError) as ex:
                             warnings.warn(f"validate_subsets failed: {ex}")
-                            return False
+                            return Refusal("The source and destination subsets of a memlet cannot be determined", e)
                         for oset in true_out_subsets:
                             res = subsets.intersects(oset, subset)
                             if res == True or res is None:
@@ -412,23 +422,31 @@ class RedundantArray(pm.SingleStateTransformation):
                     # components), then it is definitely possible to have data
                     # races. Abort.
                     if not (has_bward_path or has_fward_path):
-                        return False
+                        return Refusal(
+                            "Another read of the container that is written has no defined order with the copy",
+                            a,
+                            true_out_array,
+                        )
                     # If there is a backward path then the (true) in_array must
                     # not be a direct successor of a.
                     try:
                         if has_bward_path and true_in_array in G.successors(a):
-                            return False
+                            return Refusal(
+                                "The state computes the container to remove from the container that is written",
+                                true_in_array,
+                                a,
+                            )
                     except NetworkXError:
                         # The exception occurs when access a is not in G.
                         # This happens when the access is inside a (Map) scope.
                         # In such a case, it is dangerous to apply the
                         # transformation.
-                        return False
+                        return Refusal("The container that is written is also read inside a scope", a)
 
         # Make sure that both arrays are using the same storage location
         # and are of the same type (e.g., Stream->Stream)
         if in_desc.storage != out_desc.storage:
-            return False
+            return Refusal("The two containers are not in the same storage", in_array, out_array)
         if type(in_desc) != type(out_desc):
             if isinstance(in_desc, data.View):
                 # Case View -> Access
@@ -440,16 +458,24 @@ class RedundantArray(pm.SingleStateTransformation):
 
                     for e in graph.in_edges(in_array):
                         if isinstance(e.src, Reduce):
-                            return False
+                            return Refusal("A reduction writes to the view to remove", e.src, in_array)
                     return True
-                return False
+                return Refusal(
+                    "The view to remove does not view the container it is copied to, or has a different shape",
+                    in_array,
+                    out_array,
+                )
             elif isinstance(out_desc, data.View):
                 # Case Access -> View
                 # If the View points to the Access (and has a different shape?)
                 # then we should (probably) not remove the Access.
                 e = sdutil.get_view_edge(graph, out_array)
                 if e and e.src is in_array and in_desc.shape != out_desc.shape:
-                    return False
+                    return Refusal(
+                        "The second container is a view of the container to remove with a different shape",
+                        out_array,
+                        in_array,
+                    )
 
                 # Check that the View's immediate successors are Accesses.
                 # Otherwise, the application of the transformation will result
@@ -459,24 +485,27 @@ class RedundantArray(pm.SingleStateTransformation):
                     for e in graph.out_edges(out_array)
                 ]
                 if any(not desc or isinstance(desc, data.View) for desc in view_successors_desc):
-                    return False
+                    return Refusal(
+                        "The view leads to another view or to a node that is not an access node",
+                        out_array,
+                    )
             else:
                 # Something else, for example, Stream
-                return False
+                return Refusal("The two containers are of different kinds", in_array, out_array)
         # Two views connected to each other
         elif isinstance(in_desc, data.View):
             # Merge will be ambiguous
             if "views" in in_array.in_connectors and "views" in out_array.out_connectors:
-                return False
+                return Refusal("Merging the two views leaves it open which container is viewed", in_array, out_array)
             return True
 
         # Find occurrences in this and other states
         occurrences = [n for n in sdfg.data_nodes() if n.data == in_array.data]
         if len(occurrences) > 1:
-            return False
+            return Refusal("The container to remove has other access nodes", in_array)
         # Interstate edges, conditions, loop statements and symbol mappings read data without an access node.
         if in_array.data in sdfg.data_read_without_access_nodes():
-            return False
+            return Refusal("The container to remove is also read without an access node", in_array)
 
         # 2. Iterate over the e2 edges
         for e2 in graph.in_edges(in_array):
@@ -485,10 +514,15 @@ class RedundantArray(pm.SingleStateTransformation):
                 _, a2_subset = _validate_subsets(e2, sdfg.arrays)
             except (NotImplementedError, ValueError) as ex:
                 warnings.warn(f"validate_subsets failed: {ex}")
-                return False
+                return Refusal("The source and destination subsets of a memlet cannot be determined", e2)
             # 2-b. Check whether a2_subset covers a1_subset
             if not a2_subset.covers(a1_subset):
-                return False
+                return Refusal(
+                    "The copy reads elements that are not written to the container to remove",
+                    a1_subset,
+                    a2_subset,
+                    in_array,
+                )
             # 2-c. Validate subsets in memlet tree
             # (should not be needed for valid SDGs)
             path = graph.memlet_tree(e2)
@@ -498,7 +532,7 @@ class RedundantArray(pm.SingleStateTransformation):
                         _validate_subsets(e3, sdfg.arrays, dst_name=in_array.data)
                     except (NotImplementedError, ValueError) as ex:
                         warnings.warn(f"validate_subsets failed: {ex}")
-                        return False
+                        return Refusal("The source and destination subsets of a memlet cannot be determined", e3)
 
             # 2-d. If array is connected to a nested SDFG or view and strides are unequal, skip
             if in_desc.strides != out_desc.strides:
@@ -511,15 +545,31 @@ class RedundantArray(pm.SingleStateTransformation):
                     if isinstance(source_edge.src, nodes.AccessNode):
                         if isinstance(source_edge.src.desc(sdfg), data.View):
                             if not permissive:
-                                return False
+                                return Refusal(
+                                    "A view writes to the container to remove, but the containers differ in strides",
+                                    source_edge.src,
+                                    in_array,
+                                    out_array,
+                                )
                     elif isinstance(source_edge.src, nodes.NestedSDFG):
                         if not permissive:
-                            return False
+                            return Refusal(
+                                "A nested SDFG writes to the container to remove, but the containers differ in strides",
+                                source_edge.src,
+                                in_array,
+                                out_array,
+                            )
                         conn = source_edge.src_conn
                         inner_desc = source_edge.src.sdfg.arrays[conn]
                         if inner_desc.strides != in_desc.strides:
                             # Cannot safely remove node without modifying strides and correctness
-                            return False
+                            return Refusal(
+                                "A nested SDFG writes to the container to remove with different strides",
+                                source_edge.src,
+                                in_array,
+                                inner_desc.strides,
+                                in_desc.strides,
+                            )
 
         return True
 
@@ -844,15 +894,15 @@ class RedundantSecondArray(pm.SingleStateTransformation):
 
         # Ensure in degree is one (only one source, which is in_array)
         if graph.in_degree(out_array) != 1:
-            return False
+            return Refusal("The access node to remove does not have exactly one incoming edge", out_array)
 
         # Make sure that the candidate is a transient variable
         if not out_desc.transient:
-            return False
+            return Refusal("The container to remove is not transient", out_array)
 
         # Skip structure views
         if isinstance(in_desc, data.StructureView) or isinstance(out_desc, data.StructureView):
-            return False
+            return Refusal("One of the two containers is a view of a structure", in_array, out_array)
 
         # 1. Get edge e1 and extract/validate subsets for arrays A and B
         e1 = graph.edges_between(in_array, out_array)[0]
@@ -860,16 +910,24 @@ class RedundantSecondArray(pm.SingleStateTransformation):
             a_subset, b1_subset = _validate_subsets(e1, sdfg.arrays)
         except (NotImplementedError, ValueError) as ex:
             warnings.warn(f"validate_subsets failed: {ex}")
-            return False
+            return Refusal("The source and destination subsets of the copy cannot be determined", e1)
 
         if a_subset and b1_subset and a_subset.dims() != b1_subset.dims():
             a_size = a_subset.size_exact()
             b_size = b1_subset.size_exact()
             if a_subset.dims() > b1_subset.dims():
                 if find_dims_to_pop2(a_size, b_size) is None:
-                    return False
+                    return Refusal(
+                        "The dimensions of the subsets that the copy reads and writes cannot be matched",
+                        a_subset,
+                        b1_subset,
+                    )
             elif find_dims_to_pop2(b_size, a_size) is None:
-                return False
+                return Refusal(
+                    "The dimensions of the subsets that the copy reads and writes cannot be matched",
+                    a_subset,
+                    b1_subset,
+                )
 
         # Find the true in desc (in case in_array is a view).
         true_in_array = in_array
@@ -878,7 +936,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         if isinstance(in_desc, data.View):
             true_in_array = sdutil.get_last_view_node(graph, in_array)
             if not true_in_array:
-                return False
+                return Refusal("The container behind the first view cannot be determined", in_array)
             true_in_desc = sdfg.arrays[true_in_array.data]
             true_in_subsets = [e.data.get_src_subset(e, graph) for e in graph.out_edges(true_in_array)]
         # Find the true out_desc (in case out_array is a view).
@@ -887,23 +945,23 @@ class RedundantSecondArray(pm.SingleStateTransformation):
         if isinstance(out_desc, data.View):
             true_out_array = sdutil.get_last_view_node(graph, out_array)
             if not true_out_array:
-                return False
+                return Refusal("The container behind the second view cannot be determined", out_array)
             true_out_desc = sdfg.arrays[true_out_array.data]
 
         # Fail in the case of A -> V(A) or V(A) -> A
         is_array_to_view = isinstance(in_desc, data.View) ^ isinstance(out_desc, data.View)
         if true_in_array is true_out_array and is_array_to_view:
-            return False
+            return Refusal("One of the two containers is a view of the other one", in_array, out_array)
 
         if not permissive:
             # Make sure the memlet covers the removed array
             if not b1_subset:
-                return False
+                return Refusal("The subset that the copy writes is not known", e1)
             subset = copy.deepcopy(b1_subset)
             subset.squeeze()
             shape = [sz for sz in out_desc.shape if sz != 1]
             if not _subset_has_shape(subset, shape):
-                return False
+                return Refusal("The copy does not write the whole container to remove", b1_subset, out_array)
 
             # NOTE: Library node check
             # The transformation must not apply if out_array is
@@ -929,10 +987,19 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                                 if isinstance(desc, data.View):
                                     n = sdutil.get_last_view_node(graph, b.dst)
                                     if not n:
-                                        return False
+                                        return Refusal(
+                                            "A library node writes to a view whose container cannot be determined",
+                                            a.dst,
+                                            b.dst,
+                                        )
                                     desc = sdfg.arrays[n.data]
                                     if desc is true_in_desc:
-                                        return False
+                                        return Refusal(
+                                            "A library node reads the container to remove and writes to the other one",
+                                            a.dst,
+                                            out_array,
+                                            n,
+                                        )
 
             # Check if the state has two or more access nodes
             # for in_array and at least one of them is a write access. There
@@ -956,7 +1023,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                                 _, subset = _validate_subsets(e, sdfg.arrays, dst_name=a.data)
                             except (NotImplementedError, ValueError) as ex:
                                 warnings.warn(f"validate_subsets failed: {ex}")
-                                return False
+                                return Refusal("The source and destination subsets of a memlet cannot be determined", e)
                             for iset in true_in_subsets:
                                 res = subsets.intersects(iset, subset)
                                 if res == True or res is None:
@@ -978,19 +1045,27 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                         # (disconnected components), then it is definitely
                         # possible to have data races. Abort.
                         if not (has_bward_path or has_fward_path):
-                            return False
+                            return Refusal(
+                                "Another write to the container that is read has no defined order with the copy",
+                                a,
+                                true_in_array,
+                            )
                         # If there is a forward path then a must not be a direct
                         # successor of the (true) out_array.
                         try:
                             if has_fward_path and a in G.successors(true_out_array):
-                                return False
+                                return Refusal(
+                                    "The container to remove is written back to the container it is copied from",
+                                    true_out_array,
+                                    a,
+                                )
                         except NetworkXError:
-                            return False
+                            return Refusal("The container to remove is accessed inside a scope", true_out_array)
 
         # Make sure that both arrays are using the same storage location
         # and are of the same type (e.g., Stream->Stream)
         if in_desc.storage != out_desc.storage:
-            return False
+            return Refusal("The two containers are not in the same storage", in_array, out_array)
         if type(in_desc) != type(out_desc):
             if isinstance(in_desc, data.View):
                 # Case View -> Access
@@ -998,7 +1073,11 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                 # then we should (probably) not remove the Access.
                 e = sdutil.get_view_edge(graph, in_array)
                 if e and e.dst is out_array and in_desc.shape != out_desc.shape:
-                    return False
+                    return Refusal(
+                        "The first container is a view of the container to remove with a different shape",
+                        in_array,
+                        out_array,
+                    )
                 # Check that the View's immediate ancestors are Accesses.
                 # Otherwise, the application of the transformation will result
                 # in an ambiguous View.
@@ -1006,7 +1085,10 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                     e.src.desc(sdfg) if isinstance(e.src, nodes.AccessNode) else None for e in graph.in_edges(in_array)
                 ]
                 if any(not desc or isinstance(desc, data.View) for desc in view_ancestors_desc):
-                    return False
+                    return Refusal(
+                        "The view is written by another view or by a node that is not an access node",
+                        in_array,
+                    )
             elif isinstance(out_desc, data.View):
                 # Case Access -> View
                 # If the View points to the Access and has the same shape,
@@ -1014,21 +1096,25 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                 e = sdutil.get_view_edge(graph, out_array)
                 if e and e.src is in_array and in_desc.shape == out_desc.shape:
                     return True
-                return False
+                return Refusal(
+                    "The view to remove does not view the container it is copied from, or has a different shape",
+                    out_array,
+                    in_array,
+                )
             else:
                 # Something else, for example, Stream
-                return False
+                return Refusal("The two containers are of different kinds", in_array, out_array)
         # Two views connected to each other
         elif isinstance(in_desc, data.View):
-            return False
+            return Refusal("Both containers are views", in_array, out_array)
 
         # Find occurrences in this and other states
         occurrences = [n for n in sdfg.data_nodes() if n.data == out_array.data]
         if len(occurrences) > 1:
-            return False
+            return Refusal("The container to remove has other access nodes", out_array)
         # Interstate edges, conditions, loop statements and symbol mappings read data without an access node.
         if out_array.data in sdfg.data_read_without_access_nodes():
-            return False
+            return Refusal("The container to remove is also read without an access node", out_array)
 
         # Check whether the data copied from the first datanode cover
         # the subsets of all the output edges of the second datanode.
@@ -1041,10 +1127,15 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                 b2_subset, _ = _validate_subsets(e2, sdfg.arrays)
             except (NotImplementedError, ValueError) as ex:
                 warnings.warn(f"validate_subsets failed: {ex}")
-                return False
+                return Refusal("The source and destination subsets of a memlet cannot be determined", e2)
             # 2-b. Check where b1_subset covers b2_subset
             if not b1_subset.covers(b2_subset):
-                return False
+                return Refusal(
+                    "Elements of the container to remove are read that the copy does not write",
+                    out_array,
+                    b2_subset,
+                    b1_subset,
+                )
             # 2-c. Validate subsets in memlet tree
             # (should not be needed for valid SDGs)
             path = graph.memlet_tree(e2)
@@ -1054,7 +1145,7 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                         _validate_subsets(e3, sdfg.arrays, src_name=out_array.data)
                     except (NotImplementedError, ValueError) as ex:
                         warnings.warn(f"validate_subsets failed: {ex}")
-                        return False
+                        return Refusal("The source and destination subsets of a memlet cannot be determined", e3)
 
             # 2-d. If array is connected to a nested SDFG or view and strides are unequal, skip
             if in_desc.strides != out_desc.strides:
@@ -1067,15 +1158,31 @@ class RedundantSecondArray(pm.SingleStateTransformation):
                     if isinstance(source_edge.dst, nodes.AccessNode):
                         if isinstance(source_edge.dst.desc(sdfg), data.View):
                             if not permissive:
-                                return False
+                                return Refusal(
+                                    "A view reads the container to remove, but the containers differ in strides",
+                                    source_edge.dst,
+                                    out_array,
+                                    in_array,
+                                )
                     elif isinstance(source_edge.dst, nodes.NestedSDFG):
                         if not permissive:
-                            return False
+                            return Refusal(
+                                "A nested SDFG reads the container to remove, but the containers differ in strides",
+                                source_edge.dst,
+                                out_array,
+                                in_array,
+                            )
                         conn = source_edge.dst_conn
                         inner_desc = source_edge.dst.sdfg.arrays[conn]
                         if inner_desc.strides != in_desc.strides:
                             # Cannot safely remove node without modifying strides and correctness
-                            return False
+                            return Refusal(
+                                "A nested SDFG reads the container to remove with other strides than its source has",
+                                source_edge.dst,
+                                out_array,
+                                inner_desc.strides,
+                                in_desc.strides,
+                            )
 
         return True
 
@@ -1315,46 +1422,65 @@ class SqueezeViewRemove(pm.SingleStateTransformation):
         out_desc = out_array.desc(sdfg)
 
         if state.out_degree(out_array) != 1:
-            return False
+            return Refusal("The view does not have exactly one outgoing edge", out_array)
 
         if not isinstance(out_desc, data.View):
-            return False
+            return Refusal("The second container is not a view", out_array)
 
         vedge = state.out_edges(out_array)[0]
         if vedge.data.data != out_array.data:  # Ensures subset comes from view
-            return False
+            return Refusal(
+                "The memlet that reads the view gives the subset of another container", vedge.data, out_array
+            )
         view_subset = copy.deepcopy(vedge.data.subset)
 
         aedge = state.edges_between(in_array, out_array)[0]
         if aedge.data.data != in_array.data:
-            return False
+            return Refusal(
+                "The memlet between the container and its view gives the subset of the view", aedge.data, in_array
+            )
         array_subset = copy.deepcopy(aedge.data.subset)
 
         vsqdims = view_subset.squeeze()
 
         # View may modify the behavior of a library node
         if not permissive and isinstance(vedge.dst, nodes.LibraryNode):
-            return False
+            return Refusal("A library node reads the view", vedge.dst, out_array)
 
         # Check that subsets are equivalent
         if array_subset != view_subset:
-            return False
+            return Refusal(
+                "The subset of the container differs from the subset of the view without its dimensions of size one",
+                array_subset,
+                view_subset,
+            )
 
         # Verify strides after squeeze
         astrides = tuple(in_desc.strides)  # s for i, s in enumerate(in_desc.strides) if i not in asqdims)
         vstrides = tuple(s for i, s in enumerate(out_desc.strides) if i in vsqdims)
         if astrides != vstrides:
-            return False
+            return Refusal(
+                "The strides of the container differ from those of the view without its dimensions of size one",
+                astrides,
+                vstrides,
+            )
 
         # If the destination node is an nsdfg and the view connects to an inout connector, then skip
         for e in state.memlet_path(vedge):
             if isinstance(e.dst, nodes.NestedSDFG):
                 dst_conn = e.dst_conn
                 if dst_conn in e.dst.out_connectors:
-                    return False
+                    return Refusal(
+                        "A nested SDFG reads the view through a connector that it also writes to",
+                        e.dst,
+                        out_array,
+                        dst_conn,
+                    )
 
         if _view_carries_a_connector(state, state.out_edges(out_array), out_desc, in_desc, False):
-            return False
+            return Refusal(
+                "A nested SDFG that reads the view describes it differently from the container", out_array, in_array
+            )
 
         return True
 
@@ -1404,46 +1530,65 @@ class UnsqueezeViewRemove(pm.SingleStateTransformation):
         out_desc = out_array.desc(sdfg)
 
         if state.in_degree(in_array) != 1:
-            return False
+            return Refusal("The view does not have exactly one incoming edge", in_array)
 
         if not isinstance(in_desc, data.View):
-            return False
+            return Refusal("The first container is not a view", in_array)
 
         vedge = state.in_edges(in_array)[0]
         if vedge.data.data != in_array.data:  # Ensures subset comes from view
-            return False
+            return Refusal(
+                "The memlet that writes to the view gives the subset of another container", vedge.data, in_array
+            )
         view_subset = copy.deepcopy(vedge.data.subset)
 
         aedge = state.edges_between(in_array, out_array)[0]
         if aedge.data.data != out_array.data:
-            return False
+            return Refusal(
+                "The memlet between the view and its container gives the subset of the view", aedge.data, out_array
+            )
         array_subset = copy.deepcopy(aedge.data.subset)
 
         asqdims = array_subset.squeeze()
 
         # View may modify the behavior of a library node
         if not permissive and isinstance(vedge.src, nodes.LibraryNode):
-            return False
+            return Refusal("A library node writes to the view", vedge.src, in_array)
 
         # Check that subsets are equivalent
         if array_subset != view_subset:
-            return False
+            return Refusal(
+                "The subset of the view differs from the subset of the container without its dimensions of size one",
+                view_subset,
+                array_subset,
+            )
 
         # Verify strides after squeeze
         vstrides = tuple(in_desc.strides)
         astrides = tuple(s for i, s in enumerate(out_desc.strides) if i in asqdims)
         if astrides != vstrides:
-            return False
+            return Refusal(
+                "The strides of the view differ from those of the container without its dimensions of size one",
+                vstrides,
+                astrides,
+            )
 
         # If the source node is an nsdfg and the view connects to an inout connector, then skip
         for e in state.memlet_path(vedge):
             if isinstance(e.src, nodes.NestedSDFG):
                 src_conn = e.src_conn
                 if src_conn in e.src.in_connectors:
-                    return False
+                    return Refusal(
+                        "A nested SDFG writes to the view through a connector that it also reads",
+                        e.src,
+                        in_array,
+                        src_conn,
+                    )
 
         if _view_carries_a_connector(state, state.in_edges(in_array), in_desc, out_desc, True):
-            return False
+            return Refusal(
+                "A nested SDFG that writes to the view describes it differently from the container", in_array, out_array
+            )
 
         return True
 
@@ -1480,12 +1625,17 @@ class UnsqueezeViewRemove(pm.SingleStateTransformation):
             pass
 
 
-def _is_slice(adesc: data.Array, vdesc: data.View) -> bool:
-    """Checks whether a View of an Array is a slice or not."""
+def _is_slice(adesc: data.Array, vdesc: data.View) -> bool | Refusal:
+    """Checks whether a View of an Array is a slice or not.
+
+    :param adesc: The descriptor of the Array.
+    :param vdesc: The descriptor of the View.
+    :return: True if the View is a slice, and the reason why it is not otherwise.
+    """
     # Explicitly fail in case of Views with more dimensions than the Array.
     # NOTE: We want to avoid matching slices produced with np.newaxis
     if len(vdesc.shape) > len(adesc.shape):
-        return False
+        return Refusal("The view has more dimensions than the array", vdesc.shape, adesc.shape)
     try:
         # Iterate over the View's strides.
         for vi, s in enumerate(vdesc.strides):
@@ -1498,16 +1648,18 @@ def _is_slice(adesc: data.Array, vdesc: data.View) -> bool:
             if (vdesc.shape[vi] <= adesc.shape[ai]) == True:
                 continue
             else:
-                return False
+                return Refusal(
+                    "A dimension of the view may be longer than that of the array", vdesc.shape[vi], adesc.shape[ai]
+                )
     except ValueError:  # list.index throws ValueError if a stride is not found
-        return False
+        return Refusal("A stride of the view is not a stride of the array", vdesc.strides, adesc.strides)
 
     return True
 
 
 def _sliced_dims(adesc: data.Array, vdesc: data.View) -> list[int]:
     """Returns the Array dimensions viewed by a slice-View.
-    NOTE: This method assumes that `_is_slice(adesc, vdesc) == True`.
+    NOTE: This method assumes that `_is_slice(adesc, vdesc)` is true.
     """
     return [adesc.strides.index(s) for s in vdesc.strides]
 
@@ -1532,29 +1684,30 @@ class RedundantReadSlice(pm.SingleStateTransformation):
 
         # Make sure that both arrays are using the same storage location.
         if in_desc.storage != out_desc.storage:
-            return False
+            return Refusal("The two containers are not in the same storage", in_array, out_array)
 
         # The match must be Array -> View
         if not (isinstance(in_desc, data.Array) and not isinstance(in_desc, data.View)):
-            return False
+            return Refusal("The first container is not an array, or is a view", in_array)
         if not isinstance(out_desc, data.View):
-            return False
+            return Refusal("The second container is not a view", out_array)
 
         # Ensure in degree is one (only one source, which is in_array)
         if graph.in_degree(out_array) != 1:
-            return False
+            return Refusal("The view does not have exactly one incoming edge", out_array)
 
         # The match must be Array -> View(Array), i.e.,
         # the View must point to the Array. Find the true out_desc.
         true_out_array = sdutil.get_last_view_node(graph, out_array)
         if not true_out_array:
-            return False
+            return Refusal("The container behind the view cannot be determined", out_array)
         if true_out_array is not in_array:
-            return False
+            return Refusal("The view does not view the array it is connected to", out_array, in_array)
 
         # Ensure that the View is a slice of the Array.
-        if not _is_slice(in_desc, out_desc):
-            return False
+        is_slice = _is_slice(in_desc, out_desc)
+        if not is_slice:
+            return Refusal("The view is not a slice of the array", out_array, in_array, cause=is_slice)
 
         # Get edge e1 and extract subsets for the Array and View
         e = graph.edges_between(in_array, out_array)[0]
@@ -1566,13 +1719,13 @@ class RedundantReadSlice(pm.SingleStateTransformation):
         # following must hold (after removing unit-sized dimensions):
         # a_subset.size() == v_subset.size() == out_desc.shape
         if not (a_subset and v_subset):
-            return False
+            return Refusal("The subset of the array or of the view is not known", e)
         out_shape = [s for s in out_desc.shape if s != 1]
         for subset in (a_subset, v_subset):
             tmp = copy.deepcopy(subset)
             tmp.squeeze()
             if not _subset_has_shape(tmp, out_shape):
-                return False
+                return Refusal("The memlet does not cover the whole view", subset, out_array)
 
         if not permissive:
             # Ensure the view is not an input to a library node, where it may change the behavior, and similarly is not
@@ -1582,14 +1735,23 @@ class RedundantReadSlice(pm.SingleStateTransformation):
                     sink_node = sink.dst
                     sink_conn = sink.dst_conn
                     if isinstance(sink_node, nodes.LibraryNode):
-                        return False
+                        return Refusal("A library node reads the view", sink_node, out_array)
                     if isinstance(sink_node, nodes.NestedSDFG):
                         if sink_conn in sink_node.sdfg.arrays and isinstance(out_desc, data.ArrayView):
                             ndesc = sink_node.sdfg.arrays[sink_conn]
                             if ndesc.strides != out_desc.strides or ndesc.dtype != out_desc.dtype:
-                                return False
+                                return Refusal(
+                                    "A nested SDFG reads the view with other strides or another data type",
+                                    sink_node,
+                                    out_array,
+                                )
                             if _connector_describes_view(ndesc, out_desc, in_desc):
-                                return False
+                                return Refusal(
+                                    "A nested SDFG that reads the view describes it differently from the array",
+                                    sink_node,
+                                    out_array,
+                                    in_array,
+                                )
 
         return True
 
@@ -1679,36 +1841,37 @@ class RedundantWriteSlice(pm.SingleStateTransformation):
 
         # Make sure that both arrays are using the same storage location.
         if in_desc.storage != out_desc.storage:
-            return False
+            return Refusal("The two containers are not in the same storage", in_array, out_array)
 
         # The match must be View -> Array
         if not (isinstance(out_desc, data.Array) and not isinstance(out_desc, data.View)):
-            return False
+            return Refusal("The second container is not an array, or is a view", out_array)
         if not isinstance(in_desc, data.View):
-            return False
+            return Refusal("The first container is not a view", in_array)
 
         # Ensure out degree is one (only one target, which is out_array)
         if graph.out_degree(in_array) != 1:
-            return False
+            return Refusal("The view does not have exactly one outgoing edge", in_array)
 
         # The match must be View(Array) -> Array , i.e.,
         # the View must point to the Array. Find the true in_desc.
         true_in_array = sdutil.get_last_view_node(graph, in_array)
         if not true_in_array:
-            return False
+            return Refusal("The container behind the view cannot be determined", in_array)
         if true_in_array is not out_array:
-            return False
+            return Refusal("The view does not view the array it is connected to", in_array, out_array)
 
         # If the View receives data from a reduction, fail.
         from dace.libraries.standard import Reduce
 
         for e in graph.in_edges(in_array):
             if isinstance(e.src, Reduce):
-                return False
+                return Refusal("A reduction writes to the view", e.src, in_array)
 
         # Ensure that the View is a slice of the Array.
-        if not _is_slice(out_desc, in_desc):
-            return False
+        is_slice = _is_slice(out_desc, in_desc)
+        if not is_slice:
+            return Refusal("The view is not a slice of the array", in_array, out_array, cause=is_slice)
 
         # Get edge e1 and extract subsets for the Array and View
         e = graph.edges_between(in_array, out_array)[0]
@@ -1720,13 +1883,13 @@ class RedundantWriteSlice(pm.SingleStateTransformation):
         # following must hold:
         # a_subset.size() == v_subset.size() == in_desc.shape
         if not (a_subset and v_subset):
-            return False
+            return Refusal("The subset of the array or of the view is not known", e)
         in_shape = [s for s in in_desc.shape if s != 1]
         for subset in (a_subset, v_subset):
             tmp = copy.deepcopy(subset)
             tmp.squeeze()
             if not _subset_has_shape(tmp, in_shape):
-                return False
+                return Refusal("The memlet does not cover the whole view", subset, in_array)
 
         if not permissive:
             # Ensure the view is not an output from a library node, where it may change the behavior, and similarly is
@@ -1736,14 +1899,23 @@ class RedundantWriteSlice(pm.SingleStateTransformation):
                     source_node = source.src
                     source_conn = source.src_conn
                     if isinstance(source_node, nodes.LibraryNode):
-                        return False
+                        return Refusal("A library node writes to the view", source_node, in_array)
                     if isinstance(source_node, nodes.NestedSDFG):
                         if source_conn in source_node.sdfg.arrays and isinstance(in_desc, data.ArrayView):
                             ndesc = source_node.sdfg.arrays[source_conn]
                             if ndesc.strides != in_desc.strides or ndesc.dtype != in_desc.dtype:
-                                return False
+                                return Refusal(
+                                    "A nested SDFG writes to the view with other strides or another data type",
+                                    source_node,
+                                    in_array,
+                                )
                             if _connector_describes_view(ndesc, in_desc, out_desc):
-                                return False
+                                return Refusal(
+                                    "A nested SDFG that writes to the view describes it differently from the array",
+                                    source_node,
+                                    in_array,
+                                    out_array,
+                                )
 
         return True
 
@@ -1847,14 +2019,14 @@ class RemoveSliceView(pm.SingleStateTransformation):
 
         # Ensure view
         if not isinstance(desc, data.View):
-            return False
+            return Refusal("The container is not a view", self.view)
         if isinstance(desc, data.StructureView):
-            return False
+            return Refusal("The container is a view of a structure", self.view)
 
         # Get viewed node and non-viewed edges
         view_edge = sdutil.get_view_edge(state, self.view)
         if view_edge is None:
-            return False
+            return Refusal("The edge between the view and the container it views cannot be determined", self.view)
 
         # Gather metadata
         viewed: nodes.AccessNode
@@ -1886,14 +2058,28 @@ class RemoveSliceView(pm.SingleStateTransformation):
                     sink_node = sink.dst if is_src else sink.src
                     sink_conn = sink.dst_conn if is_src else sink.src_conn
                     if isinstance(sink_node, nodes.LibraryNode) and not identity:
-                        return False
+                        return Refusal(
+                            "A library node uses the view, which is not the whole container in the same layout",
+                            sink_node,
+                            self.view,
+                            viewed,
+                        )
                     if isinstance(sink_node, nodes.NestedSDFG):
                         if sink_conn in sink_node.sdfg.arrays:
                             ndesc = sink_node.sdfg.arrays[sink_conn]
                             if ndesc.strides != desc.strides or ndesc.dtype != desc.dtype:
-                                return False
+                                return Refusal(
+                                    "A nested SDFG uses the view with other strides or another data type",
+                                    sink_node,
+                                    self.view,
+                                )
                             if _connector_describes_view(ndesc, desc, viewed.desc(sdfg)):
-                                return False
+                                return Refusal(
+                                    "A nested SDFG that uses the view describes it differently from its container",
+                                    sink_node,
+                                    self.view,
+                                    viewed,
+                                )
 
         ########################################################
         # Semantic feasibility: ensure memlets can be safely collapsed/modified to match the original access node.
@@ -1901,10 +2087,14 @@ class RemoveSliceView(pm.SingleStateTransformation):
         # If descriptor type changed, bail
         vdesc = viewed.desc(sdfg)
         if vdesc.dtype != desc.dtype:
-            return False
+            return Refusal(
+                "The view has another data type than the container it views", self.view, desc.dtype, viewed, vdesc.dtype
+            )
 
         if sdutil.map_view_to_array(desc, vdesc, subset) is None:
-            return False
+            return Refusal(
+                "The dimensions of the view cannot be matched to those of the container", self.view, viewed, subset
+            )
 
         return True
 
@@ -1991,7 +2181,7 @@ class RemoveIntermediateWrite(pm.SingleStateTransformation):
         # The output edges must have empty Memlets
         edges = state.edges_between(self.write, self.map_exit)
         if any(not e.data.is_empty() for e in edges):
-            return False
+            return Refusal("Data moves between the access node and the map exit", self.write, self.map_exit)
 
         # The input edges must either depend on all the Map parameters or have WCR.
         for edge in state.in_edges(self.write):
@@ -1999,7 +2189,12 @@ class RemoveIntermediateWrite(pm.SingleStateTransformation):
                 continue
             fsymbols = [str(s) for s in edge.data.free_symbols]
             if any(p not in fsymbols for p in self.map_exit.map.params):
-                return False
+                return Refusal(
+                    "The access node is written without a reduction and independently of a map parameter",
+                    self.write,
+                    edge.data,
+                    self.map_exit,
+                )
 
         return True
 

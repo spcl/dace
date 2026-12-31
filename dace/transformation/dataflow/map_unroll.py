@@ -8,6 +8,7 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 class MapUnroll(transformation.SingleStateTransformation):
@@ -31,7 +32,7 @@ class MapUnroll(transformation.SingleStateTransformation):
         map_entry = self.map_entry
         # Must be top-level map
         if graph.scope_dict()[map_entry] is not None:
-            return False
+            return Refusal("The map is nested in another map", map_entry)
         # All map ranges must be constant
         try:
             for begin, end, step in map_entry.map.range:
@@ -39,7 +40,7 @@ class MapUnroll(transformation.SingleStateTransformation):
                 symbolic.evaluate(end, sdfg.constants)
                 symbolic.evaluate(step, sdfg.constants)
         except TypeError:
-            return False
+            return Refusal("The range of the map is not constant", map_entry.map.range)
         return True
 
     def apply(self, state: SDFGState, sdfg: SDFG):

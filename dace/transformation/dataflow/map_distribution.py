@@ -12,6 +12,7 @@ from dace import data, subsets, symbolic
 from dace.sdfg import dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation as pm
+from dace.transformation.refusal import Refusal
 from dace.transformation.subgraph.helpers import subgraph_from_maps
 
 
@@ -31,11 +32,20 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
         params = [dace.symbol(p) for p in map_entry.map.params]
 
         if "commsize" in map_entry.map.range.free_symbols:
-            return False
+            return Refusal(
+                "The map range depends on the number of MPI processes, so the map is already distributed",
+                map_entry.map.range,
+            )
         if "Px" in map_entry.map.range.free_symbols:
-            return False
+            return Refusal(
+                "The map range depends on the number of rows of the process grid, so the map is already distributed",
+                map_entry.map.range,
+            )
         if "Py" in map_entry.map.range.free_symbols:
-            return False
+            return Refusal(
+                "The map range depends on the number of columns of the process grid, so the map is already distributed",
+                map_entry.map.range,
+            )
 
         # If the map iterators are used in the code of a Tasklet,
         # then we cannot flatten them (currently).
@@ -44,7 +54,7 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
             if isinstance(node, dace.nodes.CodeNode):
                 for p in params:
                     if str(p) in node.free_symbols:
-                        return False
+                        return Refusal("A map parameter is used in the code of a node in the map", p, node)
 
         inputs = dict()
         for _, _, _, _, m in graph.out_edges(map_entry):
@@ -63,19 +73,26 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
                     continue
                 for a in accesses:
                     if a.num_elements() != 1:
-                        return False
+                        return Refusal(
+                            "A memlet in the map reads more or less than one element of a container", a, desc
+                        )
                     indices = a.min_element()
                     unmatched_indices = set(params)
                     unmatched_indices.difference_update(indices)
                     if len(unmatched_indices) > 0:
-                        return False
+                        return Refusal(
+                            "A memlet that reads a container in the map is not indexed by every map parameter",
+                            a,
+                            desc,
+                            unmatched_indices,
+                        )
             else:
-                return False
+                return Refusal("The map reads a container that is neither a scalar nor an array", desc)
 
         outputs = dict()
         for _, _, _, _, m in graph.in_edges(map_exit):
             if m.wcr:
-                return False
+                return Refusal("An output of the map uses write-conflict resolution", m)
             desc = sdfg.arrays[m.data]
             if desc not in outputs.keys():
                 outputs[desc] = []
@@ -85,16 +102,23 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
             if isinstance(desc, (dace.data.Array, dace.data.View)):
                 for a in accesses:
                     if a.num_elements() != 1:
-                        return False
+                        return Refusal(
+                            "A memlet in the map writes more or less than one element of a container", a, desc
+                        )
                     indices = a.min_element()
                     unmatched_indices = set(params)
                     for idx in indices:
                         if idx in unmatched_indices:
                             unmatched_indices.remove(idx)
                     if len(unmatched_indices) > 0:
-                        return False
+                        return Refusal(
+                            "A memlet that writes a container in the map is not indexed by every map parameter",
+                            a,
+                            desc,
+                            unmatched_indices,
+                        )
             else:
-                return False
+                return Refusal("The map writes a container that is not an array", desc)
 
         return True
 
@@ -243,14 +267,23 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
         map_exit = graph.exit_node(map_entry)
         params = [dace.symbol(p) for p in map_entry.map.params]
         if len(params) != 2:
-            return False
+            return Refusal("The map does not have exactly two dimensions", map_entry)
 
         if "commsize" in map_entry.map.range.free_symbols:
-            return False
+            return Refusal(
+                "The map range depends on the number of MPI processes, so the map is already distributed",
+                map_entry.map.range,
+            )
         if "Px" in map_entry.map.range.free_symbols:
-            return False
+            return Refusal(
+                "The map range depends on the number of rows of the process grid, so the map is already distributed",
+                map_entry.map.range,
+            )
         if "Py" in map_entry.map.range.free_symbols:
-            return False
+            return Refusal(
+                "The map range depends on the number of columns of the process grid, so the map is already distributed",
+                map_entry.map.range,
+            )
 
         inputs = dict()
         for _, _, _, _, m in graph.out_edges(map_entry):
@@ -268,22 +301,29 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
                 if list(desc.shape) == [1]:
                     continue
                 if len(desc.shape) != 2:
-                    return False
+                    return Refusal("The map reads an array that does not have exactly two dimensions", desc)
                 for a in accesses:
                     if a.num_elements() != 1:
-                        return False
+                        return Refusal(
+                            "A memlet in the map reads more or less than one element of a container", a, desc
+                        )
                     indices = a.min_element()
                     unmatched_indices = set(params)
                     unmatched_indices.difference_update(indices)
                     if len(unmatched_indices) > 0:
-                        return False
+                        return Refusal(
+                            "A memlet that reads a container in the map is not indexed by every map parameter",
+                            a,
+                            desc,
+                            unmatched_indices,
+                        )
             else:
-                return False
+                return Refusal("The map reads a container that is neither a scalar nor an array", desc)
 
         outputs = dict()
         for _, _, _, _, m in graph.in_edges(map_exit):
             if m.wcr:
-                return False
+                return Refusal("An output of the map uses write-conflict resolution", m)
             desc = sdfg.arrays[m.data]
             if desc not in outputs.keys():
                 outputs[desc] = []
@@ -292,19 +332,26 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
         for desc, accesses in outputs.items():
             if isinstance(desc, (dace.data.Array, dace.data.View)):
                 if len(desc.shape) != 2:
-                    return False
+                    return Refusal("The map writes an array that does not have exactly two dimensions", desc)
                 for a in accesses:
                     if a.num_elements() != 1:
-                        return False
+                        return Refusal(
+                            "A memlet in the map writes more or less than one element of a container", a, desc
+                        )
                     indices = a.min_element()
                     unmatched_indices = set(params)
                     for idx in indices:
                         if idx in unmatched_indices:
                             unmatched_indices.remove(idx)
                     if len(unmatched_indices) > 0:
-                        return False
+                        return Refusal(
+                            "A memlet that writes a container in the map is not indexed by every map parameter",
+                            a,
+                            desc,
+                            unmatched_indices,
+                        )
             else:
-                return False
+                return Refusal("The map writes a container that is not an array", desc)
 
         return True
 
@@ -507,19 +554,19 @@ class RedundantComm2D(pm.SingleStateTransformation):
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         gather = self.gather
         if "_block_sizes" not in gather.in_connectors:
-            return False
+            return Refusal("The first tasklet is not a gather operation with block sizes", gather)
         scatter = self.scatter
         if "_gdescriptor" not in scatter.out_connectors:
-            return False
+            return Refusal("The second tasklet is not a scatter operation with a global descriptor", scatter)
         in_array = self.in_array
         out_array = self.out_array
         in_desc = in_array.desc(sdfg)
         out_desc = out_array.desc(sdfg)
         if len(in_desc.shape) != 2:
-            return False
+            return Refusal("The gathered array does not have exactly two dimensions", in_array, in_desc.shape)
         if in_desc.shape == out_desc.shape:
             return True
-        return False
+        return Refusal("The gathered and the scattered array have different shapes", in_desc.shape, out_desc.shape)
 
     def apply(self, graph, sdfg):
         in_array = self.in_array
@@ -590,13 +637,17 @@ class StencilOperation(pm.SingleStateTransformation):
                 first_access = None
                 for a in accesses:
                     if a.num_elements() != 1:
-                        return False
+                        return Refusal(
+                            "A memlet in the map reads more or less than one element of a container", a, desc
+                        )
                     if first_access:
                         new_access = deepcopy(a)
                         new_access.offset(first_access, True)
                         for idx in new_access.min_element():
                             if not isinstance(idx, Number):
-                                return False
+                                return Refusal(
+                                    "The distance between two reads of the same container is not a number", idx, desc
+                                )
                             if idx != 0:
                                 stencil_found = True
                     else:
@@ -608,20 +659,27 @@ class StencilOperation(pm.SingleStateTransformation):
                             bidx = idx
                         elif isinstance(idx, sympy.Add):
                             if len(idx.free_symbols) != 1:
-                                return False
+                                return Refusal("An index of a read does not depend on exactly one symbol", idx, a, desc)
                             bidx = list(idx.free_symbols)[0]
                         else:
-                            return False
+                            return Refusal(
+                                "An index of a read is neither a symbol nor a symbol with an offset", idx, a, desc
+                            )
                         unmatched_indices.discard(bidx)
                     if len(unmatched_indices) > 0:
-                        return False
+                        return Refusal(
+                            "A memlet that reads a container in the map is not indexed by every map parameter",
+                            a,
+                            desc,
+                            unmatched_indices,
+                        )
             else:
-                return False
+                return Refusal("The map reads a container that is neither a scalar nor an array", desc)
 
         outputs = dict()
         for _, _, _, _, m in graph.in_edges(map_exit):
             if m.wcr:
-                return False
+                return Refusal("An output of the map uses write-conflict resolution", m)
             desc = sdfg.arrays[m.data]
             if desc not in outputs.keys():
                 outputs[desc] = []
@@ -631,7 +689,7 @@ class StencilOperation(pm.SingleStateTransformation):
             if isinstance(desc, (dace.data.Array, dace.data.View)):
                 for a in accesses:
                     if a.num_elements() > 1:
-                        return False
+                        return Refusal("A memlet in the map writes more than one element of a container", a, desc)
                     indices = a.min_element()
                     unmatched_indices = set(params)
                     for idx in indices:
@@ -639,18 +697,29 @@ class StencilOperation(pm.SingleStateTransformation):
                             bidx = idx
                         elif isinstance(idx, sympy.Add):
                             if len(idx.free_symbols) != 1:
-                                return False
+                                return Refusal(
+                                    "An index of a write does not depend on exactly one symbol", idx, a, desc
+                                )
                             bidx = list(idx.free_symbols)[0]
                         else:
-                            return False
+                            return Refusal(
+                                "An index of a write is neither a symbol nor a symbol with an offset", idx, a, desc
+                            )
                         if bidx in unmatched_indices:
                             unmatched_indices.remove(bidx)
                     if len(unmatched_indices) > 0:
-                        return False
+                        return Refusal(
+                            "A memlet that writes a container in the map is not indexed by every map parameter",
+                            a,
+                            desc,
+                            unmatched_indices,
+                        )
             else:
-                return False
+                return Refusal("The map writes a container that is not an array", desc)
 
-        return stencil_found
+        if not stencil_found:
+            return Refusal("The map does not read any array at more than one offset", map_entry)
+        return True
 
     def apply(self, graph: dace.SDFGState, sdfg: dace.SDFG):
         pass
@@ -692,18 +761,20 @@ class OuterProductOperation(pm.SingleStateTransformation):
                     unmatched_indices = set(params)
                     for idx in indices:
                         if not isinstance(idx, sympy.Symbol):
-                            return False
+                            return Refusal("An index of a read is not a symbol", idx, a, desc)
                         unmatched_indices.discard(idx)
                     if len(unmatched_indices) == 0:
-                        return False
+                        return Refusal(
+                            "A memlet that reads a container in the map is indexed by every map parameter", a, desc
+                        )
                     outer_product_found = True
             else:
-                return False
+                return Refusal("The map reads a container that is neither a scalar nor an array", desc)
 
         outputs = dict()
         for _, _, _, _, m in graph.in_edges(map_exit):
             if m.wcr:
-                return False
+                return Refusal("An output of the map uses write-conflict resolution", m)
             desc = sdfg.arrays[m.data]
             if desc not in outputs.keys():
                 outputs[desc] = []
@@ -713,18 +784,27 @@ class OuterProductOperation(pm.SingleStateTransformation):
             if isinstance(desc, (dace.data.Array, dace.data.View)):
                 for a in accesses:
                     if a.num_elements() != 1:
-                        return False
+                        return Refusal(
+                            "A memlet in the map writes more or less than one element of a container", a, desc
+                        )
                     indices = a.min_element()
                     unmatched_indices = set(params)
                     for idx in indices:
                         if idx in unmatched_indices:
                             unmatched_indices.remove(idx)
                     if len(unmatched_indices) > 0:
-                        return False
+                        return Refusal(
+                            "A memlet that writes a container in the map is not indexed by every map parameter",
+                            a,
+                            desc,
+                            unmatched_indices,
+                        )
             else:
-                return False
+                return Refusal("The map writes a container that is not an array", desc)
 
-        return outer_product_found
+        if not outer_product_found:
+            return Refusal("The map does not read any array with more than one element", map_entry)
+        return True
 
     def apply(self, graph: dace.SDFGState, sdfg: dace.SDFG):
         pass
@@ -748,7 +828,7 @@ class Reduction1Operation(pm.SingleStateTransformation):
         outputs = dict()
         for _, _, _, _, m in graph.out_edges(map_exit):
             if not m.wcr:
-                return False
+                return Refusal("An output of the map does not use write-conflict resolution", m)
             desc = sdfg.arrays[m.data]
             if desc not in outputs.keys():
                 outputs[desc] = []
@@ -760,9 +840,9 @@ class Reduction1Operation(pm.SingleStateTransformation):
             elif isinstance(desc, (dace.data.Array, dace.data.View)):
                 for a in accesses:
                     if a.num_elements() != 1:
-                        return False
+                        return Refusal("The map writes more or less than one element of a container", a, desc)
             else:
-                return False
+                return Refusal("The map writes a container that is neither a scalar nor an array", desc)
 
         return True
 
@@ -801,14 +881,20 @@ class ReductionNOperation(pm.SingleStateTransformation):
             desc = sdfg.arrays[m.data]
             if not m.wcr:
                 if desc not in inputs.keys():
-                    return False
+                    return Refusal(
+                        "The map writes a container without write-conflict resolution and does not read it", m.data
+                    )
                 access_found = False
                 for a in inputs[desc]:
                     if a == m.subset:
                         access_found = True
                         break
                 if not access_found:
-                    return False
+                    return Refusal(
+                        "The map writes a subset of a container without write-conflict resolution and does not read the same subset",
+                        m.subset,
+                        m.data,
+                    )
             if desc not in outputs.keys():
                 outputs[desc] = []
             outputs[desc].append(m.subset)
@@ -817,14 +903,21 @@ class ReductionNOperation(pm.SingleStateTransformation):
             if isinstance(desc, (dace.data.Array, dace.data.View)):
                 for a in accesses:
                     if a.num_elements() != 1:
-                        return False
+                        return Refusal(
+                            "A memlet in the map writes more or less than one element of a container", a, desc
+                        )
                     indices = a.min_element()
                     unmatched_indices = set(params)
                     unmatched_indices.difference_update(indices)
                     if len(unmatched_indices) == len(params):
-                        return False
+                        return Refusal(
+                            "A memlet that writes a container in the map is not indexed by any map parameter",
+                            a,
+                            desc,
+                            params,
+                        )
             else:
-                return False
+                return Refusal("The map writes a container that is not an array", desc)
 
         return True
 

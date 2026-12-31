@@ -14,6 +14,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.transformation import transformation as xf
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -155,7 +156,8 @@ class InLocalStorage(LocalStorage):
             for edge in graph.edges_between(node_a, node_b):
                 if edge.data.data is not None:
                     return True
-        return False
+            return Refusal("No data moves between the two scope entries", node_a, node_b)
+        return Refusal("The two nodes are not both scope entries", node_a, node_b)
 
 
 @make_properties
@@ -174,4 +176,5 @@ class OutLocalStorage(LocalStorage):
                 # AccumulateTransient instead)
                 if edge.data.data is not None and edge.data.wcr is None:
                     return True
-        return False
+            return Refusal("No data moves between the two scope exits without a reduction", node_a, node_b)
+        return Refusal("The two nodes are not both scope exits", node_a, node_b)

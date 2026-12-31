@@ -18,6 +18,7 @@ from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.dataflow.map_for_loop import MapToForLoop
 from dace.transformation.dataflow.strip_mining import StripMining
+from dace.transformation.refusal import Refusal
 from dace.transformation.subgraph import SubgraphFusion, helpers
 
 
@@ -149,7 +150,7 @@ class StencilTiling(transformation.SubgraphTransformation):
         return (children_dict, parent_dict, sink_maps)
 
     @staticmethod
-    def can_be_applied(sdfg, subgraph) -> bool:
+    def can_be_applied(sdfg, subgraph) -> bool | Refusal:
         # get highest scope maps
         graph = subgraph.graph
         map_entries = helpers.get_outermost_scope_maps(sdfg, graph, subgraph)
@@ -157,7 +158,7 @@ class StencilTiling(transformation.SubgraphTransformation):
 
         # 1.1: There has to be more than one outermost scope map entry
         if len(map_entries) <= 1:
-            return False
+            return Refusal("The subgraph has fewer than two outermost maps")
 
         # 1.2: check basic constraints:
         # - all parameters have to be the same (this implies same length)
@@ -170,11 +171,11 @@ class StencilTiling(transformation.SubgraphTransformation):
 
         for map_entry in map_entries:
             if map_entry.map.params != params:
-                return False
+                return Refusal("The maps have different parameters", first_map, map_entry)
             if map_entry.map.range.strides() != strides:
-                return False
+                return Refusal("The maps have different strides", first_map, map_entry)
             if map_entry.map.schedule != schedule:
-                return False
+                return Refusal("The maps have different schedules", first_map, map_entry)
 
         # 1.3: check whether all map entries only differ by a const amount
         max_amount = 0
@@ -182,32 +183,33 @@ class StencilTiling(transformation.SubgraphTransformation):
         for map_entry in map_entries:
             for r1, r2 in zip(map_entry.map.range, first_entry.map.range):
                 if len((r1[0] - r2[0]).free_symbols) > 0:
-                    return False
+                    return Refusal("The starts of the map ranges do not differ by a constant", first_entry, map_entry)
                 else:
                     max_amount = max(max_amount, abs(r1[0] - r2[0]))
                 if len((r1[1] - r2[1]).free_symbols) > 0:
-                    return False
+                    return Refusal("The ends of the map ranges do not differ by a constant", first_entry, map_entry)
                 else:
                     max_amount = max(max_amount, abs(r1[1] - r2[1]))
 
         # in case there is nothing to tile
         if max_amount == 0:
-            return False
+            return Refusal("The maps have the same ranges, so there is no stencil to tile")
 
         # get intermediate_nodes, out_nodes from SubgraphFusion Transformation
         try:
             node_config = SubgraphFusion.get_adjacent_nodes(sdfg, graph, map_entries)
             (_, intermediate_nodes, out_nodes) = node_config
         except NotImplementedError:
-            return False
+            return Refusal("An access node between the maps is also written from outside of the maps")
 
         # 1.4: check topological feasibility
-        if not SubgraphFusion.check_topo_feasibility(sdfg, graph, map_entries, intermediate_nodes, out_nodes):
-            return False
+        result = SubgraphFusion.check_topo_feasibility(sdfg, graph, map_entries, intermediate_nodes, out_nodes)
+        if not result:
+            return Refusal("The maps cannot be executed as one", cause=result)
         # 1.5 nodes that are both intermediate and out nodes
         # are not supported in StencilTiling
         if len(intermediate_nodes & out_nodes) > 0:
-            return False
+            return Refusal("An access node between the maps is also used after the maps")
 
         # 1.6 check that we only deal with compressible transients
 
@@ -215,7 +217,7 @@ class StencilTiling(transformation.SubgraphTransformation):
             sdfg, graph, intermediate_nodes, map_entries, map_exits
         )
         if any(s == False for s in subgraph_contains_data.values()):
-            return False
+            return Refusal("A container between the maps is not transient or is also used elsewhere")
 
         # get coverages for every map entry
         coverages = {}
@@ -259,7 +261,12 @@ class StencilTiling(transformation.SubgraphTransformation):
                     if children_coverage is None:
                         # no coverage for this data_name in children
                         # this is not supported
-                        return False
+                        return Refusal(
+                            "A map does not read a container that a preceding map writes",
+                            child_entry,
+                            map_entry,
+                            data_name,
+                        )
                     # extend mapping map_parameter -> coverage
                     # by the previous mapping
 
@@ -272,11 +279,18 @@ class StencilTiling(transformation.SubgraphTransformation):
                         params1 = symbolic.symlist(memlets[map_entry][1][data_name][i]).keys()
                         params2 = symbolic.symlist(memlets[child_entry][0][data_name][i]).keys()
                         if params1 != params2:
-                            return False
+                            return Refusal(
+                                "Two maps access the same dimension of a container with different parameters",
+                                map_entry,
+                                child_entry,
+                                data_name,
+                            )
                         params = params1
                         if len(params) > 1:
                             # this is not supported
-                            return False
+                            return Refusal(
+                                "An access to a dimension of a container uses more than one map parameter", data_name
+                            )
                         try:
                             symbol = next(iter(params))
                             param_parent_coverage[symbol] = subsets.union(param_parent_coverage[symbol], p_subset)
@@ -293,17 +307,24 @@ class StencilTiling(transformation.SubgraphTransformation):
                             pass
 
                         except KeyError:
-                            return False
+                            return Refusal(
+                                "An access to a container uses a symbol that is not a parameter of the map",
+                                data_name,
+                                symbol,
+                                map_entry,
+                            )
 
             # parameter mapping must be the same
             if param_parent_coverage != param_children_coverage:
-                return False
+                return Refusal(
+                    "The range that a map writes differs from the range that the following maps read", map_entry
+                )
 
         # 1.8: we want all sink maps to have the same range size
         assert len(sink_maps) > 0
         first_sink_map = next(iter(sink_maps))
         if not all(map.range.size() == first_sink_map.range.size() for map in sink_maps):
-            return False
+            return Refusal("The last maps of the subgraph have different sizes", *sink_maps)
 
         return True
 

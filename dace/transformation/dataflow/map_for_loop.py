@@ -7,6 +7,7 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 class MapToForLoop(transformation.SingleStateTransformation):
@@ -31,7 +32,7 @@ class MapToForLoop(transformation.SingleStateTransformation):
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         # Only uni-dimensional maps are accepted.
         if len(self.map_entry.map.params) > 1:
-            return False
+            return Refusal("The map has more than one dimension", self.map_entry)
 
         return True
 

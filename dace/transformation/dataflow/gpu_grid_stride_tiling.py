@@ -14,6 +14,7 @@ from dace.sdfg import utils as sdutil
 from dace.transformation import transformation
 from dace.transformation.dataflow import MapInterchange
 from dace.transformation.dataflow.strip_mining import calc_set_image, calc_set_union
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -50,12 +51,22 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
         # from the outer map's entry is the inner map's entry.
         for e in graph.out_edges(outer_map_entry):
             if e.dst != inner_map_entry:
-                return False
+                return Refusal(
+                    "The outer map entry leads to a node other than the inner map entry",
+                    outer_map_entry,
+                    e.dst,
+                    inner_map_entry,
+                )
         # Check that the source of all the incoming edges
         # to the inner map's entry is the outer map's entry.
         for e in graph.in_edges(inner_map_entry):
             if e.src != outer_map_entry:
-                return False
+                return Refusal(
+                    "The inner map entry has an input from a node other than the outer map entry",
+                    inner_map_entry,
+                    e.src,
+                    outer_map_entry,
+                )
 
         # Check the edges between the exits of the two maps.
         inner_map_exit = graph.exit_node(inner_map_entry)
@@ -65,16 +76,28 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
         # from the inner map's exit is the outer map's exit.
         for e in graph.out_edges(inner_map_exit):
             if e.dst != outer_map_exit:
-                return False
+                return Refusal(
+                    "The inner map exit leads to a node other than the outer map exit",
+                    inner_map_exit,
+                    e.dst,
+                    outer_map_exit,
+                )
         # Check that the source of all the incoming edges
         # to the outer map's exit is the inner map's exit.
         for e in graph.in_edges(outer_map_exit):
             if e.src != inner_map_exit:
-                return False
+                return Refusal(
+                    "The outer map exit has an input from a node other than the inner map exit",
+                    outer_map_exit,
+                    e.src,
+                    inner_map_exit,
+                )
 
         # Currently only support nested maps with a single dimension in each.
         if len(outer_map_entry.map.params) != 1 or len(inner_map_entry.map.params) != 1:
-            return False
+            return Refusal(
+                "The outer map or the inner map does not have exactly one dimension", outer_map_entry, inner_map_entry
+            )
 
         return True
 

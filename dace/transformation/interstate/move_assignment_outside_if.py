@@ -14,6 +14,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.symbolic import pystr_to_symbolic
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 class MoveAssignmentOutsideIf(transformation.MultiStateTransformation):
@@ -27,13 +28,13 @@ class MoveAssignmentOutsideIf(transformation.MultiStateTransformation):
         # The conditional can only have two branches, with conditions either being negations of one another, or the
         # second branch being an 'else' branch.
         if len(self.conditional.branches) != 2:
-            return False
+            return Refusal("The conditional block does not have exactly two branches", self.conditional)
         fcond = self.conditional.branches[0][0]
         scond = self.conditional.branches[1][0]
         if fcond is None or (
             scond is not None and (pystr_to_symbolic(fcond.as_string)) != sp.Not(pystr_to_symbolic(scond.as_string))
         ):
-            return False
+            return Refusal("The conditions of the two branches are not negations of one another", self.conditional)
 
         # set of the variables which get a const value assigned
         assigned_const = set()
@@ -82,7 +83,9 @@ class MoveAssignmentOutsideIf(transformation.MultiStateTransformation):
         self.write_only_values = assigned_const.intersection(self.write_only_values)
 
         if len(self.write_only_values) == 0:
-            return False
+            return Refusal(
+                "No container is only written in the branches and assigned a constant in one of them", self.conditional
+            )
         return True
 
     def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):

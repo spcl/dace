@@ -11,6 +11,7 @@ from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, dynamic_map_inputs, nodes, replace
 from dace.sdfg.state import SDFGState, StateSubgraphView
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 from dace.transformation.subgraph import helpers
 
 
@@ -60,7 +61,7 @@ class MultiExpansion(transformation.SubgraphTransformation):
 
     allow_offset = Property(dtype=bool, category="Parameters", desc="Offset ranges to zero", default=True)
 
-    def can_be_applied(self, sdfg: SDFG, subgraph: StateSubgraphView) -> bool:
+    def can_be_applied(self, sdfg: SDFG, subgraph: StateSubgraphView) -> bool | Refusal:
         # get lowest scope maps of subgraph
         # grab first node and see whether all nodes are in the same graph
         # (or nested sdfgs therein)
@@ -78,17 +79,19 @@ class MultiExpansion(transformation.SubgraphTransformation):
 
         # more than one outermost scoped map entry has to be availble
         if len(map_entries) <= 1:
-            return False
+            return Refusal("The subgraph has fewer than two outermost maps")
 
         # check whether any parameters are in common
         if len(brng) == 0:
-            return False
+            return Refusal("The outermost maps of the subgraph have no range in common")
 
         # if option enabled, return false if any splits are introduced
         if self.permutation_only == True:
             for map_entry in map_entries:
                 if len(map_entry.params) != len(brng):
-                    return False
+                    return Refusal(
+                        "The expansion would split a map, which the transformation is set not to do", map_entry
+                    )
 
         # if option enabled, check contiguity in the last contiguous dimension
         # if there is a map split ocurring with the last contiguous dimension being
@@ -105,7 +108,11 @@ class MultiExpansion(transformation.SubgraphTransformation):
                         for s in subset.free_symbols:
                             if reassignment[map_entry][map_entry.map.params.index(s)] != -1:
                                 warnings.warn("MultiExpansion::Contiguity fusion violation detected")
-                                return False
+                                return Refusal(
+                                    "The expansion would move the contiguous dimension of a memlet to the outer map",
+                                    e.data,
+                                    map_entry,
+                                )
 
         return True
 

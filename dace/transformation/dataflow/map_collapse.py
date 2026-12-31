@@ -8,6 +8,7 @@ from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.symbolic import symlist
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -35,19 +36,33 @@ class MapCollapse(transformation.SingleStateTransformation):
         for s in inner_map_entry.map.range:
             map_deps |= set(map(str, symlist(s)))
         if any(dep in outer_map_entry.map.params for dep in map_deps):
-            return False
+            return Refusal(
+                "The inner map range depends on a parameter of the outer map",
+                inner_map_entry.map.range,
+                outer_map_entry.map.params,
+            )
 
         # Check that the destination of all the outgoing edges
         # from the outer map's entry is the inner map's entry.
         for _src, _, dest, _, _ in graph.out_edges(outer_map_entry):
             if dest != inner_map_entry:
-                return False
+                return Refusal(
+                    "The outer map entry leads to a node other than the inner map entry",
+                    outer_map_entry,
+                    dest,
+                    inner_map_entry,
+                )
 
         # Check that the source of all the incoming edges
         # to the inner map's entry is the outer map's entry.
         for src, _, _, dst_conn, memlet in graph.in_edges(inner_map_entry):
             if src != outer_map_entry:
-                return False
+                return Refusal(
+                    "The inner map entry has an input from a node other than the outer map entry",
+                    inner_map_entry,
+                    src,
+                    outer_map_entry,
+                )
 
             # Check that dynamic input range memlets are independent of
             # first map range
@@ -56,7 +71,12 @@ class MapCollapse(transformation.SingleStateTransformation):
                 for s in memlet.subset:
                     memlet_deps |= set(map(str, symlist(s)))
                 if any(dep in outer_map_entry.map.params for dep in memlet_deps):
-                    return False
+                    return Refusal(
+                        "A memlet that provides a dynamic range of the inner map depends on a parameter of the outer map",
+                        memlet,
+                        inner_map_entry,
+                        outer_map_entry.map.params,
+                    )
 
         # Check the edges between the exits of the two maps.
         inner_map_exit = graph.exit_node(inner_map_entry)
@@ -66,17 +86,31 @@ class MapCollapse(transformation.SingleStateTransformation):
         # from the inner map's exit is the outer map's exit.
         for _src, _, dest, _, _ in graph.out_edges(inner_map_exit):
             if dest != outer_map_exit:
-                return False
+                return Refusal(
+                    "The inner map exit leads to a node other than the outer map exit",
+                    inner_map_exit,
+                    dest,
+                    outer_map_exit,
+                )
 
         # Check that the source of all the incoming edges
         # to the outer map's exit is the inner map's exit.
         for src, _, _dest, _, _ in graph.in_edges(outer_map_exit):
             if src != inner_map_exit:
-                return False
+                return Refusal(
+                    "The outer map exit has an input from a node other than the inner map exit",
+                    outer_map_exit,
+                    src,
+                    inner_map_exit,
+                )
 
         if not permissive:
             if inner_map_entry.map.schedule.name != outer_map_entry.map.schedule.name:
-                return False
+                return Refusal(
+                    "The inner and the outer map have different schedules",
+                    inner_map_entry.map.schedule,
+                    outer_map_entry.map.schedule,
+                )
 
         return True
 

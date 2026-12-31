@@ -10,6 +10,7 @@ from dace import nodes
 from dace.sdfg import graph as gr
 from dace.transformation import helpers as xfh
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 def make_onnx_path(*path_nodes: nodes.Node) -> gr.OrderedDiGraph:
@@ -114,7 +115,7 @@ class ReplacementTransformation(transformation.SingleStateTransformation, abc.AB
         expr_index: int,
         sdfg: dace.SDFG,
         simplify: bool,
-    ) -> bool:
+    ) -> bool | Refusal:
         # All internal nodes must not be global (non-transient) or reused
         # anywhere else
         subgraph = gr.SubgraphView(graph, [graph.node(id) for id in candidate.values()])
@@ -125,7 +126,7 @@ class ReplacementTransformation(transformation.SingleStateTransformation, abc.AB
             if not isinstance(node, nodes.AccessNode):
                 continue
             if not node.desc(sdfg).transient:
-                return False
+                return Refusal("A container inside the replaced subgraph is not transient", node.data)
             other_data_nodes_with_same_name = [
                 n
                 for s in sdfg.nodes()
@@ -133,7 +134,7 @@ class ReplacementTransformation(transformation.SingleStateTransformation, abc.AB
                 if isinstance(n, nodes.AccessNode) and n.data == node.data and n not in subgraph.nodes()
             ]
             if len(other_data_nodes_with_same_name) > 0:
-                return False
+                return Refusal("A container inside the replaced subgraph is also accessed outside of it", node.data)
         return True
 
     def apply(self, sdfg: dace.SDFG) -> nodes.Node:

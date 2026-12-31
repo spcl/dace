@@ -6,6 +6,7 @@ from dace.properties import make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -35,32 +36,37 @@ class TrivialTaskletElimination(transformation.SingleStateTransformation):
         tasklet = self.tasklet
         write = self.write_map if expr_index == 2 else self.write
         if len(tasklet.in_connectors) != 1:
-            return False
+            return Refusal("The tasklet does not have exactly one input connector", tasklet)
         if len(graph.in_edges(tasklet)) != 1:
-            return False
+            return Refusal("The tasklet does not have exactly one incoming edge", tasklet)
         if len(tasklet.out_connectors) != 1:
-            return False
+            return Refusal("The tasklet does not have exactly one output connector", tasklet)
         if len(graph.out_edges(tasklet)) != 1:
-            return False
+            return Refusal("The tasklet does not have exactly one outgoing edge", tasklet)
         in_conn = list(tasklet.in_connectors.keys())[0]
         out_conn = list(tasklet.out_connectors.keys())[0]
         if tasklet.code.as_string != f"{out_conn} = {in_conn}":
-            return False
+            return Refusal("The tasklet does more than copy its input to its output", tasklet)
         read_memlet = graph.edges_between(read, tasklet)[0].data
         read_desc = sdfg.arrays[read_memlet.data]
         write_memlet = graph.edges_between(tasklet, write)[0].data
         if write_memlet.wcr:
-            return False
+            return Refusal("The output of the tasklet is a reduction", tasklet, write_memlet)
         write_desc = sdfg.arrays[write_memlet.data]
         # Do not apply on streams
         if isinstance(read_desc, data.Stream):
-            return False
+            return Refusal("The tasklet reads from a stream", tasklet, read_memlet.data)
         if isinstance(write_desc, data.Stream):
-            return False
+            return Refusal("The tasklet writes to a stream", tasklet, write_memlet.data)
         # Keep copy-tasklet connected to map node if source and destination nodes
         # have different data type (implicit type cast)
         if expr_index != 0 and read_desc.dtype != write_desc.dtype:
-            return False
+            return Refusal(
+                "The tasklet is connected to a map and converts between two data types",
+                tasklet,
+                read_desc.dtype,
+                write_desc.dtype,
+            )
 
         return True
 

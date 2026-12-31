@@ -55,8 +55,8 @@ def make_sdfg_with_tasklet() -> tuple[SDFG, nodes.Tasklet]:
 def test_refusal_is_false():
     refusal = Refusal("The container is read elsewhere", "tmp")
     assert not refusal
-    assert refusal == False  # noqa: E712
-    assert refusal != True  # noqa: E712
+    assert refusal == False
+    assert refusal != True
     assert (refusal or "alternative") == "alternative"
     assert (refusal and "unreachable") is refusal
 
@@ -68,6 +68,25 @@ def test_refusal_text():
     assert str(outer) == "The maps cannot be fused (The maps have different ranges: 0:N, 0:M)"
     assert repr(inner) == "Refusal('The maps have different ranges', '0:N', '0:M')"
     assert str(Refusal("The map is not parallel")) == "The map is not parallel"
+
+
+def test_refusal_text_of_edges_and_code():
+    sdfg = dace.SDFG("refusal_text")
+    sdfg.add_array("A", [4], dace.float64)
+    first = sdfg.add_state("first")
+    second = sdfg.add_state("second")
+    interstate_edge = sdfg.add_edge(first, second, dace.InterstateEdge(condition="N > 1", assignments={"k": "0"}))
+    tasklet = first.add_tasklet("work", {"value"}, {}, "pass")
+    edge = first.add_edge(first.add_read("A"), None, tasklet, "value", dace.Memlet("A[0]"))
+
+    assert str(Refusal("The memlet is not a full range", edge)) == (
+        "The memlet is not a full range: A -> work.value (A[0])"
+    )
+    text = str(Refusal("The edge has a condition", interstate_edge, interstate_edge.data.condition))
+    assert text == "The edge has a condition: first -> second ((N > 1); k = 0), (N > 1)"
+    assert (
+        str(Refusal("The edge has no condition", dace.InterstateEdge())) == "The edge has no condition: unconditional"
+    )
 
 
 def test_refusal_equality():
@@ -308,6 +327,7 @@ def test_can_be_applied_gives_reasons(module: str):
 if __name__ == "__main__":
     test_refusal_is_false()
     test_refusal_text()
+    test_refusal_text_of_edges_and_code()
     test_refusal_equality()
     test_can_be_applied_to_returns_the_refusal()
     test_apply_to_reports_the_reason()
