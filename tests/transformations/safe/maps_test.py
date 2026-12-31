@@ -20,6 +20,8 @@ from dace.transformation.safe.maps import (
     remove_single_iteration_map,
     remove_singleton_map_dimensions,
     split_map,
+    strip_mine_dimension,
+    tile_map,
 )
 
 N = dace.symbol("N")
@@ -344,6 +346,106 @@ def test_remove_single_iteration_map_refuses_dynamic_range_input():
     assert serialize.dumps(sdfg.to_json()) == before
 
 
+def make_strided_program(name: str) -> tuple[SDFG, SDFGState, nodes.MapEntry]:
+    """Builds an SDFG with a map over a strided and an ordinary dimension that sums up neighbours into its output."""
+    sdfg = SDFG(name)
+    sdfg.add_array("A", [N + 1, M], dace.float64)
+    sdfg.add_array("B", [N, M], dace.float64)
+    sdfg.add_array("total", [1], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    _, map_entry, _ = state.add_mapped_tasklet(
+        "combine",
+        {"i": "1:N:2", "j": "0:M"},
+        {"here": Memlet("A[i, j]"), "below": Memlet("A[i + 1, j]")},
+        "result = here + 2 * below + i - 3 * j\ncontribution = here",
+        {"result": Memlet("B[i, j]"), "contribution": Memlet("total[0]", wcr="lambda old, new: old + new")},
+        external_edges=True,
+        schedule=dace.ScheduleType.Sequential,
+    )
+    sdfg.validate()
+    return sdfg, state, map_entry
+
+
+def check_strided_result(sdfg: SDFG, rows: int = 11, columns: int = 5) -> None:
+    """Validates the SDFG, runs it on random input and compares the output with the reference."""
+    sdfg.validate()
+    rng = numpy.random.default_rng(3)
+    A = rng.random((rows + 1, columns))
+    B = numpy.zeros((rows, columns))
+    total = numpy.zeros(1)
+    sdfg(A=A, B=B, total=total, N=rows, M=columns)
+    expected = numpy.zeros_like(B)
+    i, j = numpy.meshgrid(numpy.arange(1, rows, 2), numpy.arange(columns), indexing="ij")
+    expected[1:rows:2, :] = A[1:rows:2, :] + 2 * A[2 : rows + 1 : 2, :] + i - 3 * j
+    assert numpy.allclose(B, expected)
+    assert numpy.allclose(total[0], A[1:rows:2, :].sum())
+
+
+@pytest.mark.parametrize(("parameter", "tile_size"), [("i", 1), ("i", 2), ("i", 3), ("i", 64), ("j", 2)])
+def test_strip_mine_dimension(parameter: str, tile_size: int):
+    sdfg, state, map_entry = make_strided_program(f"strip_mine_{parameter}_{tile_size}")
+    outer_entry = strip_mine_dimension(state, map_entry, parameter, tile_size)
+    assert outer_entry.map.params == [f"tile_{parameter}"]
+    assert map_entry.map.params == ["i", "j"]
+    assert map_entries(state) == [outer_entry, map_entry]
+    check_strided_result(sdfg)
+    # A size of the dimension that the tile size divides, and one that is smaller than a tile
+    check_strided_result(sdfg, rows=13, columns=4)
+    check_strided_result(sdfg, rows=2, columns=1)
+
+
+def test_strip_mine_dimension_refuses():
+    sdfg, state, map_entry = make_strided_program("strip_mine_refuses")
+    sdfg.add_symbol("unknown_sign", dace.int32)
+    before = serialize.dumps(sdfg.to_json())
+    for arguments, reason in (
+        (("k", 4), "not a parameter of the map"),
+        (("i", 0), "positive integer"),
+        (("i", -2), "positive integer"),
+        (("i", "unknown_sign"), "positive integer"),
+        (("j", "M"), "positive integer"),
+        (("i", "j + 1"), "positive integer"),
+        (("i", 4, "j"), "is in use"),
+        (("i", 4, "M"), "is in use"),
+        (("i", 4, "A"), "is in use"),
+    ):
+        refusal = strip_mine_dimension(state, map_entry, *arguments)
+        assert not refusal
+        assert reason in str(refusal), str(refusal)
+        assert serialize.dumps(sdfg.to_json()) == before
+
+
+def test_strip_mine_dimension_refuses_tile_size_defined_in_the_map_only():
+    sdfg, state, map_entry = make_strided_program("strip_mine_refuses_inner_name")
+    outer_entry, inner_entry = split_map(state, map_entry, 1)
+    positive_parameter = dace.symbol("i", positive=True)
+    refusal = strip_mine_dimension(state, outer_entry, "i", positive_parameter)
+    assert "not defined around the map" in str(refusal)
+    # The parameter of the outer map is defined around the inner map
+    tiles_entry = strip_mine_dimension(state, inner_entry, "j", positive_parameter)
+    assert map_entries(state) == [outer_entry, tiles_entry, inner_entry]
+    check_strided_result(sdfg)
+
+
+def test_tile_map():
+    sdfg, state, map_entry = make_strided_program("tile_map")
+    tiles_entry = tile_map(state, map_entry, {"j": 2, "i": 3})
+    assert tiles_entry.map.params == ["tile_j", "tile_i"]
+    assert map_entries(state) == [tiles_entry, map_entry]
+    check_strided_result(sdfg)
+    check_strided_result(sdfg, rows=14, columns=7)
+
+
+def test_tile_map_undoes_the_first_dimension_if_the_second_is_refused():
+    sdfg, state, map_entry = make_strided_program("tile_map_refuses")
+    before = serialize.dumps(sdfg.to_json())
+    refusal = tile_map(state, map_entry, {"j": 2, "i": 0})
+    assert "A dimension cannot be split into tiles" in str(refusal)
+    assert "positive integer" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+    assert not tile_map(state, map_entry, {})
+
+
 def test_split_refuses_empty_map():
     sdfg, state, map_entry = make_program("split_refuses")
     before = serialize.dumps(sdfg.to_json())
@@ -475,6 +577,12 @@ if __name__ == "__main__":
     test_remove_single_iteration_map()
     test_remove_single_iteration_map_without_inputs()
     test_remove_single_iteration_map_refuses_dynamic_range_input()
+    for strip_mined_parameter, size in (("i", 1), ("i", 2), ("i", 3), ("i", 64), ("j", 2)):
+        test_strip_mine_dimension(strip_mined_parameter, size)
+    test_strip_mine_dimension_refuses()
+    test_strip_mine_dimension_refuses_tile_size_defined_in_the_map_only()
+    test_tile_map()
+    test_tile_map_undoes_the_first_dimension_if_the_second_is_refused()
     test_split_refuses_empty_map()
     test_interchange_maps(1)
     test_interchange_maps(2)

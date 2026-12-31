@@ -12,7 +12,9 @@ set of points and the body, and change only how the points are grouped into maps
 * :func:`interchange_maps` swaps two nested maps, as a composition of the three above;
 * :func:`remove_singleton_map_dimensions` removes dimensions that have a single point, and
   :func:`remove_single_iteration_map` removes a map that runs its body once. Both put the value of the parameter in
-  its place.
+  its place;
+* :func:`strip_mine_dimension` splits one dimension into tiles: a new map around the map runs over the tiles, and the
+  dimension over the points of one tile. :func:`tile_map` does so for several dimensions, as a composition.
 
 Schedules and the other properties that say how a map is run are not part of what a program computes, and are not a
 reason to refuse. A merged map keeps the properties of the outer map, and so does the outermost map of an expansion;
@@ -20,11 +22,12 @@ the maps that an expansion adds are sequential.
 """
 
 import copy
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import sympy
 
 from dace import Memlet, SDFGState, dtypes, subsets, symbolic
+from dace import utils as dace_utils
 from dace.sdfg import nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.transformation.refusal import Refusal
@@ -483,3 +486,178 @@ def remove_single_iteration_map(state: SDFGState, map_entry: nodes.MapEntry) -> 
         return substituted
     remove_scope_nodes(state, map_entry)
     return True
+
+
+@transactional
+def strip_mine_dimension(
+    state: SDFGState,
+    map_entry: nodes.MapEntry,
+    parameter: str,
+    tile_size: symbolic.SymbolicType | int | str,
+    tile_parameter: str | None = None,
+) -> nodes.MapEntry | Refusal:
+    """
+    Splits one dimension of a map into tiles. A new map around the given map has one dimension, which runs over the
+    first point of every tile; the dimension of the given map then runs over the points of that tile only.
+
+    For a dimension ``begin:end:step`` (``end`` included) and a tile size ``T``, the new map runs over
+    ``begin:end:T * step``, and the dimension over ``tile:min(end, tile + (T - 1) * step):step``. Every point of the
+    dimension is in exactly one tile, so the body runs for the same points as before. The last tile is shorter if
+    ``T`` does not divide the number of points.
+
+    :param state: The state that contains the map.
+    :param map_entry: The entry node of the map.
+    :param parameter: The parameter of the dimension to split.
+    :param tile_size: The number of points of the dimension in one tile.
+    :param tile_parameter: The name of the parameter of the new map. If None, a name that is not in use is chosen.
+    :return: The entry node of the new map, or the reason for which the dimension cannot be split.
+    """
+    sdfg = state.sdfg
+    inner_map = map_entry.map
+    if parameter not in inner_map.params:
+        return Refusal("The name is not a parameter of the map", parameter, inner_map.params)
+    if sdutil.has_dynamic_map_inputs(state, map_entry):
+        return Refusal("The map defines names for its ranges from data that enters it", map_entry)
+    dimension = inner_map.params.index(parameter)
+    begin, end, step = inner_map.range.ranges[dimension]
+    if not all(isinstance(bound, sympy.Basic) for bound in (begin, end, step)):
+        return Refusal("The range of the dimension is not an exact expression", parameter, map_entry)
+    if inner_map.range.tile_sizes[dimension] != 1:
+        return Refusal("The dimension has a tile size", parameter, map_entry)
+    if step.is_integer is not True or step.is_positive is not True:
+        return Refusal("The step of the dimension is not known to be a positive integer", parameter, step)
+    size = symbolic.pystr_to_symbolic(tile_size)
+    if not isinstance(size, sympy.Basic) or size.is_integer is not True or size.is_positive is not True:
+        return Refusal("The tile size is not known to be a positive integer", size)
+
+    # The new map is outside of the given map: the tile size must have a meaning there
+    defined_outside = set(state.symbols_defined_at(map_entry))
+    size_names = occurrences.names_in_expression(size)
+    if not size_names <= defined_outside or size_names & set(inner_map.params):
+        return Refusal(
+            "The tile size depends on names that are not defined around the map",
+            size,
+            sorted(size_names - defined_outside | size_names & set(inner_map.params)),
+        )
+
+    # The parameter of the new map must not have a meaning anywhere it becomes visible
+    scope = state.scope_subgraph(map_entry)
+    taken = defined_outside | set(sdfg.arrays) | set(sdfg.symbols) | set(sdfg.constants_prop)
+    taken.update(
+        occurrence.name for occurrence in occurrences.occurrences_in_dataflow(state, scope.nodes(), scope.edges())
+    )
+    if tile_parameter is None:
+        tile_parameter = dace_utils.find_new_name(f"tile_{parameter}", taken)
+    elif tile_parameter in taken:
+        return Refusal("The name for the parameter of the new map is in use", tile_parameter)
+    tile = symbolic.symbol(tile_parameter)
+
+    schedule = inner_map.schedule
+    if schedule == dtypes.ScheduleType.CPU_Multicore and schedule.collapse > 1:
+        # The schedule counts the loops that it collapses, and the new map has one
+        schedule = schedule.replace(collapse=1)
+    outer_map = nodes.Map(
+        f"{inner_map.label}_{tile_parameter}",
+        [tile_parameter],
+        subsets.Range([(begin, end, size * step)]),
+        schedule=schedule,
+    )
+    inner_map.schedule = dtypes.ScheduleType.Sequential
+    inner_map.range[dimension] = (tile, sympy.Min(end, tile + (size - 1) * step), step)
+    map_exit = state.exit_node(map_entry)
+
+    # Between the two maps, a memlet describes what one tile uses: what the map uses over its new range.
+    # Computed while the state is still in one piece.
+    entering_memlets: dict[str, Memlet] = {}
+    for edge in state.in_edges(map_entry):
+        if edge.dst_conn is None:
+            continue
+        inner_memlets = [
+            inner.data for inner in state.out_edges(map_entry) if inner.src_conn == "OUT_" + edge.dst_conn[3:]
+        ]
+        if inner_memlets:
+            entering_memlets[edge.dst_conn] = propagation.propagate_memlet(
+                state, inner_memlets[0], map_entry, union_inner_edges=True
+            )
+        else:
+            entering_memlets[edge.dst_conn] = copy.deepcopy(edge.data)
+    leaving_memlets: dict[str, Memlet] = {}
+    for edge in state.out_edges(map_exit):
+        if edge.src_conn is None:
+            continue
+        inner_memlets = [
+            inner.data for inner in state.in_edges(map_exit) if inner.dst_conn == "IN_" + edge.src_conn[4:]
+        ]
+        if inner_memlets:
+            leaving_memlets[edge.src_conn] = propagation.propagate_memlet(
+                state, inner_memlets[0], map_entry, union_inner_edges=True
+            )
+        else:
+            leaving_memlets[edge.src_conn] = copy.deepcopy(edge.data)
+
+    # What entered the map enters the new map with the same memlet, and what left it leaves the new map with the same
+    # memlet: all tiles together use what the map used.
+    outer_entry = nodes.MapEntry(outer_map)
+    outer_exit = nodes.MapExit(outer_map)
+    state.add_node(outer_entry)
+    state.add_node(outer_exit)
+    for edge in state.in_edges(map_entry):
+        state.remove_edge(edge)
+        if edge.dst_conn is None:
+            state.add_edge(edge.src, edge.src_conn, outer_entry, None, edge.data)
+            continue
+        name = edge.dst_conn[3:]
+        outer_entry.add_in_connector("IN_" + name, map_entry.in_connectors[edge.dst_conn])
+        outer_entry.add_out_connector("OUT_" + name)
+        state.add_edge(edge.src, edge.src_conn, outer_entry, "IN_" + name, edge.data)
+        state.add_edge(outer_entry, "OUT_" + name, map_entry, edge.dst_conn, entering_memlets[edge.dst_conn])
+    if not state.edges_between(outer_entry, map_entry):
+        state.add_edge(outer_entry, None, map_entry, None, Memlet())
+
+    for edge in state.out_edges(map_exit):
+        state.remove_edge(edge)
+        if edge.src_conn is None:
+            state.add_edge(outer_exit, None, edge.dst, edge.dst_conn, edge.data)
+            continue
+        name = edge.src_conn[4:]
+        outer_exit.add_in_connector("IN_" + name)
+        outer_exit.add_out_connector("OUT_" + name, map_exit.out_connectors[edge.src_conn])
+        state.add_edge(map_exit, edge.src_conn, outer_exit, "IN_" + name, leaving_memlets[edge.src_conn])
+        state.add_edge(outer_exit, "OUT_" + name, edge.dst, edge.dst_conn, edge.data)
+    if not state.edges_between(map_exit, outer_exit):
+        state.add_edge(map_exit, None, outer_exit, None, Memlet())
+    return outer_entry
+
+
+@transactional
+def tile_map(
+    state: SDFGState, map_entry: nodes.MapEntry, tile_sizes: Mapping[str, symbolic.SymbolicType | int | str]
+) -> nodes.MapEntry | Refusal:
+    """
+    Splits several dimensions of a map into tiles: one new map around the given map runs over the tiles, with one
+    dimension for every dimension that is split, and the given map runs over the points of one tile.
+
+    Each dimension is split by :func:`strip_mine_dimension`, and the maps over the tiles are merged by
+    :func:`merge_nested_maps`.
+
+    :param state: The state that contains the map.
+    :param map_entry: The entry node of the map.
+    :param tile_sizes: The tile size of every dimension to split, by its parameter. The map over the tiles has its
+                       dimensions in the order of this mapping.
+    :return: The entry node of the map over the tiles, or the reason for which the map cannot be tiled.
+    """
+    if not tile_sizes:
+        return Refusal("No dimension to split was given", map_entry)
+    tiles_entry = None
+    for parameter, tile_size in tile_sizes.items():
+        outer_entry = strip_mine_dimension(state, map_entry, parameter, tile_size)
+        if not outer_entry:
+            return Refusal("A dimension cannot be split into tiles", parameter, cause=outer_entry)
+        if tiles_entry is None:
+            tiles_entry = outer_entry
+            continue
+        merged = merge_nested_maps(state, tiles_entry, outer_entry)
+        if not merged:
+            return Refusal("The maps over the tiles cannot be merged into one", tiles_entry, outer_entry, cause=merged)
+        tiles_entry = merged
+    return tiles_entry
