@@ -8,7 +8,7 @@ import dace
 from dace.libraries.blas import Gemm
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
@@ -182,6 +182,81 @@ def test_launch_with_the_last_iterations_gpu_result_waits_every_iteration():
     schedule(sdfg, AutoGPUStreamScheduler())
 
     assert waits_in(loop)
+
+
+def add_pinned_kernel(state: dace.SDFGState, value: str = "7.0") -> None:
+    state.add_mapped_tasklet(
+        "kernel",
+        {"i": "0:64"},
+        {},
+        f"a = {value}",
+        {"a": dace.Memlet("P[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+
+
+def jump_in_gpu_loop(jump: str) -> tuple[dace.SDFG, LoopRegion]:
+    """A loop over a kernel on pinned memory with a conditional ``jump``: a continue behind the kernel with a host read
+    behind it, or a return ahead of the kernel."""
+    sdfg = dace.SDFG(f"gpu_loop_{jump}")
+    sdfg.add_array("P", [64], dace.float64, storage=PINNED)
+    sdfg.add_array("out", [1], dace.float64)
+    loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=jump == "continue")
+    add_pinned_kernel(body)
+    branch = ConditionalBlock("branch")
+    loop.add_node(branch, is_start_block=jump == "return")
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    branch.add_branch(CodeBlock("k == 2"), arm)
+    if jump == "return":
+        arm.add_node(ReturnBlock("leave"), is_start_block=True)
+        loop.add_edge(branch, body, dace.InterstateEdge())
+    else:
+        arm.add_node(ContinueBlock("leave"), is_start_block=True)
+        loop.add_edge(body, branch, dace.InterstateEdge())
+        host = loop.add_state_after(branch, "host")
+        host.add_nedge(host.add_read("P"), host.add_write("out"), dace.Memlet("P[1]"))
+    return sdfg, loop
+
+
+# Reproducer (never remove): a continue in the last iteration, and a return behind an earlier one, left a kernel running
+@pytest.mark.parametrize("jump", ["continue", "return"])
+def test_a_jump_out_of_a_gpu_loop_waits(jump: str) -> None:
+    sdfg, loop = jump_in_gpu_loop(jump)
+    if jump == "continue":
+        after = sdfg.add_state_after(loop, "after")
+        after.add_nedge(after.add_read("P"), after.add_write("out"), dace.Memlet("P[1]"))
+
+    schedule(sdfg, AutoGPUStreamScheduler())
+
+    (arm,) = [r for r in sdfg.all_control_flow_regions(recursive=True) if r.label == "arm"]
+    assert jump == "continue" or waits_in(arm)
+
+
+# Reproducer (never remove): the range of a host map read a pinned array that a kernel was still writing
+def test_a_host_map_range_the_gpu_wrote_waits() -> None:
+    sdfg = dace.SDFG("gpu_written_range")
+    sdfg.add_array("P", [64], dace.int64, storage=PINNED)
+    sdfg.add_array("G", [64], dace.float64, storage=GLOBAL)
+    first = sdfg.add_state("first", is_start_block=True)
+    add_pinned_kernel(first, "8")
+    second = sdfg.add_state_after(first, "second")
+    entry, exit_node = second.add_map("outer", {"j": "0:n"}, schedule=dace.ScheduleType.Sequential)
+    entry.add_in_connector("n")
+    second.add_edge(second.add_read("P"), None, entry, "n", dace.Memlet("P[0]"))
+    kernel, kernel_exit = second.add_map("kernel", {"i": "0:8"}, schedule=dace.ScheduleType.GPU_Device)
+    one = second.add_tasklet("one", {}, {"b": None}, "b = 1")
+    second.add_nedge(entry, kernel, dace.Memlet())
+    second.add_nedge(kernel, one, dace.Memlet())
+    second.add_memlet_path(
+        one, kernel_exit, exit_node, second.add_write("G"), src_conn="b", memlet=dace.Memlet("G[j * 8 + i]")
+    )
+
+    schedule(sdfg, AutoGPUStreamScheduler())
+
+    assert sync_state_between(sdfg, first, second)
 
 
 # Reproducer (never remove): the scheduler looked for launches in a break and crashed (jfnk_bratu)
@@ -449,6 +524,9 @@ def test_pure_cpu_sdfg_does_not_allocate_zero_length_gpu_streams():
 
 
 if __name__ == "__main__":
+    for jump in ("continue", "return"):
+        test_a_jump_out_of_a_gpu_loop_waits(jump)
+    test_a_host_map_range_the_gpu_wrote_waits()
     test_gpu_results_ahead_of_a_break_are_scheduled()
     test_launch_with_the_last_iterations_gpu_result_waits_every_iteration()
     for storage in [PINNED, dace.StorageType.CPU_Heap]:

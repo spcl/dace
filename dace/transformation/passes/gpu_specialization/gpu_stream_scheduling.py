@@ -301,9 +301,9 @@ def leaves_gpu_work(block, sync_states=frozenset(), synced_edges=None) -> bool:
         ):
             return True
         if isinstance(block, LoopRegion):
-            # A ``break`` inside a nested conditional exits the loop without reaching the loop's normal sinks.
-            for parent_reg, brk in loop_exit_blocks(block, BreakBlock):
-                if pending_gpu_up_to(parent_reg, brk, block, sync_states, synced_edges):
+            # A ``break``, or a ``continue`` in the last iteration, leaves the loop without reaching its normal sinks.
+            for parent_reg, jump in loop_exit_blocks(block, (BreakBlock, ContinueBlock)):
+                if pending_gpu_up_to(parent_reg, jump, block, sync_states, synced_edges):
                     return True
         return False
     return False
@@ -359,7 +359,9 @@ def _prepend_sync_state(parent_region, block) -> SDFGState:
     return sync_state
 
 
-def loop_exit_blocks(loop: LoopRegion, block_type: type) -> list[tuple[AbstractControlFlowRegion, Any]]:
+def loop_exit_blocks(
+    loop: LoopRegion, block_type: type | tuple[type, ...]
+) -> list[tuple[AbstractControlFlowRegion, Any]]:
     """Every ``(parent_region, block)`` of ``block_type`` targeting ``loop`` (walking into conditionals, stopping at
     inner loops)."""
     found: list[tuple[AbstractControlFlowRegion, Any]] = []
@@ -386,6 +388,9 @@ def pending_gpu_up_to(
         pending.extend(unsynced_gpu_predecessors(cur_reg, cur_blk, sync_states, synced_edges))
         if cur_reg is stop_region or cur_reg.parent_graph is None:
             break
+        # What the last iteration queued after ``block`` may still run
+        if isinstance(cur_reg, LoopRegion) and leaves_gpu_work(cur_reg, sync_states, synced_edges):
+            pending.append(cur_reg)
         cur_blk = cur_reg
         cur_reg = cur_reg.parent_graph
     return pending
@@ -437,22 +442,23 @@ def sink_writes_host_visible_output(state) -> bool:
 
 def host_value_of_launch(edge, state: SDFGState) -> str | None:
     """The host data on ``edge`` if a GPU kernel, a library call, or a nested SDFG that may launch one takes it from an
-    earlier state. The host reads it at the launch or call (a coefficient of a BLAS call), so the order of the GPU stream
+    earlier state, or if the range of a map outside kernels reads it. The host reads it at the launch or call (a coefficient of a BLAS call), so the order of the GPU stream
     does not cover that read. A copy reads its source on the stream. What the state of the launch writes itself, the
     generator waits for."""
     if edge.data.is_empty() or both_within_gpu_kernel(state, edge.src, edge.dst):
         return None
     launches = isinstance(edge.dst, nodes.EntryNode) and edge.dst.schedule in dtypes.GPU_KERNEL_SCHEDULES
     calls = isinstance(edge.dst, nodes.LibraryNode) and not isinstance(edge.dst, CopyLibraryNode)
-    if not launches and not calls and not isinstance(edge.dst, nodes.NestedSDFG):
+    ranges = isinstance(edge.dst, nodes.EntryNode) and not edge.dst_conn.startswith("IN_")
+    if not launches and not calls and not ranges and not isinstance(edge.dst, nodes.NestedSDFG):
         return None
     if isinstance(edge.src, nodes.AccessNode) and state.in_degree(edge.src) > 0:
         return None
     desc = state.sdfg.arrays[edge.data.data]
     if desc.dtype == dtypes.gpuStream_t or desc.storage in GPU_RESIDENT_STORAGES:
         return None
-    # The kernel itself reads a pinned array, on the stream, but takes a pinned scalar by value
-    if desc.storage == dtypes.StorageType.CPU_Pinned and not isinstance(desc, data.Scalar):
+    # The kernel itself reads a pinned array, on the stream, but takes a pinned scalar by value. The host reads a range
+    if not ranges and desc.storage == dtypes.StorageType.CPU_Pinned and not isinstance(desc, data.Scalar):
         return None
     return edge.data.data
 
