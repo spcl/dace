@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.codegen.targets import cpp
 from dace.sdfg import nodes
 
 N = 200
@@ -507,6 +508,26 @@ def test_sdfg_keeps_its_dataflow_as_a_tree(schedule):
             expected = expected * 0.5 + value
         sdfg(A=A, s=s)
         assert s[0] == expected
+
+
+def test_conflict_resolution_into_view_in_map_is_atomic():
+    """
+    The iterations of a parallel map that write into a view inside of the map update the same memory: the view of
+    a row exists before the graph is simplified.
+    """
+
+    @dace.program
+    def program(A: dace.float64[3, 6], indices: dace.int64[N]):
+        for k in range(3):
+            np.add.at(A[k], indices, 1)
+
+    sdfg = program.to_sdfg(simplify=False)
+    resolved = [(state, edge) for state in sdfg.states() for edge in state.edges() if edge.data.wcr is not None]
+    assert resolved and all(cpp.is_write_conflicted(state, edge) for state, edge in resolved)
+
+    A = np.zeros((3, 6))
+    sdfg(A=A, indices=np.full(N, 2))
+    assert np.array_equal(A[:, 2], [N, N, N]) and A.sum() == 3 * N
 
 
 if __name__ == "__main__":

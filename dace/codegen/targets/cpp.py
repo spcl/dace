@@ -732,6 +732,16 @@ def _leaves_scope(dfg, node):
     )
 
 
+def _scopes(dfg, node):
+    """The entry nodes of the scopes that contain a node, from the innermost one."""
+    result = []
+    scope = dfg.entry_node(node)
+    while scope is not None:
+        result.append(scope)
+        scope = dfg.entry_node(scope)
+    return result
+
+
 def is_write_conflicted(dfg, edge, datanode=None, sdfg_schedule=None):
     """
     Detects whether a write-conflict-resolving edge can be emitted without
@@ -800,6 +810,7 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
             return dst
 
         # Writes through views conflict on the viewed container
+        view = dst
         dst = sdutil.get_last_view_node(dfg, dst) or dst
 
         if dfg.in_degree(dst) > 0:
@@ -811,12 +822,14 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
         # The access node may be in a scope as well, for example if an iteration reads the element after updating it. All
         # iterations of the surrounding scopes use the same memory, unless the container is local to the scope.
         scope = dfg.entry_node(dst)
-        if scope is not None and (not sdfg.arrays[dst.data].transient or _leaves_scope(dfg, dst)):
-            while scope is not None:
-                if scope.map.schedule not in (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Snitch):
-                    if not _check_map_conflicts(scope.map, path[0]):
-                        return scope
-                scope = dfg.entry_node(scope)
+        is_shared = scope is not None and (not sdfg.arrays[dst.data].transient or _leaves_scope(dfg, dst))
+        scopes = _scopes(dfg, dst) if is_shared else []
+        # A view in a scope refers to the memory of a container outside of it, which all iterations of the scope use
+        scopes.extend(each for each in _scopes(dfg, view) if each not in _scopes(dfg, dst))
+        for scope in scopes:
+            if scope.map.schedule not in (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Snitch):
+                if not _check_map_conflicts(scope.map, path[0]):
+                    return scope
 
         # If this is a nested SDFG and the access leads outside
         if not sdfg.arrays[dst.data].transient:
