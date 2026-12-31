@@ -13,6 +13,7 @@ import pytest
 
 import dace
 from dace import data as dt
+from dace.transformation.passes.inline_tasklet_connectors import may_overlap
 
 
 def sdfg_with(name: str) -> dace.SDFG:
@@ -35,6 +36,13 @@ def test_subarray_descriptor_validates():
     sub = sdfg.add_subarray(dace.float64, [16, 16], [8, 8])
     assert isinstance(sdfg.arrays[sub], dt.DistributedDescriptor)
     sdfg.validate()
+
+
+def test_a_communicator_descriptor_overlaps_no_array():
+    """Code generation asks this for every pair of memlets of a tasklet, a communicator's included."""
+    sdfg = sdfg_with("overlap")
+    for name in (sdfg.add_pgrid(shape=[2, 2]), sdfg.add_subarray(dace.float64, [16, 16], [8, 8])):
+        assert not may_overlap(sdfg, dace.Memlet(data=name, subset="0"), dace.Memlet("A[0]"))
 
 
 def test_allocated_kinds_are_exactly_the_ones_with_strides():
@@ -73,5 +81,6 @@ def test_allocation_checks_still_run_for_real_descriptors():
 if __name__ == "__main__":
     test_process_grid_descriptor_validates()
     test_subarray_descriptor_validates()
+    test_a_communicator_descriptor_overlaps_no_array()
     test_allocated_kinds_are_exactly_the_ones_with_strides()
     test_allocation_checks_still_run_for_real_descriptors()

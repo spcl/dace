@@ -50,6 +50,10 @@ class DistributedDescriptor(Data):
 
     # A communicator descriptor allocates nothing.
     @property
+    def may_alias(self):
+        return False
+
+    @property
     def offset(self):
         return [0] * len(self.shape)
 
