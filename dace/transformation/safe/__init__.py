@@ -2,9 +2,16 @@
 """
 Transformations that cannot change what a program computes.
 
-Under construction. So far the package holds :class:`~dace.transformation.safe.transaction.Transaction`, which groups
-changes to an SDFG so that they can be undone together.
+Under construction. So far the package holds:
+
+* :class:`~dace.transformation.safe.transaction.Transaction`, which groups changes to an SDFG so that they can be
+  undone together;
+* :mod:`~dace.transformation.safe.composition`, the way in which safe changes are written and composed;
+* :mod:`~dace.transformation.safe.occurrences`, which finds where a name is used;
+* :mod:`~dace.transformation.safe.maps`, the safe changes to the iteration spaces of maps.
 """
 
+from dace.transformation.safe.composition import transactional as transactional
+from dace.transformation.safe.composition import would_apply as would_apply
 from dace.transformation.safe.transaction import RollbackError as RollbackError
 from dace.transformation.safe.transaction import Transaction as Transaction

@@ -34,13 +34,15 @@ class Transaction:
     changed in place (an item of a dictionary or list that a property holds, for example) must be reported with
     :meth:`touch` before the change.
 
-    :param sdfg: The SDFG to change.
+    :param sdfg: The SDFG to change. Only ``check_rollback`` needs it.
     :param check_rollback: If True, a rollback compares the serialized SDFG with the one at the beginning, and raises
                            :class:`RollbackError` if they differ: some change was not reported. This serializes the
                            whole SDFG twice and is meant for tests and for debugging.
     """
 
-    def __init__(self, sdfg: SDFG, check_rollback: bool = False) -> None:
+    def __init__(self, sdfg: SDFG | None = None, check_rollback: bool = False) -> None:
+        if check_rollback and sdfg is None:
+            raise ValueError("A transaction needs the SDFG to check a rollback")
         self.sdfg = sdfg
         self.check_rollback = check_rollback
         self.journal = journal.Journal()
