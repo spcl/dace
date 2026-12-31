@@ -12,7 +12,13 @@ from dace import SDFG, Memlet, SDFGState, serialize, subsets
 from dace.sdfg import nodes
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe.composition import checking_intermediate_validity, transactional, would_apply
-from dace.transformation.safe.maps import interchange_maps, merge_nested_maps, permute_map_dimensions, split_map
+from dace.transformation.safe.maps import (
+    expand_map_dimensions,
+    interchange_maps,
+    merge_nested_maps,
+    permute_map_dimensions,
+    split_map,
+)
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -94,6 +100,60 @@ def test_split_and_merge(outer_dimensions: int):
     assert merged_entry.map.params == ["i", "j", "k"]
     assert map_entries(state) == [merged_entry]
     check_result(sdfg)
+
+
+@pytest.mark.parametrize("dimensions_per_map", [[1, 1, 1], [1, 2], [2, 1], [3]])
+def test_expand_map_dimensions(dimensions_per_map: list[int]):
+    name = "_".join(str(count) for count in dimensions_per_map)
+    sdfg, state, map_entry = make_program(f"expand_map_dimensions_{name}")
+    entries = expand_map_dimensions(state, map_entry, dimensions_per_map)
+    assert entries[0] is map_entry
+    assert map_entries(state) == entries
+    assert [len(entry.map.params) for entry in entries] == dimensions_per_map
+    assert [parameter for entry in entries for parameter in entry.map.params] == ["i", "j", "k"]
+    sdfg.validate()
+    check_result(sdfg)
+
+
+@pytest.mark.parametrize("dimensions_per_map", [[], [1, 1], [2, 2], [3, 0], [4, -1]])
+def test_expand_map_dimensions_refuses_other_dimension_counts(dimensions_per_map: list[int]):
+    sdfg, state, map_entry = make_program("expand_map_dimensions_refuses")
+    before = serialize.dumps(sdfg.to_json())
+    refusal = expand_map_dimensions(state, map_entry, dimensions_per_map)
+    assert not refusal
+    assert "exactly one map" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+
+def test_expand_map_dimensions_connects_inputs_of_ranges():
+    """An input that the range of a dimension depends on is connected to the map that gets this dimension."""
+    sdfg = SDFG("expand_map_dimensions_range_input")
+    sdfg.add_array("A", [8, 8], dace.float64)
+    sdfg.add_array("B", [8, 8], dace.float64)
+    sdfg.add_array("bound", [1], dace.int32)
+    state = sdfg.add_state("compute", is_start_block=True)
+    _, map_entry, _ = state.add_mapped_tasklet(
+        "double",
+        {"i": "0:8", "j": "0:limit"},
+        {"value": Memlet("A[i, j]")},
+        "result = 2 * value",
+        {"result": Memlet("B[i, j]")},
+        external_edges=True,
+    )
+    map_entry.add_in_connector("limit")
+    state.add_edge(state.add_read("bound"), None, map_entry, "limit", Memlet("bound[0]"))
+    sdfg.validate()
+
+    outer_entry, inner_entry = expand_map_dimensions(state, map_entry, [1, 1])
+    assert "limit" not in outer_entry.in_connectors
+    assert "limit" in inner_entry.in_connectors
+    sdfg.validate()
+
+    A = numpy.random.rand(8, 8)
+    B = numpy.zeros((8, 8))
+    sdfg(A=A, B=B, bound=numpy.array([5], dtype=numpy.int32))
+    assert numpy.allclose(B[:, :5], 2 * A[:, :5])
+    assert numpy.all(B[:, 5:] == 0)
 
 
 def test_split_refuses_empty_map():
@@ -214,6 +274,11 @@ if __name__ == "__main__":
     test_permute_map_dimensions_refuses_other_parameters()
     test_split_and_merge(1)
     test_split_and_merge(2)
+    for dimension_counts in ([1, 1, 1], [1, 2], [2, 1], [3]):
+        test_expand_map_dimensions(dimension_counts)
+    for dimension_counts in ([], [1, 1], [2, 2], [3, 0], [4, -1]):
+        test_expand_map_dimensions_refuses_other_dimension_counts(dimension_counts)
+    test_expand_map_dimensions_connects_inputs_of_ranges()
     test_split_refuses_empty_map()
     test_interchange_maps(1)
     test_interchange_maps(2)

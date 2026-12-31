@@ -7,17 +7,21 @@ set of points and the body, and change only how the points are grouped into maps
 
 * :func:`permute_map_dimensions` reorders the dimensions of a map;
 * :func:`merge_nested_maps` turns a map that contains nothing but another map into one map;
-* :func:`split_map` is the reverse: it turns one map into two nested ones;
+* :func:`expand_map_dimensions` is the reverse: it turns one map into nested ones, each with some of the dimensions;
+  :func:`split_map` is the case of two maps;
 * :func:`interchange_maps` swaps two nested maps, as a composition of the three above.
 
 Schedules and the other properties that say how a map is run are not part of what a program computes, and are not a
-reason to refuse. A merged map keeps the properties of the outer map.
+reason to refuse. A merged map keeps the properties of the outer map, and so does the outermost map of an expansion;
+the maps that an expansion adds are sequential.
 """
 
-from dace import SDFGState, subsets
-from dace.sdfg import nodes
+import copy
+from collections.abc import Sequence
+
+from dace import Memlet, SDFGState, dtypes, subsets, symbolic
+from dace.sdfg import nodes, propagation
 from dace.sdfg import utils as sdutil
-from dace.transformation.dataflow.map_expansion import MapExpansion
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe.composition import transactional
 
@@ -114,6 +118,116 @@ def directly_nested_map(state: SDFGState, outer_entry: nodes.MapEntry) -> nodes.
 
 
 @transactional
+def expand_map_dimensions(
+    state: SDFGState, map_entry: nodes.MapEntry, dimensions_per_map: Sequence[int]
+) -> list[nodes.MapEntry] | Refusal:
+    """
+    Turns a map into nested maps that together have its dimensions, in the same order: the outermost map gets the
+    first ``dimensions_per_map[0]`` dimensions, the map inside it the next ``dimensions_per_map[1]``, and so on.
+
+    The given map becomes the outermost one and keeps its properties. Data that enters and leaves the map passes
+    through every new map; an input that a range depends on is connected to each map with such a range.
+
+    :param state: The state that contains the map.
+    :param map_entry: The entry node of the map.
+    :param dimensions_per_map: The number of dimensions of each of the nested maps, from the outermost inwards.
+    :return: The entry nodes of the nested maps, from the outermost inwards, or the reason for which the map cannot
+             be expanded this way.
+    """
+    outer_map = map_entry.map
+    if any(count < 1 for count in dimensions_per_map) or sum(dimensions_per_map) != len(outer_map.params):
+        return Refusal(
+            "Every map needs at least one dimension, and every dimension of the map exactly one map",
+            list(dimensions_per_map),
+            outer_map.params,
+        )
+    if len(dimensions_per_map) == 1:
+        return [map_entry]
+    map_exit = state.exit_node(map_entry)
+
+    # The given map keeps the first dimensions; the other maps are new
+    parameters = list(outer_map.params)
+    ranges = list(outer_map.range.ranges)
+    tile_sizes = list(outer_map.range.tile_sizes)
+    new_maps: list[nodes.Map] = []
+    first = 0
+    for position, count in enumerate(dimensions_per_map):
+        map_range = subsets.Range(ranges[first : first + count])
+        map_range.tile_sizes = tile_sizes[first : first + count]
+        if position == 0:
+            outer_map.params = parameters[:count]
+            outer_map.range = map_range
+        else:
+            label = f"{outer_map.label}_{parameters[first]}" if count == 1 else outer_map.label
+            new_maps.append(
+                nodes.Map(label, parameters[first : first + count], map_range, schedule=dtypes.ScheduleType.Sequential)
+            )
+        first += count
+    # The schedule counts the loops that it collapses, and the outermost map has fewer of them now
+    schedule = outer_map.schedule
+    if schedule == dtypes.ScheduleType.CPU_Multicore and schedule.collapse > len(outer_map.params):
+        outer_map.schedule = schedule.replace(collapse=len(outer_map.params))
+    entries = [nodes.MapEntry(new_map) for new_map in new_maps]
+    exits = [nodes.MapExit(new_map) for new_map in new_maps]
+
+    # The body moves into the innermost map
+    for edge in list(state.out_edges(map_entry)):
+        if edge.src_conn is not None and edge.src_conn not in entries[-1].out_connectors:
+            entries[-1].add_out_connector(edge.src_conn)
+        state.add_edge(entries[-1], edge.src_conn, edge.dst, edge.dst_conn, memlet=copy.deepcopy(edge.data))
+        state.remove_edge(edge)
+
+    # Data that enters the map passes through every new map; without such data, empty memlets keep the maps nested
+    passing_edges = [
+        edge for edge in state.in_edges(map_entry) if edge.dst_conn is not None and edge.dst_conn.startswith("IN_")
+    ]
+    if not passing_edges:
+        state.add_memlet_path(map_entry, *entries, memlet=Memlet())
+    for edge in passing_edges:
+        if edge.dst_conn not in entries[-1].in_connectors:
+            state.add_memlet_path(
+                map_entry,
+                *entries,
+                memlet=copy.deepcopy(edge.data),
+                src_conn="OUT_" + edge.dst_conn[3:],
+                dst_conn=edge.dst_conn,
+            )
+
+    # An input that a range depends on goes to every map with such a range
+    for edge in sdutil.dynamic_map_inputs(state, map_entry):
+        state.remove_edge(edge)
+        edge.dst.remove_in_connector(edge.dst_conn)
+        path = []
+        for entry in [map_entry, *entries]:
+            path.append(entry)
+            if any(edge.dst_conn in map(str, symbolic.symlist(dimension)) for dimension in entry.map.range):
+                state.add_memlet_path(edge.src, *path, memlet=edge.data, src_conn=edge.src_conn, dst_conn=edge.dst_conn)
+
+    # Data that leaves the map passes through the exit of every new map
+    for edge in state.in_edges(map_exit):
+        state.remove_edge(edge)
+        state.add_memlet_path(
+            edge.src, *exits[::-1], map_exit, memlet=edge.data, src_conn=edge.src_conn, dst_conn=edge.dst_conn
+        )
+
+    # The memlets between the maps describe what each map moves in all of its iterations
+    scope = None
+    pending = state.scope_leaves()
+    while pending:
+        candidate = pending.pop()
+        if candidate.entry is entries[-1]:
+            scope = candidate
+            break
+        if candidate.parent is not None:
+            pending.append(candidate.parent)
+    if scope is None:
+        raise ValueError("The innermost of the nested maps is not a scope of the state")
+    propagation.propagate_memlets_scope(state.sdfg, state=state, scopes=scope)
+    sdutil.consolidate_edges(state.sdfg, scope)
+    return [map_entry, *entries]
+
+
+@transactional
 def split_map(
     state: SDFGState, map_entry: nodes.MapEntry, outer_dimensions: int
 ) -> tuple[nodes.MapEntry, nodes.MapEntry] | Refusal:
@@ -124,33 +238,16 @@ def split_map(
     :param map_entry: The entry node of the map.
     :param outer_dimensions: The number of dimensions that the outer map gets.
     :return: The entry nodes of the outer and the inner map, or the reason for which the map cannot be split.
-    :note: The map is taken apart by :class:`~dace.transformation.dataflow.map_expansion.MapExpansion`, one map per
-           outer dimension, and the outer maps are merged again.
     """
     dimensions = len(map_entry.map.params)
     if not 0 < outer_dimensions < dimensions:
         return Refusal(
             "Both maps need at least one of the dimensions of the map", outer_dimensions, map_entry.map.params
         )
-    expansion = MapExpansion()
-    expansion.expansion_limit = outer_dimensions
-    expansion.setup_match(
-        state.sdfg, state.parent_graph.cfg_id, state.block_id, {MapExpansion.map_entry: state.node_id(map_entry)}, 0
-    )
-    expansion.apply(state, state.sdfg)
-
-    outer_entry = map_entry
-    for _ in range(outer_dimensions - 1):
-        following = directly_nested_map(state, outer_entry)
-        if not following:
-            return Refusal("The map was not split into one map per dimension", outer_entry, cause=following)
-        merged = merge_nested_maps(state, outer_entry, following)
-        if not merged:
-            return Refusal("The outer dimensions cannot be merged into one map", outer_entry, cause=merged)
-        outer_entry = merged
-    inner_entry = directly_nested_map(state, outer_entry)
-    if not inner_entry:
-        return Refusal("The map was not split into nested maps", outer_entry, cause=inner_entry)
+    expanded = expand_map_dimensions(state, map_entry, [outer_dimensions, dimensions - outer_dimensions])
+    if not expanded:
+        return Refusal("The map cannot be expanded into two maps", map_entry, cause=expanded)
+    outer_entry, inner_entry = expanded
     return outer_entry, inner_entry
 
 

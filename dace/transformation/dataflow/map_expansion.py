@@ -1,17 +1,14 @@
 # Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes that implement the map-expansion transformation."""
 
-import copy
-
 import dace
-from dace import dtypes, subsets, symbolic
+from dace import dtypes
 from dace.properties import EnumProperty, Property, make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.propagation import propagate_memlets_scope
-from dace.sdfg.utils import consolidate_edges
 from dace.transformation import transformation as pm
 from dace.transformation.refusal import Refusal
+from dace.transformation.safe import maps as safe_maps
 
 
 @make_properties
@@ -61,162 +58,34 @@ class MapExpansion(pm.SingleStateTransformation):
             return Refusal("The map does not have more than one dimension", self.map_entry)
         return True
 
-    def generate_new_maps(self, current_map: nodes.Map):
-        if self.expansion_limit is None:
-            full_expand = True
-        elif isinstance(self.expansion_limit, int):
-            full_expand = False
-            if self.expansion_limit <= 0:  # These are invalid, so we make a full expansion
-                full_expand = True
-            elif (self.map_entry.map.get_param_num() - self.expansion_limit) <= 1:
-                full_expand = True
-        else:
-            raise TypeError(f"Does not know how to handle type {type(self.expansion_limit).__name__}")
+    def dimensions_per_map(self, current_map: nodes.Map) -> list[int]:
+        """
+        Returns the number of dimensions of each of the nested maps that the expansion makes of a map, from the
+        outermost inwards: one dimension per map, or, with an expansion limit of ``k``, ``k`` maps with one dimension
+        and an innermost map with the rest.
 
-        # The inner maps take the kind of schedule only: the attributes configure the original (outermost) map
-        inner_schedule = self.inner_schedule or dtypes.ScheduleType[current_map.schedule.name]
-        if full_expand:
-            new_maps = [
-                nodes.Map(
-                    current_map.label + "_" + str(param),
-                    [param],
-                    subsets.Range([param_range]),
-                    schedule=inner_schedule if dim != 0 else current_map.schedule,
-                )
-                for dim, param, param_range in zip(
-                    range(len(current_map.params)), current_map.params, current_map.range
-                )
-            ]
-            for i, new_map in enumerate(new_maps):
-                new_map.range.tile_sizes[0] = current_map.range.tile_sizes[i]
-
-        else:
-            k = self.expansion_limit
-            new_maps: list[nodes.Map] = []
-
-            # Unidimensional maps
-            for dim in range(0, k):
-                dim_param = current_map.params[dim]
-                dim_range = current_map.range.ranges[dim]
-                dim_tile = current_map.range.tile_sizes[dim]
-                new_maps.append(
-                    nodes.Map(
-                        current_map.label + "_" + str(dim_param),
-                        [dim_param],
-                        subsets.Range([dim_range]),
-                        schedule=inner_schedule if dim != 0 else current_map.schedule,
-                    )
-                )
-                new_maps[-1].range.tile_sizes[0] = dim_tile
-
-            # Multidimensional maps
-            mdim_params = current_map.params[k:]
-            mdim_ranges = current_map.range.ranges[k:]
-            mdim_tiles = current_map.range.tile_sizes[k:]
-            new_maps.append(
-                nodes.Map(
-                    current_map.label,  # The original name
-                    mdim_params,
-                    mdim_ranges,
-                    schedule=inner_schedule,
-                )
-            )
-            new_maps[-1].range.tile_sizes = mdim_tiles
-        return new_maps
+        :param current_map: The map to expand.
+        :return: The number of dimensions of each map.
+        """
+        dimensions = current_map.get_param_num()
+        limit = self.expansion_limit
+        if limit is not None and not isinstance(limit, int):
+            raise TypeError(f"Does not know how to handle type {type(limit).__name__}")
+        # A limit that is not positive is invalid, and one that leaves a single dimension changes nothing
+        if limit is None or limit <= 0 or dimensions - limit <= 1:
+            return [1] * dimensions
+        return [1] * limit + [dimensions - limit]
 
     def apply(self, graph: dace.SDFGState, sdfg: dace.SDFG):
-        # Extract the map and its entry and exit nodes.
         map_entry = self.map_entry
-        map_exit = graph.exit_node(map_entry)
-        current_map = map_entry.map
-
-        # Generate the new maps that we should use.
-        new_maps = self.generate_new_maps(current_map)
-
-        if not new_maps:  # No changes should be made -> noops
-            return
-
-        # Reuse the map that is already existing for the first one.
-        current_map.params = new_maps[0].params
-        current_map.range = new_maps[0].range
-        # ``collapse`` counts the loops the schedule fuses, and the reused map has fewer of them
-        # now; leaving it stale emits ``collapse(2)`` on a one-dimensional loop.
-        schedule = current_map.schedule
-        if schedule == dtypes.ScheduleType.CPU_Multicore and schedule.collapse > len(current_map.params):
-            current_map.schedule = schedule.replace(collapse=len(current_map.params))
-        new_maps.pop(0)
-
-        # Create new map entries and exits
-        entries = [nodes.MapEntry(new_map) for new_map in new_maps]
-        exits = [nodes.MapExit(new_map) for new_map in new_maps]
-
-        # Create edges, abiding by the following rules:
-        # 1. If there are no edges coming from the outside, use empty memlets
-        # 2. Edges with IN_* connectors replicate along the maps
-        # 3. Edges for dynamic map ranges replicate until reaching range(s)
-        for edge in list(graph.out_edges(map_entry)):
-            if edge.src_conn is not None and edge.src_conn not in entries[-1].out_connectors:
-                entries[-1].add_out_connector(edge.src_conn)
-
-            graph.add_edge(entries[-1], edge.src_conn, edge.dst, edge.dst_conn, memlet=copy.deepcopy(edge.data))
-            graph.remove_edge(edge)
-
-        if graph.in_degree(map_entry) == 0 or all(
-            e.dst_conn is None or not e.dst_conn.startswith("IN_") for e in graph.in_edges(map_entry)
-        ):
-            graph.add_memlet_path(map_entry, *entries, memlet=dace.Memlet())
-        else:
-            for edge in graph.in_edges(map_entry):
-                if edge.dst_conn is None:
-                    continue
-                if not edge.dst_conn.startswith("IN_"):
-                    continue
-
-                in_conn = edge.dst_conn
-                out_conn = "OUT_" + in_conn[3:]
-                if in_conn not in entries[-1].in_connectors:
-                    graph.add_memlet_path(
-                        map_entry, *entries, memlet=copy.deepcopy(edge.data), src_conn=out_conn, dst_conn=in_conn
-                    )
-
-        # Modify dynamic map ranges
-        dynamic_edges = dace.sdfg.dynamic_map_inputs(graph, map_entry)
-        for edge in dynamic_edges:
-            # Remove old edge and connector
-            graph.remove_edge(edge)
-            edge.dst.remove_in_connector(edge.dst_conn)
-
-            # Propagate to each range it belongs to
-            path = []
-            for mapnode in [map_entry] + entries:
-                path.append(mapnode)
-                if any(edge.dst_conn in map(str, symbolic.symlist(r)) for r in mapnode.map.range):
-                    graph.add_memlet_path(
-                        edge.src, *path, memlet=edge.data, src_conn=edge.src_conn, dst_conn=edge.dst_conn
-                    )
-
-        # Create new map exits
-        for edge in graph.in_edges(map_exit):
-            graph.remove_edge(edge)
-            graph.add_memlet_path(
-                edge.src, *exits[::-1], map_exit, memlet=edge.data, src_conn=edge.src_conn, dst_conn=edge.dst_conn
-            )
-
-        from dace.sdfg.scope import ScopeTree
-
-        scope = None
-        queue: list[ScopeTree] = graph.scope_leaves()
-        while len(queue) > 0:
-            tnode = queue.pop()
-            if tnode.entry == entries[-1]:
-                scope = tnode
-                break
-            elif tnode.parent is not None:
-                queue.append(tnode.parent)
-        else:
-            raise ValueError("Cannot find scope in state")
-
-        propagate_memlets_scope(sdfg, state=graph, scopes=scope)
-        consolidate_edges(sdfg, scope)
-
-        return [map_entry] + entries
+        dimensions_per_map = self.dimensions_per_map(map_entry.map)
+        if len(dimensions_per_map) < 2:
+            return None
+        # The inner maps take the kind of schedule only: the attributes configure the original (outermost) map
+        inner_schedule = self.inner_schedule or dtypes.ScheduleType[map_entry.map.schedule.name]
+        entries = safe_maps.expand_map_dimensions(graph, map_entry, dimensions_per_map)
+        if not entries:
+            raise ValueError(f"The map cannot be expanded: {entries}")
+        for entry in entries[1:]:
+            entry.map.schedule = inner_schedule
+        return entries
