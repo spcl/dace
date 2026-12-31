@@ -583,7 +583,7 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
             ids_ctype = common.gpu_thread_id_type().ctype
 
             self.handle_GPU_Warp_scope_guards(
-                state_dfg, node, map_range, warp_dim, num_threads_in_block, num_warps, callsite_stream, scope_manager
+                state_dfg, node, map_range, warp_dim, num_threads_in_block, num_warps, callsite_stream
             )
 
             flat_thread_idx_expr = flat_thread_id(block_dims)
@@ -631,7 +631,6 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
         num_threads_in_block,
         num_warps,
         kernel_stream: CodeIOStream,
-        scope_manager: "ScopeManager",
     ):
 
         warpSize = common.gpu_warp_size()
@@ -664,14 +663,10 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
             """)
 
         else:
-            if isinstance(num_warps, symbolic.symbol):
-                condition = f"{num_warps} * {warpSize} > {num_threads_in_block}"
-                scope_manager.open(condition=condition)
-
-            elif num_warps * warpSize > num_threads_in_block:
+            if (num_warps * warpSize <= num_threads_in_block) != True:
                 raise ValueError(
-                    f"Invalid configuration: {num_warps} warps x {warpSize} threads exceed "
-                    f"{num_threads_in_block} threads in the block."
+                    f"GPU_Warp map {node.map.label} needs {num_warps} warps of {warpSize} threads, which is not known "
+                    f"to fit its block of {num_threads_in_block} threads"
                 )
 
             if num_threads_in_block % warpSize != 0:
