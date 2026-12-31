@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``InsertHostWaits``: no host access conflicts with queued GPU work, on any path, with few waits."""
+"""``InsertHostWaits``: no host access conflicts with queued GPU work, and the host waits rarely."""
 
 import random
 
@@ -34,7 +34,6 @@ def program(name: str, host: str = "", pinned: str = "", device: str = "") -> da
 
 
 def run(state: dace.SDFGState, schedule: dtypes.ScheduleType, source, target: str) -> dace.nodes.AccessNode:
-    """``target[:] = source[:] + 1`` as a map; returns the access node of ``target``."""
     entry, exit_node = state.add_map(f"to_{target}", {"i": "0:8"}, schedule=schedule)
     tasklet = state.add_tasklet("add", {"a"}, {"b"}, "b = a + 1")
     source = state.add_access(source) if isinstance(source, str) else source
@@ -53,7 +52,7 @@ def on_host(state: dace.SDFGState, source, target: str) -> dace.nodes.AccessNode
 
 
 def aware_call(state: dace.SDFGState, source, target: str) -> dace.nodes.AccessNode:
-    """A host call that takes pointers and the stream: it may use the pointers itself, and queue work with them."""
+    """A host call with pointers and the stream. The call may access data itself and queue work."""
     code = "o[0] = call(a, __dace_current_stream);"
     call = state.add_tasklet("call", {"a"}, {"o"}, code, language=dtypes.Language.CPP, side_effects=True)
     call.in_connectors["a"] = call.out_connectors["o"] = dace.pointer(dace.float64)
@@ -64,7 +63,7 @@ def aware_call(state: dace.SDFGState, source, target: str) -> dace.nodes.AccessN
     return written
 
 
-# Reproducer (never remove): a host call that takes the stream read an array that a queued copy still wrote (third #2259 review, 1)
+# Reproducer (never remove): a host call read an array before a queued copy ended (third #2259 review, 1)
 @pytest.mark.parametrize("writes", (False, True))
 def test_a_host_call_that_takes_the_stream_waits_for_its_operands(writes):
     sdfg = program("aware_call", pinned="PQR")
@@ -80,7 +79,7 @@ def test_a_host_call_that_takes_the_stream_waits_for_its_operands(writes):
     assert stream_syncs(next(iter(sdfg.successors(first))))
 
 
-# Reproducer (never remove): the host evaluated an offset that a queued copy still wrote (third #2259 review, 2)
+# Reproducer (never remove): the host computed an offset before a queued copy ended (third #2259 review, 2)
 @pytest.mark.parametrize("launch", (on_host, kernel))
 def test_the_host_waits_for_an_offset(launch):
     sdfg = program("offset", pinned="QR")
@@ -106,7 +105,7 @@ def test_the_host_waits_for_an_offset(launch):
     assert stream_syncs(next(iter(sdfg.successors(first))))
 
 
-# Reproducer (never remove): the host evaluated the arguments of a nested SDFG that a kernel still wrote (#2259 reuse review)
+# Reproducer (never remove): the host computed nested SDFG arguments before a kernel ended (#2259 reuse review)
 @pytest.mark.parametrize("argument", ("offset", "symbol"))
 def test_the_host_waits_for_the_arguments_of_a_nested_sdfg(argument):
     sdfg = program(f"nested_{argument}", host="A")
@@ -134,7 +133,7 @@ def test_the_host_waits_for_the_arguments_of_a_nested_sdfg(argument):
     assert stream_syncs(next(iter(sdfg.successors(first))))
 
 
-# Reproducer (never remove): the host read the value of a fill while a kernel still wrote it (#2259 review 8, A1)
+# Reproducer (never remove): the host read the value of a fill before a kernel ended (#2259 review 8, A1)
 @pytest.mark.parametrize("implementation", ("CUDA", "Auto"))
 def test_the_host_waits_for_the_value_of_a_fill(implementation):
     sdfg = dace.SDFG("fill_value")
@@ -160,7 +159,7 @@ def test_the_host_waits_for_the_value_of_a_fill(implementation):
     assert launch < code.index("StreamSynchronize(", launch) < code.index("_fill_val = ")
 
 
-# Reproducer (never remove): a copy that chose its implementation itself waited twice in each iteration (#2259 review 8, A2)
+# Reproducer (never remove): a copy with the Auto implementation waited twice per iteration (#2259 review 8, A2)
 @pytest.mark.parametrize("host", ({"host": "H"}, {"pinned": "H"}))
 def test_a_copy_to_the_host_in_a_loop_waits_once_after_the_loop(host):
     sdfg = program("copy_in_loop", **host)
@@ -194,7 +193,6 @@ def test_the_host_waits_only_in_the_branch_that_reads():
 
 
 def program_code(sdfg: dace.SDFG) -> str:
-    """The host code of the program function of ``sdfg``."""
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         frame = next(obj.clean_code for obj in sdfg.generate_code() if obj.title == "Frame")
     return frame[frame.index("_internal(") : frame.rindex("__dace_init_")]
@@ -212,7 +210,7 @@ def test_the_checker_finds_a_missing_wait():
 
 
 def test_kernels_in_host_maps_wait_once_at_the_end():
-    """Three dependent kernels, each in a host map over blocks: the stream orders them."""
+    """Three dependent kernels in host maps. The stream orders the kernels."""
     sdfg = program("blocks", device="GHIJ")
     previous = None
     for source, target in ("GH", "HI", "IJ"):
@@ -233,7 +231,7 @@ def test_kernels_in_host_maps_wait_once_at_the_end():
 
 @pytest.mark.parametrize("read_on_edge", (True, False))
 def test_a_wait_before_two_edges_keeps_their_conditions(read_on_edge):
-    """A wait for the conditions comes before both edges, and a wait for one target only on its edge."""
+    """A wait for the conditions precedes both edges. A wait for one target sits on its edge only."""
     sdfg = program("two_edges", host="A", pinned="PQ")
     sdfg.add_symbol("n", dace.int64)
     start, reads, other = sdfg.add_state("start"), sdfg.add_state("reads"), sdfg.add_state("other")
@@ -253,7 +251,6 @@ def test_a_wait_before_two_edges_keeps_their_conditions(read_on_edge):
 
 
 def test_the_host_memory_of_a_state_is_freed_after_the_copy_from_it():
-    """The generated code frees a transient of one state when the state ends."""
     sdfg = program("freed_after_state", host="A", device="G")
     sdfg.add_transient("staging", [8], dace.float64, storage=PINNED)
     state = sdfg.add_state()
@@ -267,7 +264,6 @@ def test_the_host_memory_of_a_state_is_freed_after_the_copy_from_it():
 
 @pytest.mark.parametrize("wcr", ("lambda a, b: a + b", None))
 def test_a_copy_without_a_node_waits(wcr):
-    """A reduction or a cast between access nodes stays an edge."""
     sdfg = program("reduction_edge", pinned="PQ")
     sdfg.add_array("A", [8], dace.float64 if wcr else dace.float32)
     first, second = sdfg.add_state("first"), sdfg.add_state("second")
@@ -292,7 +288,7 @@ def test_the_host_waits_for_a_kernel_through_a_view():
 
 
 def test_the_next_iteration_of_a_host_map_waits():
-    """The copy of an iteration reads the pinned memory that the next iteration overwrites."""
+    """An iteration copies from pinned memory that the next iteration overwrites."""
     sdfg = program("host_map", device="G")
     sdfg.add_transient("staging", [8], dace.float64, storage=PINNED)
     state = sdfg.add_state()
@@ -315,7 +311,7 @@ def test_the_next_iteration_of_a_host_map_waits():
 
 
 def random_region(rng: random.Random, sdfg: dace.SDFG, region: ControlFlowRegion, depth: int, in_loop: bool) -> None:
-    """A chain of random blocks: kernels and host maps on ``P``, ``Q``, ``R``, branches, loops, and jumps."""
+    """Random blocks: kernels and host maps on ``P``, ``Q``, ``R``, branches, loops, and jumps."""
     previous = None
     for index in range(rng.randint(1, 4)):
         kind = rng.choice(("state", "state", "loop", "branch", "nested")) if depth < 3 else "state"

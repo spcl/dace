@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Sync placement of ``wire_gpu_stream`` after a host state that follows queued GPU work."""
+"""Waits of ``wire_gpu_stream`` for a host state after GPU work."""
 
 import dace
 from tests.utils import stream_syncs, wire_gpu_stream

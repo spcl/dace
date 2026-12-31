@@ -15,7 +15,7 @@ PINNED = dace.StorageType.CPU_Pinned
 
 
 def schedule(sdfg: dace.SDFG) -> None:
-    """Places the waits and checks on every path that no host access conflicts with queued GPU work."""
+    """Places the waits and checks each path for conflicts with queued GPU work."""
     wire_gpu_stream(sdfg)
     HostWaitChecker(sdfg)
 
@@ -63,7 +63,7 @@ def sync_state_between(sdfg: dace.SDFG, first: dace.SDFGState, last: dace.SDFGSt
 
 
 def test_same_state_host_read_waits_right_after_the_gpu_write():
-    """Reproducer: a host read of a D2H copy waited only at the state end."""
+    """Reproducer: the host read a copy to the host and waited only at the end of the state."""
     sdfg = dace.SDFG("same_state_host_read")
     sdfg.add_array("O", [1], dace.float64)
     sdfg.add_array("G", [8], dace.float64, storage=GLOBAL)
@@ -102,7 +102,7 @@ def test_host_access_after_an_unrelated_host_state_waits():
     assert sync_state_between(sdfg, gpu, reader)
 
 
-# Reproducer (never remove): the branch of the next iteration read a flag that a kernel was still writing (#2259 review)
+# Reproducer (never remove): a branch read a flag that a kernel of the last iteration still wrote (#2259 review)
 def test_branch_on_gpu_result_waits_every_iteration():
     sdfg = dace.SDFG("gpu_loop_branch")
     sdfg.add_array("P", [1], dace.int64, storage=PINNED)
@@ -119,7 +119,7 @@ def test_branch_on_gpu_result_waits_every_iteration():
     assert waits_in(loop)
 
 
-# Reproducer (never remove): the launch of the next iteration read a scalar that the GPU was still writing (#2259 review)
+# Reproducer (never remove): a launch read a scalar that the GPU of the last iteration still wrote (#2259 review)
 def test_launch_with_the_last_iterations_gpu_result_waits_every_iteration():
     sdfg = dace.SDFG("gpu_loop_launch")
     sdfg.add_array("G", [1], dace.float64, storage=GLOBAL)

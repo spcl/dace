@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Checks the waits of a program for its GPU work, without any code of the pass that places them."""
+"""Checks the waits of a program. Shares no code with the pass that places the waits."""
 
 from collections.abc import Iterable
 
@@ -11,14 +11,14 @@ from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.sdfg.utils import dfs_topological_sort
 
-#: What queued GPU work still reads (``("r", container)``) and writes (``("w", container)``)
+#: The containers that queued GPU work still reads (``("r", x)``) and writes (``("w", x)``)
 Queued = frozenset
 #: The container behind each name of an SDFG
 Names = dict[str, tuple[int, str]]
 
 
 class HostWaitChecker:
-    """Follows every path through an SDFG with wired streams, in the order in which its code is generated."""
+    """Follows each path through an SDFG with wired streams, in code order."""
 
     def __init__(self, sdfg: dace.SDFG):
         names = {name: (id(sdfg), name) for name in sdfg.arrays}
@@ -32,7 +32,7 @@ class HostWaitChecker:
         assert not wrong, f"{where} accesses {[name for _, name in wrong]} without a wait for the GPU"
 
     def region(self, region: ControlFlowRegion, names: Names, entering: set[Queued]) -> tuple[set, dict[type, set]]:
-        """Returns what may be queued at the end of ``region``, and at each kind of jump out of it."""
+        """Returns what may be queued at the end of ``region`` and at each kind of jump out of ``region``."""
 
         def evaluate(symbols, queued, where):
             self.host([names[str(s)] for s in symbols if str(s) in names], [], queued, where)
@@ -129,12 +129,12 @@ class HostWaitChecker:
             host["r"] = {names[source.data] for source in sources}
             host["w"] = {names[node.data]} if sources else set()
         self.host(host["r"], host["w"], queued, f"{state.label}/{node}")
-        # Work that uses nothing must end before the program returns, too
+        # The program must also wait for work that uses no data
         return {queued | {(kind, x) for kind in "rw" for x in gpu[kind]} | ({("r", (0, "work"))} if on_gpu else set())}
 
     @staticmethod
     def users(node: nodes.Node, desc: dace.data.Data, connector, kind: str) -> tuple[bool, bool]:
-        """Whether the host accesses the operand itself to launch ``node``, and whether the queued work does."""
+        """Whether the host and the queued work access the operand of ``node``."""
         if desc.storage == dace.StorageType.GPU_Global or isinstance(node, CopyLibraryNode):
             return False, True
         if isinstance(node, nodes.Tasklet):

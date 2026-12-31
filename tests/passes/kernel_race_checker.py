@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Runs the threads of one block of a GPU kernel on paper and looks for races. Shares no code with the pass that places
-the barriers."""
+"""Simulates the threads of one block and looks for races. Shares no code with the pass that places barriers."""
 
 import itertools
 import random
@@ -17,7 +16,7 @@ PRIVATE = (dtypes.StorageType.Register, dtypes.StorageType.CPU_Heap, dtypes.Stor
 
 
 class Thread:
-    """The accesses of one thread, each with the barriers of its block and of its warp before it."""
+    """The accesses of one thread, each with the block and warp barriers before it."""
 
     def __init__(self, number: int, count: int, warp_size: int, seed: int):
         self.number, self.count, self.seed = number, count, seed
@@ -30,7 +29,7 @@ class Thread:
             self.log.append((container, element, kind, self.number, self.warp, self.block_barriers, self.warp_barriers))
 
     def choose(self) -> bool:
-        """The outcome of a condition on data, the same for all threads that evaluated as many before."""
+        """A condition on data gives all threads the same outcome at the same evaluation."""
         self.choices += 1
         return zlib.crc32(f"{self.seed} {self.choices}".encode()) % 2 == 0
 
@@ -48,7 +47,7 @@ class Thread:
             block = following
 
     def value(self, code: str, names: dict, symbols: dict) -> int:
-        """Data has the value 1, everything else the value of its symbols."""
+        """Data is 1. Symbols have their values."""
         used = {str(s) for s in symbolic.free_symbols_and_functions(code) | symbolic.arrays(code)} & names.keys()
         for name in used:
             self.access("read", names[name], [(0,)])
@@ -79,7 +78,7 @@ class Thread:
             self.region(block, names, symbols)
 
     def scope(self, state: dace.SDFGState, scope, names: dict, symbols: dict) -> None:
-        """The nodes in some order that the edges allow, the same for all threads."""
+        """The nodes in a topological order, the same for all threads."""
         choice = random.Random(self.seed)
         waiting = [n for n in state.scope_children()[scope] if not isinstance(n, nodes.ExitNode)]
         while waiting:
@@ -129,7 +128,7 @@ class Thread:
 
 
 def races(sdfg: dace.SDFG, threads: int = 4, warp_size: int = 32, seeds: int = 3) -> set[str]:
-    """The containers with a race in the only kernel of ``sdfg``, in some order of its code."""
+    """The containers with a race in the only kernel of ``sdfg``, over some node orders."""
     ((state, kernel),) = [
         (s, n) for s in sdfg.states() for n in s.nodes() if isinstance(n, nodes.MapEntry) and s.entry_node(n) is None
     ]
