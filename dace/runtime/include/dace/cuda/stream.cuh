@@ -371,6 +371,18 @@ namespace dace {
                 fetch_add(pending_counter(), 0u - count);
         }
 
+        // Drops what the queue holds. One thread calls it, while no other uses the queue
+        __device__ void reset() const {
+            store(pending_counter(), 0u);
+            if (load(head()) == load(tail()))
+                return;  // Empty: the cells are ready for the next lap
+            for (uint32_t i = 0; i <= m_mask; ++i)
+                store(m_seq + i, i);
+            store(head(), 0u);
+            store(tail(), 0u);
+            store(queued(), 0u);
+        }
+
         __device__ __forceinline__ void push(const T &item) const {
             fetch_add(pending_counter(), 1u);
             const uint32_t pos = fetch_add(tail(), 1u);

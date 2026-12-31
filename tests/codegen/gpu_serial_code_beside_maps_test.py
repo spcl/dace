@@ -195,8 +195,7 @@ def persistent_kernel(name: str, build: Build) -> dace.SDFG:
     (
         ("register", update_through(REGISTER), "count", 7),
         ("shared", update_through(SHARED), "count", 7),
-        ("small_array", fill_own_array(4), "C", 7),
-        ("large_array", fill_own_array(64), "C", 7),
+        ("own_array", fill_own_array(4), "C", 7),
         ("queue", push_then_pop, "C", 7),
     ),
 )
@@ -224,6 +223,14 @@ def test_an_update_beside_a_value_that_other_threads_need_is_refused() -> None:
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
         with pytest.raises(NotImplementedError, match="states of their own"):
             persistent_kernel("mixed_update", build).generate_code()
+
+
+# The kernel cannot have one part of the array per block, as the device sets the number of blocks
+@pytest.mark.old_gpu_codegen_only
+def test_an_array_too_large_for_one_thread_of_a_persistent_kernel_is_refused() -> None:
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+        with pytest.raises(NotImplementedError, match="number of blocks"):
+            persistent_kernel("persistent_large_array", fill_own_array(64)).generate_code()
 
 
 def device_map_in_a_sequential_map() -> dace.SDFG:
@@ -280,8 +287,8 @@ if __name__ == "__main__":
     test_a_plain_store_beside_a_map_stays_in_its_kernel()
     test_serial_code_of_a_persistent_kernel_computes("register", update_through(REGISTER), "count", 7)
     test_serial_code_of_a_persistent_kernel_computes("shared", update_through(SHARED), "count", 7)
-    test_serial_code_of_a_persistent_kernel_computes("small_array", fill_own_array(4), "C", 7)
-    test_serial_code_of_a_persistent_kernel_computes("large_array", fill_own_array(64), "C", 7)
+    test_serial_code_of_a_persistent_kernel_computes("own_array", fill_own_array(4), "C", 7)
+    test_an_array_too_large_for_one_thread_of_a_persistent_kernel_is_refused()
     test_serial_code_of_a_persistent_kernel_computes("queue", push_then_pop, "C", 7)
     test_an_update_beside_a_value_that_other_threads_need_is_refused()
     test_a_device_map_in_a_sequential_map_of_a_persistent_kernel_is_lowered()

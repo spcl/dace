@@ -2146,6 +2146,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 callsite_stream.write(sync_code(SyncScope.GRID, self.backend), cfg, state.block_id)
                 self._kernel_syncs_grid = True
 
+            self._frame.allocate_arrays_in_scope(sdfg, cfg, state, function_stream, callsite_stream)
             components = dace.sdfg.concurrent_subgraphs(state)
             for c in components:
                 has_map = any(isinstance(node, dace.nodes.MapEntry) for node in c.nodes())
@@ -2205,6 +2206,8 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
             if can_sync and not is_lowered:
                 callsite_stream.write(sync_code(SyncScope.GRID, self.backend), cfg, state.block_id)
                 self._kernel_syncs_grid = True
+
+            self._frame.deallocate_arrays_in_scope(sdfg, cfg, state, function_stream, callsite_stream)
 
             # done here, code is generated
             return
@@ -3003,7 +3006,16 @@ gpuError_t __err = {backend}{launch}((void*){kname}, gpu_launch_dim3({gdims}), g
         # do not generate an index if the kernel map is persistent
         chiplet_count = self._kernel_chiplet_count
         chiplet_chunk = self._kernel_chiplet_chunk
-        if node.map.schedule != dtypes.ScheduleType.GPU_Persistent:
+        if node.map.schedule == dtypes.ScheduleType.GPU_Persistent:
+            inside = dfg_scope.graph.scope_subgraph(node, include_entry=False, include_exit=False)
+            used = inside.used_symbols(all_symbols=False)
+            if not used.isdisjoint(kernel_map.params):
+                raise NotImplementedError(
+                    f"The code of the persistent kernel {kernel_map.label} uses its parameters {kernel_map.params}, which "
+                    "have no value there, as the device sets the number of blocks. This also happens for an array inside "
+                    "the kernel that is too large for one thread: put it into shared memory or outside of the kernel"
+                )
+        else:
             # First three dimensions are evaluated directly
             for i in range(min(len(krange), 3)):
                 varname = kernel_map.params[-i - 1]
