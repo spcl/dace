@@ -998,7 +998,7 @@ def _classify_and_resolve(
             "collision can be neither proved nor ruled out"
         )
         location.decidable = False
-        has_resolution = (edge.data.wcr or _nested_write_wcr(edge.src, edge.src_conn)) is not None
+        has_resolution = _resolution_of(state, edge) is not None
         location.updates_element = not has_resolution and bool(_self_reads(state, edge, data_name, str(subset)))
         return location
 
@@ -1008,7 +1008,7 @@ def _classify_and_resolve(
     # resolution on the INNER edge; the connector edge only gains it once
     # memlet propagation runs, which is after this pass. Ask the inner graph
     # rather than depending on that ordering.
-    resolution = edge.data.wcr or _nested_write_wcr(edge.src, edge.src_conn)
+    resolution = _resolution_of(state, edge)
 
     if resolution is not None and not self_reads:
         return None  # Resolved and sound
@@ -1410,6 +1410,29 @@ def _nested_write_wcr(node: nodes.Node, connector: str | None) -> str | None:
     if len(resolutions) != 1:
         return None  # No writes, or an inconsistent mix: do not assume
     return next(iter(resolutions))
+
+
+def _view_write_wcr(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str | None:
+    """
+    The conflict resolution of the writes into a view, for the edge from the view to the container that it views, or
+    None if they have none, or not all the same one. As the subset of one iteration (see :func:`_written_elements`),
+    the conflict resolution of a write through a view is on the edges into the view. Views may chain.
+    """
+    view = edge.src
+    if not isinstance(view, nodes.AccessNode) or not isinstance(state.sdfg.arrays.get(view.data), data.View):
+        return None
+    resolutions = set()
+    for into_view in state.in_edges(view):
+        if into_view.data.is_empty() or into_view.data.data != view.data:
+            continue  # The viewed container
+        inner = state.memlet_path(into_view)[0]
+        resolutions.add(_resolution_of(state, inner))
+    return next(iter(resolutions)) if len(resolutions) == 1 else None
+
+
+def _resolution_of(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str | None:
+    """The conflict resolution of a write: of its edge, of the nested SDFG that writes, or of the writes into a view."""
+    return edge.data.wcr or _nested_write_wcr(edge.src, edge.src_conn) or _view_write_wcr(state, edge)
 
 
 def _depends_within(sdfg: SDFG, source: str, target: str) -> bool:

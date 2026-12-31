@@ -391,6 +391,34 @@ def test_writes_through_views(function, conflicts):
     assert np.allclose(A, expected)
 
 
+def test_conflict_resolution_through_view():
+    """A write with a conflict resolution into a view, such as the argument of a called program, is no conflict."""
+
+    @dace.program
+    def accumulate(values: dace.float64[N], result: dace.float64[1]):
+        for i in dace.map[0:N]:
+            with dace.tasklet:
+                value << values[i]
+                out >> result(1, lambda x, y: x + y)[0]
+                out = value
+
+    @dace.program
+    def program(a: dace.float64[N], b: dace.float64[4]):
+        for j in dace.map[0:4]:
+            accumulate(a, b[j : j + 1])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sdfg = program.to_sdfg(simplify=False)
+    assert not any("write conflict" in str(warning.message) for warning in caught)
+    schedules = [node.map.schedule.name for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+    assert len(schedules) == 2 and "Sequential" not in schedules
+
+    a, b = np.random.default_rng(0).random(N), np.zeros(4)
+    sdfg(a=a, b=b)
+    assert np.allclose(b, a.sum())
+
+
 def test_index_array_with_new_axis():
     """The new axis adds a map parameter with a single iteration, which the subset does not contain."""
 
