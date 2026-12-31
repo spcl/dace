@@ -79,6 +79,74 @@ def test_a_diagonal_map_does_not_write_the_whole_array():
     assert not ap.writes_whole_array(state, write, sdfg.arrays["aa"])
 
 
+def map_write(shape: list, ranges: dict[str, str], subset: str, inner: dict[str, str] | None = None) -> bool:
+    """Whether a map over ``ranges``, around one over ``inner``, that writes ``A[subset]`` counts as a full overwrite."""
+    sdfg = dace.SDFG("dde_map_write")
+    sdfg.add_array("A", shape, dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("outer", ranges)
+    one = state.add_tasklet("one", {}, {"o"}, "o = 1")
+    path = [one, exit_node, state.add_write("A")]
+    if inner is not None:
+        inner_entry, inner_exit = state.add_map("inner", inner)
+        state.add_nedge(entry, inner_entry, dace.Memlet())
+        state.add_nedge(inner_entry, one, dace.Memlet())
+        path.insert(1, inner_exit)
+    else:
+        state.add_nedge(entry, one, dace.Memlet())
+    state.add_memlet_path(*path, src_conn="o", memlet=dace.Memlet(f"A[{subset}]"))
+    (write,) = state.in_edges(path[-1])
+    return ap.writes_whole_array(state, write, sdfg.arrays["A"])
+
+
+# Reproducer (never remove): elements written twice made up for gaps in the volume, so the zero fill before the map was
+# removed and the gaps held garbage (found with the offloading review of spcl/dace#2553, wrong in 1.2.1 on the CPU too)
+@pytest.mark.parametrize(
+    "shape, ranges, subset",
+    [
+        ([N, N], {"i": "0:N", "k": "0:N"}, "i, i"),
+        ([N], {"i": "0:N"}, "(2 * i) % N"),
+        ([N], {"i": "0:N"}, "i - i % 2"),
+        ([16], {"i": "0:4", "j": "0:4"}, "2 * i + 3 * j"),
+    ],
+    ids=["diagonal_repeated", "modulo", "even_twice", "two_strides"],
+)
+def test_elements_written_twice_do_not_make_up_for_gaps(shape: list, ranges: dict[str, str], subset: str):
+    assert not map_write(shape, ranges, subset)
+
+
+@pytest.mark.parametrize(
+    "shape, ranges, subset, inner",
+    [
+        ([N], {"i": "0:N"}, "N - 1 - i", None),
+        ([N, 8], {"i": "0:N"}, "i, 0:8", None),
+        ([64], {"i": "0:8", "j": "0:8"}, "8 * i + j", None),
+        ([64], {"b": "0:64:8"}, "b:b + 8", None),
+        ([64], {"b": "0:64:8"}, "i", {"i": "b:b + 8"}),
+        ([64], {"b": "0:8"}, "8 * b + i", {"i": "0:8"}),
+    ],
+    ids=["reversed", "rows", "flattened", "blocks", "tiles", "flattened_nest"],
+)
+def test_a_map_without_gaps_writes_the_whole_array(
+    shape: list, ranges: dict[str, str], subset: str, inner: dict[str, str] | None
+):
+    assert map_write(shape, ranges, subset, inner)
+
+
+# Reproducer (never remove): the same fault, by its values
+def test_the_elements_that_a_modulo_map_skips_keep_the_fill_before_it():
+    @dace.program
+    def fill_then_even(out: dace.float64[N]):
+        filled = np.zeros(N)
+        for i in dace.map[0:N]:
+            filled[(2 * i) % N] = 1.0
+        out[:] = filled * 2
+
+    out = np.full(6, np.nan)
+    fill_then_even(out)
+    np.testing.assert_array_equal(out, [2.0, 0.0, 2.0, 0.0, 2.0, 0.0])
+
+
 def test_a_corner_the_ring_map_leaves_is_kept():
     sdfg, state = corner_then_ring_sdfg()
     ppl.Pipeline([DeadDataflowElimination()]).apply_pass(sdfg, {})
@@ -135,3 +203,14 @@ if __name__ == "__main__":
     test_a_corner_the_ring_map_leaves_is_kept()
     for kind in ("reduction", "dynamic", "partial", "full"):
         test_a_write_through_a_view_in_a_map_hides_an_earlier_write_only_if_it_fills_the_view(kind)
+    test_elements_written_twice_do_not_make_up_for_gaps([N, N], {"i": "0:N", "k": "0:N"}, "i, i")
+    test_elements_written_twice_do_not_make_up_for_gaps([N], {"i": "0:N"}, "(2 * i) % N")
+    test_elements_written_twice_do_not_make_up_for_gaps([N], {"i": "0:N"}, "i - i % 2")
+    test_elements_written_twice_do_not_make_up_for_gaps([16], {"i": "0:4", "j": "0:4"}, "2 * i + 3 * j")
+    test_a_map_without_gaps_writes_the_whole_array([N], {"i": "0:N"}, "N - 1 - i", None)
+    test_a_map_without_gaps_writes_the_whole_array([N, 8], {"i": "0:N"}, "i, 0:8", None)
+    test_a_map_without_gaps_writes_the_whole_array([64], {"i": "0:8", "j": "0:8"}, "8 * i + j", None)
+    test_a_map_without_gaps_writes_the_whole_array([64], {"b": "0:64:8"}, "b:b + 8", None)
+    test_a_map_without_gaps_writes_the_whole_array([64], {"b": "0:64:8"}, "i", {"i": "b:b + 8"})
+    test_a_map_without_gaps_writes_the_whole_array([64], {"b": "0:8"}, "8 * b + i", {"i": "0:8"})
+    test_the_elements_that_a_modulo_map_skips_keep_the_fill_before_it()
