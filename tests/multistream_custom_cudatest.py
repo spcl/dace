@@ -6,7 +6,7 @@ import pytest
 
 from dace.codegen import common
 
-#: The vendor BLAS of the configured GPU backend: cuBLAS on CUDA, rocBLAS on HIP (same dgemm argument order)
+#: cuBLAS on CUDA, rocBLAS on HIP. Both take the dgemm arguments in the same order
 GPU_BLAS = {
     "cuda": dict(
         header="#include <cublas_v2.h>",

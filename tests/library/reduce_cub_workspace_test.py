@@ -129,7 +129,7 @@ def test_the_recorded_error_is_the_first_one():
 
 @contextlib.contextmanager
 def gpu_backend(name: str):
-    """Selects the GPU backend, which ``get_gpu_backend`` caches."""
+    """Selects the GPU backend. ``get_gpu_backend`` caches the backend."""
     common.get_gpu_backend.cache_clear()
     try:
         with dace.config.set_temporary("compiler", "cuda", "backend", value=name):
@@ -138,7 +138,7 @@ def gpu_backend(name: str):
         common.get_gpu_backend.cache_clear()
 
 
-# Reproducer (never remove): the CUB reduction spelled CUDA names under HIP and did not compile (#2259)
+# Reproducer (never remove): the CUB reduction did not compile with HIP (#2259)
 @pytest.mark.parametrize("in_shape,axes,out_shape", CUB_CASES)
 def test_the_reduction_uses_hipcub_on_the_hip_backend(in_shape, axes, out_shape):
     with gpu_backend("hip"):
@@ -148,7 +148,7 @@ def test_the_reduction_uses_hipcub_on_the_hip_backend(in_shape, axes, out_shape)
     assert not cuda_names, f"CUDA names in HIP code: {sorted(set(cuda_names))}"
 
 
-# Reproducer (never remove): HIP builds asked CMake for the CUDA package (#2259)
+# Reproducer (never remove): HIP builds asked CMake for CUDA (#2259)
 def test_the_cub_environment_needs_the_cuda_package_only_on_the_cuda_backend():
     packages = {}
     for backend in ("cuda", "hip"):

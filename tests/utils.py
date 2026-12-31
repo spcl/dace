@@ -18,7 +18,7 @@ from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopi
 
 
 def generated(sdfg: dace.SDFG, implementation: str) -> tuple[str, str]:
-    """The host and the device code that the GPU code generator ``implementation`` emits for ``sdfg``."""
+    """The host and device code of ``sdfg`` from the GPU code generator ``implementation``."""
     with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
         code = sdfg.generate_code()
     return tuple("\n".join(obj.clean_code for obj in code if obj.title == title) for title in ("Frame", "CUDA"))
@@ -81,7 +81,6 @@ def stream_syncs(state: dace.SDFGState) -> list[Sync]:
 
 
 def stream_waits(sdfg: dace.SDFG) -> list[tuple[dace.SDFGState, Sync]]:
-    """Every wait for a GPU stream in ``sdfg`` and its nested SDFGs, with its state."""
     return [
         (state, sync) for sub in sdfg.all_sdfgs_recursive() for state in sub.states() for sync in stream_syncs(state)
     ]
@@ -97,7 +96,7 @@ def synced_streams(state: dace.SDFGState, sync: Sync) -> list[int]:
 
 
 def wire_gpu_stream(sdfg: dace.SDFG) -> None:
-    """The passes of the new GPU code generator that put the GPU work on its stream and let the host wait for it."""
+    """The passes of the new generator that wire the stream and add the host waits."""
     Pipeline([ReadRangeElementsOnHost(), InsertExplicitCopies(), GPUStreamWiring(), InsertHostWaits()]).apply_pass(
         sdfg, {}
     )

@@ -435,7 +435,7 @@ def test_persistent_fusion_rejects_return():
     assert not GPUPersistentKernel.can_be_applied(sdfg, SubgraphView(sdfg, kernel_blocks))
 
 
-# Reproducer (never remove): the search read its counter without waiting for the updates, and emptied undeclared queues
+# Reproducer (never remove): the search read its counter too early and used undeclared queues
 # (#2259, the tests above with the new generator)
 def test_the_search_waits_for_its_counters_and_empties_its_queues():
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
@@ -446,9 +446,9 @@ def test_the_search_waits_for_its_counters_and_empties_its_queues():
     assert len(queues) == 2
     for queue in queues:
         assert re.search(rf"\b{queue}\.push\(", code)
-        # The queue lies in the array behind it, from which the next level of the search reads
+        # The next level reads the array that holds the queue
         assert re.search(rf"__dace_alloc_\w+\(frontier\d \+ 0, N, {queue}\);", code)
-        # The host allocates the queue, so the kernel and its launcher take it as an argument
+        # The host allocates the queue, so kernel and launcher take it as an argument
         assert len(re.findall(rf"void [^;{{]*\bdace::GPUStream<int, \w+> {queue}\b", code)) >= 3
 
 

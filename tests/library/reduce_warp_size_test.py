@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The schedule of a GPU reduction over a non-contiguous axis, for the warp sizes of both GPU backends."""
+"""A GPU reduction over a non-contiguous axis, with the warp sizes of both backends."""
 
 from unittest import mock
 
@@ -8,11 +8,10 @@ import pytest
 import dace
 
 
-# Reproducer (never remove): with 64 lanes, half of the outputs were left out and the shared buffer was overrun (#2259)
+# Reproducer (never remove): with warps of 64, half of the outputs were missing (#2259)
 @pytest.mark.parametrize("warp_size", (32, 64))
 def test_the_strided_reduction_follows_the_warp_size(warp_size):
-    """One lane computes one output, so the grid, the block and the shared buffer all follow the warp. The warps of the
-    block share the reduced axis: each thread steps by their number."""
+    """One warp lane computes one output. The warps of a block share the reduced axis."""
     sdfg = dace.SDFG(f"strided_reduction_{warp_size}")
     sdfg.add_array("A", [100, 256], dace.float64, storage=dace.StorageType.GPU_Global)
     sdfg.add_array("B", [256], dace.float64, storage=dace.StorageType.GPU_Global)

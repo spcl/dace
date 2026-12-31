@@ -380,7 +380,6 @@ def test_gpu_callback_without_stream_warns():
 
 
 def stream_unaware_callback_code(nested: bool, simplify: bool | None) -> list:
-    """Generated code of a program handing a GPU array to a callback that ignores the stream."""
 
     @dace_inhibitor
     def cb_no_stream(arr):
@@ -413,7 +412,7 @@ def stream_unaware_callback_code(nested: bool, simplify: bool | None) -> list:
 
 
 def device_sync_follows_callback(code: list) -> bool:
-    text = next(obj.clean_code for obj in code if obj.title == "Frame")  # The device code synchronizes when it exits
+    text = next(obj.clean_code for obj in code if obj.title == "Frame")  # The device code synchronizes at exit
     call = re.search(r"\bcb_no_stream\(", text)
     return call is not None and re.search(r"DeviceSynchronize\(\)", text[call.end() :]) is not None
 
@@ -421,7 +420,7 @@ def device_sync_follows_callback(code: list) -> bool:
 @pytest.mark.new_gpu_codegen_only
 @pytest.mark.parametrize("simplify", [None, False, True])
 def test_gpu_callback_without_stream_is_fenced(simplify):
-    # The new GPU codegen keeps its streams, so the callback is ordered by a device-wide sync after it.
+    # A device-wide sync orders the callback, as the new generator keeps its streams
     assert device_sync_follows_callback(stream_unaware_callback_code(nested=False, simplify=simplify))
 
 

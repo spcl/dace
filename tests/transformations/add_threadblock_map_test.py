@@ -234,10 +234,8 @@ def test_elementwise_with_floor_div():
     _run_and_compare(elementwise_with_floor_div, A, B, constants={"i_beg": 0, "i_end": 1024})
 
 
-# Reproducer (never remove): a thread-block map in a nested SDFG below a sequential map was overlooked and the kernel tiled again (#2259)
+# Reproducer (never remove): the transformation tiled a kernel with a nested thread-block map again (#2259)
 def test_a_thread_block_map_in_a_nested_sdfg_under_an_inner_map_is_found():
-    """A kernel whose thread-block map sits in a nested SDFG under a sequential map already has its threads: tiling it
-    again ran the block-level body on a per-thread map, a barrier under divergent threads."""
     inner = dace.SDFG("block_body")
     inner.add_transient("x", [64], dace.float64, storage=dace.dtypes.StorageType.GPU_Shared)
     inner.add_state().add_mapped_tasklet(

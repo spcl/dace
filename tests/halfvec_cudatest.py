@@ -147,7 +147,7 @@ def test_gelu_vec():
     assert np.allclose(out, expected, rtol=1e-2, atol=1e-4)
 
 
-# Reproducer (never remove): the sum of two half vectors of different lengths was their difference (#2259 review)
+# Reproducer (never remove): adding two half vectors of different lengths subtracted them (#2259 review)
 @pytest.mark.gpu
 def test_sum_of_different_lengths():
     sdfg = dace.SDFG("half_mixed_sum")
