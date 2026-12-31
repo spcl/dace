@@ -352,12 +352,10 @@ def test_a_kernel_is_split_at_a_pop_or_a_view_beside_its_map(build) -> None:
 
 
 # Reproducer (never remove): a copy out of a map scope was not seen, and each thread stored its part of the sum
-def test_a_copy_of_a_sum_out_of_a_kernel_is_not_merged() -> None:
-    sdfg = copy_of_the_sum()
-    # MapFission cannot split a copy, so code generation refuses the nested map
-    with pytest.warns(UserWarning, match="stay nested"):
-        NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
-    assert number_of_kernels(sdfg) == 2
+def test_a_copy_of_a_sum_out_of_a_kernel_is_refused() -> None:
+    # MapFission cannot split a copy
+    with pytest.raises(NotImplementedError, match="cannot be split"):
+        NestedGPUDeviceMapLowering().apply_pass(copy_of_the_sum(), {})
 
 
 @pytest.mark.gpu
@@ -715,7 +713,7 @@ if __name__ == "__main__":
     test_data_may_be_named_gpu_stream()
     for build in (pop_beside_a_map, read_through_a_view):
         test_a_kernel_is_split_at_a_pop_or_a_view_beside_its_map(build)
-    test_a_copy_of_a_sum_out_of_a_kernel_is_not_merged()
+    test_a_copy_of_a_sum_out_of_a_kernel_is_refused()
     test_a_read_through_a_view_beside_a_map_computes()
     test_a_store_beside_a_map_that_may_be_empty_gets_its_own_kernel()
     test_a_store_beside_an_empty_map_is_written()

@@ -630,9 +630,13 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         for map_state, entry in inner_maps[1:]:
             self.rename_params([(map_state, entry)], dict(zip(entry.map.params, params, strict=True)))
 
-    def split(self, state: SDFGState, kernel: nodes.MapEntry) -> None:
+    def split(self, state: SDFGState, kernel: nodes.MapEntry, may_stay_whole: bool) -> None:
         """Splits ``kernel``, which would need a grid barrier between its maps, into one kernel per part, or leaves
-        it whole with a warning if the parts depend on each other across iterations."""
+        it whole with a warning if the parts depend on each other across iterations.
+
+        :param may_stay_whole: Whether the code beside the maps is right in a kernel that keeps them nested.
+        :raises NotImplementedError: The kernel cannot be split and may not stay whole.
+        """
         children = [n for n in state.scope_children()[kernel] if n is not state.exit_node(kernel)]
         matched = {"map_entry": kernel}
         if len(children) == 1 and isinstance(children[0], nodes.NestedSDFG):
@@ -641,7 +645,12 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             separate_device_maps(children[0].sdfg)
         try:
             MapFission.apply_to(state.sdfg, expr_index=len(matched) - 1, verify=True, annotate=False, **matched)
-        except ValueError:
+        except ValueError as error:
+            if not may_stay_whole:
+                raise NotImplementedError(
+                    f"The kernel {kernel.map.label} runs code beside its nested device maps that needs their whole result "
+                    "or may run only once, and it cannot be split. Put that code into a map of its own"
+                ) from error
             warnings.warn(
                 f"The device maps nested in {kernel.map.label} depend on each other across iterations and the "
                 "kernel cannot be split; they stay nested"
@@ -656,8 +665,9 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         absorbed = 0
         while inner_maps := list(gpu_maps_below(state, kernel)):
             self.align_params(state, inner_maps)
-            if not same_iteration(inner_maps) or not can_repeat_the_rest(state, kernel, inner_maps):
-                self.split(state, kernel)
+            can_repeat = can_repeat_the_rest(state, kernel, inner_maps)
+            if not can_repeat or not same_iteration(inner_maps):
+                self.split(state, kernel, may_stay_whole=can_repeat)
                 break
             absorbed += self.merge(state, kernel, inner_maps)
         return absorbed
