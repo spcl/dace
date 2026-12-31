@@ -203,7 +203,10 @@ def test_serial_code_behind_a_shared_copy_runs_once_or_is_refused():
     sdfg = persistent_kernel("mixed", build)
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         code = next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
-    assert code.count("int __dace_once =") == 1 and code.index("GlobalToShared1D<") >= 0
+    assert code.count("int __dace_once =") == 1 and "GlobalToShared1D<" in code
+    sdfg = persistent_kernel("mixed", build)
+    assert RunSerialWorkOnce().apply_pass(sdfg, {}) == 1
+    assert runs_once(sdfg, "first")
 
 
 def update_through(storage: dtypes.StorageType, size: int = 1, read_again: bool = False) -> Callable[[dace.SDFG], None]:

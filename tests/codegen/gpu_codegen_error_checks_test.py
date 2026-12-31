@@ -168,6 +168,7 @@ def test_the_cublas_gemm_expansion_still_emits_the_pointer_mode_switch():
 if __name__ == "__main__":
     test_a_failed_target_initializer_stops_before_the_state_it_left_unset()
     test_the_init_function_still_checks_what_runs_after_the_allocations()
-    test_cross_stream_event_synchronization_is_checked()
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
+        test_cross_stream_event_synchronization_is_checked()
     test_cublas_calls_are_checked()
     test_the_cublas_gemm_expansion_still_emits_the_pointer_mode_switch()

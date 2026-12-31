@@ -59,10 +59,12 @@ def build_split_scope_transient_sdfg():
 
 @pytest.mark.gpu
 def test_split_scope_lifetime_transient_across_states():
+    import cupy as cp  # Only GPU tests use CuPy
+
+    Z, C, out = cp.arange(8.0), cp.full(8, 3.0), cp.zeros(8)
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        sdfg = build_split_scope_transient_sdfg()
-        sdfg.validate()
-        sdfg.compile()
+        build_split_scope_transient_sdfg()(Z=Z, C=C, out=out, L=8)
+    assert cp.array_equal(out, Z * Z + C)
 
 
 # Reproducer (never remove): "Variable tmp has not been defined" for an array the loop sizes (GPU job 968467)
