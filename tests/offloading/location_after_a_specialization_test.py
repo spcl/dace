@@ -116,7 +116,7 @@ def test_the_offloaded_specialization_computes_what_numpy_computes(n):
     sdfg = offloaded()
     for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-            node.map.gpu_block_size = [128, 1, 1]
+            node.map.schedule = node.map.schedule.replace(block_size=(128, 1, 1))
     A = np.arange(1, n + 1, dtype=np.float64)
     C = np.full(n, 10.0)
     out = np.zeros(1)

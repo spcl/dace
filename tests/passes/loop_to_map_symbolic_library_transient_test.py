@@ -99,7 +99,7 @@ def check_lift_keeps_the_values(sdfg):
     outer = [n for s in sdfg.states() for n in s.scope_children()[None] if isinstance(n, nodes.MapEntry)]
     assert len(outer) == 1
     outer[0].map.schedule = dace.ScheduleType.CPU_Multicore
-    outer[0].map.omp_num_threads = 8
+    outer[0].map.schedule = outer[0].map.schedule.replace(num_threads=8)
     for _ in range(5):
         lifted[:] = 0
         sdfg(data=data, cov=lifted, M=96, N=400)

@@ -62,9 +62,9 @@ class ChooseOmpSchedule(ppl.Pass):
                 continue
             if node.map.schedule != dtypes.ScheduleType.CPU_Multicore:
                 continue
-            if node.map.omp_schedule != dtypes.OMPScheduleType.Default:
+            if node.map.schedule.schedule != dtypes.OMPScheduleType.Default:
                 continue
             if uneven_body(state, node, data_bound):
-                node.map.omp_schedule = dtypes.OMPScheduleType.Guided
+                node.map.schedule = node.map.schedule.replace(schedule=dtypes.OMPScheduleType.Guided)
                 chosen += 1
         return chosen or None

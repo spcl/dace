@@ -196,7 +196,7 @@ def test_fill_pure_host_map_gets_no_block():
     sdfg = make_fill_sdfg("pure", (1000,), "0:1000", gpu=False, name="fill_block_host", value=2.0)
     sdfg.expand_library_nodes()
     maps = [node.map for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
-    assert len(maps) == 1 and maps[0].gpu_block_size is None
+    assert len(maps) == 1 and maps[0].schedule.block_size is None
 
 
 def test_fill_cuda_frame_includes_no_cuda_runtime():
@@ -394,7 +394,7 @@ def test_a_fill_of_shared_data_inside_a_kernel_runs_on_the_block():
         for n, _ in sdfg.all_nodes_recursive()
         if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.dtypes.ScheduleType.GPU_ThreadBlock
     ]
-    assert len(lanes) == 1 and lanes[0].gpu_force_syncthreads
+    assert len(lanes) == 1 and lanes[0].schedule.force_syncthreads
 
 
 @pytest.mark.gpu

@@ -139,12 +139,12 @@ def test_asking_which_lowering_an_in_kernel_node_takes_keeps_the_kernel_block_si
     """Only the expansion that commits to the block collective hands the block size over to its lane map."""
     sdfg, state = argmax_kernel()
     rows = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry))
-    rows.map.gpu_block_size = [128, 1, 1]
+    rows.map.schedule = rows.map.schedule.replace(block_size=(128, 1, 1))
     node = next(n for n in state.nodes() if isinstance(n, ArgReduce))
 
     picked = in_kernel_block_implementation(node, state)
 
-    assert picked == "CUDA (block)" and rows.map.gpu_block_size == [128, 1, 1]
+    assert picked == "CUDA (block)" and rows.map.schedule.block_size == (128, 1, 1)
 
 
 @pytest.mark.gpu

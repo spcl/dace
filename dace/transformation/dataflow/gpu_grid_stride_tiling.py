@@ -52,7 +52,10 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
             return False
 
         # ``LowerStridedGPUMaps`` strides a map that asks for it
-        if outer_map_entry.map.gpu_grid_strided or inner_map_entry.map.gpu_grid_strided:
+        inner = inner_map_entry.map.schedule
+        if outer_map_entry.map.schedule.grid_strided or (
+            inner == dtypes.ScheduleType.GPU_ThreadBlock and inner.strided
+        ):
             return False
 
         # Check that the destination of all the outgoing edges
@@ -134,7 +137,8 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
             o_entry.map.label,
             [tile_o_dim_new],
             subsets.Range([tile_o_range_new]),
-            schedule=dtypes.ScheduleType.GPU_Device,
+            # The new device map is the kernel now: it takes the launch attributes, its thread-block map sizes the block
+            schedule=o_entry.map.schedule.replace(block_size=None, block_picked=False),
         )
         tile_i_map = nodes.Map(
             i_entry.map.label,
@@ -148,13 +152,6 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
         tile_i_entry = nodes.MapEntry(tile_i_map)
         tile_o_exit = nodes.MapExit(tile_o_map)
         tile_i_exit = nodes.MapExit(tile_i_map)
-
-        # Set block size
-        tile_i_entry.map.gpu_block_size = [self.block_dim, 1, 1]
-        # The new device map is the kernel now
-        tile_o_map.gpu_launch_bounds = o_entry.map.gpu_launch_bounds
-        tile_o_map.gpu_min_warps_per_eu = o_entry.map.gpu_min_warps_per_eu
-        tile_o_map.gpu_maxnreg = o_entry.map.gpu_maxnreg
 
         # Update Range and ScheduleType of the maps
         o_entry.map.range = subsets.Range([o_range_new])

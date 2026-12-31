@@ -283,7 +283,7 @@ def test_a_data_segment_times_a_wide_axis_stays_parallel_and_collapses():
     DecideCpuParallelAxes().apply_pass(sdfg, {})
     entry = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry))
     assert entry.map.schedule == dtypes.ScheduleType.CPU_Multicore
-    assert entry.map.collapse == 2
+    assert entry.map.schedule.collapse == 2
 
 
 def test_library_node_over_a_data_segment_of_wide_rows_stays_parallel():

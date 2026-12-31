@@ -84,7 +84,7 @@ def test_a_collapse_hint_is_honoured_instead_of_vectorized():
         schedule=dtypes.ScheduleType.CPU_Multicore,
         external_edges=True,
     )
-    me.map.collapse = 2
+    me.map.schedule = me.map.schedule.replace(collapse=2)
     pragmas = omp_pragmas(sdfg)
     outer = [p for p in pragmas if "parallel" in p]
     assert len(outer) == 1 and "collapse(2)" in outer[0], pragmas

@@ -141,7 +141,7 @@ def test_an_in_kernel_elementwise_node_strides_its_map_over_the_lanes(build):
     sdfg.expand_library_nodes(recursive=False)
     assert node.implementation == "CUDA (block)"
     (lanes,) = lane_maps(sdfg)
-    assert lanes.map.range.size()[0] == 256 and lanes.map.gpu_force_syncthreads
+    assert lanes.map.range.size()[0] == 256 and lanes.map.schedule.force_syncthreads
     inner = [
         n
         for n, parent in sdfg.all_nodes_recursive()
@@ -172,7 +172,7 @@ def test_an_in_kernel_contraction_strides_both_of_its_maps_over_the_lanes():
     node.implementation = "CUDA (block)"
     sdfg.expand_library_nodes(recursive=False)
     lanes = lane_maps(sdfg)
-    assert len(lanes) == 2 and all(lane.map.gpu_force_syncthreads for lane in lanes)
+    assert len(lanes) == 2 and all(lane.map.schedule.force_syncthreads for lane in lanes)
 
 
 def test_the_lowered_nodes_opt_into_kernels():

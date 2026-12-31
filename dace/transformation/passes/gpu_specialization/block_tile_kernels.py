@@ -910,8 +910,8 @@ class BlockTileKernels(ppl.Pass):
                     run_after_barrier(node, state_of)
                 fence_after(node, state_of, names)
         for lane_map in state.scope_children()[kernel]:
-            if isinstance(lane_map, nodes.MapEntry) and lane_map.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            if isinstance(lane_map, nodes.MapEntry) and dtypes.is_static_thread_block(lane_map.map.schedule):
                 lane_map.specialization_hint = BLOCK_TILE_HINT
         # The lane map sizes the block now; a declared block size beside it is a conflict.
-        kernel.map.gpu_block_size = None
+        kernel.map.schedule = kernel.map.schedule.replace(block_size=None, block_picked=False)
         return True

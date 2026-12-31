@@ -488,7 +488,7 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         """
         tblock = []
         for node, parent in state.scope_subgraph(entry).all_nodes_recursive():
-            if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            if isinstance(node, nodes.MapEntry) and dtypes.is_static_thread_block(node.map.schedule):
                 tblock.append((node, sdutil.has_dynamic_map_inputs(parent, node)))
         dynamic = [node for node, is_dynamic in tblock if is_dynamic]
         if dynamic and len(dynamic) != len(tblock):

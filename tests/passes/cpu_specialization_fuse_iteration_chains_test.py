@@ -211,7 +211,7 @@ def test_two_column_sweeps_in_one_state_keep_one_column_of_coefficients():
     }
     assert not planes, planes
     top = [n for state in sdfg.states() for n in state.scope_children()[None] if isinstance(n, nodes.MapEntry)]
-    assert [(len(n.map.params), n.map.collapse) for n in top] == [(2, 2)], [str(n.map) for n in top]
+    assert [(len(n.map.params), n.map.schedule.collapse) for n in top] == [(2, 2)], [str(n.map) for n in top]
 
     a, x = np.random.default_rng(3).random((5, 4, 9)), np.zeros((5, 4, 9))
     c, expected = a.copy(), np.zeros_like(a)

@@ -20,13 +20,13 @@ from dace.transformation.dataflow.add_threadblock_map import to_3d_dims, validat
 class InferGPUGridAndBlockSize:
     """Infer the 3D grid and block sizes of every ``GPU_Device`` map; nested ``GPU_Device`` maps are not handled.
 
-    Without a thread-block map the kernel spans threads: its block is ``gpu_block_size`` or the default.
+    Without a thread-block map the kernel spans threads: its block is ``block_size`` or the default.
     """
 
     def infer(
         self, sdfg: SDFG, kernels_with_added_tb_maps: set[nodes.MapEntry]
     ) -> dict[nodes.MapEntry, tuple[list, list]]:
-        """Map each ``GPU_Device`` entry to ``(grid, block)``; ``kernels_with_added_tb_maps`` read ``gpu_block_size``.
+        """Map each ``GPU_Device`` entry to ``(grid, block)``; ``kernels_with_added_tb_maps`` read ``block_size``.
 
         :raises ValueError: Explicit and inferred block sizes conflict.
         """
@@ -40,42 +40,42 @@ class InferGPUGridAndBlockSize:
             else:
                 block_size = self.infer_gpu_block_size(state, map_entry)
             if block_size is None:
-                block_size = map_entry.map.gpu_block_size or default_block_size(map_entry, grid_size, False)
+                block_size = map_entry.map.schedule.block_size or default_block_size(map_entry, grid_size)
                 block_size = to_3d_dims(list(block_size))
                 grid_size = [symbolic.int_ceil(g, b) for g, b in zip(grid_size, block_size)]
 
-            block_size = to_3d_dims(block_size)
+            block_size = to_3d_dims(list(block_size))
             validate_block_size_limits(map_entry, block_size)
 
             kernel_dimensions_map[map_entry] = (grid_size, block_size)
 
         return kernel_dimensions_map
 
-    def get_inserted_gpu_block_size(self, kernel_map_entry: nodes.MapEntry) -> list:
-        """The ``gpu_block_size`` of a kernel whose thread-block map ``AddThreadBlockMap`` inserted."""
-        gpu_block_size = kernel_map_entry.map.gpu_block_size
+    def get_inserted_gpu_block_size(self, kernel_map_entry: nodes.MapEntry) -> tuple[int, ...]:
+        """The ``block_size`` of a kernel whose thread-block map ``AddThreadBlockMap`` inserted."""
+        gpu_block_size = kernel_map_entry.map.schedule.block_size
 
         if gpu_block_size is None:
             raise ValueError(
-                "Expected 'gpu_block_size' to be set. This kernel map entry should have been processed "
+                "Expected the block size of the schedule to be set. This kernel map entry should have been processed "
                 "by the AddThreadBlockMap transformation."
             )
 
         return gpu_block_size
 
     def infer_gpu_block_size(self, state: SDFGState, kernel_map_entry: nodes.MapEntry) -> list | None:
-        """The block size over the nested ``GPU_ThreadBlock`` maps (a set ``gpu_block_size`` must match), or ``None``."""
+        """The block size over the nested ``GPU_ThreadBlock`` maps (a set ``block_size`` must match), or ``None``."""
         threadblock_maps = [
             (tb_map, sym_map)
             for tb_map, sym_map in gpu_scope_maps_recursive(state.scope_subgraph(kernel_map_entry))
-            if tb_map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            if dtypes.is_static_thread_block(tb_map.schedule)
         ]
 
         if not threadblock_maps:
             return None
 
-        # Thread-block sizes are 3D, so a user-set ``gpu_block_size`` is too, or it never matches them.
-        block_size = kernel_map_entry.map.gpu_block_size
+        # Thread-block sizes are 3D, so a user-set ``block_size`` is too, or it never matches them.
+        block_size = kernel_map_entry.map.schedule.block_size
         if block_size is not None:
             block_size = to_3d_dims(list(block_size))
         detected_block_sizes = [block_size] if block_size is not None else []
@@ -91,19 +91,19 @@ class InferGPUGridAndBlockSize:
             if tb_size not in detected_block_sizes:
                 detected_block_sizes.append(tb_size)
 
-        # Conflicting with a user-set ``gpu_block_size`` is an error; differing map sizes alone only warn.
+        # Conflicting with a user-set ``block_size`` is an error; differing map sizes alone only warn.
         if len(detected_block_sizes) > 1:
             kernel_map_label = kernel_map_entry.map.label
 
-            if kernel_map_entry.map.gpu_block_size is not None:
+            if kernel_map_entry.map.schedule.block_size is not None:
                 raise ValueError(
-                    "Both the ``gpu_block_size`` property and internal thread-block "
+                    "Both the ``block_size`` of the kernel schedule and internal thread-block "
                     "maps were defined with conflicting sizes for kernel "
                     f'"{kernel_map_label}" (sizes detected: {detected_block_sizes}). '
-                    "Use ``gpu_block_size`` only if you do not need access to individual "
+                    "Use ``block_size`` only if you do not need access to individual "
                     "thread-block threads, or explicit block-level synchronization (e.g., "
-                    "``__syncthreads``). Otherwise, use internal maps with the ``GPU_Threadblock`` or "
-                    "``GPU_ThreadBlock_Dynamic`` schedules. For more information, see "
+                    "``__syncthreads``). Otherwise, use internal maps with the ``GPU_ThreadBlock`` "
+                    "schedule. For more information, see "
                     "https://spcldace.readthedocs.io/en/latest/optimization/gpu.html"
                 )
 

@@ -515,7 +515,7 @@ def persistent_device_sdfg(
         sdfg.add_symbol("M", dace.int32)
         extent = "M"
     _, tmp = sdfg.add_transient("tmp", [dace.symbol(extent)], dace.float64, storage=gpu, lifetime=lifetime)
-    tmp.pool = pool
+    tmp.storage = tmp.storage.replace(pool=pool)
     write = sdfg.add_state("write")
     if assigned_extent:
         start = sdfg.add_state("start", is_start_block=True)
@@ -544,7 +544,7 @@ def persistent_device_sdfg(
     )
     # a block size of its own, so the render does not warn that it falls back to the configured default
     for entry in (double_entry, increment_entry):
-        entry.map.gpu_block_size = [32, 1, 1]
+        entry.map.schedule = entry.map.schedule.replace(block_size=(32, 1, 1))
     return sdfg
 
 

@@ -368,7 +368,8 @@ class ExpandGemmPure(ExpandTransformation):
         def add_map(where: dace.SDFGState, *args, **kwargs) -> dace.sdfg.nodes.MapEntry:
             _, entry, _ = where.add_mapped_tasklet(*args, external_edges=True, **kwargs)
             # The rows are shared out whole: one dimension of them alone may be short
-            entry.map.collapse = len(rows)
+            if entry.map.schedule == dtypes.ScheduleType.CPU_Multicore:
+                entry.map.schedule = entry.map.schedule.replace(collapse=len(rows))
             return entry
 
         mul_out = "_c"

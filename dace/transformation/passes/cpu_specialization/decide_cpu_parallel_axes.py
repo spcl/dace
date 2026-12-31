@@ -70,6 +70,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import MapCollapse, MapDimShuffle, MapExpansion, StripMining
 from dace.transformation.dataflow.wcr_conversion import enclosing_map_ranges, outer_maps_vary_index
 from dace.transformation.helpers import (
+    collapsed_dimensions,
     get_parent_map_and_loop_scopes,
     nest_state_subgraph,
     share_out_past_leading_small_axes,
@@ -366,7 +367,7 @@ def nested_loop_work(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Fa
 def share_out_past_leading_segments(state: SDFGState, entry: nodes.MapEntry, facts: symbolic.Facts) -> None:
     """Collapse the leading data-segment axes of a parallel ``entry`` with its first larger one (an OpenMP
     ``collapse``), as for leading ``SMALL`` axes: the segment alone holds a handful of iterations to share out."""
-    if entry.map.collapse > 1 or innermost_loop(state, across_nested=True) is None:
+    if collapsed_dimensions(entry.map) > 1 or innermost_loop(state, across_nested=True) is None:
         return
     segments = data_segments(state, entry, facts.small)
     lead = 0
@@ -378,7 +379,7 @@ def share_out_past_leading_segments(state: SDFGState, entry: nodes.MapEntry, fac
     for dim in range(1, lead + 1):
         if {str(s) for s in subsets.Range([entry.map.range[dim]]).free_symbols} & set(params[:dim]):
             return  # a range that reads an earlier axis is no rectangle to collapse
-    entry.map.collapse = lead + 1
+    entry.map.schedule = entry.map.schedule.replace(collapse=lead + 1)
 
 
 def at_most_one_trip(count: Any, facts_of: Callable[[], symbolic.Facts]) -> bool:
@@ -594,7 +595,7 @@ def collapse_leading_axes(state: SDFGState, entry: nodes.MapEntry, resolver: Sym
     # A body that runs a long loop of its own does not vectorize, so its innermost axis joins too (newdxx_g's folded
     # pair map over 19 x 19 projector pairs, each a sum over the G vectors)
     whole = reduces or nested_loop_work(state, entry, facts)
-    if entry.map.collapse > 1 or len(params) < (2 if whole else 3):
+    if collapsed_dimensions(entry.map) > 1 or len(params) < (2 if whole else 3):
         return False
     sizes, depth = ranges.size(), 1
     trips = sizes[0]
@@ -612,7 +613,7 @@ def collapse_leading_axes(state: SDFGState, entry: nodes.MapEntry, resolver: Sym
             options={"inner_schedule": dtypes.ScheduleType.Sequential, "split_at": depth},
             save=False,
         )
-    entry.map.collapse = depth
+    entry.map.schedule = entry.map.schedule.replace(collapse=depth)
     return True
 
 
@@ -784,7 +785,7 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
         inner.map.schedule = dtypes.ScheduleType.CPU_Multicore
         return entry
     split_off_reduced_axes(state, entry, indexing, distinct)
-    entry.map.collapse = len(indexing)
+    entry.map.schedule = entry.map.schedule.replace(collapse=len(indexing))
     return entry
 
 
@@ -856,7 +857,7 @@ def share_out_reduced_axes(state: SDFGState, entry: nodes.MapEntry, indexing: se
         save=False,
     )
     entry.map.schedule = dtypes.ScheduleType.CPU_Multicore
-    entry.map.collapse = len(reduced)
+    entry.map.schedule = entry.map.schedule.replace(collapse=len(reduced))
     return entry
 
 
@@ -990,7 +991,7 @@ def stripe_axes(
         entry.map.schedule = stripes.map.schedule
         stripes, _ = MapCollapse.apply_to(sdfg, outer_map_entry=stripes, inner_map_entry=entry, save=False)
     stripes.map.schedule = schedule
-    stripes.map.collapse = len(shared) + 1
+    stripes.map.schedule = stripes.map.schedule.replace(collapse=len(shared) + 1)
     inner.map.schedule = dtypes.ScheduleType.Sequential
     return stripes, inner
 
@@ -1374,11 +1375,11 @@ class DecideCpuParallelAxes(ppl.Pass):
         # Counted before a split, which moves trips into the inner maps and not out of the region (a stripe count is
         # the thread count alone)
         count = node.map.range.num_elements() * pinned_inner_trips(node, children)
-        if node.map.collapse <= 1 and reduction_output_params(state, node) is None:
+        if collapsed_dimensions(node.map) <= 1 and reduction_output_params(state, node) is None:
             merged = collapse_onto_injective_scatter(state, node)
             if merged is not node:
                 node, reshaped, children = merged, True, state.scope_children()
-        if node.map.collapse <= 1 and (indexing := reduction_output_params(state, node)) is not None:
+        if collapsed_dimensions(node.map) <= 1 and (indexing := reduction_output_params(state, node)) is not None:
             block = stripe_block(state, node, indexing)
             if block and state.entry_node(node) is None and copies_pay(state, node, indexing):
                 self.version_stripes(state, node, indexing, block)

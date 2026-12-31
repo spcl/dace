@@ -690,7 +690,7 @@ class BufferSharing:
             and rep.location == new.location
             and len(rep.shape) == len(new.shape)
             and rep.alignment == new.alignment
-            and rep.pool == new.pool
+            and rep.storage.attributes() == new.storage.attributes()
             and all(self.equal(x, y) for x, y in zip(rep.strides, new.strides))
             and all(self.equal(x, y) for x, y in zip(rep.offset, new.offset))
             and self.equal(rep.start_offset, new.start_offset)

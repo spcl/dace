@@ -380,9 +380,8 @@ def _make_mapped_tasklet_expansion(
         map_rng[innermost] = (begin + symbolic.symbol(lane), end, lanes)
         state = ctx.state
         lane_entry, lane_exit = state.add_map(
-            f"{node.label}_lanes", {lane: f"0:{lanes}"}, dtypes.ScheduleType.GPU_ThreadBlock
+            f"{node.label}_lanes", {lane: f"0:{lanes}"}, dtypes.ScheduleType.GPU_ThreadBlock(force_syncthreads=True)
         )
-        lane_entry.map.gpu_force_syncthreads = True
         entry, leave = state.add_map(f"{node.label}_elements", map_rng, dtypes.ScheduleType.Sequential)
         tasklet = state.add_tasklet(f"{node.label}_tasklet", {inner_in}, {inner_out}, code)
         state.add_memlet_path(
@@ -405,7 +404,7 @@ def _make_mapped_tasklet_expansion(
     )
     # Bandwidth-bound: 256 threads a block keep the memory pipeline full where the 32-thread default does not
     if schedule == dtypes.ScheduleType.GPU_Device:
-        map_entry.map.gpu_block_size = [256, 1, 1]
+        map_entry.map.schedule = map_entry.map.schedule.replace(block_size=(256, 1, 1))
 
     return ctx.sdfg
 
@@ -523,7 +522,7 @@ def _thread_block_maps(graph) -> list[nodes.Map]:
         if isinstance(n, nodes.NestedSDFG):
             for st in n.sdfg.states():
                 found.extend(_thread_block_maps(st))
-        elif isinstance(n, nodes.MapEntry) and n.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+        elif isinstance(n, nodes.MapEntry) and dtypes.is_static_thread_block(n.schedule):
             found.append(n.map)
     return found
 
@@ -578,8 +577,8 @@ def _collective_block_dims(
         _block_size_to_3d([symbolic.overapproximate(e) for e in m.range.size()[::-1]])
         for m in _thread_block_maps(state.scope_subgraph(scope))
     ]
-    if scope.map.gpu_block_size is not None:
-        sizes.append(_block_size_to_3d(scope.map.gpu_block_size))
+    if scope.map.schedule.block_size is not None:
+        sizes.append(_block_size_to_3d(scope.map.schedule.block_size))
     # Ordered de-duplication: the message below names the sizes in the order they were found.
     distinct = list(dict.fromkeys(sizes))
     if len(distinct) > 1:
@@ -998,7 +997,6 @@ def memory_engine_bulk_reason(node: nodes.Node, state: dace.SDFGState) -> str | 
         return "MemoryEngineBulk must be placed inside a GPU_Device map (kernel)"
     sub_block_schedules = [
         dtypes.ScheduleType.GPU_ThreadBlock,
-        dtypes.ScheduleType.GPU_ThreadBlock_Dynamic,
         dtypes.ScheduleType.GPU_Warp,
     ]
     if is_in_scope(sdfg, state, node, sub_block_schedules):

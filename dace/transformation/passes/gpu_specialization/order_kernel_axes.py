@@ -18,7 +18,7 @@ one, for the thread block to span them
 A kernel keeps its order when
 
 * two of its strides do not compare, or no parameter walks an array at unit stride,
-* its thread block is decided: ``gpu_block_size`` is set, or a thread-block map is inside,
+* its thread block is decided: the schedule has a ``block_size``, or a thread-block map is inside,
 * its result can depend on the order (:func:`depends_on_order`),
 * its block is one row of threads (:func:`~dace.transformation.passes.gpu_block_size_selection.row_block`) and the new
   last axis would not fill that row, or the block would no longer fold the reduction.
@@ -91,7 +91,7 @@ def depends_on_order(state: SDFGState, kernel: nodes.MapEntry) -> bool:
 def order_kernel_axes(state: SDFGState, kernel: nodes.MapEntry) -> bool:
     """Order the parameters of ``kernel`` by stride (module docstring). :returns: whether the order changed."""
     params = list(kernel.map.params)
-    if len(params) < 2 or kernel.map.gpu_block_size is not None or scope_contains_threadblock_map(state, kernel):
+    if len(params) < 2 or kernel.map.schedule.block_size is not None or scope_contains_threadblock_map(state, kernel):
         return False
     edges = state.scope_subgraph(kernel, include_entry=True, include_exit=True).edges()
     order = min_stride_order(edges, state.sdfg, params)

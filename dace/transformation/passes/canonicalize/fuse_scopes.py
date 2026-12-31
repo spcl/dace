@@ -447,7 +447,7 @@ class FuseScopes(ppl.Pass):
         boundary.update(
             {("out", e.dst, e.src_conn, e.dst_conn): e.data for e in state.out_edges(state.exit_node(split))}
         )
-        original, collapse, block = list(split.map.params), split.map.collapse, split.map.gpu_block_size
+        original, schedule = list(split.map.params), split.map.schedule
         original_tiles = list(split.map.range.tile_sizes)
         # A replicated axis is new to the producer: it iterates the consumer's range.
         if not split_consumer:
@@ -474,7 +474,8 @@ class FuseScopes(ppl.Pass):
         expansion.inner_schedule = None
         entries = expansion.apply(state, sdfg)
         outer, inner = entries[0], entries[-1]
-        outer.map.gpu_block_size = None
+        if schedule in dtypes.GPU_KERNEL_SCHEDULES:
+            outer.map.schedule = schedule.replace(block_size=None, block_picked=False)
         for middle in entries[1 : len(axes)]:
             outer, outer_exit = sdutil.merge_maps(state, outer, state.exit_node(outer), middle, state.exit_node(middle))
         first, second = (producer, outer) if split_consumer else (outer, consumer)
@@ -507,7 +508,6 @@ class FuseScopes(ppl.Pass):
         for edge in state.out_edges(merged_exit):
             edge.data = boundary.get(("out", edge.dst, edge.src_conn, edge.dst_conn), edge.data)
         reorder_map_params(merged, original)
-        merged.map.collapse = collapse
-        merged.map.gpu_block_size = block
+        merged.map.schedule = schedule
         merged.map.range.tile_sizes = original_tiles
         return merged

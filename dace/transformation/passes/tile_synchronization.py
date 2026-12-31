@@ -290,7 +290,7 @@ def block_threads(node: TileOp, state: SDFGState) -> int:
     threads = 1
     for inner, inner_state in kernel_nodes(*kernel):
         if isinstance(inner, nodes.MapEntry) and inner.map.label.startswith((TILE_THREADS_MAP, WCR_THREAD_MAP)):
-            if inner.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            if dtypes.is_static_thread_block(inner.map.schedule):
                 return int(inner.map.range.num_elements())
         elif is_block_tile_node(inner):
             threads = max(threads, threads_needed(inner, inner_state))

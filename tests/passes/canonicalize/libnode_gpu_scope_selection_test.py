@@ -86,7 +86,7 @@ def test_a_sequential_node_inside_a_kernel_takes_its_block_collective():
     canonicalize_set_fast_implementations(sdfg, dtypes.DeviceType.GPU)
     assert node.implementation == "CUDA (block strided)", node.implementation
     kernel = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
-    assert kernel.map.gpu_block_size is None
+    assert kernel.map.schedule.block_size is None
 
 
 def vendor_blas() -> str:

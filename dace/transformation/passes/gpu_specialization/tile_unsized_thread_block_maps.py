@@ -53,7 +53,7 @@ def unsized_dimensions(
         return size if names <= known - inside else sympy.nan
 
     for node in found:
-        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+        if isinstance(node, nodes.MapEntry) and dtypes.is_static_thread_block(node.map.schedule):
             sizes = [symbolic.overapproximate(symbolic.pystr_to_symbolic(size)) for size in node.map.range.size()]
             own = node.in_connectors.keys()
             result.append((state, node, {i: checked(s, node, own) for i, s in enumerate(sizes) if not s.is_number}))
@@ -120,7 +120,7 @@ class TileUnsizedThreadBlockMaps(ppl.Pass):
 
     A launch fixes the block size, but the range of a map in a kernel may name a symbol that gets its value inside the
     kernel, on an interstate edge or from a range connector: the launch would name a symbol nothing declares there.
-    Such a map becomes a sequential map over tiles of ``gpu_block_size`` (else the default block size) with a
+    Such a map becomes a sequential map over tiles of the ``block_size`` of the kernel (else the default block size) with a
     thread-block map over one tile inside. What the threads of a block share, and its barriers, stay as they are.
     """
 
@@ -142,7 +142,7 @@ class TileUnsizedThreadBlockMaps(ppl.Pass):
             # The launch stands ahead of the kernel, where the range connectors of its own map are read
             known = state.symbols_defined_at(kernel).keys() | owner.constants.keys() | kernel.in_connectors.keys()
             default = [int(size) for size in Config.get("compiler", "cuda", "default_block_size").split(",")]
-            threads = math.prod(kernel.map.gpu_block_size or default)
+            threads = math.prod(kernel.map.schedule.block_size or default)
             found = unsized_dimensions(scope, state, kernel, set(known))
             for inner, entry, sizes in found:
                 unsized = [i for i, size in sizes.items() if size is sympy.nan]
@@ -151,7 +151,7 @@ class TileUnsizedThreadBlockMaps(ppl.Pass):
                     tile_to_one_dimension(inner, entry, unsized[-1], threads)
                     tiled += 1
             # A given block size names the block itself
-            if kernel.map.gpu_block_size is None:
+            if kernel.map.schedule.block_size is None:
                 scope = [node for node in state.scope_subgraph(kernel).nodes() if node is not kernel]
                 maps = unsized_dimensions(scope, state, kernel, set(known))
                 tiled += shrink_joint_block([(inner, entry) for inner, entry, _ in maps])

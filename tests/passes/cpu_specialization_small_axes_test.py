@@ -16,6 +16,7 @@ from dace import dtypes
 from dace.libraries.standard.nodes.fill.node import FillLibraryNode
 from dace.sdfg import infer_types, nodes
 from dace.symbolic_facts import SMALL_CONSTANT_EXTENT
+from dace.transformation.helpers import collapsed_dimensions
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes
 from dace.transformation.passes.cpu_specialization.machine import ITERATIONS_PER_THREAD, topology
 from dace.transformation.passes.cpu_specialization.pipeline import cpu_specialize
@@ -74,7 +75,9 @@ def nested_maps(name: str, inner_range: str = "0:nproma") -> dace.SDFG:
 def collapse_of(sdfg: dace.SDFG) -> int:
     """The ``collapse`` of the one parallel map in the ``compute`` state."""
     state = next(s for s in sdfg.states() if s.label == "compute")
-    return next(n.map.collapse for n in state.nodes() if isinstance(n, nodes.MapEntry) and n.map.schedule == PAR)
+    return next(
+        n.map.schedule.collapse for n in state.nodes() if isinstance(n, nodes.MapEntry) and n.map.schedule == PAR
+    )
 
 
 def map_nest(sdfg: dace.SDFG) -> list[tuple[list[str], dtypes.ScheduleType]]:
@@ -199,7 +202,7 @@ def test_cpu_specialize_never_shares_out_a_block_axis():
         # ``b`` is shared out only collapsed with ``i``
         state = next(s for s in sdfg.states() if s.label == "compute")
         for entry in (n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n.map.schedule == PAR):
-            assert entry.map.params[0] != "b" or entry.map.collapse >= 2, map_nest(sdfg)
+            assert entry.map.params[0] != "b" or entry.map.schedule.collapse >= 2, map_nest(sdfg)
         check_values(sdfg)
 
 
@@ -225,7 +228,7 @@ def expanded_fill_maps(small: bool) -> list[tuple[list[str], dtypes.ScheduleType
     B = np.ones((NBLKS, NPROMA))
     sdfg(A=np.zeros((NBLKS, NPROMA)), B=B, nblks=NBLKS, nproma=NPROMA)
     np.testing.assert_allclose(B, 0.0)
-    return [(e.map.params, e.map.schedule, e.map.collapse) for e in entries]
+    return [(e.map.params, e.map.schedule, collapsed_dimensions(e.map)) for e in entries]
 
 
 def test_a_library_expansion_never_shares_out_a_block_axis():
@@ -366,7 +369,7 @@ def test_a_map_whose_body_runs_a_long_loop_collapses_its_innermost_axis_too():
     assert any(isinstance(n, nodes.NestedSDFG) for n in state.scope_children()[entry])
     entry.map.schedule = PAR
     assert DecideCpuParallelAxes().apply_pass(sdfg, {}) is not None
-    assert entry.map.collapse == 2
+    assert entry.map.schedule.collapse == 2
     assert "collapse(2)" in "".join(obj.clean_code for obj in sdfg.generate_code())
     X = np.random.default_rng(13).random((5, 5, 7))
     M = np.zeros((5, 5))

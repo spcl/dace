@@ -258,7 +258,7 @@ def _specialize(program, tag: str, threads: int = THREADS) -> tuple[dace.SDFG, s
         sdfg = _canonical(program)
     for node, state in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.CPU_Persistent:
-            node.map.omp_num_threads = threads
+            node.map.schedule = node.map.schedule.replace(num_threads=threads)
     sdfg.name = f"{sdfg.name}_{tag}"
     sdfg.build_folder = os.path.join(sdfg.build_folder + f"_{os.getpid()}")
     with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
@@ -293,7 +293,8 @@ def _indices(pattern: str, shape, m: int) -> np.ndarray:
 
 def _run(sdfg: dace.SDFG, **kwargs) -> None:
     # A program of as many threads as its teams: what the threads tell each other is sized by the program's
-    teams = [n.map.omp_num_threads for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    schedules = [n.map.schedule for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    teams = [schedule.num_threads for schedule in schedules if schedule in dace.dtypes.CPU_SCHEDULES]
     ctypes.CDLL("libgomp.so.1").omp_set_num_threads(max([*teams, 0]) or THREADS)
     with set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
         sdfg(**kwargs)
@@ -740,7 +741,7 @@ def check_nest(sdfg: dace.SDFG, val: np.ndarray, folds: list[tuple[int, np.ndarr
     assert range_copies(sdfg)
     for node, unused_state in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.CPU_Persistent:
-            node.map.omp_num_threads = THREADS
+            node.map.schedule = node.map.schedule.replace(num_threads=THREADS)
     idx = _indices("random", NV, MV - 4)
     out = np.random.default_rng(2).random(MV)
     ref = out.copy()

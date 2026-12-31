@@ -3942,7 +3942,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 map_header += "#pragma omp parallel"
                 # Work is capped by HoistParallelRegion; emit it as given.
                 work = node.map.omp_team_work
-                if node.map.omp_num_threads <= 0 and (symbolic.issymbolic(work) or int(work) > 0):
+                if node.map.schedule.num_threads <= 0 and (symbolic.issymbolic(work) or int(work) > 0):
                     team = f"({sym2cpp(work)})"
                     function_stream.write("#include <omp.h>", cfg, state_id, node)
                     map_header += (
@@ -3951,32 +3951,31 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     )
 
             # OpenMP schedule properties, also on a worksharing loop inside a persistent team
-            if node.map.omp_schedule != dtypes.OMPScheduleType.Default:
+            loop = node.map.schedule if node.map.schedule == dtypes.ScheduleType.CPU_Multicore else None
+            if loop is not None and loop.schedule != dtypes.OMPScheduleType.Default:
                 schedule = " schedule("
-                if node.map.omp_schedule == dtypes.OMPScheduleType.Static:
+                if loop.schedule == dtypes.OMPScheduleType.Static:
                     schedule += "static"
-                elif node.map.omp_schedule == dtypes.OMPScheduleType.Dynamic:
+                elif loop.schedule == dtypes.OMPScheduleType.Dynamic:
                     schedule += "dynamic"
-                elif node.map.omp_schedule == dtypes.OMPScheduleType.Guided:
+                elif loop.schedule == dtypes.OMPScheduleType.Guided:
                     schedule += "guided"
                 else:
                     raise ValueError("Unknown OpenMP schedule type")
-                # Symbolic chunks cannot be compared; only literal 0 omits the chunk clause.
-                chunk = node.map.omp_chunk_size
-                if symbolic.issymbolic(chunk) or int(chunk) > 0:
-                    schedule += f", {sym2cpp(chunk)}"
+                if loop.chunk_size > 0:
+                    schedule += f", {loop.chunk_size}"
                 schedule += ")"
                 map_header += schedule
 
             if not in_persistent:
                 if node.map.omp_parallel_if is not None:
                     map_header += f" if({sym2cpp(node.map.omp_parallel_if)})"
-                if node.map.omp_num_threads > 0:
-                    map_header += f" num_threads({node.map.omp_num_threads})"
+                if node.map.schedule.num_threads > 0:
+                    map_header += f" num_threads({node.map.schedule.num_threads})"
 
             # OpenMP nested loop properties
-            if node.map.schedule == dtypes.ScheduleType.CPU_Multicore and node.map.collapse > 1:
-                map_header += " collapse(%d)" % node.map.collapse
+            if loop is not None and loop.collapse > 1:
+                map_header += f" collapse({loop.collapse})"
 
             # Nested reductions cover covered targets so write_and_resolve_expr skips redundant atomics.
             if omp_reductions and not in_persistent:

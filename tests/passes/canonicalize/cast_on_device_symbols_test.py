@@ -92,7 +92,7 @@ def test_cast_declares_symbolic_extent_with_parent_dtype():
     assert inner.arrays["dst"].dtype == dace.float64
     assert inner.arrays["stage"].dtype == dace.float32
     assert inner.arrays["stage"].storage == dtypes.StorageType.GPU_Global
-    assert inner.arrays["stage"].pool is True
+    assert inner.arrays["stage"].storage.pool is True
     inner.validate()
     expanded.validate()
 
@@ -126,7 +126,7 @@ def test_cast_device_to_host_uses_host_dtype():
     assert inner.arrays["dst"].dtype == dace.float64
     assert inner.arrays["stage"].dtype == dace.float64
     assert inner.arrays["stage"].storage == dtypes.StorageType.GPU_Global
-    assert inner.arrays["stage"].pool is True
+    assert inner.arrays["stage"].storage.pool is True
     assert inner.arrays["src"].storage == dtypes.StorageType.GPU_Global
     assert inner.arrays["dst"].storage == dtypes.StorageType.CPU_Heap
     inner.validate()

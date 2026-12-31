@@ -71,7 +71,7 @@ def add_kernel(state: dace.SDFGState, label: str, src: str = "A", dst: str = "A"
         input_nodes=inputs,
         external_edges=True,
     )
-    entry.map.gpu_block_size = [256, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=(256, 1, 1))
     if latest is not None:
         latest[dst] = state.out_edges(exit_)[0].dst
 
@@ -177,7 +177,7 @@ def cooperative_counter() -> dace.SDFG:
 
     run = sdfg.add_state_after(size, "run")
     entry, exit_ = run.add_map("counter", {"w": "0:nblk*256"}, schedule=dace.ScheduleType.GPU_Device)
-    entry.map.gpu_block_size = [256, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=(256, 1, 1))
     entry.add_in_connector("nblk")
     run.add_edge(run.add_read("nblk"), None, entry, "nblk", dace.Memlet("nblk[0]"))
     task = run.add_tasklet("one", {}, {"c"}, "c = 1")
@@ -575,7 +575,7 @@ def add_kernel_from(
         schedule=dace.ScheduleType.GPU_Device,
         external_edges=True,
     )
-    entry.map.gpu_block_size = [256, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=(256, 1, 1))
 
 
 def kernel_beside_a_copy_back() -> dace.SDFG:
@@ -595,7 +595,7 @@ def kernel_beside_a_copy_back() -> dace.SDFG:
         schedule=dace.ScheduleType.GPU_Device,
         external_edges=True,
     )
-    entry.map.gpu_block_size = [256, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=(256, 1, 1))
     sdfg.validate()
     return sdfg
 
@@ -799,7 +799,7 @@ def test_a_cpu_stencil_time_loop_is_one_omp_team_with_three_barriers(program, dt
     assert len(MegaKernelOptimization(device=dace.dtypes.DeviceType.CPU).apply_pass(fused, {})) == 1
     fused.validate()
     team = next(n for n, s in fused.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
-    team.map.omp_num_threads = 4
+    team.map.schedule = team.map.schedule.replace(num_threads=4)
 
     code = fused.generate_code()[0].clean_code
     assert code.count("#pragma omp parallel") == 1
@@ -850,7 +850,7 @@ def two_column_stages(read: str, code: str) -> dace.SDFG:
             input_nodes={m.data: latest[m.data] for m in inputs.values() if m.data in latest},
             external_edges=True,
         )
-        entry.map.gpu_block_size = [256, 1, 1]
+        entry.map.schedule = entry.map.schedule.replace(block_size=(256, 1, 1))
         latest[dst] = state.out_edges(exit_)[0].dst
     return sdfg
 
@@ -887,7 +887,7 @@ def column_stage_in_a_nested_sdfg(read: str) -> dace.SDFG:
     inner.add_edge(tasklet, "y", inner.add_write("Y"), None, dace.Memlet("Y[kk, ii]"))
 
     entry, exit_ = state.add_map("B", {"k": "1:K", "i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
-    entry.map.gpu_block_size = [256, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=(256, 1, 1))
     node = state.add_nested_sdfg(body, {"X"}, {"Y"}, symbol_mapping={"K": "K", "N": "N", "kk": "k", "ii": "i"})
     x_written = next(n for n in state.data_nodes() if n.data == "X")
     state.add_memlet_path(x_written, entry, node, dst_conn="X", memlet=dace.Memlet("X[0:K, 0:N]"))
@@ -993,7 +993,7 @@ def stage_with_a_column_scratch() -> dace.SDFG:
     state = sdfg.add_state("stages", is_start_block=True)
     add_kernel(state, "A", "W", "X")
     entry, exit_ = state.add_map("B", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
-    entry.map.gpu_block_size = [256, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=(256, 1, 1))
     fill_entry, fill_exit = state.add_map("fill", {"k": f"0:{COLUMN_LEVELS}"}, schedule=dace.ScheduleType.Sequential)
     use_entry, use_exit = state.add_map("use", {"k": f"0:{COLUMN_LEVELS}"}, schedule=dace.ScheduleType.Sequential)
     fill = state.add_tasklet("fill", {"x"}, {"c"}, "c = x + k")
@@ -1136,7 +1136,7 @@ def test_a_copy_between_cpu_stages_is_work_shared_by_the_team(as_edge):
     assert len(MegaKernelOptimization(device=dace.dtypes.DeviceType.CPU).apply_pass(sdfg, {})) == 1
     sdfg.validate()
     team = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
-    team.map.omp_num_threads = 4
+    team.map.schedule = team.map.schedule.replace(num_threads=4)
 
     body = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
     for state in body.states():

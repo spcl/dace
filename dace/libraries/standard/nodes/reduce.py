@@ -909,7 +909,8 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             nsdfg.add_datadesc(name, dcpy(body.arrays[name]))
         state = nsdfg.add_state("outputs")
         entry, leave = state.add_map("reduce_output", ranges, schedule=schedule)
-        entry.map.collapse = len(ranges)
+        if entry.map.schedule == dtypes.ScheduleType.CPU_Multicore:
+            entry.map.schedule = entry.map.schedule.replace(collapse=len(ranges))
         inputs = ["_in", "_out"] if reads_output else ["_in"]
         nested = state.add_nested_sdfg(body, dict.fromkeys(inputs), {"_out": None})
         for name in inputs:
@@ -993,7 +994,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
             desc.may_alias = True
         if parallel:
             entry = next(n for n in nsdfg.start_state.nodes() if isinstance(n, nd.MapEntry))
-            entry.map.omp_schedule = dtypes.OMPScheduleType.Static
+            entry.map.schedule = entry.map.schedule.replace(schedule=dtypes.OMPScheduleType.Static)
         return nsdfg
 
     @staticmethod
@@ -1164,7 +1165,7 @@ class ExpandReduceOpenMP(pm.ExpandTransformation):
                 language=dtypes.Language.CPP,
                 external_edges=True,
             )
-            entry.map.collapse = len(outer_red)
+            entry.map.schedule = entry.map.schedule.replace(collapse=len(outer_red))
             tasklet.in_connectors[_IN] = types[_IN]
             blocks = [start, fold, take]
         seed = tasklet_state(body, "seed", f"{_OUT} = {node.identity}", {}, {_OUT: dace.Memlet(out)})

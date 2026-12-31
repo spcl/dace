@@ -398,7 +398,7 @@ def order_collapsed_axes(state: SDFGState, kernel: nodes.MapEntry) -> None:
     """Put the grid axes of a collapsed ``kernel`` in stride order: the collapse prepends the outer axis, which may
     walk a smaller stride than the ones it now precedes (``for jk: for (jb, jc): a[jb, jk, jc]``). The last axis
     stays. A block with rows of threads was chosen for its axes, so it keeps the order."""
-    block = kernel.map.gpu_block_size
+    block = kernel.map.schedule.block_size
     if block is not None and any(int(threads) > 1 for threads in block[1:]):
         return
     params = list(kernel.map.params)

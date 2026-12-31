@@ -74,6 +74,6 @@ class ExpandPure(ExpandTransformation):
         if schedule == dace.dtypes.ScheduleType.GPU_Device:
             from dace.transformation.passes.gpu_block_size_selection import BLOCK_THREADS_BY_RANK  # Avoid import loop
 
-            entry.map.gpu_block_size = [BLOCK_THREADS_BY_RANK[1], 1, 1]
+            entry.map.schedule = entry.map.schedule.replace(block_size=(BLOCK_THREADS_BY_RANK[1], 1, 1))
 
         return sdfg

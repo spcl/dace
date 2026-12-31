@@ -90,7 +90,7 @@ class CoarsenScatterKernels(ppl.Pass):
                 else int(t.total_size)
                 for t in targets
             )
-            block = math.prod(int(b) for b in (kernel.map.gpu_block_size or [256]))
+            block = math.prod(int(b) for b in (kernel.map.schedule.block_size or [256]))
             factor = min(MAX_FACTOR, math.ceil(COVERAGE * size / (block * per_thread)))
             if factor < 2:
                 continue

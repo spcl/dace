@@ -34,7 +34,7 @@ def vectorized_kernel():
         sdfg.arrays[name].storage = dace.StorageType.GPU_Global
     kernel = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry))
     kernel.map.schedule = dace.ScheduleType.GPU_Device
-    kernel.map.gpu_block_size = [256, 1, 1]
+    kernel.map.schedule = kernel.map.schedule.replace(block_size=(256, 1, 1))
     VectorizeMultiDim(VectorizeConfig(widths=(2,), target_isa=ISA.SCALAR, device=DeviceType.GPU)).apply_pass(sdfg, {})
     return sdfg, kernel
 

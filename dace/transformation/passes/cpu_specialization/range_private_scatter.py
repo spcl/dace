@@ -449,7 +449,7 @@ def add_pre_pass(state: SDFGState, entry: nodes.MapEntry, targets: list[str]) ->
     drop_dead_dataflow(pre, {bound for found in bounds.values() for bound in found})
     # A worksharing loop of the team: the team opens the region
     pre_entry.map.omp_parallel_if = None
-    pre_entry.map.omp_num_threads = 0
+    pre_entry.map.schedule = pre_entry.map.schedule.replace(num_threads=0)
     return rows, flag
 
 
@@ -744,9 +744,9 @@ def privatize_ranges(body: SDFG, targets: list[str], inputs: set[str], outputs: 
     state, entry = tps.find_parallel_map(inner)
     entry.map.schedule = dtypes.ScheduleType.CPU_Multicore
     entry.map.omp_simd = False
-    team_size = entry.map.omp_num_threads
+    team_size = entry.map.schedule.num_threads
     # The pre-pass hands each thread the share it scans
-    entry.map.omp_schedule = dtypes.OMPScheduleType.Static
+    entry.map.schedule = entry.map.schedule.replace(schedule=dtypes.OMPScheduleType.Static)
     one_thread_alone = tps.one_thread_needs_no_copy(state, entry, targets)
     rows, flag = add_pre_pass(state, entry, targets)
     pre_edge = state.parent_graph.in_edges(state)[0]

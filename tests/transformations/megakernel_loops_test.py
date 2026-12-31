@@ -42,7 +42,7 @@ def add_kernel(state: dace.SDFGState, label: str, src: str, dst: str) -> None:
         schedule=dace.ScheduleType.GPU_Device,
         external_edges=True,
     )
-    entry.map.gpu_block_size = [256, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=(256, 1, 1))
 
 
 def kernel_loop() -> dace.SDFG:

@@ -52,7 +52,6 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate import sdfg_nesting
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import label_loops_around
 from dace.transformation.passes.gpu_block_size_selection import (
-    PickedBlock,
     map_is_tree_reduction,
     scope_contains_threadblock_map,
     widened_block,
@@ -218,9 +217,10 @@ class AutoSpecializeKernels(ppl.Pass):
             else:
                 refusal = vectorize(state, kernel, width, key)
                 # Timed on CUDA only: on HIP the block stays as picked
-                picked = isinstance(kernel.map.gpu_block_size, PickedBlock)
+                picked = kernel.map.schedule.block_picked
                 if refusal is None and picked and get_gpu_backend() == "cuda":
-                    kernel.map.gpu_block_size = widened_block(kernel.map, width, WORD_BYTES)
+                    block = widened_block(kernel.map, width, WORD_BYTES)
+                    kernel.map.schedule = kernel.map.schedule.replace(block_size=tuple(block))
                 report[key] = refusal or f"vectorized, {width} elements per thread"
         return report or None
 

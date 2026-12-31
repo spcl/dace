@@ -222,7 +222,7 @@ def test_the_cpu_target_never_shares_out_a_block_axis():
         for entry, state in maps(sdfg):
             if entry.map.schedule == dace.ScheduleType.CPU_Multicore:
                 facts = resolver.facts_at(state, entry)
-                shared = entry.map.range.ranges[: entry.map.collapse]
+                shared = entry.map.range.ranges[: entry.map.schedule.collapse]
                 assert not all(symbolic.is_small(end - begin, facts) for begin, end, _ in shared), program.name
         run_blocked(sdfg, shape, reference)
 

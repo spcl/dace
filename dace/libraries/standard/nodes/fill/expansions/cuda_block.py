@@ -23,9 +23,10 @@ class ExpandCUDABlock(ExpandTransformation):
         sdfg, state, out_name, out, map_lengths = make_fill_skeleton(node, parent_state)
         *params, lane = free_parameters([*(f"__i{i}" for i in range(len(map_lengths))), "__lane"], sdfg.arrays.values())
         lanes, lanes_exit = state.add_map(
-            f"{node.label}_lanes", {lane: f"0:{BLOCK_COLLECTIVE_THREADS}"}, dace.ScheduleType.GPU_ThreadBlock
+            f"{node.label}_lanes",
+            {lane: f"0:{BLOCK_COLLECTIVE_THREADS}"},
+            dace.ScheduleType.GPU_ThreadBlock(force_syncthreads=True),
         )
-        lanes.map.gpu_force_syncthreads = True
         ranges = {param: (0, length - 1, 1) for param, length in zip(params, map_lengths)}
         ranges[params[-1]] = (lane, map_lengths[-1] - 1, BLOCK_COLLECTIVE_THREADS)
         strided, strided_exit = state.add_map(f"{node.label}_elements", ranges, dace.ScheduleType.Sequential)

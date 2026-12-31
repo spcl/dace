@@ -35,7 +35,7 @@ def phases_sdfg(name: str, schedule: dace.ScheduleType, scope: SyncScope, implem
     sdfg.add_array("B", (NTHREADS,), dace.float64)
     state = sdfg.add_state()
     entry, exit_ = state.add_map("team", {"t": f"0:{NTHREADS}"}, schedule=schedule)
-    entry.map.omp_num_threads = NTHREADS
+    entry.map.schedule = entry.map.schedule.replace(num_threads=NTHREADS)
     nsdfg = state.add_nested_sdfg(inner, {"A": None}, {"A": None, "B": None}, symbol_mapping={"t": "t"})
     state.add_memlet_path(state.add_read("A"), entry, nsdfg, dst_conn="A", memlet=dace.Memlet(f"A[0:{NTHREADS}]"))
     for out in ("A", "B"):
@@ -117,7 +117,7 @@ def two_loops_sdfg(name: str, read: str, barrier: bool, split: bool = False) -> 
             output_nodes=output_nodes,
             external_edges=True,
         )
-        entry.map.omp_schedule = dace.OMPScheduleType.Static
+        entry.map.schedule = entry.map.schedule.replace(schedule=dace.OMPScheduleType.Static)
     if barrier:
         body.add_state_after(stage, "wait").add_node(Sync("barrier", scope=SyncScope.GRID))
 
@@ -126,7 +126,7 @@ def two_loops_sdfg(name: str, read: str, barrier: bool, split: bool = False) -> 
         sdfg.add_array(array, (size,), dace.float64)
     state = sdfg.add_state()
     entry, exit_ = state.add_map("team", {"t": "0:1"}, schedule=dace.ScheduleType.CPU_Persistent)
-    entry.map.omp_num_threads = NTHREADS
+    entry.map.schedule = entry.map.schedule.replace(num_threads=NTHREADS)
     nsdfg = state.add_nested_sdfg(body, {"x": None, "A": None}, {"A": None, "B": None})
     for array in ("x", "A"):
         state.add_memlet_path(

@@ -467,7 +467,7 @@ def host_queued_access_nodes(sdfg: SDFG) -> list[nodes.AccessNode]:
         for state in nsdfg.states()
         for node in state.data_nodes()
         if node.desc(nsdfg).storage == dtypes.StorageType.GPU_Global
-        and (node.setzero or (isinstance(node.desc(nsdfg), data.Array) and node.desc(nsdfg).pool))
+        and (node.setzero or (isinstance(node.desc(nsdfg), data.Array) and node.desc(nsdfg).storage.pool))
     ]
 
 

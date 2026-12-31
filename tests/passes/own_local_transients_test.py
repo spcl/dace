@@ -129,7 +129,7 @@ def test_the_versions_of_a_scatter_state_compute_the_sums_on_many_threads():
         for state in nested.states():
             for node in state.nodes():
                 if isinstance(node, dace.nodes.MapEntry) and node.map.label == "sums":
-                    node.map.omp_num_threads = 16
+                    node.map.schedule = node.map.schedule.replace(num_threads=16)
     a = np.random.default_rng(0).random((4096, 256))
     b, out = np.zeros(4096), np.zeros(97)
     expected = np.zeros(97)

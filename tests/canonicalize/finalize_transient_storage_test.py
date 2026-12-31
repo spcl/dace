@@ -28,7 +28,7 @@ def test_gpu_transients_are_allocated_from_the_memory_pool():
         for desc in sd.arrays.values()
         if desc.transient and desc.storage == dace.StorageType.GPU_Global and type(desc) is dace.data.Array
     ]
-    assert device and all(desc.pool for desc in device)
+    assert device and all(desc.storage.pool for desc in device)
     assert "MallocAsync" in "".join(obj.clean_code for obj in sdfg.generate_code())
 
     import cupy  # Only present on GPU runners.

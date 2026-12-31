@@ -46,7 +46,7 @@ def test_a_transpose_in_a_kernel_lowers_to_the_block(build):
         for n, _ in sdfg.all_nodes_recursive()
         if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.ScheduleType.GPU_ThreadBlock
     ]
-    assert len(lanes) == 1 and lanes[0].gpu_force_syncthreads
+    assert len(lanes) == 1 and lanes[0].schedule.force_syncthreads
 
 
 @pytest.mark.gpu

@@ -314,7 +314,7 @@ def test_equal_sized_chunks_use_static_schedules():
     sdfg = _canonical(_shift)
     assert ChunkAntiDependence().apply_pass(sdfg, {}) == 1
     maps = _chunk_maps(sdfg)
-    assert maps and all(m.omp_schedule == dtypes.OMPScheduleType.Static for m in maps)
+    assert maps and all(m.schedule.schedule == dtypes.OMPScheduleType.Static for m in maps)
 
 
 def test_short_constant_extent_stays_bit_exact():

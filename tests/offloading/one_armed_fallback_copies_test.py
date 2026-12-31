@@ -146,7 +146,7 @@ def test_the_one_armed_fallback_computes_what_numpy_computes(flag: int, nested_c
     sdfg = offloaded(nested_conditional)
     for node, _parent in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-            node.map.gpu_block_size = [128, 1, 1]
+            node.map.schedule = node.map.schedule.replace(block_size=(128, 1, 1))
     A = np.arange(1, n + 1, dtype=np.float64)
     idx = (np.arange(n, dtype=np.int64) * 5) % n
     out = np.zeros(n)

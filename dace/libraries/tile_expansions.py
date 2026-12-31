@@ -111,7 +111,7 @@ def take(
     desc = sdfg.arrays[edge.data.data]
     if not isinstance(desc, dace.data.Array) or isinstance(desc, dace.data.View):
         refuse(node, f"{conn} is not a plain array")
-    if desc.storage is not dtypes.StorageType.GPU_Global:
+    if desc.storage != dtypes.StorageType.GPU_Global:
         refuse(node, f"{conn} is on {desc.storage}, not the GPU")
     if desc.dtype not in FLOATS:
         refuse(node, f"{conn} is {desc.dtype}, not float32 or float64")

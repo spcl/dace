@@ -197,13 +197,18 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         for node, _ in sdfg.all_nodes_recursive():
             if isinstance(node, nodes.MapEntry) and node.map.schedule in self.unemitted_schedules:
                 raise NotImplementedError(f"GPU code generation does not implement {node.map.schedule} maps yet")
+            if isinstance(node, nodes.MapEntry) and dtypes.is_dynamic_thread_block(node.map.schedule):
+                raise NotImplementedError(
+                    f'Thread-block map "{node.map.label}" is dynamic, which only the legacy GPU code generator emits: '
+                    "set compiler.cuda.implementation to legacy"
+                )
             if (
                 isinstance(node, nodes.MapEntry)
-                and node.map.gpu_grid_strided
                 and node.map.schedule == dtypes.ScheduleType.GPU_Device
+                and node.map.schedule.grid_strided
             ):
                 raise NotImplementedError(
-                    f'Device map "{node.map.label}" sets gpu_grid_strided, which lowers to a GPU_Persistent kernel that '
+                    f'Device map "{node.map.label}" is strided over the grid, which lowers to a GPU_Persistent kernel that '
                     "only the legacy GPU code generator emits: set compiler.cuda.implementation to legacy"
                 )
         # Without boilerplate every stream is the default one, ``nullptr``, so there is no context to reach it through.
@@ -1163,7 +1168,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
                 state_id,
                 node,
             )
-        elif nodedesc.pool:
+        elif nodedesc.storage.pool:
             gpu_stream = assigned_stream_expr(node)
             allocation_stream.write(
                 f"DACE_GPU_CHECK({self.backend}MallocAsync((void**)&{dataname}, {arrsize_malloc}, {gpu_stream}));\n",
@@ -1339,7 +1344,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
                 pass  # a slot of the caller's workspace (prepare_GPU_Global_array)
             elif self.persistent_device_holder(node.data, nodedesc) is not None:
                 pass  # a file-scope ``static`` pointer, freed at exit (prepare_GPU_Global_array)
-            elif nodedesc.pool:
+            elif nodedesc.storage.pool:
                 # Frees pooled arrays not in ``pool_released_early``; generate_state frees the others
                 if (sdfg, node.data) not in self.pool_released_early:
                     gpu_stream = assigned_stream_expr(node)
@@ -1421,7 +1426,7 @@ def place_device_transients(sdfg: SDFG) -> None:
     (``MoveArrayOutOfKernel``) and promotes them, so only now are the ones the entry allocates known.
     """
     request = cpf_lowering.workspace_request()
-    if request is None or sdfg.arrays[request.workspace].storage is not dtypes.StorageType.GPU_Global:
+    if request is None or sdfg.arrays[request.workspace].storage != dtypes.StorageType.GPU_Global:
         return
     request.layout = CarveTransientsFromWorkspace(request.workspace, request.size).apply_pass(sdfg, {})
 
@@ -1550,7 +1555,7 @@ class KernelSpec:
         self.grid_dims, self.block_dims = cudaCodeGen._kernel_dimensions_map[kernel_map_entry]
         # Without a thread-block map, a kernel's own map spans the threads rather than the blocks
         self.per_thread: bool = not any(
-            m.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            dtypes.is_static_thread_block(m.schedule)
             for m, _ in gpu_scope_maps_recursive(kernel_parent_state.scope_subgraph(kernel_map_entry))
         )
         # A cooperative grid must fit the device as launched, so it is never padded over chiplets nor folded
@@ -1585,16 +1590,18 @@ class KernelSpec:
 def persistent_blocks_function(
     kernel_name: str, kernel_entry: nodes.MapEntry, block_dims: list, dynsmem_size, backend: str, state_param: str
 ) -> str:
-    """The definition of :func:`persistent_blocks_name` for a persistent kernel: the configured share of the device
-    (``persistent_map_SM_fraction`` x ``persistent_map_occupancy`` blocks), clamped to the blocks that are resident at
+    """The definition of :func:`persistent_blocks_name` for a persistent kernel: the share of the device that its
+    schedule asks for (``sm_fraction`` and ``blocks_per_sm`` of ``GPU_Persistent``), clamped to the blocks that are resident at
     once, which a grid barrier needs. A kernel that does not fit even once is an error, never a one-block launch; a
     failed occupancy query (e.g., an earlier kernel's fault) reports its own error instead."""
     threads = functools.reduce(lambda a, b: a * b, block_dims, 1)
     if symbolic.issymbolic(threads):
         raise ValueError(f"Persistent kernel {kernel_name}: the block size {block_dims} must be a constant")
     sm_attribute = "hipDeviceAttributeMultiprocessorCount" if backend == "hip" else "cudaDevAttrMultiProcessorCount"
-    fraction = Config.get("compiler", "cuda", "persistent_map_SM_fraction")
-    occupancy = Config.get("compiler", "cuda", "persistent_map_occupancy")
+    schedule = kernel_entry.map.schedule
+    if schedule != dtypes.ScheduleType.GPU_Persistent:  # a cooperative device map takes the defaults
+        schedule = dtypes.ScheduleType.GPU_Persistent()
+    blocks = "per_sm" if schedule.blocks_per_sm is None else schedule.blocks_per_sm
     name = persistent_blocks_name(kernel_entry.map.label)
     return f"""
 DACE_EXPORTED int {name}({state_param});
@@ -1612,7 +1619,7 @@ int {name}({state_param})
     if (per_sm <= 0) {{
         throw std::runtime_error("Persistent kernel {kernel_name} does not fit a multiprocessor even once");
     }}
-    int requested = ((int) ceil({fraction} * sms)) * {occupancy};
+    int requested = ((int) ceil({schedule.sm_fraction} * sms)) * {blocks};
     return std::min(std::max(1, requested), per_sm * sms);
 }}
 """

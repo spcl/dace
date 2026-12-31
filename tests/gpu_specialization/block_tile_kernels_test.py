@@ -317,7 +317,7 @@ def test_an_inner_reduction_runs_across_the_lanes_of_one_block():
     blocks = block_version(sdfg)
     kernels = maps_by_schedule(blocks, dtypes.ScheduleType.GPU_Device)
     lanes = maps_by_schedule(blocks, dtypes.ScheduleType.GPU_ThreadBlock)
-    assert len(kernels) == 1 and kernels[0].map.gpu_block_size is None
+    assert len(kernels) == 1 and kernels[0].map.schedule.block_size is None
     assert len(lanes) == 1 and lanes[0].map.range.size() == [256]
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     assert "gpucub::BlockReduce" in code, "the lane partials must fold with the block collective"
@@ -433,7 +433,7 @@ def test_a_maximum_folded_outside_the_inner_maps_gives_each_level_a_block():
         entry for entry in maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_Device) if len(entry.map.params) == 2
     ]
     assert len(level_column_kernels) == 2
-    assert [entry.map.gpu_block_size for entry in level_column_kernels] == [TREE_REDUCTION_BLOCK_SIZE] * 2
+    assert [entry.map.schedule.block_size for entry in level_column_kernels] == [tuple(TREE_REDUCTION_BLOCK_SIZE)] * 2
     assert not maps_by_schedule(sdfg, dtypes.ScheduleType.GPU_ThreadBlock)
     assert not maps_by_schedule(sdfg, dtypes.ScheduleType.Sequential)  # no thread walks the columns alone
     code = "\n".join(unit.clean_code for unit in sdfg.generate_code())

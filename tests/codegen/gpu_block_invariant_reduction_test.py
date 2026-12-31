@@ -27,7 +27,7 @@ def row_sums(block: list[int]) -> dace.SDFG:
         external_edges=True,
     )
     entry = state.entry_node(exit_node)
-    entry.map.gpu_block_size = block
+    entry.map.schedule = entry.map.schedule.replace(block_size=block)
     return sdfg
 
 
@@ -47,7 +47,7 @@ def row_forces(block: list[int]) -> dace.SDFG:
         schedule=dace.ScheduleType.GPU_Device,
         external_edges=True,
     )
-    entry.map.gpu_block_size = block
+    entry.map.schedule = entry.map.schedule.replace(block_size=block)
     return sdfg
 
 
@@ -65,7 +65,7 @@ def per_block_maxima() -> dace.SDFG:
     wcr = "lambda x, y: max(x, y)"
     state.add_memlet_path(a, outer_entry, inner_entry, tasklet, dst_conn="a", memlet=dace.Memlet("A[k, i]"))
     state.add_memlet_path(tasklet, inner_exit, outer_exit, o, src_conn="o", memlet=dace.Memlet("out[k]", wcr=wcr))
-    outer_entry.map.gpu_block_size = [256, 1, 1]
+    outer_entry.map.schedule = outer_entry.map.schedule.replace(block_size=(256, 1, 1))
     return sdfg
 
 

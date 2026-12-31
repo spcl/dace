@@ -71,7 +71,7 @@ def test_a_kernel_without_an_independent_data_dependent_row_keeps_the_default(pr
     code = "".join(unit.clean_code for unit in sdfg.generate_code() if unit.language == "cu")
 
     assert "for (" in code  # In the function the kernel calls
-    assert kernel.gpu_min_warps_per_eu == 0
+    assert kernel.schedule.min_warps_per_eu == 0
 
 
 @dace.program
@@ -106,7 +106,7 @@ def point_kernel(reads: int, dtype=dace.float64, block=(16, 16, 1), split: bool 
     sdfg.add_array("out", [2, N], dtype, gpu)
     state = sdfg.add_state()
     entry, exit_node = state.add_map("points", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
-    entry.map.gpu_block_size = list(block)
+    entry.map.schedule = entry.map.schedule.replace(block_size=list(block))
 
     def total(parent, numbers, target):
         names = [f"x{n}" for n in numbers]
@@ -165,21 +165,21 @@ def test_a_kernel_that_loads_more_than_two_blocks_can_hold_asks_for_one_block(ke
     decided = DecideLaunchBounds().apply_pass(sdfg, {})
 
     assert decided == (1 if one_block else None)
-    assert scope.gpu_min_warps_per_eu == (1 if one_block else 0)
+    assert scope.schedule.min_warps_per_eu == (1 if one_block else 0)
 
 
 @pytest.mark.parametrize(
     "name, value",
-    [("gpu_launch_bounds", "-1"), ("gpu_launch_bounds", "512, 2"), ("gpu_maxnreg", 64), ("gpu_min_warps_per_eu", 3)],
+    [("launch_bounds", "-1"), ("launch_bounds", "512, 2"), ("maxnreg", 64), ("min_warps_per_eu", 3)],
 )
 def test_a_value_the_user_set_is_kept(name: str, value: str | int) -> None:
     sdfg, kernel = offloaded(csr_rows)
-    kernel.gpu_min_warps_per_eu = 0
-    setattr(kernel, name, value)
+    kernel.schedule = kernel.schedule.replace(min_warps_per_eu=0)
+    kernel.schedule = kernel.schedule.replace(**{name: value})
 
     assert DecideLaunchBounds().apply_pass(sdfg, {}) is None
 
-    assert getattr(kernel, name) == value
+    assert kernel.schedule.attributes()[name] == value
 
 
 if __name__ == "__main__":

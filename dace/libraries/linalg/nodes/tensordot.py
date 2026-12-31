@@ -220,7 +220,7 @@ class ExpandTTGT(ExpandTransformation):
         # The nodes created here are past implementation selection: on device operands from host code each takes the
         # first device implementation of the GPU priority, never the pure expansion
         on_device = not is_devicelevel_gpu(parent_sdfg, parent_state, node) and any(
-            arr.storage is dace.dtypes.StorageType.GPU_Global for arr in (left_arr, right_arr, out_arr)
+            arr.storage == dace.dtypes.StorageType.GPU_Global for arr in (left_arr, right_arr, out_arr)
         )
 
         state = sdfg.add_state(f"{node.label}_inp_transpose_state", is_start_block=True)

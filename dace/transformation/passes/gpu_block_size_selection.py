@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Domain-matched thread-block size selection for GPU device maps.
 
-A ``GPU_Device`` map with no explicit ``gpu_block_size`` and no inner
+A ``GPU_Device`` map with no explicit ``block_size`` and no inner
 ``GPU_ThreadBlock`` map falls back at codegen to the single configured default
 (``compiler.cuda.default_block_size``). That default is a 1-D block
 (``128,1,1``), which is right for a 1-D kernel but wastes the second grid
@@ -13,7 +13,7 @@ dimension instead of the contiguous one.
 This pass picks a thread-block **shaped like the iteration domain**: the nicest cube, rectangle or
 line of a fixed thread count that the domain can fill. ``threadIdx.x`` maps to the last
 (contiguous) map dimension -- codegen reverses the map range into grid order -- so
-``gpu_block_size`` is stored in CUDA ``(x, y, z)`` order, i.e. reversed map-parameter order.
+``block_size`` is stored in CUDA ``(x, y, z)`` order, i.e. reversed map-parameter order.
 :class:`~dace.transformation.passes.gpu_specialization.order_kernel_axes.OrderKernelAxes` runs before and puts the
 axes of the smallest strides last, the contiguous one on ``x``.
 
@@ -36,10 +36,10 @@ extents are taken as large and equal, which keeps the cube. Where axes tie, the 
 the most accesses at unit stride takes the extra threads first (``[16, 8, 4]`` or ``[32, 4, 4]``
 rather than a cube that cannot be filled evenly), then ``x``.
 
-The pass never overrides a user-set ``gpu_block_size`` and skips any device map
-that already carries an inner ``GPU_ThreadBlock`` / ``GPU_ThreadBlock_Dynamic``
+The pass never overrides a user-set ``block_size`` and skips any device map
+that already carries an inner ``GPU_ThreadBlock``
 map -- those derive the block size from the thread-block map, and a preset
-``gpu_block_size`` would conflict at codegen.
+``block_size`` would conflict at codegen.
 """
 
 import math
@@ -58,16 +58,11 @@ from dace.transformation.passes.analysis.block_private_scatter import indirect_w
 from dace.transformation.passes.minimize_access_strides import access_begins
 
 #: Schedules whose maps derive the block size themselves; a device map wrapping
-#: one of these must not also carry a preset ``gpu_block_size``.
-THREADBLOCK_SCHEDULES = (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
+#: one of these must not also carry a preset ``block_size``.
+THREADBLOCK_SCHEDULES = (dtypes.ScheduleType.GPU_ThreadBlock,)
 
 #: Bytes of a first-level cache line of a CUDA GPU.
 CUDA_CACHE_LINE_BYTES = 128
-
-
-class PickedBlock(list):
-    """A ``gpu_block_size`` that DaCe chose, which a later stage may adapt to its kernel. A block the caller assigns
-    is a plain list, which stays."""
 
 
 #: Threads per block by domain rank: a line of 256, a square of 256, a cube of 512.
@@ -193,10 +188,10 @@ def widened_block(gpu_map: nodes.Map, width: int, word_bytes: int) -> list[int]:
     is not narrowed: there is no line to keep, and a warp would cross more rows. ``y`` and ``z`` take the freed threads
     where their extents allow, else the block is smaller.
 
-    :param gpu_map: A map with a ``gpu_block_size``, its last step already ``width``.
+    :param gpu_map: A map with a ``block_size``, its last step already ``width``.
     :param word_bytes: The bytes of the ``width`` elements one thread takes.
     """
-    block = [int(threads) for threads in gpu_map.gpu_block_size]
+    block = [int(threads) for threads in gpu_map.schedule.block_size]
     block += [1] * (3 - len(block))
     threads = math.prod(block)
     constants = [constant_extent(extent) for extent in gpu_map.range.size()[::-1][:3]]
@@ -214,11 +209,11 @@ def widened_block(gpu_map: nodes.Map, width: int, word_bytes: int) -> list[int]:
 def pick_gpu_block_size(
     gpu_map: nodes.Map, unit_stride: list[int] | None = None, min_lanes: int | None = None
 ) -> list[int]:
-    """Domain-matched ``gpu_block_size`` for a ``GPU_Device`` ``map``, in CUDA ``(x, y, z)`` order
+    """Domain-matched ``block_size`` for a ``GPU_Device`` ``map``, in CUDA ``(x, y, z)`` order
     (:func:`domain_matched_block` of its reversed range sizes, so the last, contiguous map dimension is
     ``threadIdx.x``). Past three dimensions, the block covers the three innermost map dimensions -- the ones
     ``AddThreadBlockMap`` maps to ``(x, y, z)`` -- while the outer dimensions stay in the grid."""
-    # ``gpu_block_size`` is read in CUDA (x, y, z) order, which is reversed map order: codegen builds
+    # ``block_size`` is read in CUDA (x, y, z) order, which is reversed map order: codegen builds
     # ``grid_size = map.range.size()[::-1]`` and zips it with the block.
     extents = gpu_map.range.size()[::-1][:3]
     counts = unit_stride[:3] if unit_stride is not None else None
@@ -345,9 +340,9 @@ def scope_contains_threadblock_map(state: SDFGState, map_entry: nodes.MapEntry) 
 
 
 class SelectGPUDeviceBlockSize(ppl.Pass):
-    """Assign a domain-matched ``gpu_block_size`` to every eligible ``GPU_Device`` map.
+    """Assign a domain-matched ``block_size`` to every eligible ``GPU_Device`` map.
 
-    Eligible = ``GPU_Device`` schedule, no user-set ``gpu_block_size``, and no inner map that owns
+    Eligible = ``GPU_Device`` schedule, no user-set ``block_size``, and no inner map that owns
     the thread-block level. See :func:`pick_gpu_block_size` for the selection logic.
     """
 
@@ -361,7 +356,7 @@ class SelectGPUDeviceBlockSize(ppl.Pass):
         return bool(modified & ppl.Modifies.Scopes)
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, list[int]] | None:
-        """Set ``gpu_block_size`` on eligible device maps. Returns ``{map label: block size}``
+        """Set ``block_size`` on eligible device maps. Returns ``{map label: block size}``
         for the maps it assigned, or ``None`` if it assigned none."""
         del pipeline_results
         assigned: dict[str, list[int]] = {}
@@ -371,7 +366,7 @@ class SelectGPUDeviceBlockSize(ppl.Pass):
             gpu_map = node.map
             if gpu_map.schedule != dtypes.ScheduleType.GPU_Device:
                 continue
-            if gpu_map.gpu_block_size is not None:
+            if gpu_map.schedule.block_size is not None:
                 continue
             if scope_contains_threadblock_map(state, node):
                 continue
@@ -386,7 +381,7 @@ class SelectGPUDeviceBlockSize(ppl.Pass):
                     block_size += [1] * (3 - len(block_size))
                 else:
                     block_size = pick_gpu_block_size(gpu_map, counts)
-            gpu_map.gpu_block_size = PickedBlock(block_size)
+            gpu_map.schedule = gpu_map.schedule.replace(block_size=tuple(block_size), block_picked=True)
             assigned[gpu_map.label] = block_size
         return assigned or None
 

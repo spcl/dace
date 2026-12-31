@@ -134,7 +134,7 @@ def device_fold_sdfg(name: str, dtype: dace.typeclass, body: str, wcr: str) -> d
     sdfg.add_array("R", (1,), dtype, storage=dace.StorageType.GPU_Global)
     state = sdfg.add_state("a")
     entry, exit_node = state.add_map("scan", dict(i="0:1000"), schedule=dace.ScheduleType.GPU_Device)
-    entry.map.gpu_block_size = [128, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=(128, 1, 1))
     fold = state.add_tasklet("fold", {"a"}, {"out"}, f"out = {body}")
     state.add_memlet_path(state.add_read("A"), entry, fold, dst_conn="a", memlet=Memlet("A[i]"))
     state.add_memlet_path(fold, exit_node, state.add_write("R"), src_conn="out", memlet=Memlet("R[0]", wcr=wcr))

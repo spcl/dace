@@ -40,11 +40,11 @@ def use_persistent_dynamic_schedules(sdfg: dace.SDFG) -> None:
             elif state.entry_node(state.entry_node(scope)) is None:
                 scope.map.schedule = ScheduleType.GPU_Device
             else:
-                scope.map.schedule = ScheduleType.GPU_ThreadBlock_Dynamic
+                scope.map.schedule = ScheduleType.GPU_ThreadBlock(dynamic=True)
 
 
 @pytest.mark.gpu
-@pytest.mark.old_gpu_codegen_only  # uses GPU_ThreadBlock_Dynamic / GPU_Persistent schedules (not supported by experimental codegen)
+@pytest.mark.old_gpu_codegen_only  # uses dynamic GPU_ThreadBlock / GPU_Persistent schedules (not supported by experimental codegen)
 def test_persistent_dynamic_map():
     sdfg = spmv.to_sdfg()
     sdfg.apply_gpu_transformations()
@@ -54,7 +54,7 @@ def test_persistent_dynamic_map():
 
 
 @pytest.mark.gpu
-@pytest.mark.old_gpu_codegen_only  # uses GPU_ThreadBlock_Dynamic / GPU_Persistent schedules (not supported by experimental codegen)
+@pytest.mark.old_gpu_codegen_only  # uses dynamic GPU_ThreadBlock / GPU_Persistent schedules (not supported by experimental codegen)
 def test_persistent_dynamic_map_with_step():
     @dace.program
     def stepped(a: dace.float32[H, W]):
@@ -74,7 +74,7 @@ def test_persistent_dynamic_map_with_step():
 
 
 @pytest.mark.gpu
-@pytest.mark.old_gpu_codegen_only  # uses GPU_ThreadBlock_Dynamic / GPU_Persistent schedules (not supported by experimental codegen)
+@pytest.mark.old_gpu_codegen_only  # uses dynamic GPU_ThreadBlock / GPU_Persistent schedules (not supported by experimental codegen)
 def test_persistent_default():
     sdfg = spmv.to_sdfg()
     sdfg.apply_gpu_transformations()

@@ -20,7 +20,7 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation import helpers
-from dace.transformation.helpers import get_parent_map_and_loop_scopes
+from dace.transformation.helpers import collapsed_dimensions, get_parent_map_and_loop_scopes
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import DecideCpuParallelAxes, stripe_seed
 from dace.transformation.passes.finalize.finalize import finalize_for_target
@@ -86,7 +86,7 @@ def test_every_indexing_axis_is_shared_out_in_one_collapsed_map():
     )
     assert DecideCpuParallelAxes().apply_pass(sdfg, {}) == 1
     maps = sorted(
-        (node.map.params, node.map.schedule, node.map.collapse)
+        (node.map.params, node.map.schedule, collapsed_dimensions(node.map))
         for node, _ in sdfg.all_nodes_recursive()
         if isinstance(node, nodes.MapEntry)
     )

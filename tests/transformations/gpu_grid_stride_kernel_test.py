@@ -43,9 +43,8 @@ def test_a_grid_strided_kernel_keeps_its_launch_settings() -> None:
     state.add_memlet_path(
         tasklet, inner_exit, outer_exit, state.add_write("a"), src_conn="y", memlet=dace.Memlet("a[i, j]")
     )
-    settings = {"gpu_launch_bounds": "64, 2", "gpu_min_warps_per_eu": 1, "gpu_maxnreg": 32}
-    for name, value in settings.items():
-        setattr(outer.map, name, value)
+    settings = {"launch_bounds": "64, 2", "min_warps_per_eu": 1, "maxnreg": 32}
+    outer.map.schedule = outer.map.schedule.replace(**settings)
 
     GPUGridStridedTiling.apply_to(sdfg, outer_map_entry=outer, inner_map_entry=inner)
 
@@ -55,7 +54,7 @@ def test_a_grid_strided_kernel_keeps_its_launch_settings() -> None:
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
     ]
     assert kernel is not outer.map
-    assert {name: getattr(kernel, name) for name in settings} == settings
+    assert settings.items() <= kernel.schedule.attributes().items()
 
 
 if __name__ == "__main__":

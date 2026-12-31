@@ -552,9 +552,9 @@ def pool_gpu_transients(sdfg: SDFG) -> int:
                 and not isinstance(desc, dt.View)
                 and desc.storage == dtypes.StorageType.GPU_Global
                 and desc.lifetime != dtypes.AllocationLifetime.External
-                and not desc.pool
+                and not desc.storage.pool
             ):
-                desc.pool = True
+                desc.storage = desc.storage.replace(pool=True)
                 marked += 1
     return marked
 

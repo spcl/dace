@@ -97,7 +97,7 @@ def test_one_element_shared_by_all_iterations_is_not_distance_zero():
         external_edges=True,
     )
     for entry in (first, then):
-        entry.map.omp_schedule = dtypes.OMPScheduleType.Static
+        entry.map.schedule = entry.map.schedule.replace(schedule=dtypes.OMPScheduleType.Static)
 
     assert [name for _, _, name, _ in nowait_violations(state)] == ["out"]
 
