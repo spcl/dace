@@ -106,6 +106,12 @@ class AccessInference:
         Parses an access as :func:`parse_access` does, and also returns the descriptors of the names that the result
         uses for indices that are expressions with array values. These names have no container.
         """
+        return self._parse_access_with_key(node)[1:]
+
+    def _parse_access_with_key(
+        self, node: ast.Name | ast.Subscript
+    ) -> tuple[Hashable | None, MemletExpr, dict[str, data.Data]]:
+        """Parses an access as :meth:`parse_access_typed` does, and also returns its key in ``_parsed``."""
         # Lowering a statement asks for the type of each operand several times
         key = _structure(node)
         revision = self.context.revision.number
@@ -115,11 +121,11 @@ class AccessInference:
             self._parsed_revision = revision
         if key in self._parsed:
             _, access, index_types = self._parsed[key]
-            return _copy_access(access), dict(index_types)
+            return key, _copy_access(access), dict(index_types)
         access, index_types = self._parse_access(node)
         if key is not None and self.context.revision.number == revision:
             self._parsed[key] = (node, _copy_access(access), dict(index_types))
-        return access, index_types
+        return key, access, index_types
 
     def _parse_access(self, node: ast.Name | ast.Subscript) -> tuple[MemletExpr, dict[str, data.Data]]:
         node = self._forward_reversed_slices(node)
@@ -198,13 +204,16 @@ class AccessInference:
                     result.append((axis, bound, in_range))
         return result
 
-    def _reject_slices_out_of_range(self, access: MemletExpr, node: ast.Subscript, descriptor: data.Data) -> None:
+    def _reject_slices_out_of_range(
+        self, access: MemletExpr, key: Hashable | None, node: ast.Subscript, descriptor: data.Data
+    ) -> None:
         """
-        Raises the error of :meth:`unproven_bounds` for a subscript that :meth:`parse_access_typed` has just parsed.
+        Raises the error of :meth:`unproven_bounds` for a subscript that :meth:`_parse_access_with_key` has just parsed.
         Lowering a statement infers the type of each operand several times, so that a subscript without this error is
         only checked again after a change of the context.
+
+        :param key: The key of the subscript in ``_parsed``.
         """
-        key = _structure(node)
         if key not in self._parsed or self.context.revision.number != self._parsed_revision:
             self.unproven_bounds(access, node, descriptor)
             return
@@ -396,8 +405,8 @@ class AccessInference:
         if any(isinstance(each, ast.Name) and self.inference.infer(each).is_pyobject for each in ast.walk(node.slice)):
             # The index may be an array, so that the number of elements is unknown
             return Inferred(kind="data", descriptor=data.Scalar(dtypes.pyobject()))
-        expr, index_types = self.parse_access_typed(node)
-        self._reject_slices_out_of_range(expr, node, base.descriptor)
+        key, expr, index_types = self._parse_access_with_key(node)
+        self._reject_slices_out_of_range(expr, key, node, base.descriptor)
         if expr.arrdims:
             from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing
 
