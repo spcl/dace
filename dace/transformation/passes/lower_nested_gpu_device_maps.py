@@ -209,8 +209,6 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
     kernel are :class:`LowerPersistentGPUMaps`' work.
     """
 
-    CATEGORY: str = "Code Generation"
-
     def modifies(self) -> ppl.Modifies:
         return (
             ppl.Modifies.Scopes

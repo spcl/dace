@@ -6,9 +6,9 @@ from typing import Any
 
 from dace import SDFG, dtypes, properties, symbolic
 from dace.sdfg import nodes
-from dace.sdfg.state import LoopRegion
 from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.helpers import assigned_symbols
 
 
 @properties.make_properties
@@ -20,8 +20,6 @@ class StrideUnsizedThreadBlockMaps(ppl.Pass):
     kernel knows: a range connector (``row[i]:row[i + 1]``), the index of an outer map, or a symbol that an interstate
     edge sets.
     """
-
-    CATEGORY: str = "Code Generation"
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Nodes
@@ -47,8 +45,7 @@ class StrideUnsizedThreadBlockMaps(ppl.Pass):
                     node.map.schedule = node.map.schedule.replace(strided=True)
             elif isinstance(node, nodes.NestedSDFG):
                 inner = node.sdfg
-                assigned = {name for edge in inner.all_interstate_edges() for name in edge.data.assignments}
-                assigned |= {r.loop_variable for r in inner.all_control_flow_regions() if isinstance(r, LoopRegion)}
+                assigned = assigned_symbols(inner)
                 passed = {
                     name
                     for name, value in node.symbol_mapping.items()

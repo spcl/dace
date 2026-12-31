@@ -33,8 +33,6 @@ class ReadRangeElementsOnHost(ppl.Pass):
     edge to wait on.
     """
 
-    CATEGORY: str = "Code Generation"
-
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Nodes | ppl.Modifies.Edges | ppl.Modifies.Descriptors
 

@@ -20,7 +20,6 @@ from dace.sdfg.state import (
     ControlFlowBlock,
     LoopRegion,
 )
-from dace.sdfg.utils import dfs_topological_sort
 from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import to_3d_dims
@@ -35,17 +34,14 @@ from dace.transformation.passes.gpu_specialization.helpers.program_walk import (
     Pending,
     ProgramWalk,
     add_region_waits,
-    children,
     last_node,
+    ordered_children,
 )
 from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
 
-BARRIERS = {Level.WARP: SyncScope.WARP, Level.BLOCK: SyncScope.BLOCK, Level.GRID: SyncScope.GRID}
-LEVELS = {scope: level for level, scope in BARRIERS.items()}
-
 
 def is_barrier(node: nodes.Node) -> bool:
-    return isinstance(node, Sync) and node.scope in LEVELS
+    return isinstance(node, Sync) and node.scope.name in Level.__members__
 
 
 class KernelWalk(ProgramWalk):
@@ -90,19 +86,16 @@ class KernelWalk(ProgramWalk):
     def after_wait(self, pending: Pending, scope: SyncScope | None) -> Pending:
         if scope is None:
             return pending
-        level = LEVELS[scope]
+        level = Level[scope.name]
         return OrderedSet(replace(a, synced=max(a.synced, level)) for a in pending if a.reach > level)
 
     def needs(self, block: ControlFlowBlock) -> OrderedSet:
         if isinstance(block, ContinueBlock):
             return self.control_code(enclosing_loops(block)[0])
-        if isinstance(block, AbstractControlFlowRegion) and self.level_of(block) < self.accesses.widest:
-            # Some barriers cannot go inside
-            return self.accesses.in_region(block)
+        if isinstance(block, AbstractControlFlowRegion):
+            if min(self.accesses.block_level(block), self.accesses.region_level(block)) < self.accesses.widest:
+                return self.accesses.in_region(block)  # Some barriers cannot go inside
         return self.control_code(block)
-
-    def level_of(self, block: AbstractControlFlowRegion) -> Level:
-        return min(self.accesses.block_level(block), self.accesses.region_level(block))
 
     def conflict(self, accesses: OrderedSet, pending: Pending) -> SyncScope | None:
         needed = Level.THREAD
@@ -121,7 +114,7 @@ class KernelWalk(ProgramWalk):
                     "one of the two out of it, or place the barriers in this SDFG by hand"
                 )
             needed = level
-        return BARRIERS.get(needed)
+        return SyncScope[needed.name] if needed else None
 
     # In which order
 
@@ -145,10 +138,7 @@ class KernelWalk(ProgramWalk):
     def walk_scope(self, state: SDFGState, scope: nodes.EntryNode | None, pending: Pending) -> Pending:
         order = self.order[(state, scope)] = []
         waits = self.node_waits[(state, scope)] = {}
-        inside = OrderedSet(children(state, scope))
-        for node in dfs_topological_sort(state):
-            if node not in inside:
-                continue
+        for node in ordered_children(state, scope):
             if is_barrier(node):
                 order.append(node)
                 pending = self.after_wait(pending, node.scope)
@@ -173,16 +163,12 @@ class KernelWalk(ProgramWalk):
             if enters:
                 pending = self.enter(state, node, pending | self.accesses.to_enter(state, node))
                 continue
-            if self.is_block_map(node):
+            if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
                 self.walk_block_map(state, node)
             if self.accesses.has_barrier(state, node):
                 pending = self.after_wait(pending, SyncScope.BLOCK)
             pending = pending | (self.after_wait(everything, SyncScope.BLOCK) if is_collective else everything)
         return pending
-
-    @staticmethod
-    def is_block_map(node: nodes.Node) -> bool:
-        return isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
 
     def is_entered(self, state: SDFGState, node: nodes.Node) -> bool:
         """Whether barriers may go into ``node``: more than one thread runs the same code in it."""
@@ -253,8 +239,6 @@ class InsertKernelBarriers(ppl.Pass):
 
     :raises ValueError: A barrier is needed where not all of its threads arrive.
     """
-
-    CATEGORY: str = "Code Generation"
 
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.CFG | ppl.Modifies.States

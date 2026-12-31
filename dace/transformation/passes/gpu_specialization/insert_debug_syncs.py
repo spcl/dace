@@ -19,8 +19,6 @@ class InsertDebugSyncs(ppl.Pass):
     """Places a device :class:`~dace.libraries.standard.nodes.sync.Sync`, which reports errors, after every kernel, copy
     and library call on the GPU stream."""
 
-    CATEGORY: str = "Debugging"
-
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
         return {GPUStreamWiring}
 

@@ -181,8 +181,6 @@ class RunSerialWorkOnce(ppl.Pass):
     Runs after :class:`~dace.transformation.passes.lower_persistent_gpu_maps.LowerPersistentGPUMaps`.
     """
 
-    CATEGORY: str = "Code Generation"
-
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.Everything
 

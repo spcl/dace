@@ -31,6 +31,7 @@ from dace.sdfg.state import (
     SymbolResolver,
 )
 from dace.sdfg.type_inference import infer_expr_type
+from dace.transformation.helpers import assigned_symbols
 from dace.transformation.passes.analysis import loop_analysis
 
 
@@ -1463,15 +1464,6 @@ def blocks_in_cycle(region: ControlFlowRegion, block: ControlFlowBlock) -> set[C
     cycle = descendants & nx.ancestors(region.nx, block)
     has_self_loop = any(successor is block for successor in region.successors(block))
     return cycle | {block} if cycle or has_self_loop else set()
-
-
-def assigned_symbols(region: AbstractControlFlowRegion) -> set[str]:
-    """The symbols that a region (or SDFG) assigns: on its edges, or as the variables of its loops."""
-    assigned = {symbol for edge in region.all_interstate_edges() for symbol in edge.data.assignments}
-    for block in (region, *region.all_control_flow_regions()):
-        if isinstance(block, LoopRegion) and block.loop_variable:
-            assigned.add(block.loop_variable)
-    return assigned
 
 
 def in_cycle(state: SDFGState) -> bool:

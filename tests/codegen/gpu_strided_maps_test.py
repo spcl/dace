@@ -10,6 +10,7 @@ import pytest
 import dace
 from dace.sdfg.state import StateSubgraphView
 from dace.transformation.helpers import nest_state_subgraph
+from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 
 N = dace.symbol("N")
 ENTRIES = dace.symbol("ENTRIES")
@@ -192,7 +193,7 @@ def test_block_strided_accumulates_the_updates_of_a_nested_sdfg():
     nest_state_subgraph(sdfg, state, StateSubgraphView(state, [add]))
     _to_gpu(sdfg, ["i"], [64, 1, 1])
     _mark_strided(sdfg, ["j"])
-    dace.transformation.passes.gpu_strided_maps.LowerStridedGPUMaps().apply_pass(sdfg, {})
+    LowerStridedGPUMaps().apply_pass(sdfg, {})
     sdfg.validate()
     assert "sums_acc" in sdfg.arrays
 

@@ -164,21 +164,16 @@ class KernelAccesses:
 
     # Which threads agree on a value
 
-    def name(self, sdfg: SDFG, name: str, state: SDFGState | None = None) -> Any:
-        return self.container(sdfg, name, state) if name.split(".")[0] in sdfg.arrays else (sdfg, name)
-
     def names(self, sdfg: SDFG, names: Iterable[str], state: SDFGState | None = None) -> tuple:
-        return tuple(self.name(sdfg, str(name), state) for name in names)
+        return tuple(
+            self.container(sdfg, n, state) if n.split(".")[0] in sdfg.arrays else (sdfg, n) for n in map(str, names)
+        )
 
     def is_common(self, container: Any) -> bool:
         if container is UNKNOWN:
             return True
         owner, name = container
         return name in owner.arrays and owner.arrays[name].storage in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
-
-    @staticmethod
-    def is_queue(container: Any) -> bool:
-        return container is not UNKNOWN and isinstance(container[0].arrays[container[1]], data.Stream)
 
     def level(self, names: Iterable[Any]) -> Level:
         """The widest group of threads that agree on all of ``names``."""
@@ -189,7 +184,8 @@ class KernelAccesses:
         levels = {fact.target: Level.GRID for fact in self.facts}
         for container in common:
             # All threads that read one element of it get the same value, but each pops its own from a queue
-            levels[container] = Level.THREAD if self.is_queue(container) else self.reach(container)
+            is_queue = container is not UNKNOWN and isinstance(container[0].arrays[container[1]], data.Stream)
+            levels[container] = Level.THREAD if is_queue else self.reach(container)
         before = None
         while before != levels:
             before = dict(levels)
@@ -466,15 +462,14 @@ class KernelAccesses:
 
     def spread(self, entry: nodes.MapEntry | None) -> Spread | None:
         # Beyond three dimensions, threads share iterations
-        if entry is None or len(entry.map.params) > 3 or self.map_ranges_change(entry):
+        if entry is None or len(entry.map.params) > 3:
+            return None
+        owner = next(state.sdfg for state, scope in self.maps if scope is entry)
+        if any((owner, str(s)) in self.changing for s in entry.map.range.free_symbols):
             return None
         sizes = entry.map.range.size()
         ranges = tuple(str(r) for r in entry.map.range)
         return Spread(ranges, frozenset(dim for dim, size in enumerate(sizes) if (size == 1) != True))
-
-    def map_ranges_change(self, entry: nodes.MapEntry) -> bool:
-        owner = next(state.sdfg for state, scope in self.maps if scope is entry)
-        return any((owner, str(s)) in self.changing for s in entry.map.range.free_symbols)
 
     def is_fixed(self, sdfg: SDFG, name: str) -> bool:
         """Whether ``name`` means the same memory for all threads and during the whole kernel."""

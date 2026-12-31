@@ -223,6 +223,12 @@ def children(state: SDFGState, scope: nodes.EntryNode | None) -> list[nodes.Node
     return [node for node in state.scope_children()[scope] if not isinstance(node, nodes.ExitNode)]
 
 
+def ordered_children(state: SDFGState, scope: nodes.EntryNode | None) -> list[nodes.Node]:
+    """:func:`children` in topological order."""
+    inside = OrderedSet(children(state, scope))
+    return [node for node in sdutil.dfs_topological_sort(state) if node in inside]
+
+
 def last_node(state: SDFGState, node: nodes.Node) -> nodes.Node:
     """The node after which ``node``, with its scope, is done."""
     return state.exit_node(node) if isinstance(node, nodes.EntryNode) else node

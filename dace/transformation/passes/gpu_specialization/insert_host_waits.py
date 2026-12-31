@@ -12,7 +12,7 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import SDFG, SDFGState, data, dtypes, symbolic
+from dace import SDFG, SDFGState, dtypes, symbolic
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.sync import GPU_STREAM, STREAM_CONNECTOR, Sync, SyncScope
 from dace.memlet import Memlet
@@ -40,6 +40,7 @@ from dace.transformation.passes.gpu_specialization.helpers.program_walk import (
     add_region_waits,
     children,
     last_node,
+    ordered_children,
 )
 from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
 
@@ -72,10 +73,6 @@ def overlap(first: OrderedSet, second: OrderedSet) -> bool:
     return UNKNOWN in first or UNKNOWN in second or not first.isdisjoint(second)
 
 
-def is_host_wait(node: nodes.Node) -> bool:
-    return isinstance(node, Sync) and node.scope in (SyncScope.STREAM, SyncScope.DEVICE)
-
-
 class QueuedWork(ProgramWalk):
     """Follows the queued GPU work through a program whose streams are wired, and finds where the host has to wait."""
 
@@ -105,7 +102,11 @@ class QueuedWork(ProgramWalk):
         """What the host accesses to run or launch ``node``, and what the GPU work that ``node`` queues accesses."""
         host, queued = Accesses(), Accesses()
         if isinstance(node, nodes.AccessNode):
-            self.add_direct_copies(state, node, host)
+            # Reductions and casts between access nodes have no node of their own, so ``node`` stands for those around it
+            for edge, source, target in access_node_edges(state, node):
+                self.add_offsets(state, edge, host)
+                host.reads.add(self.container(state.sdfg, source.data, state))
+                host.writes.add(self.container(state.sdfg, target.data, state))
             return host, queued
         last = state.exit_node(node) if isinstance(node, nodes.EntryNode) else node  # A kernel
         operands = [(e, node.in_connectors.get(e.dst_conn), "reads") for e in state.in_edges(node)]
@@ -124,13 +125,6 @@ class QueuedWork(ProgramWalk):
         if on_gpu and not queued.reads and not queued.writes:
             queued.writes.add(UNKNOWN)
         return host, queued
-
-    def add_direct_copies(self, state: SDFGState, node: nodes.AccessNode, host: Accesses) -> None:
-        """Reductions and casts between access nodes have no node of their own, so ``node`` stands for those around it."""
-        for edge, source, target in access_node_edges(state, node):
-            self.add_offsets(state, edge, host)
-            host.reads.add(self.container(state.sdfg, source.data, state))
-            host.writes.add(self.container(state.sdfg, target.data, state))
 
     def by_host(self, element: Any, state: SDFGState | None = None) -> Accesses:
         """Everything the host accesses in a node, block or SDFG, launches included."""
@@ -184,7 +178,10 @@ class QueuedWork(ProgramWalk):
     def uses_freed_memory(self, queue: Pending) -> bool:
         """Whether ``queue`` uses host memory that the program frees by itself, at the latest when it returns."""
         used = OrderedSet(c for node in queue for c in self.queued[node].reads | self.queued[node].writes)
-        return any(owner.arrays[name].transient and is_freed(owner.arrays[name]) for owner, name in used - {UNKNOWN})
+        descs = [owner.arrays[name] for owner, name in used - {UNKNOWN}]
+        return any(
+            d.transient and d.storage not in GPU_RESIDENT_STORAGES and not d.lifetime.outlives_sdfg for d in descs
+        )
 
     def conflict(self, accesses: Accesses, pending: Pending) -> SyncScope | None:
         for node in pending:
@@ -200,10 +197,7 @@ class QueuedWork(ProgramWalk):
         waits = self.node_waits[(state, scope)] = []
         #: The nodes of the scope that added to the queue. The edges of a wait order it after them
         added: list[nodes.Node] = []
-        inside = OrderedSet(children(state, scope))
-        for node in sdutil.dfs_topological_sort(state):
-            if node not in inside:
-                continue
+        for node in ordered_children(state, scope):
             host = self.by_host(node, state)
             # An earlier wait covers this node too, once an edge orders the two
             for wait in waits:
@@ -216,7 +210,7 @@ class QueuedWork(ProgramWalk):
             if node in self.queued:
                 queue = queue | [node]
                 added.append(node)
-            elif not added and is_host_wait(node):
+            elif not added and isinstance(node, Sync) and node.scope in (SyncScope.STREAM, SyncScope.DEVICE):
                 queue = OrderedSet()
             elif isinstance(node, (nodes.EntryNode, nodes.NestedSDFG)):
                 # Waits in there cover what came before the scope. Nodes of the scope may still run after them
@@ -234,11 +228,6 @@ class QueuedWork(ProgramWalk):
             waits.append(NodeWait(queue, added, []))
             return OrderedSet()
         return queue
-
-
-def is_freed(desc: data.Data) -> bool:
-    """Whether the generated code frees the host memory of a transient before the program is closed."""
-    return desc.storage not in GPU_RESIDENT_STORAGES and not desc.lifetime.outlives_sdfg
 
 
 def add_wait(state: SDFGState, scope: nodes.EntryNode | None = None) -> Sync:
