@@ -739,12 +739,14 @@ def _lower_advanced_index_write(
         advanced_indexing.emit_masked_write(target, expr, base.container, base.descriptor, other, statement, state)
         return True
     wcr = None
-    if type(operator) in conflict.WCR_OPERATORS and is_accumulation and state.emitter.in_dataflow_scope:
-        # Other iterations of the map can write the same elements
+    if type(operator) in conflict.WCR_OPERATORS and is_accumulation:
+        # An index array can contain an element more than once, and other iterations of a map can write the same
+        # elements. Every occurrence updates the element, as in ``numpy.add.at``. NumPy only applies the last update
         value, wcr = other, f"lambda x, y: x {conflict.WCR_OPERATORS[type(operator)]} y"
-    # If an index array contains an element twice, all but the last value are lost, even in ``A[[0, 0]] += 1``. The order
-    # does not matter if they are the same.
-    is_ordered = wcr is None and _is_array(other, state)
+    # For other writes, all but the last value of an element are lost. The elements are written one after the other if the
+    # values can differ, or if they are computed from the elements that are written (``A[[0, 0]] //= 2``). Updates with
+    # an array are ordered as well: its elements are all computed before the first update
+    is_ordered = _is_array(other, state) or (is_accumulation and wcr is None)
 
     # In ``A[i1] = A[i2]``, the map iterates over the target, so the value has to be read into a container first
     value = normalize.materialize_advanced_index_reads(value, statement, state)

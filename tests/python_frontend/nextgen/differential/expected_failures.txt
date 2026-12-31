@@ -11,6 +11,7 @@ int_factorial_overflow                               wrong
 
 # probes_numpy
 
+integer_array_augassign_duplicates                   wrong        # documented difference: an update through an index array counts every occurrence of an index
 out_of_bounds_slice_clamps                           rejected     # documented difference: slices that are always outside of the array are errors
 
 # probes_callbacks

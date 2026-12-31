@@ -95,9 +95,6 @@ The classic frontend compiles the following programs without an error or a warni
    * - ``indices += 0.5`` for an array of integers
      - An error, as in NumPy
      - The fractions are lost
-   * - ``a[indices] += 1``, where ``indices`` contains an index twice
-     - Adds 1 once, as in NumPy. ``np.add.at(a, indices, 1)`` adds it for each occurrence, in parallel.
-     - Adds 1 for each occurrence
    * - ``a[indices] = b``, where ``indices`` contains an index twice
      - The last value remains
      - Any one of the values remains
@@ -217,6 +214,12 @@ What still differs from Python
   is the constant zero: a floating-point division gives infinity or NaN, as for NumPy scalars and arrays, and the result of
   an integer division is undefined. With ``frontend.strict_python``, the program checks each divisor that is not known to
   be nonzero, and raises the exception. As for slices, a loop that contains such a check is not converted to a map.
+- An update through an index array counts every occurrence of an index: ``a[indices] += 1`` adds 2 to an element that
+  ``indices`` contains twice, as ``np.add.at(a, indices, 1)`` does. NumPy adds 1, because it computes all results before
+  it writes them, so that only the last one remains. This rule applies to ``+=``, ``-=``, ``*=``, ``/=``, ``&=``, ``|=``
+  and ``^=``, and to the same statements written out (``a[indices] = a[indices] + 1``). The right side is computed
+  before the first update. The classic frontend follows the same rule. Other operators, such as ``//=`` and ``**=``,
+  change each element once, as in NumPy.
 - ``np.add.at(a, indices, b)`` and the same method of ``multiply``, ``minimum``, ``maximum``, ``bitwise_and``,
   ``bitwise_or``, ``bitwise_xor``, ``logical_and`` and ``logical_or`` update the array in any order, which can change
   rounding errors.

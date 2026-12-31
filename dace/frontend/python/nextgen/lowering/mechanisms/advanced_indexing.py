@@ -255,7 +255,8 @@ def emit_scatter(
     """
     Emits a map that writes a value to the elements of an access (``A[indices] = B``, ``A[1:2, indices, 3:4] = 2``).
 
-    :param wcr: Conflict resolution function for accumulations in a map, whose iterations can write the same elements.
+    :param wcr: Conflict resolution function for accumulations. An index array can contain the same index twice, and the
+        iterations of a surrounding map can write the same elements: every one of these writes updates the element.
     :param is_ordered: Whether the elements must be written one after the other, because the value has different elements
         and an index array can contain the same index twice. As in NumPy, the last one remains.
     """

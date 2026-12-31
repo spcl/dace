@@ -36,16 +36,17 @@ def _assert_equal(actual, expected):
     np.testing.assert_allclose(np.squeeze(actual), np.squeeze(expected), rtol=1e-6)
 
 
-def compare(function, *args, callbacks=0):
+def compare(function, *args, callbacks=0, reference=None):
     """
     Compares the result, exception and arguments of a program with those of Python.
 
     :param callbacks: The number of callbacks that the program needs.
+    :param reference: A function with the results that the program must have, if they differ from those of Python.
     """
     expected_args, actual_args = copy.deepcopy(args), copy.deepcopy(args)
     with np.errstate(all="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        expected = _run(function, expected_args)
+        expected = _run(reference or function, expected_args)
     with (
         dace.config.set_temporary("frontend", "strict_fallback", value=True),
         warnings.catch_warnings(record=True) as caught,
@@ -70,12 +71,32 @@ REPEATED = np.array([1, 3, 3, 3, 5])
 
 
 def test_accumulation_with_repeated_indices():
+    """
+    An update through an index array counts every occurrence of an index, as ``numpy.add.at`` does. NumPy itself only
+    applies the last update of an element. The value is computed before the first update.
+    """
+
     def program(A, indices, v):
         A[indices] += 1.0
         A[indices] *= A[indices] + v
         A[[0, 0, -1, 5]] -= v[1:]
 
-    compare(program, np.zeros(6), REPEATED, np.arange(5.0))
+    def every_occurrence(A, indices, v):
+        np.add.at(A, indices, 1.0)
+        np.multiply.at(A, indices, A[indices] + v)
+        np.subtract.at(A, [0, 0, -1, 5], v[1:])
+
+    compare(program, np.zeros(6), REPEATED, np.arange(5.0), reference=every_occurrence)
+
+
+def test_ordered_update_with_repeated_indices():
+    """Operators whose result depends on the order of the updates are applied once to each element, as in NumPy."""
+
+    def program(A, indices):
+        A[indices] //= 2.0
+        A[indices] **= 2
+
+    compare(program, np.arange(6.0) + 9, REPEATED)
 
 
 def test_scatter_with_repeated_indices():
@@ -112,7 +133,11 @@ def test_index_array_on_axis_of_size_one():
         A[:, columns] += 1
         return A[:, columns], A[columns, columns]
 
-    compare(program, np.arange(5.0).reshape(5, 1), np.zeros(3, np.int64))
+    def every_occurrence(A, columns):
+        np.add.at(A, (slice(None), columns), 1)  # Counts each of the three indices
+        return A[:, columns], A[columns, columns]
+
+    compare(program, np.arange(5.0).reshape(5, 1), np.zeros(3, np.int64), reference=every_occurrence)
 
 
 def test_mask_of_one_axis():
