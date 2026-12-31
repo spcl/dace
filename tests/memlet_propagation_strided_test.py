@@ -140,7 +140,22 @@ def test_negative_factors_are_covered(access, map_range):
     assert propagated[0] >= accessed[0]
 
 
+# Reproducer (never remove): a[base + 3] over base = 0:4*N:4 reached a[4*N + 2], as if base took the value 4*N - 1
+# (tsvc_2_s31111 with auto_optimize)
+@pytest.mark.parametrize(
+    "map_range, expected", [("0:4*N:4", "0:4*N"), ("2:4*N + 2:4", "2:4*N + 2"), ("0:4*N + 1:4", "0:4*N + 4")]
+)
+def test_a_strided_map_ends_at_its_last_iteration(map_range, expected):
+    array = dace.data.Array(dace.float64, [symbolic.pystr_to_symbolic("4*N + 8")])
+    memlets = [dace.Memlet(data="A", subset=f"i+{offset}") for offset in range(4)]
+    out = propagate_subset(memlets, array, ["i"], subsets.Range.from_string(map_range), symbolic.Facts.none())
+    assert out.subset == subsets.Range.from_string(expected)
+
+
 if __name__ == "__main__":
+    test_a_strided_map_ends_at_its_last_iteration("0:4*N:4", "0:4*N")
+    test_a_strided_map_ends_at_its_last_iteration("2:4*N + 2:4", "2:4*N + 2")
+    test_a_strided_map_ends_at_its_last_iteration("0:4*N + 1:4", "0:4*N + 4")
     for case in STRIDED_WINDOWS:
         test_a_window_moved_by_a_strided_map_is_covered_exactly(*case)
     test_windows_with_gaps_propagate_to_their_bounds("i:i+2", "0:9:3")

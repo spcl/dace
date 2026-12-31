@@ -987,6 +987,25 @@ def ascending_range(start, stop, step):
     return stop + (0 if step == -1 else (start - stop) % -step), start, -step
 
 
+def at_last_iteration(rng: subsets.Subset) -> subsets.Subset:
+    """``rng`` with each dimension ended at the last index it reaches, where the bound tells it: 0:4*N:4 ends at 4*N - 4.
+    The image of an index with an offset would otherwise reach past the last iteration."""
+    if not isinstance(rng, subsets.Range) or all(step == 1 for _, _, step in rng):
+        return rng
+    result = copy.deepcopy(rng)
+    for dim, (start, stop, step) in enumerate(rng):
+        if isinstance(start, symbolic.SymExpr) or isinstance(stop, symbolic.SymExpr) or not step.is_Integer or step < 2:
+            continue
+        # The symbols of a range are integers, so a multiple of the step stays one for all their values
+        constant, rest = sympy.expand(stop - start).as_coeff_Add()
+        if constant.is_Integer and all(
+            factor.is_Integer and factor % step == 0 and term.is_polynomial()
+            for factor, term in (summand.as_coeff_Mul() for summand in sympy.Add.make_args(rest))
+        ):
+            result[dim] = (start, stop - constant % step, step)
+    return result
+
+
 def _propagate_border_memlet_candidates(
     candidates,
     arrays,
@@ -1704,6 +1723,8 @@ def propagate_subset(
                     src instead, depending on propagation direction.
     :return: Memlet with propagated subset and volume.
     """
+    rng = at_last_iteration(rng)
+
     # Argument handling. Defined variables are only ever membership-tested, so keep them as bare names:
     # symbol identity includes the dtype, which a name reparsed out of its scope cannot know.
     if defined_variables is None:
