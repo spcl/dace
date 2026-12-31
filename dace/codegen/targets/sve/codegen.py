@@ -426,7 +426,7 @@ class SVECodeGen(TargetCodeGenerator):
             # a vector register between tasklets: declared as the SVE register of its element type
             ptrname = self.ptr(node.data, nodedesc, sdfg)
             sve_type = util.TYPE_TO_SVE[nodedesc.dtype.vtype]
-            self.dispatcher.defined_vars.add(ptrname, DefinedType.Scalar, sve_type)
+            self.dispatcher.defined_vars.add(ptrname, DefinedType.Scalar, dtypes.opaque(sve_type))
             declaration_stream.write(f"{sve_type} {ptrname};")
             return
         if nodedesc.storage == dtypes.StorageType.SVE_Register:
