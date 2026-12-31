@@ -1298,6 +1298,28 @@ def test_a_declared_body_symbol_has_the_type_the_parent_walk_gives(monkeypatch) 
     assert not mismatches, mismatches
 
 
+# Reproducer (never remove): the body declared n as the int32 of sizes[0], and validation rejected the map (ICON solve_nh)
+def test_a_lifted_body_keeps_the_declared_type_of_an_assigned_symbol() -> None:
+    sdfg = dace.SDFG("declared_assigned_type")
+    sdfg.add_array("sizes", [1], dace.int32)
+    sdfg.add_array("a", [20], dace.float64)
+    sdfg.add_symbol("n", dace.int64)
+    first = sdfg.add_state("first", is_start_block=True)
+    loop = LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(first, loop, dace.InterstateEdge(assignments={"n": "sizes[0]"}))
+    before = loop.add_state("before", is_start_block=True)
+    body = loop.add_state("body")
+    loop.add_edge(before, body, dace.InterstateEdge(assignments={"k": "i + n"}))
+    tasklet = body.add_tasklet("w", {}, {"o": None}, "o = n")
+    body.add_edge(tasklet, "o", body.add_write("a"), None, dace.Memlet("a[i]"))
+
+    assert sdfg.apply_transformations_repeated(LoopToMap, validate=True) == 1
+
+    (lifted,) = [nested for nested in sdfg.all_sdfgs_recursive() if nested is not sdfg]
+    assert lifted.symbols["n"] == dace.int64
+
+
 def test_a_lifted_body_declares_a_symbol_with_the_type_the_parent_declares() -> None:
     """An array extent's symbol carries its own type (``int32`` by default); the parent's declared ``int64`` wins."""
     n = dace.symbol("N")
@@ -1969,3 +1991,4 @@ if __name__ == "__main__":
     test_forgetting_a_nest_drops_the_body_facts_of_the_loop_around_it()
     test_an_extent_only_a_library_node_needs_stays_mapped()
     test_a_symbol_only_the_shape_of_a_view_names_stays_mapped()
+    test_a_lifted_body_keeps_the_declared_type_of_an_assigned_symbol()
