@@ -17,6 +17,8 @@ from dace.transformation.safe.maps import (
     interchange_maps,
     merge_nested_maps,
     permute_map_dimensions,
+    remove_single_iteration_map,
+    remove_singleton_map_dimensions,
     split_map,
 )
 
@@ -156,6 +158,192 @@ def test_expand_map_dimensions_connects_inputs_of_ranges():
     assert numpy.all(B[:, 5:] == 0)
 
 
+def make_program_with_singleton_dimensions(name: str, row: str = "2", column: str = "offset") -> tuple:
+    """
+    Builds an SDFG with a map over ``i``, ``j`` and ``k``, of which ``j`` and ``k`` have a single point each. The
+    result depends on each of the three parameters.
+
+    :param name: The name of the SDFG.
+    :param row: The only value of ``j``.
+    :param column: The only value of ``k``.
+    :return: The SDFG, its state and the entry node of the map.
+    """
+    sdfg = SDFG(name)
+    sdfg.add_array("A", [N, 4, 6], dace.float64)
+    sdfg.add_array("B", [N, 4, 6], dace.float64)
+    sdfg.add_symbol("offset", dace.int32)
+    state = sdfg.add_state("compute", is_start_block=True)
+    _, map_entry, _ = state.add_mapped_tasklet(
+        "weigh",
+        {"i": "0:N", "j": row, "k": column},
+        {"value": Memlet("A[i, j, k]")},
+        "result = value * (i + 1) + 10 * j - 100 * k",
+        {"result": Memlet("B[i, j, k]")},
+        external_edges=True,
+    )
+    sdfg.validate()
+    return sdfg, state, map_entry
+
+
+def check_singleton_result(sdfg: SDFG, row: int = 2, column: int = 3) -> None:
+    """Validates the SDFG, runs it and compares the output with the reference: one row and column are written."""
+    sdfg.validate()
+    rng = numpy.random.default_rng(7)
+    A = rng.random((5, 4, 6))
+    B = numpy.zeros_like(A)
+    sdfg(A=A, B=B, N=5, offset=column)
+    expected = numpy.zeros_like(A)
+    expected[:, row, column] = A[:, row, column] * (numpy.arange(5) + 1) + 10 * row - 100 * column
+    assert numpy.allclose(B, expected)
+
+
+@pytest.mark.parametrize("parameters", [["j"], ["k"], ["k", "j"]])
+def test_remove_singleton_map_dimensions(parameters: list[str]):
+    sdfg, state, map_entry = make_program_with_singleton_dimensions("remove_singleton_" + "_".join(parameters))
+    check_singleton_result(sdfg)
+    assert remove_singleton_map_dimensions(state, map_entry, parameters) is True
+    assert map_entry.map.params == [parameter for parameter in ["i", "j", "k"] if parameter not in parameters]
+    assert len(map_entry.map.range.ranges) == len(map_entry.map.params)
+    check_singleton_result(sdfg)
+
+
+def test_remove_singleton_map_dimensions_refuses():
+    sdfg, state, map_entry = make_program_with_singleton_dimensions("remove_singleton_refuses")
+    before = serialize.dumps(sdfg.to_json())
+    for parameters, reason in (
+        (["i"], "exactly one point"),
+        (["j", "i"], "exactly one point"),
+        (["j", "j"], "different parameter"),
+        (["missing"], "different parameter"),
+    ):
+        refusal = remove_singleton_map_dimensions(state, map_entry, parameters)
+        assert not refusal
+        assert reason in str(refusal), str(refusal)
+        assert serialize.dumps(sdfg.to_json()) == before
+
+    sdfg, state, map_entry = make_program_with_singleton_dimensions("remove_singleton_refuses_all", "2")
+    map_entry.map.range = subsets.Range([(0, 0, 1), (2, 2, 1), (3, 3, 1)])
+    refusal = remove_singleton_map_dimensions(state, map_entry, ["i", "j", "k"])
+    assert "at least one dimension" in str(refusal)
+
+
+def test_singleton_value_is_not_captured_by_the_body():
+    """
+    The value of the parameter is ``offset``. A tasklet with a variable of this spelling, or a map inside that has a
+    parameter of this spelling, would read its own ``offset`` in place of the symbol.
+    """
+    sdfg, state, map_entry = make_program_with_singleton_dimensions("singleton_capture_by_variable")
+    tasklet = next(node for node in state.nodes() if isinstance(node, nodes.Tasklet))
+    tasklet.code.as_string = "offset = 1\nresult = value * (i + 1) + 10 * j - 100 * k + offset - 1"
+    before = serialize.dumps(sdfg.to_json())
+    refusal = remove_singleton_map_dimensions(state, map_entry, ["k"])
+    assert "variable of the same spelling" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+    # The dimension whose value is a number can still be removed
+    assert remove_singleton_map_dimensions(state, map_entry, ["j"]) is True
+    assert map_entry.map.params == ["i", "k"]
+
+    sdfg = SDFG("singleton_capture_by_map")
+    sdfg.add_array("A", [4, 6], dace.float64)
+    sdfg.add_array("B", [4, 6], dace.float64)
+    sdfg.add_symbol("offset", dace.int32)
+    state = sdfg.add_state("compute", is_start_block=True)
+    outer_entry, outer_exit = state.add_map("outer", {"k": "offset"})
+    inner_entry, inner_exit = state.add_map("inner", {"offset": "0:4"})
+    tasklet = state.add_tasklet("copy", {"value"}, {"result"}, "result = value + k")
+    state.add_memlet_path(
+        state.add_read("A"), outer_entry, inner_entry, tasklet, dst_conn="value", memlet=Memlet("A[offset, k]")
+    )
+    state.add_memlet_path(
+        tasklet, inner_exit, outer_exit, state.add_write("B"), src_conn="result", memlet=Memlet("B[offset, k]")
+    )
+    sdfg.validate()
+    refusal = remove_single_iteration_map(state, outer_entry)
+    assert "defines a name of the same spelling" in str(refusal)
+    sdfg.validate()
+
+
+def test_singleton_refuses_descriptor_that_depends_on_the_parameter():
+    sdfg = SDFG("singleton_descriptor")
+    sdfg.add_array("A", [8, 8], dace.float64)
+    sdfg.add_array("B", [8, 8], dace.float64)
+    sdfg.add_transient("row", [dace.symbol("k") + 1], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    outer_entry, outer_exit = state.add_map("outer", {"i": "0:8", "k": "5"})
+    fill = state.add_tasklet("fill", {"value"}, {"result"}, "result = value")
+    use = state.add_tasklet("use", {"value"}, {"result"}, "result = 2 * value")
+    row = state.add_access("row")
+    state.add_memlet_path(state.add_read("A"), outer_entry, fill, dst_conn="value", memlet=Memlet("A[i, k]"))
+    state.add_edge(fill, "result", row, None, Memlet("row[k]"))
+    state.add_edge(row, None, use, "value", Memlet("row[k]"))
+    state.add_memlet_path(use, outer_exit, state.add_write("B"), src_conn="result", memlet=Memlet("B[i, k]"))
+    sdfg.validate()
+    refusal = remove_singleton_map_dimensions(state, outer_entry, ["k"])
+    assert "descriptor of a container used in the map depends on the parameter" in str(refusal)
+    sdfg.validate()
+
+
+def test_remove_single_iteration_map():
+    sdfg, state, map_entry = make_program_with_singleton_dimensions("remove_single_iteration_map")
+    outer_entry, inner_entry = split_map(state, map_entry, 1)
+    assert remove_singleton_map_dimensions(state, inner_entry, ["j"]) is True
+    assert inner_entry.map.params == ["k"]
+    assert remove_single_iteration_map(state, inner_entry) is True
+    assert map_entries(state) == [outer_entry]
+    check_singleton_result(sdfg)
+
+    refusal = remove_single_iteration_map(state, outer_entry)
+    assert "exactly one point" in str(refusal)
+    check_singleton_result(sdfg)
+
+
+def test_remove_single_iteration_map_without_inputs():
+    """A map that only writes stays inside the map that contains it, and before what follows it."""
+    sdfg = SDFG("remove_single_iteration_map_without_inputs")
+    sdfg.add_array("B", [6, 3], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    outer_entry, outer_exit = state.add_map("outer", {"i": "0:6"})
+    inner_entry, inner_exit = state.add_map("inner", {"k": "2"})
+    tasklet = state.add_tasklet("fill", {}, {"result"}, "result = i + 10 * k")
+    state.add_edge(outer_entry, None, inner_entry, None, Memlet())
+    state.add_edge(inner_entry, None, tasklet, None, Memlet())
+    state.add_memlet_path(
+        tasklet, inner_exit, outer_exit, state.add_write("B"), src_conn="result", memlet=Memlet("B[i, k]")
+    )
+    sdfg.validate()
+    assert remove_single_iteration_map(state, inner_entry) is True
+    assert map_entries(state) == [outer_entry]
+    sdfg.validate()
+    B = numpy.zeros((6, 3))
+    sdfg(B=B)
+    expected = numpy.zeros((6, 3))
+    expected[:, 2] = numpy.arange(6) + 20
+    assert numpy.allclose(B, expected)
+
+
+def test_remove_single_iteration_map_refuses_dynamic_range_input():
+    sdfg = SDFG("remove_single_iteration_map_dynamic_input")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    sdfg.add_array("position", [1], dace.int32)
+    state = sdfg.add_state("compute", is_start_block=True)
+    _, map_entry, _ = state.add_mapped_tasklet(
+        "copy",
+        {"i": "start"},
+        {"value": Memlet("A[i]")},
+        "result = value",
+        {"result": Memlet("B[i]")},
+        external_edges=True,
+    )
+    map_entry.add_in_connector("start")
+    state.add_edge(state.add_read("position"), None, map_entry, "start", Memlet("position[0]"))
+    sdfg.validate()
+    before = serialize.dumps(sdfg.to_json())
+    refusal = remove_single_iteration_map(state, map_entry)
+    assert "from data that enters it" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+
 def test_split_refuses_empty_map():
     sdfg, state, map_entry = make_program("split_refuses")
     before = serialize.dumps(sdfg.to_json())
@@ -279,6 +467,14 @@ if __name__ == "__main__":
     for dimension_counts in ([], [1, 1], [2, 2], [3, 0], [4, -1]):
         test_expand_map_dimensions_refuses_other_dimension_counts(dimension_counts)
     test_expand_map_dimensions_connects_inputs_of_ranges()
+    for singleton_parameters in (["j"], ["k"], ["k", "j"]):
+        test_remove_singleton_map_dimensions(singleton_parameters)
+    test_remove_singleton_map_dimensions_refuses()
+    test_singleton_value_is_not_captured_by_the_body()
+    test_singleton_refuses_descriptor_that_depends_on_the_parameter()
+    test_remove_single_iteration_map()
+    test_remove_single_iteration_map_without_inputs()
+    test_remove_single_iteration_map_refuses_dynamic_range_input()
     test_split_refuses_empty_map()
     test_interchange_maps(1)
     test_interchange_maps(2)

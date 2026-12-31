@@ -13,7 +13,7 @@ the connectors and the symbol mapping of the nested SDFG node, and those are pla
 """
 
 import ast
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from dace import SDFG, SDFGState, data, dtypes, properties, subsets, symbolic
@@ -174,6 +174,25 @@ def occurrences_in_descriptor(name: str, descriptor: data.Data) -> Iterator[Occu
         yield from occurrences_in_properties(descriptor.stype, None)
 
 
+def assigned_names(code: properties.CodeBlock) -> set[str] | None:
+    """
+    Finds the names that a block of Python code assigns, which are local to the code.
+
+    :param code: The code.
+    :return: The names, or None for code in another language, in which assignments cannot be told apart.
+    """
+    if code.code is None:
+        return set()
+    if isinstance(code.code, str):
+        return None
+    return {
+        node.id
+        for statement in code.code
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+    }
+
+
 def occurrences_in_state(state: SDFGState) -> Iterator[Occurrence]:
     """
     Enumerates the names in the nodes and memlets of a state, and in the properties of the state itself.
@@ -181,7 +200,20 @@ def occurrences_in_state(state: SDFGState) -> Iterator[Occurrence]:
     :param state: The state.
     """
     yield from occurrences_in_properties(state, state)
-    for node in state.nodes():
+    yield from occurrences_in_dataflow(state, state.nodes(), state.edges())
+
+
+def occurrences_in_dataflow(
+    state: SDFGState, state_nodes: Iterable[nodes.Node], state_edges: Iterable[Any]
+) -> Iterator[Occurrence]:
+    """
+    Enumerates the names in some of the nodes and memlets of a state.
+
+    :param state: The state.
+    :param state_nodes: The nodes to search.
+    :param state_edges: The edges whose memlets to search.
+    """
+    for node in state_nodes:
         if isinstance(node, (nodes.MapEntry, nodes.ConsumeEntry)):
             scope = node.map if isinstance(node, nodes.MapEntry) else node.consume
             if isinstance(node, nodes.MapEntry):
@@ -195,7 +227,7 @@ def occurrences_in_state(state: SDFGState) -> Iterator[Occurrence]:
             continue
         else:
             yield from occurrences_in_properties(node, state)
-    for edge in state.edges():
+    for edge in state_edges:
         memlet = edge.data
         if memlet.data is not None:
             for name in sorted(data_names(memlet.data)):

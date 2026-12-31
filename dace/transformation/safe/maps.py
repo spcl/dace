@@ -9,7 +9,10 @@ set of points and the body, and change only how the points are grouped into maps
 * :func:`merge_nested_maps` turns a map that contains nothing but another map into one map;
 * :func:`expand_map_dimensions` is the reverse: it turns one map into nested ones, each with some of the dimensions;
   :func:`split_map` is the case of two maps;
-* :func:`interchange_maps` swaps two nested maps, as a composition of the three above.
+* :func:`interchange_maps` swaps two nested maps, as a composition of the three above;
+* :func:`remove_singleton_map_dimensions` removes dimensions that have a single point, and
+  :func:`remove_single_iteration_map` removes a map that runs its body once. Both put the value of the parameter in
+  its place.
 
 Schedules and the other properties that say how a map is run are not part of what a program computes, and are not a
 reason to refuse. A merged map keeps the properties of the outer map, and so does the outermost map of an expansion;
@@ -19,10 +22,13 @@ the maps that an expansion adds are sequential.
 import copy
 from collections.abc import Sequence
 
+import sympy
+
 from dace import Memlet, SDFGState, dtypes, subsets, symbolic
 from dace.sdfg import nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.transformation.refusal import Refusal
+from dace.transformation.safe import occurrences
 from dace.transformation.safe.composition import transactional
 
 
@@ -278,3 +284,202 @@ def interchange_maps(
     if not split:
         return Refusal("The merged map cannot be split again", merged, cause=split)
     return split
+
+
+def substitute_singleton_parameter(state: SDFGState, map_entry: nodes.MapEntry, parameter: str) -> bool | Refusal:
+    """
+    Puts the only value of a map parameter in its place, everywhere in the body of the map. The map keeps the
+    dimension.
+
+    The value is an expression over names of the surrounding program. It means the same in the body only if nothing
+    in the body gives one of these names another meaning, and it can take the place of the parameter only where the
+    parameter is known to be meant. Every place at which this cannot be told is a reason to refuse.
+
+    :param state: The state that contains the map.
+    :param map_entry: The entry node of the map.
+    :param parameter: A parameter of the map.
+    :return: True, or the reason for which the parameter cannot be substituted.
+    :note: Changes the program also if it refuses; to be called by a safe change, which undoes it.
+    """
+    sdfg = state.sdfg
+    dimension = map_entry.map.params.index(parameter)
+    begin, end, _ = map_entry.map.range.ranges[dimension]
+    if not isinstance(begin, sympy.Basic) or not isinstance(end, sympy.Basic):
+        return Refusal("The range of the dimension is not an exact expression", parameter, map_entry)
+    if begin != end:
+        return Refusal("The dimension is not known to have exactly one point", parameter, begin, end)
+    if map_entry.map.range.tile_sizes[dimension] != 1:
+        return Refusal("The dimension has a tile size", parameter, map_entry)
+    value_names = occurrences.names_in_expression(begin)
+    if value_names & set(map_entry.map.params):
+        return Refusal("The value of the parameter depends on a parameter of the same map", parameter, begin)
+    rebound = value_names | {parameter}
+
+    scope = state.scope_subgraph(map_entry)
+    for node in scope.nodes():
+        if node is map_entry:
+            continue
+        if isinstance(node, nodes.EntryNode):
+            defined = {edge.dst_conn for edge in sdutil.dynamic_map_inputs(state, node)}
+            defined.update(node.map.params if isinstance(node, nodes.MapEntry) else [node.consume.pe_index])
+            if defined & rebound:
+                return Refusal(
+                    "A scope in the map defines a name of the same spelling", node, sorted(defined & rebound)
+                )
+        elif isinstance(node, nodes.Tasklet):
+            local_names = set(node.in_connectors) | set(node.out_connectors)
+            assigned = occurrences.assigned_names(node.code)
+            if assigned is None:
+                if parameter in occurrences.names_in_code(node.code):
+                    return Refusal(
+                        "A tasklet that is not written in Python mentions the parameter", node, node.code.language
+                    )
+            else:
+                local_names |= assigned
+            if local_names & rebound:
+                return Refusal(
+                    "A tasklet in the map has a connector or a variable of the same spelling",
+                    node,
+                    sorted(local_names & rebound),
+                )
+            for code in (node.code_global, node.code_init, node.code_exit):
+                if parameter in occurrences.names_in_code(code):
+                    return Refusal("Code that a tasklet places outside of the map mentions the parameter", node)
+
+    # A descriptor belongs to the SDFG and is not changed with the body
+    containers = {node.data for node in scope.nodes() if isinstance(node, nodes.AccessNode)}
+    containers.update(edge.data.data for edge in scope.edges() if edge.data.data is not None)
+    for name in sorted(containers):
+        descriptor = sdfg.arrays[name.split(".")[0]]
+        if parameter in {str(symbol) for symbol in descriptor.free_symbols}:
+            return Refusal("The descriptor of a container used in the map depends on the parameter", name, parameter)
+
+    # The parameter list of the map itself names the parameter, and is not a place to put its value
+    map_parameters = list(map_entry.map.params)
+    scope.replace(parameter, begin)
+    if map_entry.map.params != map_parameters:
+        map_entry.map.params = map_parameters
+
+    remaining = [
+        occurrence
+        for occurrence in occurrences.occurrences_in_dataflow(state, scope.nodes(), scope.edges())
+        if occurrence.name == parameter and not (occurrence.defines and occurrence.owner is map_entry.map)
+    ]
+    if remaining:
+        return Refusal("The parameter is still mentioned in the map after its value was put in its place", *remaining)
+    return True
+
+
+def remove_dimensions(map_entry: nodes.MapEntry, parameters: Sequence[str]) -> None:
+    """
+    Takes dimensions out of the range and the parameter list of a map.
+
+    :param map_entry: The entry node of the map.
+    :param parameters: The parameters of the dimensions to take out.
+    """
+    outer_map = map_entry.map
+    kept = [position for position, parameter in enumerate(outer_map.params) if parameter not in parameters]
+    new_range = subsets.Range([outer_map.range.ranges[position] for position in kept])
+    new_range.tile_sizes = [outer_map.range.tile_sizes[position] for position in kept]
+    outer_map.params = [outer_map.params[position] for position in kept]
+    outer_map.range = new_range
+    # The schedule counts the loops that it collapses
+    schedule = outer_map.schedule
+    if kept and schedule == dtypes.ScheduleType.CPU_Multicore and schedule.collapse > len(kept):
+        outer_map.schedule = schedule.replace(collapse=len(kept))
+
+
+@transactional
+def remove_singleton_map_dimensions(
+    state: SDFGState, map_entry: nodes.MapEntry, parameters: Sequence[str]
+) -> bool | Refusal:
+    """
+    Removes dimensions of a map that have a single point: the body gets the value of each parameter in its place, and
+    the map keeps its other dimensions.
+
+    :param state: The state that contains the map.
+    :param map_entry: The entry node of the map.
+    :param parameters: The parameters of the dimensions to remove.
+    :return: True, or the reason for which the dimensions cannot be removed.
+    """
+    map_parameters = map_entry.map.params
+    if len(set(parameters)) != len(parameters) or not set(parameters) <= set(map_parameters):
+        return Refusal("Not each of the names is a different parameter of the map", list(parameters), map_parameters)
+    if len(parameters) == len(map_parameters):
+        return Refusal("A map keeps at least one dimension", map_entry)
+    for parameter in parameters:
+        substituted = substitute_singleton_parameter(state, map_entry, parameter)
+        if not substituted:
+            return substituted
+    remove_dimensions(map_entry, parameters)
+    return True
+
+
+def remove_scope_nodes(state: SDFGState, map_entry: nodes.MapEntry) -> None:
+    """
+    Takes the entry and exit node of a map out of a state and connects what the map contained to what surrounded it:
+    data enters and leaves the former body directly, and the body stays ordered after everything the map was ordered
+    after and before everything it was ordered before.
+
+    :param state: The state that contains the map.
+    :param map_entry: The entry node of the map.
+    """
+    map_exit = state.exit_node(map_entry)
+    # The map orders its body after every input and before every output, also where only an empty edge carries
+    # that order. Collected before the edges of the map go; a nested scope is ordered at its entry and exit.
+    inputs = [edge.src for edge in state.in_edges(map_entry)]
+    outputs = [edge.dst for edge in state.out_edges(map_exit)]
+    heads = [edge.dst for edge in state.out_edges(map_entry) if edge.dst is not map_exit]
+    tails = [edge.src for edge in state.in_edges(map_exit) if edge.src is not map_entry]
+
+    reads_data = False
+    for edge in state.out_edges(map_entry):
+        if edge.data.is_empty():
+            continue
+        path = state.memlet_path(edge)
+        position = path.index(edge)
+        state.add_edge(path[position - 1].src, path[position - 1].src_conn, edge.dst, edge.dst_conn, edge.data)
+        reads_data = True
+
+    for edge in state.in_edges(map_exit):
+        path = state.memlet_path(edge)
+        position = path.index(edge)
+        if len(path) > position + 1:
+            following = path[position + 1]
+            state.add_edge(edge.src, edge.src_conn, following.dst, following.dst_conn, edge.data)
+            if not reads_data:
+                # Without an input, only an empty edge keeps the body inside of the scope that contained the map
+                surrounding_entry = state.entry_node(following.dst)
+                if surrounding_entry is not None:
+                    state.add_edge(surrounding_entry, None, edge.src, None, Memlet())
+
+    state.remove_nodes_from([map_entry, map_exit])
+    ordered_pairs = [(source, head) for source in inputs for head in heads]
+    ordered_pairs += [(tail, destination) for tail in tails for destination in outputs]
+    for source, destination in ordered_pairs:
+        # A node that feeds several connectors is listed once per edge
+        if not state.edges_between(source, destination):
+            state.add_edge(source, None, destination, None, Memlet())
+
+
+@transactional
+def remove_single_iteration_map(state: SDFGState, map_entry: nodes.MapEntry) -> bool | Refusal:
+    """
+    Removes a map that runs its body exactly once: the body gets the value of the parameter in its place and becomes
+    part of what surrounded the map.
+
+    :param state: The state that contains the map.
+    :param map_entry: The entry node of the map.
+    :return: True, or the reason for which the map cannot be removed.
+    """
+    if len(map_entry.map.params) != 1:
+        return Refusal("The map has more than one dimension", map_entry)
+    if sdutil.has_dynamic_map_inputs(state, map_entry):
+        return Refusal("The map defines names for its body from data that enters it", map_entry)
+    if map_entry.map.schedule in dtypes.GPU_SCHEDULES:
+        return Refusal("The map is what places its body on the GPU", map_entry, map_entry.map.schedule)
+    substituted = substitute_singleton_parameter(state, map_entry, map_entry.map.params[0])
+    if not substituted:
+        return substituted
+    remove_scope_nodes(state, map_entry)
+    return True
