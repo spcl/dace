@@ -30,7 +30,7 @@ STEPS = 3
 def launch_128_wide(sdfg: dace.SDFG) -> dace.SDFG:
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-            node.map.gpu_block_size = [128, 1, 1]
+            node.map.schedule = dace.ScheduleType.GPU_Device(block_size=(128, 1, 1))
     return sdfg
 
 
