@@ -266,9 +266,9 @@ def build_kernel_in_host_map_sdfg() -> dace.SDFG:
 
 
 def test_a_kernel_in_a_host_map_launches_on_the_stream_of_the_map():
-    host, _ = generated(build_kernel_in_host_map_sdfg(), "new")
-    launches = [line for line in host.splitlines() if re.match(r"\s*__dace_runkernel_\w+\(.*\);$", line)]
-    assert launches and all("__dace_current_stream" in line and "nullptr" not in line for line in launches), launches
+    _, device = generated(build_kernel_in_host_map_sdfg(), "new")
+    launches = [line for line in device.splitlines() if "cudaLaunchKernel(" in line]
+    assert launches and all("__state->gpu_context->streams[0])" in line for line in launches), launches
 
 
 def dynamic_range_kernel_sdfg() -> dace.SDFG:

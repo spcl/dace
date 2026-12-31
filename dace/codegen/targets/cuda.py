@@ -2552,9 +2552,16 @@ void __dace_runkernel_{fname}({fargs})
         # The bytes of dynamic shared memory the kernel uses (see ``gpu_shared_memory.PlanSharedMemory``)
         dynsmem_size = getattr(kernel_entry, "_cuda_dynamic_shared_memory", 0)
         static_smem_size = getattr(kernel_entry, "_cuda_static_shared_memory", 0)
-        self._localcode.write(
-            dynamic_shared_memory_request(kernel_name, static_smem_size, dynsmem_size), cfg, state_id, kernel_entry
-        )
+        # Beyond the limit (of static and dynamic shared memory together), devices only grant dynamic shared memory
+        # to kernels that opt in
+        limit = common.gpu_max_static_shared_memory()
+        if (static_smem_size + dynsmem_size > limit) != False:
+            request = (
+                f'DACE_KERNEL_REQUEST_DYNAMIC_SHARED_MEMORY({kernel_name}, "{kernel_name}", {_topy(dynsmem_size)});'
+            )
+            if symbolic.issymbolic(dynsmem_size):
+                request = f"if (({_topy(dynsmem_size)}) > {limit - static_smem_size}) {{\n{request}\n}}"
+            self._localcode.write(request, cfg, state_id, kernel_entry)
 
         # A grid barrier needs every block resident at once, which only a cooperative launch guarantees (a kernel that
         # does not synchronize its grid, e.g., a grid-strided map, is launched as any other)
@@ -2748,7 +2755,7 @@ gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), d
             # is ``blockIdx.x % chiplets`` regardless of ``blockIdx.y`` and ``blockIdx.z``, which the
             # distribution therefore leaves untouched. Each chiplet receives a contiguous chunk of
             # ``ceil(grid_size[0] / chiplets)`` blocks of the first dimension (see the block index
-            # computed in ``generate_kernel_scope``), together with the whole of the other dimensions.
+            # computed in ``index_definitions``), together with the whole of the other dimensions.
             self._kernel_chiplet_chunk = symbolic.int_ceil(grid_size[0], self._kernel_chiplet_count)
             original_grid_size = grid_size
             grid_size = [self._kernel_chiplet_chunk * self._kernel_chiplet_count] + grid_size[1:]
@@ -3523,16 +3530,6 @@ def _topy(arr):
 _DYNAMIC_SHARED_MEMORY_SYMBOL = "__dace_dynsmem_extern"
 
 
-def chiplet_block_index(register: str, chiplets: int, chunk: symbolic.SymbolicType) -> str:
-    """The block of the first grid dimension that ``blockIdx.x``, given as ``register``, stands for.
-
-    Contiguous partitioning: the chiplet of a block is ``blockIdx.x % chiplets`` and its slot within that chiplet is
-    ``blockIdx.x / chiplets``, so chiplet k owns the blocks ``[k * chunk .. (k + 1) * chunk - 1]`` (see
-    ``CUDACodeGen.distribute_over_chiplets``).
-    """
-    return f"(({register} % {chiplets}) * {_topy(chunk)} + {register} / {chiplets})"
-
-
 def index_definitions(
     register: str,
     gpu_map: nodes.Map,
@@ -3557,7 +3554,8 @@ def index_definitions(
         if register == "blockIdx":  # Products with it may not fit 32 bits
             index_expr = _widen_register(index_expr, index_types[param])
         if chiplets > 1 and i == 0:
-            index_expr = chiplet_block_index(index_expr, chiplets, chunk)
+            # Contiguous partitioning: chiplet ``blockIdx.x % chiplets`` owns the blocks of its chunk
+            index_expr = f"(({index_expr} % {chiplets}) * {_topy(chunk)} + {index_expr} / {chiplets})"
         if thread_offset is not None:
             index_expr = f"({index_expr} * {_topy(thread_offset[axis])} + threadIdx.{_named_idx(axis)})"
         # Delinearize the third dimension if necessary
@@ -3607,17 +3605,6 @@ def kernel_launch_qualifiers(node: nodes.MapEntry, block_dims) -> tuple[str, str
     if any(symbolic.issymbolic(b) for b in block_dims):
         return "", ""
     return "", f"__launch_bounds__({_topy(prod(block_dims))}{min_warps})"
-
-
-def dynamic_shared_memory_request(kernel_name: str, static_bytes: int, dynsmem_size) -> str:
-    """The opt-in to dynamic shared memory beyond the limit of static and dynamic shared memory together, if any."""
-    limit = common.gpu_max_static_shared_memory()
-    if (static_bytes + dynsmem_size > limit) == False:
-        return ""
-    request = f'DACE_KERNEL_REQUEST_DYNAMIC_SHARED_MEMORY({kernel_name}, "{kernel_name}", {_topy(dynsmem_size)});'
-    if symbolic.issymbolic(dynsmem_size):
-        request = f"if (({_topy(dynsmem_size)}) > {limit - static_bytes}) {{\n{request}\n}}"
-    return request
 
 
 def _widen_register(register: str, dtype: dtypes.typeclass) -> str:
