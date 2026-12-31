@@ -292,7 +292,7 @@ def test_code_structure(depth: int, implementation: str, asynchronous: bool):
     assert "dace::cuda::make_tiled_tensor_map(__state, CU_TENSOR_MAP_DATA_TYPE_FLOAT64" in code["Frame"]
     assert code["Frame"].count("make_tiled_tensor_map") == 2
     # Consuming reads the slot of the tile, not slot 0
-    assert f"buf[(j + ({TILE} * ((t / {TILE}) % {depth})))]" in cuda
+    assert f"buf[buf_idx(((t / {TILE}) % {depth}), j)]" in cuda
 
 
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
@@ -348,7 +348,7 @@ def test_unpipelined_copy_waits_by_token(implementation: str):
         cuda = kernel_code(sdfg)["CUDA"]
     assert cuda.count("dace::cuda::tma_load_async<1>") == 1
     assert cuda.count("dace::cuda::mbarrier_wait_token") == 1
-    assert cuda.index("tma_load_async<1>") < cuda.index("mbarrier_wait_token") < cuda.index("2 * x")
+    assert cuda.index("tma_load_async<1>") < cuda.index("mbarrier_wait_token") < cuda.index("2 * buf[")
     assert "mbarrier_wait_parity" not in cuda and "full_bar" not in cuda
 
 
