@@ -6,6 +6,7 @@ from typing import Any
 
 from dace import data, dtypes, nodes, subsets
 from dace.libraries.standard.environments.cuda import BlockCollective, QueueTask
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState
@@ -353,8 +354,7 @@ def _build_pe_loop(
     stream_desc = nsdfg.arrays[stream]
     # What code generation needs to know of the tasklets that work on the queue. On the CPU, it would link CUDA.
     environments: set[str] = set()
-    gpu_storages = (dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared)
-    if consume.schedule in dtypes.GPU_SCHEDULES or stream_desc.storage in gpu_storages:
+    if consume.schedule in dtypes.GPU_SCHEDULES or stream_desc.storage in GPU_RESIDENT_STORAGES:
         environments.add(QueueTask.full_class_path())
     if block_pes:
         environments.add(BlockCollective.full_class_path())

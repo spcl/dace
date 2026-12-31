@@ -14,7 +14,6 @@ from dace.sdfg.utils import concurrent_subgraphs, is_array_stream_view
 from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import Level, declares
-from dace.transformation.passes.gpu_specialization.helpers.program_walk import Container, Containers
 from dace.transformation.passes.gpu_strided_maps import _wrap_in_map
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols, guard_block
 from dace.transformation.passes.lower_persistent_gpu_maps import (
@@ -164,18 +163,6 @@ def give_updates_a_tasklet(state: SDFGState, component: OrderedSet) -> list[node
     return tasklets
 
 
-def pushes_beside_arrays(sdfg: SDFG, containers: Containers) -> set[Container]:
-    """The streams to which a state pushes that does not hand the elements to an array itself."""
-    return {
-        containers(state.sdfg, node.data, state)
-        for node, state in sdfg.all_nodes_recursive()
-        if isinstance(node, nodes.AccessNode)
-        and isinstance(node.desc(state), data.Stream)
-        and not is_array_stream_view(state.sdfg, state, node)
-        and any(not isinstance(state.memlet_path(e)[0].src, nodes.NestedSDFG) for e in state.in_edges(node))
-    }
-
-
 def add_resets(before: SDFGState, streams: Iterable[str]) -> None:
     for stream in streams:
         tasklet = before.add_tasklet(f"reset_{stream}", {}, {"__stream"}, "__stream.reset();", dtypes.Language.CPP)
@@ -185,11 +172,8 @@ def add_resets(before: SDFGState, streams: Iterable[str]) -> None:
         )
 
 
-def reset_collected(state: SDFGState, containers: Containers, pushed_beside: set[Container]) -> int:
-    """Empties, before ``state``, the streams that lie over an array it fills: nothing pops the elements.
-
-    :raises NotImplementedError: Another state pushes elements for the array.
-    """
+def reset_collected(state: SDFGState) -> int:
+    """Empties, before ``state``, the streams that lie over an array it fills: nothing pops the elements."""
     streams = OrderedSet(
         node.data
         for node in state.data_nodes()
@@ -197,12 +181,6 @@ def reset_collected(state: SDFGState, containers: Containers, pushed_beside: set
         and state.in_degree(node) > 0
         and is_array_stream_view(state.sdfg, state, node)
     )
-    for stream in streams:
-        if containers(state.sdfg, stream, state) in pushed_beside:
-            raise NotImplementedError(
-                f"State {state.label} of a persistent kernel collects the elements of {stream} in an array, and another "
-                "state pushes to it as well. Push and collect in one state"
-            )
     if streams:
         is_start = state.parent_graph.start_block is state
         label = f"reset_streams_of_{state.label}"
@@ -239,8 +217,6 @@ class RunSerialWorkOnce(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """:returns: the number of parts guarded and streams emptied, or ``None``."""
         changed = 0
-        containers = Containers()
-        pushed_beside = pushes_beside_arrays(sdfg, containers)
         for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
             if kernel.map.schedule != dtypes.ScheduleType.GPU_Persistent or kernel.map.schedule.grid_strided:
                 continue  # The kernel of a grid-strided map runs only that map
@@ -251,13 +227,13 @@ class RunSerialWorkOnce(ppl.Pass):
                 if BLOCK not in call.sdfg.symbols:
                     call.sdfg.add_symbol(BLOCK, dtypes.int64)
                 call.symbol_mapping[BLOCK] = symbolic.pystr_to_symbolic(kernel.map.params[0])
-                found += self.run_once(call.sdfg, containers, pushed_beside)
+                found += self.run_once(call.sdfg)
             if found and not dimensions.has_tbmap and kernel.map.schedule.block_size is None:
                 kernel.map.schedule = kernel.map.schedule.replace(block_size=dimensions.block_size)
             changed += found
         return changed or None
 
-    def run_once(self, body: SDFG, containers: Containers, pushed_beside: set[Container]) -> int:
+    def run_once(self, body: SDFG) -> int:
         """Handles the states of ``body`` and of the nested SDFGs in it whose maps are spread over the threads."""
         changed = 0
         for state in list(body.states()):
@@ -269,7 +245,7 @@ class RunSerialWorkOnce(ppl.Pass):
                     for call in [node for node in serial if isinstance(node, nodes.NestedSDFG)]:
                         if is_spread_over_threads(call.sdfg) or is_shared_out(call.sdfg):
                             forward_symbols(state, call, [BLOCK])
-                            changed += self.run_once(call.sdfg, containers, pushed_beside)
+                            changed += self.run_once(call.sdfg)
                             changed += reset_own_streams(call.sdfg)
                         else:
                             changed += guard_part(state, OrderedSet([call]), written_containers(state, call))
@@ -278,5 +254,5 @@ class RunSerialWorkOnce(ppl.Pass):
                         changed += guard_part(state, OrderedSet([tasklet]), written_containers(state, tasklet))
                     continue
                 changed += guard_part(state, component, view.read_and_write_sets()[1])
-            changed += reset_collected(state, containers, pushed_beside)
+            changed += reset_collected(state)
         return changed

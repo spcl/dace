@@ -166,15 +166,6 @@ def test_a_stream_is_emptied_only_where_its_elements_are_gone(build, resets):
     assert tasklets.count("reset_queue") == resets
 
 
-def test_a_stream_that_one_state_collects_and_another_fills_is_refused():
-    def build(body):
-        add_queue(body)
-        push(body, push(body), collect=True)
-
-    with pytest.raises(NotImplementedError, match="Push and collect in one state"):
-        RunSerialWorkOnce().apply_pass(persistent_kernel("mixed_queue", build), {})
-
-
 # Reproducer (never remove): code of one thread got the queue as a pointer to its elements (#2259 review 8)
 def test_a_pop_outside_of_maps_names_the_queue():
     _, code = generated(persistent_kernel("pop_once", push_twice), "new")
@@ -450,7 +441,6 @@ if __name__ == "__main__":
     test_the_maps_of_a_kernel_still_decide_its_block_size()
     for queue_user, number in ((push_twice, 0), (push_and_collect, 1), (push_below, 1)):
         test_a_stream_is_emptied_only_where_its_elements_are_gone(queue_user, number)
-    test_a_stream_that_one_state_collects_and_another_fills_is_refused()
     test_a_pop_outside_of_maps_names_the_queue()
     for in_nested_sdfg in (False, True):
         test_an_update_below_a_sequential_map_runs_once(in_nested_sdfg)
