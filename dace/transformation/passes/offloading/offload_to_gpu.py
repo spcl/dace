@@ -42,8 +42,7 @@ class OffloadToGPU(ppl.Pass):
         for name in sdfg.constants:
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
-        locations = Locations(sdfg)
-        wants = {state: locations.of_state(state) for state in sdfg.states()}
+        wants = Locations(sdfg).of_states()
         refuse_references(sdfg, OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu))
         refuse_structures(sdfg)
         refuse_none_tests_beside_reads(sdfg)

@@ -93,7 +93,7 @@ class PrepareForOffloading(ppl.Pass):
         host_nodes = nodes_kept_on_host(sdfg, host_maps, host_data)
         schedule_kernels(sdfg, host_nodes)
         isolate_host_nodes(sdfg, host_nodes)
-        wrapped = wrap_host_tasklets(sdfg)
+        wrapped = wrap_host_tasklets(sdfg, host_nodes)
         read_elements_in_kernels(sdfg)
         for state in sdfg.states():  # a memlet wider than the accesses hides which elements an iteration uses
             propagate_memlets_scope(sdfg, state, state.scope_leaves())

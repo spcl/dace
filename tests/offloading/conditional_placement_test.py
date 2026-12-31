@@ -92,12 +92,33 @@ def loop_ending_in_branches_reference(A: np.ndarray, B: np.ndarray, c: int) -> N
             A[3] = 4.0
 
 
+@dace.program
+def loop_ending_in_host_branches(A: dace.float64[N], B: dace.float64[N], X: dace.float64[4], c: dace.int64):
+    for k in range(4):
+        for i in dace.map[0:N]:
+            B[i] = A[i] + 1.0
+        if c > 2:
+            A[0] = X[0]
+        elif c > 1:
+            A[1] = X[1]
+        elif c > 0:
+            A[2] = X[2]
+        else:
+            A[3] = X[3]
+
+
 # Reproducer (never remove): a loop body that ends in a branch got one copy per arm (CloudSC)
 def test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once():
-    """Every arm writes ``A`` on the host. The first copy of ``A`` stands in front of the loop."""
-    sdfg = offloaded(loop_ending_in_branches.to_sdfg(simplify=True))
+    """Every arm writes ``A`` on the host, where ``X`` stays. The first copy of ``A`` stands in front of the loop."""
+    sdfg = loop_ending_in_host_branches.to_sdfg(simplify=True)
+    sdfg.apply_gpu_transformations(simplify=False, host_data=["X"])
     copied = [copy[:2] for copy in copies(sdfg) if in_a_loop(copy.region)]
     assert [pair for pair in copied if "gpu_A" in pair] == [("A", "gpu_A")], copied
+
+
+def test_a_loop_whose_branches_can_run_on_the_device_copies_nothing():
+    sdfg = offloaded(loop_ending_in_branches.to_sdfg(simplify=True))
+    assert not [copy for copy in copies(sdfg) if in_a_loop(copy.region)]
 
 
 @pytest.mark.gpu
@@ -168,6 +189,7 @@ if __name__ == "__main__":
     test_the_copies_of_a_one_armed_conditional_stay_inside_its_arm()
     test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data()
     test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once()
+    test_a_loop_whose_branches_can_run_on_the_device_copies_nothing()
     test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         test_the_host_read_after_the_conditional_sees_the_device_result()

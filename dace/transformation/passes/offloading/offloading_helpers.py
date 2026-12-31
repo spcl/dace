@@ -110,7 +110,7 @@ def is_array(data_name: str, sdfg: SDFG) -> bool:
 
 
 def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
-    """The arrays and scalars a kernel writes that outlive it: through its exit, or inside it if other code accesses them."""
+    """The arrays and scalars a kernel writes that outlive it: through its exit, or inside it if others use them."""
     touching = kernels_touching(sdfg)
     written: OrderedSet[str] = OrderedSet()
     for state in sdfg.states():

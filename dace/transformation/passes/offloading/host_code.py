@@ -11,6 +11,7 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.memlet_utils import memlet_to_map
 from dace.transformation.helpers import isolate_nested_sdfg, nest_state_subgraph
 from dace.transformation.passes.fusion_inline import InlineSDFGs
+from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
 from dace.transformation.passes.offloading.locations import Locations
 
 
@@ -47,8 +48,8 @@ def accumulating_copies_to_code(sdfg: SDFG) -> None:
 
 
 def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: OrderedSet[str]) -> OrderedSet[nodes.Node]:
-    """The nodes outside every map of ``sdfg`` that no kernel may hold: callbacks, calls to host libraries, the maps of ``host_maps``, what
-    accesses ``host_data``."""
+    """The nodes outside every map of ``sdfg`` that no kernel may hold: callbacks, calls to host libraries, the
+    maps of ``host_maps``, what accesses ``host_data``."""
     locations = Locations(sdfg)
     callbacks = helpers.callback_symbol_names(sdfg)
     kept: OrderedSet[nodes.Node] = OrderedSet()
@@ -94,8 +95,10 @@ def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
     InlineSDFGs().apply_pass(sdfg, {})  # the maps that were nested to split around them
 
 
-def wrap_host_tasklets(sdfg: SDFG) -> bool:
-    """Wraps each tasklet that shares data with a kernel of its state in a size-1 map of its own.
+def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
+    """Wraps each tasklet that shares data with a kernel of its state in a size-1 map of its own. In a loop, a state
+    without kernels and ``host_nodes`` counts the kernels of the loop as its own: host code between them would move
+    whole arrays in every iteration.
 
     :return: whether any was wrapped.
     """
@@ -106,11 +109,19 @@ def wrap_host_tasklets(sdfg: SDFG) -> bool:
     )
     on_device: dict[SDFGState, OrderedSet[str]] = {}
     pending: list[tuple[SDFGState, nodes.Tasklet, OrderedSet[str]]] = []
-    for state in sdfg.states():
-        kernels = helpers.kernels_of(state)
-        if not kernels:
+    in_kernels = {
+        state: OrderedSet(
+            name for kernel in helpers.kernels_of(state) for name in locations.used_by_kernel(state, kernel)
+        )
+        for state in sdfg.states()
+    }
+    for state, used in in_kernels.items():
+        loops = enclosing_loops(state)
+        if not used and loops and not any(node in host_nodes for node in state.nodes()):
+            used = OrderedSet(name for other in loops[0].states() for name in in_kernels[other])
+        if not used:
             continue
-        on_device[state] = OrderedSet(name for kernel in kernels for name in locations.used_by_kernel(state, kernel))
+        on_device[state] = OrderedSet(used)
         for node in state.scope_children()[None]:
             if isinstance(node, nodes.Tasklet):
                 names = OrderedSet(edge.data.data for edge in state.all_edges(node) if not edge.data.is_empty())

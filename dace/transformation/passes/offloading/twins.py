@@ -67,8 +67,8 @@ class Twins:
         away = helpers.with_views(state, away)
         if refused := away & self.viewed_by_control_flow.keys():
             raise NotImplementedError(
-                f"control flow reads the view {refused[0]!r} of device data, which its state alone can access: copy the "
-                "value to a scalar"
+                f"control flow reads the view {refused[0]!r} of device data, which its state alone can access: "
+                "copy the value to a scalar"
             )
         rename = {name: self.of(name) for name in away}
         for access in state.data_nodes():
@@ -129,10 +129,14 @@ def place_views_and_streams(sdfg: SDFG) -> None:
         for node in state.data_nodes():
             desc = sdfg.arrays[node.data]
             if isinstance(desc, data.Stream) and desc.transient:
-                on_gpu = any(helpers.is_kernel(end) for edge in state.all_edges(node) for end in (edge.src, edge.dst))
-                if stream_in_kernels.setdefault(node.data, on_gpu) != on_gpu:
-                    raise NotImplementedError(f"kernels and host code both use the stream {node.data!r}: use an array")
-                if on_gpu:
+                for end in [end for edge in state.all_edges(node) for end in (edge.src, edge.dst)]:
+                    if isinstance(end, nodes.AccessNode):
+                        continue
+                    if stream_in_kernels.setdefault(node.data, helpers.is_kernel(end)) != helpers.is_kernel(end):
+                        raise NotImplementedError(
+                            f"kernels and host code both use the stream {node.data!r}: use an array"
+                        )
+                if stream_in_kernels.get(node.data):
                     desc.storage = dtypes.StorageType.GPU_Global
             if not isinstance(desc, data.View):
                 continue
