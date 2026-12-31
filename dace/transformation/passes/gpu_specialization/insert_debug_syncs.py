@@ -16,8 +16,10 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
 
 @properties.make_properties
 class InsertDebugSyncs(ppl.Pass):
-    """Places a device :class:`~dace.libraries.standard.nodes.sync.Sync`, which reports errors, after every kernel, copy
-    and library call on the GPU stream."""
+    """Places a device :class:`~dace.libraries.standard.nodes.sync.Sync` after every kernel, copy and library call.
+
+    The wait reports the error of the operation before it.
+    """
 
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
         return {GPUStreamWiring}

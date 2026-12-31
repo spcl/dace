@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Lets a thread-block map of a size unknown at launch stride by the thread block."""
+"""Marks thread-block maps whose size is unknown at launch as strided."""
 
 from collections.abc import Iterable
 from typing import Any
@@ -13,12 +13,11 @@ from dace.transformation.helpers import assigned_symbols
 
 @properties.make_properties
 class StrideUnsizedThreadBlockMaps(ppl.Pass):
-    """Sets ``strided`` in the schedule of each ``GPU_ThreadBlock`` map whose size the launch of its kernel cannot evaluate, so
-    that :class:`~dace.transformation.passes.gpu_strided_maps.LowerStridedGPUMaps` lowers it.
+    """Sets ``strided`` on each ``GPU_ThreadBlock`` map whose size the host cannot evaluate at launch.
 
-    The launch fixes the size of the thread block. The size of a map in the kernel may depend on a value that only the
-    kernel knows: a range connector (``row[i]:row[i + 1]``), the index of an outer map, or a symbol that an interstate
-    edge sets.
+    The launch fixes the block size. A map size may depend on values that only the kernel knows: a range connector
+    (``row[i]:row[i + 1]``), an outer map index, or a symbol set by an interstate edge.
+    :class:`~dace.transformation.passes.gpu_strided_maps.LowerStridedGPUMaps` then lowers the marked maps.
     """
 
     def modifies(self) -> ppl.Modifies:
@@ -36,7 +35,7 @@ class StrideUnsizedThreadBlockMaps(ppl.Pass):
         return self.strided or None
 
     def visit(self, found: Iterable[nodes.Node], known: set[str]) -> None:
-        """:param known: The names in the scope of ``found`` that have the same value at launch."""
+        """:param known: The names whose value in ``found`` equals the value at launch."""
         for node in found:
             if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
                 sizes = [symbolic.overapproximate(size) for size in node.map.range.size()]

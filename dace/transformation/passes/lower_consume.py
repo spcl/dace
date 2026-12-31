@@ -352,7 +352,7 @@ def _build_pe_loop(
     nsdfg.add_node(loop, is_start_block=True)
 
     stream_desc = nsdfg.arrays[stream]
-    # What code generation needs to know of the tasklets that work on the queue. On the CPU, it would link CUDA.
+    # Declare the queue tasklets to GPU code generation. Only for the GPU: the environments link CUDA.
     environments: set[str] = set()
     if consume.schedule in dtypes.GPU_SCHEDULES or stream_desc.storage in GPU_RESIDENT_STORAGES:
         environments.add(QueueTask.full_class_path())

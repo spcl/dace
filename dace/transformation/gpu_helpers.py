@@ -185,7 +185,7 @@ def kernel_dimensions(kernel_entry: nodes.MapEntry, subgraph: SDFGState | StateS
     else:
         # Find all thread-block maps to determine overall block size
         detected_block_sizes = [block_size] if block_size is not None else []
-        # A map of one iteration, which one thread of the block runs, does not tell the size of the block
+        # Skip one-iteration maps if other maps give a size: one thread runs such a map
         for tbmap, sym_map in sorted(tb_maps_sym_map, key=lambda m: m[0].range.num_elements() == 1):
             if detected_block_sizes and tbmap.range.num_elements() == 1:
                 continue

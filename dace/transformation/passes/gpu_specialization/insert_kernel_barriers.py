@@ -1,5 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Makes the threads of a GPU kernel wait for each other where one accesses what another accessed before."""
+"""Places barriers between the threads of a GPU kernel.
+
+Problem: threads run at their own speed. A thread may read an element before another thread wrote it::
+
+    map t (GPU_ThreadBlock): tile[t] = A[t]
+                             # <- block barrier: thread t reads what thread t + 1 wrote
+    map t (GPU_ThreadBlock): B[t] = tile[t + 1]
+
+Idea: walk the kernel in execution order (:class:`~.helpers.program_walk.ProgramWalk`) and keep the accesses that no
+barrier separates from the current point. A barrier goes in front of the first node that conflicts with one of these
+accesses. :mod:`~.helpers.kernel_accesses` decides what conflicts and which barrier is wide enough.
+"""
 
 import itertools
 from collections.abc import Iterable, Iterator
@@ -45,24 +56,26 @@ def is_barrier(node: nodes.Node) -> bool:
 
 
 class KernelWalk(ProgramWalk):
-    """Follows the accesses since the last barrier through a kernel. Every thread runs its code outside of thread-block
-    maps, and every thread of a warp the body of a warp map."""
+    """Walks a kernel and collects the barriers it needs. The pending work is the accesses since the last barrier.
+
+    All threads run the code outside thread-block maps. All threads of a warp run the body of a warp map.
+    """
 
     def __init__(self, state: SDFGState, kernel: nodes.MapEntry):
         super().__init__()
         self.accesses = KernelAccesses(state, kernel, self.container)
         self.kernel = kernel
         self.block_size = gpu_helpers.kernel_dimensions(kernel, state.scope_subgraph(kernel)).block_size
-        #: The units of each scope in the order of the walk, and the barriers in front of them
+        #: The visited nodes of each scope in walk order, and the barrier in front of a node
         self.order: dict[tuple[SDFGState, nodes.EntryNode | None], list[nodes.Node]] = {}
         self.node_waits: dict[tuple[SDFGState, nodes.EntryNode | None], dict[nodes.Node, SyncScope]] = {}
-        #: The widest barrier that all its threads reach where the walk is, and what keeps others away
+        #: The widest barrier that all member threads reach at the current point, and why wider ones fail
         self.reached = Level.GRID
         self.divergence: str = ""
-        #: The widest group of threads whose accesses can conflict there: the iterations of a map are independent
+        #: The widest group that can conflict here. Map iterations are independent.
         self.shared = Level.GRID
         self.in_block_map = False
-        #: Whether the SDFG where the walk is has barriers of its own
+        #: Whether the current SDFG has barriers of its own
         self.has_barriers = False
         self.walk_scope(state, kernel, OrderedSet())
 
@@ -94,7 +107,7 @@ class KernelWalk(ProgramWalk):
             return self.control_code(enclosing_loops(block)[0])
         if isinstance(block, AbstractControlFlowRegion):
             if min(self.accesses.block_level(block), self.accesses.region_level(block)) < self.accesses.widest:
-                return self.accesses.in_region(block)  # Some barriers cannot go inside
+                return self.accesses.in_region(block)  # Barriers cannot all go inside, so check the whole block
         return self.control_code(block)
 
     def conflict(self, accesses: OrderedSet, pending: Pending) -> SyncScope | None:
@@ -107,11 +120,11 @@ class KernelWalk(ProgramWalk):
                 continue
             if level > self.reached:
                 if self.has_barriers or {first.kind, second.kind} == {PUSH, TEND}:
-                    continue  # Its author has placed them, or the threads of a consume scope come back for the element
+                    continue  # The SDFG has its own barriers, or the consume loop retries the pop
                 raise ValueError(
                     f"Kernel {self.kernel.map.label}: {second.where} needs a barrier of the {level.name.lower()} after "
-                    f"{first.where}, but not all threads get there, because they differ in {self.divergence}. Move "
-                    "one of the two out of it, or place the barriers in this SDFG by hand"
+                    f"{first.where}, but not all threads reach this point, because they differ in {self.divergence}. "
+                    "Move one of the two out of it, or add the barriers to this SDFG by hand"
                 )
             needed = level
         return SyncScope[needed.name] if needed else None
@@ -179,14 +192,16 @@ class KernelWalk(ProgramWalk):
     def enter(self, state: SDFGState, node: nodes.Node, pending: Pending) -> Pending:
         if isinstance(node, nodes.NestedSDFG):
             return self.walk_sdfg(node.sdfg, pending)
-        # Threads that do not run the same iterations of a map do not conflict in it
+        # Threads that run different iterations of a map do not conflict
         level = self.accesses.map_level(state, node)
         with self.within(level, shared=level, reason=f"the range of {node.map.label}"):
             return self.repeat(lambda before: self.walk_scope(state, node, before), pending)
 
     def walk_block_map(self, state: SDFGState, entry: nodes.MapEntry) -> None:
-        """The iterations of a thread-block map are independent, but a whole warp runs a warp map in it, and the whole
-        block a tasklet with a barrier."""
+        """Walks a thread-block map that has collective accesses.
+
+        The iterations are independent. A warp map or a tasklet with a barrier still needs a whole warp or block.
+        """
         if self.in_block_map or not any(access.collective for access in self.accesses.of(state, entry)):
             return
         self.in_block_map = True
@@ -195,7 +210,7 @@ class KernelWalk(ProgramWalk):
         self.in_block_map = False
 
     def threads_in(self, entry: nodes.MapEntry) -> Level:
-        """Whether whole blocks or whole warps run a thread-block map."""
+        """Returns whether whole blocks, whole warps or single threads run a thread-block map."""
         sizes = to_3d_dims(list(entry.map.range.size())[::-1])
         if all((size == dim) == True for size, dim in zip(sizes, self.block_size)):
             return Level.BLOCK
@@ -209,7 +224,7 @@ def add_barrier(state: SDFGState, scope: SyncScope) -> Sync:
 
 
 def place(walk: KernelWalk) -> int:
-    """Adds the barriers that ``walk`` found; returns their number."""
+    """Adds the barriers that ``walk`` found and returns their number."""
     count = sum(len(waits) for waits in walk.node_waits.values())
     for region, waits in walk.region_waits.items():
         count += add_region_waits(region, waits, add_barrier)
@@ -217,7 +232,7 @@ def place(walk: KernelWalk) -> int:
         return 0
     for (state, scope), order in walk.order.items():
         waits = walk.node_waits[(state, scope)]
-        # The code of the units must run in the order of the walk
+        # Add edges so that code generation keeps the walk order
         for before, node in zip([None, *order], order):
             last = scope if before is None else last_node(state, before)
             if node in waits:
@@ -232,12 +247,12 @@ def place(walk: KernelWalk) -> int:
 
 @properties.make_properties
 class InsertKernelBarriers(ppl.Pass):
-    """Places the fewest barriers it can prove enough: one in front of the first part of a kernel that conflicts with an
-    access of another thread since the last barrier. It waits for a warp, a block or the grid, as the conflict needs.
+    """Adds barriers to every GPU kernel where two accesses conflict. See the module docstring.
 
-    Runs on expanded kernels, whose :class:`~dace.libraries.standard.nodes.sync.Sync` nodes count and stay.
+    Runs on expanded kernels. Existing :class:`~dace.libraries.standard.nodes.sync.Sync` nodes stay and count.
 
-    :raises ValueError: A barrier is needed where not all of its threads arrive.
+    :raises ValueError: A barrier is needed in code that not all threads of the barrier reach, and the SDFG has no
+                        barriers of its own.
     """
 
     def modifies(self) -> ppl.Modifies:

@@ -1,8 +1,17 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Places every wait of the host for queued GPU work.
+"""Makes the host wait for queued GPU work, only where needed.
 
-All GPU work of a program runs on one stream, in order. Only the host has to wait, before it reads data that queued work
-may still write, before it writes data that queued work may still use, and before the program returns.
+Problem: the host queues GPU work and continues at once. All GPU work runs on one stream, in order, so GPU work never
+waits for other GPU work. The host must wait before it reads data that queued work may write, before it writes data
+that queued work may use, and before the program returns.
+
+Idea: walk the program (:class:`~.helpers.program_walk.ProgramWalk`) and keep the queued GPU nodes. Place a wait in
+front of the first host access that conflicts with a queued node::
+
+    launch kernel that writes A    # queued
+    B[0] = 1                       # no conflict, no wait
+    wait                           # <- added
+    print(A[0])
 """
 
 import warnings
@@ -60,7 +69,7 @@ class Accesses:
 
 @dataclass
 class NodeWait:
-    """A wait inside a state for ``queue``: after the nodes ``after`` and before ``consumers``, or at the end of the scope."""
+    """A wait in a state for ``queue``. It runs after ``after`` and before ``consumers``, or at the end of the scope."""
 
     queue: Pending
     after: list[nodes.Node]
@@ -74,12 +83,12 @@ def overlap(first: OrderedSet, second: OrderedSet) -> bool:
 
 
 class QueuedWork(ProgramWalk):
-    """Follows the queued GPU work through a program whose streams are wired, and finds where the host has to wait."""
+    """Walks a program with wired streams and collects the waits of the host."""
 
     def __init__(self, sdfg: SDFG):
         super().__init__()
         self.sdfg = sdfg
-        #: What the queued work of each GPU node accesses
+        #: The accesses of the work that each GPU node queues
         self.queued: dict[nodes.Node, Accesses] = {}
         self.node_waits: dict[tuple[SDFGState, nodes.EntryNode | None], list[NodeWait]] = {}
         self.host_accesses: dict[Any, Accesses] = {}
@@ -91,18 +100,18 @@ class QueuedWork(ProgramWalk):
         return Accesses(OrderedSet(self.container(sdfg, name, state) for name in names if name in sdfg.arrays))
 
     def needs(self, block: ControlFlowBlock) -> Accesses:
-        # The host waits before a whole loop, so that no wait moves into it, but only in the branch that needs it
+        # Wait in front of a whole loop, not inside it. For a conditional, wait inside the branch that needs it.
         return self.control_code(block) if isinstance(block, ConditionalBlock) else self.by_host(block)
 
     def add_offsets(self, state: SDFGState, edge: MultiConnectorEdge[Memlet], host: Accesses) -> None:
-        """The containers in the subsets of ``edge``: the host evaluates them to run or launch what the edge belongs to."""
+        """Adds the containers that the subset of ``edge`` reads. The host evaluates subsets."""
         host.add(self.reads_of(edge.data.free_symbols, state.sdfg, state))
 
     def node_accesses(self, state: SDFGState, node: nodes.Node, on_gpu: bool) -> tuple[Accesses, Accesses]:
-        """What the host accesses to run or launch ``node``, and what the GPU work that ``node`` queues accesses."""
+        """Returns the host accesses and the queued GPU accesses of ``node``."""
         host, queued = Accesses(), Accesses()
         if isinstance(node, nodes.AccessNode):
-            # Reductions and casts between access nodes have no node of their own, so ``node`` stands for those around it
+            # Copies, reductions and casts between access nodes have no own node. The access node stands for them.
             for edge, source, target in access_node_edges(state, node):
                 self.add_offsets(state, edge, host)
                 host.reads.add(self.container(state.sdfg, source.data, state))
@@ -127,7 +136,7 @@ class QueuedWork(ProgramWalk):
         return host, queued
 
     def by_host(self, element: Any, state: SDFGState | None = None) -> Accesses:
-        """Everything the host accesses in a node, block or SDFG, launches included."""
+        """All host accesses in a node, block or SDFG, including launches."""
         if element not in self.host_accesses:
             self.host_accesses[element] = self.find_host_accesses(element, state)
         return self.host_accesses[element]
@@ -172,11 +181,11 @@ class QueuedWork(ProgramWalk):
         return result
 
     def after_return(self, sdfg: SDFG) -> Accesses:
-        """The caller of the program may use any data once it returns."""
+        """The caller may use any data after the program returns."""
         return Accesses(writes=OrderedSet([UNKNOWN]) if sdfg is self.sdfg else OrderedSet())
 
     def uses_freed_memory(self, queue: Pending) -> bool:
-        """Whether ``queue`` uses host memory that the program frees by itself, at the latest when it returns."""
+        """Whether ``queue`` uses host memory that the program frees itself."""
         used = OrderedSet(c for node in queue for c in self.queued[node].reads | self.queued[node].writes)
         descs = [owner.arrays[name] for owner, name in used - {UNKNOWN}]
         return any(
@@ -193,13 +202,13 @@ class QueuedWork(ProgramWalk):
     # In which order
 
     def walk_scope(self, state: SDFGState, scope: nodes.EntryNode | None, queue: Pending) -> Pending:
-        """Walks the nodes of ``state`` directly in ``scope`` once; returns what is queued after them."""
+        """Walks the direct nodes of ``scope`` once and returns the queue after them."""
         waits = self.node_waits[(state, scope)] = []
-        #: The nodes of the scope that added to the queue. The edges of a wait order it after them
+        #: The nodes that added to the queue since the last wait. A wait gets edges from these nodes.
         added: list[nodes.Node] = []
         for node in ordered_children(state, scope):
             host = self.by_host(node, state)
-            # An earlier wait covers this node too, once an edge orders the two
+            # An earlier wait also covers this node. An edge orders the node after that wait.
             for wait in waits:
                 if self.conflict(host, wait.queue):
                     wait.consumers.append(node)
@@ -213,7 +222,8 @@ class QueuedWork(ProgramWalk):
             elif not added and isinstance(node, Sync) and node.scope in (SyncScope.STREAM, SyncScope.DEVICE):
                 queue = OrderedSet()
             elif isinstance(node, (nodes.EntryNode, nodes.NestedSDFG)):
-                # Waits in there cover what came before the scope. Nodes of the scope may still run after them
+                # A wait inside can cover work from before the scope. It cannot cover nodes of this scope,
+                # because no edge orders the wait after them.
                 entering = OrderedSet() if added else queue
                 if isinstance(node, nodes.NestedSDFG):
                     after = self.walk_sdfg(node.sdfg, entering)
@@ -223,7 +233,7 @@ class QueuedWork(ProgramWalk):
                     queue = queue | after if added else after
                     added.append(node)
 
-        # The host memory in use may be freed when the scope ends
+        # Wait before the end of the scope frees memory that queued work uses
         if self.uses_freed_memory(queue):
             waits.append(NodeWait(queue, added, []))
             return OrderedSet()
@@ -231,7 +241,7 @@ class QueuedWork(ProgramWalk):
 
 
 def add_wait(state: SDFGState, scope: nodes.EntryNode | None = None) -> Sync:
-    """A node in ``state``, or in a host scope of it, that waits for the stream."""
+    """Adds a node that waits for the stream, in ``state`` or in a host scope of it."""
     sync = Sync("gpu_stream_synchronization", scope=SyncScope.STREAM)
     state.add_node(sync)
     connector = f"{STREAM_CONNECTOR}_0"
@@ -254,7 +264,7 @@ def add_node_wait(state: SDFGState, scope: nodes.EntryNode | None, wait: NodeWai
 
 
 def may_use_another_stream(node: nodes.Node, state: SDFGState) -> bool:
-    """Whether ``node`` is a callback of the host that gets GPU memory without the stream. It may queue work elsewhere."""
+    """Whether ``node`` is a host callback that gets GPU memory but no stream. It may queue work on another stream."""
     if not (isinstance(node, nodes.Tasklet) and node.side_effects) or has_stream_connector(node):
         return False
     return not is_devicelevel_gpu(state.sdfg, state, node) and any(
@@ -274,10 +284,10 @@ def add_device_wait(state: SDFGState, callback: nodes.Tasklet) -> None:
 
 
 class InsertHostWaits(ppl.Pass):
-    """Makes the host wait for queued GPU work before an access that conflicts with it, and before the program returns.
-    It also waits for the whole device after a callback that may put work on another stream.
+    """Adds the waits of the host for the GPU stream. See the module docstring.
 
-    Runs once, in the pipeline that wires the streams.
+    Also waits for the whole device after a callback that may queue work on another stream. Stream waits are added
+    only if :class:`GPUStreamWiring` wired the streams in the same pipeline run.
     """
 
     def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
@@ -290,7 +300,7 @@ class InsertHostWaits(ppl.Pass):
         return False
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """Returns the number of waits; ``None`` if there is none or the streams were wired before this pipeline."""
+        """:returns: the number of waits added, or ``None``."""
         callbacks = [
             (state, node)
             for node, state in sdfg.all_nodes_recursive()

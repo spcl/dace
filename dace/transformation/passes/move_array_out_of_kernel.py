@@ -532,7 +532,7 @@ def copies_global_transient_in_kernel(sdfg: SDFG, state: SDFGState, edge: MultiC
     if edge.data.is_empty() or edge.data.wcr is not None:
         return False
     descs = (sdfg.arrays[edge.src.data], sdfg.arrays[edge.dst.data])
-    # A view or a reference aliases other data, so nothing has to allocate it. The host allocates streams.
+    # Views and references alias other data. The host allocates streams.
     if any(isinstance(desc, (dt.View, dt.Reference, dt.Stream)) for desc in descs):
         return False
     return (
