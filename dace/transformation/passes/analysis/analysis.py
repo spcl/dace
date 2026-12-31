@@ -1686,18 +1686,73 @@ def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> b
                 return False
     # A map exit's subset is the hull of every write joining it (a ring of boundary writes spans the whole grid):
     # one write, propagated alone through its maps, must cover the extent, and its volume must fill that subset
-    # (``aa[i, i]`` over a map is ``aa[0:N, 0:N]`` with volume N).
+    # (``aa[i, i]`` over a map is ``aa[0:N, 0:N]`` with volume N). The volume alone is no proof, since elements written
+    # twice make up for gaps (``aa[i, i]`` over ``i`` and ``k``, ``a[(2 * i) % N]``).
     if isinstance(edge.src, nd.ExitNode):
         # An edge from outside into the body, as the state of a callback, leaves the exit without an entry
         if state.entry_node(edge.src) is None:
             return False
-        alone = [propagated_alone(state, leaf) for leaf in state.memlet_tree(edge).leaves() if not leaf.data.is_empty()]
+        alone = [
+            propagated_alone(state, leaf)
+            for leaf in state.memlet_tree(edge).leaves()
+            if not leaf.data.is_empty() and leaves_no_gap(state, leaf)
+        ]
         return any(
             symbolic.provably_equal(memlet.volume, memlet.subset.num_elements())
             and covers_full_extent(memlet.subset, desc)
             for memlet in alone
         )
     return covers_full_extent(edge.data.get_dst_subset(edge, state), desc)
+
+
+def leaves_no_gap(state: SDFGState, leaf: Edge[Memlet]) -> bool:
+    """Whether the elements that ``leaf`` writes over the maps it leaves have no gap between them: in each dimension,
+    each step of a map parameter is at most as long as what the faster parameters and the written range cover."""
+    maps = [hop.src.map for hop in state.memlet_path(leaf)[1:] if isinstance(hop.src, nd.MapExit)]
+    ranges = {name: bounds for scope in maps for name, bounds in zip(scope.params, scope.range.ndrange(), strict=True)}
+    subset = leaf.data.get_dst_subset(leaf, state)
+    if subset is None:
+        return False
+    # One index per parameter: ``a[i, i]`` moves two
+    owner: dict[str, int] = {}
+    return all(
+        (step == 1 or begin == end) and dimension_has_no_gap(dim, begin, end - begin + 1, ranges, owner)
+        for dim, (begin, end, step) in enumerate(subset.ndrange())
+    )
+
+
+def dimension_has_no_gap(
+    dim: int,
+    begin: symbolic.SymbolicType,
+    covered: symbolic.SymbolicType,
+    ranges: dict[str, tuple[symbolic.SymbolicType, ...]],
+    owner: dict[str, int],
+) -> bool:
+    """Whether ``covered`` elements from ``begin`` on, moved by the parameters of ``ranges``, touch each other. Enters the
+    parameters that move them into ``owner``."""
+    index, covered = symbolic.pystr_to_symbolic(begin), symbolic.pystr_to_symbolic(covered)
+    waiting = {str(symbol): symbol for symbol in index.free_symbols if str(symbol) in ranges}
+    if any(str(symbol) in ranges for symbol in covered.free_symbols) or waiting.keys() & owner.keys():
+        return False
+    while waiting:
+        for name, symbol in waiting.items():
+            low, high, step = (symbolic.pystr_to_symbolic(bound) for bound in ranges[name])
+            stride, length = sympy.diff(index, symbol) * step, sympy.simplify(high - low + step)
+            # A stride that names a parameter is none, as of ``(2 * i) % N``, ``i // 2`` or ``i * i``
+            if any(str(s) in ranges for s in stride.free_symbols | length.free_symbols):
+                continue
+            stride = -stride if stride.is_negative else stride
+            if symbolic.provably_equal(stride, covered) or (stride.is_positive and (covered - stride).is_nonnegative):
+                break
+        else:
+            return False
+        covered = sympy.simplify(covered + stride * (symbolic.int_floor(length, step) - 1 if step != 1 else length - 1))
+        owner[name] = dim
+        index = index.subs(symbol, low)  # a tile starts where the parameter of the map around it says
+        waiting = {str(s): s for s in index.free_symbols if str(s) in ranges}
+        if waiting.keys() & owner.keys():
+            return False
+    return True
 
 
 def propagated_alone(state: SDFGState, leaf: Edge[Memlet]) -> Memlet:
