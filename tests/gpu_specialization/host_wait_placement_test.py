@@ -290,6 +290,68 @@ def test_a_reference_names_what_a_kernel_wrote(case: str) -> None:
         assert any(stream_syncs(state) for state in sdfg.states())
 
 
+def host_map_with_pinned_scratch(host_side: str) -> dace.SDFG:
+    """A host map whose iterations share a pinned array: the host fills it for a kernel, or reads what a kernel wrote."""
+    sdfg = dace.SDFG(f"host_map_{host_side}")
+    sdfg.add_array("G", [4, 8], dace.float64, storage=GLOBAL)
+    sdfg.add_array("out", [4], dace.float64)
+    sdfg.add_array("tmp", [8], dace.float64, storage=PINNED, transient=True, lifetime=dace.AllocationLifetime.SDFG)
+    state = sdfg.add_state("s")
+    entry, exit_node = state.add_map("outer", {"j": "0:4"}, schedule=dace.ScheduleType.Sequential)
+    kernel, kernel_exit = state.add_map("kernel", {"i": "0:8"}, schedule=dace.ScheduleType.GPU_Device)
+    scratch = state.add_access("tmp")
+    if host_side == "writes":
+        fill = state.add_tasklet("fill", {}, {"o": None}, "for q in range(8):\n    o[q] = j")
+        state.add_nedge(entry, fill, dace.Memlet())
+        state.add_edge(fill, "o", scratch, None, dace.Memlet("tmp[0:8]"))
+        copy = state.add_tasklet("copy", {"a": None}, {"b": None}, "b = a")
+        state.add_memlet_path(scratch, kernel, copy, dst_conn="a", memlet=dace.Memlet("tmp[i]"))
+        state.add_memlet_path(
+            copy, kernel_exit, exit_node, state.add_write("G"), src_conn="b", memlet=dace.Memlet("G[j, i]")
+        )
+    else:
+        one = state.add_tasklet("one", {}, {"b": None}, "b = 1")
+        state.add_nedge(entry, kernel, dace.Memlet())
+        state.add_nedge(kernel, one, dace.Memlet())
+        state.add_memlet_path(one, kernel_exit, scratch, src_conn="b", memlet=dace.Memlet("tmp[i]"))
+        read = state.add_tasklet("read", {"a": None}, {"o": None}, "o = a")
+        state.add_edge(scratch, None, read, "a", dace.Memlet("tmp[0]"))
+        state.add_memlet_path(read, exit_node, state.add_write("out"), src_conn="o", memlet=dace.Memlet("out[j]"))
+    return sdfg
+
+
+# Reproducer (never remove): an iteration of a host map overwrote a pinned array that the kernel of the one before
+# was still reading; the only wait was behind the map
+@pytest.mark.parametrize("strategy", [AutoGPUStreamScheduler, PerComponentGPUStreamScheduler])
+@pytest.mark.parametrize("host_side", ["writes", "reads"])
+def test_a_host_map_waits_for_its_kernel_in_every_iteration(host_side: str, strategy: type) -> None:
+    sdfg = host_map_with_pinned_scratch(host_side)
+
+    schedule(sdfg, strategy())
+
+    sdfg.validate()
+
+
+# Reproducer (never remove): the wait must not serialize iterations that share no host memory with their kernels
+def test_a_host_map_without_shared_host_memory_does_not_wait_inside() -> None:
+    sdfg = dace.SDFG("host_map_device_only")
+    sdfg.add_array("G", [4, 8], dace.float64, storage=GLOBAL)
+    state = sdfg.add_state("s")
+    entry, exit_node = state.add_map("outer", {"j": "0:4"}, schedule=dace.ScheduleType.Sequential)
+    kernel, kernel_exit = state.add_map("kernel", {"i": "0:8"}, schedule=dace.ScheduleType.GPU_Device)
+    one = state.add_tasklet("one", {}, {"b": None}, "b = 1")
+    state.add_nedge(entry, kernel, dace.Memlet())
+    state.add_nedge(kernel, one, dace.Memlet())
+    state.add_memlet_path(
+        one, kernel_exit, exit_node, state.add_write("G"), src_conn="b", memlet=dace.Memlet("G[j, i]")
+    )
+
+    schedule(sdfg, AutoGPUStreamScheduler())
+
+    scopes = state.scope_dict()
+    assert all(scopes[sync] is None for sync in stream_syncs(state))
+
+
 # Reproducer (never remove): the scheduler looked for launches in a break and crashed (jfnk_bratu)
 def test_gpu_results_ahead_of_a_break_are_scheduled():
     sdfg = dace.SDFG("gpu_result_break")
@@ -560,6 +622,10 @@ if __name__ == "__main__":
     test_a_host_map_range_the_gpu_wrote_waits()
     for case in ("host_reads_reference", "kernel_writes_reference", "kernel_writes_reference_at_exit"):
         test_a_reference_names_what_a_kernel_wrote(case)
+    for host_side in ("writes", "reads"):
+        for strategy in (AutoGPUStreamScheduler, PerComponentGPUStreamScheduler):
+            test_a_host_map_waits_for_its_kernel_in_every_iteration(host_side, strategy)
+    test_a_host_map_without_shared_host_memory_does_not_wait_inside()
     test_gpu_results_ahead_of_a_break_are_scheduled()
     test_launch_with_the_last_iterations_gpu_result_waits_every_iteration()
     for storage in [PINNED, dace.StorageType.CPU_Heap]:

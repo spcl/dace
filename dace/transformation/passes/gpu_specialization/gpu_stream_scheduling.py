@@ -40,6 +40,7 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     STREAM_CONNECTOR,
     NodeKind,
     block_host_reads_and_writes,
+    classify_node,
     classify_state_top_level,
     find_inner_gpu_consumers,
     fold_kinds,
@@ -185,6 +186,7 @@ class PerComponentGPUStreamScheduler(GPUStreamSchedulingStrategy):
         state_end, per_node = self.classify_sync_points(sdfg, assignments)
         insert_state_end_syncs(state_end, assignments)
         insert_per_node_syncs(per_node, assignments)
+        insert_host_map_syncs(state for level in sdfg.all_sdfgs_recursive() for state in level.states())
 
     def classify_sync_points(
         self, sdfg: SDFG, assignments: dict[nodes.Node, int], blocks=None
@@ -567,6 +569,11 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             state_end, per_node = self._inside_mixed.classify_sync_points(sdfg, assignments, self._mixed_blocks)
             insert_state_end_syncs(state_end, assignments)
             insert_per_node_syncs(per_node, assignments)
+            insert_host_map_syncs(
+                state
+                for block in self._mixed_blocks
+                for state in [*block_states(block), *(s for n in nested_sdfgs_in(block) for s in n.states())]
+            )
 
         # A nested SDFG holding ``gpu_streams`` launches and reads back on its own edges, like the root; one inside a
         # ``MIXED`` state already waits after each of its states
@@ -748,6 +755,53 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                         _prepend_sync_state(region, block)
 
 
+def host_map_needs_end_sync(state: SDFGState, entry: nodes.MapEntry) -> bool:
+    """Whether the next iteration of the host map ``entry`` may access host memory that GPU work of this one still
+    uses: its host work writes what that GPU work reads or writes, or reads what it writes."""
+    reads: dict[NodeKind, OrderedSet] = {NodeKind.CPU: OrderedSet(), NodeKind.GPU: OrderedSet()}
+    writes: dict[NodeKind, OrderedSet] = {NodeKind.CPU: OrderedSet(), NodeKind.GPU: OrderedSet()}
+    for node in state.scope_children()[entry]:
+        if isinstance(node, (nodes.AccessNode, nodes.ExitNode)):
+            continue
+        kind = classify_node(node, state.sdfg, state)
+        exit_node = state.exit_node(node) if isinstance(node, nodes.EntryNode) else node
+        for side in (NodeKind.CPU, NodeKind.GPU):
+            if not kind & side:
+                continue
+            for accesses, edges in ((reads, state.in_edges(node)), (writes, state.out_edges(exit_node))):
+                accesses[side] |= with_referenced(
+                    state.sdfg,
+                    [
+                        edge.data.data
+                        for edge in edges
+                        if not edge.data.is_empty()
+                        and state.sdfg.arrays[edge.data.data].storage not in GPU_RESIDENT_STORAGES
+                        and state.sdfg.arrays[edge.data.data].dtype != dtypes.gpuStream_t
+                    ],
+                )
+    return bool(
+        writes[NodeKind.CPU] & (reads[NodeKind.GPU] | writes[NodeKind.GPU])
+        or reads[NodeKind.CPU] & writes[NodeKind.GPU]
+    )
+
+
+def insert_host_map_syncs(states):
+    """A :class:`Sync` at the end of the body of every host map in ``states`` that needs one
+    (:func:`host_map_needs_end_sync`): no wait after the map covers its next iteration."""
+    for state in states:
+        for entry in [n for n in state.nodes() if isinstance(n, nodes.MapEntry)]:
+            if in_scope_of(state, entry, dtypes.GPU_SCHEDULES) or not host_map_needs_end_sync(state, entry):
+                continue
+            exit_node = state.exit_node(entry)
+            last = list(OrderedSet(state.predecessors(exit_node)))
+            stream = state.add_access(GPU_STREAM_ARRAY)
+            state.add_nedge(entry, stream, Memlet())
+            sync = add_stream_sync(state, {0: stream})
+            for node in last:
+                state.add_nedge(node, sync, Memlet())
+            state.add_nedge(sync, exit_node, Memlet())
+
+
 def per_state_stream_scheduler() -> PerComponentGPUStreamScheduler:
     """Every state waits for the GPU work it issued, all on stream 0: the per-component rule on one stream."""
     return PerComponentGPUStreamScheduler(max_concurrent_streams=-1)
@@ -813,7 +867,10 @@ def insert_per_node_syncs(sync_node: dict[Node, SDFGState], assignments: dict[No
         stream = assignments.get(node)
         if stream is None:
             raise NotImplementedError("Using the default 'nullptr' gpu stream is not supported yet.")
-        sync = add_stream_sync(state, {stream: state.add_access(GPU_STREAM_ARRAY)})
+        source = state.add_access(GPU_STREAM_ARRAY)
+        if (scope := state.entry_node(node)) is not None:
+            state.add_nedge(scope, source, Memlet())
+        sync = add_stream_sync(state, {stream: source})
         for succ in list(state.successors(node)):
             state.add_nedge(sync, succ, Memlet())
         state.add_nedge(node, sync, Memlet())
