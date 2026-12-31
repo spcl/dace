@@ -481,9 +481,12 @@ class InsertExplicitCopies(ppl.Pass):
         outer_memlet = edge.data
         # May be dst-relative (subset in ``other_subset``); resolve via ``get_src/dst_subset``.
         if stage_in:
-            outer_subset = outer_memlet.get_src_subset(edge, state) or outer_memlet.subset
+            outer_subset = outer_memlet.get_src_subset(edge, state)
         else:
-            outer_subset = outer_memlet.get_dst_subset(edge, state) or outer_memlet.subset
+            outer_subset = outer_memlet.get_dst_subset(edge, state)
+        if outer_subset is None:
+            # The memlet names the inner container only: its subset holds no index of the outer one
+            outer_subset = _derive_matching_dst_subset(outer_memlet.subset, outer_desc)
         outer_side_memlet = Memlet(data=outer.data, subset=copy.deepcopy(outer_subset))
         outer_side_memlet.dynamic = outer_memlet.dynamic
         outer_side_memlet.wcr = outer_memlet.wcr
@@ -496,7 +499,7 @@ class InsertExplicitCopies(ppl.Pass):
             inner_subset = outer_memlet.get_src_subset(edge, state)
         if identity:
             inner_subset = copy.deepcopy(outer_subset)
-        elif inner_subset is None or outer_memlet.other_subset is None:
+        elif inner_subset is None:
             inner_subset = _derive_matching_dst_subset(outer_subset, inner_desc)
         else:
             inner_subset = copy.deepcopy(inner_subset)

@@ -12,6 +12,7 @@ from dace import nodes
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.memlet import Memlet
 from dace.sdfg import utils as sdutils
+from dace.transformation.passes.canonicalize.pipeline import canonicalize
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from tests.corpus.polybench.datamining.correlation import correlation
 from tests.corpus.polybench.datamining.correlation import init_array as _correlation_init_array
@@ -1807,6 +1808,26 @@ def test_a_one_element_copy_is_an_assignment_tasklet():
     assert _count_copy_nodes(device) == 1
 
 
+@dace.program
+def patched_copy_per_row(x: dace.float64[10], y: dace.float64[3, 10]):
+    tmp = np.copy(x)
+    for k in range(3):
+        tmp[0] = k + 100.0
+        y[k, :] = tmp
+
+
+# Reproducer (never remove): the copy into the map named only y[k, 0:10], and those indices were used for x: no code
+@pytest.mark.parametrize("simplify", [False, True])
+def test_a_copy_into_a_map_that_names_its_target_reads_the_source_from_its_start(simplify: bool) -> None:
+    sdfg = patched_copy_per_row.to_sdfg(simplify=simplify)
+    canonicalize(sdfg)
+    x, y = np.arange(1.0, 11.0), np.zeros((3, 10))
+    sdfg(x=x, y=y)
+    expected = np.tile(x, (3, 1))
+    expected[:, 0] = [100.0, 101.0, 102.0]
+    np.testing.assert_array_equal(y, expected)
+
+
 if __name__ == "__main__":
     test_a_self_copy_naming_one_side_moves_nothing()
     test_a_copy_lifted_beside_a_view_named_like_its_connector_validates()
@@ -1913,3 +1934,5 @@ if __name__ == "__main__":
     test_insert_self_copy_subset_is_src_side()
     test_a_lifted_copy_follows_a_read_that_reaches_its_target_through_another_writer()
     test_a_stage_in_of_a_container_into_itself_is_not_a_copy()
+    for simplify in (False, True):
+        test_a_copy_into_a_map_that_names_its_target_reads_the_source_from_its_start(simplify)
