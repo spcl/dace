@@ -11,7 +11,7 @@ import dace
 from dace import SDFG, Memlet, SDFGState, serialize, subsets
 from dace.sdfg import nodes
 from dace.transformation.refusal import Refusal
-from dace.transformation.safe.composition import transactional, would_apply
+from dace.transformation.safe.composition import checking_intermediate_validity, transactional, would_apply
 from dace.transformation.safe.maps import interchange_maps, merge_nested_maps, permute_map_dimensions, split_map
 
 N = dace.symbol("N")
@@ -175,6 +175,30 @@ def test_refusal_after_changes_undoes_them():
     check_result(sdfg)
 
 
+def test_intermediate_validity_of_interchange():
+    """The interchange passes through valid SDFGs only: after the merge, the reordering and the split."""
+    sdfg, state, map_entry = make_program("intermediate_validity")
+    with checking_intermediate_validity() as failures:
+        outer_entry, inner_entry = split_map(state, map_entry, 1)
+        interchange_maps(state, outer_entry, inner_entry)
+    assert failures == []
+
+
+def test_invalid_intermediate_is_recorded():
+    @transactional
+    def disconnect_tasklet(state: SDFGState) -> bool:
+        tasklet = next(node for node in state.nodes() if isinstance(node, nodes.Tasklet))
+        for edge in state.in_edges(tasklet):
+            state.remove_edge(edge)
+        return True
+
+    sdfg, state, _ = make_program("invalid_intermediate")
+    with checking_intermediate_validity() as failures:
+        assert would_apply(disconnect_tasklet, state) is True
+    assert [name for name, _ in failures] == ["disconnect_tasklet"]
+    sdfg.validate()
+
+
 def test_would_apply_changes_nothing():
     sdfg, state, map_entry = make_program("would_apply")
     before = serialize.dumps(sdfg.to_json())
@@ -196,4 +220,6 @@ if __name__ == "__main__":
     test_merge_refuses_dependent_range()
     test_merge_refuses_other_content()
     test_refusal_after_changes_undoes_them()
+    test_intermediate_validity_of_interchange()
+    test_invalid_intermediate_is_recorded()
     test_would_apply_changes_nothing()

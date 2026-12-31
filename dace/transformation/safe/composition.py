@@ -8,14 +8,67 @@ applicability: the function checks its conditions as it goes. A function compose
 and passing a refusal on; whatever it had changed before is undone.
 """
 
+import contextlib
+import contextvars
 import functools
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any, TypeVar
 
+from dace import SDFG
+from dace.sdfg.state import ControlFlowBlock
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe.transaction import Transaction
 
 Function = TypeVar("Function", bound=Callable[..., Any])
+
+#: While intermediate validity is checked: the safe changes after which the SDFG was not valid, with the error.
+invalid_intermediates: contextvars.ContextVar[list[tuple[str, Exception]] | None] = contextvars.ContextVar(
+    "dace_invalid_intermediates", default=None
+)
+
+
+@contextlib.contextmanager
+def checking_intermediate_validity() -> Iterator[list[tuple[str, Exception]]]:
+    """
+    Validates the SDFG after every safe change that is applied inside the ``with`` block, also after the changes that
+    a composition applies on its way, and collects the cases in which the SDFG is not valid. Nothing is raised: a
+    composition may pass through an SDFG that is not valid, and this shows where it does.
+
+    The SDFG is found through the first argument of the change, which must be an SDFG or one of its blocks.
+
+    :return: A list that receives the name of each change that left an SDFG that is not valid, with the error.
+    """
+    failures: list[tuple[str, Exception]] = []
+    token = invalid_intermediates.set(failures)
+    try:
+        yield failures
+    finally:
+        invalid_intermediates.reset(token)
+
+
+def validate_after(function: Callable[..., Any], arguments: tuple[Any, ...]) -> None:
+    """
+    Validates the SDFG that a safe change was applied to, if intermediate validity is being checked.
+
+    :param function: The change.
+    :param arguments: The positional arguments it was called with.
+    """
+    failures = invalid_intermediates.get()
+    if failures is None or not arguments:
+        return
+    owner = arguments[0]
+    if isinstance(owner, SDFG):
+        sdfg = owner
+    elif isinstance(owner, ControlFlowBlock):
+        sdfg = owner.sdfg
+    else:
+        return
+    while sdfg.parent_sdfg is not None:
+        sdfg = sdfg.parent_sdfg
+    try:
+        sdfg.validate()
+    except Exception as error:  # Validation of a broken graph does not always end in an ``InvalidSDFGError``
+        failures.append((function.__name__, error))
 
 
 def transactional(function: Function) -> Function:
@@ -33,6 +86,8 @@ def transactional(function: Function) -> Function:
             result = function(*args, **kwargs)
             if isinstance(result, Refusal):
                 transaction.rollback()
+            else:
+                validate_after(function, args)
         return result
 
     return wrapper
