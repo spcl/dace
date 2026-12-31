@@ -273,6 +273,15 @@ def assigned_symbol_types(state: SDFGState, nsdfg: SDFG) -> dict[str, dtypes.typ
     return types
 
 
+def assigned_symbols(region: AbstractControlFlowRegion) -> set[str]:
+    """The symbols that a region (or SDFG) assigns: on its edges, or as the variables of its loops."""
+    assigned = {symbol for edge in region.all_interstate_edges() for symbol in edge.data.assignments}
+    for block in (region, *region.all_control_flow_regions()):
+        if isinstance(block, LoopRegion) and block.loop_variable:
+            assigned.add(block.loop_variable)
+    return assigned
+
+
 def nest_sdfg_control_flow(sdfg: SDFG):
     """
     Partitions the SDFG to subgraphs and nests them.

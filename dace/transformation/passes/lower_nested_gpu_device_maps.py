@@ -209,8 +209,6 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
     kernel are :class:`LowerPersistentGPUMaps`' work.
     """
 
-    CATEGORY: str = "Code Generation"
-
     def modifies(self) -> ppl.Modifies:
         return (
             ppl.Modifies.Scopes
@@ -344,18 +342,7 @@ def split(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[Control
         matched["nested_sdfg"] = parts[0]
         whole = copy.deepcopy(parts[0].sdfg)
         separate_device_maps(parts[0].sdfg)
-    # Fission cannot order its parts by an edge without data
-    scopes = [(state, kernel)] if len(matched) == 1 else [(part, None) for part in parts[0].sdfg.states()]
-    ordered = any(
-        edge.data.is_empty() and isinstance(edge.dst, (nodes.CodeNode, nodes.EntryNode))
-        for part, scope in scopes
-        for node in part.scope_children()[scope]
-        if isinstance(node, (nodes.CodeNode, nodes.ExitNode)) and node is not state.exit_node(kernel)
-        for edge in part.out_edges(node)
-    )
     try:
-        if ordered:
-            raise ValueError("The parts are ordered by edges without data")
         if len(matched) == 2:
             check_fission(parts[0].sdfg, isolated)
         MapFission.apply_to(state.sdfg, expr_index=len(matched) - 1, verify=True, **matched)

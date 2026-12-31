@@ -35,19 +35,15 @@ THREAD_POSITION = {
 BLOCKS = "__dace_nblk"
 
 
-def is_persistent_map(node: nodes.Node) -> bool:
-    """Whether ``node`` opens a ``GPU_Persistent`` kernel."""
-    return isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Persistent
+def is_spread(gpu_map: nodes.Map) -> bool:
+    """Whether a map in a persistent kernel gives each thread its own iterations. Each thread that reaches any other
+    sequential map runs all of it."""
+    return gpu_map.schedule != dtypes.ScheduleType.Sequential or BLOCKS in gpu_map.range.free_symbols
 
 
 def is_spread_over_threads(graph: SDFG | StateSubgraphView) -> bool:
-    """Whether a map in ``graph``, also through NestedSDFGs, gives each thread of a persistent kernel its own iterations.
-    Each thread that reaches any other sequential map runs all of it."""
-    return any(
-        isinstance(node, nodes.MapEntry)
-        and (node.map.schedule != dtypes.ScheduleType.Sequential or BLOCKS in node.map.range.free_symbols)
-        for node, _ in graph.all_nodes_recursive()
-    )
+    """Whether a map in ``graph``, also through NestedSDFGs, is spread over the threads of a persistent kernel."""
+    return any(isinstance(node, nodes.MapEntry) and is_spread(node.map) for node, _ in graph.all_nodes_recursive())
 
 
 def is_shared_out(graph: SDFG | StateSubgraphView) -> bool:
@@ -76,8 +72,6 @@ class LowerPersistentGPUMaps(ppl.Pass):
     many as are resident on the device at once, which its grid barriers need.
     """
 
-    CATEGORY: str = "Code Generation"
-
     def modifies(self) -> ppl.Modifies:
         return (
             ppl.Modifies.Scopes
@@ -92,7 +86,11 @@ class LowerPersistentGPUMaps(ppl.Pass):
         return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes))
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
-        kernels = [(state, kernel) for _, state, kernel in gpu_helpers.gpu_kernels(sdfg) if is_persistent_map(kernel)]
+        kernels = [
+            (state, kernel)
+            for _, state, kernel in gpu_helpers.gpu_kernels(sdfg)
+            if kernel.map.schedule == dtypes.ScheduleType.GPU_Persistent
+        ]
         # Names are fresh in the whole tree, so they are unique and the same on every run of the same SDFG
         taken = OrderedSet(name for nsdfg in sdfg.all_sdfgs_recursive() for name in (*nsdfg.symbols, *nsdfg.arrays))
         labels = OrderedSet()

@@ -617,7 +617,7 @@ class MapFission(transformation.SingleStateTransformation):
             scalars = defaultdict(list)
             for _, component_out in components:
                 for e in subgraph.out_edges(component_out):
-                    if isinstance(e.dst, nodes.CodeNode):
+                    if isinstance(e.dst, nodes.CodeNode) and not e.data.is_empty():
                         scalars[e.data.data].append(e)
 
             # Create new arrays for scalars
@@ -852,6 +852,8 @@ class MapFission(transformation.SingleStateTransformation):
                         # NOTE: Relies on propagation to fix outer memlets
                         for internal_edge in state.all_edges(node):
                             for e in state.memlet_tree(internal_edge):
+                                if e.data.is_empty():
+                                    continue
                                 if not already_integrated:
                                     e.data.subset.offset(desc.offset, False)
                                     e.data.subset = helpers.unsqueeze_memlet(e.data, outer_edge.data).subset

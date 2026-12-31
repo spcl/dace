@@ -28,9 +28,8 @@ def _wrap_in_map(
     """Encloses ``entry``, with its scope if it has one, in a new map, through which every edge of the scope passes
     unchanged (the memlets of the enclosed scope cover those of each iteration of the new map)."""
     exit_node = state.exit_node(entry) if isinstance(entry, nodes.MapEntry) else entry
-    debuginfo = entry.map.debuginfo if isinstance(entry, nodes.MapEntry) else entry.debuginfo
     outer_entry, outer_exit = state.add_map(
-        f"{entry.label}_outer", dict(zip(params, ndrange)), schedule, debuginfo=debuginfo
+        f"{entry.label}_outer", dict(zip(params, ndrange)), schedule, debuginfo=entry.debuginfo
     )
     for e in list(state.in_edges(entry)):
         if e.dst_conn is None:

@@ -328,7 +328,8 @@ def test_the_thread_index_is_linear_over_a_multidimensional_block():
 
 
 def test_a_persistent_kernel_is_sized_on_the_host_before_its_state():
-    """A ComputePersistentKernelRange before the kernel's state sets the symbol the kernel ranges its blocks over."""
+    """A ComputePersistentKernelRange before the kernel's state sets the symbol the kernel ranges its blocks over, the
+    share of the occupancy of the device. Codegen launches the blocks of that range and defines the query that sizes it."""
     sdfg = persistent_kernel(tiled=False, name="host_sizing")
     kernel_state = sdfg.start_state
     lower(sdfg)
@@ -339,11 +340,6 @@ def test_a_persistent_kernel_is_sized_on_the_host_before_its_state():
     assert sizing.kernel_handle == "kernel"
     assert edge.data.assignments == {"__dace_blocks_kernel": "__dace_blocks_kernel_value"}
 
-
-def test_the_persistent_grid_is_the_occupancy_share_of_the_device():
-    """Codegen launches the blocks of the kernel's range and defines the occupancy query the host sizing calls."""
-    sdfg = persistent_kernel(tiled=False, name="occupancy_share")
-    lower(sdfg)
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
     assert "int __dace_persistent_blocks_kernel(" in code
     assert "OccupancyMaxActiveBlocksPerMultiprocessor(&dace_blocks_per_SM, kernel_" in code
@@ -395,5 +391,4 @@ if __name__ == "__main__":
     test_the_sizing_node_must_name_an_existing_kernel()
     test_the_thread_index_is_linear_over_a_multidimensional_block()
     test_a_persistent_kernel_is_sized_on_the_host_before_its_state()
-    test_the_persistent_grid_is_the_occupancy_share_of_the_device()
     test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol()

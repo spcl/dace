@@ -26,6 +26,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
+from dace.transformation.passes.gpu_shared_memory import is_dynamic_shared_memory_buffer
 from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
 
 #: A container by the SDFG that owns it, or ``UNKNOWN``, which may be any container
@@ -62,9 +63,13 @@ class Containers:
             return UNKNOWN
         if isinstance(desc, data.View):
             views = [node for node in state.data_nodes() if node.data == name] if state is not None else []
-            viewed = OrderedSet(sdutil.get_last_view_node(state, view) for view in views)
+            viewed = OrderedSet(sdutil.get_view_node(state, view) for view in views)
             names = OrderedSet(node.data for node in viewed if node is not None)
-            return self(sdfg, names[0], state) if len(names) == 1 and None not in viewed else UNKNOWN
+            if len(names) != 1 or None in viewed:
+                return UNKNOWN
+            if is_dynamic_shared_memory_buffer(sdfg.arrays[names[0]]):
+                return (sdfg, name)  # Every array has a part of the buffer
+            return self(sdfg, names[0], state)
         if desc.transient or sdfg.parent_nsdfg_node is None:
             return (sdfg, name)
         call = sdfg.parent_nsdfg_node
