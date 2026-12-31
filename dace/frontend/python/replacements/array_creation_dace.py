@@ -435,7 +435,20 @@ def _define_literal_ex(
         # Make copy
         rnode = state.add_read(obj)
         wnode = state.add_write(name)
-        state.add_nedge(rnode, wnode, Memlet.from_array(name, desc))
+        if not isinstance(desc, data.Array) or sdfg.arrays[obj].dtype == desc.dtype:
+            state.add_nedge(rnode, wnode, Memlet.from_array(name, desc))
+        else:  # A copy between two arrays does not convert the elements to another type
+            indices = ", ".join(f"__i{dimension}" for dimension in range(len(desc.shape)))
+            state.add_mapped_tasklet(
+                f"_convert_to_{desc.dtype.to_string()}_",
+                {f"__i{dimension}": f"0:{size}" for dimension, size in enumerate(desc.shape)},
+                {"__inp": Memlet(f"{obj}[{indices}]")},
+                f"__out = dace.{desc.dtype.to_string()}(__inp)",
+                {"__out": Memlet(f"{name}[{indices}]")},
+                external_edges=True,
+                input_nodes={obj: rnode},
+                output_nodes={name: wnode},
+            )
     elif dynamic_literal:
         populate_dynamic_literal_array(state, sdfg, name, obj)
     else:
