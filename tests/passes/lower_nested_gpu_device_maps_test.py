@@ -13,6 +13,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, Sta
 from dace.transformation import helpers
 from dace.transformation.gpu_helpers import gpu_kernels
 from dace.transformation.passes.lower_nested_gpu_device_maps import LowerNestedGPUDeviceMaps
+from tests.utils import generated
 
 GPU_DEVICE = dace.dtypes.ScheduleType.GPU_Device
 GPU_GLOBAL = dace.dtypes.StorageType.GPU_Global
@@ -557,8 +558,7 @@ def test_a_library_node_in_a_kernel_becomes_part_of_it(implementation):
         src_conn=FillLibraryNode.OUTPUT_CONNECTOR_NAME,
         memlet=dace.Memlet("A[i, 0:16]"),
     )
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
-        code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    _, code = generated(sdfg, implementation)
     assert code.count("__global__") == 1 and "= blockIdx.y" in code, "one kernel over both dimensions"
 
 
@@ -796,9 +796,8 @@ def test_the_kernels_of_a_split_have_typed_arguments():
         body.add_edge(first, loop, dace.InterstateEdge())
         device_map(loop.add_state(is_start_block=True), "j", 8, None, "A[i, j + k]", code="b = 10 * k + j")
 
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
-        with pytest.warns(UserWarning, match="cannot be split"):
-            code = "".join(obj.clean_code for obj in kernel_around("typed", build).generate_code())
+    with pytest.warns(UserWarning, match="cannot be split"):
+        _, code = generated(kernel_around("typed", build), "old")
     assert code.count("__global__") == 2
     assert "void&" not in code and "void &" not in code
 

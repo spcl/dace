@@ -6,6 +6,7 @@ import pytest
 
 import dace
 from dace import dtypes
+from tests.utils import generated
 
 
 def register_wcr_sdfg() -> dace.SDFG:
@@ -29,8 +30,7 @@ def register_wcr_sdfg() -> dace.SDFG:
 
 def test_a_register_wcr_source_is_a_thread_level_write():
     sdfg = register_wcr_sdfg()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        device = next(code for code in sdfg.generate_code() if code.title == "CUDA").clean_code
+    _, device = generated(sdfg, "new")
     kernel = device[device.index("__global__") :]
     assert "SharedToGlobal1D" not in kernel
     assert "Accum" not in kernel
@@ -64,8 +64,7 @@ def thread_wcr_sdfg() -> dace.SDFG:
 # Reproducer (never remove): a thread-level reduction ran as a block-level one because its target lies outside the thread-block map (#2259 review, F10)
 def test_a_reduction_that_leaves_a_thread_block_map_is_a_thread_level_write():
     sdfg = thread_wcr_sdfg()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        device = next(code for code in sdfg.generate_code() if code.title == "CUDA").clean_code
+    _, device = generated(sdfg, "new")
     assert "SharedToGlobal1D" not in device, device
     assert "reduce_atomic(" in device, device
 
