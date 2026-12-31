@@ -9,7 +9,7 @@ import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import data, dtypes, properties
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutil
-from dace.sdfg.propagation import propagate_memlets_sdfg
+from dace.sdfg.propagation import propagate_memlets_scope
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading.locations import Locations
 from dace.transformation.passes.offloading.placement import Placement
@@ -43,7 +43,8 @@ class OffloadToGPU(ppl.Pass):
         for name in sdfg.constants:
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
-        propagate_memlets_sdfg(sdfg)  # a memlet wider than the writes would hide that a copy-in is needed
+        for state in sdfg.states():  # a memlet wider than the writes would hide that a copy-in is needed
+            propagate_memlets_scope(sdfg, state, state.scope_leaves())
         locations = Locations(sdfg)
         wants = {state: locations.of_state(state) for state in sdfg.states()}
         on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)

@@ -62,13 +62,15 @@ def test_the_corpus_is_not_empty() -> None:
 def test_the_offloaded_kernel_validates_and_emits(program: dace.frontend.python.parser.DaceProgram) -> None:
     """The GPU pipeline leaves a graph that validates and generates code."""
     with cuda_backend():
-        sdfg = auto_optimize(program.to_sdfg(), dace.dtypes.DeviceType.GPU)
+        sdfg = program.to_sdfg()
+        parallel = any(
+            isinstance(node, (dace.nodes.MapEntry, dace.nodes.LibraryNode)) for node, _ in sdfg.all_nodes_recursive()
+        )
+        sdfg = auto_optimize(sdfg, dace.dtypes.DeviceType.GPU)
         sdfg.validate()
-        assert any(
-            isinstance(node, (dace.nodes.MapEntry, dace.nodes.LibraryNode))
-            and node.schedule in dace.dtypes.GPU_SCHEDULES
-            for node, _ in sdfg.all_nodes_recursive()
-        ), f"{program.name} has no kernel"
+        # A library call on the device is no kernel, so the storage tells whether anything was offloaded
+        on_device = any(desc.storage == dace.StorageType.GPU_Global for _, _, desc in sdfg.arrays_recursive())
+        assert on_device == parallel, f"{program.name}: parallel {parallel}, data on the device {on_device}"
         assert sdfg.generate_code(), f"{program.name} generated nothing"
 
 
