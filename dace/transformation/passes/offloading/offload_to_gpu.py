@@ -9,7 +9,6 @@ import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import data, dtypes, properties
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutil
-from dace.sdfg.propagation import propagate_memlets_scope
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading.locations import Locations
 from dace.transformation.passes.offloading.placement import Placement
@@ -43,14 +42,11 @@ class OffloadToGPU(ppl.Pass):
         for name in sdfg.constants:
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
-        for state in sdfg.states():  # a memlet wider than the writes would hide that a copy-in is needed
-            propagate_memlets_scope(sdfg, state, state.scope_leaves())
         locations = Locations(sdfg)
         wants = {state: locations.of_state(state) for state in sdfg.states()}
-        on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
-        refuse_references(sdfg, on_device)
+        refuse_references(sdfg, OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu))
         refuse_structures(sdfg)
-        refuse_views_in_control_flow(sdfg, on_device)
+        refuse_none_tests_beside_reads(sdfg)
         Placement(sdfg, wants).apply()
         stage_kernel_ranges_on_host(sdfg)
         return (
@@ -80,21 +76,20 @@ def refuse_references(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
                 )
 
 
-def refuse_views_in_control_flow(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
-    """Raise if control flow reads a view of a container that device code accesses: a view exists in its state only."""
-    reads: OrderedSet[str] = OrderedSet()
+def refuse_none_tests_beside_reads(sdfg: SDFG) -> None:
+    """Raise if control flow tests an array on the device against None and reads it in the same place: the test needs
+    the pointer of the caller, and the read needs a copy on the host. Validation takes any test on an interstate edge
+    for a read."""
     for region in sdfg.all_control_flow_regions():
-        reads |= helpers.interstate_reads(sdfg, region.edges()) | helpers.header_reads(sdfg, region)
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            if (
-                node.data in reads
-                and isinstance(node.desc(sdfg), data.View)
-                and helpers.with_views(state, OrderedSet([node.data])) & on_device
-            ):
-                raise NotImplementedError(
-                    f"control flow outside the states cannot read the view {node.data!r}: copy the value to a scalar"
-                )
+        code = [part for block in region.get_meta_codeblocks() for part in block.code]
+        both = OrderedSet(helpers.none_tests(code)) & helpers.header_reads(sdfg, region)
+        for edge in region.edges():
+            both |= OrderedSet(helpers.none_tests(helpers.interstate_code(edge))) & sdfg.arrays.keys()
+        if both := [name for name in both if helpers.is_array_stored_on_GPU(sdfg, name)]:
+            raise NotImplementedError(
+                f"{region} tests {both}, which is on the device, against None on an interstate edge or together with a "
+                "read of the data: use a condition that only tests"
+            )
 
 
 def refuse_structures(sdfg: SDFG) -> None:

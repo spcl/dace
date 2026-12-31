@@ -22,7 +22,10 @@ def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
     for edge in state.in_edges(node):
         if edge.data.is_empty() or edge.data.get_dst_subset(edge, state) != full_subset:
             continue
-        for write in state.memlet_tree(edge):
+        writes = list(state.memlet_tree(edge))
+        if sum(not isinstance(write.src, nodes.ExitNode) for write in writes) != 1:
+            continue  # the union of several writes may have a gap between them
+        for write in writes:
             if write.data.dynamic or write.data.wcr is not None:
                 break
             if isinstance(write.src, (nodes.NestedSDFG, nodes.LibraryNode)):
@@ -54,6 +57,8 @@ def writes_without_gaps(state: SDFGState, write: MultiConnectorEdge, target: nod
         scope = scopes[scope]
     moved: list[str] = []
     written = write.data.get_dst_subset(write, state)
+    if written is None:
+        return False
     for (begin, _, stride), length in zip(written.ndrange(), written.size()):
         if stride != 1:
             return False

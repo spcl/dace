@@ -9,6 +9,7 @@ from ordered_set import OrderedSet
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import dtypes, properties
 from dace.sdfg import SDFG, nodes
+from dace.sdfg.propagation import propagate_memlets_scope
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, UnstructuredControlFlow
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.fold_constant_tables import FoldConstantTables
@@ -97,6 +98,8 @@ class PrepareForOffloading(ppl.Pass):
         if wrapped:
             # No validation: host code may still read an array that the caller stored on the device.
             ppl.Pipeline([FullMapFusion(validate=False)]).apply_pass(sdfg, {})
+        for state in sdfg.states():  # a memlet wider than the accesses hides which elements an iteration uses
+            propagate_memlets_scope(sdfg, state, state.scope_leaves())
         separate_private_data(sdfg)
         device_scalars_to_arrays(sdfg)
         return sum(len(helpers.kernels_of(state)) for state in sdfg.states()) or None

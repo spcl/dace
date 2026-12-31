@@ -68,7 +68,7 @@ def prints_as_literals(values: np.ndarray) -> bool:
         return bool(np.isfinite(values).all())
     if values.dtype.kind == "i":  # C++ has no literal for the smallest 64-bit integer
         return not bool((values == np.iinfo(np.int64).min).any())
-    return values.dtype.kind == "u"
+    return values.dtype.kind == "u" and bool((values <= np.iinfo(np.int64).max).all())
 
 
 class DaCeCodeGenerator:

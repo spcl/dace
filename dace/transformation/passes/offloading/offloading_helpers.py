@@ -49,12 +49,16 @@ def kernels_of(state: SDFGState) -> list[nodes.MapEntry | nodes.LibraryNode]:
     return [node for node in state.scope_children()[None] if is_kernel(node) and not isinstance(node, nodes.ExitNode)]
 
 
+def interstate_code(edge: Edge) -> list[ast.AST]:
+    """The condition and the assigned values of an interstate edge."""
+    return [*edge.data.condition.code, *(ast.parse(str(value)) for value in edge.data.assignments.values())]
+
+
 def interstate_reads(sdfg: SDFG, edges: Iterable[Edge]) -> OrderedSet[str]:
     """The containers of ``sdfg`` whose data ``edges`` read; interstate edges are host code."""
     reads: OrderedSet[str] = OrderedSet()
     for edge in edges:
-        code = [*edge.data.condition.code, *(ast.parse(value) for value in edge.data.assignments.values())]
-        reads |= OrderedSet(edge.data.used_arrays(sdfg.arrays)) - only_tested_for_none(code)
+        reads |= OrderedSet(edge.data.used_arrays(sdfg.arrays)) - only_tested_for_none(interstate_code(edge))
     return reads
 
 
@@ -66,21 +70,24 @@ def header_reads(sdfg: SDFG, block: ControlFlowBlock) -> OrderedSet[str]:
     return reads - only_tested_for_none([part for code in block.get_meta_codeblocks() for part in code.code])
 
 
-def only_tested_for_none(code: Iterable[ast.AST]) -> OrderedSet[str]:
+def none_tests(code: Iterable[ast.AST]) -> list[str]:
+    """The name in each comparison with None in ``code``."""
+    return [
+        node.left.id
+        for part in code
+        for node in ast.walk(part)
+        if isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Name)
+        and len(node.comparators) == 1
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value is None
+    ]
+
+
+def only_tested_for_none(code: list[ast.AST]) -> OrderedSet[str]:
     """The names that ``code`` compares with None and uses nowhere else: that reads a pointer, and no data."""
-    tested: list[str] = []
-    used: list[str] = []
-    for node in (node for part in code for node in ast.walk(part)):
-        if isinstance(node, ast.Name):
-            used.append(node.id)
-        elif (
-            isinstance(node, ast.Compare)
-            and isinstance(node.left, ast.Name)
-            and len(node.comparators) == 1
-            and isinstance(node.comparators[0], ast.Constant)
-            and node.comparators[0].value is None
-        ):
-            tested.append(node.left.id)
+    tested = none_tests(code)
+    used = [node.id for part in code for node in ast.walk(part) if isinstance(node, ast.Name)]
     return OrderedSet(name for name in tested if used.count(name) == tested.count(name))
 
 
@@ -121,12 +128,15 @@ def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
 
 def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[Scope | None]]:
     """The kernels each container of ``sdfg`` is accessed in, with their states; None for an access outside every
-    kernel."""
+    kernel, also by control flow."""
     touching: dict[str, OrderedSet[Scope | None]] = {}
     for state in sdfg.states():
         scopes = state.scope_dict()
         for node in state.data_nodes():
             touching.setdefault(node.data, OrderedSet()).add(find_kernel(scopes, scopes[node], state, None))
+    for region in sdfg.all_control_flow_regions():
+        for name in interstate_reads(sdfg, region.edges()) | header_reads(sdfg, region):
+            touching.setdefault(name, OrderedSet()).add(None)
     return touching
 
 

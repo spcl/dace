@@ -29,6 +29,16 @@ class Twins:
     def __init__(self, sdfg: SDFG) -> None:
         self.sdfg = sdfg
         self.names: dict[str, str] = {}
+        #: The views that control flow outside the states reads, and the containers behind each.
+        self.viewed_by_control_flow: dict[str, OrderedSet[str]] = {}
+        reads: OrderedSet[str] = OrderedSet()
+        for region in sdfg.all_control_flow_regions():
+            reads |= helpers.interstate_reads(sdfg, region.edges()) | helpers.header_reads(sdfg, region)
+        for state in sdfg.states():
+            for node in state.data_nodes():
+                origin = sdutil.get_last_view_node(state, node)
+                if node.data in reads and origin is not None and origin is not node:
+                    self.viewed_by_control_flow.setdefault(node.data, OrderedSet()).add(origin.data)
 
     def of(self, name: str) -> str:
         """The copy of ``name`` on the side it does not live on."""
@@ -54,7 +64,13 @@ class Twins:
         away = OrderedSet(
             name for name in names if name in where and helpers.is_array_stored_on_GPU(self.sdfg, name) != where[name]
         )
-        rename = {name: self.of(name) for name in helpers.with_views(state, away)}
+        away = helpers.with_views(state, away)
+        if refused := away & self.viewed_by_control_flow.keys():
+            raise NotImplementedError(
+                f"control flow reads the view {refused[0]!r} of device data, which its state alone can access: copy the "
+                "value to a scalar"
+            )
+        rename = {name: self.of(name) for name in away}
         for access in state.data_nodes():
             access.data = rename.get(access.data, access.data)
         for edge in state.edges():

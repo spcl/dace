@@ -134,7 +134,7 @@ class Placement:
         self.twins.rename_in_state(state, where)
 
     def visit_loop(self, region: ControlFlowRegion, loop: LoopRegion, where: Where) -> None:
-        reads = helpers.header_reads(self.sdfg, loop)
+        reads = self.header_reads(loop)
         entry: Where = dict.fromkeys(reads, False)
         self.first_uses(loop, entry)
         self.move(where, entry, region, loop, before=True)
@@ -146,7 +146,7 @@ class Placement:
     def visit_conditional(
         self, region: ControlFlowRegion, block: ConditionalBlock, where: Where, loop_entry: Where
     ) -> Where | None:
-        reads = helpers.header_reads(self.sdfg, block)
+        reads = self.header_reads(block)
         self.move(where, dict.fromkeys(reads, False), region, block, before=True)
         block.replace_meta_accesses(self.twins.host_names(reads))
         exits = []
@@ -180,7 +180,7 @@ class Placement:
                 for name in wants.cpu:
                     entry.setdefault(name, False)
                 continue
-            for name in helpers.header_reads(self.sdfg, block):
+            for name in self.header_reads(block):
                 entry.setdefault(name, False)
             if isinstance(block, ConditionalBlock):
                 in_arms: Where = {}
@@ -240,5 +240,13 @@ class Placement:
 
     def edge_reads(self, region: ControlFlowRegion, block: ControlFlowBlock) -> OrderedSet[str]:
         """The arrays the interstate edges into ``block`` read."""
-        reads = helpers.interstate_reads(self.sdfg, region.in_edges(block))
+        reads = self.with_viewed(helpers.interstate_reads(self.sdfg, region.in_edges(block)))
         return OrderedSet(name for name in reads if helpers.is_array(name, self.sdfg))
+
+    def header_reads(self, block: ControlFlowBlock) -> OrderedSet[str]:
+        """The containers the header of ``block`` reads."""
+        return self.with_viewed(helpers.header_reads(self.sdfg, block))
+
+    def with_viewed(self, reads: OrderedSet[str]) -> OrderedSet[str]:
+        """``reads``, with the containers behind the views among them."""
+        return reads | OrderedSet(name for view in reads for name in self.twins.viewed_by_control_flow.get(view, ()))
