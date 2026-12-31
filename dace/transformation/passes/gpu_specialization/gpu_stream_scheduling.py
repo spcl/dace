@@ -473,8 +473,11 @@ def pin_to_stream_zero(stream_users: list[nodes.Node]) -> dict[nodes.Node, int]:
 
 
 def block_states(block) -> list[SDFGState]:
-    """The states of a root block: itself, or every state of a control-flow region, without nested SDFGs."""
-    return [block] if isinstance(block, SDFGState) else list(block.states())
+    """The states of a root block: itself, or every state of a control-flow region, without nested SDFGs. A break,
+    continue or return has none."""
+    if isinstance(block, SDFGState):
+        return [block]
+    return list(block.states()) if isinstance(block, AbstractControlFlowRegion) else []
 
 
 def nested_sdfgs_in(block) -> list[SDFG]:

@@ -184,6 +184,22 @@ def test_launch_with_the_last_iterations_gpu_result_waits_every_iteration():
     assert waits_in(loop)
 
 
+# Reproducer (never remove): the scheduler looked for launches in a break and crashed (jfnk_bratu)
+def test_gpu_results_ahead_of_a_break_are_scheduled():
+    sdfg = dace.SDFG("gpu_result_break")
+    sdfg.add_array("G", [1], dace.float64, storage=GLOBAL)
+    sdfg.add_scalar("s", dace.float64, storage=PINNED)
+    loop = LoopRegion("loop", "k < 5", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    body.add_nedge(body.add_read("G"), body.add_write("s"), dace.Memlet("G[0]"))
+    loop.add_edge(body, loop.add_break("leave"), dace.InterstateEdge())
+
+    schedule(sdfg, AutoGPUStreamScheduler())
+
+    sdfg.validate()
+
+
 # Reproducer (never remove): a kernel was launched with a scalar that the copy of an earlier state was still writing
 @pytest.mark.parametrize("storage", [PINNED, dace.StorageType.CPU_Heap])
 def test_launch_with_the_gpu_result_of_an_earlier_state_waits(storage: dace.StorageType):
@@ -433,6 +449,7 @@ def test_pure_cpu_sdfg_does_not_allocate_zero_length_gpu_streams():
 
 
 if __name__ == "__main__":
+    test_gpu_results_ahead_of_a_break_are_scheduled()
     test_launch_with_the_last_iterations_gpu_result_waits_every_iteration()
     for storage in [PINNED, dace.StorageType.CPU_Heap]:
         test_launch_with_the_gpu_result_of_an_earlier_state_waits(storage)
