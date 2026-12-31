@@ -95,37 +95,36 @@ Things that cost time in the cloud workspace:
 - Tests and probes run in strict mode (`tests/conftest.py`). A program that "works" only with the whole-program
   fallback is not fixed; check with strict mode.
 
-## Remaining work: one item, then the work counts as done
+## Remaining work: none
 
-Item 2 is done (see below). Item 1 waits for a decision of the maintainer.
+Both items of ruling 30 are done.
 
-### 1. A run-time slice check must not prevent `LoopToMap` (SpMV)
+### 1. A run-time slice check must not prevent `LoopToMap` (SpMV): done
 
-The maintainer: "There is absolutely no reason for the transformation not to work. At worst there is a RAR hazard and
-the checks are simple to do."
-
-- Reproduction: `python reports/handoff/spmv_looptomap.py` prints that `LoopToMap` applies with
-  `frontend.runtime_slice_checks` off and does not with it on. `reports/handoff/spmv_inspect.py` shows why. The program
-  is `spmv` in `tests/python_frontend/indirections_test.py`: `cols = A_col[A_row[i]:A_row[i + 1]]` inside a `for` loop.
-- Cause: the bounds are read from an array in each iteration, so the check cannot be hoisted. It is emitted inside
-  the loop body as a conditional block with a tasklet that calls back into Python to raise `IndexError`. That tasklet
-  has side effects, and `LoopToMap.can_be_applied` (`dace/transformation/interstate/loop_to_map.py`, "The order of
-  side effects ... must not change") refuses the loop.
-- The check lives in `dace/frontend/python/nextgen/lowering/mechanisms/slice_bounds.py` (`hoist_checks` and what
-  emits the checks); `reports/wp20.md` describes it. 13 slices in the test suites have such a check inside a loop or
-  map; this is the pattern of all of them.
-- Constraint: `loop_to_map.py` is a core transformation and may not be edited without asking (DECISIONS.md, "Scope
-  and process"). A frontend-side design that needs no core change: the loop body only COMPUTES whether the bounds
-  are bad (pure code, no side effect) and accumulates that into a flag, with the first offending values if cheap,
-  through a reduction that a map can carry (write-conflict resolution with `max`/`or`); the error is raised once
-  after the loop. The slice in a bad iteration must then not read out of bounds before the error is raised
-  (for example use an empty or clamped range in that iteration). If you conclude that the right fix is in
-  `LoopToMap` itself (treating a raise-only node as order-independent), stop and put that to the maintainer with the
-  diff you would make.
-- Acceptance: `spmv_looptomap.py` reports the loop converted with checks on; the result of `test_spmv` is unchanged;
-  out-of-range `A_row` values still raise `IndexError` (add that test), in a loop and after conversion to a map;
-  `tests/transformations/interstate/loop_to_map_test.py` and WP20's tests (`wp20_slices_and_integers_test.py`) pass;
-  the count in `reports/wp20.md` ("13 slices keep a check inside a loop; `LoopToMap` prevented for two") is updated.
+- Was: `python reports/handoff/spmv_looptomap.py` printed that `LoopToMap` applies with
+  `frontend.runtime_slice_checks` off and does not with it on. It applies in both cases now. The program is `spmv` in
+  `tests/python_frontend/indirections_test.py`: `cols = A_col[A_row[i]:A_row[i + 1]]` inside a `for` loop.
+- Cause: the bounds are read from an array in each iteration, so the check could not be hoisted and stayed in the
+  loop: a branch with a tasklet that records the `IndexError` (no call into Python) and a `return`. `LoopToMap`
+  refuses a loop with a `return`, and, by a rule that this pull request added, a loop with side effects whose order
+  must not change. A third obstacle was only visible in a prototype: `LoopToMap.apply` does not pass callback
+  symbols into the nested SDFG that it creates.
+- Decision of the maintainer (ruling 31): the two rules of `LoopToMap` are right, and the check should not be in the
+  loop to begin with. A change to `LoopToMap` (diff proposed, not applied) and a second loop that checks all
+  iterations first were not taken.
+- Fix: `hoist_checks` in `dace/frontend/python/nextgen/lowering/mechanisms/slice_bounds.py` removes the checks that
+  remain in a loop or map after hoisting. A slice whose bounds cannot be checked before the loop is not checked and
+  accesses other memory if it is out of range, as on `main`. Checks outside of loops, and the hoisted ones, are
+  unchanged. Documented in `doc/frontend/differences.rst` and in the description of `frontend.runtime_slice_checks`.
+- Tests (`tests/python_frontend/nextgen/wp20_slices_and_integers_test.py`): `test_loop_to_map_with_bounds_from_data`
+  (SpMV becomes a map with checks on, same result), `test_no_checks_in_loops` (was `test_checks_that_stay_in_loops`:
+  the six loops that kept a check, and a `while` loop, have none), `test_hoisted_check_of_element` (the element that
+  the loop changes is not checked). The two changed tests asserted the behaviour that the ruling replaces.
+- Not covered: with `frontend.function_call_regions=False`, a function is parsed on its own, so that a check in a
+  function that is called in a loop stays and prevents `LoopToMap` (see the table of known defects).
+- Also fixed (ruling 31): an index array of an unsigned type (`x[cols]`, `cols` of `uint32`) was tested for negative
+  indices in the gather and scatter tasklets, and the performance warning recommended an unsigned type
+  (`index_expressions` in `advanced_indexing.py`; `numpy_indexing_test.py::test_unsigned_index_array_is_not_checked`).
 
 ### 2. Wrong result with `frontend.function_call_regions=False`: done (`59b962b7db`)
 
@@ -154,8 +153,6 @@ the checks are simple to do."
   Tried without the frontend fix: the tests above pass with it. The shared suites did not run with it. It does not
   repair `ControlFlowRaising`, which also loses returns in loops of SDFGs without structured control flow.
 
-When both are done: run the probe suite and every suite of "Verified state" once, compare with the reference lists,
-update the reference lists and this file, and report to the maintainer.
 
 ## Known defects that are NOT part of the remaining work
 
@@ -187,7 +184,7 @@ list; none blocks "done". They belong in the description of the pull request or 
 | `@dace.program(use_explicit_cf=False)` (a debug mode) with a `return` in a loop: the loop does not run | Silently wrong; the same cause in `ControlFlowRaising` | `handoff/known_defects_repro.py` (1), reproduced |
 | With `frontend.function_call_regions=False`, a function with a callback that is called in a `dace.map` fails in `_release_connectors` with `AttributeError: 'tuple' object has no attribute 'discard'` | Error | `handoff/known_defects_repro.py` (2), reproduced |
 | `np.linalg.solve(S, b)` with a vector `b` fails in `Getrs.validate` (`shape_rhs[1]`) on a machine with LAPACK, with both frontends. Without LAPACK it is a callback, which is why the cloud machine did not show it | Error; probes `linalg_solvers` and `linalg_solvers__0` | `handoff/known_defects_repro.py` (3), reproduced |
-| An index array of an unsigned type (`x[cols]`, `cols` of `uint32`) is tested for negative indices in the gather tasklet, and the performance warning recommends an unsigned type. The compiler removes the test | Needless code and warning | `handoff/known_defects_repro.py` (4), reproduced |
+| With `frontend.function_call_regions=False`, a run-time slice check in a function that is called in a loop or map stays in the nested SDFG of the function, as the function is parsed on its own; the loop does not become a map | Slower; non-default setting | `handoff/known_defects_repro.py` (4), reproduced |
 
 Differences between the frontends that stay by decision: the classic frontend copies for `tmp << A` outside a
 tasklet, truncates `A **= n`, and supports only some of the integer outlets.

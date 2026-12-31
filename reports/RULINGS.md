@@ -119,3 +119,8 @@ file this pull request itself adds. WP12, and only WP12, may edit that one file;
     captured object and is passed to an opaque function; `for i in dace.map[0:N/2]` as a `DaceUsageError`; the
     adapted `test_dealias_memlet_composition`; a hoisted slice check raising before the loop starts; the classic
     frontend left unchanged; memlet subsets inside tasklets keeping their symbolic meaning.
+31. After the handoff (2026-12-30), on 30a: the two rules of `LoopToMap` that refuse the SpMV loop (a `return` in the
+    loop, and side effects whose order must not change) "make sense actually. The solution is not to have that check
+    in there to begin with." `LoopToMap` is not changed. The fix of the test for negative indices on index arrays of
+    an unsigned type is wanted. "Let's avoid any further feature creep in this pr. We already achieve parity". The
+    fix of 30b in the converter was accepted ("ok").

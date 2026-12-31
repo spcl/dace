@@ -1,5 +1,6 @@
 """Minimal reproductions of defects that were found while finishing the two remaining items and were not fixed.
 Run with PYTHONPATH=<repo> and DACE_frontend_strict_fallback=1. Each part prints what happens and what Python does."""
+
 import traceback
 import warnings
 
@@ -15,7 +16,10 @@ def report(label: str, run) -> None:
         print(label, run())
     except Exception as error:  # Shows any failure of the program
         location = traceback.extract_tb(error.__traceback__)[-1]
-        print(label, f"{type(error).__name__}: {str(error)[:120]} ({location.filename.rsplit('/', 1)[-1]}:{location.lineno})")
+        print(
+            label,
+            f"{type(error).__name__}: {str(error)[:120]} ({location.filename.rsplit('/', 1)[-1]}:{location.lineno})",
+        )
 
 
 # 1. A return in a loop with use_explicit_cf=False (a debug mode): the loop does not run. Python: [3.0, 3.0, 3.0, 3.0]
@@ -75,16 +79,28 @@ def run_solve() -> bool:
 report("3. np.linalg.solve(S, b) with a vector b:", run_solve)
 
 
-# 4. An index array of an unsigned type is still tested for negative indices, and the warning recommends an unsigned type
-def gather(x: dace.float64[8], indices: dace.uint32[4]):
-    return x[indices]
+# 4. With function_call_regions=False, the slice check of a function that is called in a loop stays in the nested SDFG
+N = dace.symbol("N")
 
 
-def run_gather() -> list[str]:
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        dace.program(gather).to_sdfg()
-    return [str(each.message).splitlines()[0] for each in caught if "negative" in str(each.message)]
+@dace.program
+def checked_sum(A: dace.float64[N], n: dace.int64):
+    return A[:n].sum()
 
 
-report("4. warnings for x[indices] with uint32 indices (expected: none):", run_gather)
+def call_in_loop(A: dace.float64[N], B: dace.float64[4], ends: dace.int64[4]):
+    for i in range(4):
+        B[i] = checked_sum(A, ends[i])
+
+
+def run_call_in_loop() -> list[int]:
+    counts = []
+    for regions in (True, False):
+        with dace.config.set_temporary("frontend", "function_call_regions", value=regions):
+            sdfg = dace.program(call_in_loop).to_sdfg(simplify=False)
+        tasklets = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Tasklet)]
+        counts.append(sum(node.side_effects is True for node in tasklets))
+    return counts
+
+
+report("4. tasklets with side effects, function_call_regions True and False (expected: [0, 0]):", run_call_in_loop)

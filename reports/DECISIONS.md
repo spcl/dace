@@ -1,7 +1,7 @@
 # Decisions of the maintainer, by topic
 
 This file states the rules as they stand on 2026-12-30. It is the compact form of `reports/RULINGS.md`, which keeps
-all 30 rulings in the order they were given, including the ones that later rulings replaced. The numbers in brackets
+all 31 rulings in the order they were given, including the ones that later rulings replaced. The numbers in brackets
 are the rulings each rule comes from. Where this file and a report or the fix plan disagree, this file wins.
 
 ## Scope and process
@@ -85,7 +85,12 @@ are the rulings each rule comes from. Where this file and a report or the fix pl
   slice, behind `frontend.runtime_slice_checks` (default on). Checks that do not depend on the loop variable are
   hoisted out of the loop; linear ones become a check of the first and last iteration. No clamping with `min`/`max`.
   [23, 29; replaces 21]
-- A run-time slice check must not prevent `LoopToMap`. SpMV must stay parallelizable. [30a, OPEN]
+- A run-time slice check must not prevent `LoopToMap`. SpMV must stay parallelizable. No loop or map contains a
+  check: a slice whose check cannot be hoisted (bounds read from an array in each iteration, changed by the loop or
+  not linear in its variable, a slice in a branch or in a loop that can end early) is not checked and accesses other
+  memory if it is out of range, as on `main`. `LoopToMap` rightly refuses loops with a `return` or with side effects
+  and is not changed. [30a, 31]
+- An index array of an unsigned type is not tested for negative indices. [31]
 - `A[idx] op= v` with repeated indices follows NumPy (each index once). The accumulating form is `np.add.at(A, idx, v)`
   and eight other `ufunc.at` forms, lowered to the parallel scatter. [20]
 - Slices of `A.flat` are copies, as in NumPy. [25]
@@ -118,9 +123,18 @@ are the rulings each rule comes from. Where this file and a report or the fix pl
 
 ## Open
 
-- [30a] SpMV and `LoopToMap`, see above and `reports/HANDOFF.md`.
+Nothing.
 
 ## Closed after the handoff
+
+- [30a, 31] SpMV and `LoopToMap`. The maintainer on 2026-12-30, about the two rules of `LoopToMap` that refuse the
+  loop (a `return` in the loop, and side effects whose order must not change): "the first two reasons make sense
+  actually. The solution is not to have that check in there to begin with." And: "Let's avoid any further feature
+  creep in this pr. We already achieve parity". Therefore the checks that hoisting leaves in a loop or map are
+  removed (`hoist_checks` in `slice_bounds.py`), instead of a change to `LoopToMap` or a second loop that checks all
+  iterations first. This holds for every loop, also `while` loops and loops that can end early, so that the rule has
+  no cases. Not covered: with `frontend.function_call_regions=False` a function is parsed on its own, and a check in
+  it stays if the function is called in a loop.
 
 - [30b] With `frontend.function_call_regions=False`, a function with a callback and a `return` inside a loop gave wrong
   results. Fixed in the tree-to-SDFG converter (`59b962b7db`): a called SDFG stays nested if inlining it would lose a
