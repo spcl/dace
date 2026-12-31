@@ -241,8 +241,11 @@ def set_default_schedule_and_storage_types(
                 and desc.storage == dtypes.StorageType.Default
                 and aname not in accessed
             ):
-                # Indeterminate storage type, set to register
-                desc.storage = dtypes.StorageType.Register
+                # Indeterminate storage type, set to register. A register cannot outlive the call: a
+                # structure reached only through its members has no access node of its own
+                desc.storage = (
+                    dtypes.StorageType.CPU_Heap if desc.lifetime.outlives_call else dtypes.StorageType.Register
+                )
         return
 
     # Setup arguments
