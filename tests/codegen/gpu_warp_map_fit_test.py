@@ -25,7 +25,7 @@ def warp_code(name: str, warps: str) -> str:
         )
     ]
     tasklet = state.add_tasklet("write", {}, {"o"}, "o = w")
-    entries, exits = [entry for entry, _ in scopes], [leave for _, leave in reversed(scopes)]
+    entries, exits = [scope[0] for scope in scopes], [scope[1] for scope in reversed(scopes)]
     for outer, inner in zip(entries, [*entries[1:], tasklet]):
         state.add_nedge(outer, inner, dace.Memlet())
     state.add_memlet_path(tasklet, *exits, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[w]"))
