@@ -101,7 +101,7 @@ def test_gpu_nsdfg_extra_args_match_deduplicated_signature():
         assert len(_split_args(call)) == len(_split_args(params)), (params, call)
 
 
-def _pushing_kernel(schedule: dace.ScheduleType) -> dace.SDFG:
+def pushing_kernel(schedule: dace.ScheduleType) -> dace.SDFG:
     """A kernel whose body pushes to a queue of its own in a nested SDFG and pops into ``A`` afterwards."""
     sdfg, body, inner = dace.SDFG(f"push_in_nsdfg_{schedule.name}"), dace.SDFG("body"), dace.SDFG("inner")
     for owner in (sdfg, body):
@@ -134,7 +134,7 @@ SCHEDULES = (dace.ScheduleType.GPU_Device, dace.ScheduleType.GPU_Persistent)
 @pytest.mark.parametrize("schedule", SCHEDULES)
 def test_a_nested_sdfg_of_a_kernel_takes_a_queue_as_a_queue(schedule):
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
-        code = "".join(obj.clean_code for obj in _pushing_kernel(schedule).generate_code() if obj.language == "cu")
+        code = "".join(obj.clean_code for obj in pushing_kernel(schedule).generate_code() if obj.language == "cu")
     assert re.search(r"void inner\w*\(dace::GPUQueue<int>& q\)", code), code
 
 
@@ -146,7 +146,7 @@ def test_a_push_in_a_nested_sdfg_of_a_kernel_arrives(schedule):
 
     A = cp.zeros(32, cp.int32)
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
-        _pushing_kernel(schedule)(A=A)
+        pushing_kernel(schedule)(A=A)
     assert A.get()[0] == 1
 
 
