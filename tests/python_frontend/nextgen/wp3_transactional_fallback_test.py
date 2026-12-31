@@ -103,7 +103,8 @@ def _content(state):
     result = {}
     for owner in (state, state.context, state.emitter, state.context.aliases, state.context.live_names):
         for name, value in vars(owner).items():
-            if isinstance(value, (dict, set, list)) and name not in ("globals", "loop_types", "_scope_stack"):
+            # ``_signs`` holds results of an analysis for one revision of the context, and is no part of the program
+            if isinstance(value, (dict, set, list)) and name not in ("globals", "loop_types", "_scope_stack", "_signs"):
                 result[type(owner).__name__, name] = copy.copy(value)
     result["callback_mapping"] = dict(state.emitter.root.callback_mapping)
     result["sequences"] = [state.context.sequences]
