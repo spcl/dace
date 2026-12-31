@@ -63,7 +63,7 @@ LIBRARY_NODES = {
     "Scan": 4,
     "Reduce": 4,
     "ScatterConflictCheck": 3,
-    "FillLibraryNode": 12,
+    "FillLibraryNode": 11,
     "CopyLibraryNode": 9,
     "AllNode": 1,
 }
