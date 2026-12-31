@@ -10,7 +10,7 @@ import pytest
 
 import dace
 from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
-from dace.sdfg.state import ConditionalBlock, StateSubgraphView
+from dace.sdfg.state import ConditionalBlock, LoopRegion, StateSubgraphView
 from dace.transformation import helpers
 from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering, same_iteration
 
@@ -823,6 +823,95 @@ def test_a_dynamic_map_in_a_persistent_kernel_generates_code():
         assert "DynamicMap" in "".join(unit.code for unit in sdfg.generate_code())
 
 
+def build_body_that_binds_the_absorbed_param(binder: Literal["map", "loop", "assignment"]) -> dace.SDFG:
+    """A kernel over ``i`` whose NestedSDFG binds ``j`` in ``binder`` and then sums ``A[i, :]`` into ``S[i]`` in a
+    device map over ``j``; before that it writes ``B[i, :] = A[i, :] + 2``, or ``B[i, 3]`` for ``assignment``."""
+    sdfg, body = dace.SDFG(f"binds_the_absorbed_param_{binder}"), dace.SDFG("body")
+    shapes = {"A": [8, 16], "B": [8, 16], "S": [8]}
+    for owner in (sdfg, body):
+        for name, shape in shapes.items():
+            owner.add_array(name, shape, dace.float64, storage=GPU_GLOBAL)
+    body.add_symbol("i", dace.int32)
+
+    def add_two(state: dace.SDFGState, *scope: dace.nodes.Node) -> None:
+        tasklet = state.add_tasklet("add_two", {"a"}, {"b"}, "b = a + 2")
+        state.add_memlet_path(state.add_read("A"), *scope[:1], tasklet, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
+        state.add_memlet_path(tasklet, *scope[1:], state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i, j]"))
+
+    if binder == "map":
+        first = body.add_state("first", is_start_block=True)
+        add_two(first, *first.add_map("over_j", dict(j="0:16"), schedule=dace.dtypes.ScheduleType.Sequential))
+    elif binder == "loop":
+        first = LoopRegion("over_j", "j < 16", "j", "j = 0", "j = j + 1")
+        body.add_node(first, is_start_block=True)
+        add_two(first.add_state(is_start_block=True))
+    else:
+        start = body.add_state("start", is_start_block=True)
+        first = body.add_state("first")
+        body.add_edge(start, first, dace.InterstateEdge(assignments={"j": "3"}))
+        add_two(first)
+
+    total = body.add_state_after(first, "total")
+    entry, exit_node = total.add_map("sum_j", dict(j="0:16"), schedule=GPU_DEVICE)
+    to_sum = total.add_tasklet("copy", {"a"}, {"s"}, "s = a")
+    total.add_memlet_path(total.add_read("A"), entry, to_sum, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
+    total.add_memlet_path(
+        to_sum, exit_node, total.add_write("S"), src_conn="s", memlet=dace.Memlet("S[i]", wcr="lambda x, y: x + y")
+    )
+
+    state = sdfg.add_state("s")
+    outer_me, outer_mx = state.add_map("kernel", dict(i="0:8"), schedule=GPU_DEVICE)
+    call = state.add_nested_sdfg(body, dict.fromkeys(shapes), dict.fromkeys(shapes), {"i": "i"})
+    for name in shapes:
+        whole = dace.Memlet.from_array(name, sdfg.arrays[name])
+        state.add_memlet_path(state.add_read(name), outer_me, call, dst_conn=name, memlet=whole)
+        state.add_memlet_path(
+            call, outer_mx, state.add_write(name), src_conn=name, memlet=dace.Memlet.from_array(name, sdfg.arrays[name])
+        )
+    return sdfg
+
+
+def expected_of_the_binding_body(binder: str, A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    B = np.zeros_like(A)
+    columns = [3] if binder == "assignment" else list(range(A.shape[1]))
+    B[:, columns] = A[:, columns] + 2
+    return B, A.sum(axis=1)
+
+
+# Reproducer (never remove): an absorbed param became a symbol of a NestedSDFG that binds the same name
+@pytest.mark.parametrize("binder", ["map", "loop", "assignment"])
+def test_an_absorbed_param_avoids_a_name_that_the_body_binds(binder):
+    sdfg = build_body_that_binds_the_absorbed_param(binder)
+
+    assert lower(sdfg) == 1
+    sdfg.validate()
+    assert "j" not in kernel_entry(sdfg).map.params, kernel_entry(sdfg).map.params
+
+    A = np.arange(128.0).reshape(8, 16)
+    B, S = np.zeros((8, 16)), np.zeros(8)
+    run_on_cpu(sdfg, A=A, B=B, S=S)
+    expected_B, expected_S = expected_of_the_binding_body(binder, A)
+    assert np.array_equal(B, expected_B)
+    assert np.array_equal(S, expected_S)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("binder", ["map", "loop", "assignment"])
+def test_a_kernel_whose_body_binds_the_absorbed_param_computes(binder):
+    import cupy  # Only present on GPU runners.
+
+    sdfg = build_body_that_binds_the_absorbed_param(binder)
+    assert lower(sdfg) == 1
+    A = cupy.arange(128.0).reshape(8, 16)
+    B, S = cupy.zeros((8, 16)), cupy.zeros(8)
+
+    sdfg(A=A, B=B, S=S)
+
+    expected_B, expected_S = expected_of_the_binding_body(binder, cupy.asnumpy(A))
+    assert np.array_equal(cupy.asnumpy(B), expected_B)
+    assert np.array_equal(cupy.asnumpy(S), expected_S)
+
+
 if __name__ == "__main__":
     test_a_dynamic_map_in_a_persistent_kernel_generates_code()
     test_pass_flattens_nested_gpu_kernels_validates_clean()
@@ -869,3 +958,6 @@ if __name__ == "__main__":
     for scalar in (False, True):
         test_a_persistent_kernel_promises_no_exclusive_access_to_what_it_writes(scalar)
     test_a_thread_block_map_with_a_dynamic_range_runs_in_each_thread_of_a_thread_strided_loop()
+    for binder in ["map", "loop", "assignment"]:
+        test_an_absorbed_param_avoids_a_name_that_the_body_binds(binder)
+        test_a_kernel_whose_body_binds_the_absorbed_param_computes(binder)

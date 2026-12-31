@@ -12,6 +12,8 @@ different number of arguments and fail to compile.
 
 import re
 
+import pytest
+
 import dace
 
 N = dace.symbol("N", positive=True)
@@ -99,5 +101,57 @@ def test_gpu_nsdfg_extra_args_match_deduplicated_signature():
         assert len(_split_args(call)) == len(_split_args(params)), (params, call)
 
 
+def pushing_kernel(schedule: dace.ScheduleType) -> dace.SDFG:
+    """A kernel whose body pushes to a queue of its own in a nested SDFG and pops into ``A`` afterwards."""
+    sdfg, body, inner = dace.SDFG(f"push_in_nsdfg_{schedule.name}"), dace.SDFG("body"), dace.SDFG("inner")
+    for owner in (sdfg, body):
+        owner.add_array("A", [32], dace.int32, storage=dace.StorageType.GPU_Global)
+    body.add_stream("queue", dace.int32, buffer_size=2**16, storage=dace.StorageType.GPU_Global, transient=True)
+    inner.add_stream("q", dace.int32, buffer_size=2**16, storage=dace.StorageType.GPU_Global)
+    push = inner.add_state()
+    one = push.add_tasklet("one", {}, {"o"}, "o = 1")
+    push.add_edge(one, "o", push.add_write("q"), None, dace.Memlet("q[0]", dynamic=True))
+    first = body.add_state()
+    call = first.add_nested_sdfg(inner, {}, {"q"})
+    first.add_edge(call, "q", first.add_write("queue"), None, dace.Memlet("queue[0]", dynamic=True))
+    pop = body.add_state_after(first)
+    popped = dace.Memlet("queue[0]", other_subset="0:32", dynamic=True)
+    pop.add_nedge(pop.add_read("queue"), pop.add_write("A"), popped)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"block": "0:4"}, schedule=schedule)
+    call = state.add_nested_sdfg(body, {"A"}, {"A"})
+    state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="A", memlet=dace.Memlet("A[0:32]"))
+    state.add_memlet_path(call, exit_node, state.add_write("A"), src_conn="A", memlet=dace.Memlet("A[0:32]"))
+    return sdfg
+
+
+SCHEDULES = (dace.ScheduleType.GPU_Device, dace.ScheduleType.GPU_Persistent)
+
+
+# Reproducer (never remove): a queue passed to a nested SDFG of a kernel was declared ``int*`` there, which does not
+# compile (spcl/dace#2259, 262b606f85)
+@pytest.mark.old_gpu_codegen_only
+@pytest.mark.parametrize("schedule", SCHEDULES)
+def test_a_nested_sdfg_of_a_kernel_takes_a_queue_as_a_queue(schedule):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+        code = "".join(obj.clean_code for obj in pushing_kernel(schedule).generate_code() if obj.language == "cu")
+    assert re.search(r"void inner\w*\(dace::GPUQueue<int>& q\)", code), code
+
+
+@pytest.mark.gpu
+@pytest.mark.old_gpu_codegen_only
+@pytest.mark.parametrize("schedule", SCHEDULES)
+def test_a_push_in_a_nested_sdfg_of_a_kernel_arrives(schedule):
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A = cp.zeros(32, cp.int32)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+        pushing_kernel(schedule)(A=A)
+    assert A.get()[0] == 1
+
+
 if __name__ == "__main__":
     test_gpu_nsdfg_extra_args_match_deduplicated_signature()
+    for kind in SCHEDULES:
+        test_a_nested_sdfg_of_a_kernel_takes_a_queue_as_a_queue(kind)
+        test_a_push_in_a_nested_sdfg_of_a_kernel_arrives(kind)

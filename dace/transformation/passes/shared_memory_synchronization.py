@@ -68,6 +68,9 @@ class DefaultSharedMemorySync(ppl.Pass):
     between the two or each thread only reads elements it writes itself: a fast thread would overwrite what a slow one
     still reads.
 
+    Code and copies outside of thread-block maps that read shared memory, which such a write may overwrite, get the
+    barrier before the write instead: they may run in some threads only, the write runs in all.
+
     Memory engine (TMA) writes get no barrier: a load completes on an mbarrier, whose wait makes the data visible to
     every waiting thread (and placing it is up to the copy or ``InsertAsyncWaits``), and the tasklets initializing
     or invalidating mbarriers synchronize themselves. They are recognized by their ``_tma_bar`` input and
@@ -104,6 +107,8 @@ class DefaultSharedMemorySync(ppl.Pass):
                 and node not in synchronized
             ):
                 self.insert_synchronization_after_nodes(overwritten_readers(state, node))
+                while writer := unseparated_write(state, node):
+                    insert_synchronization_before_write(writer)
 
     def is_collaborative_smem_write(self, node: AccessNode, state: SDFGState) -> bool:
         """Whether ``node`` is shared memory written in a kernel but outside any thread-block map."""
@@ -373,7 +378,8 @@ def nested_in_threadblock_map(state: SDFGState, map_entry: MapEntry) -> bool:
 
 
 class BlockStep(NamedTuple):
-    """A thread-block map, a collaborative write or a block barrier (no reads and writes) of a kernel."""
+    """A thread-block map, a collaborative write, code that reads shared memory outside of maps, or a block barrier
+    (no reads and writes) of a kernel."""
 
     entry: MapEntry | None
     state: SDFGState
@@ -382,6 +388,8 @@ class BlockStep(NamedTuple):
     writes: list[tuple[str, subsets.Subset | None]]
     #: the sequential maps, loops and branches around it
     around: frozenset
+    #: the nodes that make the accesses
+    nodes: tuple = ()
 
 
 def block_steps(
@@ -412,7 +420,7 @@ def block_steps(
                 ]
                 for accesses in (reads, writes)
             )
-            yield BlockStep(node, state, reads, writes, around)
+            yield BlockStep(node, state, reads, writes, around, (node,))
         elif isinstance(node, MapEntry):
             yield from block_steps(state, node, names, around | {node})
         elif isinstance(node, NestedSDFG) and not node.sdfg.name.startswith(TILE_THREADS_MAP):
@@ -428,15 +436,35 @@ def block_steps(
             yield from region_steps(node.sdfg, inner, around)
         elif is_barrier(node):
             yield BlockStep(None, state, [], [], around)
-        elif isinstance(node, AccessNode) and node.data in names:
+        elif isinstance(node, (Tasklet, LibraryNode)):
+            if reads := shared_reads(state, node, names):
+                yield BlockStep(None, state, reads, [], around, (node,))
+        elif isinstance(node, AccessNode):
             # What maps and nested SDFGs write is part of their own steps
-            if any(
-                not e.data.is_empty()
+            written = [
+                e
+                for e in state.in_edges(node)
+                if not e.data.is_empty()
                 and not isinstance(e.src, (MapExit, NestedSDFG))
                 and not is_memory_engine_write(e, state)
-                for e in state.in_edges(node)
-            ):
-                yield BlockStep(None, state, [], [(names[node.data], None)], around)
+            ]
+            reads = shared_reads(state, node, names)
+            writes = [(names[node.data], None)] if written and node.data in names else []
+            if reads or writes:
+                writers = tuple(e.src for e in written if isinstance(e.src, (Tasklet, LibraryNode))) or (node,)
+                yield BlockStep(None, state, reads, writes, around, writers if writes else (node,))
+
+
+def shared_reads(state: SDFGState, node: Node, names: dict[str, str]) -> list[tuple[str, None]]:
+    """The shared memory that code or a copy at ``node`` reads, run by each thread or by all of them together."""
+    reads = []
+    for edge in state.in_edges(node):
+        source = state.memlet_path(edge)[0].src
+        if edge.data.is_empty() or not isinstance(source, AccessNode) or source is node:
+            continue
+        if source.data in names and source.desc(state).storage == dtypes.StorageType.GPU_Shared:
+            reads.append((names[source.data], None))
+    return reads
 
 
 def region_steps(region: ControlFlowRegion, names: dict[str, str], around: frozenset) -> Iterator[BlockStep]:
@@ -455,7 +483,13 @@ def region_steps(region: ControlFlowRegion, names: dict[str, str], around: froze
 def own_elements(reader: BlockStep, read: subsets.Subset, writer: BlockStep, write: subsets.Subset) -> bool:
     """Whether both access the same single element per thread: maps over one range in one SDFG, equal indices once the
     parameters are renamed, and an index ``parameter + number`` for every parameter."""
-    if writer.entry is None or read is None or write is None or reader.state.sdfg is not writer.state.sdfg:
+    if (
+        reader.entry is None
+        or writer.entry is None
+        or read is None
+        or write is None
+        or reader.state.sdfg is not writer.state.sdfg
+    ):
         return False
     if reader.entry.map.range != writer.entry.map.range or read.num_elements() != 1 or write.num_elements() != 1:
         return False
@@ -480,7 +514,7 @@ def separated(steps: list[BlockStep], reader: int, writer: int) -> bool:
     its own may not run."""
     shared = steps[reader].around & steps[writer].around
     for index, step in enumerate(steps):
-        if step.entry is not None or step.writes or not shared <= step.around:
+        if step.entry is not None or step.reads or step.writes or not shared <= step.around:
             continue
         with_reader, with_writer = step.around <= steps[reader].around, step.around <= steps[writer].around
         if reader < index < writer and (with_reader or with_writer):
@@ -490,28 +524,68 @@ def separated(steps: list[BlockStep], reader: int, writer: int) -> bool:
     return False
 
 
-def overwritten_readers(state: SDFGState, kernel: MapEntry) -> dict[MapExit, SDFGState]:
-    """The thread-block maps of ``kernel`` that need a barrier because another thread may overwrite what they read."""
+def kernel_steps(state: SDFGState, kernel: MapEntry) -> list[BlockStep]:
     names = {
         name: name
         for name, desc in state.sdfg.arrays.items()
         if not desc.transient or desc.storage in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.GPU_Global)
     }
-    steps = list(block_steps(state, kernel, names, frozenset()))
+    return list(block_steps(state, kernel, names, frozenset()))
+
+
+def overwritten(steps: list[BlockStep], position: int, index: int) -> bool:
+    """Whether ``steps[index]`` may overwrite what ``steps[position]`` reads, with no barrier between."""
+    reader, writer = steps[position], steps[index]
+    repeats = any(isinstance(scope, (LoopRegion, MapEntry)) for scope in reader.around & writer.around)
+    return (
+        (index > position or repeats)
+        and any(
+            data == other and not own_elements(reader, read, writer, write)
+            for data, read in reader.reads
+            for other, write in writer.writes
+        )
+        and not separated(steps, position, index)
+    )
+
+
+def overwritten_readers(state: SDFGState, kernel: MapEntry) -> dict[MapExit, SDFGState]:
+    """The thread-block maps of ``kernel`` that need a barrier because another thread may overwrite what they read."""
+    steps = kernel_steps(state, kernel)
     needed: dict[MapExit, SDFGState] = {}
     for position, reader in enumerate(steps):
         for index, writer in enumerate(steps):
-            repeats = any(isinstance(scope, (LoopRegion, MapEntry)) for scope in reader.around & writer.around)
-            if (
-                reader.entry is not None
-                and writer.entry is not reader.entry
-                and (index > position or repeats)
-                and any(
-                    data == other and not own_elements(reader, read, writer, write)
-                    for data, read in reader.reads
-                    for other, write in writer.writes
-                )
-                and not separated(steps, position, index)
-            ):
+            if reader.entry is not None and writer.entry is not reader.entry and overwritten(steps, position, index):
                 needed[reader.state.exit_node(reader.entry)] = reader.state
     return needed
+
+
+def unseparated_write(state: SDFGState, kernel: MapEntry) -> BlockStep | None:
+    """A write of ``kernel`` that may overwrite what code or a copy outside of thread-block maps reads, and that no
+    barrier precedes yet."""
+    steps = kernel_steps(state, kernel)
+    for position, reader in enumerate(steps):
+        if reader.entry is not None:
+            continue
+        for index, writer in enumerate(steps):
+            # A tasklet that writes what it reads itself cannot be separated from itself
+            if set(reader.nodes) & set(writer.nodes) or not overwritten(steps, position, index):
+                continue
+            if not all(any(map(is_barrier, writer.state.predecessors(node))) for node in writer.nodes):
+                return writer
+    return None
+
+
+def insert_synchronization_before_write(writer: BlockStep):
+    """Insert a block :class:`Sync` before ``writer``: all threads of the block reach a write of shared memory, while the
+    code that read it may be guarded to some of them."""
+    state = writer.state
+    sync = Sync("sync_threads", scope=SyncScope.BLOCK)
+    scope = state.entry_node(writer.nodes[0])
+    state.add_node(sync)
+    for node in writer.nodes:
+        for pred in state.predecessors(node):
+            if pred is not sync:
+                state.add_edge(pred, None, sync, None, dace.Memlet())
+        state.add_edge(sync, None, node, None, dace.Memlet())
+    if scope is not None and not state.in_edges(sync):
+        state.add_edge(scope, None, sync, None, dace.Memlet())

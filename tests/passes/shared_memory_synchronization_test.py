@@ -445,6 +445,165 @@ def test_mbarrier_initialization_is_not_synchronized():
     assert _sync_tasklets(sdfg) == 0
 
 
+def cleared_in_a_loop(reader: str) -> dace.SDFG:
+    """A kernel whose loop sums ``A`` into the zeroed shared array ``S``, then copies ``S`` to ``B``: its threads together
+    (``copy``), or each the last element alone (``tasklet``)."""
+    sdfg, body = dace.SDFG(f"cleared_in_a_loop_{reader}"), dace.SDFG("body")
+    for owner in (sdfg, body):
+        for name in "AB":
+            owner.add_array(name, [32], dace.int32, storage=dace.StorageType.GPU_Global)
+    body.add_transient("S", [32], dace.int32, storage=dace.StorageType.GPU_Shared)
+    loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+    body.add_node(loop, is_start_block=True)
+    state = loop.add_state(is_start_block=True)
+    total = state.add_access("S")
+    total.setzero = True
+    state.add_mapped_tasklet(
+        "sum",
+        {"t": "0:32"},
+        {"a": dace.Memlet("A[t]")},
+        "s = a",
+        {"s": dace.Memlet("S[t]", wcr="lambda x, y: x + y")},
+        schedule=dace.ScheduleType.GPU_ThreadBlock,
+        external_edges=True,
+        output_nodes={"S": total},
+    )
+    if reader == "copy":
+        state.add_nedge(total, state.add_write("B"), dace.Memlet("S[0:32]", other_subset="0:32"))
+    else:
+        last = state.add_tasklet("last", {"s"}, {"b"}, "b = s")
+        state.add_edge(total, None, last, "s", dace.Memlet("S[31]"))
+        state.add_edge(last, "b", state.add_write("B"), None, dace.Memlet("B[31]"))
+    outer = sdfg.add_state()
+    entry, exit_node = outer.add_map("kernel", {"block": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
+    call = outer.add_nested_sdfg(body, {"A"}, {"B"})
+    outer.add_memlet_path(outer.add_read("A"), entry, call, dst_conn="A", memlet=dace.Memlet("A[0:32]"))
+    outer.add_memlet_path(call, exit_node, outer.add_write("B"), src_conn="B", memlet=dace.Memlet("B[0:32]"))
+    return sdfg
+
+
+# Reproducer (never remove): the next iteration cleared shared memory that other threads still read (spcl/dace#2259,
+# 3d8f519134)
+@pytest.mark.parametrize("reader", ("copy", "tasklet"))
+def test_shared_memory_is_cleared_after_every_thread_has_read_it(reader):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        code = "".join(obj.clean_code for obj in cleared_in_a_loop(reader).generate_code() if obj.language == "cu")
+    assert "__syncthreads();" in code[code.index("for (int k") : code.index("::Reset(")]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("reader", ("copy", "tasklet"))
+def test_a_loop_over_cleared_shared_memory_computes(reader):
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A, B = cp.arange(32, dtype=cp.int32), cp.zeros(32, cp.int32)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        cleared_in_a_loop(reader)(A=A, B=B)
+    assert (B.get() == A.get()).all() if reader == "copy" else B.get()[31] == 31
+
+
+def rewritten_in_a_loop(reader: str, own: bool = False) -> dace.SDFG:
+    """A kernel whose loop fills the shared array ``S`` with ``A + k``, then adds it into ``B``: each thread the last
+    element (``tasklet``), in a branch that only one thread takes (``guarded``), or a copy of the whole block (``copy``,
+    which overwrites ``B``). With ``own``, lanes read their own element of ``S`` and nothing else does."""
+    sdfg, body = dace.SDFG(f"rewritten_in_a_loop_{reader}_{own}"), dace.SDFG("body")
+    for owner in (sdfg, body):
+        for name in "AB":
+            owner.add_array(name, [32], dace.int32, storage=dace.StorageType.GPU_Global)
+    body.add_transient("S", [32], dace.int32, storage=dace.StorageType.GPU_Shared)
+    loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+    body.add_node(loop, is_start_block=True)
+    fill = loop.add_state(is_start_block=True)
+    filled = fill.add_access("S")
+    fill.add_mapped_tasklet(
+        "fill",
+        {"t": "0:32"},
+        {"a": dace.Memlet("A[t]")},
+        "s = a + k",
+        {"s": dace.Memlet("S[t]")},
+        schedule=dace.ScheduleType.GPU_ThreadBlock,
+        external_edges=True,
+        output_nodes={"S": filled},
+    )
+    use = loop.add_state_after(fill)
+    if reader == "guarded":
+        branch = ConditionalBlock("one_thread")
+        loop.add_node(branch)
+        loop.add_edge(use, branch, dace.InterstateEdge())
+        arm = ControlFlowRegion("arm", sdfg=body)
+        branch.add_branch(CodeBlock("thread == 0"), arm)
+        use = arm.add_state(is_start_block=True)
+        body.add_symbol("thread", dace.int32)
+    if own:
+        use.add_mapped_tasklet(
+            "use",
+            {"t": "0:32"},
+            {"s": dace.Memlet("S[t]")},
+            "b = s",
+            {"b": dace.Memlet("B[t]")},
+            schedule=dace.ScheduleType.GPU_ThreadBlock,
+            external_edges=True,
+        )
+    elif reader == "copy":
+        use.add_nedge(use.add_read("S"), use.add_write("B"), dace.Memlet("S[0:32]", other_subset="0:32"))
+    else:
+        last = use.add_tasklet("last", {"s"}, {"b"}, "b = s")
+        use.add_edge(use.add_read("S"), None, last, "s", dace.Memlet("S[31]"))
+        use.add_edge(last, "b", use.add_write("B"), None, dace.Memlet("B[31]", wcr="lambda x, y: x + y"))
+    outer = sdfg.add_state()
+    entry, exit_node = outer.add_map("kernel", {"block": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
+    mapping = {"thread": "block"} if reader == "guarded" else {}
+    call = outer.add_nested_sdfg(body, {"A"}, {"B"}, mapping)
+    outer.add_memlet_path(outer.add_read("A"), entry, call, dst_conn="A", memlet=dace.Memlet("A[0:32]"))
+    outer.add_memlet_path(call, exit_node, outer.add_write("B"), src_conn="B", memlet=dace.Memlet("B[0:32]"))
+    return sdfg
+
+
+def barrier_neighbors(sdfg: dace.SDFG) -> list[tuple[str, str, str]]:
+    """Each barrier: the region around it and what it is between."""
+    found = []
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, Sync):
+            names = [
+                sorted(n.map.label if isinstance(n, dace.nodes.EntryNode) else n.label for n in side)
+                for side in (state.predecessors(node), state.successors(node))
+            ]
+            found.append((state.parent_graph.label, str(names[0]), str(names[1])))
+    return found
+
+
+# Reproducer (never remove): a loop overwrote shared memory that a copy or a tasklet outside of maps still read, with no
+# barrier (dace-extended 1.2.1)
+@pytest.mark.parametrize("reader", ("copy", "tasklet", "guarded"))
+def test_shared_memory_read_outside_of_maps_is_rewritten_after_a_barrier(reader):
+    sdfg = rewritten_in_a_loop(reader)
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    sdfg.validate()
+    # One barrier after the fill, and one before it: in the loop, never in the branch of one thread
+    found = barrier_neighbors(sdfg)
+    assert sorted((region, after) for region, _, after in found) == [("loop", "['S']"), ("loop", "['fill_map']")]
+
+
+def test_no_barrier_before_a_write_for_lanes_that_read_their_own_element():
+    sdfg = rewritten_in_a_loop("tasklet", own=True)
+    DefaultSharedMemorySync().apply_pass(sdfg, {})
+    assert [after for _, _, after in barrier_neighbors(sdfg)] == ["['S']"]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("reader", ("copy", "tasklet"))
+def test_a_loop_that_rewrites_shared_memory_computes(reader):
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A, B = cp.arange(32, dtype=cp.int32), cp.zeros(32, cp.int32)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        rewritten_in_a_loop(reader)(A=A, B=B)
+    if reader == "copy":
+        assert (B.get() == A.get() + 2).all()
+    else:
+        assert B.get()[31] % (31 * 3 + 3) == 0 and B.get()[31] > 0
+
+
 if __name__ == "__main__":
     test_writes_to_smem_inside_loopregion_detects_write()
     test_writes_to_smem_inside_loopregion_absent()
@@ -468,3 +627,11 @@ if __name__ == "__main__":
     test_plain_collaborative_write_is_synchronized()
     test_memory_engine_load_is_not_synchronized()
     test_mbarrier_initialization_is_not_synchronized()
+    for how in ("copy", "tasklet"):
+        test_shared_memory_is_cleared_after_every_thread_has_read_it(how)
+        test_a_loop_over_cleared_shared_memory_computes(how)
+    for how in ("copy", "tasklet", "guarded"):
+        test_shared_memory_read_outside_of_maps_is_rewritten_after_a_barrier(how)
+    test_no_barrier_before_a_write_for_lanes_that_read_their_own_element()
+    for how in ("copy", "tasklet"):
+        test_a_loop_that_rewrites_shared_memory_computes(how)
