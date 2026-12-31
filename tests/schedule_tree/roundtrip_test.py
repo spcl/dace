@@ -1317,7 +1317,7 @@ def test_conditional_single_edge_ends_only_the_enclosing_region():
     """
     sdfg = dace.SDFG("loop_conditional_edge")
     sdfg.add_symbol("N", dace.int32)
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
     sdfg.add_array("A", [N], dace.float64)
     sdfg.add_array("B", [N], dace.float64)
     sdfg.add_array("done", [1], dace.float64)

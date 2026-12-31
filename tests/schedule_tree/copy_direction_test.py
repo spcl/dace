@@ -14,8 +14,8 @@ import dace
 from dace.sdfg.analysis.schedule_tree import sdfg_to_tree, tree_to_sdfg
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
-N = dace.symbol("N")
-M = dace.symbol("M")
+N = dace.symbol("N", positive=True)
+M = dace.symbol("M", positive=True)
 
 
 def _assert_roundtrip_matches(sdfg: dace.SDFG, args: dict, tag: str) -> None:

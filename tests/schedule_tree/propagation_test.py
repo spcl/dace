@@ -140,7 +140,7 @@ def test_stree_propagation_dynset():
 
 def test_stree_ifscope_gathers_children():
     """A scope without a propagation range (an ``if``) still reports its children's memlets."""
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
     containers = {"A": _array(N), "C": _array(N)}
     ifs = tn.IfScope(condition=CodeBlock("N > 1"), children=[_tasklet({"a": "A[0]"}, {"c": "C[0]"})])
     _root(ifs, containers=containers, symbols={"N": dace.int64})
@@ -151,7 +151,7 @@ def test_stree_ifscope_gathers_children():
 
 def test_stree_root_through_if_nonempty():
     """The root propagates memlets of an ``if`` around a map (previously empty)."""
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
     containers = {"A": _array(N), "C": _array(N)}
     mapscope = tn.MapScope(
         node=dace.nodes.MapEntry(dace.nodes.Map("m", ["i"], subsets.Range([(0, N - 1, 1)]))),
@@ -166,7 +166,7 @@ def test_stree_root_through_if_nonempty():
 
 def test_stree_while_widens_loop_locals():
     """A ``while`` loop with no range widens memlets that use iteration-varying symbols."""
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
     containers = {"A": _array(N), "C": _array(N)}
     loop = dace.sdfg.state.LoopRegion("L", condition_expr="i < N")
     scope = tn.WhileScope(
@@ -185,7 +185,7 @@ def test_stree_while_widens_loop_locals():
 
 def test_stree_keep_locals_forwarding():
     """``keep_locals=True`` must be forwarded by overriding scopes and return the raw union."""
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
     containers = {"A": _array(N), "C": _array(N)}
     loop = dace.sdfg.state.LoopRegion("L", condition_expr="i < N")
     scope = tn.WhileScope(
@@ -201,7 +201,7 @@ def test_stree_keep_locals_forwarding():
 
 def test_stree_loop_body_locals_up_front():
     """A symbol assigned *after* its use in a loop body is still a local for the whole body."""
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
     containers = {"B": _array(N), "C": _array(N)}
     loop = dace.sdfg.state.LoopRegion("L", condition_expr="i < N")
     # Read B[k] before k is (re)assigned: k is loop-carried and must be treated as local throughout.
@@ -218,7 +218,7 @@ def test_stree_loop_body_locals_up_front():
 
 def test_stree_dyn_scope_copy_local():
     """A ``DynScopeCopyNode`` target is a local for the nodes that follow it in the scope."""
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
     containers = {"A": _array(N), "C": _array(N), "B": _array(N), "d": _array(1)}
     dscopy = tn.DynScopeCopyNode(target="d", memlet=Memlet("B[0]"))
     ifs = tn.IfScope(
@@ -234,7 +234,7 @@ def test_stree_dyn_scope_copy_local():
 
 def test_stree_map_scope_disallow_forwarding():
     """A ``MapScope`` overrides ``propagate`` but still forwards ``disallow_propagation``."""
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
     containers = {"A": _array(N), "C": _array(N)}
     mapscope = tn.MapScope(
         node=dace.nodes.MapEntry(dace.nodes.Map("m", ["i"], subsets.Range([(0, N - 1, 1)]))),
@@ -250,7 +250,7 @@ def test_stree_map_scope_disallow_forwarding():
 
 def test_stree_general_block_widens_assigned_symbols():
     """Gotos can jump backwards, so a symbol that is assigned later in a general block changes for the whole block."""
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
     containers = {"A": _array(N), "C": _array(N)}
     gblock = tn.GBlock(
         children=[
@@ -268,7 +268,7 @@ def test_stree_general_block_widens_assigned_symbols():
 
 def test_stree_consume_widens_pe_index():
     """The index of the processing element has no meaning outside of its consume scope."""
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
     containers = {"A": _array(N), "C": _array(N)}
     consume = tn.ConsumeScope(
         node=nodes.ConsumeEntry(nodes.Consume("consume", ("p", 4), None)),
@@ -283,7 +283,7 @@ def test_stree_consume_widens_pe_index():
 @pytest.mark.parametrize("conditional", [False, True])
 def test_stree_conditional_write_does_not_hide_read(conditional):
     """A read after a write in the same scope is not an input, unless the write may not happen."""
-    N = dace.symbol("N")
+    N = dace.symbol("N", positive=True)
     containers = {"A": _array(N), "B": _array(N)}
     write = _tasklet({}, {"a": "A[i]"})
     if conditional:
