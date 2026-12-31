@@ -142,9 +142,38 @@ def test_external_memory_gets_the_last_write_of_the_host():
     assert "T" in {node.data for node in last.data_nodes() if last.in_degree(node)}
 
 
+# Reproducer (never remove): KeyError, the split for the range of ``second`` moved ``first`` into another state (seed 64)
+def test_a_kernel_that_an_earlier_split_moved_is_still_found():
+    sdfg = dace.SDFG("range_from_a_kernel")
+    for name in "AB":
+        sdfg.add_array(name, [256], dace.float64)
+    sdfg.add_array("m", [2], dace.int64)
+    sdfg.add_transient("n", [2], dace.int64)
+    state = sdfg.add_state()
+    values, size = state.add_read("B"), state.add_access("n")  # ``second`` is found first
+    entry, exit_node = state.add_map("second", {"i": "0:end"})
+    entry.add_in_connector("end")
+    copy = state.add_tasklet("copy", {"b"}, {"o"}, "o = b")
+    state.add_edge(size, None, entry, "end", dace.Memlet("n[1]"))
+    state.add_memlet_path(values, entry, copy, dst_conn="b", memlet=dace.Memlet("B[i]"))
+    state.add_memlet_path(copy, exit_node, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+    state.add_mapped_tasklet(
+        "first",
+        {"i": "0:2"},
+        {"a": dace.Memlet("m[i]")},
+        "o = a",
+        {"o": dace.Memlet("n[i]")},
+        output_nodes={"n": size},
+        external_edges=True,
+    )
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert ("n", "n_host") in copies(sdfg)
+
+
 if __name__ == "__main__":
     test_a_stream_popped_into_an_array_keeps_what_the_kernel_wrote()
     test_a_private_scalar_that_host_code_names_too_stays_private()
     test_a_kernel_that_adds_to_a_scalar_argument_starts_from_its_value()
     test_a_table_in_memory_of_the_caller_is_no_constant()
     test_external_memory_gets_the_last_write_of_the_host()
+    test_a_kernel_that_an_earlier_split_moved_is_still_found()

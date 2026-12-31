@@ -162,6 +162,8 @@ def read_launch_ranges_on_host(host_code: HostCode, sdfg: SDFG) -> bool:
         if host_code.scopes[state][entry] is not None:
             continue
         owner = state.sdfg
+        # The split for an earlier kernel can have moved this one
+        state = next(block for block in owner.states() if entry in block.nodes())
         for connector in [edge.dst_conn for edge in sdutil.dynamic_map_inputs(state, entry)]:
             # The split below moves the map into a state of its own
             state = next(block for block in owner.states() if entry in block.nodes())
