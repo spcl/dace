@@ -391,6 +391,30 @@ def test_writes_through_views(function, conflicts):
     assert np.allclose(A, expected)
 
 
+@pytest.mark.parametrize("schedule", [dace.ScheduleType.Default, dace.ScheduleType.CPU_Persistent])
+def test_same_symbol_in_every_iteration(schedule):
+    """All iterations write the same value if it only depends on symbols that the map does not define."""
+    size = dace.symbol("size")
+
+    @dace.program
+    def program(A: dace.int64[2], B: dace.int64[2]):
+        for _ in dace.map[0:size] @ schedule:
+            A[0] = size + 1
+        for i in dace.map[0:size]:
+            B[0] = i + size
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sdfg = program.to_sdfg(simplify=False)
+    assert sum("write conflict" in str(warning.message) for warning in caught) == 1
+    schedules = [node.map.schedule for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)]
+    assert sorted(schedules, key=str) == sorted([schedule, dace.ScheduleType.Sequential], key=str)
+
+    A, B = np.zeros(2, np.int64), np.zeros(2, np.int64)
+    sdfg(A=A, B=B, size=5)
+    assert A[0] == 6 and B[0] == 9
+
+
 def test_conflict_resolution_through_view():
     """A write with a conflict resolution into a view, such as the argument of a called program, is no conflict."""
 

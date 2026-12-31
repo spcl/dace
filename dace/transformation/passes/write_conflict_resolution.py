@@ -439,7 +439,7 @@ def _operation_of(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> str | N
     if self_reads:
         composed = _compose_region(state, edge, self_reads)
         wcr = composed.combiner if composed is not None else None
-    elif wcr is None and _writes_constant(edge):
+    elif wcr is None and _writes_constant(state, edge):
         return f"= {ast.unparse(_single_output_expression(edge.src))}"
     if wcr is None:
         return None
@@ -1020,7 +1020,7 @@ def _classify_and_resolve(
         # feeding it can be seen. Descend and resolve it at its own level.
         return _resolve_inside(edge.src, edge.src_conn, location, aliased)
 
-    if not self_reads and _writes_constant(edge):
+    if not self_reads and _writes_constant(state, edge):
         return None  # Every iteration writes the same value
 
     if not self_reads:
@@ -1044,12 +1044,39 @@ def _classify_and_resolve(
     return location
 
 
-def _writes_constant(edge: MultiConnectorEdge[Memlet]) -> bool:
-    """Whether a tasklet writes a literal, so that all iterations write the same value."""
+def _writes_constant(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> bool:
+    """
+    Whether all iterations write the same value: a tasklet writes a literal, or an expression of symbols that have the
+    same value in every iteration (``a[0] = N``).
+    """
     if not isinstance(edge.src, nodes.Tasklet) or edge.src.in_connectors:
         return False
     expression = _single_output_expression(edge.src)
-    return expression is not None and not _names(expression)
+    return expression is not None and all(_is_invariant(state, edge.src, name) for name in _names(expression))
+
+
+def _is_invariant(state: SDFGState, node: nodes.Node, name: str) -> bool:
+    """
+    Whether a name in the code of a node is a symbol with the same value in all iterations of the scopes around the node,
+    including the scopes around the nested SDFG that contains it. Symbols do not change while a state runs.
+    """
+    sdfg = state.sdfg
+    if name not in sdfg.symbols or any(name in _scope_bounds(scope) for scope in _scopes_around(state, node)):
+        return False
+    nested = sdfg.parent_nsdfg_node
+    if nested is None:
+        return True
+    # Each iteration around a nested SDFG runs it again
+    loops = (region for region in sdfg.all_control_flow_regions() if isinstance(region, LoopRegion))
+    if name in {loop.loop_variable for loop in loops}:
+        return False
+    if any(name in transition.data.assignments for transition in sdfg.all_interstate_edges()):
+        return False
+    mapped = nested.symbol_mapping.get(name)
+    if mapped is None:
+        return False
+    names = (str(symbol) for symbol in symbolic.free_symbols_and_functions(mapped))
+    return all(_is_invariant(sdfg.parent, nested, each) for each in names)
 
 
 def _self_reads(
