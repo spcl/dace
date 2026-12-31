@@ -81,8 +81,9 @@ def _one_dimensional(size: dace.symbol) -> dace.SDFG:
     return _gpu(one_dimensional.to_sdfg(simplify=True))
 
 
-def _spmv(step: int = 1) -> dace.SDFG:
-    """A CSR sparse matrix-vector product with 64-bit row pointers, whose inner map is a dynamic thread-block map."""
+def _spmv(step: int = 1, block_size: int = 128, fine_grained: bool = True) -> dace.SDFG:
+    """A CSR sparse matrix-vector product with 64-bit row pointers, whose inner map is a dynamic thread-block map (of
+    the given scheduling) in a kernel of the given thread-block size."""
 
     @dace.program
     def spmv(
@@ -100,7 +101,9 @@ def _spmv(step: int = 1) -> dace.SDFG:
     sdfg.apply_gpu_transformations()
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.Sequential:
-            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock_Dynamic
+            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True, dynamic_fine_grained=fine_grained)
+        elif isinstance(node, nodes.MapEntry):
+            node.map.schedule = dace.ScheduleType.GPU_Device(block_size=(block_size, 1, 1))
     return sdfg
 
 
@@ -215,16 +218,20 @@ def test_persistent_map():
 
 @pytest.mark.parametrize("step", [1, 2])
 def test_dynamic_map(step: int):
-    code = _cuda_code(_spmv(step), dynamic_map_block_size="64,1,1")
-    # The scheduling state (two arrays of 32 * 32 indices per warp) fits in static shared memory
-    assert "__shared__ int64_t __dace_dynmap_state[4096];" in code
-    assert "int64_t __dace_dynmap_begin = 0, __dace_dynmap_end = 0;" in code
-    assert "dace::DynamicMap<true, 64, 32, int64_t>::schedule(" in code
-    if step != 1:
-        assert re.search(r"int64_t j = \w+ \+ 2 \* j_idx;", code)
+    code = _cuda_code(_spmv(step, block_size=64))
+    # The queue, its shared state (fine-grained: two lists of 32 * 32 indices per warp) and the batches of the
+    # dynamic map all take the 64-bit index type
+    assert "__shared__ __align__(16) int64_t __dace_dynmap_state[4096];" in code
+    assert "dace::DynamicMap<true, 64, 32, int64_t>::block_claim(" in code
+    if step == 1:
+        assert "for (int64_t j = __dace_dynmap_first_sym;" in code
+    else:
+        assert re.search(r"for \(int64_t j = \(\(2 \* __dace_dynmap_first_sym\) \+ \w+\);", code)
 
 
-def test_dynamic_map_default_types():
+@pytest.mark.parametrize("default_block_size", ["32,1,1", "8,4,1"])
+def test_dynamic_map_default_types(default_block_size: str):
+    """Without a block size in the kernel schedule, the configured default applies, as one dimension."""
 
     @dace.program
     def spmv32(
@@ -238,11 +245,10 @@ def test_dynamic_map_default_types():
     sdfg.apply_gpu_transformations()
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.Sequential:
-            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock_Dynamic
-    code = _cuda_code(sdfg)
-    assert "__shared__ int __dace_dynmap_state[8192];" in code
-    assert "unsigned int __dace_dynmap_begin = 0, __dace_dynmap_end = 0;" in code
-    assert "dace::DynamicMap<true, 128>::schedule(" in code
+            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True)
+    code = _cuda_code(sdfg, default_block_size=default_block_size)
+    assert "__shared__ __align__(16) int __dace_dynmap_state[2048];" in code
+    assert "dace::DynamicMap<true, 32, 32, int>::block_claim(" in code
 
 
 def test_chiplet_distribution():
@@ -315,11 +321,8 @@ def test_dynamic_map_with_64bit_row_pointers(fine_grained: bool, block_size: int
     x = rng.random(width, dtype=np.float32)
     b = np.zeros(height, dtype=np.float32)
 
-    with dace.config.temporary_config():
-        dace.config.Config.set("compiler", "cuda", "dynamic_map_fine_grained", value=fine_grained)
-        dace.config.Config.set("compiler", "cuda", "dynamic_map_block_size", value=f"{block_size},1,1")
-        sdfg = _spmv()
-        sdfg(A_row=A_row, A_col=A_col, A_val=A_val, x=x, b=b, H=height, W=width, nnz=A_row[-1])
+    sdfg = _spmv(block_size=block_size, fine_grained=fine_grained)
+    sdfg(A_row=A_row, A_col=A_col, A_val=A_val, x=x, b=b, H=height, W=width, nnz=A_row[-1])
 
     expected = np.array([A_val[A_row[r] : A_row[r + 1]] @ x[A_col[A_row[r] : A_row[r + 1]]] for r in range(height)])
     assert np.allclose(b, expected, rtol=1e-5)
@@ -335,7 +338,8 @@ if __name__ == "__main__":
     test_persistent_map()
     test_dynamic_map(1)
     test_dynamic_map(2)
-    test_dynamic_map_default_types()
+    test_dynamic_map_default_types("32,1,1")
+    test_dynamic_map_default_types("8,4,1")
     test_chiplet_distribution()
     test_configured_64bit_index_type_widens_registers()
     test_indices_beyond_32_bits()

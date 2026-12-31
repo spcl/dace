@@ -12,6 +12,9 @@ from dace.config import Config
 from dace.sdfg import SDFG, infer_types
 from dace.sdfg.state import SDFGState
 from dace.transformation.pass_pipeline import FixedPointPipeline
+from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
+from dace.transformation.passes.lower_consume import LowerConsumeScopes
+from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
@@ -146,21 +149,12 @@ def _get_codegen_targets(sdfg: SDFG, frame: framecode.DaCeCodeGenerator):
         # Instrumentation-related query
         if isinstance(node, SDFGState):
             disp.instrumentation[node.symbol_instrument] = provider_mapping[node.symbol_instrument]
-        # MapEntry and ConsumeEntry forward ``instrument`` to their Map/Consume object
+        # MapEntry forwards ``instrument`` to its Map
         if isinstance(
             node,
-            (
-                SDFGState,
-                dace.nodes.AccessNode,
-                dace.nodes.Tasklet,
-                dace.nodes.NestedSDFG,
-                dace.nodes.MapEntry,
-                dace.nodes.ConsumeEntry,
-            ),
+            (SDFGState, dace.nodes.AccessNode, dace.nodes.Tasklet, dace.nodes.NestedSDFG, dace.nodes.MapEntry),
         ):
             disp.instrumentation[node.instrument] = provider_mapping[node.instrument]
-        elif isinstance(node, dace.nodes.ConsumeExit):
-            disp.instrumentation[node.consume.instrument] = provider_mapping[node.consume.instrument]
         elif isinstance(node, dace.nodes.MapExit):
             disp.instrumentation[node.map.instrument] = provider_mapping[node.map.instrument]
 
@@ -183,7 +177,12 @@ def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
 
 
 def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
+    """Lower ``sdfg`` in place and generate its code. Lowering first runs ``CastNestedSDFGArguments``, so a
+    nested SDFG argument of another dtype gets a converting copy in the caller's SDFG."""
     from dace.codegen.target import TargetCodeGenerator  # Avoid import loop
+
+    # Convert mismatched nested SDFG arguments before the copies they introduce are inferred and expanded.
+    CastNestedSDFGArguments().apply_pass(sdfg, {})
 
     # Before compiling, validate SDFG correctness
     if validate:
@@ -221,11 +220,25 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # where explicit control flow was not used, continue to work as expected.
         FixedPointPipeline([ControlFlowRaising()]).apply_pass(sdfg, {})
 
+    # Consume scopes become maps over their processing elements, so they follow map code generation on
+    # every target. Before type inference (the lowering adds tasklets) and before explicit copies. A consume
+    # scheduled by default gets its schedule first, so that a CPU one is lowered with the OpenMP attributes of a PE
+    # per thread; the lowered scope is then left to the inference below like any other.
+    if any(
+        isinstance(node, dace.nodes.ConsumeEntry) and node.schedule == dtypes.ScheduleType.Default
+        for node, _ in sdfg.all_nodes_recursive()
+    ):
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
+    LowerConsumeScopes().apply_pass(sdfg, {})
+
     # Before generating the code, run type inference on the SDFG connectors
     infer_types.infer_connector_types(sdfg)
 
     # Set default storage/schedule types in SDFG
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
+
+    # Dynamic thread-block maps not lowered before code generation become thread-block maps that drive a work queue
+    LowerDynamicThreadBlockMaps().apply_pass(sdfg, {})
 
     # Give every implicit copy a node of its own, before the expansion below lowers it. An implicit
     # copy is a write no node performs, so an empty memlet ordering that write has nothing to point

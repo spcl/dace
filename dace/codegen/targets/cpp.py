@@ -22,7 +22,7 @@ from dace import data, dtypes, subsets, symbolic
 from dace import memlet as mmlt
 from dace.codegen import common, cppunparse
 from dace.codegen.common import codeblock_to_cpp, find_incoming_edges, sym2cpp
-from dace.codegen.dispatcher import DefinedType
+from dace.codegen.dispatcher import DefinedType, VariableType
 from dace.codegen.prettycode import CodeIOStream
 from dace.config import Config
 from dace.frontend.python import astutils
@@ -66,13 +66,6 @@ def copy_expr(
     name_override=None,
 ):
     data_desc = sdfg.arrays[data_name]
-    # NOTE: Are there any cases where a mix of '.' and '->' is needed when traversing nested structs?
-    # TODO: Study this when changing Structures to be (optionally?) non-pointers.
-    tokens = data_name.split(".")
-    if len(tokens) > 1 and tokens[0] in sdfg.arrays and isinstance(sdfg.arrays[tokens[0]], data.Structure):
-        name = data_name.replace(".", "->")
-    else:
-        name = data_name
     ptrname = ptr(data_name, data_desc, sdfg, dispatcher.frame)
     if name_override is not None:
         ptrname = name_override
@@ -93,11 +86,7 @@ def copy_expr(
         offset_cppstr = "0"
     dt = ""
 
-    is_global = data_desc.lifetime in (
-        dtypes.AllocationLifetime.Global,
-        dtypes.AllocationLifetime.Persistent,
-        dtypes.AllocationLifetime.External,
-    )
+    is_global = data_desc.lifetime.outlives_sdfg
     defined_types = None
     # Non-free symbol dependent Arrays due to their shape
     dependent_shape = (
@@ -120,7 +109,7 @@ def copy_expr(
     if name_override is not None:
         expr = name_override
     else:
-        expr = ptr(name, data_desc, sdfg, dispatcher.frame)
+        expr = ptr(data_name, data_desc, sdfg, dispatcher.frame)
 
     add_offset = offset_cppstr != "0"
 
@@ -250,38 +239,55 @@ def is_cuda_codegen_in_device(framecode) -> bool:
     return cuda_codegen_in_device
 
 
+def member_access(expr: str, struct: data.Structure, member: str) -> str:
+    """
+    Returns a C++ expression that accesses a member of a structure.
+
+    :param expr: The C++ expression of the structure.
+    :param struct: The data descriptor of the structure.
+    :param member: The name of the member.
+    :return: A C++ expression of the member.
+    """
+    operator = "->" if isinstance(struct.dtype, dtypes.pointer) else "."
+    return f"{expr}{operator}{member}"
+
+
 def ptr(name: str, desc: data.Data, sdfg: SDFG = None, framecode: "DaCeCodeGenerator" = None) -> str:
     """
-    Returns a string that points to the data based on its name and descriptor.
+    Returns a string that points to the data based on its name and descriptor. This is also the name with which the
+    data is registered in the code generator (see ``DefinedMemlets``).
 
-    :param name: Data name.
+    :param name: Data name. Members of structures are separated by dots.
     :param desc: Data descriptor.
     :param sdfg: SDFG in which the data resides.
     :param framecode: Frame-code generator object.
-    :return: C-compatible name that can be used to access the data.
+    :return: C++ expression that can be used to access the data.
     """
-
-    if "." in name:
-        root = name.split(".")[0]
-        if root in sdfg.arrays and isinstance(sdfg.arrays[root], data.Structure):
-            name = name.replace(".", "->")
+    root, *members = name.split(".")
+    if members and root in sdfg.arrays and isinstance(sdfg.arrays[root], data.Structure):
+        struct = sdfg.arrays[root]
+        expr = ptr(root, struct, sdfg, framecode)
+        for member in members:
+            expr = member_access(expr, struct, member)
+            struct = struct.members[member]
+        return expr
 
     if isinstance(desc, data.DistributedDescriptor):  # Skip CFG ID mangling for distributed descriptors
         name = desc.name
-        if (
-            desc.transient
-            and desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External)
-            and not is_cuda_codegen_in_device(framecode)
-        ):
+        if desc.transient and desc.lifetime.outlives_call and not is_cuda_codegen_in_device(framecode):
             return f"__state->{name}"
         return name
 
     # Special case: If memory is persistent and defined in this SDFG, add state
     # struct to name
-    if desc.transient and desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+    if desc.transient and desc.lifetime.outlives_call:
         if desc.storage == dtypes.StorageType.CPU_ThreadLocal:  # Use unambiguous name for thread-local arrays
             return f"__{sdfg.cfg_id}_{name}"
         elif not is_cuda_codegen_in_device(framecode):  # GPU kernels cannot access state
+            # The program function may hold the pointer in a local constant
+            pointer = framecode.function_pointers.get((sdfg, name)) if framecode is not None else None
+            if pointer is not None:
+                return pointer
             return f"__state->__{sdfg.cfg_id}_{name}"
         elif (sdfg, name) in framecode.where_allocated and framecode.where_allocated[(sdfg, name)] is not sdfg:
             return f"__{sdfg.cfg_id}_{name}"
@@ -309,75 +315,59 @@ def emit_memlet_reference(
     is_write: bool = None,
     use_offset: bool = False,
     const_read_only_array: bool = False,
-) -> tuple[str, str, str]:
+) -> tuple[VariableType, str, str]:
     """
-    Returns a tuple of three strings with a definition of a reference to an
-    existing memlet. Used in nested SDFG arguments.
+    Defines a reference to an existing memlet. Used in nested SDFG arguments and views.
 
-    :return: A tuple of the form (type, name, value).
+    :return: A tuple of the form (type, name, value), where the value is a C++ expression.
     """
     desc = sdfg.arrays[memlet.data]
-    typedef = conntype.ctype
+    dtype = conntype
     offset = cpp_offset_expr(desc, memlet.subset) if use_offset else "0"
     offset_expr = "[" + offset + "]"
     is_scalar = not isinstance(conntype, dtypes.pointer)
     ptrname = codegen.ptr(memlet.data, desc, sdfg, subset=memlet.subset, ancestor=ancestor, is_write=is_write)
-    ref = ""
+    reference = False
 
     # Get defined type (pointer, stream etc.) and change the type definition
     # accordingly.
-    defined_types = None
-    try:
-        if (
-            isinstance(desc, data.Array)
-            and not isinstance(desc, data.View)
-            and any(
-                str(s) not in dispatcher.frame.symbols_and_constants(sdfg) for s in dispatcher.frame.free_symbols(desc)
-            )
-        ):
-            defined_types = dispatcher.declared_arrays.get(ptrname, ancestor)
-    except KeyError:
-        pass
-    if not defined_types:
-        defined_types = dispatcher.defined_vars.get(ptrname, ancestor)
-    defined_type, defined_ctype = defined_types
+    definitions = dispatcher.defined_vars
+    if (
+        isinstance(desc, data.Array)
+        and not isinstance(desc, data.View)
+        and any(str(s) not in dispatcher.frame.symbols_and_constants(sdfg) for s in dispatcher.frame.free_symbols(desc))
+        and dispatcher.declared_arrays.has(ptrname, ancestor)
+    ):
+        definitions = dispatcher.declared_arrays
+    defined_type, defined_dtype = definitions.get(ptrname, ancestor)
+    # Data that cannot be written through the original variable cannot be written through the reference either
+    read_only = definitions.is_read_only(ptrname, ancestor)
 
     datadef = ptrname
-
-    def make_const(expr: str) -> str:
-        # check whether const has already been added before
-        if not expr.startswith("const "):
-            return "const " + expr
-        else:
-            return expr
+    expr_dtype = desc.dtype  # The type of the referenced expression
 
     if defined_type == DefinedType.Pointer:
-        if not is_scalar and desc.dtype == conntype.base_type:
-            # Cast potential consts
-            typedef = defined_ctype
-
+        expr_dtype = defined_dtype.base_type
         if is_scalar:
             defined_type = DefinedType.Scalar
-            if is_write is False:
-                typedef = make_const(typedef)
-            ref = "&"
+            read_only = read_only or is_write is False
+            reference = True
         # constexpr arrays
         elif memlet.data in dispatcher.frame.symbols_and_constants(sdfg):
-            ref = "*"
-            typedef = make_const(typedef)
+            read_only = True
         elif is_write is False and const_read_only_array:
             # ``is_write`` is a direction at one node, not "never written in the callee".
-            typedef = make_const(typedef)
+            read_only = True
     elif defined_type == DefinedType.Scalar:
-        typedef = defined_ctype if is_scalar else (defined_ctype + "*")
+        dtype = defined_dtype if is_scalar else dtypes.pointer(defined_dtype)
         if is_write is False and not isinstance(desc, data.Structure):
-            typedef = make_const(typedef)
-        ref = "&" if is_scalar else ""
+            read_only = True
+        reference = is_scalar
         defined_type = DefinedType.Scalar if is_scalar else DefinedType.Pointer
         offset_expr = ""
     elif defined_type in (DefinedType.Stream, DefinedType.Object):
-        typedef = defined_ctype
-        ref = "&"
+        dtype = defined_dtype
+        reference = True
         offset_expr = ""
         if not is_scalar:
             conntype = conntype.base_type
@@ -385,32 +375,25 @@ def emit_memlet_reference(
     elif defined_type == DefinedType.StreamArray:
         # Stream array to stream (reference)
         if use_offset and memlet.subset.num_elements() == 1:
-            ref = "&"
-            typedef = defined_ctype
+            reference = True
+            dtype = defined_dtype
             is_scalar = True  # Avoid "&" in expression below
             conntype = conntype.base_type  # Avoid vector-esque casts
             defined_type = DefinedType.Stream
         else:
             # Stream array to stream array (pointer)
-            ref = ""
-            typedef = defined_ctype
+            dtype = defined_dtype
             defined_type = DefinedType.StreamArray
     else:
         raise TypeError(f'Unsupported memlet type "{defined_type.name}"')
 
     # Cast as necessary
-    expr = codegen.make_ptr_vector_cast(datadef + offset_expr, desc.dtype, conntype, is_scalar, defined_type)
+    expr = codegen.make_ptr_vector_cast(datadef + offset_expr, expr_dtype, conntype, is_scalar, defined_type)
 
     # Register defined variable
-    dispatcher.defined_vars.add(pointer_name, defined_type, typedef, allow_shadowing=True)
+    dispatcher.defined_vars.add(pointer_name, defined_type, dtype, allow_shadowing=True, read_only=read_only)
 
-    # NOTE: A dot separating names indicates nested data and structures, and structures are
-    # implemented as pointers, so it becomes an arrow. Only a dot BETWEEN NAMES qualifies: `expr`
-    # ends in an index expression, so a decimal literal there was rewritten too, e.g.
-    # `&A[(0.5 * j)]` -> `&A[(0->5 * j)]`, which does not compile.
-    expr = re.sub(r"\.(?=[A-Za-z_])", "->", expr)
-
-    return (typedef + ref, pointer_name, expr)
+    return VariableType(dtype, read_only, reference), pointer_name, expr
 
 
 def reshape_strides(subset, strides, original_strides, copy_shape):
@@ -597,19 +580,11 @@ def cpp_array_expr(
     desc = sdfg.arrays[memlet.data] if referenced_array is None else referenced_array
     offset_cppstr = cpp_offset_expr(desc, s, o, packed_veclen, indices=indices)
 
-    # NOTE: Are there any cases where a mix of '.' and '->' is needed when traversing nested structs?
-    # TODO: Study this when changing Structures to be (optionally?) non-pointers.
-    tokens = memlet.data.split(".")
-    if len(tokens) > 1 and tokens[0] in sdfg.arrays and isinstance(sdfg.arrays[tokens[0]], data.Structure):
-        name = memlet.data.replace(".", "->")
-    else:
-        name = memlet.data
-
     if with_brackets:
         if codegen is not None:
-            ptrname = codegen.ptr(name, desc, sdfg, memlet.subset)
+            ptrname = codegen.ptr(memlet.data, desc, sdfg, memlet.subset)
         else:
-            ptrname = ptr(name, desc, sdfg, framecode=framecode)
+            ptrname = ptr(memlet.data, desc, sdfg, framecode=framecode)
         return f"{ptrname}[{offset_cppstr}]"
     else:
         return offset_cppstr
@@ -617,17 +592,24 @@ def cpp_array_expr(
 
 def make_ptr_vector_cast(dst_expr, dst_dtype, src_dtype, is_scalar, defined_type):
     """
-    If there is a type mismatch, cast pointer type. Used mostly in vector types.
+    Converts an expression to another type, by taking its address if a pointer to it is requested, or by casting the
+    pointer otherwise. Casts are used mostly in vector types.
+
+    :param dst_expr: The C++ expression to convert, which must have an address.
+    :param dst_dtype: The type of ``dst_expr``.
+    :param src_dtype: The requested type.
+    :param is_scalar: True if a value is requested, False if a pointer is.
+    :param defined_type: How the data in ``dst_expr`` is defined.
+    :return: The converted C++ expression.
     """
-    if src_dtype != dst_dtype:
-        if is_scalar:
-            dst_expr = f"*({src_dtype.ctype} *)(&{dst_expr})"
-        elif src_dtype.base_type != dst_dtype:
-            dst_expr = f"({src_dtype.ctype})(&{dst_expr})"
-        elif defined_type == DefinedType.Pointer:
-            dst_expr = "&" + dst_expr
-    elif not is_scalar:
-        dst_expr = "&" + dst_expr
+    if src_dtype == dst_dtype:
+        return dst_expr
+    if is_scalar:
+        return f"*({dtypes.pointer(src_dtype).ctype})(&{dst_expr})"
+    if src_dtype.base_type != dst_dtype:
+        return f"({src_dtype.ctype})(&{dst_expr})"
+    if defined_type == DefinedType.Pointer:
+        return f"&{dst_expr}"
     return dst_expr
 
 
@@ -880,7 +862,7 @@ def connected_to_gpu_memory(node: nodes.Node, state: SDFGState, sdfg: SDFG):
     for e in state.all_edges(node):
         path = state.memlet_path(e)
         for endpoint in (path[0].src, path[-1].dst):
-            if isinstance(endpoint, nodes.AccessNode) and endpoint.desc(sdfg).storage is dtypes.StorageType.GPU_Global:
+            if isinstance(endpoint, nodes.AccessNode) and endpoint.desc(sdfg).storage == dtypes.StorageType.GPU_Global:
                 return True
     return False
 
@@ -1045,14 +1027,31 @@ def unparse_tasklet(
         for n in ast.walk(stmt)
     ):
         struct_initializer = StructInitializer(sdfg, structs)
+    # The outputs with a write-conflict resolution that the tasklet reads: their old value (see DaCeKeywordRemover)
+    wcr_outputs = {conn for conn, (_, _, wcr, _) in memlets.items() if conn is not None and wcr is not None}
+    indexed_stores = {
+        node.value
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+    }
+    old_value_reads = {
+        node.id
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+        and isinstance(node.ctx, ast.Load)
+        and node.id in wcr_outputs
+        and node not in indexed_stores
+    }
     for stmt in body:
         stmt = copy.deepcopy(stmt)
         if struct_initializer is not None:
             struct_initializer.visit(stmt)
         if isinstance(stmt, ast.Expr):
-            rk = DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen).visit_TopLevelExpr(stmt)
+            rk = DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen, old_value_reads).visit_TopLevelExpr(stmt)
         else:
-            rk = DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen).visit(stmt)
+            rk = DaCeKeywordRemover(sdfg, memlets, sdfg.constants, codegen, old_value_reads).visit(stmt)
 
         if rk is not None:
             # Unparse to C++ and add 'auto' declarations if locals not declared
@@ -1081,7 +1080,9 @@ class InterstateEdgeUnparser(cppunparse.CPPUnparser):
     def __init__(self, sdfg: SDFG, tree: ast.AST, file: IO[str], defined_symbols=None, framecode=None):
         self.sdfg = sdfg
         self.framecode = framecode
-        super().__init__(tree, 0, cppunparse.CPPLocals(), file, expr_semicolon=False, defined_symbols=defined_symbols)
+        # The SDFG's symbol types, so an operator can follow its operands' types (e.g. ``%`` on a ``double``)
+        symbols = {**sdfg.symbols, **(defined_symbols or {})}
+        super().__init__(tree, 0, cppunparse.CPPLocals(), file, expr_semicolon=False, defined_symbols=symbols)
 
     def _Name(self, t: ast.Name):
         if t.id not in self.sdfg.arrays:
@@ -1126,12 +1127,21 @@ class DaCeKeywordRemover(ExtNodeTransformer):
            Python frontend).
     """
 
-    def __init__(self, sdfg, memlets, constants, codegen):
+    def __init__(self, sdfg, memlets, constants, codegen, old_value_reads: set[str] | None = None):
+        """
+        :param old_value_reads: The connectors of dynamic write-conflict resolution outputs that the tasklet reads.
+                                Assigning such a connector updates the data atomically and stores the old value in
+                                the connector, so reading it (or ``old = conn = value``) observes the update, which
+                                is then acquire-release.
+        """
         self.sdfg = sdfg
         self.memlets = memlets
         self.constants = constants
         self.codegen = codegen
+        self.old_value_reads = old_value_reads or set()
         self.allow_casts = True
+        self._slice_depth = 0
+        self._nested_subscripts: dict[str, str] = {}
 
     def visit_TopLevelExpr(self, node):
         # This is a DaCe shift, omit it
@@ -1150,15 +1160,35 @@ class DaCeKeywordRemover(ExtNodeTransformer):
 
         raise SyntaxError("Augmented assignments (e.g. +=) not allowed on " + "array memlets")
 
-    def _replace_assignment(self, newnode: ast.AST, node: ast.Assign) -> ast.AST:
+    def _replace_assignment(self, newnode: ast.Name, node: ast.Assign) -> ast.AST | list[ast.AST]:
         locfix = ast.copy_location(newnode, node.value)
         if len(node.targets) == 1:
             return locfix
-        # More than one target, i.e., x = y = z
-        return ast.copy_location(ast.Assign(targets=node.targets[:-1], value=locfix), node)
+        # More than one target, i.e., x = y = z: the other targets receive the value of the last assignment (the
+        # old value for a write-conflict resolution)
+        declarations, _, expression = newnode.id.rstrip(";").rpartition("\n")
+        assign = ast.copy_location(ast.Assign(targets=node.targets[:-1], value=ast.Name(id=expression)), node)
+        # The other targets may be connectors too (e.g., ``out[i, j] = conn[k] = value``)
+        rest = self.visit(assign)
+        rest = rest if isinstance(rest, list) else [rest]
+        if not declarations:
+            return rest if len(rest) > 1 else rest[0]
+        return [ast.copy_location(ast.Expr(value=ast.Name(id=declarations.rstrip(";"))), node)] + rest
+
+    @staticmethod
+    def _after_declarations(declarations: str, stmt: ast.AST) -> ast.AST | list[ast.AST]:
+        """Places the declarations that a write-conflict resolution needs (the lambda of a custom reduction)
+        before the statement that uses it."""
+        if not declarations:
+            return stmt
+        return [ast.copy_location(ast.Expr(value=ast.Name(id=declarations.rstrip(";"))), stmt), stmt]
 
     def _subscript_expr(self, slicenode: ast.AST, target: str) -> symbolic.SymbolicType:
-        visited_slice = self.visit(slicenode)
+        self._slice_depth += 1
+        try:
+            visited_slice = self.visit(slicenode)
+        finally:
+            self._slice_depth -= 1
 
         if isinstance(visited_slice, ast.Index):
             visited_slice = visited_slice.value
@@ -1228,18 +1258,19 @@ class DaCeKeywordRemover(ExtNodeTransformer):
                 if memlet and memlet.data and (memlet.dynamic or isinstance(desc, data.Stream)):
                     ptrname = ptr(memlet.data, desc, self.sdfg, self.codegen._frame)
                     if wcr is not None:
-                        newnode = ast.Name(
-                            id=self.codegen.write_and_resolve_expr(
-                                self.sdfg,
-                                memlet,
-                                nc,
-                                target,
-                                cppunparse.cppunparse(value, expr_semicolon=False),
-                                dtype=dtype,
-                            )
+                        code = self.codegen.write_and_resolve_expr(
+                            self.sdfg,
+                            memlet,
+                            nc,
+                            target,
+                            cppunparse.cppunparse(value, expr_semicolon=False),
+                            dtype=dtype,
+                            acq_rel=len(node.targets) > 1 or target in self.old_value_reads,
                         )
-                        node.value = ast.copy_location(newnode, node.value)
-                        return node
+                        # The connector receives the old value (and passes it on in ``old = conn = value``)
+                        declarations, _, expression = code.rpartition("\n")
+                        node.value = ast.copy_location(ast.Name(id=expression), node.value)
+                        return self._after_declarations(declarations, node)
                     elif isinstance(desc, data.Stream):
                         if desc.is_stream_array():
                             index = cpp_offset_expr(desc, memlet.subset)
@@ -1248,7 +1279,7 @@ class DaCeKeywordRemover(ExtNodeTransformer):
                             target = ptrname
                         newnode = ast.Name(id=f"{target}.push({cppunparse.cppunparse(value, expr_semicolon=False)});")
                     else:
-                        var_type, ctypedef = self.codegen._dispatcher.defined_vars.get(ptrname)
+                        var_type, _ = self.codegen._dispatcher.defined_vars.get(ptrname)
                         if var_type == DefinedType.Scalar:
                             newnode = ast.Name(id=f"{ptrname} = {cppunparse.cppunparse(value, expr_semicolon=False)};")
                         elif isinstance(desc, data.View):
@@ -1280,14 +1311,15 @@ class DaCeKeywordRemover(ExtNodeTransformer):
                     nc,
                     target,
                     cppunparse.cppunparse(value, expr_semicolon=False),
-                    indices=sym2cpp(subscript),
+                    indices=self._expand_nested(sym2cpp(subscript)),
                     dtype=dtype,
+                    acq_rel=len(node.targets) > 1 or target in self.old_value_reads,
                 )
                 + ";"
             )
         else:
             newnode = ast.Name(
-                id=f"{target}[{sym2cpp(subscript)}] = {cppunparse.cppunparse(value, expr_semicolon=False)};"
+                id=f"{target}[{self._expand_nested(sym2cpp(subscript))}] = {cppunparse.cppunparse(value, expr_semicolon=False)};"
             )
 
         return self._replace_assignment(newnode, node)
@@ -1303,9 +1335,22 @@ class DaCeKeywordRemover(ExtNodeTransformer):
         # subscript), as otherwise the visitor will recursively descend into
         # the new expression and modify it erroneously.
         defined = set(self.memlets.keys()) | set(self.constants.keys())
-        newnode = ast.Name(id=f"{target}[{sym2cpp(subscript, defined)}]")
+        text = f"{target}[{self._expand_nested(sym2cpp(subscript, defined))}]"
+        if self._slice_depth > 0:
+            # Nested in another subscript's index: the text is already C++ (e.g., ``/`` is integer division), so hide
+            # it behind an opaque symbol that the enclosing index expression will not re-parse as Python
+            placeholder = f"__dace_nested_subscript_{len(self._nested_subscripts)}"
+            self._nested_subscripts[placeholder] = text
+            text = placeholder
+        newnode = ast.Name(id=text)
 
         return ast.copy_location(newnode, node)
+
+    def _expand_nested(self, cpp_text: str) -> str:
+        """Replaces opaque placeholders of nested subscripts with their generated C++ text."""
+        if not self._nested_subscripts:
+            return cpp_text
+        return re.sub(r"__dace_nested_subscript_\d+", lambda m: self._nested_subscripts[m.group(0)], cpp_text)
 
     def visit_Call(self, node: ast.Call):
         # A callback is a symbol, so only a bare name can be one; ``(a * b).real()`` calls a method of an expression

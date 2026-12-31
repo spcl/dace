@@ -23,10 +23,10 @@ from dace.transformation.dataflow import (
     Vectorization,
 )
 
-# Define symbolic sizes for arbitrary inputs
-M = dace.symbol("M")
-K = dace.symbol("K")
-N = dace.symbol("N")
+# Define positive symbolic sizes for arbitrary inputs so symbolic analysis can simplify bounds better
+M = dace.symbol("M", positive=True)
+K = dace.symbol("K", positive=True)
+N = dace.symbol("N", positive=True)
 
 # Define data type to use
 dtype = dace.float64
@@ -128,13 +128,12 @@ def optimize_for_cpu(sdfg: dace.SDFG, m: int, n: int, k: int):
     find_map_by_param(sdfg, "tile_k").map.schedule = dace.ScheduleType.Sequential
 
     # Collapse maps for more parallelism
-    find_map_by_param(sdfg, "o0").map.collapse = 2
+    find_map_by_param(sdfg, "o0").map.schedule = dace.ScheduleType.CPU_Multicore(collapse=2)
     tile_i = find_map_by_param(sdfg, "tile_i")
     tile_j = find_map_by_param(sdfg, "tile_j")
     MapCollapse.apply_to(sdfg, outer_map_entry=tile_i, inner_map_entry=tile_j)
     tile_ij = find_map_by_param(sdfg, "tile_i")  # Find newly created map
-    tile_ij.map.schedule = dace.ScheduleType.CPU_Multicore
-    tile_ij.map.collapse = 2
+    tile_ij.map.schedule = dace.ScheduleType.CPU_Multicore(collapse=2)
 
 
 def optimize_for_gpu(sdfg: dace.SDFG, m: int, n: int, k: int):
@@ -205,7 +204,7 @@ def optimize_for_gpu(sdfg: dace.SDFG, m: int, n: int, k: int):
 @click.option("-N", type=int, default=64)
 @click.option(
     "--version",
-    type=click.Choice(("unoptimized", "optimize_cpu", "optimize_gpu", "mkl", "cublas", "rocblas")),
+    type=click.Choice(("unoptimized", "optimize_cpu", "optimize_gpu", "mkl", "cublas", "hipblas")),
     default="unoptimized",
 )
 @click.option("--verify/--no-verify", default=True)
@@ -251,9 +250,9 @@ def cli(m, k, n, version, verify):
         dace.libraries.blas.default_implementation = "cuBLAS"
         # Call program
         C = matmul_lib(A, B)
-    elif version == "rocblas":
-        # Set default implementation to rocBLAS
-        dace.libraries.blas.default_implementation = "rocBLAS"
+    elif version == "hipblas":
+        # Set default implementation to hipBLAS
+        dace.libraries.blas.default_implementation = "hipBLAS"
         # Call program
         C = matmul_lib(A, B)
     else:

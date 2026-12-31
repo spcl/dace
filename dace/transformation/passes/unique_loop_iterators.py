@@ -6,13 +6,14 @@ loop variable is renamed to ``_loop_it_<N>`` in the loop, the descriptors it siz
 SDFGs. When a block after the loop reads the original name, that name is assigned the iterator's exit value.
 """
 
+import sympy
+
 import dace
 from dace import nodes, symbolic
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis import ControlFlowBlockReachability, loop_analysis
-from dace.transformation.transformation import explicit_cf_compatible
 
 #: Prefix of the renamed iterators.
 LOOP_ITERATOR_PREFIX = "_loop_it_"
@@ -64,7 +65,7 @@ def rename_iterator(cfg: ControlFlowRegion, old: str, new: str) -> None:
 
 
 def exit_value(loop: LoopRegion) -> symbolic.SymbolicType | None:
-    """The iterator value after a counted loop: one step past the last value it takes."""
+    """The iterator value after a counted loop: one step past the last value it takes, ``init`` if it runs no iteration."""
     end = loop_analysis.get_loop_end(loop)
     if end is None:
         return None
@@ -74,7 +75,7 @@ def exit_value(loop: LoopRegion) -> symbolic.SymbolicType | None:
         return end
     if init is None:
         return end + step
-    return init + symbolic.int_floor(end - init + step, step) * step
+    return init + sympy.Max(0, symbolic.int_floor(end - init + step, step)) * step
 
 
 def symbol_readers(sdfg: dace.SDFG, names: set[str]) -> dict[str, set[ControlFlowBlock]]:
@@ -91,7 +92,6 @@ def symbol_readers(sdfg: dace.SDFG, names: set[str]) -> dict[str, set[ControlFlo
 
 
 @dace.properties.make_properties
-@explicit_cf_compatible
 class UniqueLoopIterators(ppl.Pass):
     """Rename the iterator of every ``LoopRegion`` in the SDFG tree to a unique ``_loop_it_<N>``.
 

@@ -240,6 +240,21 @@ def test_all(A: dace.float64[20]):
     return np.all(A > 0.8, axis=0)
 
 
+@compare_numpy_output()
+def test_all_true(A: dace.float64[20]):
+    return np.all(A == A, axis=0)
+
+
+@compare_numpy_output()
+def test_all_true_per_column(A: dace.float64[3, 4]):
+    return np.all(A == A, axis=0)
+
+
+@compare_numpy_output()
+def test_all_true_no_axis(A: dace.float64[3, 4]):
+    return np.all(A == A)
+
+
 if __name__ == "__main__":
     # generated with cat tests/numpy/reductions_test.py | grep -oP '(?<=^def ).*(?=\()' | awk '{print $0 "()"}'
     test_sum()
@@ -287,3 +302,6 @@ if __name__ == "__main__":
 
     test_any()
     test_all()
+    test_all_true()
+    test_all_true_per_column()
+    test_all_true_no_axis()

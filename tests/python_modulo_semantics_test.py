@@ -108,6 +108,45 @@ def test_the_c_modulo_of_a_nonnegative_dividend_and_a_positive_divisor_is_sympy_
     assert isinstance(symbolic.pystr_to_symbolic("CMod(k, m)", symbol_map={"k": k, "m": m}), sympy.Mod)
 
 
+def test_the_floored_spellings_are_one_sympy_mod_and_simplify_as_one():
+    """``Mod``, ``PyMod`` and ``FtnModulo`` parse to ``sympy.Mod``, so SymPy's floored rules apply to all."""
+    m = dace.symbol("m", positive=True)
+    symbols = {"I": I, "m": m}
+
+    spellings = [
+        symbolic.pystr_to_symbolic(f"{name}(I + m, m)", symbol_map=symbols) for name in ("Mod", "PyMod", "FtnModulo")
+    ]
+
+    assert spellings == [sympy.Mod(I, m)] * 3
+    assert symbolic.pystr_to_symbolic("FtnModulo(2*I, 2)", symbol_map=symbols) == 0
+
+
+def test_the_truncating_spellings_simplify_only_where_truncation_allows():
+    """``FtnMod`` is ``CMod``: a period shift is kept for a dividend of unknown sign, an exact multiple folds."""
+    m = dace.symbol("m", positive=True)
+    symbols = {"I": I, "m": m}
+
+    shifted = symbolic.pystr_to_symbolic("FtnMod(I + m, m)", symbol_map=symbols)
+
+    assert shifted == symbolic.pystr_to_symbolic("CMod(I + m, m)", symbol_map=symbols)
+    assert isinstance(shifted, symbolic.CMod)
+    assert shifted.subs({I: -2, m: 4}) == 2 and symbolic.CMod(-2, 4) == -2
+    assert symbolic.pystr_to_symbolic("FtnMod(2*I, 2)", symbol_map=symbols) == 0
+
+
+def test_a_floating_point_modulo_or_division_prints_as_a_runtime_call_in_cpp():
+    """C++ ``%`` rejects a ``double`` and ``/`` keeps its fraction; integers keep the operators."""
+    x = sympy.Symbol("x", real=True)
+
+    nonnegative = sympy.Symbol("y", real=True, nonnegative=True)
+
+    assert symbolic.symstr(symbolic.CMod(x, 2), cpp_mode=True) == "(c_mod(x, 2))"
+    assert symbolic.symstr(sympy.Mod(nonnegative, 2), cpp_mode=True) == "(c_mod(y, 2))"
+    assert symbolic.symstr(symbolic.int_floor(x, 2), cpp_mode=True) == "(int_floor(x, 2))"
+    assert symbolic.symstr(symbolic.CMod(I, N), cpp_mode=True) == "(((I) % (N)))"
+    assert symbolic.symstr(symbolic.int_floor(I, N), cpp_mode=True) == "(((I) / (N)))"
+
+
 def elementwise_tasklet_sdfg(name: str, code: str, dtype) -> dace.SDFG:
     """``z = <code>`` over ``a`` and ``b``, built with the SDFG API rather than a frontend."""
     sdfg = dace.SDFG(name)
@@ -126,6 +165,8 @@ INT64 = ("int64", dace.int64, np.int64)
 FLOAT64 = ("float64", dace.float64, np.float64)
 TASKLET_CASES = (
     ("percent", "z = x % y", INT64, np.fmod),
+    ("percent", "z = x % y", INT64, np.fmod),
+    ("percent", "z = x % y", FLOAT64, np.fmod),
     ("cmod", "z = CMod(x, y)", INT64, np.fmod),
     ("cmod", "z = CMod(x, y)", FLOAT64, np.fmod),
     ("ftnmod", "z = FtnMod(x, y)", INT64, np.fmod),
@@ -174,6 +215,57 @@ def test_an_interstate_edge_modulo_computes_what_its_spelling_names(label, assig
     assert out[0] == value
 
 
+@pytest.mark.parametrize("label,assignment,value", (("floordiv", "z // 2", -4.0), ("percent", "z % 2", -1.5)))
+def test_an_interstate_edge_on_a_double_follows_the_python_tasklet_rules(label, assignment, value):
+    """``//`` floors and ``%`` truncates, as in a Python tasklet; ``%`` on a ``double`` compiles (``c_mod``)."""
+    sdfg = dace.SDFG(f"interstate_double_{label}")
+    sdfg.add_symbol("z", dace.float64)
+    sdfg.add_symbol("k", dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    init = sdfg.add_state("init", is_start_block=True)
+    first = sdfg.add_state("first")
+    second = sdfg.add_state("second")
+    sdfg.add_edge(init, first, dace.InterstateEdge(assignments={"z": "-7.5"}))
+    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"k": assignment}))
+    tasklet = second.add_tasklet("store", {}, {"o": dace.float64}, "o = k")
+    second.add_edge(tasklet, "o", second.add_write("out"), None, dace.Memlet("out[0]"))
+
+    out = np.zeros(1, dtype=np.float64)
+    sdfg(out=out)
+
+    assert out[0] == value
+
+
+def test_an_interstate_floor_division_runs_as_the_symbolic_engine_reads_it():
+    """The value a pass folds from ``k = (I - 7) // 2`` is the value the program computes."""
+    sdfg = interstate_modulo_sdfg("interstate_floordiv", "(I - 7) // 2")
+    folded = symbolic.pystr_to_symbolic("(I - 7) // 2").subs({I: 0})
+
+    out = np.zeros(1, dtype=np.int64)
+    sdfg(out=out, I=0)
+
+    assert out[0] == folded == -4
+
+
+@pytest.mark.parametrize(
+    "call,value", (("int_floor(v, 2.0)", -3.0), ("int_ceil(v, 2.0)", -3.0), ("c_mod(v, 2.0)", -1.5))
+)
+def test_the_runtime_truncating_helpers_take_a_double(call, value):
+    """The C++ ``int_floor``/``int_ceil``/``c_mod`` the printer emits for a real operand keep a fraction out."""
+    sdfg = dace.SDFG("runtime_helper_" + call.split("(")[0])
+    sdfg.add_array("a", [1], dace.float64)
+    sdfg.add_array("out", [1], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("call", {"v"}, {"o"}, f"o = {call};", language=dace.Language.CPP)
+    state.add_edge(state.add_read("a"), None, tasklet, "v", dace.Memlet("a[0]"))
+    state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+
+    out = np.zeros(1, dtype=np.float64)
+    sdfg(a=np.array([-7.5]), out=out)
+
+    assert out[0] == value
+
+
 @dace.program
 def floored_subscript(a: dace.int64[N], out: dace.int64[1]):
     out[0] = a[(I - 3) % N]
@@ -182,6 +274,14 @@ def floored_subscript(a: dace.int64[N], out: dace.int64[1]):
 @dace.program
 def floored_condition(out: dace.int64[1]):
     if (I - 3) % 4 == 1:
+        out[0] = 1
+    else:
+        out[0] = 0
+
+
+@dace.program
+def floored_division_condition(out: dace.int64[1]):
+    if (I - 7) // 2 == -4:
         out[0] = 1
     else:
         out[0] = 0
@@ -244,6 +344,15 @@ def test_a_python_program_modulo_in_a_condition_floors():
     assert out[0] == 1
 
 
+def test_a_python_program_floor_division_in_a_condition_floors():
+    """``(0 - 7) // 2`` is ``-4`` in Python and ``-3`` in C; the condition parses (it printed through SymPy's pycode)."""
+    out = np.zeros(1, dtype=np.int64)
+
+    floored_division_condition(out=out, I=0)
+
+    assert out[0] == 1
+
+
 if __name__ == "__main__":
     for name, dtype, nptype in DTYPES:
         test_modulo_agrees_with_numpy(name, dtype, nptype, "host")
@@ -261,11 +370,20 @@ if __name__ == "__main__":
         test_a_constant_modulo_folds_with_the_rounding_its_spelling_names(text, value)
     test_a_symbolic_modulo_reads_back_from_its_string_with_its_own_rounding()
     test_the_c_modulo_of_a_nonnegative_dividend_and_a_positive_divisor_is_sympy_mod()
+    test_the_floored_spellings_are_one_sympy_mod_and_simplify_as_one()
+    test_the_truncating_spellings_simplify_only_where_truncation_allows()
+    test_a_floating_point_modulo_or_division_prints_as_a_runtime_call_in_cpp()
     for label, code, types, reference in TASKLET_CASES:
         test_a_tasklet_modulo_computes_what_its_spelling_names(label, code, types, reference)
     for label, assignment, value in (("percent", "(I - 7) % 3", -1), ("pymod", "PyMod(I - 7, 3)", 2)):
         test_an_interstate_edge_modulo_computes_what_its_spelling_names(label, assignment, value)
+    for label, assignment, value in (("floordiv", "z // 2", -4.0), ("percent", "z % 2", -1.5)):
+        test_an_interstate_edge_on_a_double_follows_the_python_tasklet_rules(label, assignment, value)
+    test_an_interstate_floor_division_runs_as_the_symbolic_engine_reads_it()
+    for call, value in (("int_floor(v, 2.0)", -3.0), ("int_ceil(v, 2.0)", -3.0), ("c_mod(v, 2.0)", -1.5)):
+        test_the_runtime_truncating_helpers_take_a_double(call, value)
     test_a_python_program_modulo_in_a_subscript_floors()
     test_a_python_program_modulo_in_a_condition_floors()
+    test_a_python_program_floor_division_in_a_condition_floors()
     test_a_python_program_calls_each_modulo_spelling_like_a_builtin()
     test_a_call_in_a_subscript_indexes_with_its_result()

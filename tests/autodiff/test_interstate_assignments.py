@@ -6,6 +6,7 @@ import pytest
 
 import dace
 from dace.autodiff import AutoDiffException, BackwardPassGenerator, add_backward_pass
+from dace.autodiff import utils as ad_utils
 from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.analysis import loop_analysis
 
@@ -556,12 +557,28 @@ def test_interstate_affine_nested_bound():
 
 
 @pytest.mark.autodiff
-def test_interstate_multiple_loop_updates():
+def test_symbolic_step_direction_and_tape_bounds():
+    """A loop comparison gives the reversal direction, but does not prove a tape bound."""
+    forward = LoopRegion("up", "i < N", "i", "i = 0", "i = i + step")
+    reverse = LoopRegion("down", "i >= 0", "i", "i = N - 1", "i = i - step")
+    assert ad_utils.get_stride_sign(forward) == 1
+    assert ad_utils.get_stride_sign(reverse) == -1
+    assert loop_analysis.loop_range(forward) is None
+    assert loop_analysis.loop_range(reverse) is None
+
+
+@pytest.mark.autodiff
+@pytest.mark.parametrize("update", ["i = i - (-1); offset = offset + 2", "i -= -1; offset += 2"])
+def test_interstate_multiple_loop_updates(update: str):
     """Reversing a double-negative stride must also undo the other update in the loop header."""
     sdfg = _nested_assignment_sdfg("10 - i")
     sdfg.add_symbol("offset", dace.int32)
-    sdfg.start_block.update_statement = dace.properties.CodeBlock("i = i - (-1); offset = offset + 2")
+    forward_loop = sdfg.start_block
+    forward_loop.update_statement = dace.properties.CodeBlock(update)
     backward = add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["y"], simplify=False, separate_sdfgs=True)
+    forward_updates = loop_analysis.get_assignments(forward_loop.update_statement)
+    assert loop_analysis.get_loop_stride(forward_loop) == 1
+    assert dace.symbolic.pystr_to_symbolic(forward_updates["offset"]) == dace.symbol("offset") + 2
     outer = next(block for block in backward.nodes() if isinstance(block, LoopRegion))
     updates = loop_analysis.get_assignments(outer.update_statement)
     assert loop_analysis.get_loop_stride(outer) == -1
@@ -625,6 +642,8 @@ if __name__ == "__main__":
     test_interstate_unsafe_nested_bound("9*i - i*i + 1")
     test_interstate_unsafe_nested_bound("K*i + 50")
     test_interstate_affine_nested_bound()
-    test_interstate_multiple_loop_updates()
+    test_symbolic_step_direction_and_tape_bounds()
+    test_interstate_multiple_loop_updates("i = i - (-1); offset = offset + 2")
+    test_interstate_multiple_loop_updates("i -= -1; offset += 2")
     test_interstate_unknown_dtype()
     test_interstate_tape_name_collisions()

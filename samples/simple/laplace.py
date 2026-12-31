@@ -7,9 +7,9 @@ import numpy as np
 
 import dace
 
-# Define a symbol so that the vectors could have arbitrary sizes and compile the code once
-# (this step is not necessary for arrays with known sizes)
-N = dace.symbol("N")
+# Define a positive size symbol so that the vectors can have arbitrary sizes and compile the code once
+# (not necessary for arrays with known sizes; positive=True lets symbolic analysis simplify bounds better)
+N = dace.symbol("N", positive=True)
 
 
 # Define the program
