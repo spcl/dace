@@ -10,6 +10,7 @@ so other generated code, for the same program. Each run below is a process with 
 import os
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -59,18 +60,25 @@ corpus_suite.build(corpus_suite.make(sys.argv[2], sys.argv[3]), transform, "dete
 @pytest.mark.parametrize("suite,kernel", [("poly", "jacobi_1d"), ("poly", "durbin")])
 def test_the_sdfg_does_not_depend_on_the_hashes(suite: str, kernel: str):
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    runs = [
-        subprocess.Popen(
-            [sys.executable, "-W", "ignore", "-c", RUN, salt, suite, kernel],
-            env={**os.environ, "PYTHONHASHSEED": seed, "PYTHONPATH": root},
-            cwd=root,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        for seed, salt in (("0", "7919"), ("1", "104729"))
-    ]
-    outputs = [run.communicate(timeout=600) for run in runs]
+    # The reference of the kernel is compiled: with one folder, each run removes the files of the other
+    with tempfile.TemporaryDirectory() as builds:
+        runs = [
+            subprocess.Popen(
+                [sys.executable, "-W", "ignore", "-c", RUN, salt, suite, kernel],
+                env={
+                    **os.environ,
+                    "PYTHONHASHSEED": seed,
+                    "PYTHONPATH": root,
+                    "DACE_default_build_folder": os.path.join(builds, seed),
+                },
+                cwd=root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for seed, salt in (("0", "7919"), ("1", "104729"))
+        ]
+        outputs = [run.communicate(timeout=600) for run in runs]
     assert all(run.returncode == 0 for run in runs), outputs
     stages = [[line for line in out.splitlines() if "ized " in line] for out, _ in outputs]
     assert len(stages[0]) == 3
