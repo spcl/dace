@@ -14,8 +14,8 @@ from dace.config import Config
 from dace.frontend import operations
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, dealias, graph
+from dace.transformation import gpu_helpers, transformation
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 def _wrap_in_map(
@@ -76,21 +76,6 @@ def is_strided(schedule: dtypes.ScheduleType) -> bool:
     if schedule == dtypes.ScheduleType.GPU_Device:
         return schedule.grid_strided
     return False
-
-
-def _enclosing_kernel(state: SDFGState, entry: nodes.MapEntry) -> tuple[nodes.MapEntry, SDFGState] | None:
-    """The map of the GPU kernel that runs ``entry``, across nested SDFGs."""
-    node = entry
-    while True:
-        scope = state.entry_node(node)
-        while scope is None and state.sdfg.parent_nsdfg_node is not None:
-            node, state = state.sdfg.parent_nsdfg_node, state.sdfg.parent
-            scope = state.entry_node(node)
-        if scope is None:
-            return None
-        if scope.map.schedule in (dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.GPU_Persistent):
-            return scope, state
-        node = scope
 
 
 def _block_size(kernel: nodes.MapEntry, kernel_state: SDFGState) -> list:
@@ -278,14 +263,14 @@ class LowerStridedGPUMaps(ppl.Pass):
         blocks = {}
         for entry, state in strided:
             if entry.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
-                kernel = _enclosing_kernel(state, entry)
+                kernel = gpu_helpers.enclosing_kernel(state, entry)
                 if kernel is None:
                     raise ValueError(f'Thread-block map "{entry.map.label}" is not in a GPU kernel')
                 if kernel[0] not in blocks:  # Before any of the kernel's maps is lowered
                     blocks[kernel[0]] = _block_size(*kernel)
         for entry, state in strided:
             if entry.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
-                self._block_strided(state, entry, blocks[_enclosing_kernel(state, entry)[0]])
+                self._block_strided(state, entry, blocks[gpu_helpers.enclosing_kernel(state, entry)[0]])
         return len(strided) or None
 
     @staticmethod

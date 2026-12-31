@@ -59,6 +59,27 @@ def gpu_scope_maps(subgraph: SDFGState | StateSubgraphView) -> list[tuple[nodes.
     return res
 
 
+def enclosing_kernel(state: SDFGState, entry: nodes.MapEntry) -> tuple[nodes.MapEntry, SDFGState] | None:
+    """
+    Finds the GPU kernel that runs a map, which may be in a parent SDFG.
+
+    :param state: The state that contains the map.
+    :param entry: The entry node of the map.
+    :return: The entry node of the innermost kernel map around the map and its state, or ``None``.
+    """
+    node = entry
+    while True:
+        scope = state.entry_node(node)
+        while scope is None and state.sdfg.parent_nsdfg_node is not None:
+            node, state = state.sdfg.parent_nsdfg_node, state.sdfg.parent
+            scope = state.entry_node(node)
+        if scope is None:
+            return None
+        if isinstance(scope, nodes.MapEntry) and scope.map.schedule in dtypes.GPU_KERNEL_SCHEDULES:
+            return scope, state
+        node = scope
+
+
 @dataclass
 class KernelDimensions:
     """The grid and thread-block dimensions of a GPU kernel (see :func:`kernel_dimensions`)."""
