@@ -208,7 +208,11 @@ def test_scope_schedule_ignores_a_staging_buffer():
             local_gather = dace.define_local([M], A.dtype, storage=dace.StorageType.GPU_Shared)
             for j in dace.map[0:M]:
                 local_gather[j] = A[j, i]
-            local_gather[:] >> B(M, lambda x, y: x + y)[i, :]
+            for j in dace.map[0:M]:
+                with dace.tasklet:
+                    gathered << local_gather[j]
+                    result >> B(1, lambda x, y: x + y)[i, j]
+                    result = gathered
 
     sdfg = transpose_and_add.to_sdfg()
     apply_gpu_storage(sdfg)
