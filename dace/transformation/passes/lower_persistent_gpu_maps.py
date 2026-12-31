@@ -40,14 +40,19 @@ def is_persistent_map(node: nodes.Node) -> bool:
 
 
 def is_spread_over_threads(graph: SDFG | StateSubgraphView) -> bool:
-    """Whether a map or a tasklet in ``graph``, also through NestedSDFGs, gives each thread of a persistent kernel its own
-    part. Each thread that reaches any other sequential map runs all of it."""
+    """Whether a map in ``graph``, also through NestedSDFGs, gives each thread of a persistent kernel its own iterations.
+    Each thread that reaches any other sequential map runs all of it."""
     return any(
-        declares(node, BlockShare)
-        if isinstance(node, nodes.Tasklet)
-        else isinstance(node, nodes.MapEntry)
+        isinstance(node, nodes.MapEntry)
         and (node.map.schedule != dtypes.ScheduleType.Sequential or BLOCKS in node.map.range.free_symbols)
         for node, _ in graph.all_nodes_recursive()
+    )
+
+
+def is_shared_out(graph: SDFG | StateSubgraphView) -> bool:
+    """Whether a tasklet in ``graph``, also through NestedSDFGs, needs all threads of the block, as each does a part."""
+    return any(
+        isinstance(node, nodes.Tasklet) and declares(node, BlockShare) for node, _ in graph.all_nodes_recursive()
     )
 
 

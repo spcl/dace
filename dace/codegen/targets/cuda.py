@@ -31,6 +31,7 @@ from dace.codegen.targets.cpp import (
 )
 from dace.config import Config
 from dace.frontend import operations
+from dace.libraries.standard.environments.cuda import BlockShare
 from dace.libraries.standard.nodes.compute_persistent_kernel_range import (
     is_sizing_code,
     persistent_blocks_name,
@@ -60,7 +61,8 @@ from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory, move_array_out_of_kernel
-from dace.transformation.passes.lower_persistent_gpu_maps import is_spread_over_threads
+from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import declares
+from dace.transformation.passes.lower_persistent_gpu_maps import is_shared_out, is_spread_over_threads
 
 if TYPE_CHECKING:
     from dace.codegen.targets.cpu import CPUCodeGen
@@ -2135,7 +2137,16 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                     if any(sdfg.arrays[n.data].storage == dtypes.StorageType.Register for n in written_nodes):
                         write_scope = "thread"
 
-                    if write_scope == "grid":
+                    if is_shared_out(c):
+                        tasklets = [n for n, _ in c.all_nodes_recursive() if isinstance(n, nodes.Tasklet)]
+                        if not all(declares(tasklet, BlockShare) for tasklet in tasklets):
+                            raise NotImplementedError(
+                                f"State {state.label} of the persistent kernel {self._kernel_map.label} mixes a copy that "
+                                "all threads of a block share with code that runs once. Move them into states of their own"
+                            )
+                        guard = "if (blockIdx.x == 0) " if write_scope == "grid" else ""
+                        callsite_stream.write(f"{guard}{{  // sub-graph begin", cfg, state.block_id)
+                    elif write_scope == "grid":
                         callsite_stream.write(
                             "if (blockIdx.x == 0 && threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0) {  // sub-graph begin",
                             cfg,
