@@ -869,7 +869,8 @@ def test_work_between_the_kernels_of_a_host_map_computes_the_same_on_the_device(
     sdfg = host_map_with_work_between_kernels()
     OffloadToAccelerator().apply_pass(sdfg, {})
     sdfg(A=values, B=got, NPROMA=1000)
-    np.testing.assert_allclose(got, values - (values**2).mean(axis=1, keepdims=True), rtol=1e-12)
+    # The difference of two values near one may be near zero: its error is that of the values
+    np.testing.assert_allclose(got, values - (values**2).mean(axis=1, keepdims=True), rtol=1e-12, atol=1e-15)
 
 
 def test_a_map_around_a_library_call_in_the_fallback_arm_is_host_code():
