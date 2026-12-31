@@ -226,3 +226,13 @@ def host_connector_data(state: SDFGState) -> OrderedSet[str]:
         for edge in state.all_edges(node)
         if not edge.data.is_empty() and (edge.src_conn if edge.src is node else edge.dst_conn) in node.host_connectors
     )
+
+
+def control_flow_reads(sdfg: SDFG) -> OrderedSet[str]:
+    """The containers that conditions, loop headers and interstate edges of ``sdfg`` read: host code outside every
+    kernel, which no access node shows."""
+    names = OrderedSet(name for edge in sdfg.all_interstate_edges() for name in edge.data.used_arrays(sdfg.arrays))
+    for block in sdfg.all_control_flow_blocks():
+        for code in block.get_meta_codeblocks():
+            names.update(name for name in sdfg.arrays if name in code.get_free_symbols())
+    return names
