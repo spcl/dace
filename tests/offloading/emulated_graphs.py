@@ -11,7 +11,7 @@ N = dace.symbol("N")
 
 
 def host_write_then_kernel_arm() -> dace.SDFG:
-    """``if c > 0: A[0] = 5; B = A + 1`` (a host state, then a kernel), then ``C = 2 * A`` in a kernel."""
+    """``if c > 0: A[0] = 5; B = A + 1``, then ``C = 2 * A``. The host writes ``A[0]``, and kernels compute the rest."""
     sdfg = dace.SDFG("host_write_then_kernel_arm")
     for name in "ABC":
         sdfg.add_array(name, [N], dace.float64)
@@ -38,8 +38,8 @@ def host_write_then_kernel_arm() -> dace.SDFG:
 
 
 def add_dot(state: SDFGState, vector: nodes.AccessNode, result: str) -> nodes.AccessNode:
-    """``result[0] = dot(vector[0:2], vector[0:2])``, a library node that runs on the device; returns the result's node.
-    Two terms add up to the same bits in either order."""
+    """Adds the library node ``result[0] = dot(vector[0:2], vector[0:2])`` and returns the node of the result. The sum
+    of two terms has the same bits in either order."""
     dot = Dot(f"dot_{result}")
     state.add_node(dot)
     for connector in ("_x", "_y"):
@@ -50,8 +50,8 @@ def add_dot(state: SDFGState, vector: nodes.AccessNode, result: str) -> nodes.Ac
 
 
 def add_host_sum(state: SDFGState, inputs: list[nodes.AccessNode], output: str) -> nodes.AccessNode:
-    """``output`` (``name[index]``) is one more than the sum of the first elements of ``inputs``, computed by a tasklet
-    outside every map; returns the output's node."""
+    """Adds a tasklet outside every map and returns the node of ``output``, which has the form ``name[index]``. The
+    result is one plus the sum of the first elements of ``inputs``."""
     names = [f"i{index}" for index in range(len(inputs))]
     tasklet = state.add_tasklet(f"sum_{output[0]}", names, ["o"], f"o = {' + '.join([*names, '1'])}")
     for name, node in zip(names, inputs):
@@ -62,7 +62,7 @@ def add_host_sum(state: SDFGState, inputs: list[nodes.AccessNode], output: str) 
 
 
 def host_code_on_both_sides_of_a_dot() -> dace.SDFG:
-    """``B[0] = A[0] + 1; r = dot(B[0:2], B[0:2]); C[0] = A[0] + r + 1``: both sums read one node of ``A``."""
+    """``B[0] = A[0] + 1; r = dot(B[0:2], B[0:2]); C[0] = A[0] + r + 1``. Both sums read the same node of ``A``."""
     sdfg = dace.SDFG("host_code_on_both_sides_of_a_dot")
     for name in "ABC":
         sdfg.add_array(name, [N], dace.float64)
@@ -76,8 +76,8 @@ def host_code_on_both_sides_of_a_dot() -> dace.SDFG:
 
 
 def two_host_regions_crossed_by_two_dots() -> dace.SDFG:
-    """Two pairs of host sums, one pair per shared input, and a dot from each pair to the other: a kernel around
-    either pair is fine, kernels around both wait for each other."""
+    """Two sums read ``A``, and two read ``B``. A dot product leads from each pair to the other. Wrapping both pairs in
+    kernels would make a cycle."""
     sdfg = dace.SDFG("two_host_regions_crossed_by_two_dots")
     for name in "ABC":
         sdfg.add_array(name, [N], dace.float64)
@@ -97,8 +97,8 @@ def two_host_regions_crossed_by_two_dots() -> dace.SDFG:
 
 
 def dot_over_a_value_the_host_reads_first() -> dace.SDFG:
-    """minife: ``B[0] = r + 1; r = dot(A[0:2], A[0:2]); C[0] = r + 1``. An edge orders the write of ``r``
-    after its first read."""
+    """``B[0] = r + 1; r = dot(A[0:2], A[0:2]); C[0] = r + 1``, as in minife. An empty memlet puts the first read of
+    ``r`` before its write."""
     sdfg = dace.SDFG("dot_over_a_value_the_host_reads_first")
     for name in "ABC":
         sdfg.add_array(name, [N], dace.float64)
@@ -115,7 +115,7 @@ def dot_over_a_value_the_host_reads_first() -> dace.SDFG:
 
 
 def nested_kernel_reading_a_host_value() -> dace.SDFG:
-    """``x = A[0] + 1`` on the host, read by a second host sum and by a nested SDFG that holds a kernel."""
+    """The host computes ``x = A[0] + 1``. A second host sum and a kernel in a nested SDFG read ``x``."""
     body = dace.SDFG("body")
     body.add_array("x", [1], dace.float64)
     body.add_array("C", [N], dace.float64)
@@ -164,7 +164,7 @@ def host_work_between_the_kernels_of_a_host_map() -> dace.SDFG:
 
 
 def kernel_in_a_host_map_summing_into_a_scalar() -> dace.SDFG:
-    """``s = 0; for h: s += sum(range(4)); B[0] = s + 1``, the sum over the range in a kernel."""
+    """``s = 0; for h: s += sum(range(4)); B[0] = s + 1``. A kernel computes the inner sum."""
     sdfg = dace.SDFG("kernel_in_a_host_map_summing_into_a_scalar")
     sdfg.add_array("B", [N], dace.float64)
     sdfg.add_scalar("s", dace.float64, transient=True)
@@ -186,8 +186,8 @@ def kernel_in_a_host_map_summing_into_a_scalar() -> dace.SDFG:
 
 
 def block_bound_read_on_the_host(in_condition: bool) -> dace.SDFG:
-    """ICON's block bound: a host tasklet loads ``e`` from a table that the kernels read too, and the body of the map
-    over the blocks reads it as the extent of its kernel, or in a branch condition."""
+    """A host tasklet loads ``e`` from a table that the kernels read too. A nested SDFG in the map over the blocks uses
+    ``e`` as the extent of its kernel or in a condition, as in ICON."""
     body = dace.SDFG("body")
     body.add_scalar("e", dace.int32)
     body.add_array("table", [4], dace.int32)
@@ -236,7 +236,7 @@ def block_bound_read_on_the_host(in_condition: bool) -> dace.SDFG:
 
 
 def host_map_over_two_parameters() -> dace.SDFG:
-    """``for g, h: B[4 * g + 2 * h + i] = 2 * A[...]`` for two ``i`` in a kernel."""
+    """``for g, h: B[4 * g + 2 * h + i] = 2 * A[4 * g + 2 * h + i]``. A kernel runs over the two values of ``i``."""
     sdfg = dace.SDFG("host_map_over_two_parameters")
     for name in "AB":
         sdfg.add_array(name, [N], dace.float64)
@@ -254,7 +254,8 @@ def host_map_over_two_parameters() -> dace.SDFG:
 
 
 def loop_until_a_sum_is_small() -> dace.SDFG:
-    """``total = 2; while total > 1: A = A / 2; total = sum(A)``, at most 20 times, both in kernels."""
+    """``total = 2; while total > 1: A = A / 2; total = sum(A)``. Kernels compute both statements. The loop ends after
+    20 iterations."""
     sdfg = dace.SDFG("loop_until_a_sum_is_small")
     sdfg.add_array("A", [N], dace.float64)
     sdfg.add_scalar("total", dace.float64, transient=True)
@@ -278,7 +279,7 @@ def loop_until_a_sum_is_small() -> dace.SDFG:
 
 
 def kernel_overwriting_the_element_it_divides_by() -> dace.SDFG:
-    """``p = A[0]; A = A / p`` in one state, the division in a kernel."""
+    """``p = A[0]; A = A / p`` in one state. A kernel computes the division."""
     sdfg = dace.SDFG("kernel_overwriting_the_element_it_divides_by")
     sdfg.add_array("A", [N], dace.float64)
     sdfg.add_scalar("p", dace.float64, transient=True)
@@ -295,7 +296,8 @@ def kernel_overwriting_the_element_it_divides_by() -> dace.SDFG:
 
 
 def transient_filled_by_copies_in_a_loop() -> dace.SDFG:
-    """``for i: T[i] = A[i]`` as plain copies, which leave ``T`` on the host, then ``B = 2 * T`` in a kernel."""
+    """``for i: T[i] = A[i]``, then ``B = 2 * T``. The first part consists of copies outside every map, and the second
+    is a kernel."""
     sdfg = dace.SDFG("transient_filled_by_copies_in_a_loop")
     for name in "AB":
         sdfg.add_array(name, [N], dace.float64)
@@ -312,8 +314,8 @@ def transient_filled_by_copies_in_a_loop() -> dace.SDFG:
 
 
 def transient_of_an_arm_that_returns() -> dace.SDFG:
-    """``if c > 2: T[0] = A[0]; B[0] = T[0]; return`` as plain copies on the host, else ``T = A; B = 2 * T`` in
-    kernels."""
+    """``if c > 2: T[0] = A[0]; B[0] = T[0]; return``, then ``T = A; B = 2 * T``. The arm consists of copies outside
+    every map, and the rest runs in kernels."""
     sdfg = dace.SDFG("transient_of_an_arm_that_returns")
     for name in "AB":
         sdfg.add_array(name, [N], dace.float64)

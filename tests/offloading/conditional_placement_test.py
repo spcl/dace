@@ -1,11 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Every path through a conditional, and out of a loop, leaves a container where the code after it expects it.
+"""Copies around conditionals and loops leave each container on the side where the next block needs it.
 
-* A conditional without ``else`` has a path that skips the arm, so the arm restores what it moved, and the copies it
-  needs stay inside it, where only the path that runs the arm pays for them.
-* The blocks after a conditional know the locations every arm leaves, not only the first.
-* A loop body ending in a conditional copies back once per iteration, not once per branch.
-* The placement visits each arm once, not once per route: 48 conditionals in a row have 2^48 routes.
+* Without an ``else``, one path skips the arm. The arm then copies back what it moved, so only the path through the arm
+  pays.
+* The blocks after a conditional know the side of every container that any arm used.
+* A loop that ends in a conditional copies back once per iteration.
+* The pass visits each arm once. A row of 48 conditionals has 2^48 paths.
 """
 
 import sys
@@ -53,7 +53,8 @@ def test_the_copies_of_a_one_armed_conditional_stay_inside_its_arm():
     assert {copy for copy in copies(sdfg) if "gpu_A" in copy} == {("A", "gpu_A", arm), ("gpu_A", "A", arm)}
 
 
-# Reproducer (never remove): what only the later arm placed had no location after the branch (03eec51bdb)
+# Reproducer (never remove): after a branch, the pass did not know the side of a container that only the later arm used
+# (03eec51bdb)
 def test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data():
     sdfg = offloaded(later_arm_writes_then_gap_then_host_read())
     undeclared = {
@@ -107,9 +108,10 @@ def loop_ending_in_host_branches(A: dace.float64[N], B: dace.float64[N], X: dace
             A[3] = X[3]
 
 
-# Reproducer (never remove): a loop body that ends in a branch got one copy per arm (CloudSC)
+# Reproducer (never remove): a loop that ended in a branch got one copy per arm (CloudSC)
 def test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once():
-    """Every arm writes ``A`` on the host, where ``X`` stays. The first copy of ``A`` stands in front of the loop."""
+    """``host_data`` keeps ``X`` on the host, so every arm writes ``A`` there. The first copy of ``A`` is before the
+    loop."""
     sdfg = loop_ending_in_host_branches.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations(simplify=False, host_data=["X"])
     copied = [copy[:2] for copy in copies(sdfg) if in_a_loop(copy.region)]
@@ -161,7 +163,7 @@ def conditionals_in_a_row_reference(A: np.ndarray, c: int) -> None:
 
 
 def test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device():
-    """The offload finishes, every map is a kernel, and nothing crosses the bus inside the loop."""
+    """The pass finishes, every map is a kernel, and the loop contains no copy."""
     sdfg = offloaded(conditionals_in_a_row.to_sdfg(simplify=True))
     maps = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     assert len(maps) == 2 * IN_A_ROW + 1

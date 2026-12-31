@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Host code beside kernels: what stays on the host gets a state of its own, the rest becomes a size-1 kernel."""
+"""Separates host code from kernels. Code that must stay on the host gets states without kernels. A tasklet that shares
+data with a kernel becomes a kernel with one iteration."""
 
 from copy import deepcopy
 
@@ -16,7 +17,8 @@ from dace.transformation.passes.offloading.locations import Locations
 
 
 def accumulating_copies_to_code(sdfg: SDFG) -> None:
-    """Turns each copy with a WCR outside every map into a map, or a tasklet for one element: no transfer adds."""
+    """Turns each copy with a WCR outside every map into a tasklet or a map. A transfer between host and device cannot
+    accumulate."""
     for state in sdfg.states():
         top_level = state.scope_children()[None]
         for edge in state.edges():
@@ -27,7 +29,7 @@ def accumulating_copies_to_code(sdfg: SDFG) -> None:
             if edge.data.num_elements() != 1:
                 memlet_to_map(edge, state, sdfg)
                 continue
-            # A side without a subset starts at its first element.
+            # Without a subset, the copy starts at the first element.
             source, target = (
                 subset or subsets.Range([(0, 0, 1)] * len(node.desc(sdfg).shape))
                 for node, subset in (
@@ -48,7 +50,8 @@ def accumulating_copies_to_code(sdfg: SDFG) -> None:
 
 
 def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: OrderedSet[str]) -> OrderedSet[nodes.Node]:
-    """The nodes outside every map of ``sdfg`` that no kernel may hold: callbacks, the maps of ``host_maps``, what accesses ``host_data``."""
+    """The nodes outside every map that must stay on the host: callbacks, the maps of ``host_maps``, and all code that
+    uses ``host_data``."""
     locations = Locations(sdfg)
     callbacks = helpers.callback_symbol_names(sdfg)
     kept: OrderedSet[nodes.Node] = OrderedSet()
@@ -74,7 +77,7 @@ def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: Ordere
 
 
 def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
-    """Splits each state so that no node of ``host_nodes`` shares it with a kernel: a copy fits between them."""
+    """Splits states until no node of ``host_nodes`` shares a state with a kernel. Copies then fit between them."""
     pending = list(sdfg.states())
     while pending:
         state = pending.pop()
@@ -90,18 +93,19 @@ def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
             raise NotImplementedError(f"State {state} cannot be split around {kept}, which stays on the host")
         before, _, after = isolate_nested_sdfg(state, kept)
         pending += [before, after]
-    InlineSDFGs().apply_pass(sdfg, {})  # the maps that were nested to split around them
+    InlineSDFGs().apply_pass(sdfg, {})  # undoes the nesting of the maps
 
 
 def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
-    """Wraps each tasklet that shares data with a kernel of its state in a size-1 map of its own. In a loop, a state
-    without kernels and ``host_nodes`` counts the kernels of the loop as its own: host code between them would move
-    whole arrays in every iteration.
+    """Wraps each tasklet that shares data with a kernel of its state in a map with one iteration.
 
-    :return: whether any was wrapped.
+    A state without kernels uses the kernels of its innermost loop instead, unless it contains one of ``host_nodes``.
+    Host code between the kernels of a loop would move whole arrays in every iteration.
+
+    :return: True if the function wrapped a tasklet.
     """
     locations = Locations(sdfg)
-    # A kernel cannot hand a scalar to the host by value, so what kernels write is device data in every state.
+    # A scalar that a kernel writes is on the device in every state. The kernel cannot return it to the host by value.
     written = OrderedSet(
         name for name in helpers.data_written_by_device_code(sdfg) if isinstance(sdfg.arrays[name], data.Scalar)
     )
@@ -127,7 +131,7 @@ def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
                 names = OrderedSet(edge.data.data for edge in state.all_edges(node) if not edge.data.is_empty())
                 pending.append((state, node, names | locations.used_by_node(state, node)))
     wrapped = False
-    # What a wrapped tasklet uses is on the device too, so the tasklets that share it follow.
+    # A wrapped tasklet is a kernel, so the tasklets that share data with it follow.
     while found := next((item for item in pending if item[2] & (on_device[item[0]] | written)), None):
         pending.remove(found)
         state, node, used = found

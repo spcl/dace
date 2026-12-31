@@ -58,8 +58,8 @@ def sym2cpp(s, arrayexprs: set[str] | None = None) -> str | list[str]:
     """
     if isinstance(s, list):
         return [sym2cpp(d, arrayexprs) for d in s]
-    # Values symstr cannot carry: a bool prints as Python 'True', negative zero loses its sign, and the smallest
-    # 64-bit integer has no literal
+    # symstr gets these values wrong: it prints a bool as 'True' and drops the sign of -0.0. The smallest 64-bit integer
+    # has no C++ literal
     if isinstance(s, (bool, np.bool_)):
         return "true" if s else "false"
     if isinstance(s, (float, np.floating)) and s == 0 and np.signbit(s):

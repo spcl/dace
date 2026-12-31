@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Rewrites an SDFG so that each of its states runs either on the host or on the device."""
+"""Creates the kernels of an SDFG and separates them from host code."""
 
 from collections.abc import Sequence
 from typing import Any
@@ -33,23 +33,24 @@ from dace.transformation.passes.simplification.control_flow_raising import Contr
 
 @properties.make_properties
 class PrepareForOffloading(ppl.Pass):
-    """Schedules the kernels and separates them from host code, so that ``OffloadToGPU`` can place the data.
+    """Creates the kernels and separates them from host code. ``OffloadToGPU`` can then place the data.
 
-    Each map and library node outside every other map becomes a kernel, except what the options and callbacks keep on
-    the host. Maps that only launch kernels become loops. Tasklets that share data with a kernel of their state become
-    size-1 kernels.
+    * Each outermost map and library node becomes a kernel, unless an option or a callback keeps it on the host.
+    * A map that only launches kernels becomes a loop.
+    * A tasklet that shares data with a kernel of its state becomes a kernel with one iteration. If the state has no
+      kernels, those of the innermost loop around it count.
     """
 
-    host_maps = properties.ListProperty(element_type=str, default=[], desc="GUIDs of maps that are not offloaded.")
+    host_maps = properties.ListProperty(element_type=str, default=[], desc="GUIDs of maps that stay on the host.")
     host_data = properties.ListProperty(
         element_type=str,
         default=[],
-        desc="Names of data that stays on the host, and with it all code that accesses it.",
+        desc="Names of data that stays on the host. All code that uses this data stays there too.",
     )
     small_map_size = properties.Property(
         dtype=int,
         default=128,
-        desc="A map with fewer iterations becomes a loop if a map in it has this many or a symbolic number.",
+        desc="A map with fewer iterations becomes a loop if a map in it has at least this many or a symbolic number.",
     )
 
     def __init__(
@@ -71,7 +72,7 @@ class PrepareForOffloading(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
         """
-        :return: the number of kernels, or None if there is none.
+        :return: The number of kernels, or None if there are none.
         """
         guids = OrderedSet(node.guid for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry))
         if unknown := [guid for guid in self.host_maps if guid not in guids]:
@@ -84,7 +85,7 @@ class PrepareForOffloading(ppl.Pass):
 
         inlined = inline_nested_sdfgs(sdfg)
         if launching_maps_to_loops(sdfg, host_maps, self.small_map_size) or inlined:
-            ControlFlowRaising().apply_pass(sdfg, {})  # inlining lowers the returns of a body
+            ControlFlowRaising().apply_pass(sdfg, {})  # inlining turns returns into conditional edges
         refuse_unsupported_control_flow(sdfg)
         folded = FoldConstantTables().apply_pass(sdfg, {}) or {}
         host_data = OrderedSet(folded.get(name, name) for name in self.host_data)
@@ -95,18 +96,18 @@ class PrepareForOffloading(ppl.Pass):
         isolate_host_nodes(sdfg, host_nodes)
         wrapped = wrap_host_tasklets(sdfg, host_nodes)
         read_elements_in_kernels(sdfg)
-        for state in sdfg.states():  # a memlet wider than the accesses hides which elements an iteration uses
+        for state in sdfg.states():  # show which elements each iteration uses
             propagate_memlets_scope(sdfg, state, state.scope_leaves())
         separate_private_data(sdfg)
         if wrapped:
-            # No validation: host code may still read an array that the caller stored on the device.
+            # Host code may still read an array on the device, so the SDFG is not valid yet.
             ppl.Pipeline([FullMapFusion(validate=False)]).apply_pass(sdfg, {})
         device_scalars_to_arrays(sdfg)
         return sum(len(helpers.kernels_of(state)) for state in sdfg.states()) or None
 
 
 def refuse_unsupported_control_flow(sdfg: SDFG) -> None:
-    """Raise for a nested SDFG outside every map that was not inlined, and for unstructured control flow."""
+    """Raises for a nested SDFG that remains outside every map and for unstructured control flow."""
     nested = [
         node.label
         for state in sdfg.states()
@@ -126,8 +127,8 @@ def refuse_unsupported_control_flow(sdfg: SDFG) -> None:
 
 
 def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
-    """The ``UnstructuredControlFlow`` regions in ``sdfg`` and the SDFGs nested in it, and the blocks leaving
-    through several interstate edges or a conditional one."""
+    """Finds unstructured regions, and blocks with several outgoing edges or a conditional one. Searches nested SDFGs
+    too."""
     found: list[ControlFlowBlock] = []
     for region in sdfg.all_control_flow_regions(recursive=True):
         if isinstance(region, UnstructuredControlFlow):
@@ -141,8 +142,8 @@ def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
 
 
 def schedule_kernels(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
-    """Schedules the maps and library nodes outside every map ``GPU_Device`` unless they are in ``host_nodes``, and
-    those below them ``Sequential``."""
+    """Schedules the outermost maps and library nodes as ``GPU_Device``, except ``host_nodes``. The nodes inside a map
+    become sequential."""
     if scheduled := [node.label for node in host_nodes if helpers.is_kernel(node)]:
         raise ValueError(f"host_maps or host_data keep {scheduled} on the host, but they have a GPU schedule")
     for state in sdfg.states():
@@ -154,7 +155,8 @@ def schedule_kernels(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
 
 
 def sequentialize(node: nodes.Node) -> None:
-    """Schedules a node below a map ``Sequential``, nested SDFGs included, except the thread-block maps."""
+    """Makes a node inside a map sequential, including the content of a nested SDFG. Thread-block maps keep their
+    schedule."""
     inner = node.sdfg.all_nodes_recursive() if isinstance(node, nodes.NestedSDFG) else [(node, None)]
     for found, _ in inner:
         if isinstance(found, (nodes.MapEntry, nodes.LibraryNode)) and found.schedule not in dtypes.GPU_THREAD_SCHEDULES:

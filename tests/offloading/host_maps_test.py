@@ -1,8 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Maps the offloading runs as loops on the host, and the things it must never offload.
-
-Structural tests asserting which maps become loops and which kernels, so no GPU is needed.
-"""
+"""Which maps become loops on the host, which become kernels, and what always stays on the host."""
 
 import sys
 
@@ -24,7 +21,7 @@ NPROMA = dace.symbol("NPROMA")
 
 
 def dace_inhibitor(f):
-    """Marks a function the frontend must NOT parse, so the call becomes a real callback."""
+    """The frontend does not parse a function with this decorator, so a call to it becomes a callback."""
     return f
 
 
@@ -36,9 +33,7 @@ def icon_zekinh_gather(
     z_kin_hor_e: dace.float64[NB, NLEV, NPROMA],
     z_ekinh: dace.float64[NB, NLEV, NPROMA],
 ):
-    """ICON ``velocity_zekinh_block``: the parent map over blocks only launches the ``jk``/``jc`` work under it, and
-    its body's extents do not mention ``jb``.
-    """
+    """The ICON kernel ``velocity_zekinh_block``. The map over ``jb`` only launches the map over ``jk`` and ``jc``."""
     for jb in dace.map[0:NB]:
         for jk, jc in dace.map[0:NLEV, 0:NPROMA]:
             z_ekinh[jb, jk, jc] = (
@@ -49,7 +44,7 @@ def icon_zekinh_gather(
 
 
 def map_schedules(sdfg: dace.SDFG) -> dict:
-    """Every map in ``sdfg`` by label -> schedule, nested SDFGs included."""
+    """The schedule of each map in ``sdfg`` and its nested SDFGs, by label."""
     return {
         node.map.label: node.map.schedule for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry)
     }
@@ -64,7 +59,7 @@ def loop_variables(sdfg: dace.SDFG) -> list[str]:
 
 
 def outer_map(sdfg: dace.SDFG) -> nodes.MapEntry:
-    """The map over ``jb`` -- the one whose body is the kernel."""
+    """The outermost map over ``jb``."""
     for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and parent.entry_node(node) is None and "jb" in node.map.params:
             return node
@@ -76,7 +71,7 @@ def zekinh_sdfg() -> dace.SDFG:
 
 
 def test_without_host_maps_the_outer_map_is_the_kernel():
-    """The control: with nothing named, the outer map is offloaded and its body is sequential."""
+    """Without options, the outer map becomes the kernel, and the maps inside it are sequential."""
     sdfg = zekinh_sdfg()
     outer = outer_map(sdfg).map.label
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
@@ -89,7 +84,7 @@ def test_without_host_maps_the_outer_map_is_the_kernel():
 
 
 def test_a_named_map_becomes_a_loop_and_its_body_becomes_kernels_on_device_memory():
-    """The ICON shape: ``jb`` launches, so it is a loop on the host and ``jk``/``jc`` become the kernels."""
+    """The map over ``jb`` is in ``host_maps``, so it becomes a loop. The maps inside it become the kernels."""
     sdfg = zekinh_sdfg()
     outer = outer_map(sdfg)
     sdfg.apply_gpu_transformations(host_maps=[outer.guid], simplify=False)
@@ -105,7 +100,7 @@ def test_a_named_map_becomes_a_loop_and_its_body_becomes_kernels_on_device_memor
 
 
 def map_around_a_map(outer: str, inner: str) -> dace.SDFG:
-    """``A[i, j] += 1`` for ``i`` in ``0:outer`` and, in a map of its own, ``j`` in ``0:inner``."""
+    """A map over ``i`` in ``0:outer`` around a map over ``j`` in ``0:inner`` that computes ``A[i, j] += 1``."""
     sdfg = dace.SDFG("map_around_a_map")
     sdfg.add_array("A", [outer, inner], dace.float64)
     state = sdfg.add_state()
@@ -168,7 +163,7 @@ def host_map_between_kernels() -> dace.SDFG:
 
 @pytest.mark.parametrize("option", ["host_maps", "host_data"])
 def test_a_host_map_between_kernels_uses_host_memory(option):
-    """The map stays a parallel map on the host. ``C`` on the host takes ``last`` with it, which reads ``C`` too."""
+    """The map stays a parallel map on the host. If ``C`` stays on the host, so does ``last``, which reads ``C``."""
     sdfg = host_map_between_kernels()
     if option == "host_maps":
         sdfg.apply_gpu_transformations(host_maps=map_guids(sdfg, "middle_map"))
@@ -196,8 +191,8 @@ def test_a_map_on_the_host_with_a_gpu_schedule_is_refused(option):
 
 
 def body_beside_a_kernel(host_code: str) -> tuple[dace.SDFG, list[str]]:
-    """A kernel writes ``A``. In the same state a nested SDFG copies ``A`` to ``C``, in a callback or in a map. Returns
-    the GUID of that map too."""
+    """A kernel writes ``A``. In the same state, a nested SDFG copies ``A`` to ``C`` in a callback or in a map. Also
+    returns the GUID of this map."""
     body = dace.SDFG("body")
     for name in "AC":
         body.add_array(name, [8], dace.float64)
@@ -229,7 +224,7 @@ def body_beside_a_kernel(host_code: str) -> tuple[dace.SDFG, list[str]]:
     return sdfg, map_guids(sdfg, "host_map")
 
 
-# Reproducer (never remove): a nested SDFG with a callback or a host map was wrapped in a kernel (#2553)
+# Reproducer (never remove): a kernel wrapped a nested SDFG with a callback or a host map (#2553)
 @pytest.mark.parametrize("option", ["callback", "host_maps", "host_data"])
 def test_host_code_in_a_nested_sdfg_beside_a_kernel_stays_on_the_host(option):
     sdfg, guids = body_beside_a_kernel("callback" if option == "callback" else "map")
@@ -241,7 +236,8 @@ def test_host_code_in_a_nested_sdfg_beside_a_kernel_stays_on_the_host(option):
     assert not is_devicelevel_gpu(state.sdfg, state, task)
 
 
-# Reproducer (never remove): host_data was ignored for scalars and behind a view in front of a nested SDFG (#2553)
+# Reproducer (never remove): ``host_data`` did not work for scalars or for an array that a nested SDFG takes through a
+# view (#2553)
 def test_host_data_holds_for_scalars_and_behind_views():
     sdfg = dace.SDFG("sum_into_a_scalar")
     sdfg.add_array("A", [8], dace.float64)
@@ -309,9 +305,8 @@ def test_a_frontend_callback_after_a_kernel_stays_on_the_host():
 
 
 def callback_in_a_map_sdfg() -> dace.SDFG:
-    """A map whose body calls back into Python, wired the way the frontend wires one; built by hand because the
-    frontend declines a callback whose result is assigned inside a ``dace.map``.
-    """
+    """A map with a callback inside, connected as the frontend does it. The frontend itself refuses a callback in a map
+    if the program uses its result."""
     sdfg = dace.SDFG("callback_in_a_map")
     sdfg.add_array("A", [8], dace.float64)
     sdfg.add_array("B", [8], dace.float64)
@@ -333,7 +328,7 @@ def callback_in_a_map_sdfg() -> dace.SDFG:
 
 
 def test_a_map_around_a_callback_becomes_a_loop():
-    """A kernel cannot issue a callback, so the map holding one is a loop without being named."""
+    """A kernel cannot issue a callback, so the map becomes a loop without any option."""
     sdfg = callback_in_a_map_sdfg()
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
@@ -341,7 +336,7 @@ def test_a_map_around_a_callback_becomes_a_loop():
 
 
 def callback_beside_kernels_sdfg() -> dace.SDFG:
-    """``B = 2 * A; B[1] = host_only(B[0]); A = B`` in one state, a kernel on each side of the callback."""
+    """``B = 2 * A; B[1] = host_only(B[0]); A = 2 * B`` in one state. The callback runs between two kernels."""
     sdfg = dace.SDFG("callback_beside_kernels")
     for name in "AB":
         sdfg.add_array(name, [8], dace.float64)
@@ -368,7 +363,7 @@ def callback_beside_kernels_sdfg() -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): the placement never settled on a callback and a kernel with a common array (#2553)
+# Reproducer (never remove): the pass did not finish if a callback and a kernel used the same array (#2553)
 def test_a_callback_beside_kernels_reads_and_writes_host_memory():
     sdfg = callback_beside_kernels_sdfg()
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})

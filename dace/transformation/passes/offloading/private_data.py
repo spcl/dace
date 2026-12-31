@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Give each kernel its own copy of a transient that it uses as private memory."""
+"""Gives each kernel its own copy of a transient that it uses as private memory."""
 
 import networkx as nx
 from ordered_set import OrderedSet
@@ -10,8 +10,8 @@ from dace.sdfg import SDFG, SDFGState, nodes
 
 
 def separate_private_data(sdfg: SDFG) -> None:
-    """Renames a transient that a kernel fills and reads in each iteration, if other code uses the name too. Under one
-    name it would be one buffer on the device, which all threads write."""
+    """Renames the private memory of a kernel if other code uses the same name. With a shared name, all threads would
+    write to one buffer on the device."""
     for name, users in helpers.kernels_touching(sdfg).items():
         desc = sdfg.arrays[name]
         if (
@@ -30,8 +30,8 @@ def separate_private_data(sdfg: SDFG) -> None:
 
 
 def is_private(kernel: nodes.MapEntry, state: SDFGState, name: str) -> bool:
-    """All iterations of ``kernel`` use the same elements of ``name``, and each writes them before it uses them. One
-    iteration alone has no other thread to race with, and may hand its value on."""
+    """Checks that all iterations of ``kernel`` use the same elements of ``name`` and that each iteration writes them
+    first. A kernel with one iteration does not count, because later code may read its value."""
     if kernel.map.range.num_elements() == 1:
         return False
     whole = subsets.Range.from_array(state.sdfg.arrays[name])
@@ -46,7 +46,7 @@ def is_private(kernel: nodes.MapEntry, state: SDFGState, name: str) -> bool:
     params = OrderedSet(kernel.map.params)
     if any(params & subset.free_symbols for _, subset in [*plain, *accumulated, *read]):
         return False
-    # An accumulation uses the old value, which no write into the same node can provide
+    # An accumulation reads the old value. A write into the same node has no order relative to it.
     uses = [(node, subset, True) for node, subset in read] + [(node, subset, False) for node, subset in accumulated]
     return bool(plain) and all(
         any(

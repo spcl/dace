@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Offloaded programs whose kernels or host code would read memory that nothing filled, or that others overwrite."""
+"""Kernels and host code never read memory that nothing filled or that other threads overwrite."""
 
 import ast
 
@@ -18,7 +18,8 @@ GPU = dace.StorageType.GPU_Global
 
 
 def two_kernels_with_a_temporary(scalar: bool, per_thread: bool = True) -> dace.SDFG:
-    """``B = A + 1``, then ``A = B + 1``, each through ``tmp``, inside the map; without ``per_thread``, ``tmp[i]``."""
+    """``B = A + 1``, then ``A = B + 1``. Each map goes through ``tmp[0]``, or through ``tmp[i]`` without
+    ``per_thread``."""
     sdfg = dace.SDFG(f"kernels_with_a_temporary_{int(scalar)}{int(per_thread)}")
     for name in ("A", "B"):
         sdfg.add_array(name, [256], dace.float64)
@@ -43,7 +44,7 @@ def two_kernels_with_a_temporary(scalar: bool, per_thread: bool = True) -> dace.
     return sdfg
 
 
-# Reproducer (never remove): two kernels that reuse the name of a private temporary shared one buffer (review of #2553)
+# Reproducer (never remove): two kernels with a private temporary of the same name shared one buffer (review of #2553)
 @pytest.mark.parametrize("scalar", (True, False))
 def test_each_kernel_has_its_own_private_temporary(scalar: bool):
     sdfg = two_kernels_with_a_temporary(scalar)
@@ -71,8 +72,8 @@ def test_kernels_with_private_temporaries_compute_their_values(scalar: bool):
     np.testing.assert_array_equal(a, np.arange(256.0) + 2)
 
 
-# Reproducer (never remove): the path around the branch never filled the host twin that is read after it
-# (review of #2553)
+# Reproducer (never remove): the path that skips the branch did not fill the twin that the host reads next (review of
+# #2553)
 def test_the_path_without_a_kernel_fills_what_the_host_reads_next():
     sdfg = fill_then_maybe_a_kernel.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations(simplify=False)
@@ -81,7 +82,7 @@ def test_the_path_without_a_kernel_fills_what_the_host_reads_next():
     after = [block for block in blocks[blocks.index(branch) + 1 :] if isinstance(block, dace.SDFGState)]
     readers = [state for state in after if "host_T" in {node.data for node in state.source_nodes()}]
     assert readers, "the host reads T after the branch"
-    # The states outside the branch are the ones that the path without a kernel runs.
+    # The path that skips the branch runs exactly these states.
     outside = [block for block in blocks[: blocks.index(readers[0])] if isinstance(block, dace.SDFGState)]
     assert ("T", "host_T") in [copy[:2] for state in outside for copy in copies(state)]
 
@@ -97,7 +98,8 @@ def test_a_branch_with_a_kernel_leaves_the_value_the_host_reads(c: int):
     assert b[0] == (5.0 if c > 1 else 3.0)
 
 
-# Reproducer (never remove): a memlet wider than the writes, or a diagonal write through a transient, hid a copy-in
+# Reproducer (never remove): the pass took a partial write for a full overwrite and skipped the copy to the device. The
+# memlet was too wide, or the write was diagonal
 @pytest.mark.parametrize("diagonal", (True, False))
 def test_a_partial_write_keeps_the_elements_it_skips(diagonal: bool):
     sdfg = dace.SDFG("partial_write")
@@ -117,7 +119,8 @@ def test_a_partial_write_keeps_the_elements_it_skips(diagonal: bool):
     assert ("A", "gpu_A") in [copy[:2] for copy in copies(sdfg)]
 
 
-# Reproducer (never remove): ``if A is not None`` became ``if host_A is not None``, which always holds (review of #2553)
+# Reproducer (never remove): ``if A is not None`` became ``if host_A is not None``, which is always true (review of
+# #2553)
 def test_a_none_test_reads_the_pointer_of_the_caller():
     sdfg = dace.SDFG("optional_on_the_device")
     sdfg.add_array("A", [256], dace.float64, storage=GPU)
@@ -138,7 +141,7 @@ def test_a_none_test_reads_the_pointer_of_the_caller():
     assert names == {"A"} and "host_A" not in sdfg.arrays
 
 
-# Reproducer (never remove): a condition read a view that the generated code does not declare (review of #2553)
+# Reproducer (never remove): a condition read a view that the generated code did not declare (review of #2553)
 def test_a_condition_on_a_view_of_device_data_is_refused():
     sdfg = dace.SDFG("condition_on_a_view")
     sdfg.add_array("A", [256], dace.float64)
@@ -183,7 +186,7 @@ def test_the_twin_of_external_memory_is_no_external_memory():
     assert sdfg.arrays["host_T"].lifetime != dace.dtypes.AllocationLifetime.External
 
 
-# Reproducer (never remove): simplify wrote the device twin of an integer from a host tasklet (review of #2553)
+# Reproducer (never remove): after ``simplify``, a host tasklet wrote an integer in device memory (review of #2553)
 def test_an_integer_sum_that_starts_on_the_host_is_still_valid_after_simplify():
     sdfg = count_then_fill.to_sdfg()
     sdfg.apply_gpu_transformations()
@@ -212,7 +215,7 @@ def table_through_a_view(A: dace.float64[4000]):
         A[i] = V[i % 2, 1]
 
 
-# Reproducer (never remove): the kernel got a host pointer to a folded table through a view of it (review of #2553)
+# Reproducer (never remove): a kernel read a constant table through a view and got a host pointer (review of #2553)
 def test_a_table_that_a_kernel_reads_through_a_view_is_in_device_memory():
     sdfg = table_through_a_view.to_sdfg()
     sdfg.apply_gpu_transformations(simplify=False)

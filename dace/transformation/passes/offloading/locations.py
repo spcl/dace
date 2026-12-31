@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Where each state wants its containers: on the host or on the device."""
+"""Finds out which containers each state needs on the host and on the device."""
 
 from typing import NamedTuple
 
@@ -13,14 +13,14 @@ from dace.transformation.passes.memlet_access_policies.helpers import enclosing_
 
 
 class Wants(NamedTuple):
-    """The containers a state needs on the device and on the host; they never overlap."""
+    """The containers that a state needs on the device and on the host. No container is in both sets."""
 
     gpu: OrderedSet[str]
     cpu: OrderedSet[str]
 
 
 class Locations:
-    """The wants of the states of one SDFG: kernels want what they access on the device, host code on the host."""
+    """Finds the containers that each state of one SDFG needs on each side."""
 
     def __init__(self, sdfg: SDFG) -> None:
         self.sdfg: SDFG = sdfg
@@ -60,8 +60,11 @@ class Locations:
         return used
 
     def of_states(self) -> dict[SDFGState, Wants]:
-        """The wants of every state. A copy in a loop runs on the device if one end is wanted there and no host code
-        uses either: host memory between two arrays on the device would cost two transfers in every iteration."""
+        """The containers that every state needs on each side.
+
+        A copy in a loop runs on the device if a kernel uses one of its arrays and host code uses neither. On the host,
+        it would need two transfers in every iteration.
+        """
         wants = {state: self.of_state(state) for state in self.sdfg.states()}
         gpu = OrderedSet(name for state in wants.values() for name in state.gpu)
         cpu = OrderedSet(name for state in wants.values() for name in state.cpu)
@@ -83,7 +86,7 @@ class Locations:
         return wants
 
     def copied_pairs(self, state: SDFGState) -> list[OrderedSet[str]]:
-        """The two arrays of each copy of ``state`` outside every map, behind their views."""
+        """The two arrays of each copy outside every map. A view counts as its container."""
         top_level = state.scope_children()[None]
         pairs = []
         for edge in state.edges():
@@ -97,7 +100,7 @@ class Locations:
 
 
 def get_data_used_by_access_nodes(sdfg: SDFG, state: SDFGState, node: nodes.Node, downstream: bool) -> OrderedSet[str]:
-    """Arrays reachable from ``node`` through access nodes, along copies and ordering edges."""
+    """The arrays that ``node`` reaches through access nodes alone. Follows copies and empty memlets."""
     arrays: OrderedSet[str] = OrderedSet()
     visited: OrderedSet[nodes.Node] = OrderedSet()
     stack = [node]

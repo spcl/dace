@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Graphs and helpers of more than one offloading test."""
+"""Graphs and helper functions for several offloading tests."""
 
 import contextlib
 from collections.abc import Iterator
@@ -15,18 +15,18 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToGPU
 
 N = dace.symbol("N")
-#: Below this extent the host arm of ``later_arm_writes_then_gap_then_host_read`` runs, which leaves ``T`` unwritten.
+#: For a smaller ``N``, ``later_arm_writes_then_gap_then_host_read`` takes the host arm and leaves ``T`` unwritten.
 SMALL = 4
 
 
 def map_guids(sdfg: dace.SDFG, label: str) -> list[str]:
-    """The GUIDs of the maps of ``sdfg`` with that label, nested SDFGs included."""
+    """The GUIDs of the maps with this label in ``sdfg`` and its nested SDFGs."""
     maps = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
     return [entry.guid for entry in maps if entry.map.label == label]
 
 
 def offloaded(sdfg: dace.SDFG) -> dace.SDFG:
-    """``sdfg`` itself, offloaded."""
+    """Offloads ``sdfg`` in place and returns it."""
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg
@@ -34,8 +34,8 @@ def offloaded(sdfg: dace.SDFG) -> dace.SDFG:
 
 @contextlib.contextmanager
 def cuda_backend() -> Iterator[None]:
-    """The backend whatever this machine has: with another one, or none, some library nodes fall back to a CPU library,
-    which cannot use the device memory they get. The backend is cached, so the cache is cleared on both ends."""
+    """Selects the CUDA backend on every machine. Without it, some library nodes use a CPU library, which cannot read
+    device memory. ``get_gpu_backend`` caches its result, so the function clears the cache before and after."""
     with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
         common.get_gpu_backend.cache_clear()
         try:
@@ -45,7 +45,7 @@ def cuda_backend() -> Iterator[None]:
 
 
 class Copy(NamedTuple):
-    """An edge between two access nodes, in a state of ``region``."""
+    """An edge between two access nodes in a state of ``region``."""
 
     source: str
     target: str
@@ -53,7 +53,7 @@ class Copy(NamedTuple):
 
 
 def copies(region: ControlFlowRegion) -> list[Copy]:
-    """Every copy in ``region``, the regions and the SDFGs nested in it included."""
+    """All copies in ``region``, including nested regions and nested SDFGs."""
     return [
         Copy(node.data, edge.dst.data, state.parent_graph)
         for node, state in region.all_nodes_recursive()
@@ -80,7 +80,7 @@ def loop_then_host_read(A: dace.float64[N], B: dace.float64[N]):
 
 
 def copy_that_adds_to_an_array() -> dace.SDFG:
-    """``T = 2 * A`` in a kernel, then ``B += T`` as a copy with a WCR."""
+    """A kernel computes ``T = 2 * A``. A copy with a WCR then computes ``B += T``."""
     sdfg = dace.SDFG("copy_that_adds_to_an_array")
     for name in "AB":
         sdfg.add_array(name, [N], dace.float64)
@@ -96,7 +96,7 @@ def copy_that_adds_to_an_array() -> dace.SDFG:
 
 
 def dots_added_up_by_a_host_map() -> dace.SDFG:
-    """``for h: B[0] += dot(A[2 * h : 2 * h + 2], A[2 * h : 2 * h + 2])`` with a dot that only the host can issue."""
+    """``for h: B[0] += dot(A[2 * h : 2 * h + 2], A[2 * h : 2 * h + 2])``. Only the host can issue the dot product."""
     sdfg = dace.SDFG("dots_added_up_by_a_host_map")
     for name in "AB":
         sdfg.add_array(name, [N], dace.float64)
@@ -117,7 +117,8 @@ def dots_added_up_by_a_host_map() -> dace.SDFG:
 
 
 def kernel_range_read_from_an_array(written_by_a_kernel: bool) -> dace.SDFG:
-    """``for i in map[0 : n[0]]: B[i] = n[1] * A[i]``, where a kernel before it can set ``n[0]`` in the same state."""
+    """``for i in map[0 : n[0]]: B[i] = n[1] * A[i]``. With ``written_by_a_kernel``, a kernel in the same state first
+    sets ``n[0]``."""
     sdfg = dace.SDFG(f"kernel_range_read_from_an_array_{written_by_a_kernel}")
     for name in "AB":
         sdfg.add_array(name, [N], dace.float64)
@@ -148,8 +149,8 @@ def kernel_range_read_from_an_array(written_by_a_kernel: bool) -> dace.SDFG:
 
 
 def nested_body_reading_a_device_scalar(in_condition: bool) -> dace.SDFG:
-    """``e = T[3]`` beside a kernel that reads ``T``, bound to a nested SDFG whose host code reads it: on an
-    interstate edge or in a branch condition."""
+    """A tasklet computes ``e = T[3]`` beside a kernel that reads ``T``. A nested SDFG then reads ``e`` in a condition
+    or on an interstate edge."""
     body = dace.SDFG("body")
     body.add_scalar("e", dace.float64)
     body.add_array("B", [N], dace.float64)
@@ -216,7 +217,8 @@ def loop_ending_in_branches(A: dace.float64[N], B: dace.float64[N], c: dace.int6
 
 
 def later_arm_writes_then_gap_then_host_read() -> dace.SDFG:
-    """``if N < SMALL: X[0] = 1`` else ``T = 2 * A`` in a kernel; an empty state; then ``out = T[0]`` on the host."""
+    """``if N < SMALL: X[0] = 1``, else a kernel computes ``T = 2 * A``. An empty state follows. The host then computes
+    ``out = T[0]``."""
     sdfg = dace.SDFG("later_arm_writes_then_gap_then_host_read")
     sdfg.add_array("A", [N], dace.float64)
     sdfg.add_array("X", [1], dace.float64)
@@ -269,7 +271,8 @@ def count_then_fill(A: dace.float64[2000], B: dace.int64[2000], k: dace.int64):
 
 
 def two_host_tasklets_beside_a_kernel_then_an_interstate_read() -> dace.SDFG:
-    """Two unconnected host tasklets get two size-1 wrappers that fuse; the next edge reads ``B[0]``."""
+    """Two independent tasklets beside a kernel. Each becomes a kernel, and the two are fused. The next edge reads
+    ``B[0]``."""
     sdfg = dace.SDFG("two_host_tasklets_beside_a_kernel_then_an_interstate_read")
     for name, size in (("A", 16), ("B", 16), ("C", 1), ("D", 1), ("E", 16)):
         sdfg.add_array(name, [size], dace.float64)
@@ -297,7 +300,8 @@ def two_host_tasklets_beside_a_kernel_then_an_interstate_read() -> dace.SDFG:
     )
     sdfg.add_edge(mixed, after, dace.InterstateEdge(assignments={"k": "B[0]"}))
     sdfg.validate()
-    # What ``apply_gpu_storage`` does to a signature; the edge reads device memory until copies exist.
+    # Store all arguments on the device, like ``apply_gpu_storage``. The edge reads device memory until the pass inserts
+    # copies.
     for desc in sdfg.arrays.values():
         desc.storage = dtypes.StorageType.GPU_Global
     return sdfg

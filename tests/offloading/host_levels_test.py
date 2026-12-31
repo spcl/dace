@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Host levels below the top: a map that launches from the host becomes a loop, and a nested SDFG at a host level places
-its own data."""
+"""Maps that only launch work become loops on the host, and nested SDFGs outside every map run host code and kernels."""
 
 import sys
 
@@ -20,7 +19,7 @@ N = dace.symbol("N")
 
 
 def row_sums_with_a_device_reduce() -> dace.SDFG:
-    """A map over rows around a reduce whose chosen expansion is a host-issued cub call."""
+    """A map over rows with a reduction inside. The chosen expansion is a cub call that only the host can issue."""
     sdfg = dace.SDFG("row_sums_with_a_device_reduce")
     sdfg.add_array("A", [8, 64], dace.float64)
     sdfg.add_array("out", [8], dace.float64)
@@ -35,7 +34,7 @@ def row_sums_with_a_device_reduce() -> dace.SDFG:
 
 
 def test_a_map_around_a_host_issued_library_call_launches_it_from_the_host():
-    """A cub device reduce cannot be issued from a kernel, so the map around it becomes a loop on the host."""
+    """A kernel cannot issue a cub device reduce, so the map around it becomes a loop."""
     sdfg = row_sums_with_a_device_reduce()
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
@@ -105,8 +104,8 @@ def test_a_nested_host_level_computes_what_numpy_computes():
 
 
 def body_reading_a_device_element_on_the_host() -> dace.SDFG:
-    """``A`` handed over in device memory and bound whole to ``s`` of a nested SDFG whose host loop adds ``s[0]``
-    to every ``out[i]``."""
+    """``A`` is stored on the device. A nested SDFG takes it as ``s``, and its host loop adds ``s[0]`` to each
+    ``out[i]``."""
     body = dace.SDFG("add_on_the_host")
     body.add_array("s", [8], dace.float64)
     body.add_array("out", [8], dace.float64)
@@ -132,9 +131,9 @@ def body_reading_a_device_element_on_the_host() -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): host code in a nested SDFG read an element of device memory (npbench azimint_hist)
+# Reproducer (never remove): host code in a nested SDFG read an element from device memory (npbench azimint_hist)
 def test_a_device_element_a_body_reads_on_the_host_is_staged_on_the_host():
-    """npbench azimint_hist: an element of device memory read by host code in the body."""
+    """The tasklet of the nested SDFG only reads host memory."""
     sdfg = body_reading_a_device_element_on_the_host()
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
@@ -156,8 +155,8 @@ def test_a_device_element_staged_for_a_host_body_computes_what_numpy_computes():
 
 
 def device_scalar_bound_through_a_host_map() -> dace.SDFG:
-    """``for jb in map[0:2]: B[jb] = body(s=A)`` with the scalar ``A`` in device memory, which the body's host tasklet
-    reads through ``s``."""
+    """``for jb in map[0:2]: B[jb] = body(s=A)``. The scalar ``A`` is stored on the device, and a host tasklet reads it
+    as ``s``."""
     body = dace.SDFG("read_s")
     body.add_scalar("s", dace.float64)
     body.add_symbol("jb", dace.int64)
@@ -179,10 +178,10 @@ def device_scalar_bound_through_a_host_map() -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): the copy of a scalar bound through a host map read from a node outside its scope
-# (0262dfdc40)
+# Reproducer (never remove): a nested SDFG in a host map took a scalar. The copy of the scalar read a node outside its
+# scope (0262dfdc40)
 def test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_memory():
-    """The body of a map that becomes a loop is a host level: its host tasklet reads a copy of ``A``."""
+    """The map becomes a loop, so its tasklet runs on the host and reads the twin of ``A``."""
     sdfg = device_scalar_bound_through_a_host_map()
     ppl.Pipeline([PrepareForOffloading(host_maps=map_guids(sdfg, "blocks")), OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
@@ -194,7 +193,8 @@ def test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_me
     assert state.sdfg.arrays[read.data.data].storage != dtypes.StorageType.GPU_Global, read.data
 
 
-# Reproducer (never remove): the body read a device pointer in its condition; a read on an edge never settled (#2553)
+# Reproducer (never remove): a condition in a nested SDFG read a device pointer, and the pass did not finish for a read
+# on an edge (#2553)
 @pytest.mark.parametrize("in_condition", [False, True])
 def test_a_scalar_a_nested_body_reads_on_the_host_is_bound_to_host_memory(in_condition):
     sdfg = nested_body_reading_a_device_scalar(in_condition)

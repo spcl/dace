@@ -3256,12 +3256,12 @@ class SDFG(ControlFlowRegion):
         host_maps: Sequence[str] | None = None,
         host_data: Sequence[str] | None = None,
     ) -> None:
-        """Offloads the SDFG to the accelerator with ``OffloadToGPU``, in place.
+        """Offloads the SDFG to the GPU in place.
 
         :param validate: Validate the SDFG afterwards.
         :param simplify: Simplify the SDFG afterwards.
-        :param host_maps: GUIDs of maps that are not offloaded. The maps in them are, unless they are named too.
-        :param host_data: Names of data that is not offloaded, and with it all code that accesses it.
+        :param host_maps: GUIDs of maps that stay on the host. A map inside them becomes a kernel unless you name it too.
+        :param host_data: Names of data that stays on the host. All code that uses this data stays there too.
         """
         # Avoiding import loops
         from dace.transformation import pass_pipeline as ppl

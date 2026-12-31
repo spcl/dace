@@ -24,9 +24,11 @@ program. The method runs two passes. Then it simplifies and validates the SDFG.
 
     1. :class:`~dace.transformation.passes.offloading.prepare_for_offloading.PrepareForOffloading` makes the kernels.
        Top-level maps and library nodes become kernels. Maps inside a kernel run sequentially, except thread-block maps.
-       A tasklet outside every map becomes a size-1 kernel if it shares data with a kernel in its state.
+       A tasklet outside every map becomes a kernel with one iteration if it shares data with a kernel in its state. If
+       the state has no kernel, the kernels of the innermost loop around it count.
     2. :class:`~dace.transformation.passes.offloading.offload_to_gpu.OffloadToGPU` places the data. It follows the whole
-       control flow and copies an array where it changes between host and device. The copies of a branch stay inside it.
+       control flow. It inserts a copy where the program needs an array on the other side. The copies that only one branch
+       needs stay inside that branch.
 
 **Arguments**: You choose the storage of each argument. An argument in host memory gets a copy on the device if a kernel
 uses it. The copy of ``A`` is called ``gpu_A``, with a number at the end if the program already uses that name. Kernels
@@ -87,7 +89,7 @@ It raises ``NotImplementedError`` for programs that it does not support:
     * A condition tests an array on the device for ``None`` and also reads it, or an interstate edge tests it. Test for
       ``None`` in a condition of its own.
     * A kernel writes a scalar with an opaque type.
-    * Only an empty memlet orders a host map and a kernel in one state. Put the map in a state of its own.
+    * An empty memlet leads directly from a kernel to a map on the host. Put the map in a state of its own.
 
 **Threads**: Each Map scope that has a ``GPU_Device`` schedule will create a GPU kernel call. The number of blocks,
 and threads in each block, are determined by the Map's parameters. The number of elements in a ``GPU_Device`` map will

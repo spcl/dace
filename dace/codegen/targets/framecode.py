@@ -63,7 +63,7 @@ def constant_as_stored(desc: data.Array, value: Any) -> np.ndarray:
 
 
 def prints_as_literals(values: np.ndarray) -> bool:
-    """Whether ``str`` prints every element of ``values`` as a C++ literal."""
+    """Checks whether ``str`` prints every element of ``values`` as a C++ literal."""
     if values.dtype.kind == "f":
         return bool(np.isfinite(values).all())
     if values.dtype.kind == "i":  # C++ has no literal for the smallest 64-bit integer
@@ -203,7 +203,7 @@ class DaCeCodeGenerator:
             if isinstance(csttype, data.Array):
                 stored = constant_as_stored(csttype, cstval)
                 const_str = "constexpr " + csttype.dtype.ctype + " " + cstname + "[" + str(stored.size) + "] = {"
-                # sym2cpp where str prints no C++ literal (a bool, an infinity); it is slow, and tables can be large
+                # sym2cpp prints every value correctly, but it is slow for large tables
                 literal = str if prints_as_literals(stored) else sym2cpp
                 const_str += ", ".join(literal(value) for value in stored.flat) + "};\n"
                 callsite_stream.write(const_str, sdfg)

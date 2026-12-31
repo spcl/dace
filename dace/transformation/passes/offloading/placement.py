@@ -1,18 +1,30 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Place every container on the side that runs it, and copy where a container changes sides.
+"""Decides where each container is stored and where the program copies it.
 
-One walk over the structured control flow carries ``where``, the side each container is on, from block to block.
-A block wants some containers on one side; the ones that are elsewhere are copied right before it, and its
-accesses are renamed to the twin on the side they run. Regions end where they began, so a copy is never
-placed on a path that does not need it:
+A *side* is the host or the device. A *container* is an array with storage of its own. Its *home* is the side where it
+is stored, and its *twin* is its copy on the other side. A *kernel* is a map or a library node that runs on the device.
+All other code is *host code*, including conditions and interstate edges.
 
-* a loop is entered where its body first uses each container, and every path back to the header (the end of the
-  body, ``continue``) and out of it (``break``) restores that location, so the loop's copy-in runs once;
-  A container with no location at the loop entry ends each iteration on the side it is stored on;
-* the arms of a conditional meet where the first arm leaves each container, or where it was before the
-  conditional if no ``else`` makes the arms exhaustive; every other arm copies at its end;
-* an optional container may be None where a branch guards it, so a branch never moves it for the blocks around it;
-* a ``return`` and the end of the SDFG restore the containers of the signature to the side they came in on.
+The pass visits the blocks in program order and tracks which side holds the current value of each container. If a block
+needs a container on the other side, the pass inserts a copy before it. These rules apply:
+
+* State: kernels need their containers on the device. Host code needs them on the host.
+* Loop: the copies for the first use of each container run once, before the loop. Every iteration ends with each
+  container on the side where the loop started, or at its home if it had no side yet.
+* Conditional: all arms end with a container on the same side. If there is an ``else``, the first arm that reaches the
+  end decides. Otherwise the side from before the conditional counts.
+* Optional container: a conditional does not change its side, because it may be None outside the arm.
+* Return and end of the SDFG: each container that outlives the call goes back to its home.
+
+For example, ``A`` is stored on the host, and a loop runs a kernel and a Python callback. The pass inserts four copies::
+
+    copy A -> gpu_A
+    for t in range(T):
+        kernel(gpu_A)
+        copy gpu_A -> A
+        callback(A)
+        copy A -> gpu_A  # for the next iteration
+    copy gpu_A -> A
 """
 
 from collections.abc import Iterable
@@ -36,12 +48,12 @@ from dace.transformation.passes.offloading.full_overwrite import overwrites_all_
 from dace.transformation.passes.offloading.locations import Wants
 from dace.transformation.passes.offloading.twins import Copy, Twins, place_views_and_streams
 
-#: Container name -> True when it is on the device, False on the host.
+#: The side of each container: True for the device, False for the host.
 Where = dict[str, bool]
 
 
 class Placement:
-    """Place the containers of one SDFG, given what each of its states wants; run it with :meth:`apply`."""
+    """Places the containers of one SDFG. ``wants`` lists the containers that each state needs on each side."""
 
     def __init__(self, sdfg: SDFG, wants: dict[SDFGState, Wants]) -> None:
         self.sdfg = sdfg
@@ -52,8 +64,8 @@ class Placement:
             for name, desc in sdfg.arrays.items()
             if not desc.transient and helpers.is_array(name, sdfg)
         }
-        # Never placed: a transient that one kernel holds, and a shared-memory or register container that no device
-        # code uses. Code generation picks the storage of the first inside its kernel.
+        # These containers keep their storage. Code generation picks the storage of a transient that only one kernel
+        # uses. No kernel uses the others, which are in shared memory or registers.
         touching = helpers.kernels_touching(sdfg)
         on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
         self.scope_local = OrderedSet(
@@ -69,11 +81,11 @@ class Placement:
         )
         self.fixed_storage = OrderedSet(self.scope_local)
         self.copies: list[Copy] = []
-        # The first copy of an argument stands at the entry of the SDFG, unless a loop or a branch comes before it: a
-        # run of kernels stays free of host states, which GPUPersistentKernel needs.
+        # The first copy of an argument runs at the entry of the SDFG if no loop or branch comes earlier. No copy then
+        # separates two kernels, as ``GPUPersistentKernel`` requires.
         self.seen: OrderedSet[str] = OrderedSet()
         self.at_entry = True
-        # A transient that outlives the call is found, and left, where the program uses it first.
+        # The home of a transient that outlives the call is the side of its first use.
         first: Where = {}
         self.first_uses(sdfg, first)
         for name, on_gpu in first.items():
@@ -83,7 +95,7 @@ class Placement:
                 self.initial[name] = on_gpu
 
     def apply(self) -> None:
-        """Rename the accesses and insert the copies."""
+        """Renames the accesses and inserts the copies."""
         where, last = self.walk(self.sdfg, dict(self.initial), {})
         if where is not None:
             self.restore(where, self.initial, self.sdfg, last, before=False)
@@ -91,14 +103,14 @@ class Placement:
         place_views_and_streams(self.sdfg)
 
     def walk(self, region: ControlFlowRegion, where: Where, loop_entry: Where) -> tuple[Where | None, ControlFlowBlock]:
-        """Walk ``region`` from ``where``; return where it ends (None if it leaves through ``return``, ``break`` or
-        ``continue``) and its last block. ``loop_entry`` is where the innermost loop around it is entered."""
+        """Visits the blocks of ``region``. ``where`` holds the sides at its start, ``loop_entry`` those at the start of
+        the loop around it. Returns the last block and the sides at the end, which are None if no path gets there."""
         blocks = list(region.bfs_nodes())
         current: Where | None = where
         for index, block in enumerate(blocks):
             assert current is not None
             reads = self.edge_reads(region, block)
-            if reads:  # an interstate edge is host code: copy right after the block it leaves
+            if reads:  # the edge is host code: copy after the previous block
                 self.move(current, dict.fromkeys(reads, False), region, blocks[index - 1], before=False)
                 for edge in region.in_edges(block):
                     edge.data.replace_dict(self.twins.host_names(reads), replace_keys=False)
@@ -129,7 +141,7 @@ class Placement:
             accesses = [node for node in state.data_nodes() if node.data == name]
             if where.get(name) is False and len(accesses) == 1 and state.out_degree(accesses[0]) == 0:
                 if overwrites_all_elements(state, accesses[0]):
-                    where[name] = True  # nothing reads the value a copy right before the kernel would bring
+                    where[name] = True  # the kernel needs no old values, so no copy
         self.move(where, targets, region, state, before=True)
         self.seen |= OrderedSet(node.data for node in state.data_nodes())
         self.twins.rename_in_state(state, where)
@@ -163,14 +175,13 @@ class Placement:
         for _, end, _ in exits:
             for name, on_gpu in self.homes(end).items():
                 meeting.setdefault(name, on_gpu)
-        # A path without a location left the container at home, where a state of plain copies may have filled it.
+        # A path that never used a container left it at home. Copies outside every map may have filled it there.
         for arm, end, last in exits:
             self.restore({**self.homes(meeting), **end}, meeting, arm, last, before=False)
         return meeting
 
     def first_uses(self, region: ControlFlowRegion, entry: Where) -> None:
-        """Where ``region`` first uses each container, in program order; the first use wins. The use of an optional
-        container in a branch does not count."""
+        """Adds to ``entry`` the side of the first use of each container. Skips optional containers in arms."""
         for block in region.bfs_nodes():
             for name in self.edge_reads(region, block):
                 entry.setdefault(name, False)
@@ -196,11 +207,8 @@ class Placement:
     def move(
         self, where: Where, targets: Where, region: ControlFlowRegion, block: ControlFlowBlock, before: bool
     ) -> None:
-        """Put each container of ``targets`` where it is wanted, copying the ones that are elsewhere next to ``block``.
-
-        A container with no location yet is placed on that side without a copy: a transient lives on the side of
-        its first use.
-        """
+        """Copies each container of ``targets`` that is on the other side, next to ``block``. A container without a side
+        needs no copy: a transient is stored on the side of its first use."""
         moved: dict[tuple[bool, bool], OrderedSet[str]] = {}
         for name, on_gpu in targets.items():
             if name in self.scope_local:
@@ -208,7 +216,7 @@ class Placement:
             current = where.get(name)
             first = before and region is self.sdfg and self.at_entry and name in self.initial and name not in self.seen
             self.seen.add(name)
-            if current is None and name in self.fixed_storage:  # placed on another path, which left it at home
+            if current is None and name in self.fixed_storage:  # another path placed it and left it at home
                 current = helpers.is_array_stored_on_GPU(self.sdfg, name)
             where[name] = on_gpu
             if current is None:
@@ -219,13 +227,12 @@ class Placement:
             self.copies.append(Copy(region, region.start_block if first else block, before, names, to_gpu))
 
     def homes(self, names: Iterable[str]) -> Where:
-        """The side each container is stored on."""
         return {name: helpers.is_array_stored_on_GPU(self.sdfg, name) for name in names}
 
     def restore(
         self, where: Where, reference: Where, region: ControlFlowRegion, block: ControlFlowBlock, before: bool
     ) -> None:
-        """Copy the containers that ``where`` has somewhere else than ``reference`` back, next to ``block``."""
+        """Copies each container of ``where`` back to its side in ``reference``."""
         targets = {name: on_gpu for name, on_gpu in reference.items() if name in where}
         self.move(where, targets, region, block, before)
 
@@ -240,6 +247,6 @@ class Placement:
         self.fixed_storage.add(name)
 
     def edge_reads(self, region: ControlFlowRegion, block: ControlFlowBlock) -> OrderedSet[str]:
-        """The arrays the interstate edges into ``block`` read."""
+        """The arrays that the interstate edges into ``block`` read."""
         reads = helpers.interstate_reads(self.sdfg, region.in_edges(block))
         return OrderedSet(name for name in reads if helpers.is_array(name, self.sdfg))

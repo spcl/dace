@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Whether a kernel overwrites a container completely, so that nothing needs its old contents."""
+"""Checks whether a kernel overwrites a whole container. The old contents then need no copy."""
 
 import sympy
 
@@ -11,12 +11,11 @@ from dace.sdfg.graph import MultiConnectorEdge
 
 def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
     """
-    Checks whether a state overwrites a data container completely, such that its previous contents are not necessary.
-    Writes through views are followed to the nodes that write the view.
+    Checks whether a single write sets all elements of a container. Follows writes through views.
 
     :param state: The state that contains the access node.
-    :param node: The access node of the container that is written.
-    :return: True if one of the writes to the access node sets all elements, or False if this is not certain.
+    :param node: The access node of the written container.
+    :return: True if one of the writes surely sets all elements, else False.
     """
     full_subset = subsets.Range.from_array(node.desc(state.sdfg))
     for edge in state.in_edges(node):
@@ -24,19 +23,19 @@ def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
             continue
         writes = list(state.memlet_tree(edge))
         if sum(not isinstance(write.src, nodes.ExitNode) for write in writes) != 1:
-            continue  # the union of several writes may have a gap between them
+            continue  # several writes may leave a gap between them
         for write in writes:
             if write.data.dynamic or write.data.wcr is not None:
                 break
             if isinstance(write.src, (nodes.NestedSDFG, nodes.LibraryNode)):
-                break  # its memlet is what it may write, and it may keep old values
+                break  # it may write less than its memlet says
             if isinstance(write.src, (nodes.Tasklet, nodes.AccessNode)) and not writes_without_gaps(state, write, node):
                 break
             volume, size = write.data.volume, write.data.get_dst_subset(write, state).num_elements()
             if volume / size != sympy.floor(volume / size):
                 break
             if isinstance(write.src, nodes.AccessNode) and isinstance(write.src.desc(state.sdfg), data.View):
-                # If the view is of the written container, the memlet only describes the viewed elements
+                # The memlet only describes the elements of the view. The writes to the view must cover it too.
                 view_edge = sdutil.get_view_edge(state, write.src)
                 writes_view = view_edge is not None and view_edge.src is write.src
                 if writes_view and not overwrites_all_elements(state, write.src):
@@ -47,8 +46,8 @@ def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
 
 
 def writes_without_gaps(state: SDFGState, write: MultiConnectorEdge, target: nodes.AccessNode) -> bool:
-    """The maps between ``write`` and ``target`` skip no element: each index follows one parameter at most, in steps no
-    longer than what one iteration writes, and each parameter moves one index at most."""
+    """Checks that the maps around ``write`` skip no element of ``target``. Each index may depend on one map parameter,
+    and each parameter may move one index. A step may not be longer than what one iteration writes."""
     scopes = state.scope_dict()
     steps: dict[str, symbolic.SymbolicType] = {}
     scope = scopes[write.src]

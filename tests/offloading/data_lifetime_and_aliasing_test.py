@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Programs whose values the offloading lost or refused: names that clash with a twin, early returns, values that
-outlive a call, streams, references, and nested SDFGs that share a container."""
+"""Offloading keeps the values of a program or refuses it. The programs use names like those of twins, early returns,
+persistent containers, streams, references and containers that a nested SDFG gets twice."""
 
 import pytest
 from shared_graphs import copies, cuda_backend, offloaded
@@ -28,7 +28,7 @@ def add_kernel(state: dace.SDFGState, code: str, reads: dict[str, str], write: s
 
 
 def add_host_copy(state: dace.SDFGState, read: str, write: str) -> None:
-    """``write = read`` in a tasklet outside every map; ``read`` can be a literal."""
+    """Adds a tasklet outside every map that computes ``write = read``. ``read`` can be a literal."""
     tasklet = state.add_tasklet("host", {"x"} if "[" in read else {}, {"y"}, "y = x" if "[" in read else f"y = {read}")
     if "[" in read:
         state.add_edge(state.add_read(read.split("[")[0]), None, tasklet, "x", Memlet(read))
@@ -45,12 +45,13 @@ def add_branch(sdfg: dace.SDFG, after: dace.SDFGState) -> tuple[ConditionalBlock
 
 
 def offload(sdfg: dace.SDFG) -> list[tuple[str, str]]:
-    """Offload ``sdfg``; return its copies as ``(from, to)``."""
+    """Offloads ``sdfg`` and returns its copies as ``(from, to)``."""
     sdfg.validate()
     return [(copy.source, copy.target) for copy in copies(offloaded(sdfg))]
 
 
-# Reproducer (never remove): the array gpu_x of the program served as device memory for x, and was overwritten (#2553)
+# Reproducer (never remove): the pass used the array ``gpu_x`` of the program as the twin of ``x`` and overwrote it
+# (#2553)
 def test_an_argument_named_as_a_twin_is_left_alone():
     sdfg = program("x", "host_x", "gpu_x")
     add_kernel(sdfg.add_state(), "o = a + b", {"a": "x[i]", "b": "host_x[i]"}, "gpu_x[i]")
@@ -61,7 +62,8 @@ def test_an_argument_named_as_a_twin_is_left_alone():
     )
 
 
-# Reproducer (never remove): a length-1 argument was copied back at the end only, so a return lost its value (#2553)
+# Reproducer (never remove): a length-1 argument was only copied back at the end, so an early return lost its value
+# (#2553)
 def test_a_return_keeps_a_length_one_result():
     sdfg = program("B")
     sdfg.add_array("out", [1], dace.float64)
@@ -74,7 +76,7 @@ def test_a_return_keeps_a_length_one_result():
     assert [node.data for node in first.sink_nodes()] == ["out"]
 
 
-# Reproducer (never remove): an optional length-1 argument was read ahead of its guard: None crashed (#2553)
+# Reproducer (never remove): an optional length-1 argument was read before the test for None, which crashed (#2553)
 def test_an_optional_length_one_argument_is_read_behind_its_guard_only():
     sdfg = program("B")
     sdfg.add_array("maybe", [1], dace.float64)
@@ -87,7 +89,8 @@ def test_an_optional_length_one_argument_is_read_behind_its_guard_only():
     assert readers == [inside]
 
 
-# Reproducer (never remove): a map around ``float(a)`` became a host loop because a callback is called ``f`` (#2553)
+# Reproducer (never remove): a map with ``float(a)`` became a loop, because the program has a callback named ``f``
+# (#2553)
 def test_a_callback_is_recognized_by_its_whole_name():
     sdfg = program("A", "B")
     sdfg.add_symbol("f", dtypes.callback(None, dace.float64))
@@ -96,7 +99,7 @@ def test_a_callback_is_recognized_by_its_whole_name():
     assert entry.map.schedule == dace.ScheduleType.GPU_Device
 
 
-# Reproducer (never remove): the kernel of the next call read a persistent container without what the host wrote last
+# Reproducer (never remove): the next call read an old value of a persistent container, which the host wrote last
 # (#2553)
 def test_a_persistent_container_ends_a_call_where_the_next_one_reads_it():
     sdfg = program("A")
@@ -110,7 +113,7 @@ def test_a_persistent_container_ends_a_call_where_the_next_one_reads_it():
     assert read != written and copies.count((written, read)) == 1, copies
 
 
-# Reproducer (never remove): the only write of a scalar moved into a kernel that may have no iteration (#2553)
+# Reproducer (never remove): the only write of a scalar moved into a map, which may have no iteration (#2553)
 def test_a_scalar_that_is_read_again_is_not_written_in_a_kernel():
     sdfg = program("A", "B", "C")
     sdfg.add_scalar("s", dace.float64, transient=True)
@@ -139,7 +142,7 @@ def test_a_stream_that_a_kernel_fills_is_on_the_device():
         assert sdfg.generate_code()
 
 
-# Reproducer (never remove): a kernel got the twin of a reference, which nothing sets (#2553)
+# Reproducer (never remove): a kernel used the twin of a reference, but nothing sets the twin (#2553)
 def test_a_reference_in_a_kernel_is_refused():
     sdfg = program("A")
     sdfg.add_reference("r", [N], dace.float64)
@@ -151,8 +154,8 @@ def test_a_reference_in_a_kernel_is_refused():
 
 
 def body_with_a_kernel_beside_a_kernel(written: str) -> dace.SDFG:
-    """A nested SDFG fills ``written`` in a kernel, then reads ``a[0]`` on the host. It takes ``A`` as ``a``, and as
-    ``b`` too if that is what it writes; else it writes ``C``, next to a kernel that reads ``A``."""
+    """A nested SDFG fills ``written`` in a kernel and then reads ``a[0]`` on the host. ``a`` is ``A``. If ``written``
+    is ``b``, it is ``A`` too. If it is ``c``, it is ``C``, and another kernel beside the nested SDFG reads ``A``."""
     body = dace.SDFG("body")
     for name in ("a", written, "out"):
         body.add_array(name, [N], dace.float64)
@@ -170,14 +173,13 @@ def body_with_a_kernel_beside_a_kernel(written: str) -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): the host read its copy of one connector after a kernel wrote the container through
-# another one (#2553)
+# Reproducer (never remove): a nested SDFG got one container through two connectors. A kernel wrote it through one, and
+# the host read an old copy through the other (#2553)
 def test_a_container_bound_twice_is_copied_before_the_host_reads_it():
     assert offload(body_with_a_kernel_beside_a_kernel(written="b")) == [("gpu_A", "A")]
 
 
-# Reproducer (never remove): a nested SDFG that launches a kernel was refused beside a kernel that reads the same
-# array (#2553)
+# Reproducer (never remove): a nested SDFG with a kernel was refused if a kernel beside it read the same array (#2553)
 def test_a_nested_sdfg_beside_a_kernel_on_the_same_array_is_offloaded():
     sdfg = body_with_a_kernel_beside_a_kernel(written="c")
     offload(sdfg)
@@ -198,7 +200,8 @@ def scalar_or_stream_read_by_a_kernel(source: str) -> tuple[dace.SDFG, dace.SDFG
     return sdfg, state, scalar
 
 
-# Reproducer (never remove): the write of a scalar moved into a kernel, and a branch read it uninitialized (#2553)
+# Reproducer (never remove): the write of a scalar moved into a kernel, so a later branch read an undefined value
+# (#2553)
 def test_a_scalar_that_a_branch_reads_is_not_written_in_a_kernel():
     sdfg, state, scalar = scalar_or_stream_read_by_a_kernel("A")
     branch, arm = ConditionalBlock("branch"), ControlFlowRegion("arm", sdfg=sdfg)
@@ -210,14 +213,14 @@ def test_a_scalar_that_a_branch_reads_is_not_written_in_a_kernel():
     assert state.scope_dict()[scalar] is None
 
 
-# Reproducer (never remove): the pop of a stream moved into a kernel, which popped once per iteration (#2553)
+# Reproducer (never remove): the pop of a stream moved into a kernel and ran once per iteration (#2553)
 def test_a_stream_is_popped_once_in_front_of_a_kernel():
     sdfg, state, scalar = scalar_or_stream_read_by_a_kernel("S")
     offload(sdfg)
     assert state.scope_dict()[scalar] is None
 
 
-# Reproducer (never remove): a tile that the threads of a block share became a register of each thread (#2553)
+# Reproducer (never remove): a tile that all threads of a block share became a register of each thread (#2553)
 def test_a_tile_shared_by_the_blocks_in_two_nested_sdfgs_is_no_register():
     sdfg = program("A", "B")
     sdfg.add_transient("tile", [8], dace.float64)
@@ -250,7 +253,7 @@ def test_a_tile_shared_by_the_blocks_in_two_nested_sdfgs_is_no_register():
     assert sdfg.arrays["tile"].storage != dace.StorageType.Register
 
 
-# Reproducer (never remove): the host read device memory through a reference to what a kernel wrote (#2553)
+# Reproducer (never remove): the host read device memory through a reference to an array that a kernel wrote (#2553)
 @pytest.mark.parametrize("through_view", [False, True])
 def test_a_reference_to_what_a_kernel_writes_is_refused(through_view):
     sdfg = program("A", "B")
@@ -291,7 +294,8 @@ def test_a_structure_in_a_kernel_is_refused():
         offload(sdfg)
 
 
-# Reproducer (never remove): host tasklets on both sides of a dot product shared a wrapper, a cycle (spcl/dace #2877)
+# Reproducer (never remove): one kernel wrapped the host tasklets before and after a dot product, which made a cycle
+# (spcl/dace #2877)
 def test_host_tasklets_on_both_sides_of_device_work_stay_apart():
     sdfg = program("A", "X", "Y")
     sdfg.add_transient("d", [1], dace.float64)
@@ -312,7 +316,7 @@ def test_host_tasklets_on_both_sides_of_device_work_stay_apart():
     sdfg.validate()
 
 
-# Reproducer (never remove): a map that skips elements counted as overwriting the array, and they came back as garbage
+# Reproducer (never remove): a map that skips elements counted as a full overwrite, so the skipped elements were garbage
 # (spcl/dace main and #2553)
 @pytest.mark.parametrize(
     ("index", "size", "copied"),
@@ -334,7 +338,7 @@ def test_an_array_is_copied_unless_a_map_writes_each_element(index, size, copied
 
 
 def test_an_array_is_copied_if_a_memlet_covers_more_than_it_writes():
-    """Each iteration names all of ``A`` and writes one element of it, two apart."""
+    """The memlet of each iteration covers all of ``A``, but the map only writes every second element."""
     sdfg = dace.SDFG("one_of_all_elements")
     sdfg.add_array("A", [16], dace.float64)
     write = {"o": Memlet("A[0:16]", volume=1)}

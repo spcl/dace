@@ -1076,7 +1076,7 @@ class DataflowGraphView(BlockGraphView, abc.ABC):
                         data_args[name] = desc
         # End of data descriptor loop
 
-        # The code generator declares the constants of the SDFG, so they are no arguments
+        # The generated code declares the constants of the SDFG, so they are not arguments
         for name in sdfg.constants_prop:
             data_args.pop(name, None)
             scalar_args.pop(name, None)

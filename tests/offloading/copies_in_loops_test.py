@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Loops that keep their data on the device: what runs between the kernels does not bring it back."""
+"""A loop of kernels keeps its arrays on the device, even with copies and single tasklets between the kernels."""
 
 import numpy as np
 import pytest
@@ -32,7 +32,7 @@ def boundary_between_kernels(A: dace.float64[N], B: dace.float64[N], steps: dace
 PROGRAMS = (copy_between_kernels, boundary_between_kernels)
 
 
-# Reproducer (never remove): a copy or one tasklet between kernels moved whole arrays in each iteration (npbench
+# Reproducer (never remove): a copy or a tasklet between kernels moved whole arrays in each iteration (npbench
 # cavity_flow and lu, comparison of #2553 with main)
 @pytest.mark.parametrize("simplify", (True, False))
 @pytest.mark.parametrize("program", PROGRAMS, ids=lambda program: program.name)
@@ -62,7 +62,8 @@ def test_a_loop_of_kernels_computes_the_same_on_the_gpu(program: dace.frontend.p
     np.testing.assert_allclose(results[0], results[1])
 
 
-# Reproducer (never remove): code generation crashed on host storage inside a kernel (comparison of #2553 with main)
+# Reproducer (never remove): a scalar in host storage inside a kernel crashed code generation (comparison of #2553 with
+# main)
 def test_an_element_that_moves_into_a_kernel_leaves_host_memory():
     sdfg = dace.SDFG("element_in_host_memory")
     sdfg.add_array("A", [N], dace.float64, storage=dace.StorageType.GPU_Global)

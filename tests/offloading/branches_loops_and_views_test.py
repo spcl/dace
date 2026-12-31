@@ -18,12 +18,10 @@ from dace.transformation.optimizer import Optimizer
 from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
-# SDFGs for Tests
-
 
 def host_state_then_kernel_in_a_loop() -> dace.SDFG:
-    """``for i in range(4): A = in + 1; out = 2 * A`` with arrays of one element, the first on the host, the second in a
-    kernel."""
+    """``for i in range(4): A = in + 1; out = 2 * A`` with arrays of one element. The host writes ``A``, and a kernel
+    writes ``out``."""
     sdfg = dace.SDFG("host_state_then_kernel_in_a_loop")
     for name in ("in", "A", "out"):
         sdfg.add_array(name, [1], dace.float64)
@@ -167,32 +165,23 @@ def single_element_copy_sdfg():
     return sdfg
 
 
-# OFFLOADING TESTS
-
-
-# helper
 def run_numerical_offloading_test(sdfg, param_dict: dict, result_array1, result_array2, result_name="out"):
-    # note: all parameters can be modified by this function
-    # deepcopy before passing if previous state needs to be retained
+    # Modifies its arguments
     sdfg.validate()
 
-    # compile and run sdfg without offloading (all on CPU)
     input1 = deepcopy(param_dict)
     input1[result_name] = result_array1
     sdfg(**input1)
 
-    # offload sdfg (in place)
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
 
-    # compile and run offloaded sdfg (part may be on GPU, necessary copies were added)
     sdfg._recompile = True
     input2 = param_dict
     input2[result_name] = result_array2
 
     sdfg(**input2)
 
-    # assert the results are equal
     assert np.allclose(result_array1, result_array2), f"{result_array1} != {result_array2}"
 
 
@@ -274,7 +263,8 @@ def test_a_single_element_copy_computes_what_the_host_computes():
 
 
 def device_map_state_sdfg() -> dace.SDFG:
-    """Two device states and a host state between them that writes ``B[0]``. The last one writes the rest of ``B``."""
+    """Two states with kernels and a host state between them that writes ``B[0]``. The last state writes the rest of
+    ``B``."""
     sdfg = dace.SDFG("device_map_states")
     sdfg.add_array("A", [20], dace.float64)
     sdfg.add_array("B", [20], dace.float64)
@@ -326,7 +316,7 @@ def test_a_device_copy_stays_below_a_host_state_that_writes_the_array():
 
 
 def read_only_input_sdfg() -> dace.SDFG:
-    """``A`` is read and never written, ``B`` is written, ``C`` is untouched and must not be placed anywhere."""
+    """The kernel reads ``A`` and writes ``B``. Nothing uses ``C``."""
     sdfg = dace.SDFG("read_only_input")
     sdfg.add_array("A", [20], dace.float64)
     sdfg.add_array("B", [20], dace.float64)
@@ -357,9 +347,7 @@ def laplace_program(A: dace.float64[N], T: dace.int64):
 
 
 def test_only_what_a_kernel_writes_is_copied_back_and_only_what_it_uses_is_placed():
-    """Only a container something wrote is restored: a twin is staged on the other side, so the home copy goes stale
-    only once something writes the twin, and restoring a read-only one writes through an input-only connector.
-    """
+    """``A`` is only read, so it needs no copy back. ``C`` is unused, so it gets no twin."""
     sdfg = read_only_input_sdfg()
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
 
@@ -374,11 +362,10 @@ def test_only_what_a_kernel_writes_is_copied_back_and_only_what_it_uses_is_place
     assert sdfg.arrays["C"].storage == dace.StorageType.Default
 
 
-# Reproducer (never remove): the copy back of an array that nothing writes wrote through an input (laplace, a01de1e1a3)
+# Reproducer (never remove): an array that nothing writes was copied back, which wrote to an input (laplace, a01de1e1a3)
 def test_a_map_over_a_read_only_container_survives_being_nested():
-    """``GPUTransformMap`` nests one map and offloads it, so each container reaches it one-way: laplace's maps each
-    hold one container they never write, and copying it back would write through an input-only connector.
-    """
+    """``GPUTransformMap`` nests a map and offloads it. The nested SDFG only reads one of the arrays, so a copy back
+    would be invalid."""
     sdfg = laplace_program.to_sdfg()
     matches = list(Optimizer(sdfg).get_pattern_matches(patterns=[GPUTransformMap]))
     assert matches, "no map to offload -- the fixture no longer exercises the transformation"
@@ -394,7 +381,8 @@ def test_a_map_over_a_read_only_container_survives_being_nested():
 
 
 def view_on_both_sides_sdfg() -> dace.SDFG:
-    """``C_view`` aliases ``C``, and the two are read on different sides of the machine (npbench mandelbrot2)."""
+    """``C_view`` is a view of ``C``. A kernel reads it in one state, and host code reads it in the next (npbench
+    mandelbrot2)."""
     sdfg = dace.SDFG("view_on_both_sides")
     sdfg.add_array("C", [4, 5], dace.float64)
     sdfg.add_array("out", [20], dace.float64)
@@ -422,11 +410,9 @@ def view_on_both_sides_sdfg() -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): a view stayed on the side that its container left (npbench mandelbrot2, 7e2b80fce9)
+# Reproducer (never remove): a view was not stored where its container was (npbench mandelbrot2, 7e2b80fce9)
 def test_a_view_of_a_staged_container_is_staged_with_it():
-    """A view follows the container it aliases onto whichever side that container was staged to: one descriptor
-    carries one storage, so a view read from a kernel and from host code needs a twin per side.
-    """
+    """A view has one storage. A view that kernels and host code read therefore needs a twin."""
     sdfg = view_on_both_sides_sdfg()
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
@@ -447,10 +433,9 @@ def test_a_view_of_a_staged_container_is_staged_with_it():
 
 
 def two_arm_branch_sdfg(arms_meet: bool) -> dace.SDFG:
-    """A device map doubles ``A`` into ``t``, and a condition on ``t[0]`` picks one of two device maps writing ``A``.
+    """A kernel doubles ``A`` into ``t``. A condition on ``t[0]`` then picks one of two kernels that write ``A``.
 
-    With ``arms_meet`` both arms flow into an empty ``end`` state; without it each arm is a sink of
-    the control flow, so the program has two exits.
+    With ``arms_meet``, both arms lead to an empty state ``end``. Without it, the program ends after each arm.
     """
     sdfg = dace.SDFG("two_arm_branch_" + ("meeting" if arms_meet else "sinks"))
     sdfg.add_array("A", [8], dace.float64)
@@ -486,7 +471,7 @@ def two_arm_branch_sdfg(arms_meet: bool) -> dace.SDFG:
 
 
 def exits_not_writing_after(sdfg: dace.SDFG, block: ControlFlowBlock, name: str) -> list:
-    """The top-level ways out of ``sdfg`` on which no state writes ``name`` after ``block``."""
+    """The paths through ``sdfg`` on which no state writes ``name`` after ``block``."""
     stale = []
     for sink in sdfg.sink_nodes():
         for path in nx.all_simple_paths(sdfg.nx, sdfg.start_block, sink):
@@ -501,7 +486,7 @@ ARMS_MEET = [False, True]
 
 @pytest.mark.parametrize("arms_meet", ARMS_MEET, ids=["arms_are_sinks", "arms_meet_in_an_end_state"])
 def test_every_exit_of_a_device_branch_copies_the_written_array_back(arms_meet: bool) -> None:
-    """Both arms write ``A`` on the device, so every way out of the program copies ``A`` back after the branch."""
+    """Both arms write ``A`` on the device. Every path must copy it back after the branch."""
     sdfg = two_arm_branch_sdfg(arms_meet)
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
 
@@ -517,7 +502,7 @@ def test_every_exit_of_a_device_branch_copies_the_written_array_back(arms_meet: 
 @pytest.mark.gpu
 @pytest.mark.parametrize("arms_meet", ARMS_MEET, ids=["arms_are_sinks", "arms_meet_in_an_end_state"])
 def test_a_device_branch_returns_the_result_of_the_arm_it_took(arms_meet: bool) -> None:
-    """3.0 doubles to 6.0 and takes ``big`` (+1 -> 7.0); 0.5 doubles to 1.0 and takes ``small`` (-1 -> 0.0)."""
+    """3.0 becomes 6.0 and takes ``big``, which gives 7.0. 0.5 becomes 1.0 and takes ``small``, which gives 0.0."""
     sdfg = two_arm_branch_sdfg(arms_meet)
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
@@ -533,7 +518,7 @@ def test_a_device_branch_returns_the_result_of_the_arm_it_took(arms_meet: bool) 
 
 
 def host_only_two_arm_branch_sdfg() -> dace.SDFG:
-    """A condition on ``A[0]`` picks one of two host tasklets writing ``A[0]``; each arm is a sink."""
+    """A condition on ``A[0]`` picks one of two host tasklets that write ``A[0]``. The program ends after each arm."""
     sdfg = dace.SDFG("host_only_two_arm_branch")
     sdfg.add_array("A", [4], dace.float64)
     fill = sdfg.add_state("fill", is_start_block=True)
@@ -547,7 +532,7 @@ def host_only_two_arm_branch_sdfg() -> dace.SDFG:
 
 
 def test_a_host_only_branch_gets_no_blocks_from_offloading() -> None:
-    """Nothing lives on the device, so the pass adds no copy to the raised branch."""
+    """The program has no kernel, so the pass adds no copy."""
     sdfg = host_only_two_arm_branch_sdfg()
     raised = deepcopy(sdfg)
     ControlFlowRaising().apply_pass(raised, {})
@@ -560,10 +545,10 @@ def test_a_host_only_branch_gets_no_blocks_from_offloading() -> None:
 
 
 def early_return_sdfg(return_after_arm: bool) -> dace.SDFG:
-    """A device map doubles ``A`` into ``A`` and ``t``; if ``t[0] > 5`` the program returns early, else ``small`` runs.
+    """A kernel doubles ``A`` into ``A`` and ``t``. If ``t[0] > 5``, the program returns. Otherwise a kernel computes
+    ``A = t - 1``.
 
-    With ``return_after_arm`` a device map ``big`` adds 1 to ``A`` before the return; without it the
-    condition jumps straight to the return. ``small`` subtracts 1 from ``A`` and falls through to the end.
+    With ``return_after_arm``, the kernel ``big`` computes ``A = t + 1`` before the return.
     """
     sdfg = dace.SDFG("early_return_" + ("after_arm" if return_after_arm else "direct"))
     sdfg.add_array("A", [8], dace.float64)
@@ -628,7 +613,7 @@ def test_an_early_return_copies_the_result_back_first(return_after_arm: bool) ->
     "return_after_arm", RETURN_AFTER_ARM, ids=["return_after_a_device_arm", "return_on_the_branch"]
 )
 def test_an_early_return_hands_back_the_device_result(return_after_arm: bool) -> None:
-    """3.0 doubles to 6.0 and returns (+1 -> 7.0 after ``big``); 0.5 doubles to 1.0 and takes ``small`` (-1 -> 0.0)."""
+    """3.0 becomes 6.0 and returns, or 7.0 after ``big``. 0.5 becomes 1.0 and takes ``small``, which gives 0.0."""
     sdfg = early_return_sdfg(return_after_arm)
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
@@ -644,7 +629,8 @@ def test_an_early_return_hands_back_the_device_result(return_after_arm: bool) ->
 
 
 def branch_into_a_sibling_arm_sdfg() -> dace.SDFG:
-    """A three-way branch on ``n`` whose first arm can jump into the third arm, which no ConditionalBlock expresses."""
+    """A branch on ``n`` with three arms. The first arm can jump into the third, which no ``ConditionalBlock`` can
+    express."""
     sdfg = dace.SDFG("branch_into_a_sibling_arm")
     sdfg.add_symbol("n", dace.int64)
     start = sdfg.add_state("start", is_start_block=True)
@@ -668,7 +654,7 @@ def test_offloading_refuses_control_flow_that_raising_leaves_unstructured() -> N
 
 
 def test_a_block_that_leaves_through_one_conditional_edge_is_refused() -> None:
-    """The pass on its own: the pipeline raises the control flow first."""
+    """Runs the pass alone, because the pipeline would first raise the control flow."""
     sdfg = dace.SDFG("one_conditional_edge")
     sdfg.add_symbol("n", dace.int64)
     start = sdfg.add_state("start", is_start_block=True)

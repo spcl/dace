@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Facts about containers and nodes shared by the offloading phases."""
+"""Helper functions about containers and nodes for offloading."""
 
 import ast
 from collections.abc import Iterable
@@ -14,12 +14,12 @@ from dace.sdfg.graph import Edge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion
 from dace.transformation.passes.move_array_out_of_kernel import Scope, find_kernel
 
-#: Connectors the Python frontend wires to ``__pystate`` around a callback, to block reordering.
+#: The Python frontend connects callbacks to ``__pystate`` with these connectors to keep them in order.
 PYSTATE_CONNECTORS = frozenset({"__istate", "__ostate"})
 
 
 def callback_symbol_names(sdfg: SDFG) -> OrderedSet[str]:
-    """Names of the ``dace.callback`` symbols declared in ``sdfg`` or any SDFG nested in it."""
+    """The names of the ``dace.callback`` symbols in ``sdfg`` and its nested SDFGs."""
     return OrderedSet(
         name
         for scope in sdfg.all_sdfgs_recursive()
@@ -29,7 +29,7 @@ def callback_symbol_names(sdfg: SDFG) -> OrderedSet[str]:
 
 
 def is_callback_tasklet(node: nodes.Node, callbacks: OrderedSet[str]) -> bool:
-    """A tasklet calling back into Python (``__pystate`` connectors or a ``dace.callback`` symbol): host only."""
+    """Checks for a tasklet that calls back into Python. Only the host can run it."""
     if not isinstance(node, nodes.Tasklet):
         return False
     if PYSTATE_CONNECTORS.intersection(node.in_connectors) or PYSTATE_CONNECTORS.intersection(node.out_connectors):
@@ -38,14 +38,14 @@ def is_callback_tasklet(node: nodes.Node, callbacks: OrderedSet[str]) -> bool:
 
 
 def is_kernel(node: nodes.Node) -> bool:
-    """A map, at its entry or exit, or a library node that is scheduled on the device."""
+    """Checks for a library node, a map entry or a map exit with a GPU schedule."""
     return (
         isinstance(node, (nodes.EntryNode, nodes.ExitNode, nodes.LibraryNode)) and node.schedule in dtypes.GPU_SCHEDULES
     )
 
 
 def kernels_of(state: SDFGState) -> list[nodes.MapEntry | nodes.LibraryNode]:
-    """The kernels of ``state``: maps, by their entry, and library nodes."""
+    """The kernels of ``state``. A map entry stands for its map."""
     return [node for node in state.scope_children()[None] if is_kernel(node) and not isinstance(node, nodes.ExitNode)]
 
 
@@ -55,7 +55,7 @@ def interstate_code(edge: Edge) -> list[ast.AST]:
 
 
 def interstate_reads(sdfg: SDFG, edges: Iterable[Edge]) -> OrderedSet[str]:
-    """The containers of ``sdfg`` whose data ``edges`` read; interstate edges are host code."""
+    """The containers whose data ``edges`` read. A test for None reads no data."""
     reads: OrderedSet[str] = OrderedSet()
     for edge in edges:
         reads |= OrderedSet(edge.data.used_arrays(sdfg.arrays)) - only_tested_for_none(interstate_code(edge))
@@ -63,7 +63,7 @@ def interstate_reads(sdfg: SDFG, edges: Iterable[Edge]) -> OrderedSet[str]:
 
 
 def header_reads(sdfg: SDFG, block: ControlFlowBlock) -> OrderedSet[str]:
-    """The containers whose data a loop's or a conditional's header reads on the host."""
+    """The containers whose data the header of a loop or a conditional reads."""
     if not isinstance(block, (ConditionalBlock, LoopRegion)):
         return OrderedSet()
     reads = OrderedSet(memlet.data for memlet in block.get_meta_read_memlets() if memlet.data in sdfg.arrays)
@@ -71,7 +71,7 @@ def header_reads(sdfg: SDFG, block: ControlFlowBlock) -> OrderedSet[str]:
 
 
 def none_tests(code: Iterable[ast.AST]) -> list[str]:
-    """The name in each comparison with None in ``code``."""
+    """The names that ``code`` compares with None, once for each comparison."""
     return [
         node.left.id
         for part in code
@@ -85,7 +85,7 @@ def none_tests(code: Iterable[ast.AST]) -> list[str]:
 
 
 def only_tested_for_none(code: list[ast.AST]) -> OrderedSet[str]:
-    """The names that ``code`` compares with None and uses nowhere else: that reads a pointer, and no data."""
+    """The names that ``code`` compares with None and does not use otherwise. The test reads a pointer and no data."""
     tested = none_tests(code)
     used = [node.id for part in code for node in ast.walk(part) if isinstance(node, ast.Name)]
     return OrderedSet(name for name in tested if used.count(name) == tested.count(name))
@@ -96,8 +96,8 @@ def is_array_stored_on_GPU(sdfg: SDFG, array_name: str) -> bool:
 
 
 def is_array(data_name: str, sdfg: SDFG) -> bool:
-    """A buffer with a location of its own: not a view (placed with its container), not a structure or container of
-    containers, and not a constant (declared on both sides)."""
+    """Checks for an array with storage of its own. Views, structures, constants and containers of containers do not
+    count."""
     desc = sdfg.arrays[data_name]
     return (
         isinstance(desc, data.Array)
@@ -107,7 +107,7 @@ def is_array(data_name: str, sdfg: SDFG) -> bool:
 
 
 def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
-    """The arrays and scalars a kernel writes that outlive it: through its exit, or inside it if others use them."""
+    """The arrays and scalars that a kernel writes and that other code can read."""
     touching = kernels_touching(sdfg)
     written: OrderedSet[str] = OrderedSet()
     for state in sdfg.states():
@@ -127,8 +127,7 @@ def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
 
 
 def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[Scope | None]]:
-    """The kernels each container of ``sdfg`` is accessed in, with their states; None for an access outside every
-    kernel, also by control flow."""
+    """The kernels that access each container, with their states. None stands for an access outside every kernel."""
     touching: dict[str, OrderedSet[Scope | None]] = {}
     for state in sdfg.states():
         scopes = state.scope_dict()
@@ -141,7 +140,7 @@ def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[Scope | None]]:
 
 
 def with_views(state: SDFGState, names: OrderedSet[str]) -> OrderedSet[str]:
-    """``names``, the views of them in ``state``, and the containers behind those that are views."""
+    """``names``, their views in ``state``, and the containers that they view."""
     found = OrderedSet(names)
     for node in state.data_nodes():
         origin = sdutil.get_last_view_node(state, node)

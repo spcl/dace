@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Offloading folds a table filled once with literals into an SDFG constant: no copy ships it down, and both sides
-declare it."""
+"""Offloading turns a table of literals into an SDFG constant, which needs no copy."""
 
 import sys
 
@@ -15,10 +14,10 @@ TABLE = (1.0, 2.0, 0.5, -3.0)
 
 
 def fill_then_kernel(host_read: str | None = None, scalar_entry: bool = False) -> dace.SDFG:
-    """``table`` filled by tasklets in one state, read as ``table[i % 4]`` by a map in the next.
+    """Tasklets fill ``table`` in one state. A map reads ``table[i % 4]`` in the next.
 
-    ``host_read`` adds a host read of ``table[1]`` on the edge between the states (``interstate``) or of ``table[2]``
-    by a tasklet after the kernel (``tasklet``); ``scalar_entry`` fills one element from the scalar ``s``.
+    ``host_read`` adds a read on the host: ``interstate`` reads ``table[1]`` on the edge between the states, and
+    ``tasklet`` reads ``table[2]`` after the kernel. ``scalar_entry`` fills one element from the scalar ``s``.
     """
     sdfg = dace.SDFG(f"fill_then_kernel_{host_read}_{scalar_entry}")
     sdfg.add_array("x", [N], dace.float64)
@@ -92,7 +91,7 @@ def test_a_constant_table_read_in_a_kernel_computes_what_numpy_computes(host_rea
 
 
 def test_a_constant_table_is_declared_once_per_side_and_never_passed_to_a_kernel():
-    """Host and device code declare the table, a kernel at most once, and the kernel takes it as no argument."""
+    """The host code and the device code declare the table themselves, so the kernel needs no argument for it."""
     sdfg = offloaded(fill_then_kernel())
     with cuda_backend():
         objects = sdfg.generate_code()

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Places the data of an SDFG on the host and on the device, and copies it where it changes sides."""
+"""Places the data of an SDFG on the host and on the device and inserts the copies between them."""
 
 from typing import Any
 
@@ -18,11 +18,11 @@ from dace.transformation.passes.offloading.single_element import stage_kernel_ra
 
 @properties.make_properties
 class OffloadToGPU(ppl.Pass):
-    """Transforms the whole SDFG to run on the GPU. Run it in a pipeline: ``PrepareForOffloading`` makes the
-    kernels and has the options, and this pass places the data and inserts the copies.
+    """Offloads a whole SDFG to the GPU. Run it in a pipeline.
 
-    Supports loops, conditionals, ``break``, ``continue`` and ``return``. ``PrepareForOffloading`` raises
-    ``NotImplementedError`` for control flow that ``ControlFlowRaising`` cannot raise.
+    The pipeline first runs ``PrepareForOffloading``, which creates the kernels and has the options. This pass then
+    places the data and inserts the copies. It supports loops, conditionals, ``break``, ``continue`` and ``return``.
+    ``PrepareForOffloading`` raises ``NotImplementedError`` for other control flow.
     """
 
     def modifies(self) -> ppl.Modifies:
@@ -36,9 +36,10 @@ class OffloadToGPU(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> OrderedSet[str] | None:
         """
-        :return: every container left in a GPU storage, qualified by its SDFG's id, or None if there is none.
+        :return: The containers that are stored on the GPU, or None if there are none. Each name starts with the
+            ``cfg_id`` of its SDFG, as in ``0.gpu_A``.
         """
-        # Host code and each kernel declare a constant locally, so it is a register on either side.
+        # Host code and kernels each declare the constants they use, so constants need no copies.
         for name in sdfg.constants:
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
@@ -62,8 +63,8 @@ class OffloadToGPU(ppl.Pass):
 
 
 def refuse_references(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
-    """Raise if device code accesses a reference, or if one is set to a container of ``on_device``: no copy can follow
-    the container it is set to."""
+    """Raises if a kernel uses a reference or a container that a reference points to. The pass cannot redirect a
+    reference to a twin."""
     for state in sdfg.states():
         for node in state.data_nodes():
             if not isinstance(node.desc(sdfg), data.Reference):
@@ -78,9 +79,9 @@ def refuse_references(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
 
 
 def refuse_none_tests_beside_reads(sdfg: SDFG) -> None:
-    """Raise if control flow tests an array on the device against None and reads it in the same place: the test needs
-    the pointer of the caller, and the read needs a copy on the host. Validation takes any test on an interstate edge
-    for a read."""
+    """Raises if a condition tests an array on the device for None and also reads it. The test needs the original
+    pointer, but the read needs the twin on the host. Also raises for any such test on an interstate edge, because
+    validation treats the test as a read."""
     for region in sdfg.all_control_flow_regions():
         code = [part for block in region.get_meta_codeblocks() for part in block.code]
         both = OrderedSet(helpers.none_tests(code)) & helpers.header_reads(sdfg, region)
@@ -94,7 +95,7 @@ def refuse_none_tests_beside_reads(sdfg: SDFG) -> None:
 
 
 def refuse_views_in_control_flow(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
-    """Raise if a condition or an interstate edge reads a view of data that a kernel uses."""
+    """Raises if a condition or an interstate edge reads a view of data that a kernel uses."""
     reads: OrderedSet[str] = OrderedSet()
     for region in sdfg.all_control_flow_regions():
         reads |= helpers.interstate_reads(sdfg, region.edges()) | helpers.header_reads(sdfg, region)
@@ -111,7 +112,7 @@ def refuse_views_in_control_flow(sdfg: SDFG, on_device: OrderedSet[str]) -> None
 
 
 def refuse_structures(sdfg: SDFG) -> None:
-    """Raise if a kernel accesses a structure or a container of containers in host memory: only arrays are copied."""
+    """Raises if a kernel uses a structure or a container of containers in host memory. The pass only copies arrays."""
     for state in sdfg.states():
         for node in state.data_nodes():
             origin = sdutil.get_last_view_node(state, node)

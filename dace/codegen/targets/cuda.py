@@ -1979,7 +1979,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 # then we can skip synchronization.
                 next_states = sdutil.get_next_nonempty_states(sdfg, state)
                 if next_states and len(streams_to_sync) == 1:
-                    # A non-state successor (e.g. a return) starts no stream: synchronize
+                    # A block that is not a state, such as a return, starts no stream. It needs the synchronization
                     if all(
                         isinstance(ns, SDFGState) and self._begin_streams(sdfg, ns) == streams_to_sync.keys()
                         for ns in next_states
@@ -2212,7 +2212,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 if (nsdfg, node.data) in visited:
                     continue
                 visited.add((nsdfg, node.data))
-                # Constants are declared inside the kernel and are allocated nowhere
+                # Each kernel declares its constants, so they have no allocation
                 if node.data in nsdfg.constants_prop:
                     continue
                 if desc.transient and self._frame.where_allocated[(nsdfg, node.root_data)] is not nsdfg:

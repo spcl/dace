@@ -526,7 +526,7 @@ def nest_state_subgraph(
             state.add_nedge(node, exit, Memlet())
         state.add_edge(nested_sdfg, name, node, None, Memlet(data=name, wcr=wcr))
 
-    # The edges that only order nodes still do
+    # Keep the empty memlets, which order the nodes
     for source in OrderedSet(edge.src for edge in inputs if edge.data.is_empty()):
         state.add_nedge(source, nested_sdfg, Memlet())
     for target in OrderedSet(edge.dst for edge in outputs if edge.data.is_empty()):
@@ -805,7 +805,7 @@ def isolate_nested_sdfg(
     to_visit: list[nodes.Node] = []
     for iedge in state.in_edges(nsdfg_node):
         input_node = iedge.src  # Whether it is an AccessNode is checked below.
-        # An empty edge orders its source before the nested SDFG
+        # An empty memlet puts its source before the nested SDFG
         if iedge.data.is_empty() or state.in_degree(input_node) != 0:
             to_visit.append(input_node)
     visited: set[nodes.Node] = set()

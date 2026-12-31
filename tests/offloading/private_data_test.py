@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Which kernels get a copy of their own of a temporary that several of them use by one name."""
+"""A temporary that several kernels use under one name becomes private to each kernel if this is safe."""
 
 import pytest
 
@@ -28,7 +28,7 @@ def add_kernel(
     accumulate: bool = False,
     dynamic: bool = False,
 ) -> None:
-    """A state after the last one with a map that computes ``target[i]`` from ``source[i]`` through ``tmp``."""
+    """Appends a state with a map that computes ``target[i]`` from ``source[i]`` through ``tmp``."""
     last = sdfg.sink_nodes()
     state = sdfg.add_state_after(last[0]) if last else sdfg.add_state(is_start_block=True)
     entry, exit_node = state.add_map("kernel", {"i": f"0:{iterations}"})
@@ -50,7 +50,7 @@ def add_kernel(
 
 
 def temporaries_in_kernels(sdfg: dace.SDFG) -> list[str]:
-    """The name of the temporary in each kernel, in program order."""
+    """The names of the temporaries in the kernels, in program order."""
     sdfg.apply_gpu_transformations(simplify=False)
     names = []
     for state in sdfg.bfs_nodes():
@@ -60,7 +60,7 @@ def temporaries_in_kernels(sdfg: dace.SDFG) -> list[str]:
     return names
 
 
-# Reproducer (never remove): a sum in a private temporary shared one buffer between all threads (review of #2553)
+# Reproducer (never remove): all threads shared one buffer for a sum in a private temporary (review of #2553)
 def test_a_private_sum_gets_a_name_per_kernel():
     sdfg = with_temporary("private_sum")
     add_kernel(sdfg, "A", "B", accumulate=True)
@@ -69,7 +69,8 @@ def test_a_private_sum_gets_a_name_per_kernel():
     assert first != second and GPU not in (sdfg.arrays[first].storage, sdfg.arrays[second].storage)
 
 
-# Reproducer (never remove): host code that reused the name made the temporary of a kernel shared (review of #2553)
+# Reproducer (never remove): the temporary of a kernel became shared, because host code used the same name (review of
+# #2553)
 def test_a_private_temporary_is_separate_from_host_code_with_the_same_name():
     sdfg = with_temporary("reused_on_the_host")
     add_kernel(sdfg, "A", "B")
@@ -83,7 +84,8 @@ def test_a_private_temporary_is_separate_from_host_code_with_the_same_name():
     assert inside != "tmp" and sdfg.arrays[inside].storage != GPU
 
 
-# Reproducer (never remove): the second kernel lost the value that the first, of one iteration, left (review of #2553)
+# Reproducer (never remove): a kernel with one iteration left a value for a second kernel, which did not get it (review
+# of #2553)
 @pytest.mark.parametrize("partial", (True, False))
 def test_a_kernel_of_one_iteration_hands_its_value_on(partial: bool):
     sdfg = with_temporary(f"handed_on_{int(partial)}", size=2)
@@ -151,7 +153,7 @@ def test_a_none_test_that_needs_a_copy_of_the_data_is_refused(condition: str):
     sdfg.arrays["A"].optional = True
     sdfg.add_symbol("given", dace.bool_)
     first = sdfg.add_state(is_start_block=True)
-    if condition == "A is not None":  # validation takes a test on an interstate edge for a read
+    if condition == "A is not None":  # validation treats a test on an edge as a read
         sdfg.add_edge(first, sdfg.add_state(), dace.InterstateEdge(assignments={"given": condition}))
     else:
         branch = ConditionalBlock("given_and_positive")

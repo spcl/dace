@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Single-element containers: which form each takes across the host/device boundary, and where its copy happens."""
+"""Prepares scalars and single elements that both host code and kernels use."""
 
 from copy import deepcopy
 
@@ -17,8 +17,8 @@ from dace.transformation.passes.length_one_array_scalar_conversion import (
 
 
 def device_scalars_to_arrays(sdfg: SDFG) -> None:
-    """A kernel takes a scalar by value, so one that a kernel writes, or that the caller stored on the device, becomes a
-    length-1 array, which can be copied."""
+    """Turns a scalar into an array of length 1 if a kernel writes it or if it is stored on the device. A kernel takes a
+    scalar by value, so its write would be lost."""
     written = helpers.data_written_by_device_code(sdfg)
     names = OrderedSet(
         name
@@ -33,7 +33,8 @@ def device_scalars_to_arrays(sdfg: SDFG) -> None:
 
 
 def stage_on_host(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge) -> None:
-    """Copies the element that ``edge`` reads into a host scalar, which the edge's destination reads in its place."""
+    """Copies the element that ``edge`` reads into a new scalar on the host. The target of ``edge`` then reads the
+    scalar."""
     name, desc = sdfg.add_scalar(
         f"host_{edge.dst_conn}",
         sdfg.arrays[edge.data.data].dtype,
@@ -48,7 +49,7 @@ def stage_on_host(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge) -> Non
 
 
 def stage_kernel_ranges_on_host(sdfg: SDFG) -> None:
-    """The host launches a kernel, so it must not read the kernel's range from device memory."""
+    """Copies the range of each kernel to the host if it is stored on the device. The host needs it for the launch."""
     for state in sdfg.states():
         for node in state.scope_children()[None]:
             if isinstance(node, nodes.MapEntry):
@@ -58,10 +59,15 @@ def stage_kernel_ranges_on_host(sdfg: SDFG) -> None:
 
 
 def read_elements_in_kernels(sdfg: SDFG) -> None:
-    """Moves a copy of one element into the map that alone reads it: ``A -> s -> Map`` becomes ``A -> Map -> s``.
+    """Moves the copy of one element into the map that reads it: ``A -> s -> Map`` becomes ``A -> Map -> s``.
 
-    Not for a dynamic input of the map or for an edge that only orders. If the state writes ``A`` again, the kernel
-    would read the new value. If anything else reads ``s``, it would miss the copy when the map has no iteration."""
+    The copy stays outside in these cases:
+
+    * The range of the map uses ``s``.
+    * The memlet into ``s`` is empty and copies nothing.
+    * The state writes ``A`` in another node. The map could read the new value.
+    * Other code uses ``s``. A map without iterations would not write it.
+    """
     single_use = FindSingleUseData().apply_pass(sdfg, {})[sdfg]
     for state in sdfg.states():
         for access in list(state.data_nodes()):
@@ -72,7 +78,7 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
             (copy,), (read,) = state.in_edges(access), state.out_edges(access)
             if (
                 not isinstance(copy.src, nodes.AccessNode)
-                or isinstance(copy.src.desc(sdfg), data.Stream)  # each read pops
+                or isinstance(copy.src.desc(sdfg), data.Stream)  # each iteration would pop
                 or copy.data.get_src_subset(copy, state) is None
                 or not isinstance(read.dst, nodes.MapEntry)
                 or not (read.dst_conn or "").startswith("IN_")
@@ -88,7 +94,7 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
             readers = list(state.out_edges_by_connector(entry, out_conn))
             for edge in (copy, read, *readers):
                 state.remove_edge(edge)
-            access.desc(sdfg).storage = dtypes.StorageType.Default  # host memory does not exist in a kernel
+            access.desc(sdfg).storage = dtypes.StorageType.Default  # kernels have no host memory
             state.add_edge(copy.src, copy.src_conn, entry, read.dst_conn, element)
             state.add_edge(entry, out_conn, access, None, deepcopy(element))
             for edge in readers:

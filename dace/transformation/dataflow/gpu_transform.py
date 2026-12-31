@@ -84,11 +84,11 @@ class GPUTransformMap(transformation.SingleStateTransformation):
     def apply(self, graph: SDFGState, sdfg: SDFG):
         if self.expr_index == 0:
             map_entry = self.map_entry
-            # As code generation does for Default maps: a body that keeps a tile in GPU_Shared memory needs it
+            # Code generation gives inner maps the same default. A tile in GPU_Shared memory needs thread-block maps
             for _, inner in helpers.get_internal_scopes(graph, map_entry, immediate=True):
                 if isinstance(inner, nodes.MapEntry) and inner.map.schedule == dtypes.ScheduleType.Default:
                     inner.map.schedule = dtypes.ScheduleType.GPU_ThreadBlock
-            map_entry.map.schedule = dtypes.ScheduleType.GPU_Device  # the matched map is the kernel, however small
+            map_entry.map.schedule = dtypes.ScheduleType.GPU_Device  # also if the map is small
             nsdfg_node = helpers.nest_state_subgraph(sdfg, graph, graph.scope_subgraph(map_entry))
         else:
             cnode = self.reduce

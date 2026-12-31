@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Inline nested SDFGs that get a view, such as the slice in ``f(A[:, c])``."""
+"""Inlines nested SDFGs that take a view, such as the slice in ``f(A[:, c])``."""
 
 from copy import deepcopy
 
@@ -15,8 +15,11 @@ from dace.transformation.passes.fusion_inline import InlineSDFGs
 
 
 def inline_nested_sdfgs(sdfg: SDFG) -> int:
-    """Inlines the nested SDFGs outside every map. ``InlineSDFGs`` refuses one with several states that gets a view, so
-    such a nested SDFG gets the viewed container first. Returns how many were inlined."""
+    """Inlines the nested SDFGs outside every map and returns their number.
+
+    ``InlineSDFGs`` refuses a nested SDFG with several states if it takes a view. This function first passes the whole
+    container and creates the view inside.
+    """
     inlined = InlineSDFGs().apply_pass(sdfg, {}) or 0
     while any(
         pass_viewed_container(state, node, connector)
@@ -30,15 +33,15 @@ def inline_nested_sdfgs(sdfg: SDFG) -> int:
 
 
 def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector: str) -> bool:
-    """Connects ``nested`` to the container behind the view at ``connector``, and forms the view in each of its states.
-    Returns False, without a change, if there is no view at the connector or if a map in ``nested`` accesses it."""
+    """Passes the container behind the view at ``connector`` to ``nested``, which then creates the view in each state.
+    Returns False without a change if there is no view or if a map in ``nested`` uses it."""
     sdfg, inner = state.sdfg, nested.sdfg
     edges = [*state.in_edges_by_connector(nested, connector), *state.out_edges_by_connector(nested, connector)]
     views = [edge.src if edge.dst is nested else edge.dst for edge in edges]
     if not all(isinstance(view, nodes.AccessNode) and isinstance(view.desc(sdfg), data.View) for view in views):
         return False
     view_edges = [sdutil.get_view_edge(state, view) for view in views]
-    # The view is formed on the far side of the nested SDFG: before it for an input, after it for an output
+    # The container must come before an input view and after an output view.
     if any(
         found is None or (found.dst if edge.dst is nested else found.src) is not view
         for edge, view, found in zip(edges, views, view_edges)
@@ -53,7 +56,7 @@ def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector:
     whole, part = window(state, view_edges[0], viewed[0], views[0])
     desc = sdfg.arrays[container].clone()
     desc.transient = False
-    # Names of their own for the symbols of the parent: the nested SDFG may use the same names for other values
+    # The nested SDFG may use the same symbol names for other values, so the outer symbols get new names.
     used = OrderedSet(str(symbol) for symbol in [*desc.free_symbols, *whole.free_symbols, *part.free_symbols])
     types = state.symbols_defined_at(nested)
     renamed: dict[str, str] = {}
@@ -77,7 +80,7 @@ def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector:
             inside.add_edge(node, "views", source, None, deepcopy(memlet))
             if not reads:
                 continue
-            # A view has one edge to its container, so the reads get a node of their own
+            # A view has only one edge to its container, so the reads get a second node.
             node = inside.add_access(connector)
             for edge in reads:
                 inside.remove_edge(edge)
@@ -95,7 +98,7 @@ def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector:
             nested.add_out_connector(argument)
             state.add_edge(nested, argument, target, None, memlet)
         state.remove_edge_and_connectors(edge)
-        if len(state.all_edges(view)) == 1:  # only the edge that formed the view
+        if len(state.all_edges(view)) == 1:  # nothing else uses the view
             state.remove_node(view)
     return True
 
@@ -103,7 +106,7 @@ def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector:
 def window(
     state: SDFGState, edge: MultiConnectorEdge, viewed: nodes.AccessNode, view: nodes.AccessNode
 ) -> tuple[subsets.Range, subsets.Range]:
-    """The elements of the viewed container that ``edge`` maps to ``view``, and their place in the view."""
+    """The elements of the container that ``edge`` maps to ``view``, and their place in the view."""
     of_source, of_target = edge.data.get_src_subset(edge, state), edge.data.get_dst_subset(edge, state)
     of_viewed, of_view = (of_source, of_target) if edge.src is viewed else (of_target, of_source)
     sdfg = state.sdfg

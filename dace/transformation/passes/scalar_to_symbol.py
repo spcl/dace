@@ -156,7 +156,7 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
             removed = False
             for oe in state.out_edges(node):
                 for e in state.memlet_tree(oe):
-                    # Nor if it is copied to device memory: a tasklet on the host cannot write there
+                    # Also skip a scalar on the host that is copied to the device: a host tasklet cannot write there
                     if isinstance(e.dst, nodes.LibraryNode) or (
                         isinstance(e.dst, nodes.AccessNode)
                         and e.dst.desc(sdfg).storage in GPU_RESIDENT_STORAGES

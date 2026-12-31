@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A single-element copy moves into the map that reads it, unless the map takes it as something other than data."""
+"""The copy of a single element moves into the map that reads it, if the map only uses it as data."""
 
 import sys
 
@@ -17,7 +17,7 @@ LENGTH = 16
 
 
 def copy_into_map(dynamic_range: bool) -> tuple[dace.SDFG, dace.nodes.MapEntry]:
-    """``L[0] -> s -> map``, where ``s`` is the extent of the map (a dynamic input) or a value its tasklet reads."""
+    """``L[0] -> s -> map``. The map uses ``s`` in its range or as an input of its tasklet."""
     sdfg = dace.SDFG(f"copy_into_map_{dynamic_range}")
     sdfg.add_array("L", [1], dace.int32)
     sdfg.add_array("out", [LENGTH], dace.float64)
@@ -56,7 +56,7 @@ def test_a_copy_read_through_a_pass_through_connector_moves_into_the_map():
 
 
 def test_a_copy_feeding_a_dynamic_map_input_stays_where_it_is():
-    """Moving it drops the connector the map range names, which turns ``n`` into a free symbol."""
+    """The range of the map needs the connector ``n``. Without it, ``n`` would be an undefined symbol."""
     sdfg, entry = copy_into_map(dynamic_range=True)
 
     read_elements_in_kernels(sdfg)
@@ -66,10 +66,10 @@ def test_a_copy_feeding_a_dynamic_map_input_stays_where_it_is():
     assert edge.src.data == "s", edge.src
 
 
-# Reproducer (never remove): an ordering edge into a scalar became an empty memlet on a data connector (ac20c6ffd0)
+# Reproducer (never remove): an empty memlet into a scalar moved to a connector that needs data (ac20c6ffd0)
 def test_an_ordering_edge_into_a_scalar_is_not_a_copy():
-    """``X -(empty)-> s -> map`` orders ``s`` after ``X`` and copies nothing; routed through the map it would be an
-    empty memlet on a data connector, which breaks connector type inference (ICON velocity tendencies)."""
+    """The empty memlet from ``L`` to ``s`` copies nothing. Moving it into the map would break type inference (ICON
+    velocity tendencies)."""
     sdfg, entry = copy_into_map(dynamic_range=False)
     state = sdfg.start_state
     (copy,) = [e for e in state.edges() if isinstance(e.src, dace.nodes.AccessNode) and e.src.data == "L"]
@@ -83,7 +83,7 @@ def test_an_ordering_edge_into_a_scalar_is_not_a_copy():
     assert edge.src.data == "s" and not edge.data.is_empty(), edge
 
 
-# Reproducer (never remove): code generation refuses to accumulate from device to device or host memory (#2553)
+# Reproducer (never remove): a copy to device or host memory had a WCR, which code generation refuses (#2553)
 @pytest.mark.parametrize("build", [copy_that_adds_to_an_array, dots_added_up_by_a_host_map])
 def test_no_copy_accumulates(build):
     sdfg = build()
@@ -103,7 +103,7 @@ def test_no_copy_accumulates(build):
     )
 
 
-# Reproducer (never remove): the host read the range of the kernel it launches through a device pointer (#2553)
+# Reproducer (never remove): the host read the range of a kernel through a device pointer (#2553)
 @pytest.mark.parametrize("written_by_a_kernel", [False, True])
 def test_the_host_reads_a_kernel_range_from_host_memory(written_by_a_kernel):
     sdfg = kernel_range_read_from_an_array(written_by_a_kernel)

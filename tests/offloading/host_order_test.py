@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Host code runs in the order that the program gives, and code that no path reaches goes away."""
+"""Host code runs in the order of the program, and the pass removes code that no path reaches."""
 
 import pytest
 from shared_graphs import map_guids
@@ -12,7 +12,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
 N = dace.symbol("N")
 
 
-# Reproducer (never remove): a map that became host code ran before the kernel it had to wait for (fuzzing of #2553)
+# Reproducer (never remove): a map on the host ran before the kernel that an empty memlet puts first (fuzzing of #2553)
 @pytest.mark.parametrize("small", (True, False), ids=("small_map", "host_map"))
 def test_host_code_waits_for_the_kernel_that_an_ordering_edge_puts_first(small: bool):
     sdfg = dace.SDFG(f"ordered_kernels_{int(small)}")
@@ -49,7 +49,8 @@ def test_host_code_waits_for_the_kernel_that_an_ordering_edge_puts_first(small: 
     assert order == ["first_map", "inner" if small else "second"]
 
 
-# Reproducer (never remove): a state behind arms that all return kept its access to device data (fuzzing of #2553)
+# Reproducer (never remove): all arms of a branch return. The state after them still used data on the device (fuzzing of
+# #2553)
 def test_states_that_no_path_reaches_are_removed():
     sdfg = dace.SDFG("unreachable")
     sdfg.add_transient("T", [N], dace.float64)

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Fold literal-filled tables into SDFG constants."""
+"""Turns tables of literals into SDFG constants."""
 
 import ast
 from typing import Any
@@ -12,25 +12,23 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
 
-#: Per table: the state that fills it, and the fill tasklets with the index and value each writes.
+#: The state that fills a table, and the index and value that each of its tasklets writes.
 Fill = tuple[SDFGState, dict[nodes.Tasklet, tuple[tuple[int, ...], int | float | complex]]]
 
 
 @properties.make_properties
 class FoldConstantTables(ppl.Pass):
-    """Turns each table filled once with literals (``imelt[0:5] = 2, 3, 4, 3, -99``) into an SDFG constant.
+    """Turns each table of literals, such as ``imelt[0:5] = 2, 3, 4, 3, -99``, into an SDFG constant.
 
-    A table is a transient array of constant shape with boolean, integer, float32 or float64 elements. One state outside
-    every loop and branch writes each element exactly once, with Python tasklets that assign a literal and have no
-    inputs, and nothing else writes it. A read that the fill does not precede reads uninitialized memory, so the
-    constant holds there too.
+    * A table is a transient array of constant shape with boolean, integer, ``float32`` or ``float64`` elements. Its
+      lifetime is not ``External``, because the caller owns such memory.
+    * Python tasklets without inputs assign one literal to each element, in one state outside every loop and branch.
+    * No other code writes the table or can take it as a mutable pointer. Library nodes, tasklets in other languages,
+      references and views outside every map could.
 
-    A table that code may take as a mutable pointer (a library node, a non-Python tasklet, a reference) stays, and so
-    does one of External lifetime, whose memory the caller owns. Only the tables of the given SDFG are folded, not
-    those of nested SDFGs.
-
-    The constant is named ``const_<table>``: constants are declared at file scope, where a table named ``exp`` or
-    ``index`` would collide with the C library.
+    A read before the fill has an undefined value, so the constant is correct there too. The pass skips nested SDFGs.
+    The generated code declares ``const_<table>`` at file scope, where a name like ``exp`` would clash with the C
+    library.
     """
 
     def modifies(self) -> ppl.Modifies:
@@ -41,14 +39,14 @@ class FoldConstantTables(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, str] | None:
         """
-        :return: the name of each folded table with the name of its constant, or None if there is none.
+        :return: The constant for each folded table, by name, or None if there are none.
         """
         folded: dict[str, str] = {}
         for name, (state, writes) in literal_fills(sdfg).items():
             desc = sdfg.arrays[name]
             values = np.zeros(tuple(int(extent) for extent in desc.shape), dtype=desc.dtype.as_numpy_dtype())
             for index, value in writes.values():
-                # Converts as the assignment in the tasklet does: -1 stored in an unsigned integer wraps around
+                # Convert like C++: -1 wraps around in an unsigned integer
                 values[index] = np.asarray(value).astype(values.dtype)
             for tasklet in writes:
                 targets = [edge.dst for edge in state.out_edges(tasklet)]
@@ -57,7 +55,7 @@ class FoldConstantTables(ppl.Pass):
             taken = sdfg.arrays.keys() | sdfg.symbols.keys() | sdfg.constants_prop.keys()
             constant = utils.find_new_name(f"const_{name}", taken)
             sdfg.replace_dict({name: constant})
-            # A constant is allocated nowhere: a persistent lifetime would look for its pointer in the state struct
+            # The code would look for a persistent constant in the state struct, but a constant has no memory there
             desc.lifetime = dtypes.AllocationLifetime.Scope
             sdfg.add_constant(constant, values, desc)
             folded[name] = constant
@@ -65,7 +63,7 @@ class FoldConstantTables(ppl.Pass):
 
 
 def literal_fills(sdfg: SDFG) -> dict[str, Fill]:
-    """The tables of ``sdfg`` that ``FoldConstantTables`` folds."""
+    """Finds the tables that the pass can fold and the tasklets that fill them."""
     fills: dict[str, Fill] = {}
     refused: set[str] = set()
     for state in sdfg.states():
@@ -93,12 +91,12 @@ def literal_fills(sdfg: SDFG) -> dict[str, Fill]:
 
 
 def is_table(desc: data.Data) -> bool:
-    """A transient array of this SDFG's own that a ``constexpr`` array can stand for."""
+    """Checks whether a ``constexpr`` array can replace the container."""
     return (
         type(desc) is data.Array
         and desc.transient
         and desc.lifetime != dtypes.AllocationLifetime.External
-        # The types with constexpr constructors on the host and on the GPU
+        # These types have constexpr constructors on the host and on the GPU
         and type(desc.dtype) is dtypes.typeclass
         and (desc.dtype in (dtypes.float32, dtypes.float64) or desc.dtype.as_numpy_dtype().kind in "biu")
         and not any(symbolic.issymbolic(extent) for extent in (*desc.shape, *desc.strides, desc.total_size))
@@ -106,7 +104,7 @@ def is_table(desc: data.Data) -> bool:
 
 
 def literal_write(state: SDFGState, edge: MultiConnectorEdge) -> tuple[tuple[int, ...], int | float | complex] | None:
-    """``(index, value)`` when ``edge`` stores a literal into one element, from a Python tasklet without inputs."""
+    """The index and the value if ``edge`` writes a literal to one element, else None."""
     tasklet = edge.src
     if (
         not isinstance(tasklet, nodes.Tasklet)
@@ -136,7 +134,7 @@ def literal_write(state: SDFGState, edge: MultiConnectorEdge) -> tuple[tuple[int
 
 
 def in_a_loop_or_branch(block: SDFGState) -> bool:
-    """A loop or a branch of the block's own SDFG encloses it."""
+    """Checks whether a loop or a branch in the same SDFG contains ``block``."""
     region = block.parent_graph
     while region is not block.sdfg:
         if isinstance(region, (LoopRegion, ConditionalBlock)):
@@ -146,7 +144,7 @@ def in_a_loop_or_branch(block: SDFGState) -> bool:
 
 
 def may_be_written_through_a_pointer(sdfg: SDFG, name: str) -> bool:
-    """Whether code that reads ``name`` may also write it: a ``constexpr`` array is no mutable pointer."""
+    """Checks whether other code can take ``name`` as a mutable pointer. A ``constexpr`` array does not allow that."""
     for state in sdfg.states():
         for node in state.data_nodes():
             if node.data != name:
@@ -165,7 +163,7 @@ def may_be_written_through_a_pointer(sdfg: SDFG, name: str) -> bool:
                     ):
                         return True
                     if isinstance(reader, nodes.AccessNode) and isinstance(reader.desc(sdfg), data.View):
-                        # A view outside every map is a pointer to host memory, which a kernel may get
+                        # A view outside every map is a pointer to host memory. A kernel could receive it
                         if state.entry_node(reader) is None or may_be_written_through_a_pointer(sdfg, reader.data):
                             return True
     return False

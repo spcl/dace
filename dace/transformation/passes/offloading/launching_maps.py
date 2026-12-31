@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Maps that only launch work run on the host, as loops."""
+"""Turns maps that only launch work into loops on the host."""
 
 from ordered_set import OrderedSet
 
@@ -11,21 +11,19 @@ from dace.transformation.dataflow import MapExpansion, MapToForLoop
 from dace.transformation.helpers import get_internal_scopes
 from dace.transformation.passes.offloading.viewed_arguments import inline_nested_sdfgs
 
-#: Expansions of a library node that emit code for inside a kernel; any other chosen expansion is a call
-#: only host code can issue (a cub device reduce, a vendor BLAS call).
+#: Library node expansions that work inside a kernel. Only host code can issue others, such as a cub device reduce.
 IN_KERNEL_IMPLEMENTATIONS = frozenset({"auto", "pure", "pure-seq", "CUDA (block)", "CUDA (block allreduce)"})
 
 
 def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_size: int) -> int:
-    """Turns each map outside every other map into a loop if it only launches work. The maps and calls in its body are
-    then outside every map, and each map left there can be a kernel. These maps launch work:
+    """Turns each outermost map that only launches work into a loop. The maps in its body can then become kernels.
 
-    * a map of ``host_maps`` around a map that is not one;
-    * a map with fewer than ``small_map_size`` iterations around a map with at least as many, or a symbolic number,
-      unless one of them has a GPU schedule;
-    * a map around a callback, or around a library call that only the host can issue.
+    * A map of ``host_maps`` launches a map that is not in ``host_maps``.
+    * A map with fewer than ``small_map_size`` iterations launches a map with at least as many or a symbolic number, if
+      none of them has a GPU schedule.
+    * Every map around a callback or around a library call that only the host can issue launches work.
 
-    :return: how many loops were made.
+    :return: The number of new loops.
     """
     loops = 0
     host_maps = OrderedSet(host_maps)
@@ -45,7 +43,7 @@ def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_si
 def launching_map(
     sdfg: SDFG, host_maps: OrderedSet[str], callbacks: OrderedSet[str], small_map_size: int
 ) -> nodes.MapEntry | None:
-    """A map of ``sdfg`` outside every other map that must become a loop."""
+    """Finds an outermost map that must become a loop."""
     for state in sdfg.states():
         for entry in state.scope_children()[None]:
             if not isinstance(entry, nodes.MapEntry):
@@ -74,7 +72,7 @@ def launching_map(
 
 
 def is_small(entry: nodes.MapEntry, sdfg: SDFG, small_map_size: int) -> bool:
-    """The map has a constant number of iterations below ``small_map_size``."""
+    """Checks for a constant number of iterations below ``small_map_size``."""
     iterations = entry.map.range.num_elements()
     if symbolic.issymbolic(iterations, sdfg.constants):
         return False
@@ -82,7 +80,7 @@ def is_small(entry: nodes.MapEntry, sdfg: SDFG, small_map_size: int) -> bool:
 
 
 def is_device_wide_libnode(node: nodes.Node) -> bool:
-    """A library node with a chosen expansion that host code issues, so no kernel can contain it."""
+    """Checks for a library node with an expansion that only host code can issue."""
     return (
         isinstance(node, nodes.LibraryNode)
         and not isinstance(node, (stdnodes.CopyLibraryNode, stdnodes.FillLibraryNode))

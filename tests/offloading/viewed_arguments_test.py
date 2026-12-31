@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Offloading programs that call a nested program with a slice or a reshaped array: the argument is a view."""
+"""Offloading supports programs that pass a slice or a reshaped array to a nested program. The argument is a view."""
 
 import numpy as np
 import pytest
@@ -64,7 +64,7 @@ def is_kernel(node: nodes.Node) -> bool:
     return isinstance(node, nodes.MapEntry) and node.schedule == dace.ScheduleType.GPU_Device
 
 
-# Reproducer (never remove): offloading refused every nested program that gets a slice (review of #2553)
+# Reproducer (never remove): offloading refused every nested program that takes a slice (review of #2553)
 @pytest.mark.parametrize("simplify", (True, False))
 @pytest.mark.parametrize("program", PROGRAMS, ids=lambda program: program.name)
 def test_a_program_called_with_a_view_becomes_a_kernel_in_its_loop(

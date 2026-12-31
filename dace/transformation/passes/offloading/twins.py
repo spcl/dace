@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Twins: a container used on the side it does not live on is accessed and copied through a twin on that side."""
+"""Creates the twins of containers and inserts the copies between a container and its twin."""
 
 from collections.abc import Iterable
 from typing import NamedTuple
@@ -14,7 +14,7 @@ from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 
 
 class Copy(NamedTuple):
-    """Copy ``names`` to the device or back, in a new state before or after ``block`` of ``region``."""
+    """Copies ``names`` to one side, in a new state before or after ``block``."""
 
     region: ControlFlowRegion
     block: ControlFlowBlock
@@ -24,31 +24,31 @@ class Copy(NamedTuple):
 
 
 class Twins:
-    """The twins of the containers of ``sdfg``, declared when the first use asks for one."""
+    """The twins of the containers of one SDFG. The first use of a twin creates it."""
 
     def __init__(self, sdfg: SDFG) -> None:
         self.sdfg = sdfg
         self.names: dict[str, str] = {}
 
     def of(self, name: str) -> str:
-        """The copy of ``name`` on the side it does not live on."""
+        """The name of the twin of ``name``."""
         if name not in self.names:
             on_gpu = not helpers.is_array_stored_on_GPU(self.sdfg, name)
             desc = self.sdfg.arrays[name].clone()
             desc.storage = dtypes.StorageType.GPU_Global if on_gpu else dtypes.StorageType.Default
             desc.transient = True
-            if desc.lifetime == dtypes.AllocationLifetime.External:  # the caller provides memory for the original only
+            if desc.lifetime == dtypes.AllocationLifetime.External:  # the caller only allocates the original
                 desc.lifetime = dtypes.AllocationLifetime.SDFG
             self.names[name] = self.sdfg.add_datadesc(f"{'gpu' if on_gpu else 'host'}_{name}", desc, find_new_name=True)
         return self.names[name]
 
     def host_names(self, names: Iterable[str]) -> dict[str, str]:
-        """What host code reads in place of those of ``names`` that live on the device."""
+        """Maps each container of ``names`` with its home on the device to its twin on the host."""
         return {name: self.of(name) for name in names if helpers.is_array_stored_on_GPU(self.sdfg, name)}
 
     def rename_in_state(self, state: SDFGState, where: dict[str, bool]) -> None:
-        """Point ``state``'s accesses at the twin of every container that is on the side it does not live on, and those
-        of its views at a view of the twin."""
+        """Makes ``state`` access the twin of each container that is away from its home. A view of the container becomes
+        a view of the twin."""
         names = OrderedSet(node.data for node in state.data_nodes())
         names |= OrderedSet(edge.data.data for edge in state.edges() if not edge.data.is_empty())
         away = OrderedSet(
@@ -77,10 +77,11 @@ class Twins:
             state.add_nedge(state.add_access(src), state.add_access(dst), memlet)
 
     def insert_copies(self, copies: list[Copy]) -> None:
-        """Turns the planned copies into states, after every access is renamed.
+        """Inserts a state for each planned copy that the program needs.
 
-        Drops a copy toward a container's home when nothing writes its twin. Fills the twin of a container neither side
-        writes once, at the SDFG's entry, unless it is optional: a branch may guard it.
+        Skips a copy to the home if nothing writes the twin. If nothing writes the container at all, one copy at the
+        entry of the SDFG is enough. An optional container may be None there, so its copy stays where the program uses
+        it.
         """
         written = OrderedSet(
             node.data for state in self.sdfg.states() for node in state.data_nodes() if node.has_writes(state)
@@ -104,8 +105,8 @@ class Twins:
 
 
 def place_views_and_streams(sdfg: SDFG) -> None:
-    """Stores a view where its container lives, or in a register if it is directly in the scope of a kernel. Stores a
-    transient stream on the device if a kernel uses it."""
+    """Stores each view where its container is stored. A view directly in the scope of a kernel becomes a register. A
+    transient stream that a kernel uses goes to the device."""
     for state in sdfg.states():
         scopes = state.scope_dict()
         for node in state.data_nodes():
