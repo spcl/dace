@@ -1901,9 +1901,10 @@ class CallAnalysis:
 
     def _add_operators(self, node: ast.AST, scope: Scope, result: Uses) -> None:
         """Adds the special methods that an operator, a condition, a loop or a formatted string calls."""
-        for operands, names in _implicit_calls(node):
-            for operand in operands:
-                self._add_implicit(scope.objects(operand), names, node, scope, result)
+        if isinstance(node, _IMPLICIT_CALLERS):  # Most nodes are names, constants and contexts
+            for operands, names in _implicit_calls(node):
+                for operand in operands:
+                    self._add_implicit(scope.objects(operand), names, node, scope, result)
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load) and not scope.is_program:
             for owner in scope.objects(node.value):
                 if not isinstance(owner, (_Marker, types.ModuleType)):
@@ -2196,6 +2197,26 @@ class _Variadic(tuple):
             result.arguments = arguments
             analysis._literals[key] = None, tuple(arguments), result
         return analysis._literals[key][2]
+
+
+#: The nodes for which :func:`_implicit_calls` has results
+_IMPLICIT_CALLERS = (
+    ast.BinOp,
+    ast.AugAssign,
+    ast.UnaryOp,
+    ast.Compare,
+    ast.BoolOp,
+    ast.If,
+    ast.While,
+    ast.IfExp,
+    ast.Assert,
+    ast.comprehension,
+    ast.For,
+    ast.AsyncFor,
+    ast.Starred,
+    ast.Assign,
+    ast.FormattedValue,
+)
 
 
 def _implicit_calls(node: ast.AST) -> Iterator[tuple[list[ast.expr], tuple[str, ...]]]:
