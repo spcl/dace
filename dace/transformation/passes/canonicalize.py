@@ -21,9 +21,9 @@ class CanonicalizationPipeline(ppl.Pipeline):
     """
     Brings an SDFG into the canonical form that later passes and the code generator assume. The pipeline runs after the
     frontend, after library node expansion, and before code generation. It is idempotent, and cheap on an SDFG that is
-    already canonical.
+    already canonical. See :ref:`canonical_form` in the documentation for the full description.
 
-    Invariants of the canonical form:
+    Invariants of the canonical form that this pipeline establishes:
 
     1. No nested SDFG (at any depth) owns a transient whose storage outlives a single call, i.e., with
        ``Persistent``, ``External`` or ``Global`` lifetime (see

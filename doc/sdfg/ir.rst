@@ -973,6 +973,9 @@ expressions are kept. For example:
 
 Internal names that would clash with the parent's symbols, such as a map parameter called ``M``, are renamed first.
 
+Transients of a nested SDFG are private to each call. Transients with a lifetime that outlives the call (e.g.,
+``Persistent``) are moved to the top-level SDFG and passed as arguments, see :ref:`canonical_form`.
+
 Transformations and passes apply within nested SDFGs as they do anywhere else. The :ref:`simplify` pipeline also
 tries to inline nested SDFGs into their parent (e.g., with :class:`~dace.transformation.interstate.sdfg_nesting.InlineSDFG`)
 whenever possible.
