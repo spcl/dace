@@ -3367,7 +3367,7 @@ def declare_lifted_symbols(nsdfg: SDFG, sdfg: SDFG, loop: LoopRegion, ctx: LiftC
             if itertype is not None:
                 declare_or_retype(nsdfg, name, itertype)
         region = region.parent_graph
-    # A single-edge-assigned symbol is typed from that edge.
+    # A single-edge-assigned symbol has the type it is declared with, else that of the edge's expression.
     once = {name for name in free - nsdfg.symbols.keys() if edge_assignments[name] == 1 and loop_variables[name] == 0}
     if not once:
         return
@@ -3376,6 +3376,9 @@ def declare_lifted_symbols(nsdfg: SDFG, sdfg: SDFG, loop: LoopRegion, ctx: LiftC
         for edge in edges.get(name, ()):
             # An edge moved into the body no longer assigns in this SDFG.
             if edge.src.sdfg is not sdfg or name not in edge.data.new_symbol_names():
+                continue
+            if name in table:
+                declare_or_retype(nsdfg, name, table[name])
                 continue
             rhs = edge.data.assignments[name]
             reads = set(findall(r"[A-Za-z_]\w*", rhs))
