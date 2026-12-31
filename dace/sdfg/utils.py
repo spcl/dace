@@ -1519,6 +1519,24 @@ def _attach_view_edges(state: SDFGState, node: nd.AccessNode, viewed: str, subse
     state.add_edge(viewed_node, None, node, "views", mm.Memlet(data=viewed, subset=copy.deepcopy(subset)))
 
 
+def reference_targets(sdfg: SDFG) -> dict[str, set[str]]:
+    """The data containers each reference of ``sdfg`` is set to. The reference may read or write them later, and no
+    access node of theirs shows it."""
+    targets: dict[str, set[str]] = {}
+    if not any(isinstance(desc, dt.Reference) for desc in sdfg.arrays.values()):
+        return targets
+    for state in sdfg.states():
+        for edge in state.edges():
+            if edge.dst_conn == "set" and isinstance(source := state.memlet_path(edge)[0].src, nd.AccessNode):
+                targets.setdefault(edge.dst.data, set()).add(source.data)
+    return targets
+
+
+def referenced_containers(sdfg: SDFG) -> set[str]:
+    """The data containers some reference of ``sdfg`` is set to (:func:`reference_targets`)."""
+    return set().union(*reference_targets(sdfg).values())
+
+
 def dynamic_map_inputs(state: SDFGState, map_entry: nd.MapEntry) -> list[gr.MultiConnectorEdge]:
     """
     For a given map entry node, returns a list of dynamic-range input edges.

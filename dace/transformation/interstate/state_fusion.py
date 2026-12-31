@@ -171,6 +171,29 @@ def is_fusible_state_shape(state: SDFGState, sdfg) -> bool:
     return True
 
 
+def order_through_a_reference(first_state: SDFGState, second_state: SDFGState, sdfg) -> bool:
+    """Whether only the order of the states orders a write of a data container and an access of it through a reference:
+    the two have different names, so fusion would leave them unordered."""
+
+    def used(state: SDFGState, node: nodes.AccessNode) -> bool:
+        return any(e.dst_conn != "set" and not e.data.is_empty() for e in state.all_edges(node))
+
+    def references(state: SDFGState) -> list[nodes.AccessNode]:
+        return [n for n in state.data_nodes() if isinstance(n.desc(sdfg), dt.Reference) and used(state, n)]
+
+    for state, other in ((first_state, second_state), (second_state, first_state)):
+        found = references(state)
+        if not found:
+            continue
+        aliased = sdutil.referenced_containers(sdfg)
+        names = {n.data for n in found}
+        touched = [n for n in other.data_nodes() if n.data in aliased and used(other, n)]
+        touched += [n for n in references(other) if n.data not in names]
+        if touched and (any(is_written(state, n) for n in found) or any(is_written(other, n) for n in touched)):
+            return True
+    return False
+
+
 def assignments_move_before(block: ControlFlowBlock, edge: Edge, in_edges: list[Edge]) -> bool:
     """Whether the assignments of ``edge``, out of ``block``, mean the same on the edges into ``block``."""
     # Reading free symbols parses the assignment RHS and the states' code. An edge (or a
@@ -526,6 +549,8 @@ class StateFusion(transformation.MultiStateTransformation):
                 for node in state.nodes():
                     if isinstance(node, (nodes.LibraryNode, nodes.NestedSDFG)) and node.has_side_effects(sdfg):
                         return False
+            if order_through_a_reference(first_state, second_state, sdfg):
+                return False
 
             # Get connected components.
             first_cc = list(nx.weakly_connected_components(first_state._nx))

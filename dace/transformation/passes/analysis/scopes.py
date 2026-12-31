@@ -16,6 +16,7 @@ from dace.sdfg import nodes
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import SDFGState
+from dace.sdfg.utils import reference_targets
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.analysis.analysis import StateReachability
 
@@ -192,6 +193,7 @@ class AccessInstances(ppl.Pass):
             #  pointer is taken from its viewed edge: views are never stood in for, their declaration follows the data
             #  they view.
             standin_names = {name for name in array_names if not isinstance(sdfg.arrays[name], data.View)}
+            targets = reference_targets(sdfg)
 
             for state in cfg_analysis.blockorder_topological_sort(sdfg, ignore_nonstate_blocks=True):
                 for node in state.data_nodes():
@@ -200,6 +202,10 @@ class AccessInstances(ppl.Pass):
                             instances[node.root_data].append((state, nodes.AccessNode(node.root_data)))
                     elif node.data in array_names:
                         instances[node.data].append((state, node))
+                    # Using a reference uses what it refers to
+                    for target in sorted(targets.get(node.data, set()) & standin_names):
+                        instances[target].append((state, nodes.AccessNode(target)))
+                        code_uses[target].append((state, node))
 
                 # A code node naming a container as a free symbol (no memlet) is also a use; a
                 #  synthetic AccessNode records it since the consumer only needs the state.

@@ -970,6 +970,55 @@ def test_an_array_filled_part_by_part_and_copied_keeps_every_part():
     np.testing.assert_allclose(out, np.array([5.0, 10.0, 5.0] * 5 + [1.0]) / 8)
 
 
+# Reproducer (never remove): the read named only the other side of the copy and counted as covered by any partial store
+def test_a_scratch_array_a_loop_stores_partly_and_copies_whole_stays() -> None:
+    sdfg = dace.SDFG("partly_stored")
+    sdfg.add_array("x", [10], dace.float64)
+    sdfg.add_array("y", [3, 10], dace.float64)
+    sdfg.add_transient("tmp", [10], dace.float64)
+    fill = sdfg.add_state("fill", is_start_block=True)
+    fill.add_nedge(fill.add_read("x"), fill.add_write("tmp"), dace.Memlet("x[0:10]"))
+    loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(fill, loop, dace.InterstateEdge())
+    body = loop.add_state("body", is_start_block=True)
+    stored = body.add_access("tmp")
+    body.add_edge(body.add_tasklet("t", {}, {"o": None}, "o = 100.0"), "o", stored, None, dace.Memlet("tmp[0]"))
+    body.add_nedge(stored, body.add_write("y"), dace.Memlet(data="y", subset="k, 0:10"))
+    sdfg.validate()
+
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
+
+    x, y = np.arange(1.0, 11.0), np.zeros((3, 10))
+    sdfg(x=x, y=y)
+    np.testing.assert_array_equal(y, np.tile(np.concatenate([[100.0], x[1:]]), (3, 1)))
+
+
+# Reproducer (never remove): a write inside a map counted for the read behind it, also when the map runs no iteration
+def test_a_write_in_a_map_without_iterations_covers_no_later_read() -> None:
+    sdfg = dace.SDFG("write_in_empty_map")
+    sdfg.add_symbol("M", dace.int32)
+    for name in ("x", "z", "y"):
+        sdfg.add_array(name, [10], dace.float64)
+    sdfg.add_transient("tmp", [10], dace.float64)
+    first = sdfg.add_state("first", is_start_block=True)
+    first.add_nedge(first.add_read("x"), first.add_write("tmp"), dace.Memlet("tmp[0:10]"))
+    second = sdfg.add_state_after(first, "second")
+    entry, exit_node = second.add_map("m", {"j": "0:M"})
+    inner, outer = second.add_access("tmp"), second.add_access("tmp")
+    copy = dace.Memlet(data="tmp", subset="0:10", other_subset="0:10")
+    second.add_memlet_path(second.add_read("z"), entry, inner, memlet=copy)
+    second.add_memlet_path(inner, exit_node, outer, memlet=dace.Memlet("tmp[0:10]"))
+    second.add_nedge(outer, second.add_write("y"), dace.Memlet(data="y", subset="0:10", other_subset="0:10"))
+    sdfg.validate()
+
+    PrivatizeScalarsAndArrays().apply_pass(sdfg, {})
+
+    x, y = np.arange(1.0, 11.0), np.zeros(10)
+    sdfg(x=x, z=10 * x, y=y, M=0)
+    np.testing.assert_array_equal(y, x)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
     for refill in REFILLS:
@@ -981,3 +1030,5 @@ if __name__ == "__main__":
     test_a_scratch_array_is_split_where_no_later_loop_reads_what_an_earlier_one_left(scratch_left_to_the_next_loop, 1)
     test_a_copy_that_names_only_its_target_reads_the_source()
     test_an_array_filled_part_by_part_and_copied_keeps_every_part()
+    test_a_scratch_array_a_loop_stores_partly_and_copies_whole_stays()
+    test_a_write_in_a_map_without_iterations_covers_no_later_read()

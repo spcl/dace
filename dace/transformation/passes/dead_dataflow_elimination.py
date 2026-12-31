@@ -291,6 +291,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         if self.readers is None or self.readers.access_sets is not access_sets:
             self.readers = Readers(access_sets)
         readers = self.readers
+        if "referenced" not in shared:
+            shared["referenced"] = sdutil.referenced_containers(sdfg)
 
         # Traverse region backwards
         try:
@@ -306,7 +308,11 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                 # Compute states where memory will no longer be read
                 writes = access_sets[state][1]
                 descendants = reachable[state]
-                no_longer_used: set[str] = {name for name in writes if not readers.read_in(name, descendants)}
+                no_longer_used: set[str] = {
+                    name
+                    for name in writes
+                    if name not in shared["referenced"] and not readers.read_in(name, descendants)
+                }
 
                 # Subset liveness: a write into a transient that no later read can see is dead on its own
                 removed_writes = self.remove_unread_writes(sdfg, state, descendants, access_sets, shared)
@@ -509,6 +515,8 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
         for node in list(state.data_nodes()):
             desc = sdfg.arrays[node.data]
             if node in dropped or type(desc) is not data.Array or not desc.transient or node.data in PROTECTED_NAMES:
+                continue
+            if node.data in shared["referenced"]:
                 continue
             if not self.remove_persistent_memory and desc.lifetime in (
                 dtypes.AllocationLifetime.Persistent,
@@ -752,6 +760,7 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
             # Same-data access nodes exchange values through the DESCRIPTOR, not an edge, so
             # out-edges alone cannot decide deadness: only a proven full overwrite hides this write.
             if node.data in access_set[0]:
+                sources = {e.src for e in state.in_edges(node)}
                 readers = [
                     o
                     for o in state.data_nodes()
@@ -759,7 +768,10 @@ class DeadDataflowElimination(ppl.ControlFlowRegionPass):
                     and o.data == node.data
                     and o not in dead_nodes
                     and any(not e.data.is_empty() for e in state.out_edges(o))
-                    and not any(ap.writes_whole_array(state, e, desc) for e in state.in_edges(o))
+                    # One map may write both nodes: neither write hides the other
+                    and not any(
+                        e.src not in sources and ap.writes_whole_array(state, e, desc) for e in state.in_edges(o)
+                    )
                 ]
                 # A reader upstream of a write runs BEFORE it and cannot observe it. Merged access nodes take writes
                 # from different times, so the reader has to be upstream of every one of them: a zero fill and the

@@ -1429,8 +1429,8 @@ def read_before_written(
         if not entries:
             return False
         subset = read.data.get_src_subset(read, state)
-        if subset is None:
-            return True
+        if subset is None:  # The memlet names only the other side of a copy: any element may be read
+            subset = subsets.Range.from_array(state.sdfg.arrays[dn.data])
         scope = state.entry_node(dn)
         if scope is not None and any(
             entry[2] is scope and subsets_cover([entry[1]], subset, symbolic.Facts.none()) for entry in entries

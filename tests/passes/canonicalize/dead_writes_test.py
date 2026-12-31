@@ -8,8 +8,10 @@ import pytest
 import dace
 from dace import graphlib as nx
 from dace.memlet import Memlet
+from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.dead_dataflow_elimination import DeadDataflowElimination
 
 N = dace.symbol("N")
 
@@ -229,6 +231,63 @@ def test_a_map_that_writes_two_nodes_does_not_overwrite_its_own_write():
     np.testing.assert_array_equal(out[:, [0, 4]], values[:, [0, 4]])
 
 
+# Reproducer (never remove): the reader of a dropped write ran ahead of the map that writes what it reads
+@pytest.mark.parametrize("applied", [EliminateDeadStores, DeadDataflowElimination])
+def test_the_reader_of_a_dropped_write_still_runs_after_the_map(applied: type[ppl.Pass]):
+    sdfg = dace.SDFG("dropped_write_read")
+    for name in ("x", "y"):
+        sdfg.add_array(name, [10], dace.float64)
+    sdfg.add_transient("tmp", [10], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:10"})
+    dead = state.add_tasklet("dead", {}, {"o": None}, "o = 0.0")
+    kept = state.add_tasklet("kept", {"a": None}, {"o": None}, "o = a + 1.0")
+    state.add_nedge(entry, dead, Memlet())
+    state.add_memlet_path(state.add_read("x"), entry, kept, dst_conn="a", memlet=Memlet("x[i]"))
+    state.add_nedge(dead, kept, Memlet())
+    read, last = state.add_access("tmp"), state.add_access("tmp")
+    for tasklet, node, name in ((dead, read, "first"), (kept, last, "second")):
+        exit_node.add_in_connector(f"IN_{name}")
+        exit_node.add_out_connector(f"OUT_{name}")
+        state.add_edge(tasklet, "o", exit_node, f"IN_{name}", Memlet("tmp[i]"))
+        state.add_edge(exit_node, f"OUT_{name}", node, None, Memlet("tmp[0:10]"))
+    state.add_nedge(read, state.add_write("y"), Memlet("tmp[0:10] -> [0:10]"))
+    sdfg.validate()
+
+    ppl.Pipeline([applied()]).apply_pass(sdfg, {})
+
+    assert nx.has_path(state.nx, state.exit_node(entry), read)
+    x, y = np.arange(10.0), np.zeros(10)
+    sdfg(x=x, y=y)
+    np.testing.assert_array_equal(y, x + 1.0)
+
+
+# Reproducer (never remove): a write inside a map that runs no iteration overwrote the write ahead of the map
+def test_a_write_in_a_map_does_not_overwrite_what_is_ahead_of_the_map():
+    sdfg = dace.SDFG("overwritten_in_empty_map")
+    sdfg.add_symbol("M", dace.int32)
+    for name in ("x", "z", "y"):
+        sdfg.add_array(name, [10], dace.float64)
+    sdfg.add_transient("tmp", [10], dace.float64)
+    state = sdfg.add_state()
+    first, inner, outer = (state.add_access("tmp") for _ in range(3))
+    state.add_nedge(state.add_read("x"), first, Memlet(data="tmp", subset="0:10", other_subset="0:10"))
+    entry, exit_node = state.add_map("m", {"j": "0:M"})
+    copy = state.add_tasklet("copy", {"v": None}, {"o": None}, "for i in range(10):\n    o[i] = v[i]")
+    state.add_memlet_path(state.add_read("z"), entry, copy, dst_conn="v", memlet=Memlet("z[0:10]"))
+    state.add_edge(copy, "o", inner, None, Memlet("tmp[0:10]"))
+    state.add_nedge(first, entry, Memlet())
+    state.add_memlet_path(inner, exit_node, outer, memlet=Memlet("tmp[0:10]"))
+    state.add_nedge(outer, state.add_write("y"), Memlet(data="y", subset="0:10", other_subset="0:10"))
+    sdfg.validate()
+
+    EliminateDeadStores().apply_pass(sdfg, {})
+
+    x, y = np.arange(1.0, 11.0), np.zeros(10)
+    sdfg(x=x, z=10 * x, y=y, M=0)
+    np.testing.assert_array_equal(y, x)
+
+
 if __name__ == "__main__":
     test_a_map_that_writes_two_nodes_does_not_overwrite_its_own_write()
     test_an_argument_write_later_writes_cover_goes()
@@ -238,3 +297,6 @@ if __name__ == "__main__":
     test_a_nested_sdfg_write_stays_though_covered()
     test_the_order_through_a_dead_write_stays(False)
     test_the_order_through_a_dead_write_stays(True)
+    for applied in (EliminateDeadStores, DeadDataflowElimination):
+        test_the_reader_of_a_dropped_write_still_runs_after_the_map(applied)
+    test_a_write_in_a_map_does_not_overwrite_what_is_ahead_of_the_map()

@@ -20,6 +20,7 @@ from dace.transformation.interstate.state_fusion import (
     StateFusion,
     is_fusible_state_shape,
     is_start_block,
+    order_through_a_reference,
     top_level_nodes,
 )
 
@@ -371,6 +372,8 @@ class StateFusionExtended(StateFusion):
                 for node in first_state.data_nodes() + second_state.data_nodes():
                     if node.data == "__pystate":
                         return False
+            if order_through_a_reference(first_state, second_state, sdfg):
+                return False
 
             # Reused non-view transient: multiple first-state producers feeding the same name cannot
             # be cross-bound safely by an ordering edge. Distinct values must refuse; disjoint

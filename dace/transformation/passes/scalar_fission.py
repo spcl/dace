@@ -10,6 +10,7 @@ from ordered_set import OrderedSet
 from dace import SDFG, InterstateEdge, data, subsets, symbolic
 from dace import graphlib as nx
 from dace.sdfg import nodes as nd
+from dace.sdfg.scope import scope_contains_scope
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
     BreakBlock,
@@ -22,6 +23,7 @@ from dace.sdfg.state import (
     SDFGState,
 )
 from dace.sdfg.symbol_scopes import interstate_bound_names
+from dace.sdfg.utils import referenced_containers
 from dace.symbolic_facts import Relation, RelationKind
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes import analysis as ap
@@ -726,6 +728,8 @@ class MustDefinition:
         result: dict = {}
         if isinstance(block, SDFGState):
             for node in self.index.nodes(block, self.accesses.name):
+                if block.entry_node(node) is not None:  # The scope may run no iteration
+                    continue
                 for w in self.accesses.writes(block, node):
                     result[self.accesses.key(w)] = w
         elif isinstance(block, ConditionalBlock):
@@ -823,6 +827,7 @@ class MustDefinition:
         if not accessed:
             return False
         writes = {node: acc.writes(state, node) for node in accessed}
+        scopes = state.scope_dict()
         for node in accessed:
             for read in acc.reads(state, node):
                 if acc.covered(held + writes[node], read):
@@ -830,7 +835,10 @@ class MustDefinition:
                 before = [
                     w
                     for other in accessed
-                    if other is not node and writes[other] and nx.has_path(state.nx, other, node)
+                    if other is not node
+                    and writes[other]
+                    and scope_contains_scope(scopes, other, node)  # Another scope may run no iteration
+                    and nx.has_path(state.nx, other, node)
                     for w in writes[other]
                 ]
                 if not before or not acc.covered(held + writes[node] + before, read):
@@ -943,6 +951,7 @@ class ScalarFission(ppl.Pass):
         # connector); versioning its two sides into different containers is invalid
         # (see ``_inout_nsdfg_carried``). Leave it untouched, like ``cond_referenced``.
         inout_carried: set[str] = self._inout_nsdfg_carried(sdfg)
+        referenced = referenced_containers(sdfg)
 
         index = AccessIndex(sdfg)
         for name, write_scope_dict in shadow_scope_dict.items():
@@ -952,8 +961,8 @@ class ScalarFission(ppl.Pass):
             if not self.accepts(desc):
                 continue
 
-            # A scalar read by a loop header is left whole (see ``cond_referenced``).
-            if name in cond_referenced:
+            # A scalar read by a loop header is left whole (see ``cond_referenced``), and so is one a reference reads.
+            if name in cond_referenced or name in referenced:
                 continue
 
             # A scalar read AND written through a single NestedSDFG inout connector is
@@ -1254,10 +1263,11 @@ class ArrayFission(ScalarFission):
         index = AccessIndex(sdfg)
         shapes = RegionShapes()
         named: set[str] | None = None
+        referenced = referenced_containers(sdfg)
         # A version is a clone of an array under a new name, so the facts of the first one hold for all
         facts: symbolic.Facts | None = None
         for name, desc in list(sdfg.arrays.items()):
-            if type(desc) is not data.Array or not self.accepts(desc) or desc.may_alias:
+            if type(desc) is not data.Array or not self.accepts(desc) or desc.may_alias or name in referenced:
                 continue
             # A state that only leaves the array undefined holds no value a version could keep
             states = [s for s in index.states(name) if not all(ap.left_undefined(s, n) for n in index.nodes(s, name))]

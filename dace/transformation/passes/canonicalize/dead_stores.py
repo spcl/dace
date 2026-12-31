@@ -25,6 +25,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.node_order import orders_a_removal_loses
 from dace.sdfg.propagation import connector_offset_shift, propagate_memlets_nested_sdfg, propagate_memlets_scope
+from dace.sdfg.scope import scope_contains_scope
 from dace.sdfg.sdfg import InterstateEdge, interstate_bound_names, memoize_facts
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
@@ -909,8 +910,9 @@ def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode 
         return None
     after = reachable_nodes(state, written)
     before = reachable_nodes(state, written, forward=False)
+    scopes = state.scope_dict()
     for node in others:
-        if node not in after:
+        if node not in after or not scope_contains_scope(scopes, node, written):  # Another scope may run no iteration
             continue
         edges = [edge for edge in state.in_edges(node) if not edge.data.is_empty()]
         if any(edge.data.wcr is not None or edge.data.dynamic for edge in edges):
@@ -1039,9 +1041,15 @@ def drop_writer(state: SDFGState, writer: nodes.Node) -> None:
     head = writer if isinstance(writer, nodes.Tasklet) else state.entry_node(writer)
     state.keep_order_through(found)
     edges: list[MultiConnectorEdge[Memlet]] = data_in_edges(state, head)
+    outer = [state.memlet_path(edge)[-1] for edge in data_out_edges(state, writer)]
     edges += data_out_edges(state, writer)
     for edge in edges:
         sdutil.remove_edge_and_dangling_path(state, edge)
+    # What reads the container behind the scope still runs after it
+    for edge in outer:
+        if isinstance(edge.src, nodes.MapExit) and edge.dst in state.nodes() and state.out_degree(edge.dst) > 0:
+            if not state.edges_between(edge.src, edge.dst):
+                state.add_nedge(edge.src, edge.dst, Memlet())
     state.remove_nodes_from([node for node in found if node in state.nodes()])
 
 
