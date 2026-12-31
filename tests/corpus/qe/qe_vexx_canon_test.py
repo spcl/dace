@@ -70,9 +70,9 @@ LIBRARY_NODES = {
 #: Column sections of the result FFTs, which run outside every map; the ``temppsic`` FFTs run in the ``ii`` map.
 WAVE_FFT_BUFFERS = {"result_d_section": 1, "result_nc_d_section": 1, "result_nc_d_section_0": 1}
 #: Loops the rendering's header lists as parallel, rendered with the libraries of the ``dace-fortran`` workflow (no
-#: FFTW): may go up, never down. Below the earlier 214 only by dead gamma-only branches, a dropped copy and two fused
-#: fills.
-PARALLEL_LOOPS = 207
+#: FFTW): may go up, never down. Below the earlier 214 only by dead gamma-only branches, a dropped copy, two fused
+#: fills and the zero fill of ``vkb1``, which nothing reads.
+PARALLEL_LOOPS = 206
 #: ``#pragma omp parallel for`` lines of the same rendering: may go up, never down, so that no kernel loses its threads
 #: unseen. Counted without FFTW as well.
 THREADED_LOOPS = 87
