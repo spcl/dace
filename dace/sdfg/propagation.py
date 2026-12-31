@@ -8,12 +8,9 @@ import copy
 import functools
 import itertools
 import warnings
-from collections import deque
 from typing import TYPE_CHECKING, Optional
 
 import sympy
-from sympy import Symbol, ceiling
-from sympy.concrete.summations import Sum
 
 from dace import data, dtypes, registry, subsets, symbolic
 from dace.config import Config
@@ -61,37 +58,20 @@ class SeparableMemlet(MemletPattern):
         data_dims = len(expressions[0])
         self.patterns_per_dim = [None] * data_dims
 
-        overapprox_range = subsets.Range(
-            [
-                (
-                    rb.approx if isinstance(rb, symbolic.SymExpr) else rb,
-                    re.approx if isinstance(re, symbolic.SymExpr) else re,
-                    rs.approx if isinstance(rs, symbolic.SymExpr) else rs,
-                )
-                for rb, re, rs in node_range
-            ]
-        )
+        exact_range = subsets.Range([(_exact(rb), _exact(re), _exact(rs)) for rb, re, rs in node_range])
 
         for dim in range(data_dims):
             dexprs = []
             for expr in expressions:
                 expr_dim = expr[dim]
-                if isinstance(expr_dim, symbolic.SymExpr):
-                    dexprs.append(expr_dim.approx)
-                elif isinstance(expr_dim, tuple):
-                    dexprs.append(
-                        (
-                            expr_dim[0].approx if isinstance(expr_dim[0], symbolic.SymExpr) else expr_dim[0],
-                            expr_dim[1].approx if isinstance(expr_dim[1], symbolic.SymExpr) else expr_dim[1],
-                            expr_dim[2].approx if isinstance(expr_dim[2], symbolic.SymExpr) else expr_dim[2],
-                        )
-                    )
+                if isinstance(expr_dim, tuple):
+                    dexprs.append((_exact(expr_dim[0]), _exact(expr_dim[1]), _exact(expr_dim[2])))
                 else:
-                    dexprs.append(expr_dim)
+                    dexprs.append(_exact(expr_dim))
 
             for pattern_class in SeparableMemletPattern.extensions().keys():
                 smpattern = pattern_class()
-                if smpattern.can_be_applied(dexprs, variable_context, overapprox_range, orig_edges, dim, data_dims):
+                if smpattern.can_be_applied(dexprs, variable_context, exact_range, orig_edges, dim, data_dims):
                     self.patterns_per_dim[dim] = smpattern
                     break
 
@@ -100,36 +80,18 @@ class SeparableMemlet(MemletPattern):
     def propagate(self, array, expressions, node_range):
         result = [(None, None, None)] * len(self.patterns_per_dim)
 
-        overapprox_range = subsets.Range(
-            [
-                (
-                    rb.approx if isinstance(rb, symbolic.SymExpr) else rb,
-                    re.approx if isinstance(re, symbolic.SymExpr) else re,
-                    rs.approx if isinstance(rs, symbolic.SymExpr) else rs,
-                )
-                for rb, re, rs in node_range
-            ]
-        )
+        exact_range = subsets.Range([(_exact(rb), _exact(re), _exact(rs)) for rb, re, rs in node_range])
 
         for i, smpattern in enumerate(self.patterns_per_dim):
             dexprs = []
             for expr in expressions:
                 expr_i = expr[i]
-                if isinstance(expr_i, symbolic.SymExpr):
-                    dexprs.append(expr_i.approx)
-                elif isinstance(expr_i, tuple):
-                    dexprs.append(
-                        (
-                            expr_i[0].approx if isinstance(expr_i[0], symbolic.SymExpr) else expr_i[0],
-                            expr_i[1].approx if isinstance(expr_i[1], symbolic.SymExpr) else expr_i[1],
-                            expr_i[2].approx if isinstance(expr_i[2], symbolic.SymExpr) else expr_i[2],
-                            expr.tile_sizes[i],
-                        )
-                    )
+                if isinstance(expr_i, tuple):
+                    dexprs.append((_exact(expr_i[0]), _exact(expr_i[1]), _exact(expr_i[2]), expr.tile_sizes[i]))
                 else:
-                    dexprs.append(expr_i)
+                    dexprs.append(_exact(expr_i))
 
-            result[i] = smpattern.propagate(array, dexprs, overapprox_range)
+            result[i] = smpattern.propagate(array, dexprs, exact_range)
 
         # TODO(later): Not necessarily Range (general integer sets)
         return subsets.Range(result)
@@ -255,9 +217,17 @@ class AffineSMemlet(SeparableMemletPattern):
         return True
 
     def propagate(self, array, dim_exprs, node_range):
-        # Compute last index in map according to range definition
-        node_rb, node_re, node_rs = node_range[self.paramind]  # node_rs = 1
-        node_rlen = node_re - node_rb + 1
+        # Compute the iteration count and the last *visited* index of the map range. For a strided range
+        # (``node_rs != 1``) the declared end ``node_re`` is generally not visited; the last visited index is
+        # ``node_rlast``. The iteration count is expressed with the exact same ``ceiling`` form that
+        # :meth:`subsets.Range.size`/``num_elements`` produces, so that memlets propagated here are structurally
+        # identical (not merely numerically equal) to the ranges that transformations derive from the map size.
+        # Substituting the last visited index (rather than ``node_re``) yields the exact image of the access
+        # function over the range, e.g. ``A[i:i+T]`` over ``i in [0:N:T]`` propagates to the contiguous span up to
+        # the last tile (equal to ``A[0:N-1]`` exactly when ``T`` divides ``N``, exposing the over-run otherwise).
+        node_rb, node_re, node_rs = node_range[self.paramind]
+        node_rlen = subsets.Range([(node_rb, node_re, node_rs)]).num_elements()
+        node_rlast = node_rb + (node_rlen - 1) * node_rs
 
         if isinstance(dim_exprs, list):
             dim_exprs = dim_exprs[0]
@@ -281,23 +251,26 @@ class AffineSMemlet(SeparableMemletPattern):
             rt = 1
 
         result_begin = rb.subs(self.param, node_rb).expand()
-        result_end = re.subs(self.param, node_re).expand()
+        result_end = re.subs(self.param, node_rlast).expand()
+
+        # Special case: a point access in a strided map accesses every ``multiplier * stride``-th element. The
+        # strided result denotes the same points with the literal map end, which keeps it structurally equal to
+        # ranges derived from the map range itself (e.g., ``Range.size()``).
+        if node_rs != 1 and rb == re and rs == 1 and rt == 1 and self.multiplier.is_Integer and self.multiplier > 0:
+            return (result_begin, re.subs(self.param, node_re).expand(), self.multiplier * node_rs, 1)
 
         # Special case: multiplier < 0
         if (self.multiplier < 0) == True:
-            result_begin, result_end = result_end, result_begin
+            result_begin = rb.subs(self.param, node_rlast).expand()
+            result_end = re.subs(self.param, node_rb).expand()
 
-        # Special case: a point access in a strided map accesses every ``multiplier * stride``-th element
-        if node_rs != 1 and rb == re and rs == 1 and rt == 1 and self.multiplier.is_Integer and self.multiplier > 0:
-            return (result_begin, result_end, self.multiplier * node_rs, 1)
-
-        # Special case: i:i+stride for a begin:end:stride range. The multiplier must be one:
-        # for a single-element access ``(re - rb + 1)`` is 1, so with a unit map stride the length
-        # test below is trivially true, and ``a*i`` starting at a zero map begin also passes the
-        # ``result_begin`` test. Returning the map range verbatim then drops the multiplier, which
-        # UNDER-approximates the write set (``C[2*i]`` over ``i=0:N`` became ``C[0:N]``).
+        # Special case: a contiguously tiled access, i.e. a per-iteration extent equal to the map stride
+        # (e.g. ``A[i:i+T]`` over ``i in [0:N:T]``, where ``re - rb + 1 == node_rs``). Consecutive tiles abut, so
+        # the image is the contiguous span from the first to the last visited tile. Unlike the old special case,
+        # the end is the *exact* image (``result_end`` is computed from the last visited index ``node_rlast``), which
+        # equals the map range exactly when the stride divides the extent and exposes the over-run otherwise.
         if self.multiplier == 1 and node_rb == result_begin and (re - rb + 1) == node_rs and rs == 1 and rt == 1:
-            return (node_rb, node_re, 1, 1)
+            return (result_begin, result_end, 1, 1)
 
         # Experimental
         # This should be using sympy.floor
@@ -326,8 +299,9 @@ class AffineSMemlet(SeparableMemletPattern):
                     result_skip = rs
                     result_tile = rt * node_rlen
                 else:
-                    result_skip = rs / node_rlen
-                    result_tile = rt
+                    # Shifted tiles have no common step
+                    result_skip = 1
+                    result_tile = 1
 
             if result_skip == result_tile or result_skip == 1:
                 result_skip = 1
@@ -563,7 +537,7 @@ def _maybe_affine_transform(expr: sympy.Basic) -> bool:
     Used as a guard before actually trying to sympy.match() affine transformation
     coefficients. Matching is kind of slow compared to checking a couple
     properties."""
-    return expr.is_Add and expr.args[0].is_Mul
+    return expr.is_Mul or (expr.is_Add and any(arg.is_Mul for arg in expr.args))
 
 
 def _subexpr(dexpr, repldict):
@@ -614,408 +588,23 @@ class ConstantRangeMemlet(MemletPattern):
         return subsets.Range(rng)
 
 
-def _annotate_loop_ranges(sdfg: "SDFG", unannotated_cycle_states):
+def propagate_states(sdfg: "SDFG") -> None:
     """
-    Annotate each valid for loop construct with its loop variable ranges.
+    Annotate the control flow blocks of an SDFG, and of its nested SDFGs, with the number of times they execute
+    (``executions`` and ``dynamic_executions``) and with the ranges of the surrounding loop variables (``ranges``).
 
-    :param sdfg: The SDFG in which to look.
-    :param unannotated_cycle_states: List of lists. Each sub-list contains the states of one unannotated cycle.
-    :return: A dictionary mapping guard states to their condition edges, if applicable
-    """
-
-    # We import here to avoid cyclic imports.
-    from dace.sdfg import utils as sdutils
-    from dace.transformation.interstate.loop_detection import find_for_loop
-
-    condition_edges = {}
-
-    for cycle in sdfg.find_cycles():
-        # In each cycle, try to identify a valid loop guard state.
-        guard = None
-        begin = None
-        itvar = None
-        for v in cycle:
-            # Try to identify a valid for-loop guard.
-            in_edges = sdfg.in_edges(v)
-            out_edges = sdfg.out_edges(v)
-
-            # A for-loop guard has two or more incoming edges (1 increment and
-            # n init, all identical), and exactly two outgoing edges (loop and
-            # exit loop).
-            if len(in_edges) < 2 or len(out_edges) != 2:
-                continue
-
-            # All incoming guard edges must set exactly one variable and it must
-            # be the same for all of them.
-            itvars = set()
-            for iedge in in_edges:
-                if len(iedge.data.assignments) > 0:
-                    if not itvars:
-                        itvars = set(iedge.data.assignments.keys())
-                    else:
-                        itvars &= set(iedge.data.assignments.keys())
-                else:
-                    itvars = None
-                    break
-            if not itvars or len(itvars) > 1:
-                continue
-            itvar = next(iter(itvars))
-            itvarsym = pystr_to_symbolic(itvar)
-
-            # The outgoing edges must be negations of one another.
-            if out_edges[0].data.condition_sympy() != (sympy.Not(out_edges[1].data.condition_sympy())):
-                continue
-
-            # Make sure the last state of the loop (i.e. the state leading back
-            # to the guard via 'increment' edge) is part of this cycle. If not,
-            # we're looking at the guard for a nested cycle, which we ignore for
-            # this cycle.
-            increment_edge = None
-            for iedge in in_edges:
-                if itvarsym in pystr_to_symbolic(iedge.data.assignments[itvar]).free_symbols:
-                    increment_edge = iedge
-                    break
-            if increment_edge is None:
-                continue
-            if increment_edge.src not in cycle:
-                continue
-
-            # One of the child states must be in the loop (loop begin), and the
-            # other one must be outside the cycle (loop exit).
-            loop_state = None
-            exit_state = None
-            if out_edges[0].dst in cycle and out_edges[1].dst not in cycle:
-                loop_state = out_edges[0].dst
-                exit_state = out_edges[1].dst
-            elif out_edges[1].dst in cycle and out_edges[0].dst not in cycle:
-                loop_state = out_edges[1].dst
-                exit_state = out_edges[0].dst
-            if loop_state is None or exit_state is None:
-                continue
-
-            # This is a valid guard state candidate.
-            guard = v
-            begin = loop_state
-            break
-
-        if guard is not None and begin is not None and itvar is not None:
-            # A guard state was identified, see if it has valid for-loop ranges
-            # and annotate the loop as such.
-
-            # Ensure that this guard's loop wasn't annotated yet.
-            if itvar in begin.ranges:
-                continue
-
-            res = find_for_loop(sdfg, guard, begin, itervar=itvar)
-            if res is None:
-                # No range detected, mark as unbounded.
-                unannotated_cycle_states.append(cycle)
-            else:
-                itervar, rng, _ = res
-
-                # Make sure the range is flipped in a direction such that the
-                # stride is positive (in order to match subsets.Range).
-                start, stop, stride = rng
-                # This inequality needs to be checked exactly like this due to
-                # constraints in sympy/symbolic expressions, do not simplify!!!
-                if (stride < 0) == True:
-                    rng = (stop, start, -stride)
-
-                loop_states = sdutils.dfs_conditional(sdfg, sources=[begin], condition=lambda _, child: child != guard)
-                for v in loop_states:
-                    v.ranges[str(itervar)] = subsets.Range([rng])
-                guard.ranges[str(itervar)] = subsets.Range([rng])
-                condition_edges[guard] = sdfg.edges_between(guard, begin)[0]
-                guard.is_loop_guard = True
-                guard.itvar = itervar
-        else:
-            # There's no guard state, so this cycle marks all states in it as
-            # dynamically unbounded.
-            unannotated_cycle_states.append(cycle)
-
-    return condition_edges
-
-
-def propagate_states(sdfg: "SDFG", concretize_dynamic_unbounded: bool = False) -> None:
-    """
-    Annotate the states of an SDFG with the number of executions.
-
-    Algorithm:
-
-        1. Clean up the state machine by splitting condition and assignment edges
-           into separate edes with a dummy state in between.
-        2. Detect and annotate any for-loop constructs with their corresponding loop
-           variable ranges.
-        3. Start traversing the state machine from the start state (start state
-           gets executed once by default). At every state, check the following:
-
-            a. The state was already visited -> in this case it can either be the
-               guard of a loop we're returning to - in which case the number of
-               executions is additively combined - or it is a state that can be
-               reached through multiple paths (e.g. if/else branches), in which case
-               the number of executions is equal to the maximum number of executions
-               for each incoming path (in case this fully merges a previously
-               branched out tree again, the number of executions isn't dynamic
-               anymore). In both cases we override the calculated number of
-               executions if we're propagating dynamic unbounded. This DFS traversal
-               is complete and we continue with the next unvisited state.
-            b. We're propagating dynamic unbounded -> this overrides every
-               calculated number of executions, so this gets unconditionally
-               propagated to all child states.
-            c. None of the above, the next regular traversal step is executed:
-
-                1. If there is no further outgoing edge, this DFS traversal is done and we continue with the next
-                   unvisited state.
-                2. If there is one outgoing edge, we continue propagating the
-                   same number of executions to the child state. If the transition
-                   to the child state is conditional, the current state might be
-                   an implicit exit state, in which case we mark the next state as
-                   dynamic to signal that it's an upper bound.
-                3. If there is more than one outgoing edge we:
-
-                    a. Check if it's an annotated loop guard with a range. If
-                       so, we calculate the number of executions for the loop
-                       and propagate this down the loop.
-                    b. Check if it's a loop that hasn't been unannotated, which
-                       means it's unbounded. In this case we propagate dynamic
-                       unbounded down the loop.
-                    c. Otherwise this must be a conditional branch, so this
-                       state's number of executions is given to all child states
-                       as an upper bound.
-
-        4. The traversal ends when all reachable states have been visited at least
-           once.
+    This runs the :class:`~dace.transformation.passes.analysis.StatePropagation` pass. Loops are only analyzed if they
+    are ``LoopRegion`` s; any cycle left in a control flow region is irreducible, so the blocks in and after it are
+    marked as executing a dynamically unbounded number of times.
 
     :param sdfg: The SDFG to annotate.
-    :param concretize_dynamic_unbounded: If True, we annotate dyncamic unbounded states with symbols of the
-                                         form "num_execs_{cfg_id}_{loop_start_state_id}". Hence, for each
-                                         unbounded loop its states will have the same number of symbolic executions.
     :note: This operates on the SDFG in-place.
     """
+    # Avoid cyclic imports
+    from dace.transformation.pass_pipeline import Pipeline
+    from dace.transformation.passes.analysis import StatePropagation
 
-    if sdfg.using_explicit_control_flow:
-        # Avoid cyclic imports
-        from dace.transformation.pass_pipeline import Pipeline
-        from dace.transformation.passes.analysis import StatePropagation
-
-        state_prop_pipeline = Pipeline([StatePropagation()])
-        state_prop_pipeline.apply_pass(sdfg, {})
-        return
-
-    # We import here to avoid cyclic imports.
-    from dace.sdfg import InterstateEdge
-    from dace.sdfg.analysis import cfg
-    from dace.transformation.helpers import split_interstate_edges
-
-    # Reset the state edge annotations (which may have changed due to transformations)
-    reset_state_annotations(sdfg)
-
-    # Clean up the state machine by separating combined condition and assignment
-    # edges.
-    split_interstate_edges(sdfg)
-
-    # To enable branch annotation, we add a temporary exit state that connects
-    # to all child-less states. With this, we can use the dominance frontier
-    # to determine a full-merge state for branches.
-    temp_exit_state = None
-    for s in sdfg.nodes():
-        if sdfg.out_degree(s) == 0:
-            if temp_exit_state is None:
-                temp_exit_state = sdfg.add_state("__dace_brannotate_exit")
-            sdfg.add_edge(s, temp_exit_state, InterstateEdge())
-
-    dom_frontier = cfg.acyclic_dominance_frontier(sdfg)
-
-    # Find any valid for loop constructs and annotate the loop ranges. Any other
-    # cycle should be marked as unannotated.
-    unannotated_cycle_states = []
-    condition_edges = _annotate_loop_ranges(sdfg, unannotated_cycle_states)
-    if not concretize_dynamic_unbounded:
-        # Flatten the list. This keeps the old behavior of propagate_states.
-        unannotated_cycle_states = [state for cycle in unannotated_cycle_states for state in cycle]
-
-    # Keep track of states that fully merge a previous conditional split. We do
-    # this so we can remove the dynamic executions flag for those states.
-    full_merge_states = set()
-
-    visited_states = set()
-
-    traversal_q = deque()
-    traversal_q.append((sdfg.start_state, 1, False, []))
-    while traversal_q:
-        (state, proposed_executions, proposed_dynamic, itvar_stack) = traversal_q.pop()
-
-        out_degree = sdfg.out_degree(state)
-        out_edges = sdfg.out_edges(state)
-
-        # Check if the traversal reached a state that's already been visited
-        # (ends traversal), or if the number of executions being propagated is
-        # dynamic unbounded. Otherwise, continue regular traversal.
-        if state in visited_states:
-            # This state has already been visited.
-            if proposed_executions == 0 and proposed_dynamic:
-                state.executions = proposed_executions
-                state.dynamic_executions = proposed_dynamic
-            elif getattr(state, "is_loop_guard", False):
-                # If we encounter a loop guard that's already been visited,
-                # we've finished traversing a loop and can remove that loop's
-                # iteration variable from the stack. We additively merge the
-                # number of executions.
-                if not (state.executions == 0 and state.dynamic_executions):
-                    state.executions += proposed_executions
-            # If we have already visited this state, but it is NOT a loop
-            # guard, this means that we can reach this state via multiple
-            # different paths. If so, the number of executions for this
-            # state is given by the maximum number of executions among each
-            # of the paths reaching it. If the state additionally completely
-            # merges a previously branched out state tree, we know that the
-            # number of executions isn't dynamic anymore.
-            # The only exception to this rule: If the state is in an
-            # unannotated loop, i.e. should be annotated as dynamic
-            # unbounded instead, we do that.
-            elif (not concretize_dynamic_unbounded) and state in unannotated_cycle_states:
-                state.executions = 0
-                state.dynamic_executions = True
-            else:
-                state.executions = sympy.Max(state.executions, proposed_executions).doit()
-                if state in full_merge_states:
-                    state.dynamic_executions = False
-                else:
-                    state.dynamic_executions = state.dynamic_executions or proposed_dynamic
-        elif proposed_dynamic and proposed_executions == 0:
-            # We're propagating a dynamic unbounded number of executions, which
-            # always gets propagated unconditionally. Propagate to all children.
-            visited_states.add(state)
-            state.executions = proposed_executions
-            state.dynamic_executions = proposed_dynamic
-            # This gets pushed through to all children unconditionally.
-            if len(out_edges) > 0:
-                for oedge in out_edges:
-                    traversal_q.append((oedge.dst, proposed_executions, proposed_dynamic, itvar_stack))
-        else:
-            # If the state hasn't been visited yet and we're not propagating a
-            # dynamic unbounded number of executions, we calculate the number of
-            # executions for the next state(s) and continue propagating.
-            visited_states.add(state)
-            if state in full_merge_states:
-                # If this state fully merges a conditional branch, this turns
-                # dynamic executions back off.
-                proposed_dynamic = False
-            state.executions = proposed_executions
-            state.dynamic_executions = proposed_dynamic
-
-            if out_degree == 1:
-                # Continue with the only child state.
-                if not out_edges[0].data.is_unconditional():
-                    # If the transition to the child state is based on a
-                    # condition, this state could be an implicit exit state. The
-                    # child state's number of executions is thus only given as
-                    # an upper bound and marked as dynamic.
-                    proposed_dynamic = True
-                traversal_q.append((out_edges[0].dst, proposed_executions, proposed_dynamic, itvar_stack))
-            elif out_degree > 1:
-                if getattr(state, "is_loop_guard", False):
-                    itvar = symbolic.symbol(state.itvar)
-                    loop_range = state.ranges[state.itvar]
-                    start = loop_range[0][0]
-                    stop = loop_range[0][1]
-                    stride = loop_range[0][2]
-
-                    # Calculate the number of loop executions.
-                    # This resolves ranges based on the order of iteration
-                    # variables pushed on to the stack if we're in a nested
-                    # loop.
-                    loop_executions = ceiling(((stop + 1) - start) / stride)
-                    for outer_itvar_string in reversed(itvar_stack):
-                        outer_range = state.ranges[outer_itvar_string]
-                        outer_start = outer_range[0][0]
-                        outer_stop = outer_range[0][1]
-                        outer_stride = outer_range[0][2]
-                        outer_itvar = symbolic.pystr_to_symbolic(outer_itvar_string)
-                        exec_repl = loop_executions.subs({outer_itvar: (outer_itvar * outer_stride + outer_start)})
-                        loop_executions = Sum(
-                            exec_repl, (outer_itvar, 0, ceiling((outer_stop - outer_start) / outer_stride))
-                        )
-                    loop_executions = loop_executions.doit()
-
-                    loop_state = condition_edges[state].dst
-                    end_state = out_edges[0].dst if out_edges[1].dst == loop_state else out_edges[1].dst
-
-                    traversal_q.append((end_state, state.executions, proposed_dynamic, itvar_stack))
-                    traversal_q.append((loop_state, loop_executions, proposed_dynamic, itvar_stack + [state.itvar]))
-                else:
-                    # Conditional split or unannotated (dynamic unbounded) loop.
-                    unannotated_loop_edge = None
-                    if concretize_dynamic_unbounded:
-                        to_remove = []
-                        for oedge in out_edges:
-                            for cycle in unannotated_cycle_states:
-                                if oedge.dst in cycle:
-                                    # This is an unannotated loop down this branch.
-                                    unannotated_loop_edge = oedge
-                                    # remove cycle, since it is now annotated with symbol
-                                    to_remove.append(cycle)
-
-                        for c in to_remove:
-                            unannotated_cycle_states.remove(c)
-                    else:
-                        for oedge in out_edges:
-                            if oedge.dst in unannotated_cycle_states:
-                                # This is an unannotated loop down this branch.
-                                unannotated_loop_edge = oedge
-
-                    if unannotated_loop_edge is not None:
-                        # Traverse as an unbounded loop.
-                        out_edges.remove(unannotated_loop_edge)
-                        for oedge in out_edges:
-                            traversal_q.append((oedge.dst, state.executions, False, itvar_stack))
-                        if concretize_dynamic_unbounded:
-                            # Here we introduce the num_exec symbol and propagate it down the loop.
-                            # We can always assume these symbols to be non-negative.
-                            traversal_q.append(
-                                (
-                                    unannotated_loop_edge.dst,
-                                    Symbol(
-                                        f"num_execs_{sdfg.cfg_id}_{sdfg.node_id(unannotated_loop_edge.dst)}",
-                                        nonnegative=True,
-                                    ),
-                                    False,
-                                    itvar_stack,
-                                )
-                            )
-                        else:
-                            # Propagate dynamic unbounded.
-                            traversal_q.append((unannotated_loop_edge.dst, 0, True, itvar_stack))
-                    else:
-                        # Traverse as a conditional split.
-                        proposed_executions = state.executions
-                        proposed_dynamic = True
-
-                        # Get the dominance frontier for each child state and
-                        # merge them into one common frontier, representing the
-                        # branch's immediate post-dominator. If a state has no
-                        # dominance frontier, add the state itself to the
-                        # frontier. This takes care of the case where a branch
-                        # is fully merged, but one branch contains no states.
-                        common_frontier = set()
-                        for oedge in out_edges:
-                            frontier = dom_frontier[oedge.dst]
-                            if not frontier:
-                                frontier = {oedge.dst}
-                            common_frontier |= frontier
-
-                            # Continue traversal for each child.
-                            traversal_q.append((oedge.dst, proposed_executions, proposed_dynamic, itvar_stack))
-
-                        # If the whole branch is not dynamic, and the
-                        # common frontier is exactly one state, we know that
-                        # the branch merges again at that state.
-                        if not state.dynamic_executions and len(common_frontier) == 1:
-                            full_merge_states.add(list(common_frontier)[0])
-
-    # If we had to create a temporary exit state, we remove it again here.
-    if temp_exit_state is not None:
-        sdfg.remove_node(temp_exit_state)
+    Pipeline([StatePropagation()]).apply_pass(sdfg, {})
 
 
 def _make_border_memlets(connectors, as_lists: bool = False):
@@ -1990,6 +1579,10 @@ def propagate_subset(
                     tmp_subset_rng.append(s)
             tmp_subset = subsets.Range(tmp_subset_rng)
 
+        # Dedicated clipped-tile case: tighten the propagated end of any dimension whose memlet end is a clipped
+        # tile ``Min(param + k, e2)`` that reaches the map's own end exactly on the last iteration.
+        tmp_subset = _tighten_clipped_tiles(subset, tmp_subset, params, rng)
+
         # Union edges as necessary
         if new_subset is None:
             new_subset = tmp_subset
@@ -2015,6 +1608,10 @@ def propagate_subset(
     # number of accesses times the size of the map range set (unbounded dynamic)
     new_memlet.volume = simplify(sum(m.volume for m in memlets) * functools.reduce(lambda a, b: a * b, rng.size(), 1))
     if any(m.dynamic for m in memlets):
+        new_memlet.dynamic = True
+    # The subset is propagated through the exact part of ``SymExpr`` range bounds, but ``Range.size`` counts the
+    # iterations of their over-approximation: the volume is then only an upper bound ("up to").
+    if isinstance(rng, subsets.Range) and any(_is_approximate(e) for dim in rng.ranges for e in dim):
         new_memlet.dynamic = True
     if symbolic.issymbolic(new_memlet.volume) and not set(map(str, new_memlet.volume.free_symbols)).issubset(
         map(str, defined_variables)
@@ -2057,8 +1654,128 @@ def _with_param_symbols(subset: subsets.Subset, params: list[symbolic.symbol]) -
 def _freesyms(expr) -> set:
     """
     Helper function that either returns free symbols for sympy expressions
-    or an empty set if constant.
+    (both parts of a ``SymExpr``) or an empty set if constant.
     """
+    if isinstance(expr, symbolic.SymExpr):
+        return _freesyms(expr.expr) | _freesyms(expr.approx)
     if isinstance(expr, sympy.Basic):
         return expr.free_symbols
     return set()
+
+
+def _exact(expr: sympy.Basic | symbolic.SymExpr | int) -> sympy.Basic | int:
+    """
+    Return the exact part of a ``SymExpr`` (any other expression is returned as-is).
+
+    Subsets propagate through the exact part: the over-approximation of a ``SymExpr`` may exceed the accessed
+    (and allocated) elements, e.g. the full tile ``i + T - 1`` of a clipped tile end ``Min(N - 1, i + T - 1)``.
+    """
+    if isinstance(expr, symbolic.SymExpr):
+        return expr.expr
+    return expr
+
+
+def _is_approximate(expr: sympy.Basic | symbolic.SymExpr | int) -> bool:
+    """Return True if ``expr`` is a ``SymExpr`` whose over-approximation differs from its exact part."""
+    return isinstance(expr, symbolic.SymExpr) and expr.expr != expr.approx
+
+
+def _plain(expr):
+    """Return the exact sympy expression for a range bound that may be a ``SymExpr``."""
+    return symbolic.pystr_to_symbolic(_exact(expr))
+
+
+def _clipped_tile_end(re_expr, params: list, rng: subsets.Subset):
+    """
+    If a memlet dimension's inclusive end is a clipped tile, return its exact propagated end, else ``None``.
+
+    A clipped tile has the end ``Min(e1, e2)`` (in either argument order, possibly with a parameter-free offset
+    added, e.g. the inclusive ``Min(i + T, N) - 1``) where ``e2`` is free of the map parameter, ``e1 = param + k``
+    with the parameter's coefficient equal to 1, ``k - (node_rs - 1)`` is provably nonnegative, and ``e2`` equals
+    the parameter's own map end ``node_re``. The last visited index exceeds ``node_re - node_rs``, so
+    ``last + k >= node_re`` whenever ``node_rs >= 1`` and ``k >= node_rs - 1``; the clip is therefore reached
+    exactly at ``e2`` on the last tile, and the propagated end is exactly ``e2`` (e.g. ``A[i:Min(i+T, N)]`` over
+    ``i in [0:N:T]`` propagates to ``A[0:N-1]``).
+
+    :param re_expr: The dimension's inclusive end expression.
+    :param params: The list of propagation parameter names.
+    :param rng: The propagation range (one dimension per parameter).
+    :return: The exact end expression ``e2``, or ``None`` if the dimension is not a matching clipped tile.
+    """
+    try:
+        ranges = rng.ranges
+    except AttributeError:
+        return None
+    if len(ranges) != len(params):
+        return None
+    param_index = {str(p): i for i, p in enumerate(params)}
+
+    re_expr = _plain(re_expr)
+    mins = [a for a in sympy.preorder_traversal(re_expr) if isinstance(a, sympy.Min)]
+    if len(mins) != 1:
+        return None
+    mn = mins[0]
+    if len(mn.args) != 2:
+        return None
+
+    # The end may be the Min plus a parameter-free offset (e.g. the inclusive ``Min(...) - 1``).
+    offset = sympy.expand(re_expr - mn)
+    if any(pn in set(map(str, offset.free_symbols)) for pn in param_index):
+        return None
+
+    a1, a2 = mn.args
+    for shifted, free in ((a1, a2), (a2, a1)):
+        shifted_params = [pn for pn in param_index if pn in set(map(str, shifted.free_symbols))]
+        if len(shifted_params) != 1:
+            continue
+        if any(pn in set(map(str, free.free_symbols)) for pn in param_index):
+            continue  # The free bound must not mention any parameter
+        pname = shifted_params[0]
+        p = symbolic.pystr_to_symbolic(pname)
+        k_shift = sympy.expand(shifted - p)
+        if pname in set(map(str, k_shift.free_symbols)):
+            continue  # Parameter coefficient must be exactly 1
+
+        node_rb, node_re, node_rs = ranges[param_index[pname]]
+        node_re, node_rs = _plain(node_re), _plain(node_rs)
+        k = sympy.expand(k_shift + offset)
+        slack = sympy.simplify(k - (node_rs - 1))
+        if not (slack == 0 or slack.is_nonnegative):
+            continue
+        e2 = sympy.expand(free + offset)
+        if symbolic.simplify(e2 - node_re) != 0:
+            continue
+        return e2
+    return None
+
+
+def _tighten_clipped_tiles(
+    orig_subset: subsets.Subset, prop_subset: subsets.Subset, params: list, rng: subsets.Subset
+) -> subsets.Subset:
+    """
+    Tighten the propagated end of every clipped-tile dimension to its exact value (see :func:`_clipped_tile_end`).
+
+    :param orig_subset: The memlet subset before propagation (used to detect the clipped-tile pattern).
+    :param prop_subset: The propagated subset to tighten.
+    :param params: The propagation parameter names.
+    :param rng: The propagation range.
+    :return: The propagated subset, with clipped-tile dimensions tightened.
+    """
+    if not isinstance(orig_subset, subsets.Range) or not isinstance(prop_subset, subsets.Range):
+        return prop_subset
+    if len(orig_subset.ranges) != len(prop_subset.ranges):
+        return prop_subset
+
+    new_ranges = list(prop_subset.ranges)
+    changed = False
+    for d, (_, re, _) in enumerate(orig_subset.ranges):
+        exact_end = _clipped_tile_end(re, params, rng)
+        if exact_end is None:
+            continue
+        pb, _, ps = new_ranges[d]
+        new_ranges[d] = (pb, exact_end, ps)
+        changed = True
+
+    if not changed:
+        return prop_subset
+    return subsets.Range(new_ranges)

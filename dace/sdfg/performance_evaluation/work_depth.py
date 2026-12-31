@@ -1405,10 +1405,9 @@ def analyze_sdfg(
     # parse assumptions
     equality_subs, all_subs = parse_assumptions(assumptions if assumptions is not None else [], array_symbols)
 
-    # Run state propagation for all SDFGs recursively. This is necessary to determine the number of times each state
-    # will be executed, or to determine upper bounds for that number (such as in the case of branching)
-    for sd in sdfg.all_sdfgs_recursive():
-        propagation.propagate_states(sd, concretize_dynamic_unbounded=True)
+    # Run state propagation (which recurses into nested SDFGs). This is necessary to determine the number of times
+    # each state will be executed, or to determine upper bounds for that number (such as in the case of branching)
+    propagation.propagate_states(sdfg)
 
     # Analyze the work and depth of the SDFG.
     symbols = {}

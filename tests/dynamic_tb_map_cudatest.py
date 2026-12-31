@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import numpy as np
 import pytest
@@ -9,6 +9,15 @@ import dace
 W = dace.symbol("W")
 H = dace.symbol("H")
 nnz = dace.symbol("nnz")
+
+
+def run_scheduled(sdfg: dace.SDFG, fine_grained: bool, **arguments) -> None:
+    """Runs ``sdfg`` under a name of its own with the fine-grained or coarse schedule of its dynamic maps."""
+    sdfg.name = f"{sdfg.name}_{'fine_grained' if fine_grained else 'coarse'}"
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry) and dace.dtypes.is_dynamic_thread_block(node.map.schedule):
+            node.map.schedule = node.map.schedule.replace(dynamic_fine_grained=fine_grained)
+    sdfg(**arguments)
 
 
 @dace.program
@@ -29,7 +38,8 @@ def spmv(
 
 
 @pytest.mark.gpu
-def test_dynamic_map():
+@pytest.mark.parametrize("fine_grained", [True, False])
+def test_dynamic_map(fine_grained: bool):
     height = 1024
     width = 1024
 
@@ -60,7 +70,18 @@ def test_dynamic_map():
     x = np.random.rand(width).astype(dace.float32.type)
     b = np.zeros(height, dtype=dace.float32.type)
 
-    sdfg(A_row=A_row, A_col=A_col, A_val=A_val, x=x, b=b, H=A_sparse.shape[0], W=A_sparse.shape[1], nnz=A_sparse.nnz)
+    run_scheduled(
+        sdfg,
+        fine_grained,
+        A_row=A_row,
+        A_col=A_col,
+        A_val=A_val,
+        x=x,
+        b=b,
+        H=A_sparse.shape[0],
+        W=A_sparse.shape[1],
+        nnz=A_sparse.nnz,
+    )
 
     diff = np.linalg.norm(A_sparse.dot(x) - b) / float(height)
     print("Difference:", diff)
@@ -69,7 +90,8 @@ def test_dynamic_map():
 
 
 @pytest.mark.gpu
-def test_dynamic_maps():
+@pytest.mark.parametrize("fine_grained", [True, False])
+def test_dynamic_maps(fine_grained: bool):
     """Tests the case of multiple dynamic maps in a row that share dynamic inputs."""
 
     W = dace.symbol("W")
@@ -143,8 +165,18 @@ def test_dynamic_maps():
     b = np.zeros(height, dtype=dace.float32.type)
     c = np.zeros(height, dtype=dace.float32.type)
 
-    sdfg(
-        A_row=A_row, A_col=A_col, A_val=A_val, x=x, b=b, c=c, H=A_sparse.shape[0], W=A_sparse.shape[1], nnz=A_sparse.nnz
+    run_scheduled(
+        sdfg,
+        fine_grained,
+        A_row=A_row,
+        A_col=A_col,
+        A_val=A_val,
+        x=x,
+        b=b,
+        c=c,
+        H=A_sparse.shape[0],
+        W=A_sparse.shape[1],
+        nnz=A_sparse.nnz,
     )
 
     diff0 = np.linalg.norm(A_sparse.dot(x) - b) / float(height)
@@ -154,7 +186,8 @@ def test_dynamic_maps():
 
 
 @pytest.mark.gpu
-def test_nested_dynamic_map():
+@pytest.mark.parametrize("fine_grained", [True, False])
+def test_nested_dynamic_map(fine_grained: bool):
     """Tests the case where the dynamic map inputs are defined in an outer scope."""
 
     M = dace.symbol("M")
@@ -210,7 +243,9 @@ def test_nested_dynamic_map():
     val = np.zeros_like(A.data)
     ref = np.empty_like(A.data)
 
-    sdfg(
+    run_scheduled(
+        sdfg,
+        fine_grained,
         D_vals=val,
         A2_crd=A.indices.copy(),
         A2_pos=A.indptr.copy(),
@@ -232,7 +267,8 @@ def test_nested_dynamic_map():
 
 
 @pytest.mark.gpu
-def test_dynamic_map_with_step():
+@pytest.mark.parametrize("fine_grained", [True, False])
+def test_dynamic_map_with_step(fine_grained: bool):
 
     M = dace.symbol("M")
     N = dace.symbol("N")
@@ -291,7 +327,9 @@ def test_dynamic_map_with_step():
     val = np.zeros_like(A.data)
     ref = np.empty_like(A.data)
 
-    sdfg(
+    run_scheduled(
+        sdfg,
+        fine_grained,
         D_vals=val,
         A2_crd=A.indices.copy(),
         A2_pos=A.indptr.copy(),
@@ -309,6 +347,39 @@ def test_dynamic_map_with_step():
             col = A.indices[j]
             ref[j] = A.data[j] * tmp[row, col]
     assert np.allclose(val, ref.data)
+
+
+@pytest.mark.gpu
+def test_dynamic_maps_of_different_granularity():
+    """A fine-grained and a coarse dynamic map take turns on the scheduling state of their kernel."""
+
+    @dace.program
+    def mixed_granularity(offsets: dace.int32[H + 1], values: dace.int64[nnz], b: dace.int64[H], c: dace.int64[H]):
+        for i in dace.map[0:H]:
+            for j in dace.map[offsets[i] : offsets[i + 1]]:
+                b[i] += values[j]
+            for j in dace.map[offsets[i] : offsets[i + 1]]:
+                c[i] += 2 * values[j]
+
+    sdfg = mixed_granularity.to_sdfg(simplify=True)
+    sdfg.apply_gpu_transformations()
+    inner = [
+        n
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.ScheduleType.Sequential
+    ]
+    for node, fine_grained in zip(inner, (True, False), strict=True):
+        node.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True, dynamic_fine_grained=fine_grained)
+
+    rng = np.random.default_rng(42)
+    height = 1000
+    offsets = np.concatenate([[0], np.cumsum(rng.integers(0, 257, size=height))]).astype(np.int32)
+    values = rng.integers(-1000, 1000, size=offsets[-1], dtype=np.int64)
+    b, c = np.zeros(height, dtype=np.int64), np.zeros(height, dtype=np.int64)
+    sdfg(offsets=offsets, values=values, b=b, c=c, H=height, nnz=values.size)
+    expected = np.array([values[start:end].sum() for start, end in zip(offsets[:-1], offsets[1:])])
+    assert np.array_equal(b, expected)
+    assert np.array_equal(c, 2 * expected)
 
 
 @pytest.mark.gpu
@@ -379,10 +450,15 @@ def test_dynamic_default_schedule():
 
 
 if __name__ == "__main__":
-    test_dynamic_map()
-    test_dynamic_maps()
-    test_nested_dynamic_map()
-    test_dynamic_map_with_step()
+    test_dynamic_map(True)
+    test_dynamic_map(False)
+    test_dynamic_maps(True)
+    test_dynamic_maps(False)
+    test_nested_dynamic_map(True)
+    test_nested_dynamic_map(False)
+    test_dynamic_map_with_step(True)
+    test_dynamic_map_with_step(False)
+    test_dynamic_maps_of_different_granularity()
     test_dynamic_multidim_map()
     # test_dynamic_nested_map()
     test_dynamic_default_schedule()
