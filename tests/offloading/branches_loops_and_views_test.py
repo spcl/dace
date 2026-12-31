@@ -6,11 +6,12 @@ from copy import deepcopy
 import networkx as nx
 import numpy as np
 import pytest
+from shared_graphs import copies, cuda_backend
 
 import dace
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, ReturnBlock
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import GPUTransformMap
 from dace.transformation.optimizer import Optimizer
@@ -273,7 +274,7 @@ def test_a_single_element_copy_computes_what_the_host_computes():
 
 
 def device_map_state_sdfg() -> dace.SDFG:
-    """Two device states with a host state between them that writes ``B[0]``; the second one writes the rest of ``B``."""
+    """Two device states and a host state between them that writes ``B[0]``. The last one writes the rest of ``B``."""
     sdfg = dace.SDFG("device_map_states")
     sdfg.add_array("A", [20], dace.float64)
     sdfg.add_array("B", [20], dace.float64)
@@ -610,11 +611,16 @@ RETURN_AFTER_ARM = [True, False]
 
 
 @pytest.mark.parametrize("return_after_arm", RETURN_AFTER_ARM)
-def test_an_early_return_generates_code(return_after_arm: bool) -> None:
+def test_an_early_return_copies_the_result_back_first(return_after_arm: bool) -> None:
     sdfg = early_return_sdfg(return_after_arm)
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
-        assert any("goto" in obj.clean_code or "return" in obj.clean_code for obj in sdfg.generate_code())
+    returns = [block for block in sdfg.all_control_flow_blocks() if isinstance(block, ReturnBlock)]
+    assert returns
+    for block in returns:
+        (before,) = block.parent_graph.predecessors(block)
+        assert ("gpu_A", "A") in [copy[:2] for copy in copies(before)], before.label
+    with cuda_backend():
+        assert sdfg.generate_code()
 
 
 @pytest.mark.gpu
@@ -679,6 +685,8 @@ if __name__ == "__main__":
     for arms_meet in ARMS_MEET:
         test_every_exit_of_a_device_branch_copies_the_written_array_back(arms_meet)
     test_a_host_only_branch_gets_no_blocks_from_offloading()
+    for return_after_arm in RETURN_AFTER_ARM:
+        test_an_early_return_copies_the_result_back_first(return_after_arm)
     test_offloading_refuses_control_flow_that_raising_leaves_unstructured()
     test_a_block_that_leaves_through_one_conditional_edge_is_refused()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
@@ -693,5 +701,4 @@ if __name__ == "__main__":
         for arms_meet in ARMS_MEET:
             test_a_device_branch_returns_the_result_of_the_arm_it_took(arms_meet)
         for return_after_arm in RETURN_AFTER_ARM:
-            test_an_early_return_generates_code(return_after_arm)
             test_an_early_return_hands_back_the_device_result(return_after_arm)

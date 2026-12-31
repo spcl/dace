@@ -68,8 +68,8 @@ def test_a_copy_feeding_a_dynamic_map_input_stays_where_it_is():
 
 # Reproducer (never remove): an ordering edge into a scalar became an empty memlet on a data connector (ac20c6ffd0)
 def test_an_ordering_edge_into_a_scalar_is_not_a_copy():
-    """``X -(empty)-> s -> map`` orders ``s`` after ``X`` and copies nothing; routed through the map it would be an empty
-    memlet on a data connector, which breaks connector type inference (ICON velocity tendencies, ``maxvcfl -> dtime``)."""
+    """``X -(empty)-> s -> map`` orders ``s`` after ``X`` and copies nothing; routed through the map it would be an
+    empty memlet on a data connector, which breaks connector type inference (ICON velocity tendencies)."""
     sdfg, entry = copy_into_map(dynamic_range=False)
     state = sdfg.start_state
     (copy,) = [e for e in state.edges() if isinstance(e.src, dace.nodes.AccessNode) and e.src.data == "L"]

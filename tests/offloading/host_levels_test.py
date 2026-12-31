@@ -132,6 +132,7 @@ def body_reading_a_device_element_on_the_host() -> dace.SDFG:
     return sdfg
 
 
+# Reproducer (never remove): host code in a nested SDFG read an element of device memory (npbench azimint_hist)
 def test_a_device_element_a_body_reads_on_the_host_is_staged_on_the_host():
     """npbench azimint_hist: an element of device memory read by host code in the body."""
     sdfg = body_reading_a_device_element_on_the_host()
@@ -178,7 +179,8 @@ def device_scalar_bound_through_a_host_map() -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): the copy of a scalar bound through a host map read from a node outside its scope (0262dfdc40)
+# Reproducer (never remove): the copy of a scalar bound through a host map read from a node outside its scope
+# (0262dfdc40)
 def test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_memory():
     """The body of a map that becomes a loop is a host level: its host tasklet reads a copy of ``A``."""
     sdfg = device_scalar_bound_through_a_host_map()

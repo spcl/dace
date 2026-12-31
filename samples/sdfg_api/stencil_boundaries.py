@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Example of a 7x7 stencil that dynamically generates custom boundary conditions executed in parallel."""
 
 import numpy as np

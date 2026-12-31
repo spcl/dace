@@ -5,21 +5,21 @@ The whole ``auto_optimize`` pipeline runs, not the pass alone, because it picks 
 offloads. Numerical agreement with numpy stays in ``tests/npbench``, behind ``-m gpu``.
 """
 
-import contextlib
 import importlib
 import pathlib
-from collections.abc import Iterator
+import sys
 
 import pytest
+from shared_graphs import cuda_backend
 
 import dace
-from dace.codegen import common
 from dace.transformation.auto.auto_optimize import auto_optimize
 
 #: ``tests/npbench`` is a directory of test files, not a package: its modules are the namespace package
-#: ``tests.npbench``, importable from the repository root.
+#: ``tests.npbench``, importable from the repository root, which is not on the path when this file runs as a script.
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 NPBENCH_ROOT = REPO_ROOT / "tests" / "npbench"
+sys.path.insert(0, str(REPO_ROOT))
 
 PROGRAM_SUFFIX = "_kernel"
 
@@ -39,18 +39,6 @@ def npbench_programs() -> dict[str, dace.frontend.python.parser.DaceProgram]:
 
 
 PROGRAMS = npbench_programs()
-
-
-@contextlib.contextmanager
-def cuda_backend() -> Iterator[None]:
-    """The backend whatever this machine has: with another one, or none, some library nodes fall back to a CPU library,
-    which cannot use the device memory they get. The backend is cached, so the cache is cleared on both ends."""
-    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
-        common.get_gpu_backend.cache_clear()
-        try:
-            yield
-        finally:
-            common.get_gpu_backend.cache_clear()
 
 
 def test_the_corpus_is_not_empty() -> None:

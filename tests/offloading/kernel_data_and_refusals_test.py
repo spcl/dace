@@ -5,6 +5,7 @@ import ast
 
 import numpy as np
 import pytest
+from shared_graphs import copies, count_then_fill, cuda_backend, fill_then_maybe_a_kernel
 
 import dace
 from dace import nodes
@@ -14,23 +15,6 @@ from dace.transformation.passes.offloading import PrepareForOffloading
 
 N = dace.symbol("N")
 GPU = dace.StorageType.GPU_Global
-
-
-def generated_code(sdfg: dace.SDFG) -> str:
-    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
-        return "\n".join(obj.clean_code for obj in sdfg.generate_code())
-
-
-def state_copies(state: dace.SDFGState) -> set[tuple[str, str]]:
-    return {
-        (edge.src.data, edge.dst.data)
-        for edge in state.edges()
-        if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode)
-    }
-
-
-def copies(sdfg: dace.SDFG) -> set[tuple[str, str]]:
-    return {pair for state in sdfg.states() for pair in state_copies(state)}
 
 
 def two_kernels_with_a_temporary(scalar: bool, per_thread: bool = True) -> dace.SDFG:
@@ -87,31 +71,19 @@ def test_kernels_with_private_temporaries_compute_their_values(scalar: bool):
     np.testing.assert_array_equal(a, np.arange(256.0) + 2)
 
 
-@dace.program
-def fill_then_maybe_a_kernel(A: dace.float64[256], B: dace.float64[256], c: dace.int64):
-    T = dace.define_local([256], dace.float64)
-    T[:] = A
-    if c > 1:
-        for i in dace.map[0:256]:
-            T[i] = T[i] + 1.0
-        T[0] = 5.0
-    B[0] = T[0]
-
-
-# Reproducer (never remove): the path around the branch never filled the host twin that is read after it (review of #2553)
+# Reproducer (never remove): the path around the branch never filled the host twin that is read after it
+# (review of #2553)
 def test_the_path_without_a_kernel_fills_what_the_host_reads_next():
     sdfg = fill_then_maybe_a_kernel.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations(simplify=False)
     (branch,) = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
-    after = [s for s in branch.parent_graph.bfs_nodes(branch) if isinstance(s, dace.SDFGState)]
-    read = {n.data for s in after for n in s.data_nodes() if s.in_degree(n) == 0}
-    if "host_T" in read:
-        arms = [arm for _, arm in branch.branches]
-        before = {pair for s in sdfg.nodes() if isinstance(s, dace.SDFGState) for pair in state_copies(s)}
-        assert ("T", "host_T") in before or (
-            branch.branches[-1][0] is None
-            and all(any(("T", "host_T") in state_copies(s) for s in arm.states()) for arm in arms)
-        )
+    blocks = list(sdfg.bfs_nodes())
+    after = [block for block in blocks[blocks.index(branch) + 1 :] if isinstance(block, dace.SDFGState)]
+    readers = [state for state in after if "host_T" in {node.data for node in state.source_nodes()}]
+    assert readers, "the host reads T after the branch"
+    # The states outside the branch are the ones that the path without a kernel runs.
+    outside = [block for block in blocks[: blocks.index(readers[0])] if isinstance(block, dace.SDFGState)]
+    assert ("T", "host_T") in [copy[:2] for state in outside for copy in copies(state)]
 
 
 @pytest.mark.gpu
@@ -142,7 +114,7 @@ def test_a_partial_write_keeps_the_elements_it_skips(diagonal: bool):
     (out,) = state.in_edges(write)
     out.data = dace.Memlet("A[0:N, 0:N]" if diagonal else "A[0:N]")
     sdfg.apply_gpu_transformations(simplify=False)
-    assert ("A", "gpu_A") in copies(sdfg)
+    assert ("A", "gpu_A") in [copy[:2] for copy in copies(sdfg)]
 
 
 # Reproducer (never remove): ``if A is not None`` became ``if host_A is not None``, which always holds (review of #2553)
@@ -211,20 +183,12 @@ def test_the_twin_of_external_memory_is_no_external_memory():
     assert sdfg.arrays["host_T"].lifetime != dace.dtypes.AllocationLifetime.External
 
 
-@dace.program
-def count_then_fill(A: dace.float64[2000], B: dace.int64[2000], k: dace.int64):
-    n = k + 1
-    for i in dace.map[0:2000]:
-        n += B[i]
-    for i in dace.map[0:2000]:
-        A[i] = n
-
-
 # Reproducer (never remove): simplify wrote the device twin of an integer from a host tasklet (review of #2553)
 def test_an_integer_sum_that_starts_on_the_host_is_still_valid_after_simplify():
     sdfg = count_then_fill.to_sdfg()
     sdfg.apply_gpu_transformations()
-    assert generated_code(sdfg)
+    with cuda_backend():
+        assert sdfg.generate_code()
 
 
 @pytest.mark.gpu
@@ -267,9 +231,10 @@ def test_host_data_names_a_table_that_becomes_a_constant():
         for i in dace.map[0:4000]:
             A[i] = T[i % 2]
 
-    sdfg = with_a_table.to_sdfg()
+    sdfg = with_a_table.to_sdfg(simplify=True)
     assert "T" in sdfg.arrays
     sdfg.apply_gpu_transformations(simplify=False, host_data=["T"])
+    assert list(sdfg.constants["const_T"]) == [0.5, 1.5]
     maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
     assert maps and all(entry.schedule not in dace.dtypes.GPU_SCHEDULES for entry in maps)
 

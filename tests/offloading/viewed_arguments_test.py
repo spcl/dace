@@ -3,6 +3,7 @@
 
 import numpy as np
 import pytest
+from shared_graphs import cuda_backend
 
 import dace
 from dace import nodes
@@ -74,7 +75,7 @@ def test_a_program_called_with_a_view_becomes_a_kernel_in_its_loop(
     assert [node for node, _ in sdfg.all_nodes_recursive() if is_kernel(node)]
     loops = [region for region in sdfg.all_control_flow_regions() if isinstance(region, LoopRegion)]
     assert loops and not [state.label for loop in loops for state in loop.states() if state.label.startswith("copy_")]
-    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+    with cuda_backend():
         assert sdfg.generate_code()
 
 

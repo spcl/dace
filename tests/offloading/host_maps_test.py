@@ -185,9 +185,19 @@ def test_a_host_map_between_kernels_uses_host_memory(option):
             assert (state.sdfg.arrays[edge.data.data].storage == dace.StorageType.GPU_Global) != kept, edge.data
 
 
+@pytest.mark.parametrize("option", ["host_maps", "host_data"])
+def test_a_map_on_the_host_with_a_gpu_schedule_is_refused(option):
+    sdfg = host_map_between_kernels()
+    (middle,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and "middle" in n.map.label]
+    middle.map.schedule = dace.ScheduleType.GPU_Device
+    options = {"host_maps": [middle.guid]} if option == "host_maps" else {"host_data": ["C"]}
+    with pytest.raises(ValueError, match="middle.*have a GPU schedule"):
+        sdfg.apply_gpu_transformations(**options)
+
+
 def body_beside_a_kernel(host_code: str) -> tuple[dace.SDFG, list[str]]:
-    """A kernel writes ``A``. In the same state a nested SDFG copies ``A`` to ``C``, in a callback or in a map. Returns the
-    GUID of that map too."""
+    """A kernel writes ``A``. In the same state a nested SDFG copies ``A`` to ``C``, in a callback or in a map. Returns
+    the GUID of that map too."""
     body = dace.SDFG("body")
     for name in "AC":
         body.add_array(name, [8], dace.float64)
@@ -405,6 +415,8 @@ if __name__ == "__main__":
     test_a_small_map_that_is_scheduled_on_the_device_stays_the_kernel()
     test_a_host_map_between_kernels_uses_host_memory("host_maps")
     test_a_host_map_between_kernels_uses_host_memory("host_data")
+    for option in ("host_maps", "host_data"):
+        test_a_map_on_the_host_with_a_gpu_schedule_is_refused(option)
     for option in ("callback", "host_maps", "host_data"):
         test_host_code_in_a_nested_sdfg_beside_a_kernel_stays_on_the_host(option)
     test_host_data_holds_for_scalars_and_behind_views()

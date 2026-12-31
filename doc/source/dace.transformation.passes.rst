@@ -9,6 +9,11 @@ Available Passes
 Accelerator Offloading
 ----------------------
 
+.. automodule:: dace.transformation.passes.offloading.prepare_for_offloading
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 .. automodule:: dace.transformation.passes.offloading.offload_to_gpu
    :members:
    :undoc-members:

@@ -64,7 +64,7 @@ def test_a_table_filled_once_with_literals_becomes_a_constant_of_the_same_bits(d
 
 
 def test_a_folded_table_keeps_its_layout():
-    """Fortran order with padding and a lower bound of one; persistent, so that codegen must not look for its pointer."""
+    """Fortran order with padding and a lower bound of one; persistent, so codegen must not look for its pointer."""
     values = np.arange(6, dtype=np.float64).reshape(2, 3) + 0.5
     sdfg = dace.SDFG("layout")
     sdfg.add_array("out", [2, 3], dace.float64)
@@ -230,7 +230,7 @@ def test_an_array_of_symbolic_size_is_no_constant_table():
     assert FoldConstantTables().apply_pass(sdfg, {}) is None
 
 
-# Reproducer (never remove): a kernel got a host pointer to the folded table through this view (review of spcl/dace#2553)
+# Reproducer (never remove): a kernel got a host pointer to the folded table through this view (review of #2553)
 def test_a_table_viewed_outside_a_map_is_not_folded():
     sdfg = dace.SDFG("viewed_table")
     sdfg.add_array("A", [2], dace.float64)

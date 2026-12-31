@@ -1,9 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The offloaded SDFG computes what the original computes, with device memory emulated on the host.
 
-Device containers become separate host buffers, filled with NaN where the pass only declares them, and kernels run
-as sequential loops. A copy that is missing, stale or run on the wrong path then changes the result, which needs no
-GPU to observe.
+Device containers become separate host buffers, and kernels run as sequential loops. The containers that the pass adds
+start with values that no program computes. A copy that is missing, stale or run on the wrong path then changes the
+result, which needs no GPU to observe.
 """
 
 import copy
@@ -11,26 +11,33 @@ import tempfile
 
 import numpy as np
 import pytest
-from shared_graphs import (
+from emulated_graphs import (
     block_bound_read_on_the_host,
-    copy_that_adds_to_an_array,
     dot_over_a_value_the_host_reads_first,
-    dots_added_up_by_a_host_map,
     host_code_on_both_sides_of_a_dot,
     host_map_over_two_parameters,
     host_work_between_the_kernels_of_a_host_map,
     host_write_then_kernel_arm,
     kernel_in_a_host_map_summing_into_a_scalar,
     kernel_overwriting_the_element_it_divides_by,
-    kernel_range_read_from_an_array,
-    loop_then_host_read,
     loop_until_a_sum_is_small,
-    map_guids,
-    nested_body_reading_a_device_scalar,
     nested_kernel_reading_a_host_value,
     transient_filled_by_copies_in_a_loop,
     transient_of_an_arm_that_returns,
     two_host_regions_crossed_by_two_dots,
+)
+from shared_graphs import (
+    copy_that_adds_to_an_array,
+    count_then_fill,
+    dots_added_up_by_a_host_map,
+    fill_then_maybe_a_kernel,
+    kernel_range_read_from_an_array,
+    later_arm_writes_then_gap_then_host_read,
+    loop_ending_in_branches,
+    loop_then_host_read,
+    map_guids,
+    nested_body_reading_a_device_scalar,
+    two_host_tasklets_beside_a_kernel_then_an_interstate_read,
 )
 
 import dace
@@ -40,11 +47,13 @@ from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloa
 
 N = dace.symbol("N")
 LENGTH = 8
-CONDITIONS = [0, 1, 3, 10]
+CONDITIONS = [0, 1, 2, 3, 10]
+#: Fills the new integers: no program computes it, and as an extent it runs nothing.
+SENTINEL = -987654
 
 
 def emulate_device(sdfg: dace.SDFG) -> dace.SDFG:
-    """Run ``sdfg``'s device code on the host; the twins the pass declared start out as NaN."""
+    """Run ``sdfg``'s device code on the host."""
     for nested in sdfg.all_sdfgs_recursive():
         for desc in nested.arrays.values():
             if desc.storage == dtypes.StorageType.GPU_Global:
@@ -55,28 +64,41 @@ def emulate_device(sdfg: dace.SDFG) -> dace.SDFG:
             elif isinstance(node, dace.nodes.LibraryNode):
                 node.schedule = dtypes.ScheduleType.Sequential
                 node.implementation = "pure"
-    twins = [
-        name
-        for name, desc in sdfg.arrays.items()
-        if name.startswith(("gpu_", "host_"))
-        and desc.transient
-        and desc.dtype == dace.float64
-        and not isinstance(desc, dace.data.View)
-    ]
-    if twins:
-        poison = sdfg.add_state_before(sdfg.start_block, "poison", is_start_block=True)
-        for name in twins:
-            ranges = {f"i{axis}": f"0:{extent}" for axis, extent in enumerate(sdfg.arrays[name].shape)}
+    return sdfg
+
+
+def container_names(sdfg: dace.SDFG) -> set[str]:
+    return {name for nested in sdfg.all_sdfgs_recursive() for name in nested.arrays}
+
+
+def poison_new_transients(sdfg: dace.SDFG, known: set[str]) -> None:
+    """Fill each transient whose name is not ``known`` with NaN, or with ``SENTINEL`` if it holds integers."""
+    for nested in list(sdfg.all_sdfgs_recursive()):
+        new = [
+            name
+            for name, desc in nested.arrays.items()
+            if desc.transient
+            and name not in known
+            and name not in nested.constants
+            and isinstance(desc, (dace.data.Array, dace.data.Scalar))
+            and not isinstance(desc, dace.data.View)
+        ]
+        if not new:
+            continue
+        poison = nested.add_state_before(nested.start_block, "poison", is_start_block=True)
+        for name in new:
+            desc = nested.arrays[name]
+            ranges = {f"i{axis}": f"0:{extent}" for axis, extent in enumerate(desc.shape)}
+            floating = desc.dtype.as_numpy_dtype().kind in "fc"
             poison.add_mapped_tasklet(
                 f"poison_{name}",
                 ranges,
                 {},
-                'o = std::nan("");',
+                'o = std::nan("");' if floating else f"o = {SENTINEL};",
                 {"o": Memlet(f"{name}[{', '.join(ranges)}]")},
                 external_edges=True,
                 language=dace.Language.CPP,
             )
-    return sdfg
 
 
 def offloaded_on_the_host(sdfg: dace.SDFG) -> dace.SDFG:
@@ -84,7 +106,9 @@ def offloaded_on_the_host(sdfg: dace.SDFG) -> dace.SDFG:
     off = copy.deepcopy(sdfg)
     off.name = f"{sdfg.name}_offloaded"
     ppl.Pipeline([PrepareForOffloading(host_maps=map_guids(off, "host")), OffloadToGPU()]).apply_pass(off, {})
-    emulate_device(off).validate()
+    emulate_device(off)
+    poison_new_transients(off, container_names(sdfg))
+    off.validate()
     return off
 
 
@@ -161,7 +185,7 @@ def return_after_a_kernel(A: dace.float64[N], B: dace.float64[N], c: dace.int64)
 
 @dace.program
 def copy_into_a_host_recurrence(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
-    """``u`` lives on the device (the first arm writes it there); the second copies into it, then scans it on the host."""
+    """The first arm writes ``u`` on the device; the second copies into it, then scans it on the host."""
     t = A * 2.0
     u = np.empty_like(t)
     if c > 0:
@@ -272,28 +296,64 @@ PROGRAMS = {
     # Reproducers (never remove): the side of a transient was forgotten after the loop or arm that placed it (#2553)
     "transient_filled_by_copies_in_a_loop": transient_filled_by_copies_in_a_loop,
     "transient_of_an_arm_that_returns": transient_of_an_arm_that_returns,
+    # Reproducer (never remove): the path around the branch never filled the host twin (review of #2553)
+    "fill_then_maybe_a_kernel": lambda: fill_then_maybe_a_kernel.to_sdfg(simplify=True),
+    "count_then_fill": lambda: count_then_fill.to_sdfg(simplify=True),
+    "loop_ending_in_branches": lambda: loop_ending_in_branches.to_sdfg(simplify=True),
+    "later_arm_writes_then_gap_then_host_read": later_arm_writes_then_gap_then_host_read,
+    "two_host_tasklets_then_an_interstate_read": two_host_tasklets_beside_a_kernel_then_an_interstate_read,
 }
+
+
+def random_arguments(signature: dict[str, dace.data.Data], condition: int) -> dict[str, np.ndarray | int]:
+    """An argument for each entry of ``signature``: ``LENGTH`` for ``N``, ``condition`` for every other scalar."""
+    rng = np.random.default_rng(7)
+    arguments: dict[str, np.ndarray | int] = {}
+    for name, desc in signature.items():
+        if not isinstance(desc, dace.data.Array):
+            arguments[name] = LENGTH if name == "N" else condition
+            continue
+        shape = [int(dace.symbolic.evaluate(extent, {N: LENGTH})) for extent in desc.shape]
+        # From 1 to 2, or 1 and 2
+        values = rng.integers(1, 3, shape) if desc.dtype.as_numpy_dtype().kind == "i" else rng.random(shape) + 1.0
+        arguments[name] = values.astype(desc.dtype.as_numpy_dtype())
+    return arguments
+
+
+def check_same_results(original: dace.SDFG, offloaded: dace.SDFG) -> None:
+    """Run both for every condition; ``original`` has to be emulated too, its library nodes may name the device."""
+    # A folder of its own: parallel workers share names.
+    with dace.config.set_temporary("default_build_folder", value=tempfile.mkdtemp(prefix=f"{original.name}_")):
+        run_offloaded, run_original = offloaded.compile(), original.compile()
+    # The size of a new container can add ``N`` to the arguments.
+    signature = {**original.arglist(), **offloaded.arglist()}
+    scalars = [name for name, desc in signature.items() if not isinstance(desc, dace.data.Array)]
+    for condition in CONDITIONS if set(scalars) - {"N"} else [0]:
+        want, got = random_arguments(signature, condition), random_arguments(signature, condition)
+        run_original(**{name: want[name] for name in original.arglist()})
+        run_offloaded(**{name: got[name] for name in offloaded.arglist()})
+        for name, value in want.items():
+            np.testing.assert_array_equal(got[name], value, err_msg=f"{name} for the condition {condition}")
 
 
 @pytest.mark.parametrize("program", sorted(PROGRAMS))
 def test_the_offloaded_program_computes_what_the_original_computes(program):
     original = PROGRAMS[program]()
-    # A folder of its own: parallel workers share names.
-    with dace.config.set_temporary("default_build_folder", value=tempfile.mkdtemp(prefix=f"{program}_")):
-        offloaded = offloaded_on_the_host(original).compile()
-        # The library nodes of the original may name a device implementation too.
-        reference = emulate_device(original).compile()
-    names = [name for name in "ABC" if name in reference.sdfg.arglist()]
+    offloaded = offloaded_on_the_host(original)
+    check_same_results(emulate_device(original), offloaded)
 
-    for c in CONDITIONS if "c" in reference.sdfg.arglist() else [0]:
-        rng = np.random.default_rng(7)
-        want = {name: rng.random(LENGTH) + 1.0 for name in names}
-        got = {name: value.copy() for name, value in want.items()}
-        for program_run, arrays in ((reference, want), (offloaded, got)):
-            values = {**arrays, "c": c, "N": LENGTH}
-            program_run(**{name: value for name, value in values.items() if name in program_run.sdfg.arglist()})
-        for name in names:
-            np.testing.assert_array_equal(got[name], want[name], err_msg=f"{name} for c = {c}")
+
+@pytest.mark.parametrize("direction", ["to_gpu", "to_host"])
+def test_the_emulation_notices_a_missing_copy(direction):
+    original = host_write_then_kernel_arm()
+    offloaded = offloaded_on_the_host(original)
+    offloaded.name = f"{offloaded.name}_without_a_copy_{direction}"
+    removed = next(
+        state for state in offloaded.states() if state.label.startswith("copy_") and direction in state.label
+    )
+    removed.remove_nodes_from(list(removed.nodes()))
+    with pytest.raises(AssertionError, match="for the condition"):
+        check_same_results(emulate_device(original), offloaded)
 
 
 @dace.program
@@ -324,3 +384,5 @@ if __name__ == "__main__":
         test_an_optional_argument_is_copied_only_under_its_guard(given)
     for program in sorted(PROGRAMS):
         test_the_offloaded_program_computes_what_the_original_computes(program)
+    for direction in ("to_gpu", "to_host"):
+        test_the_emulation_notices_a_missing_copy(direction)

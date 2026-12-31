@@ -6,7 +6,7 @@ import sys
 
 import numpy as np
 import pytest
-from shared_graphs import Copy, copies, offloaded
+from shared_graphs import Copy, copies, cuda_backend, offloaded
 
 import dace
 
@@ -94,8 +94,8 @@ def test_a_constant_table_read_in_a_kernel_computes_what_numpy_computes(host_rea
 def test_a_constant_table_is_declared_once_per_side_and_never_passed_to_a_kernel():
     """Host and device code declare the table, a kernel at most once, and the kernel takes it as no argument."""
     sdfg = offloaded(fill_then_kernel())
-    objects = sdfg.generate_code()
-    # The device translation unit is titled 'CUDA' on both GPU backends; HIP emits it as C++, not .cu
+    with cuda_backend():
+        objects = sdfg.generate_code()
     host = next(obj.clean_code for obj in objects if obj.language == "cpp" and obj.name == sdfg.name)
     device = next(obj.clean_code for obj in objects if obj.title == "CUDA")
     declaration = "double const_table[4] = {"

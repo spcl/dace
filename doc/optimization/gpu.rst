@@ -19,20 +19,75 @@ To utilize GPUs, DaCe provides two basic elements:
     * Map schedules for running GPU kernels: :class:`~dace.dtypes.ScheduleType.GPU_Device` for a GPU kernel (grid) map,
       and :class:`~dace.dtypes.ScheduleType.GPU_ThreadBlock` for a map of threads in a single thread-block.
 
-The :class:`~dace.transformation.passes.offloading.offload_to_gpu.OffloadToGPU` pass takes an
-existing SDFG and turns it into a GPU program. Run it with :func:`~dace.sdfg.sdfg.SDFG.apply_gpu_transformations`.
-Top-level maps and library nodes become kernels. Maps inside a kernel are sequential, except thread-block maps.
-The pass follows the whole control flow and copies an array where it changes between host and device. The copies of a
-branch stay inside it. The pass raises ``NotImplementedError`` for control flow that ``ControlFlowRaising`` cannot
-raise to loops and conditionals.
+**Offloading a program**: Call :func:`~dace.sdfg.sdfg.SDFG.apply_gpu_transformations` to turn an SDFG into a GPU
+program. The method runs two passes. Then it simplifies and validates the SDFG.
 
-Two options keep work on the host. ``host_maps`` takes the GUIDs of maps, and ``host_data`` takes the names of data. The
-maps inside a map of ``host_maps`` become kernels, unless you name them too. Some maps only launch kernels, so they
-always become loops on the host:
+    1. :class:`~dace.transformation.passes.offloading.prepare_for_offloading.PrepareForOffloading` makes the kernels.
+       Top-level maps and library nodes become kernels. Maps inside a kernel run sequentially, except thread-block maps.
+       A tasklet outside every map becomes a size-1 kernel if it shares data with a kernel in its state.
+    2. :class:`~dace.transformation.passes.offloading.offload_to_gpu.OffloadToGPU` places the data. It follows the whole
+       control flow and copies an array where it changes between host and device. The copies of a branch stay inside it.
 
-    * a map with fewer than 128 iterations around a map with 128 or more, or with a symbolic number, unless you give one
-      of them a GPU schedule (``PrepareForOffloading.small_map_size``);
+**Arguments**: You choose the storage of each argument. An argument in host memory gets a copy on the device if a kernel
+uses it. The copy of ``A`` is called ``gpu_A``, with a number at the end if the program already uses that name. Kernels
+use an argument in ``GPU_Global`` storage directly. You can call a nested program with a slice or a reshaped array.
+
+**Work on the host**: Two options keep work on the host. ``host_maps`` takes the GUIDs of maps. ``host_data`` takes the
+names of data, and all code that uses this data stays on the host too. The maps inside a map of ``host_maps`` become
+kernels, unless you name them too.
+
+.. code-block:: python
+
+    @dace.program
+    def scale_and_pick(A: dace.float64[20, 1000], B: dace.float64[20, 1000], first: dace.float64[20]):
+        for i, j in dace.map[0:20, 0:1000]:
+            B[i, j] = 2 * A[i, j]
+        for i in dace.map[0:20]:
+            first[i] = B[i, 0]
+
+    sdfg = scale_and_pick.to_sdfg()
+    # Keep everything that uses ``first`` on the host
+    sdfg.apply_gpu_transformations(host_data=['first'])
+
+    sdfg = scale_and_pick.to_sdfg()
+    # Keep the one-dimensional map on the host
+    maps = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
+    sdfg.apply_gpu_transformations(host_maps=[entry.guid for entry in maps if len(entry.map.params) == 1])
+
+**Maps that launch kernels**: Some maps only launch kernels. They become loops on the host:
+
+    * a map of ``host_maps`` around a map that you do not name;
+    * a map with fewer than 128 iterations around a map with 128 or more, or with a symbolic number. The outer map stays
+      a kernel if you give one of the two a GPU schedule;
     * a map around a callback, or around a library call that only the host can issue.
+
+``small_map_size`` sets the limit of 128 iterations. Run the pipeline yourself to change it. Zero turns the rule off:
+
+.. code-block:: python
+
+    from dace.transformation.pass_pipeline import Pipeline
+    from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
+
+    Pipeline([PrepareForOffloading(small_map_size=16), OffloadToGPU()]).apply_pass(sdfg, {})
+    sdfg.simplify()
+
+**Errors**: Offloading raises ``ValueError`` for wrong options:
+
+    * No map has a GUID of ``host_maps``, or the SDFG has no data with a name of ``host_data``.
+    * A map that an option keeps on the host has a GPU schedule. Remove the schedule or the option.
+
+It raises ``NotImplementedError`` for programs that it does not support:
+
+    * The program has a consume scope.
+    * ``InlineSDFGs`` cannot inline a nested SDFG outside every map. Check its ``no_inline`` attribute.
+    * ``ControlFlowRaising`` cannot raise the control flow to loops and conditionals. Use structured control flow.
+    * A kernel uses a reference, or the container it points to. Use the container instead.
+    * A kernel uses a structure in host memory. Pass its arrays as arguments of their own.
+    * A condition, a loop header or an interstate edge reads a view of device data. Copy the value to a scalar first.
+    * A condition tests an array on the device for ``None`` and also reads it, or an interstate edge tests it. Test for
+      ``None`` in a condition of its own.
+    * A kernel writes a scalar with an opaque type.
+    * Only an empty memlet orders a host map and a kernel in one state. Put the map in a state of its own.
 
 **Threads**: Each Map scope that has a ``GPU_Device`` schedule will create a GPU kernel call. The number of blocks,
 and threads in each block, are determined by the Map's parameters. The number of elements in a ``GPU_Device`` map will

@@ -1,8 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import contextlib
+from collections.abc import Iterator
+
 import numpy as np
 import pytest
 
 import dace
+from dace.codegen import common
 
 
 def test_nsdfg_input():
@@ -72,6 +76,17 @@ def test_constant_array_elements_are_cpp_literals():
     assert out.tobytes() == np.array([np.inf, -0.0]).tobytes(), out
 
 
+@contextlib.contextmanager
+def cuda_backend() -> Iterator[None]:
+    """The backend whatever this machine has. It is cached, so the cache is cleared on both ends."""
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        common.get_gpu_backend.cache_clear()
+        try:
+            yield
+        finally:
+            common.get_gpu_backend.cache_clear()
+
+
 def kernel_reading_constants(name: str) -> dace.SDFG:
     """``A[i] = A[i] * factor + table[i % 3]`` in a kernel; ``table`` also has an access node inside the map."""
     sdfg = dace.SDFG(name)
@@ -98,7 +113,7 @@ def kernel_reading_constants(name: str) -> dace.SDFG:
 
 # Reproducer (never remove): a constant was a kernel argument and a local ``constexpr``, which nvcc refused to redeclare
 def test_constants_are_no_kernel_arguments():
-    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+    with cuda_backend():
         code = "\n".join(obj.clean_code for obj in kernel_reading_constants("constant_arguments").generate_code())
     kernel = code[code.index("__global__") :]
     signature = kernel[: kernel.index("{")]
@@ -120,4 +135,4 @@ if __name__ == "__main__":
     test_a_column_major_constant_is_read_by_index()
     test_constant_array_elements_are_cpp_literals()
     test_constants_are_no_kernel_arguments()
-    test_a_kernel_reads_constants()
+    # test_a_kernel_reads_constants()  # needs a GPU

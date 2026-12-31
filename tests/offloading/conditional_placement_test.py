@@ -8,21 +8,24 @@
 * The placement visits each arm once, not once per route: 48 conditionals in a row have 2^48 routes.
 """
 
-import collections
 import sys
 
 import numpy as np
 import pytest
-from shared_graphs import copies, in_a_loop, loop_then_host_read, offloaded
+from shared_graphs import (
+    SMALL,
+    copies,
+    in_a_loop,
+    later_arm_writes_then_gap_then_host_read,
+    loop_ending_in_branches,
+    loop_then_host_read,
+    offloaded,
+)
 
 import dace
-from dace import InterstateEdge, Memlet
-from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock
 
 N = dace.symbol("N")
-#: Below this extent the host arm of ``later_arm_writes_then_gap_then_host_read`` runs, which leaves ``T`` unwritten.
-SMALL = 4
 IN_A_ROW = 48
 STEPS = 3
 
@@ -50,39 +53,7 @@ def test_the_copies_of_a_one_armed_conditional_stay_inside_its_arm():
     assert {copy for copy in copies(sdfg) if "gpu_A" in copy} == {("A", "gpu_A", arm), ("gpu_A", "A", arm)}
 
 
-def later_arm_writes_then_gap_then_host_read() -> dace.SDFG:
-    """``if N < SMALL: X[0] = 1`` else ``T = 2 * A`` in a kernel; an empty state; then ``out = T[0]`` on the host."""
-    sdfg = dace.SDFG("later_arm_writes_then_gap_then_host_read")
-    sdfg.add_array("A", [N], dace.float64)
-    sdfg.add_array("X", [1], dace.float64)
-    sdfg.add_array("out", [1], dace.float64)
-    sdfg.add_transient("T", [N], dace.float64)
-    start = sdfg.add_state("start", is_start_block=True)
-
-    guard = ConditionalBlock("guard")
-    sdfg.add_node(guard)
-    sdfg.add_edge(start, guard, InterstateEdge())
-    host_arm = ControlFlowRegion("host_arm", sdfg=sdfg)
-    guard.add_branch(CodeBlock(f"N < {SMALL}"), host_arm)
-    touch = host_arm.add_state("touch_x", is_start_block=True)
-    one = touch.add_tasklet("one", {}, {"o"}, "o = 1.0")
-    touch.add_edge(one, "o", touch.add_write("X"), None, Memlet("X[0]"))
-    device_arm = ControlFlowRegion("device_arm", sdfg=sdfg)
-    guard.add_branch(None, device_arm)
-    device_arm.add_state("write_T", is_start_block=True).add_mapped_tasklet(
-        "double", {"i": "0:N"}, {"a": Memlet("A[i]")}, "t = 2 * a", {"t": Memlet("T[i]")}, external_edges=True
-    )
-
-    gap = sdfg.add_state("gap")
-    sdfg.add_edge(guard, gap, InterstateEdge())
-    read = sdfg.add_state_after(gap, "read_T")
-    first = read.add_tasklet("first", {"t"}, {"o"}, "o = t")
-    read.add_edge(read.add_read("T"), None, first, "t", Memlet("T[0]"))
-    read.add_edge(first, "o", read.add_write("out"), None, Memlet("out[0]"))
-    sdfg.validate()
-    return sdfg
-
-
+# Reproducer (never remove): what only the later arm placed had no location after the branch (03eec51bdb)
 def test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data():
     sdfg = offloaded(later_arm_writes_then_gap_then_host_read())
     undeclared = {
@@ -108,21 +79,6 @@ def test_the_host_read_after_the_conditional_sees_the_device_result():
     np.testing.assert_array_equal(out, [2 * A[0]])
 
 
-@dace.program
-def loop_ending_in_branches(A: dace.float64[N], B: dace.float64[N], c: dace.int64):
-    for k in range(4):
-        for i in dace.map[0:N]:
-            B[i] = A[i] + 1.0
-        if c > 2:
-            A[0] = A[0] + 1.0
-        elif c > 1:
-            A[1] = 2.0
-        elif c > 0:
-            A[2] = 3.0
-        else:
-            A[3] = 4.0
-
-
 def loop_ending_in_branches_reference(A: np.ndarray, B: np.ndarray, c: int) -> None:
     for _ in range(4):
         B[:] = A + 1.0
@@ -136,10 +92,12 @@ def loop_ending_in_branches_reference(A: np.ndarray, B: np.ndarray, c: int) -> N
             A[3] = 4.0
 
 
+# Reproducer (never remove): a loop body that ends in a branch got one copy per arm (CloudSC)
 def test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once():
-    copied = collections.Counter(copies(offloaded(loop_ending_in_branches.to_sdfg(simplify=True))))
-    repeated = {copy: n for copy, n in copied.items() if n > 1}
-    assert not repeated, repeated
+    """Every arm writes ``A`` on the host. The first copy of ``A`` stands in front of the loop."""
+    sdfg = offloaded(loop_ending_in_branches.to_sdfg(simplify=True))
+    copied = [copy[:2] for copy in copies(sdfg) if in_a_loop(copy.region)]
+    assert [pair for pair in copied if "gpu_A" in pair] == [("A", "gpu_A")], copied
 
 
 @pytest.mark.gpu

@@ -1,9 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Programs whose values the offloading lost or refused: names that clash with a twin, early returns, values that outlive a
-call, streams, references, and nested SDFGs that share a container."""
+"""Programs whose values the offloading lost or refused: names that clash with a twin, early returns, values that
+outlive a call, streams, references, and nested SDFGs that share a container."""
 
 import pytest
-from shared_graphs import copies, offloaded
+from shared_graphs import copies, cuda_backend, offloaded
 
 import dace
 from dace import Memlet, dtypes
@@ -16,7 +16,7 @@ N = dace.symbol("N")
 
 
 def program(*arrays: str) -> dace.SDFG:
-    sdfg = dace.SDFG("values_that_must_survive")
+    sdfg = dace.SDFG("lifetime_and_aliasing")
     for name in arrays:
         sdfg.add_array(name, [N], dace.float64)
     return sdfg
@@ -96,7 +96,8 @@ def test_a_callback_is_recognized_by_its_whole_name():
     assert entry.map.schedule == dace.ScheduleType.GPU_Device
 
 
-# Reproducer (never remove): the kernel of the next call read a persistent container without what the host wrote last (#2553)
+# Reproducer (never remove): the kernel of the next call read a persistent container without what the host wrote last
+# (#2553)
 def test_a_persistent_container_ends_a_call_where_the_next_one_reads_it():
     sdfg = program("A")
     sdfg.add_transient("total", [N], dace.float64, lifetime=dace.AllocationLifetime.Persistent)
@@ -134,7 +135,8 @@ def test_a_stream_that_a_kernel_fills_is_on_the_device():
     drain.add_nedge(drain.add_read("found"), drain.add_write("B"), Memlet("B[0:N]"))
     offload(sdfg)
     assert sdfg.arrays["found"].storage == dace.StorageType.GPU_Global
-    assert sdfg.generate_code()
+    with cuda_backend():
+        assert sdfg.generate_code()
 
 
 # Reproducer (never remove): a kernel got the twin of a reference, which nothing sets (#2553)
@@ -149,8 +151,8 @@ def test_a_reference_in_a_kernel_is_refused():
 
 
 def body_with_a_kernel_beside_a_kernel(written: str) -> dace.SDFG:
-    """A nested SDFG fills ``written`` in a kernel, then reads ``a[0]`` on the host. It takes ``A`` as ``a``, and as ``b`` too
-    if that is what it writes; else it writes ``C``, next to a kernel that reads ``A``."""
+    """A nested SDFG fills ``written`` in a kernel, then reads ``a[0]`` on the host. It takes ``A`` as ``a``, and as
+    ``b`` too if that is what it writes; else it writes ``C``, next to a kernel that reads ``A``."""
     body = dace.SDFG("body")
     for name in ("a", written, "out"):
         body.add_array(name, [N], dace.float64)
@@ -168,12 +170,14 @@ def body_with_a_kernel_beside_a_kernel(written: str) -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): the host read its copy of one connector after a kernel wrote the container through another one (#2553)
+# Reproducer (never remove): the host read its copy of one connector after a kernel wrote the container through
+# another one (#2553)
 def test_a_container_bound_twice_is_copied_before_the_host_reads_it():
     assert offload(body_with_a_kernel_beside_a_kernel(written="b")) == [("gpu_A", "A")]
 
 
-# Reproducer (never remove): a nested SDFG that launches a kernel was refused beside a kernel that reads the same array (#2553)
+# Reproducer (never remove): a nested SDFG that launches a kernel was refused beside a kernel that reads the same
+# array (#2553)
 def test_a_nested_sdfg_beside_a_kernel_on_the_same_array_is_offloaded():
     sdfg = body_with_a_kernel_beside_a_kernel(written="c")
     offload(sdfg)
