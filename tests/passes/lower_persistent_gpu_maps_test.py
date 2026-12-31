@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for :class:`LowerPersistentGPUMaps`: the device maps of a persistent kernel become grid-stride loops."""
+""":class:`LowerPersistentGPUMaps`: device maps in persistent kernels become grid-stride loops."""
 
 import re
 
@@ -27,7 +27,7 @@ def lower(sdfg: dace.SDFG) -> int | None:
 
 
 def persistent_kernel(tiled: bool, name: str) -> dace.SDFG:
-    """A persistent kernel named ``name`` whose device map doubles ``A``, tiled into thread-block maps or not."""
+    """A persistent kernel whose device map doubles ``A``, with or without thread-block maps."""
     sdfg = dace.SDFG(f"{name}_{'tiled' if tiled else 'flat'}")
     sdfg.add_array("A", [N], dace.float64, storage=GPU_GLOBAL)
     state = sdfg.add_state()
@@ -61,7 +61,6 @@ def strided_map(sdfg: dace.SDFG) -> dace.nodes.MapEntry:
 
 @pytest.mark.parametrize("tiled", [False, True])
 def test_a_device_map_of_a_persistent_kernel_becomes_a_grid_stride_loop(tiled: bool):
-    """The device map starts at the thread (or block) and strides over the whole grid."""
     sdfg = persistent_kernel(tiled, name="grid_stride_loop")
     assert lower(sdfg) == 2, "one kernel sized and one device map lowered"
     assert lower(sdfg) is None
@@ -70,7 +69,7 @@ def test_a_device_map_of_a_persistent_kernel_becomes_a_grid_stride_loop(tiled: b
     first, _, step = loop.map.range[0]
     blk, nblk, tid, nthr = (dace.symbolic.pystr_to_symbolic(f"__dace_{k}") for k in ("blk", "nblk", "tid", "nthr"))
     if tiled:
-        # Each iteration is one tile, which the thread-block map spreads over the threads of a block
+        # Each iteration is a tile, which the threads of one block share
         assert (first, step) == (32 * blk, 32 * nblk)
     else:
         assert (first, step) == (blk * nthr + tid, nblk * nthr)
@@ -89,7 +88,7 @@ def row_sums(R: dace.int64[N + 1], A: dace.float64[K], b: dace.float64[N]):
 
 
 def test_a_thread_block_map_with_a_dynamic_range_runs_in_each_thread_of_a_thread_strided_loop():
-    """Codegen runs such a thread-block map sequentially, so every thread takes its own device-map iterations."""
+    """The thread-block map runs sequentially, so each thread takes its own device-map iterations."""
     sdfg = row_sums.to_sdfg()
     sdfg.apply_gpu_transformations()
     for state in sdfg.states():
@@ -135,7 +134,7 @@ def test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thre
     assert "LaunchCooperativeKernel" in code and "this_grid().sync();" in code
 
 
-# Reproducer (never remove): a persistent kernel in a map of the host was not lowered (#2259 review 4, 4)
+# Reproducer (never remove): a persistent kernel in a host map was not lowered (#2259 review 4, 4)
 def test_a_persistent_kernel_in_a_host_map_is_lowered():
     sdfg = persistent_kernel(tiled=False, name="in_host_map")
     state, kernel = sdfg.start_state, kernel_of(sdfg)
@@ -151,8 +150,7 @@ def test_a_persistent_kernel_in_a_host_map_is_lowered():
 
 
 def fill_in_persistent_kernel(shared_size: str | None = None) -> dace.SDFG:
-    """A persistent kernel that fills ``A`` with a library node, or copies ``A`` through ``shared_size`` elements of shared
-    memory of each block."""
+    """A persistent kernel fills ``A`` with a library node, or copies ``A`` through shared memory."""
     sdfg = dace.SDFG("fill_kernel" if shared_size is None else "shared_kernel")
     body = dace.SDFG("body")
     for owner in (sdfg, body):
@@ -198,7 +196,7 @@ def test_a_persistent_kernel_with_shared_memory_of_a_symbolic_size_is_sized():
     assert re.search(r"resident_blocks = __dace_persistent_blocks_kernel\(__state, .*\bN\b.*\);", code)
 
 
-# Reproducer (never remove): a kernel with shared memory was sized again when it was lowered again (#2259 review 6, 7)
+# Reproducer (never remove): a second lowering sized a kernel with shared memory again (#2259 review 6, 7)
 def test_a_kernel_with_shared_memory_is_sized_once():
     sdfg = fill_in_persistent_kernel("N")
     lower(sdfg)
@@ -224,7 +222,7 @@ def test_a_persistent_kernel_with_a_library_node_or_shared_memory_runs(shared_si
 def test_the_lowered_persistent_kernel_computes_each_element_once(tiled: bool):
     cupy = pytest.importorskip("cupy")
     sdfg = persistent_kernel(tiled, name="persistent_numeric")
-    # Whole tiles: the tiled map's thread-block range is not clipped at N
+    # N is a multiple of the tile size, as the pass does not clip tiles at N
     a = cupy.arange(1024, dtype=cupy.float64)
     expected = 2 * cupy.asnumpy(a)
     sdfg(A=a, N=a.size)
@@ -232,7 +230,6 @@ def test_the_lowered_persistent_kernel_computes_each_element_once(tiled: bool):
 
 
 def test_a_device_map_mixing_static_and_dynamic_thread_block_maps_is_refused():
-    """A block-strided loop would run the dynamic thread-block map in every thread of the block."""
     sdfg = persistent_kernel(tiled=True, name="mixed_thread_block_maps")
     state = sdfg.start_state
     device = strided_map(sdfg)
@@ -262,7 +259,6 @@ def test_a_second_dimension_in_a_persistent_kernel_is_refused(find, message):
 
 
 def test_nested_device_maps_in_a_persistent_kernel_are_refused():
-    """A device map inside another device map has no grid-stride loop of its own."""
     sdfg = persistent_kernel(tiled=True, name="nested_device_maps")
     next(
         n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.map.label == "block"
@@ -272,7 +268,6 @@ def test_nested_device_maps_in_a_persistent_kernel_are_refused():
 
 
 def test_the_sizing_node_must_name_an_existing_kernel():
-    """A sizing node without a kernel to size is invalid."""
     sdfg = persistent_kernel(tiled=False, name="sizing_without_kernel")
     state = sdfg.add_state_before(sdfg.start_state)
     sdfg.add_scalar("blocks", dace.int32, transient=True)
@@ -285,7 +280,7 @@ def test_the_sizing_node_must_name_an_existing_kernel():
 
 
 def map_in_a_sequential_map(name: str) -> dace.SDFG:
-    """A persistent kernel that sets ``A[k, i] = 100 * k + i`` with a device map over ``i`` in a sequential map over ``k``."""
+    """A persistent kernel sets ``A[k, i] = 100 * k + i``: a device map over ``i`` in a sequential map over ``k``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [4, 100], dace.float64, storage=GPU_GLOBAL)
     state = sdfg.add_state()
@@ -317,7 +312,7 @@ def test_a_device_map_in_a_sequential_map_runs():
 
 
 def test_the_thread_index_is_linear_over_a_multidimensional_block():
-    """Every thread of a 2D or 3D block takes its own iterations, not only the threads of its first row."""
+    """All threads of a 2D or 3D block take their own iterations."""
     sdfg = persistent_kernel(tiled=False, name="linear_thread_index")
     kernel = kernel_of(sdfg).map
     kernel.schedule = kernel.schedule.replace(block_size=(16, 4, 1))
@@ -328,8 +323,7 @@ def test_the_thread_index_is_linear_over_a_multidimensional_block():
 
 
 def test_a_persistent_kernel_is_sized_on_the_host_before_its_state():
-    """A ComputePersistentKernelRange before the kernel's state sets the symbol the kernel ranges its blocks over, the
-    share of the occupancy of the device. Codegen launches the blocks of that range and defines the query that sizes it."""
+    """A ``ComputePersistentKernelRange`` node sets the block count, a share of the device occupancy."""
     sdfg = persistent_kernel(tiled=False, name="host_sizing")
     kernel_state = sdfg.start_state
     lower(sdfg)
@@ -347,14 +341,13 @@ def test_a_persistent_kernel_is_sized_on_the_host_before_its_state():
     assert "dim3(__dace_blocks_kernel, 1, 1)" in code
     assert "int ignore = blockIdx.x;" in code, "the body needs the block it runs in"
     assert "dace_number_blocks" not in code
-    # An interstate edge defines the block count, yet the launcher takes it as an argument
+    # The launcher takes the block count as an argument
     signature = re.search(r"void __dace_runkernel_kernel\w*\(([^)]*)\)", code).group(1)
     call = re.search(r"__dace_runkernel_kernel\w*\((__state[^;]*)\);", code).group(1)
     assert "int __dace_blocks_kernel" in signature and "__dace_blocks_kernel" in call
 
 
 def test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol():
-    """Labels need not be unique, but a kernel's handle and its block-count symbol are."""
     sdfg = persistent_kernel(tiled=False, name="duplicate_labels")
     second = sdfg.add_state_after(sdfg.start_state)
     entry, exit_ = second.add_map("kernel", {"ignore": "0:1"}, schedule=GPU_PERSISTENT)

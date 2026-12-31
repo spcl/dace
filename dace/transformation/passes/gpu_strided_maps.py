@@ -25,8 +25,7 @@ def _wrap_in_map(
     ndrange: list,
     schedule: dtypes.ScheduleType,
 ) -> nodes.MapEntry:
-    """Encloses ``entry``, with its scope if it has one, in a new map, through which every edge of the scope passes
-    unchanged (the memlets of the enclosed scope cover those of each iteration of the new map)."""
+    """Encloses ``entry``, with its scope if any, in a new map. The memlets stay unchanged."""
     exit_node = state.exit_node(entry) if isinstance(entry, nodes.MapEntry) else entry
     outer_entry, outer_exit = state.add_map(
         f"{entry.label}_outer", dict(zip(params, ndrange)), schedule, debuginfo=entry.debuginfo
@@ -245,7 +244,7 @@ def _accumulate_per_thread(state: SDFGState, inner_entry: nodes.MapEntry, outer_
         state.add_edge(accumulator, None, flush, connector, memlet)
     for connector, (exit_connector, memlet, _) in outputs.items():
         state.add_edge(flush, connector, outer_exit, exit_connector, memlet)
-    for moved, offset in moved_updates:  # Asks for scopes, which need the outer exit to be connected
+    for moved, offset in moved_updates:  # Last: this needs scopes, so the outer exit must be connected
         dealias.rebase_reconnected_edges(moved, offset)
 
 

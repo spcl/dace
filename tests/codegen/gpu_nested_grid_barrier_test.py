@@ -1,9 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Consecutive device maps in a kernel, also in a nested SDFG of its body, become one kernel if each iteration of the
-second reads only what the same iteration of the first wrote, and consecutive kernels otherwise, which order them
-without a grid barrier.
-
-These assert on emitted code, so they need a GPU for neither compilation nor a run.
+"""Two device maps in a kernel share one kernel if each iteration reads only its own writes. Otherwise two kernels run
+one after the other. These tests check the code and need no GPU.
 """
 
 from unittest import mock
@@ -18,7 +15,7 @@ W = 4
 
 
 def _kernel_with_consecutive_maps(nested: bool, read: str = "T[i, j]") -> dace.SDFG:
-    """A kernel over ``i`` whose two device maps over ``j`` write ``T[i, j]`` and then read ``read``."""
+    """A kernel over ``i`` with two device maps over ``j``. The first writes ``T[i, j]``, the second reads ``read``."""
     name = f"grid_barrier_{'nested' if nested else 'flat'}_{'same' if read == 'T[i, j]' else 'other'}"
     sdfg = dace.SDFG(name)
     for name in ("A", "T", "B"):
@@ -90,7 +87,6 @@ def test_maps_depending_across_iterations_become_consecutive_kernels(nested: boo
 # Reproducer (never remove): the maps of a nested SDFG lost their grid barrier when fission refused the kernel (#2259)
 @pytest.mark.parametrize("nested", [False, True])
 def test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier(nested: bool):
-    """If fission refuses the kernel, its maps stay nested and a cooperative launch syncs the grid between them."""
     sdfg = _kernel_with_consecutive_maps(nested, read=f"T[i, {N} - 1 - j]")
     with mock.patch.object(MapFission, "apply_to", autospec=True, side_effect=ValueError("refused")):
         with pytest.warns(UserWarning, match="cannot be split"):

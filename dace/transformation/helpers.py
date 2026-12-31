@@ -274,7 +274,7 @@ def assigned_symbol_types(state: SDFGState, nsdfg: SDFG) -> dict[str, dtypes.typ
 
 
 def assigned_symbols(region: AbstractControlFlowRegion) -> set[str]:
-    """The symbols that a region (or SDFG) assigns: on its edges, or as the variables of its loops."""
+    """The symbols that ``region`` assigns, on edges or as loop variables."""
     assigned = {symbol for edge in region.all_interstate_edges() for symbol in edge.data.assignments}
     for block in (region, *region.all_control_flow_regions()):
         if isinstance(block, LoopRegion) and block.loop_variable:
@@ -535,7 +535,7 @@ def nest_state_subgraph(
             state.add_nedge(node, exit, Memlet())
         state.add_edge(nested_sdfg, name, node, None, Memlet(data=name, wcr=wcr))
 
-    # Edges without data order the subgraph, unless one with data does so already
+    # Keep the ordering edges without data, unless a data edge already orders the same nodes
     for edge in inputs:
         if edge.data.data is None and not state.edges_between(edge.src, nested_sdfg):
             state.add_edge(edge.src, edge.src_conn, nested_sdfg, None, edge.data)
@@ -1413,7 +1413,7 @@ def scope_tree_recursive(state: SDFGState, entry: nodes.EntryNode | None = None)
                     treenode.children.append(ntree)
 
         for child in treenode.children:
-            if child.entry is not None:  # A scope of this state, in which there may be nested SDFGs too
+            if child.entry is not None:  # A scope of this state may contain nested SDFGs too
                 child.state = state
             traverse(child.state, child)
 

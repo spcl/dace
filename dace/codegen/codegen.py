@@ -254,8 +254,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # them to decide pointer vs. value. Storage defaults above already hold.
         infer_types.infer_connector_types(sdfg)
 
-    # Maps that stride over the thread block or the grid become loops in thread-block maps or in persistent kernels,
-    # which LowerPersistentGPUMaps sizes
+    # Strided maps become loops in thread-block maps or persistent kernels
     LowerStridedGPUMaps().apply_pass(sdfg, {})
     # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this
     # code-generation copy of the SDFG. This is a no-op unless a memlet carries a non-default policy. It must
@@ -272,12 +271,12 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
-    # GPU device maps nested in a kernel, also those of expanded library nodes, become guarded parts of it
+    # Lower GPU_Device maps nested in kernels. Expansion can add such maps, so this runs after expansion.
     nested = LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
-    # Persistent kernels get their occupancy-sized grid and grid-stride loops
+    # Size the grid of persistent kernels and add their grid-stride loops
     persistent = LowerPersistentGPUMaps().apply_pass(sdfg, {})
     if nested is not None or persistent is not None:
-        sdfg.expand_library_nodes()  # The nodes that size persistent kernels
+        sdfg.expand_library_nodes()  # Expands the nodes that size persistent kernels
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
