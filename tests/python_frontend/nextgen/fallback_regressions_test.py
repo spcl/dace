@@ -6,7 +6,7 @@ in the next-generation frontend while the classic frontend lowered them fully.
 Each test names the spelling that forced the fallback and asserts that the
 lowered tree carries no callback at all — the same property the parallel
 schedule-tree lowering check (``parser._check_callback_discrepancy``) enforces
-across the whole test suite, pinned here per gap so a regression names its own
+across the whole test suite, pinned here per program so a regression names its own
 cause instead of surfacing as a discrepancy count somewhere else.
 """
 
