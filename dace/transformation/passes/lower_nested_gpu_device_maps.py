@@ -11,6 +11,7 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
+from dace import graphlib as nx
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
 from dace.optionals import required
@@ -397,13 +398,34 @@ def reset_streams(sdfg: SDFG, id_state: SDFGState | None, state: SDFGState, kern
         before = sdfg.add_state_before(sdfg.start_block, "reset_streams", is_start_block=True)
     else:
         before = sdfg.add_state_after(id_state, "reset_streams")
+    add_resets(before, streams)
+
+
+def add_resets(state: SDFGState, streams: list[str]) -> None:
+    """Empties ``streams`` in the empty ``state``."""
     for name in streams:
-        tasklet = before.add_tasklet(f"reset_{name}", {}, {"__stream": None}, "__stream.reset();", dtypes.Language.CPP)
-        before.add_edge(
-            tasklet, "__stream", before.add_write(name), None, dace.Memlet(data=name, subset="0", dynamic=True)
+        tasklet = state.add_tasklet(f"reset_{name}", {}, {"__stream": None}, "__stream.reset();", dtypes.Language.CPP)
+        state.add_edge(
+            tasklet, "__stream", state.add_write(name), None, dace.Memlet(data=name, subset="0", dynamic=True)
         )
     # A block that comes late would empty the stream after others have pushed
-    add_sync_after(sdfg, before, SyncScope.GRID)
+    add_sync_after(state.parent_graph, state, SyncScope.GRID)
+
+
+def collected_streams(state: SDFGState) -> list[str]:
+    """The streams of the SDFG of ``state`` that lie over an array which ``state`` collects them into, and that a later
+    state may push to again. Nothing pops their elements, so they are still counted after ``state``."""
+    sdfg, region = state.sdfg, state.parent_graph
+    repeats = region is not sdfg or any(nx.has_path(region.nx, e.dst, state) for e in region.out_edges(state))
+    streams = []
+    for node in state.data_nodes():
+        desc = node.desc(sdfg)
+        if not (isinstance(desc, data.Stream) and desc.transient and desc.lifetime.is_automatic):
+            continue
+        used_elsewhere = any(n.data == node.data for s in sdfg.states() if s is not state for n in s.data_nodes())
+        if (repeats or used_elsewhere) and sdutil.is_array_stream_view(sdfg, state, node):
+            streams.append(node.data)
+    return streams
 
 
 def split_off(state: SDFGState, first: nodes.Node) -> None:
@@ -836,6 +858,7 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         for state in [s for s in sdfg.states() if s is not id_state]:
             separate_mapped_code(state)
         states = [s for s in sdfg.states() if s is not id_state]
+        collected = {state: collected_streams(state) for state in states}
         for state in states:
             region = state.parent_graph
             # The block of ``region`` the barrier follows
@@ -859,7 +882,9 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
                 if whole:
                     last = guard
                     break
-            add_sync_after(region, last, SyncScope.GRID)
+            sync = add_sync_after(region, last, SyncScope.GRID)
+            if collected[state]:
+                add_resets(region.add_state_after(sync, "reset_collected"), collected[state])
         reset_streams(sdfg, id_state, kernel_state, kernel)
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, object]) -> int | None:

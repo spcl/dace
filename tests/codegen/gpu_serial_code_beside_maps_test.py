@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Code beside the maps of a GPU kernel runs as often as the program says, and with what the maps computed."""
 
+import re
 import warnings
 from collections.abc import Callable
 
@@ -584,6 +585,45 @@ def test_the_first_pushed_elements_of_a_stream_are_popped_first(build, resets: i
     np.testing.assert_array_equal(arrays["C"].get(), 1)
 
 
+def push_and_collect_in_a_loop(body: dace.SDFG) -> None:
+    """Each of three levels pushes ``A + t`` to a stream that lies over ``C``."""
+    body.add_stream("Q", dace.int32, buffer_size=THREADS * 3, storage=GLOBAL, transient=True)
+    loop = LoopRegion("loop", "t < 3", "t", "t = 0", "t = t + 1")
+    body.add_node(loop, is_start_block=True)
+    push = loop.add_state("push", is_start_block=True)
+    # The device pushes THREADS elements, not each block
+    add_map(push, Schedule.GPU_Device, THREADS, "o = v + t", {"v": "A[j]"}, "Q[0]")
+    queue = next(node for node in push.data_nodes() if node.data == "Q")
+    push.add_nedge(queue, push.add_write("C"), dace.Memlet("C[0]"))
+
+
+def levels_kernel(name: str) -> dace.SDFG:
+    shapes = {"A": [THREADS], "C": [THREADS * 3]}
+    return kernel(name, push_and_collect_in_a_loop, shapes, Schedule.GPU_Persistent, "block")
+
+
+# Reproducer (never remove): nothing pops a stream over an array, so each level was written behind the one before
+@pytest.mark.old_gpu_codegen_only
+def test_a_collected_stream_is_emptied_in_each_iteration() -> None:
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+        code = next(o.clean_code for o in levels_kernel("collect_in_a_loop").generate_code() if o.language == "cu")
+    start, collected = (match.start() for match in re.finditer(re.escape(".reset();"), code))
+    sync = "cooperative_groups::this_grid().sync();"
+    assert start < code.index("for (int t") < code.index(".push(") < collected
+    assert sync in code[code.index(".push(") : collected] and sync in code[collected:]
+
+
+@pytest.mark.gpu
+@pytest.mark.old_gpu_codegen_only
+def test_each_level_starts_at_the_front_of_the_array() -> None:
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A, C = cp.ones(THREADS, cp.int32), cp.zeros(THREADS * 3, cp.int32)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+        levels_kernel("levels")(A=A, C=C)
+    np.testing.assert_array_equal(C.get(), [3] * THREADS + [0] * THREADS * 2)
+
+
 def update_and_share(update: str) -> Build:
     """An update of shared state in the same part as a register that every thread needs."""
 
@@ -725,6 +765,8 @@ if __name__ == "__main__":
     for build, resets in STREAMS:
         test_a_stream_is_emptied_at_most_once(build, resets)
         test_the_first_pushed_elements_of_a_stream_are_popped_first(build, resets)
+    test_a_collected_stream_is_emptied_in_each_iteration()
+    test_each_level_starts_at_the_front_of_the_array()
     for update in ("pinned", "push", "pop", "own"):
         test_an_update_that_must_run_once_beside_a_value_of_every_thread_is_refused(update)
     for build in (register_beside_a_map, siblings_with_other_params):
