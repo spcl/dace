@@ -674,7 +674,8 @@ class Array(Data):
          selected standard. A value of ``0``, the default, indicates "default alignment", a negative value indicates
          no alignment requirements.
          The GPU backend ignores the alignment hint entirely. The CPU backend will use aligned ``new`` allocations if
-         requested and C++17 and later is used, otherwise normal ``new`` expressions are used.
+         requested and C++17 and later is used, otherwise normal ``new`` expressions are used. Arrays of constant size
+         on the stack are aligned as well.
        * Lastly, a property called ``offset`` controls the logical access of the array, i.e., what would be the first
          element's index after padding and alignment. This mimics a language feature prominent in scientific languages
          such as FORTRAN, where one could set an array to begin with 1, or any arbitrary index. By default this is set
@@ -967,8 +968,8 @@ class Array(Data):
         if not with_types or for_call:
             return arrname
         if self.may_alias:
-            return str(self.dtype.ctype) + " *" + arrname
-        return str(self.dtype.ctype) + " * __restrict__ " + arrname
+            return self.dtype.as_arg(" *" + arrname)
+        return self.dtype.as_arg(" * __restrict__ " + arrname)
 
     def as_python_arg(self, with_types=True, for_call=False, name=None):
         arrname = name
