@@ -309,10 +309,24 @@ def accesses_beside(
                     yield written(target.data, edge.data)
 
 
-def is_private(container: tuple[SDFG, str], outer: SDFG) -> bool:
-    """Whether each thread has its own ``container``."""
+def allocated_in(state: SDFGState, scope: nodes.EntryNode, name: str) -> bool:
+    """Whether the container ``name`` of the SDFG of ``state`` is allocated anew in each ``scope``."""
+    desc = state.sdfg.arrays[name]
+    if not (desc.transient and desc.lifetime.is_automatic) or name in state.sdfg.shared_transients():
+        return False
+    inside = OrderedSet(state.all_nodes_between(scope, state.exit_node(scope)))
+    return all(node in inside for node in state.data_nodes() if node.data == name)
+
+
+def is_private(state: SDFGState, kernel: nodes.MapEntry, container: tuple[SDFG, str]) -> bool:
+    """Whether each thread of ``kernel`` has its own ``container``."""
     sdfg, name = container
-    return sdfg is not outer and sdfg.arrays[name].storage == dtypes.StorageType.Register
+    desc = sdfg.arrays[name]
+    if sdfg is not state.sdfg:
+        return desc.storage == dtypes.StorageType.Register
+    # The default storage of a scalar in a kernel is a register
+    registers = (dtypes.StorageType.Register, dtypes.StorageType.Default)
+    return isinstance(desc, data.Scalar) and desc.storage in registers and allocated_in(state, kernel, name)
 
 
 def range_outside(map_state: SDFGState, entry: nodes.MapEntry, outer: SDFG) -> subsets.Range:
@@ -344,11 +358,11 @@ def can_repeat_the_rest(state: SDFGState, kernel: nodes.MapEntry, inner_maps: li
     beside: dict[tuple[SDFG, str], OrderedSet[str]] = {}
     for container, kind in accesses_beside(state, kernel, OrderedSet(entry for _, entry in inner_maps), outer):
         beside.setdefault(container, OrderedSet()).add(kind)
-    if beside and any(
-        isinstance(sdfg.arrays[name], data.View | data.Reference) for sdfg, name in [*beside, *read, *written]
-    ):
+    if not beside:
+        return True
+    if any(isinstance(sdfg.arrays[name], data.View | data.Reference) for sdfg, name in [*beside, *read, *written]):
         return False
-    shared = {c: kinds for c, kinds in beside.items() if not is_private(c, outer)}
+    shared = {c: kinds for c, kinds in beside.items() if not is_private(state, kernel, c)}
     if any(c in written for c in beside) or any(
         kinds != {READ} and (kinds != {STORE} or c in read) for c, kinds in shared.items()
     ):
@@ -360,15 +374,6 @@ def can_repeat_the_rest(state: SDFGState, kernel: nodes.MapEntry, inner_maps: li
         all(symbolic.provably_le(begin, end, facts) for begin, end, _ in range_outside(map_state, entry, outer))
         for map_state, entry in inner_maps
     )
-
-
-def allocated_in(state: SDFGState, scope: nodes.EntryNode, name: str) -> bool:
-    """Whether the container ``name`` of the SDFG of ``state`` is allocated anew in each ``scope``."""
-    desc = state.sdfg.arrays[name]
-    if not (desc.transient and desc.lifetime.is_automatic) or name in state.sdfg.shared_transients():
-        return False
-    inside = OrderedSet(state.all_nodes_between(scope, state.exit_node(scope)))
-    return all(node in inside for node in state.data_nodes() if node.data == name)
 
 
 def reset_streams(sdfg: SDFG, id_state: SDFGState | None, state: SDFGState, kernel: nodes.MapEntry) -> None:
@@ -610,6 +615,21 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             inner_map.map.params = [fresh.get(p, p) for p in inner_map.map.params]
             inner_map.map.range = outer_range
 
+    def align_params(self, state: SDFGState, inner_maps: list[InnerMap]) -> None:
+        """Gives maps with equal ranges the params of the first one, so that they can share the kernel."""
+        if len({frozenset(entry.map.params) for _, entry in inner_maps}) == 1:
+            return
+        if len({str(range_outside(map_state, entry, state.sdfg)) for map_state, entry in inner_maps}) != 1:
+            return
+        params = inner_maps[0][1].map.params
+        for map_state, entry in inner_maps[1:]:
+            used = OrderedSet(map_state.scope_subgraph(entry).free_symbols)
+            used |= OrderedSet(map_state.sdfg.symbols) | OrderedSet(map_state.sdfg.arrays)
+            if used & (OrderedSet(params) - OrderedSet(entry.map.params)):
+                return
+        for map_state, entry in inner_maps[1:]:
+            self.rename_params([(map_state, entry)], dict(zip(entry.map.params, params, strict=True)))
+
     def split(self, state: SDFGState, kernel: nodes.MapEntry) -> None:
         """Splits ``kernel``, which would need a grid barrier between its maps, into one kernel per part, or leaves
         it whole with a warning if the parts depend on each other across iterations."""
@@ -635,6 +655,7 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         it splits it. Returns how many were absorbed."""
         absorbed = 0
         while inner_maps := list(gpu_maps_below(state, kernel)):
+            self.align_params(state, inner_maps)
             if not same_iteration(inner_maps) or not can_repeat_the_rest(state, kernel, inner_maps):
                 self.split(state, kernel)
                 break

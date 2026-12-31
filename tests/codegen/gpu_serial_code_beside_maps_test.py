@@ -636,6 +636,67 @@ def test_an_update_that_must_run_once_beside_a_value_of_every_thread_is_refused(
         NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
 
 
+def register_beside_a_map() -> dace.SDFG:
+    """``B[i, j]`` is ``2 * A[i]``, which the kernel keeps in a register."""
+    sdfg = dace.SDFG("register_beside_a_map")
+    sdfg.add_array("A", [ROWS], dace.int32, storage=GLOBAL)
+    sdfg.add_array("B", [ROWS, SIZE], dace.int32, storage=GLOBAL)
+    sdfg.add_scalar("twice", dace.int32, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": f"0:{ROWS}"}, schedule=Schedule.GPU_Device)
+    inner, inner_exit = state.add_map("inner", {"j": f"0:{SIZE}"}, schedule=Schedule.GPU_Device)
+    double = state.add_tasklet("double", {"a": None}, {"o": None}, "o = 2 * a")
+    use = state.add_tasklet("use", {"a": None}, {"o": None}, "o = a")
+    twice = state.add_access("twice")
+    state.add_memlet_path(state.add_read("A"), entry, double, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(double, "o", twice, None, dace.Memlet("twice[0]"))
+    state.add_memlet_path(twice, inner, use, dst_conn="a", memlet=dace.Memlet("twice[0]"))
+    path = (use, inner_exit, exit_node, state.add_write("B"))
+    state.add_memlet_path(*path, src_conn="o", memlet=dace.Memlet("B[i, j]"))
+    return sdfg
+
+
+def siblings_with_other_params(body: dace.SDFG) -> None:
+    state = body.add_state("siblings", is_start_block=True)
+    add_map(state, Schedule.GPU_Device, SIZE, "o = 1", {}, "B[i, j]")
+    state.add_mapped_tasklet(
+        "other",
+        {"k": f"0:{SIZE}"},
+        {},
+        "o = 2",
+        {"o": dace.Memlet("A[i, k]")},
+        schedule=Schedule.GPU_Device,
+        external_edges=True,
+    )
+
+
+# Reproducer (never remove): a register beside a map, or another name of a map parameter, launched a second kernel
+@pytest.mark.parametrize("build", (register_beside_a_map, siblings_with_other_params))
+def test_maps_that_can_share_their_kernel_do(build) -> None:
+    sdfg = build() if build is register_beside_a_map else device_kernel(build)
+    NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
+    assert number_of_kernels(sdfg) == 1
+
+
+@pytest.mark.gpu
+def test_a_register_beside_a_map_computes() -> None:
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A, B = cp.arange(ROWS, dtype=cp.int32), cp.zeros((ROWS, SIZE), cp.int32)
+    register_beside_a_map()(A=A, B=B)
+    np.testing.assert_array_equal(B.get(), 2 * np.arange(ROWS)[:, None] * np.ones(SIZE))
+
+
+@pytest.mark.gpu
+def test_sibling_maps_with_other_params_compute() -> None:
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A, B, S = cp.zeros((ROWS, SIZE), cp.int32), cp.zeros((ROWS, SIZE), cp.int32), cp.zeros(ROWS, cp.int32)
+    device_kernel(siblings_with_other_params)(A=A, B=B, S=S)
+    np.testing.assert_array_equal(A.get(), 2)
+    np.testing.assert_array_equal(B.get(), 1)
+
+
 if __name__ == "__main__":
     for build in (store_the_sum, branch_on_the_sum, update_beside_a_map, store_beside_a_map):
         test_code_beside_nested_device_maps_computes(build)
@@ -668,3 +729,7 @@ if __name__ == "__main__":
         test_the_first_pushed_elements_of_a_stream_are_popped_first(build, resets)
     for update in ("pinned", "push", "pop", "own"):
         test_an_update_that_must_run_once_beside_a_value_of_every_thread_is_refused(update)
+    for build in (register_beside_a_map, siblings_with_other_params):
+        test_maps_that_can_share_their_kernel_do(build)
+    test_a_register_beside_a_map_computes()
+    test_sibling_maps_with_other_params_compute()
