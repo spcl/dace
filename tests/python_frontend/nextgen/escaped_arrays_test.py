@@ -305,7 +305,7 @@ def test_changing_size_in_loop():
 
 
 def test_same_size_in_loop():
-    """The loop runs in Python, as the program would use the same memory in each iteration (see wp14_kept_arrays_test)."""
+    """The loop runs in Python, as the program would use the same memory in each iteration (see kept_arrays_test)."""
 
     @dace.program
     def program(A: dace.float64[1000]):

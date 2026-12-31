@@ -447,7 +447,7 @@ def test_dace_annotation_is_a_declaration():
 
 @pytest.mark.parametrize("annotation", ["dace.float64", "float"])
 def test_annotation_and_later_callback_result(annotation):
-    """A type of DaCe declares the result, so that the loop is compiled. A Python hint does not (WP5)."""
+    """A type of DaCe declares the result, so that the loop is compiled. A Python hint does not."""
 
     def program(A):
         x: dace.float64 = 0

@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Tests of programs that need the mechanisms of several work packages of the fix plan at once. Every program must have the
-same results as in CPython, and as many statements that become callbacks as given.
+Tests of programs that need several mechanisms of the frontend at once. Every program must have the same results as in
+CPython, and as many statements that become callbacks as given.
 """
 
 import copy
@@ -25,7 +25,7 @@ def program(callbacks=0):
     return register
 
 
-# WP1 and WP3: aliases in code that is discarded and lowered again
+# Aliases in code that is discarded and lowered again
 
 
 @program(callbacks=1)
@@ -109,7 +109,7 @@ def gather_from_reversed_view(A: dace.float64[6]):
     return B + A[5]
 
 
-# WP1 and WP2: arrays in lists and tuples
+# Arrays in lists and tuples
 
 
 @program(callbacks=4)
@@ -258,7 +258,7 @@ def write_to_result_in_tuple(A: dace.float64[6]):
     return t[0][0] + t[1][0] + d[1]
 
 
-# WP7 together with the alias registry, lists and transactions
+# Facts about values in branches and loops, together with aliases, lists and discarded code
 
 
 def _twice(x):
@@ -395,7 +395,7 @@ def test_program(function, callbacks):
     assert sum("creating callback" in str(each.message) for each in caught) == callbacks
 
 
-# WP9 with the other packages: the Python type of results. Each entry is a function and an argument.
+# The Python type of results. Each entry is a function and an argument.
 
 RESULTS = []
 
@@ -552,7 +552,7 @@ def inlined_list(A, stored=dace.program(_stored)):
     return values, a, pair
 
 
-# WP8 with the other packages: unpacking and temporaries that keep the order of evaluation
+# Unpacking and temporaries that keep the order of evaluation
 
 
 def _add_one(x):
@@ -705,7 +705,7 @@ def test_result(function):
         _assert_same(result, expected)
 
 
-# WP5 with the other packages: arrays that Python functions keep, exceptions, and declared types of callback results
+# Arrays that Python functions keep, exceptions, and declared types of callback results
 
 KEPT = []
 KEEPING = []
@@ -910,7 +910,7 @@ def test_kept_arrays_and_exceptions(function, callbacks):
 
 
 def test_returned_object_shares_kept_array():
-    """Objects that a program returns refer to its arrays without a copy, which stay allocated (WP9)."""
+    """Objects that a program returns refer to its arrays without a copy, which stay allocated."""
 
     def function(A):
         B = A * 2
@@ -981,7 +981,7 @@ def test_callback_result_of_declared_type(program, fits, others):
             program(np.ones(6))
 
 
-# WP6 with the other packages: what runs while a program is parsed, and names of imports
+# What runs while a program is parsed, and names of imports
 
 CALLS = []
 SCALES = [5.0]
@@ -1107,7 +1107,7 @@ def test_calls_run_only_when_the_program_runs(function):
         assert CALLS == expected_calls
 
 
-# WP4: variables of other scopes, attributes, and functions that cannot be compiled
+# Variables of other scopes, attributes, and functions that cannot be compiled
 
 TOTAL = 1
 KEPT = []
@@ -1309,7 +1309,7 @@ def test_outer_variables(function):
     np.testing.assert_equal(actual, expected)
 
 
-# WP11 and WP16: the types of what callbacks receive
+# The types of what callbacks receive
 
 
 class _Recorder:
@@ -1402,7 +1402,7 @@ def test_types_in_callbacks(function):
     np.testing.assert_equal(actual, expected)
 
 
-# WP10 with the objects and kept arrays of the other packages
+# NumPy functions with objects and arrays that Python functions keep
 
 
 def sizes_of_slices(A: dace.float64[6]):
@@ -1495,7 +1495,7 @@ def test_numpy_rules_and_objects(function):
     np.testing.assert_equal(actual, expected)
 
 
-# WP11, WP16 and WP18: sequences in arguments
+# Sequences in arguments
 
 
 def sequence_named_like_keyword(double, A: dace.float64[6]):
@@ -1532,7 +1532,7 @@ def test_sequence_arguments(function, sequence):
     np.testing.assert_equal(actual, expected)
 
 
-# WP10 and WP12: updates whose operator is not a conflict resolution
+# Updates whose operator is not a conflict resolution
 
 
 def updates_of_selected_elements(A: dace.int64[6], indices: dace.int64[3], values: dace.int64[3]):
@@ -1546,7 +1546,7 @@ def updates_of_selected_elements(A: dace.int64[6], indices: dace.int64[3], value
 
 
 def test_updates_with_ordered_operators():
-    """WP12 removed these operators from the table of conflict resolutions, which the updates of WP10 used as well."""
+    """These operators are not conflict resolutions, as their result depends on the order of the updates."""
     arguments = np.array([10, 13, 17, 24, 77, 100]), np.array([1, 4, 4]), np.array([1, 2, 3])
     expected, actual = copy.deepcopy(arguments), copy.deepcopy(arguments)
     updates_of_selected_elements(*expected)
@@ -1570,7 +1570,7 @@ def test_type_of_update_with_ordered_operator(masked):
         (with_mask if masked else with_indices)(np.arange(4), np.array([1, 2]))
 
 
-# WP12 and WP17: updates that count every occurrence, next to other updates of the same elements
+# Updates that count every occurrence, next to other updates of the same elements
 
 
 def _add_in_map(A, indices, values):
@@ -1597,7 +1597,7 @@ def _add_and_reset(A, indices, values):
 
 
 def _ordered_update(A, indices, values):
-    """WP12 only found out that the new value depends on ``A`` if the same map reads it."""
+    """The new value depends on ``A``, although the map that writes it does not read ``A`` itself."""
     for i in dace.map[0:30]:
         A[indices] //= values[i]
 

@@ -168,7 +168,7 @@ def test_async_callback_without_running_loop():
     A = np.random.rand(24)
     B = np.zeros_like(A)
 
-    # As in Python, the call returns a coroutine in the default frontend (see nextgen/wp4_function_fallback_test.py)
+    # As in Python, the call returns a coroutine in the default frontend (see nextgen/function_fallback_test.py)
     with config.set_temporary("frontend", "use_nextgen", value=False):
         with pytest.warns(match="Automatically creating callback"):
             autocallback_async(A, B)

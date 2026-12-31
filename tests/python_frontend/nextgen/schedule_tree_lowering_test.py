@@ -80,7 +80,7 @@ def test_python_frontend_schedule_tree_tuple_of_arrays_unrolls():
 
 
 # ------------------------------------------------------------------ #
-#  Phase 4 — Full Python Language Coverage Tests                      #
+#  Full Python Language Coverage Tests                                #
 # ------------------------------------------------------------------ #
 
 

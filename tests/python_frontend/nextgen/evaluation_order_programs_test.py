@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Compiled programs evaluate expressions in the order of Python, and exactly once (see also
-``wp8_evaluation_order_test.py``, which tests canonicalization alone).
+``evaluation_order_test.py``, which tests canonicalization alone).
 """
 
 import copy

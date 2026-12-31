@@ -1,7 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
-Regression tests for defects that were found while the work packages of the new frontend were integrated. Every program is
-compared with the same function in the Python interpreter: results, arguments, and what its functions recorded.
+Regression tests for programs that combine several mechanisms of the new frontend. Every program is compared with the
+same function in the Python interpreter: results, arguments, and what its functions recorded.
 """
 
 import contextlib

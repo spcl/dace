@@ -357,14 +357,14 @@ def comp(A):
     A += sum([t * 2 for t in T])
 
 
-sys.modules["wp6_folded_values_config"] = types.ModuleType("wp6_folded_values_config")
+sys.modules["folded_values_config"] = types.ModuleType("folded_values_config")
 
 
 def _imp(v):
     def r():
-        sys.modules["wp6_folded_values_config"].N = v
-        sys.modules["wp6_folded_values_config"].F = h1 if v == 2.0 else h2
-        sys.modules["wp6_folded_values_config"].L = [1.0] * int(v)
+        sys.modules["folded_values_config"].N = v
+        sys.modules["folded_values_config"].F = h1 if v == 2.0 else h2
+        sys.modules["folded_values_config"].L = [1.0] * int(v)
 
     return r
 
@@ -374,15 +374,15 @@ _imp(2.0)()
 
 @scenario(_imp(5.0), _imp(2.0))
 def import_value(A):
-    import wp6_folded_values_config
+    import folded_values_config
 
-    A *= wp6_folded_values_config.N
+    A *= folded_values_config.N
 
 
 @scenario(_imp(5.0), _imp(2.0))
 def import_from(A):
-    from wp6_folded_values_config import F
-    from wp6_folded_values_config import N as M
+    from folded_values_config import F
+    from folded_values_config import N as M
 
     A *= M
     A[0] = F(A[1])
@@ -394,7 +394,7 @@ def import_nested(A):
 
 
 def impn(A):
-    from wp6_folded_values_config import L
+    from folded_values_config import L
 
     for x in L:
         A += x
