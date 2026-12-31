@@ -129,8 +129,8 @@ class Placement:
             if isinstance(desc, data.View):
                 continue
             keeps_value = name in sdfg.constants_prop or desc.lifetime.outlives_call
-            if desc.transient and keeps_value and name in uses and uses[name].first is not None:
-                self.place(name, uses[name].first)
+            if desc.transient and keeps_value and name in uses:
+                self.place(name, uses[name].first or Side.HOST)  # paths that differ copy it where they need it
             if not desc.transient or name in self.placed:
                 self.homes[name] = (self.home(name),)
         self.at_entry: dict[Side, OrderedSet[str]] = {side: OrderedSet() for side in Side}

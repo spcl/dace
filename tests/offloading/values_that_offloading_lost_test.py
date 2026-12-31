@@ -172,6 +172,30 @@ def test_a_kernel_that_an_earlier_split_moved_is_still_found():
     assert ("n", "n_host") in copies(sdfg)
 
 
+# Reproducer (never remove): arms that use it on different sides first, so it counted as empty (seeds 1085 and 1136)
+def test_a_persistent_array_that_an_arm_writes_in_part_is_copied_in():
+    sdfg = dace.SDFG("persistent_in_two_arms")
+    sdfg.add_symbol("c", dace.int64)
+    sdfg.add_array("A", [1], dace.float64)
+    sdfg.add_transient("P", [256], dace.float64, lifetime=AllocationLifetime.Persistent)
+    before = sdfg.add_state(is_start_block=True)
+    branch = ConditionalBlock("arms")
+    sdfg.add_node(branch)
+    sdfg.add_edge(before, branch, dace.InterstateEdge())
+    host_arm, kernel_arm = ControlFlowRegion("host", sdfg=sdfg), ControlFlowRegion("kernel", sdfg=sdfg)
+    branch.add_branch(CodeBlock("c > 0"), host_arm)
+    branch.add_branch(None, kernel_arm)
+    host = host_arm.add_state(is_start_block=True)
+    read = host.add_tasklet("read", {"p"}, {"o"}, "o = p")
+    host.add_edge(host.add_read("P"), None, read, "p", dace.Memlet("P[0]"))
+    host.add_edge(read, "o", host.add_write("A"), None, dace.Memlet("A[0]"))
+    kernel_arm.add_state(is_start_block=True).add_mapped_tasklet(
+        "part", {"i": "0:255"}, {}, "o = 1", {"o": dace.Memlet("P[i]")}, external_edges=True
+    )
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert {("P", "P_gpu"), ("P_gpu", "P")} <= copies(sdfg)
+
+
 def structure_read_by_a_map() -> dace.SDFG:
     sdfg = dace.SDFG("structure_in_a_map")
     sdfg.add_array("B", [256], dace.float64)
@@ -217,5 +241,6 @@ if __name__ == "__main__":
     test_a_table_in_memory_of_the_caller_is_no_constant()
     test_external_memory_gets_the_last_write_of_the_host()
     test_a_kernel_that_an_earlier_split_moved_is_still_found()
+    test_a_persistent_array_that_an_arm_writes_in_part_is_copied_in()
     test_a_structure_of_the_host_in_a_kernel_is_refused()
     test_a_structure_that_no_kernel_uses_is_no_reason_to_refuse()
