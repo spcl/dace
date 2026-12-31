@@ -67,6 +67,16 @@ NUM_THREADS_INCLUDE = """#ifdef _OPENMP
 #endif"""
 
 
+def shared_iterator_type(first: dtypes.typeclass, second: dtypes.typeclass) -> dtypes.typeclass:
+    """The type of the one C++ variable of two loops with the same iterator. It is signed if one of them is: a loop that
+    counts down to 0 never ends with an unsigned iterator."""
+    widest = dtypes.result_type_of(first, second)
+    unsigned = [np.issubdtype(t.type, np.unsignedinteger) for t in (first, second, widest)]
+    if unsigned != [True, False, True] and unsigned != [False, True, True]:
+        return widest
+    return dtypes.int64 if widest.bytes >= 4 else dtypes.int32
+
+
 def num_threads_is_used(sdfg: SDFG, used_symbols: AbstractSet | None = None) -> bool:
     """Whether anything in ``sdfg`` or its nested SDFGs reads the reserved thread-count symbol.
 
@@ -1619,7 +1629,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 # All loops with this iterator share one C++ variable
                 iterator = cfr.loop_variable
                 own = cfr.new_symbols(global_symbols).get(iterator, global_symbols.get(iterator))
-                widest = dtypes.result_type_of(own, interstate_symbols.get(iterator, own))
+                widest = shared_iterator_type(own, interstate_symbols.get(iterator, own))
                 interstate_symbols[iterator] = global_symbols[iterator] = widest
                 # Further loop-carried symbols defined by the init statement (e.g. address cursors)
                 for name, rhs in loop_analysis.get_assignments(cfr.init_statement).items():
