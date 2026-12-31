@@ -113,6 +113,13 @@ class OffloadToAccelerator(ppl.Pass):
             self._host_code.cache_scopes(sdfg)
         self.assign_schedules(sdfg)
         refuse_structures_in_kernels(sdfg)
+        # A temporary that each iteration fills before it reads it gets a name of its own per kernel: under a shared
+        # name it would be one buffer in device memory, which all threads write.
+        # Before the next step: a loop in a nested SDFG takes the names it shares as arguments, which looks like a read.
+        for state, entry in self._host_code.kernel_maps(sdfg):
+            if entry.map.range.num_elements() != 1:
+                privatize_interior_transients(state.sdfg, state, entry)
+        self._host_code.cache_scopes(sdfg)
         if lift_serial_loops_beside_kernels(self._host_code, sdfg):
             self._host_code.cache_scopes(sdfg)
         if isolate_callbacks(self._host_code, sdfg):
@@ -126,13 +133,6 @@ class OffloadToAccelerator(ppl.Pass):
         if split_off_host_scalar_tasklets(self._host_code, sdfg):
             self.fuse_adjacent_maps(sdfg)
             self._host_code.cache_scopes(sdfg)
-
-        # A temporary that each iteration fills before it reads it gets a name of its own per kernel: under a shared
-        # name it would be one buffer in device memory, which all threads write.
-        for state, entry in self._host_code.kernel_maps(sdfg):
-            if entry.map.range.num_elements() != 1:
-                privatize_interior_transients(state.sdfg, state, entry)
-        self._host_code.cache_scopes(sdfg)
 
         # Read before copy placement: staging renames the accesses this inspects.
         self._no_copy_in_needed = overwritten_before_any_read(sdfg)

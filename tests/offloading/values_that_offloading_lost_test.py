@@ -72,6 +72,42 @@ def test_a_private_scalar_that_host_code_names_too_stays_private():
     assert sdfg.arrays[private.data].storage != GPU
 
 
+# Reproducer (never remove): the loop became a nested SDFG that takes ``q``, so ``q`` was no private name (seed 1329)
+def test_a_private_scalar_that_a_serial_loop_names_too_stays_private():
+    sdfg = dace.SDFG("private_and_in_a_serial_loop")
+    for name in "ABC":
+        sdfg.add_array(name, [256], dace.float64)
+    sdfg.add_scalar("q", dace.float64, transient=True)
+    outer, serial = (
+        LoopRegion("outer", "t < 9", "t", "t = 0", "t = t + 1"),
+        LoopRegion("serial", "k < 3", "k", "k = 0", "k = k + 1"),
+    )
+    sdfg.add_node(outer, is_start_block=True)
+    beside = outer.add_state(is_start_block=True)
+    beside.add_mapped_tasklet("one", {"i": "0:256"}, {}, "o = 1", {"o": dace.Memlet("C[i]")}, external_edges=True)
+    outer.add_node(serial)
+    outer.add_edge(beside, serial, dace.InterstateEdge())
+    kernel = sdfg.add_state_after(outer)
+    entry, exit_node = kernel.add_map("kernel", {"i": "0:256"})
+    for state, target, scope in (
+        (serial.add_state(is_start_block=True), "C[k]", ()),
+        (kernel, "B[i]", (entry, exit_node)),
+    ):
+        load, store = (
+            state.add_tasklet("load", {"x"}, {"o"}, "o = x"),
+            state.add_tasklet("store", {"x"}, {"o"}, "o = x"),
+        )
+        q, element = state.add_access("q"), "A[i]" if scope else "A[k]"
+        state.add_memlet_path(state.add_read("A"), *scope[:1], load, dst_conn="x", memlet=dace.Memlet(element))
+        state.add_edge(load, "o", q, None, dace.Memlet("q[0]"))
+        state.add_edge(q, None, store, "x", dace.Memlet("q[0]"))
+        state.add_memlet_path(store, *scope[1:], state.add_write(target[0]), src_conn="o", memlet=dace.Memlet(target))
+    sdfg.apply_gpu_transformations(simplify=False)
+    (state,) = [state for state in sdfg.states() if entry in state.nodes()]
+    (private,) = [node for node in state.scope_children()[entry] if isinstance(node, nodes.AccessNode)]
+    assert sdfg.arrays[private.data].storage != GPU
+
+
 # Reproducer (never remove): the kernel added to a device copy that nothing filled (in 1.2.1 too)
 def test_a_kernel_that_adds_to_a_scalar_argument_starts_from_its_value():
     sdfg = dace.SDFG("scalar_argument")
@@ -237,6 +273,7 @@ def test_a_structure_that_no_kernel_uses_is_no_reason_to_refuse():
 if __name__ == "__main__":
     test_a_stream_popped_into_an_array_keeps_what_the_kernel_wrote()
     test_a_private_scalar_that_host_code_names_too_stays_private()
+    test_a_private_scalar_that_a_serial_loop_names_too_stays_private()
     test_a_kernel_that_adds_to_a_scalar_argument_starts_from_its_value()
     test_a_table_in_memory_of_the_caller_is_no_constant()
     test_external_memory_gets_the_last_write_of_the_host()
