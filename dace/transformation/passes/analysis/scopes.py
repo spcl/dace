@@ -125,7 +125,8 @@ class AllocationScopes(ppl.Pass):
                 meta |= cfg.used_symbols(all_symbols=True, with_contents=False)
 
             root_data_states[sdfg.cfg_id] = by_root
-            meta_symbols[sdfg.cfg_id] = meta
+            # A member of a structure that control flow reads is a use of the structure
+            meta_symbols[sdfg.cfg_id] = {str(sym).split(".")[0] for sym in meta}
 
         return {
             "root_data_states": root_data_states,
@@ -176,7 +177,13 @@ class AccessInstances(ppl.Pass):
         shared_transients: dict[int, list[str]] = {}
 
         for sdfg in top_sdfg.all_sdfgs_recursive():
-            shared_transients[sdfg.cfg_id] = sdfg.shared_transients(check_toplevel=False, include_nested_data=True)
+            # A structure is allocated together with its members, so using a member is a use of the structure
+            shared_transients[sdfg.cfg_id] = list(
+                dict.fromkeys(
+                    name.split(".")[0]
+                    for name in sdfg.shared_transients(check_toplevel=False, include_nested_data=True)
+                )
+            )
             instances: dict[str, list] = collections.defaultdict(list)
             code_uses: dict[str, list] = collections.defaultdict(list)
             array_names = sdfg.arrays.keys()
@@ -188,9 +195,11 @@ class AccessInstances(ppl.Pass):
 
             for state in cfg_analysis.blockorder_topological_sort(sdfg, ignore_nonstate_blocks=True):
                 for node in state.data_nodes():
-                    if node.data not in array_names:
-                        continue
-                    instances[node.data].append((state, node))
+                    if node.data in sdfg.arrays and node.data != node.root_data:
+                        if node.root_data in standin_names:
+                            instances[node.root_data].append((state, nodes.AccessNode(node.root_data)))
+                    elif node.data in array_names:
+                        instances[node.data].append((state, node))
 
                 # A code node naming a container as a free symbol (no memlet) is also a use; a
                 #  synthetic AccessNode records it since the consumer only needs the state.

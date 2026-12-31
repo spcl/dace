@@ -13,7 +13,7 @@ from dace import data as dt
 from dace.codegen import common
 from dace.codegen.codeobject import CodeObject
 from dace.codegen.common import update_persistent_desc
-from dace.codegen.dispatcher import DefinedType, TargetDispatcher
+from dace.codegen.dispatcher import DefinedType, TargetDispatcher, VariableType
 from dace.codegen.exceptions import CodegenError
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
@@ -379,7 +379,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
 
         Persistent/external data that lives in ``__state`` cannot be referenced directly from
         device code -- it is passed as a kernel argument, and the dispatcher needs to resolve
-        accesses through the device pointer.  Constants pick up a ``const`` ctype qualifier.
+        accesses through the device pointer.  Constants become read-only.
         """
         kernel_spec = self.current_kernel_spec
         kernel_constants: set[str] = kernel_spec.kernel_constants
@@ -395,15 +395,21 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             host_ptrname = cpp.ptr(name, data_desc, sdfg, self._frame)
 
             is_global: bool = data_desc.lifetime in GLOBAL_LIFETIMES
-            defined_type, ctype = dispatcher.defined_vars.get(host_ptrname, is_global=is_global)
+            defined_type, dtype = dispatcher.defined_vars.get(host_ptrname, is_global=is_global)
+            read_only = dispatcher.defined_vars.is_read_only(host_ptrname, is_global=is_global)
+            restrict = dispatcher.defined_vars.is_restrict(host_ptrname, is_global=is_global)
 
             self._in_device_code = True
             device_ptrname = cpp.ptr(name, data_desc, sdfg, self._frame)
 
-            if name in kernel_constants and "const " not in ctype:
-                ctype = f"const {ctype}"
-
-            dispatcher.defined_vars.add(device_ptrname, defined_type, ctype, allow_shadowing=True)
+            dispatcher.defined_vars.add(
+                device_ptrname,
+                defined_type,
+                dtype,
+                allow_shadowing=True,
+                read_only=read_only or name in kernel_constants,
+                restrict=restrict,
+            )
 
         self._in_device_code = restore_in_device_code
 
@@ -1022,9 +1028,9 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             return
 
         dataname = node.data
-        array_ctype = f"{nodedesc.dtype.ctype} *"
-        declaration_stream.write(f"{array_ctype} {dataname};\n", cfg, state_id, node)
-        self._dispatcher.declared_arrays.add(dataname, DefinedType.Pointer, array_ctype)
+        array_dtype = dtypes.pointer(nodedesc.dtype)
+        declaration_stream.write(f"{VariableType(array_dtype).declare(dataname)};\n", cfg, state_id, node)
+        self._dispatcher.declared_arrays.add(dataname, DefinedType.Pointer, array_dtype)
 
     def allocate_array(
         self,
@@ -1107,13 +1113,13 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         codegen) -- its ``can_access_parent=False`` blocks the outer frame.
         """
         dataname = ptr(node.data, nodedesc, sdfg, self._frame)
-        array_ctype = f"{nodedesc.dtype.ctype} *"
+        array_dtype = dtypes.pointer(nodedesc.dtype)
         if not self._dispatcher.declared_arrays.has(dataname):
-            declaration_stream.write(f"{array_ctype} {dataname};\n", cfg, state_id, node)
+            declaration_stream.write(f"{VariableType(array_dtype).declare(dataname)};\n", cfg, state_id, node)
         if not self._dispatcher.defined_vars.has(dataname):
             topmost_parent, _, _ = self._dispatcher.defined_vars._scopes[-1]
             ancestor = 1 if isinstance(topmost_parent, SDFGState) else 0
-            self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, array_ctype, ancestor=ancestor)
+            self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, array_dtype, ancestor=ancestor)
         return dataname
 
     def prepare_GPU_Global_array(
@@ -1289,8 +1295,6 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
         if nodedesc.start_offset != 0:
             raise NotImplementedError("Start offset unsupported for shared memory")
 
-        array_ctype = f"{nodedesc.dtype.ctype} *"
-
         declaration_stream.write(
             f"__shared__ __align__({gpu_shared_memory.STATIC_SHARED_MEMORY_ALIGNMENT}) {nodedesc.dtype.ctype} "
             f"{dataname}[{sym2cpp(arrsize)}];\n",
@@ -1299,7 +1303,7 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             node,
         )
 
-        self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, array_ctype)
+        self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, dtypes.pointer(nodedesc.dtype))
 
         if node.setzero:
             allocation_stream.write(

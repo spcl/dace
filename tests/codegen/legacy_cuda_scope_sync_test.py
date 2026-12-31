@@ -78,7 +78,7 @@ def test_legacy_cuda_in_scope_sink_does_not_mark_written_array_const():
     code = next(obj.clean_code for obj in objects if obj.title == "CUDA")
     kernel_line = next(line for line in code.splitlines() if "__global__ void" in line)
     # A thread-block map makes the threads synchronize, so written data is not ``__restrict__`` either
-    assert "(double * a," in kernel_line
+    assert "(double* a," in kernel_line
 
 
 if __name__ == "__main__":

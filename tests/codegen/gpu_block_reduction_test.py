@@ -347,9 +347,9 @@ def test_global_memory_written_by_one_thread():
     code = next(c for c in sdfg.generate_code() if c.language == "cu").clean_code
     # The threads communicate through "counts", which the compiler must then not assume is modified by nobody else
     kernel = code[code.index("__global__") :]
-    kernel = kernel[: kernel.index("{")]
-    assert "int * counts" in kernel and "__restrict__ counts" not in kernel
-    assert "const int * __restrict__ A" in kernel  # Only read: keeps its qualifiers
+    kernel = kernel[: kernel.index("{")].replace(" *", "*")
+    assert "int* counts" in kernel and "__restrict__ counts" not in kernel
+    assert "const int* __restrict__ A" in kernel  # Only read: keeps its qualifiers
 
     import cupy as cp  # Only GPU tests use CuPy
 

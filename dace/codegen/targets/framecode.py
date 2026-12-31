@@ -942,12 +942,12 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             if not member.startswith("__state->"):
                 continue
             try:
-                defined_type, ctype = self._dispatcher.defined_vars.get(member, is_global=True)
+                defined_type, dtype = self._dispatcher.defined_vars.get(member, is_global=True)
             except KeyError:  # Not allocated by the CPU code generator
                 continue
             local = "__p" + member[len("__state->") :]
-            callsite_stream.write(f"{ctype} const {local} = {member};", sdfg)
-            self._dispatcher.defined_vars.add_global(local, defined_type, ctype)
+            callsite_stream.write(f"{dtype.as_arg(f'const {local}')} = {member};", sdfg)
+            self._dispatcher.defined_vars.add_global(local, defined_type, dtype)
             pointers[(sdfg, name)] = local
         return pointers
 
@@ -1019,19 +1019,17 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         state_order: dict[SDFG, dict[SDFGState, int]] = {}
         assigned: dict[AbstractControlFlowRegion, set[str]] = {}
 
-        for sdfg, name, desc in top_sdfg.arrays_recursive(include_nested_data=True):
+        for sdfg, name, desc in top_sdfg.arrays_recursive():
             if isinstance(desc, data.DistributedDescriptor):
                 self._dispatcher.defined_vars.add_global(
-                    f"__state->{name}", disp.DefinedType.Scalar, desc.state_field_dtype.ctype
+                    f"__state->{name}", disp.DefinedType.Scalar, desc.state_field_dtype
                 )
                 self.where_allocated[(sdfg, name)] = top_sdfg
                 continue
-            # NOTE: Assuming here that all Structure members share transient/storage/lifetime properties.
-            # TODO: Study what is needed in the DaCe stack to ensure this assumption is correct.
-            top_desc = sdfg.arrays[name.split(".")[0]]
-            top_transient = top_desc.transient
-            top_storage = top_desc.storage
-            top_lifetime = top_desc.lifetime
+            # NOTE: The members of structures are allocated with the structure, regardless of their own properties.
+            top_transient = desc.transient
+            top_storage = desc.storage
+            top_lifetime = desc.lifetime
             if top_lifetime.is_region and top_lifetime.levels_up != -1 and not isinstance(desc, data.Array):
                 # Only arrays can be declared and allocated at different locations
                 warn_adjusted_lifetime(name, desc, "only arrays can be allocated within the regions of an SDFG")
@@ -1607,10 +1605,10 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
         for cname, (ctype, _) in sdfg.constants_prop.items():
             if isinstance(ctype, data.Array):
                 self.dispatcher.defined_vars.add(
-                    cname, disp.DefinedType.Pointer, "const " + dtypes.pointer(ctype.dtype).ctype
+                    cname, disp.DefinedType.Pointer, dtypes.pointer(ctype.dtype), read_only=True
                 )
             else:
-                self.dispatcher.defined_vars.add(cname, disp.DefinedType.Scalar, ctype.dtype.ctype)
+                self.dispatcher.defined_vars.add(cname, disp.DefinedType.Scalar, ctype.dtype, read_only=True)
 
         # Allocate inter-state variables
         global_symbols = dict(sdfg.symbols)

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for heap-transient allocation alignment in the generated CPU code.
 
 An alignment attribute on the element type of a ``new`` expression never
@@ -10,6 +11,7 @@ bounds, so heap arrays are allocated with C++17 aligned ``operator new`` (when
 import re
 
 import numpy as np
+import pytest
 
 import dace
 from dace.config import set_temporary
@@ -53,6 +55,58 @@ def test_aligned_allocation_property():
         else:
             assert re.search(new_code.format(alignment=alignment), code)
             assert re.search(del_code.format(alignment=alignment), code)
+
+
+def _address_sdfg(name: str, storage: dace.StorageType, alignment: int, start_offset: int = 0) -> dace.SDFG:
+    """An SDFG that returns the address of the first element of a transient modulo 4096."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("address", [1], dace.uint64)
+    desc = dace.data.Array(
+        dace.float64,
+        [33],
+        transient=True,
+        storage=storage,
+        alignment=alignment,
+        start_offset=start_offset,
+        total_size=33 + start_offset,
+    )
+    sdfg.add_datadesc("tmp", desc)
+    state = sdfg.add_state()
+    write = state.add_tasklet("write", {}, {"o"}, "o = 1")
+    tmp = state.add_access("tmp")
+    state.add_edge(write, "o", tmp, None, dace.Memlet("tmp[0]"))
+    read = state.add_tasklet(
+        "read",
+        {"p": dace.pointer(dace.float64)},
+        {"o"},
+        "o = reinterpret_cast<uintptr_t>(p) % 4096;",
+        dace.Language.CPP,
+    )
+    state.add_edge(tmp, None, read, "p", dace.Memlet("tmp[0:33]"))
+    state.add_edge(read, "o", state.add_write("address"), None, dace.Memlet("address[0]"))
+    return sdfg
+
+
+@pytest.mark.parametrize("alignment", [0, 8, 32, 128, 1024])
+@pytest.mark.parametrize("storage", ["CPU_Heap", "Register", "CPU_ThreadLocal"])
+def test_address_is_aligned(storage, alignment):
+    sdfg = _address_sdfg(f"address_{storage}_{alignment}", dace.StorageType[storage], alignment)
+    address = np.ones(1, np.uint64)
+    sdfg(address=address)
+    assert address[0] % (alignment or 64) == 0
+
+
+@pytest.mark.parametrize("storage", ["CPU_Heap", "CPU_ThreadLocal"])
+def test_allocated_address_is_aligned_before_the_start_offset(storage):
+    sdfg = _address_sdfg(f"offset_address_{storage}", dace.StorageType[storage], 128, start_offset=3)
+    address = np.zeros(1, np.uint64)
+    sdfg(address=address)
+    assert address[0] % 128 == 3 * 8
+
+
+def test_stack_array_without_alignment():
+    code = _address_sdfg("unaligned_stack_array", dace.StorageType.Register, -1).generate_code()[0].clean_code
+    assert re.search(r"double tmp\[33\]\s*;", code)
 
 
 def test_heap_allocation_aligned_new_cpp17():

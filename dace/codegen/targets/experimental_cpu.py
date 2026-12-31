@@ -12,7 +12,7 @@ import itertools
 import re
 import warnings
 from collections.abc import Callable, Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple, Optional
 
 import numpy
@@ -28,7 +28,7 @@ from dace.codegen.common import (
     sym2cpp,
     update_persistent_desc,
 )
-from dace.codegen.dispatcher import DefinedType, TargetDispatcher
+from dace.codegen.dispatcher import DefinedType, TargetDispatcher, VariableType
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator
 from dace.codegen.targets import cpp, cpu
@@ -98,13 +98,9 @@ def same_constant(first: tuple[dt.Data, object], second: tuple[dt.Data, object])
     return bool(numpy.array_equal(numpy.asarray(one_value), numpy.asarray(other_value)))
 
 
-def restrict_qualifier(desc: dt.Data, ctype: str) -> str:
-    """``__restrict__ `` for a non-aliased pointer; opaque handles and already-qualified types get none."""
-    if "__restrict__" in ctype or isinstance(desc.dtype, dtypes.opaque):
-        return ""
-    if isinstance(desc, dt.Array) and desc.may_alias:
-        return ""
-    return "__restrict__ "
+def may_be_restrict(desc: dt.Data) -> bool:
+    """Whether a pointer to ``desc`` may be ``__restrict__``: not an opaque handle and not aliased."""
+    return not isinstance(desc.dtype, dtypes.opaque) and not (isinstance(desc, dt.Array) and desc.may_alias)
 
 
 def aligned_new_value(desc: dt.Data) -> int:
@@ -751,7 +747,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         local_ctype = experimental_loop_local_counter_ctype(name, dtype, run)
         if local_ctype is not None:
             self._frame.loop_local_counters[(sdfg.cfg_id, name)] = local_ctype
-            self._frame.dispatcher.defined_vars.add(name, DefinedType.Scalar, local_ctype)
+            self._frame.dispatcher.defined_vars.add(name, DefinedType.Scalar, dtype)
             return
         super().emit_interstate_variable_declaration(name, dtype, callsite_stream, sdfg)
 
@@ -1257,7 +1253,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         function_stream,
         declaration_stream,
         allocation_stream,
-        allocate_nested_data: bool = True,
     ):
         if self.defer_scalar_declaration(sdfg, dfg, node, nodedesc):
             return
@@ -1271,7 +1266,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             function_stream,
             declaration_stream,
             allocation_stream,
-            allocate_nested_data,
         )
         # heap_alloc_stmt may have registered an ``<array>_size`` helper.
         self._flush_generated_functions(function_stream, cfg, state_id, node)
@@ -1443,7 +1437,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             return False
         scope_tasklets, setzero = placement
         ptrname = self.ptr(node.data, desc, sdfg)
-        self._dispatcher.defined_vars.add(ptrname, DefinedType.Scalar, desc.dtype.ctype)
+        self._dispatcher.defined_vars.add(ptrname, DefinedType.Scalar, desc.dtype)
         state: SDFGState = dfg
         # Only a writer can carry a fused ``T x = expr;``; a ``setzero`` scalar's ``T x = 0;`` never fuses.
         writers = {id(edge.src) for an in state.data_nodes() if an.data == node.data for edge in state.in_edges(an)}
@@ -1697,7 +1691,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             return self.loop_variable_bytes[name] >= 8
         for registry in (self._dispatcher.defined_vars, self.calling_codegen._dispatcher.defined_vars):
             if registry.has(name):
-                return registry.get(name)[1].strip() in WIDE_INTEGER_CTYPES
+                return registry.get(name)[1].ctype in WIDE_INTEGER_CTYPES
         return name in sdfg.symbols and sdfg.symbols[name].bytes >= 8
 
     def _is_value_scalar(self, ptrname: str, desc) -> bool:
@@ -1791,7 +1785,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         function_stream: CodeIOStream,
         declaration_stream: CodeIOStream,
         allocation_stream: CodeIOStream,
-        allocate_nested_data: bool = True,
     ) -> None:
         """Allocates ``node``'s data: the CPU generator's allocation, extended with the CPF and C-dialect forms."""
         alloc_name = self.ptr(node.data, nodedesc, sdfg)
@@ -1812,27 +1805,9 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if self._dispatcher.defined_vars.has(name):
             return
 
-        if len(tokens) > 1:
-            for i in range(len(tokens) - 1):
-                tmp_name = ".".join(tokens[: i + 1])
-                tmp_alloc_name = self.ptr(tmp_name, sdfg.arrays[tmp_name], sdfg)
-                if not self._dispatcher.defined_vars.has(tmp_alloc_name):
-                    self.allocate_array(
-                        sdfg,
-                        cfg,
-                        dfg,
-                        state_id,
-                        nodes.AccessNode(tmp_name),
-                        sdfg.arrays[tmp_name],
-                        function_stream,
-                        declaration_stream,
-                        allocation_stream,
-                        allocate_nested_data=False,
-                    )
-            declared = True
-        else:
-            # Check if array is already declared
-            declared = self._dispatcher.declared_arrays.has(name)
+        # Members are declared in the structure, and are allocated with it
+        is_member = len(tokens) > 1
+        declared = is_member or self._dispatcher.declared_arrays.has(name)
 
         define_var = self._dispatcher.defined_vars.add
         if top_lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
@@ -1845,29 +1820,34 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         on_stack = register_array_on_stack(sdfg, nodedesc, arrsize, top_lifetime, declared)
 
         if isinstance(nodedesc, dt.Structure) and not isinstance(nodedesc, dt.StructureView):
-            declaration_stream.write(f"{nodedesc.ctype} {name} = new {nodedesc.dtype.base_type};\n")
-            define_var(name, DefinedType.Pointer, nodedesc.ctype)
-            if allocate_nested_data:
-                for k, v in nodedesc.members.items():
-                    if isinstance(v, dt.Data):
-                        ctypedef = dtypes.pointer(v.dtype).ctype if isinstance(v, dt.Array) else v.dtype.ctype
-                        defined_type = DefinedType.Scalar if isinstance(v, dt.Scalar) else DefinedType.Pointer
-                        self._dispatcher.declared_arrays.add(f"{name}->{k}", defined_type, ctypedef)
-                        if isinstance(v, dt.Scalar):
-                            # NOTE: Scalar members are already defined in the struct definition.
-                            self._dispatcher.defined_vars.add(f"{name}->{k}", defined_type, ctypedef)
-                        else:
-                            self.allocate_array(
-                                sdfg,
-                                cfg,
-                                dfg,
-                                state_id,
-                                nodes.AccessNode(f"{name}.{k}"),
-                                v,
-                                function_stream,
-                                declaration_stream,
-                                allocation_stream,
-                            )
+            allocation = f"{name} = new {nodedesc.dtype.base_type.ctype};\n"
+            if is_member or top_lifetime.outlives_call:
+                allocation_stream.write(allocation, cfg, state_id, node)
+            else:
+                declaration_stream.write(f"{nodedesc.dtype.ctype} {allocation}", cfg, state_id, node)
+            define_var(name, DefinedType.Pointer, nodedesc.dtype)
+            for k, v in nodedesc.members.items():
+                if not isinstance(v, dt.Data):
+                    continue
+                member = cpp.member_access(name, nodedesc, k)
+                member_dtype = dtypes.pointer(v.dtype) if isinstance(v, dt.Array) else v.dtype
+                defined_type = DefinedType.Scalar if isinstance(v, dt.Scalar) else DefinedType.Pointer
+                self._dispatcher.declared_arrays.add(member, defined_type, member_dtype)
+                if isinstance(v, dt.Scalar):
+                    # NOTE: Scalar members are already defined in the struct definition.
+                    self._dispatcher.defined_vars.add(member, defined_type, member_dtype)
+                else:
+                    self.allocate_array(
+                        sdfg,
+                        cfg,
+                        dfg,
+                        state_id,
+                        nodes.AccessNode(f"{node.data}.{k}"),
+                        v,
+                        function_stream,
+                        declaration_stream,
+                        allocation_stream,
+                    )
             return
         if isinstance(nodedesc, dt.View):
             return self.allocate_view(
@@ -1879,10 +1859,10 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             )
         if isinstance(nodedesc, dt.Scalar):
             if node.setzero:
-                declaration_stream.write(f"{nodedesc.dtype.ctype} {name} = 0;\n", cfg, state_id, node)
+                declaration_stream.write(f"{VariableType(nodedesc.dtype).declare(name)} = 0;\n", cfg, state_id, node)
             else:
-                declaration_stream.write(f"{nodedesc.dtype.ctype} {name};\n", cfg, state_id, node)
-            define_var(name, DefinedType.Scalar, nodedesc.dtype.ctype)
+                declaration_stream.write(f"{VariableType(nodedesc.dtype).declare(name)};\n", cfg, state_id, node)
+            define_var(name, DefinedType.Scalar, nodedesc.dtype)
         elif isinstance(nodedesc, dt.Stream):
             ###################################################################
             # Stream directly connected to an array
@@ -1923,7 +1903,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     state_id,
                     node,
                 )
-                define_var(name, DefinedType.Stream, ctype)
+                define_var(name, DefinedType.Stream, dtypes.opaque(ctype))
                 return
 
             ###################################################################
@@ -1937,7 +1917,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 definition = f"{ctypedef} {name};"
 
             declaration_stream.write(definition, cfg, state_id, node)
-            define_var(name, DefinedType.Stream, ctypedef)
+            define_var(name, DefinedType.Stream, dtypes.opaque(ctypedef))
 
         elif nodedesc.storage == dtypes.StorageType.CPU_Heap or (
             nodedesc.storage == dtypes.StorageType.Register and not on_stack
@@ -1957,14 +1937,14 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                         "heap instead of the stack"
                     )
 
-            ctypedef = dtypes.pointer(nodedesc.dtype).ctype
+            ctypedef = dtypes.pointer(nodedesc.dtype)
 
             declarator = self.fused_heap_declarator(
                 sdfg, name, nodedesc, arrsize, declared, declaration_stream, allocation_stream
             )
             if not declared and declarator is None:
                 declaration_stream.write(f"{nodedesc.dtype.ctype} *{name};\n", cfg, state_id, node)
-            cast = f"({ctypedef})" if cpf_lowering.standalone_c() else f"static_cast<{ctypedef}>"
+            cast = f"({ctypedef.ctype})" if cpf_lowering.standalone_c() else f"static_cast<{ctypedef.ctype}>"
             allocation_stream.write(
                 f"{alloc_name} = {cast}(__builtin_alloca_with_align("
                 f"sizeof({nodedesc.dtype.ctype}) * ({cpp.sym2cpp(arrsize)}), 512));"
@@ -1994,12 +1974,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             return
         elif nodedesc.storage == dtypes.StorageType.Register and nodedesc.dtype == dtypes.gpuStream_t:
             # The stream array aliases the context's streams; a pointer, so nested SDFGs take ``gpuStream_t*``
-            ctypedef = dtypes.pointer(dtypes.gpuStream_t).ctype
-            allocation_stream.write(f"{ctypedef} {name} = __state->gpu_context->streams;")
+            ctypedef = dtypes.pointer(dtypes.gpuStream_t)
+            allocation_stream.write(f"{ctypedef.ctype} {name} = __state->gpu_context->streams;")
             define_var(name, DefinedType.Pointer, ctypedef)
             return
         elif nodedesc.storage == dtypes.StorageType.Register:
-            ctypedef = dtypes.pointer(nodedesc.dtype).ctype
+            ctypedef = dtypes.pointer(nodedesc.dtype)
             if nodedesc.start_offset != 0:
                 raise NotImplementedError("Start offset unsupported for registers")
             # A VLA is neither alignable nor brace-initializable, so it zeroes by assignment. Its bound
@@ -2008,12 +1988,15 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             bound = cpp.sym2cpp(symbolic.sympy.Max(1, arrsize) if variable_length_array else arrsize)
             if variable_length_array and cpf_lowering.standalone():
                 bound = f"(size_t)({bound})"
-            alignment = "" if variable_length_array else "  DACE_ALIGN(64)"
+            align_value = cpu._alignment_in_bytes(nodedesc)
+            alignment = ""
+            if align_value is not None and not variable_length_array:
+                alignment = f"  DACE_ALIGN({align_value})"
             # ``alignas`` says the same thing without a DaCe macro, and is a keyword in both C++11
             # and C23, so a standalone unit that includes no DaCe header can still be aligned.
             prefix = ""
             if alignment and cpf_lowering.standalone():
-                alignment, prefix = "", "alignas(64) "
+                alignment, prefix = "", f"alignas({align_value}) "
             if node.setzero and not variable_length_array:
                 declaration_stream.write(
                     "%s%s %s[%s]%s = {0};\n" % (prefix, nodedesc.dtype.ctype, name, bound, alignment),
@@ -2052,7 +2035,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     state_id,
                     node,
                 )
-                self._dispatcher.declared_arrays.add_global(name, DefinedType.Pointer, f"{nodedesc.dtype.ctype} *")
+                self._dispatcher.declared_arrays.add_global(name, DefinedType.Pointer, dtypes.pointer(nodedesc.dtype))
 
             # Allocate in each OpenMP thread, through the same statement builder as CPU_Heap so a
             # generator that spells allocation differently (CPF's C dialect: aligned_alloc) is not
@@ -2081,7 +2064,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
 
             # Close OpenMP parallel section
             allocation_stream.write("}")
-            self._dispatcher.defined_vars.add_global(name, DefinedType.Pointer, f"{nodedesc.dtype.ctype} *")
+            self._dispatcher.defined_vars.add_global(name, DefinedType.Pointer, dtypes.pointer(nodedesc.dtype))
         else:
             raise NotImplementedError("Unimplemented storage type " + str(nodedesc.storage))
 
@@ -2112,6 +2095,22 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             self._dispatcher.declared_arrays.remove(alloc_name, is_global=is_global)
 
         if isinstance(nodedesc, (dt.Scalar, dt.View, dt.Stream, dt.Reference)):
+            return
+        elif isinstance(nodedesc, dt.Structure):
+            for k, v in nodedesc.members.items():
+                if isinstance(v, dt.Data):
+                    self.deallocate_array(
+                        sdfg,
+                        cfg,
+                        dfg,
+                        state_id,
+                        nodes.AccessNode(f"{node.data}.{k}"),
+                        v,
+                        function_stream,
+                        callsite_stream,
+                    )
+            # Structures are allocated with ``new``, regardless of their storage
+            callsite_stream.write(f"delete {alloc_name};\n{alloc_name} = nullptr;\n", cfg, state_id, node)
             return
         elif nodedesc.dtype == dtypes.gpuStream_t:
             # An alias of the context's streams
@@ -2829,30 +2828,28 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if warp_updates:
             result.write(self._write_warp_updates(warp_updates), cfg, state_id, node)
 
-    def defined_type(self, sdfg: SDFG, ptr: str, desc: dt.Data, is_global: bool) -> tuple[DefinedType, str]:
-        """The defined type and C type of the container ``ptr`` names. An array sized by a symbol that is not free
-        is declared at SDFG scope but allocated where its size is known -- in a state that dominates its
-        accesses, whose scope ends before the accesses' states are generated -- so its declaration holds the
-        type. A View is looked up the same way: its view edge is not at hand here."""
+    def declared_separately(self, sdfg: SDFG, ptr: str, desc: dt.Data) -> bool:
+        """An array sized by a symbol that is not free is declared at SDFG scope but allocated where its size is known
+        -- in a state that dominates its accesses, whose scope ends before the accesses' states are generated -- so
+        its declaration holds the type. A View is looked up the same way: its view edge is not at hand here."""
         dependent_shape = (
             isinstance(desc, dt.Array)
             and not isinstance(desc, dt.View)
             and any(str(s) not in self._frame.symbols_and_constants(sdfg) for s in self._frame.free_symbols(desc))
         )
-        if not ((dependent_shape or isinstance(desc, dt.View)) and self._dispatcher.declared_arrays.has(ptr)):
-            return self._dispatcher.defined_vars.get(ptr, is_global=is_global)
-        var_type, ctypedef = self._dispatcher.declared_arrays.get(ptr)
-        # declared_arrays holds the host declaration, which carries no ``const``. A kernel argument that the launch
-        # declares ``const`` is registered with that qualifier in defined_vars; spelling it the host way would alias a
-        # ``const int*`` parameter as ``int*``, which does not compile (xsbench's index_grid on the canon GPU column).
-        if not ctypedef.startswith("const "):
-            try:
-                defined_ctype = self._dispatcher.defined_vars.get(ptr, is_global=True)[1]
-            except KeyError:
-                defined_ctype = ctypedef
-            if defined_ctype.startswith("const "):
-                ctypedef = defined_ctype
-        return var_type, ctypedef
+        return (dependent_shape or isinstance(desc, dt.View)) and self._dispatcher.declared_arrays.has(ptr)
+
+    def is_read_only(self, sdfg: SDFG, ptr: str, desc: dt.Data, is_global: bool) -> bool:
+        read_only = super().is_read_only(sdfg, ptr, desc, is_global)
+        if read_only or not self.declared_separately(sdfg, ptr, desc):
+            return read_only
+        # declared_arrays holds the host declaration, which is writable. A kernel argument that the launch declares
+        # ``const`` is registered so in defined_vars; the host way would alias a ``const int*`` parameter as ``int*``,
+        # which does not compile (xsbench's index_grid on the canon GPU column).
+        try:
+            return self._dispatcher.defined_vars.is_read_only(ptr, is_global=True)
+        except KeyError:
+            return False
 
     def memlet_definition(
         self,
@@ -2880,11 +2877,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         is_scalar = not isinstance(conntype, dtypes.pointer) or desc.dtype == conntype
         is_pointer = isinstance(conntype, dtypes.pointer)
 
-        # Allocate variable type
-        memlet_type = conntype.dtype.ctype
+        # The type of the local variable
+        memlet_type = VariableType(conntype)
 
         ptr = codegen.ptr(memlet.data, desc, sdfg)
-        var_type, ctypedef = self.defined_type(sdfg, ptr, desc, is_global=True)
+        var_type, defined_dtype = self.defined_type(sdfg, ptr, desc, is_global=True)
+        read_only = self.is_read_only(sdfg, ptr, desc, is_global=True)
 
         result = ""
         expr = (
@@ -2904,17 +2902,17 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             if output:
                 if not memlet.dynamic or (memlet.dynamic and memlet.wcr is not None):
                     # Dynamic WCR memlets start uninitialized
-                    result += f"{memlet_type} {local_name};"
+                    result += f"{memlet_type.declare(local_name)};"
                     defined = DefinedType.Scalar
 
             else:
                 if not memlet.dynamic:
                     if is_scalar:
                         # We can pre-read the value
-                        result += f"{memlet_type} {local_name} = {expr};"
+                        pass
                     # constexpr arrays
                     elif memlet.data in self._frame.symbols_and_constants(sdfg):
-                        result += f"const {memlet_type} {local_name} = {expr};"
+                        memlet_type = VariableType(conntype, read_only=True)
                     elif (
                         var_type == DefinedType.Scalar
                         and isinstance(conntype, dtypes.pointer)
@@ -2922,61 +2920,36 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     ):
                         # Scalar source feeding a pointer-typed connector (e.g. CopyLibraryNode
                         # -> cudaMemcpyAsync from a host scalar argument). The connector's
-                        # pointer type wins over the source's scalar ctypedef, and the address
+                        # pointer type wins over the source's scalar type, and the address
                         # of the variable is what the callee wants; `define_out_memlet` already
                         # does this on the write side. Skip opaque dtypes (MPI_Comm /
                         # MPI_Request / GPU handles) -- the value is already a pointer-like
                         # handle, so address-of adds an indirection the callee rejects
                         # (``MPI_Bcast`` expects ``MPI_Comm``, not ``MPI_Comm *``).
-                        result += f"{ctypedef}* {local_name} = &{expr};"
+                        memlet_type = VariableType(dtypes.pointer(defined_dtype), read_only)
+                        expr = f"&{expr}"
                     else:
-                        # constexpr arrays
-                        if memlet.data in self._frame.symbols_and_constants(sdfg):
-                            result += f"const {memlet_type} {local_name} = {expr};"
-                        elif (
-                            var_type == DefinedType.Scalar
-                            and isinstance(conntype, dtypes.pointer)
-                            and not isinstance(desc.dtype, dtypes.opaque)
-                        ):
-                            # Scalar source feeding a pointer-typed connector (e.g. CopyLibraryNode
-                            # -> cudaMemcpyAsync from a host scalar argument). The connector's
-                            # pointer type wins over the source's scalar ctypedef, and the address
-                            # of the variable is what the callee wants; `define_out_memlet` already
-                            # does this on the write side. Skip opaque dtypes (MPI_Comm /
-                            # MPI_Request / GPU handles) -- the value is already a pointer-like
-                            # handle, so address-of adds an indirection the callee rejects
-                            # (``MPI_Bcast`` expects ``MPI_Comm``, not ``MPI_Comm *``).
-                            result += f"{ctypedef}* {local_name} = &{expr};"
-                        else:
-                            # Pointer reference. ``ctypedef`` may already include
-                            # ``__restrict__`` (from a parent scope's Scalar->Pointer
-                            # registration in :func:`emit_memlet_reference` ~line 337),
-                            # so don't append a second one — gcc rejects duplicate
-                            # cv-qualifiers.
-                            restrict = restrict_qualifier(desc, ctypedef)
-                            # A standalone unit gives its read-only parameters ``const`` pointees, so
-                            # an alias of one has to carry it too: gcc rejects the assignment as
-                            # ``discarded-qualifiers`` and g++ as an invalid conversion. Only
-                            # library nodes that lower to a POINTER connector reach this (ArgReduce's
-                            # OpenMP form is the first CPF renders), which is why it went unnoticed
-                            # while every other rendering reached its arrays through memlets.
-                            # A read-only parameter of an outlined nested body is already registered ``const``.
-                            readonly = not output and self.standalone_readonly(sdfg, memlet.data)
-                            qualifier = "const " if readonly and not ctypedef.startswith("const ") else ""
-                            result += f"{qualifier}{ctypedef} {restrict}{local_name} = {expr};"
+                        # Pointer reference. A standalone unit gives its read-only parameters ``const``
+                        # pointees, so an alias of one has to carry it too: gcc rejects the assignment as
+                        # ``discarded-qualifiers`` and g++ as an invalid conversion. Only library nodes that
+                        # lower to a POINTER connector reach this (ArgReduce's OpenMP form is the first CPF
+                        # renders), which is why it went unnoticed while every other rendering reached its
+                        # arrays through memlets.
+                        restrict = may_be_restrict(desc) or self.is_restrict(sdfg, ptr, desc, is_global=True)
+                        readonly = read_only or self.standalone_readonly(sdfg, memlet.data)
+                        memlet_type = VariableType(defined_dtype, readonly, restrict=restrict)
                 else:
                     # Variable number of reads: get a const reference that can
-                    # be read if necessary.
-                    memlet_type = "const %s" % memlet_type
-                    if is_pointer:
-                        restrict = restrict_qualifier(desc, memlet_type)
-                        result += f"{memlet_type} {restrict}{local_name} = {expr};"
-                    elif cpf_lowering.standalone_c():
-                        # C has no references. shortcut: the element is read even on a path that skips it; bind a
-                        # pointer instead if a guarded read of an out-of-bounds element turns up.
-                        result += f"{memlet_type} {local_name} = {expr};"
-                    else:
-                        result += f"{memlet_type} &{local_name} = {expr};"
+                    # be read if necessary. C has no references. shortcut: the element is read even on a
+                    # path that skips it; bind a pointer instead if a guarded read of an out-of-bounds
+                    # element turns up.
+                    memlet_type = VariableType(
+                        conntype,
+                        read_only=True,
+                        reference=not is_pointer and not cpf_lowering.standalone_c(),
+                        restrict=is_pointer and may_be_restrict(desc),
+                    )
+                result += f"{memlet_type.declare(local_name)} = {expr};"
                 defined = DefinedType.Scalar if is_scalar else DefinedType.Pointer
         elif var_type in [DefinedType.Stream, DefinedType.StreamArray]:
             if not memlet.dynamic and memlet.num_accesses == 1:
@@ -2984,12 +2957,12 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                     if isinstance(desc, dt.Stream) and desc.is_stream_array():
                         index = cpp.cpp_offset_expr(desc, memlet.subset)
                         expr = f"{memlet.data}[{index}]"
-                    result += f"{memlet_type} {local_name} = ({expr}).pop();"
+                    result += f"{memlet_type.declare(local_name)} = ({expr}).pop();"
                     defined = DefinedType.Scalar
             else:
                 # Just forward actions to the underlying object
-                memlet_type = ctypedef
-                result += f"{memlet_type} &{local_name} = {expr};"
+                memlet_type = VariableType(defined_dtype, read_only, reference=True)
+                result += f"{memlet_type.declare(local_name)} = {expr};"
                 defined = DefinedType.Stream
         else:
             raise TypeError(f"Unknown variable type: {var_type}")
@@ -2999,7 +2972,13 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             defined, allow_shadowing = DefinedType.GPUStream, True
 
         if defined is not None:
-            self._dispatcher.defined_vars.add(local_name, defined, memlet_type, allow_shadowing=allow_shadowing)
+            self._dispatcher.defined_vars.add(
+                local_name,
+                defined,
+                memlet_type.dtype,
+                allow_shadowing=allow_shadowing,
+                read_only=memlet_type.read_only,
+            )
 
         return result
 
@@ -3175,7 +3154,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             # If reference set, do not emit initial assignment
             is_refset = isinstance(desc, dt.Reference) and state_dfg.memlet_path(edge)[-1].dst_conn == "set"
 
-            if not is_refset and not isinstance(desc.dtype, dtypes.pointer):
+            # A connector with the type of one element is a value, even if the elements are pointers
+            if not is_refset and cdtype != desc.dtype:
                 ptrname = self.ptr(edge.data.data, desc, sdfg)
                 is_global = desc.lifetime in (
                     dtypes.AllocationLifetime.Global,
@@ -3196,14 +3176,13 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 # ``may_alias`` data is deliberately reachable through a second pointer, so promising
                 # no-alias on this out-connector alias is a miscompile -- same guard as
                 # ``generate_nsdfg_header`` and ``ExperimentalCPUCodeGen.array_pointer_declarator``.
-                restrict = "" if (isinstance(desc, dt.Array) and desc.may_alias) else "__restrict__ "
-                callsite_stream.write(
-                    f"{cdtype.ctype} {restrict}{edge.src_conn} = {base_ptr};", cfg, state_id, src_node
-                )
+                restrict = not (isinstance(desc, dt.Array) and desc.may_alias)
+                declaration = VariableType(cdtype, restrict=restrict).declare(edge.src_conn)
+                callsite_stream.write(f"{declaration} = {base_ptr};", cfg, state_id, src_node)
             else:
-                callsite_stream.write(f"{cdtype.as_arg(edge.src_conn)};", cfg, state_id, src_node)
+                callsite_stream.write(f"{VariableType(cdtype).declare(edge.src_conn)};", cfg, state_id, src_node)
         else:
-            callsite_stream.write(f"{cdtype.ctype} {edge.src_conn};", cfg, state_id, src_node)
+            callsite_stream.write(f"{VariableType(cdtype).declare(edge.src_conn)};", cfg, state_id, src_node)
 
     @staticmethod
     def nsdfg_symbol_argument(symbol: dtypes.typeclass, name: str) -> str:
@@ -3270,24 +3249,15 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             arguments.append(f"{cpp.mangle_dace_state_struct_name(toplevel_sdfg)} *__state")
 
         # Add "__restrict__" keywords to arguments that do not alias with others in the context of this SDFG
-        restrict_args = []
         for atype, aname, _ in memlet_references:
-
-            def make_restrict(expr: str) -> str:
-                # Check whether "restrict" has already been added before and can be added
-                if expr.strip().endswith("*"):
-                    return "__restrict__"
-                else:
-                    return ""
-
-            if aname in node.sdfg.arrays and not node.sdfg.arrays[aname].may_alias and aname not in may_alias:
-                restrict_args.append(make_restrict(atype))
-            else:
-                restrict_args.append("")
-
-        arguments += [
-            f"{atype} {restrict} {aname}" for (atype, aname, _), restrict in zip(memlet_references, restrict_args)
-        ]
+            if (
+                atype.is_pointer
+                and aname in node.sdfg.arrays
+                and not node.sdfg.arrays[aname].may_alias
+                and aname not in may_alias
+            ):
+                atype = replace(atype, restrict=True)
+            arguments.append(atype.declare(aname))
         fsyms = self.nsdfg_symbols(node.sdfg)
         arguments += [
             f"{self.nsdfg_symbol_argument(node.sdfg.symbols[aname], aname)}"
@@ -3389,11 +3359,15 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             if any(ptrname == extra for _, extra, _ in self.calling_codegen.extra_nsdfg_args):
                 continue
             try:
-                defined_type, ctype = self._dispatcher.defined_vars.get(ptrname, ancestor=1)
+                defined_type, dtype = self._dispatcher.defined_vars.get(ptrname, ancestor=1)
             except KeyError:
                 continue
-            self._dispatcher.defined_vars.add(ptrname, defined_type, ctype, allow_shadowing=True)
-            memlet_references.append((ctype, ptrname, ptrname))
+            read_only = self._dispatcher.defined_vars.is_read_only(ptrname, ancestor=1)
+            restrict = self._dispatcher.defined_vars.is_restrict(ptrname, ancestor=1)
+            self._dispatcher.defined_vars.add(
+                ptrname, defined_type, dtype, allow_shadowing=True, read_only=read_only, restrict=restrict
+            )
+            memlet_references.append((VariableType(dtype, read_only, restrict=restrict), ptrname, ptrname))
 
         return memlet_references
 
@@ -3733,7 +3707,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             lines += f"{desc.dtype.ctype}* {alias} = {self.ptr(name, desc, sdfg)};\n"
             self._frame.reduction_aliases[(sdfg.cfg_id, name)] = alias
             self._dispatcher.defined_vars.add(
-                alias, DefinedType.Pointer, dtypes.pointer(desc.dtype).ctype, allow_shadowing=True
+                alias, DefinedType.Pointer, dtypes.pointer(desc.dtype), allow_shadowing=True
             )
         return lines
 
@@ -3751,7 +3725,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             lines += f"{desc.dtype.ctype}* {alias} = &{target};\n"
             self._frame.reduction_aliases[(sdfg.cfg_id, name)] = alias
             self._dispatcher.defined_vars.add(
-                alias, DefinedType.Pointer, dtypes.pointer(desc.dtype).ctype, allow_shadowing=True
+                alias, DefinedType.Pointer, dtypes.pointer(desc.dtype), allow_shadowing=True
             )
             out.append((op_str, f"{alias}[0:1]", name, declare))
         return out, lines

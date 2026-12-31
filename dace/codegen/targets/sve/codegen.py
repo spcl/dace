@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Code generation: This module is responsible for converting an SDFG into SVE code.
 """
@@ -298,7 +299,7 @@ class SVECodeGen(TargetCodeGenerator):
         else:
             raise util.NotSupportedError("Unsupported Code->Code edge (pointer)")
 
-        self.dispatcher.defined_vars.add(src_name, DefinedType.Scalar, ctype)
+        self.dispatcher.defined_vars.add(src_name, DefinedType.Scalar, dtypes.opaque(ctype))
         code.write(f"{ctype} {src_name};")
 
         return True
@@ -430,7 +431,7 @@ class SVECodeGen(TargetCodeGenerator):
             return
         if nodedesc.storage == dtypes.StorageType.SVE_Register:
             sve_type = util.TYPE_TO_SVE[nodedesc.dtype]
-            self.dispatcher.defined_vars.add(node.data, DefinedType.Scalar, sve_type)
+            self.dispatcher.defined_vars.add(node.data, DefinedType.Scalar, dtypes.opaque(sve_type))
             return
 
         if (
@@ -443,7 +444,7 @@ class SVECodeGen(TargetCodeGenerator):
             ptrname = self.ptr(node.data, nodedesc, sdfg)
             if self.dispatcher.defined_vars.has(ptrname):
                 sve_type = util.TYPE_TO_SVE[nodedesc.dtype.vtype]
-                self.dispatcher.defined_vars.add(ptrname, DefinedType.Scalar, sve_type)
+                self.dispatcher.defined_vars.add(ptrname, DefinedType.Scalar, dtypes.opaque(sve_type))
                 declaration_stream.write(f"{sve_type} {ptrname};")
             return
 
@@ -516,7 +517,7 @@ class SVECodeGen(TargetCodeGenerator):
 
         # Generate the SVE loop header
         # The name of our loop predicate is always __pg_{param}
-        self.dispatcher.defined_vars.add("__pg_" + param, DefinedType.Scalar, "svbool_t")
+        self.dispatcher.defined_vars.add("__pg_" + param, DefinedType.Scalar, dtypes.opaque("svbool_t"))
 
         # Declare our counting variable (e.g. i) and precompute the loop predicate for our range
         callsite_stream.write(f"{self.counter_type} {param} = {begin};")

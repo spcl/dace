@@ -68,9 +68,9 @@ def emit_dim_index_definitions(
             tail = product(dim_sizes[dim + 1 :])
             expr = f"(({axis}.z / ({sym2cpp(tail)})) % ({sym2cpp(dim_sizes[dim])}))"
         var_def = sym2cpp(sym_coords[dim]).replace(f"__SYM_IDX{dim}", expr)
-        ctype = index_types[var_name].ctype
-        callsite_stream.write(f"{ctype} {var_name} = {var_def};", cfg, state_id, anchor_node)
-        dispatcher.defined_vars.add(var_name, DefinedType.Scalar, ctype)
+        dtype = index_types[var_name]
+        callsite_stream.write(f"{dtype.ctype} {var_name} = {var_def};", cfg, state_id, anchor_node)
+        dispatcher.defined_vars.add(var_name, DefinedType.Scalar, dtype)
 
     return map_range, sym_indices
 
@@ -371,7 +371,7 @@ class KernelScopeGenerator(ScopeGenerationStrategy):
             ):
                 ctype = kernel_spec.index_types[var_name].ctype
                 callsite_stream.write(f"{ctype} {var_name} = {expr};", cfg, state_id, kernel_entry_node)
-                self._dispatcher.defined_vars.add(var_name, DefinedType.Scalar, ctype)
+                self._dispatcher.defined_vars.add(var_name, DefinedType.Scalar, kernel_spec.index_types[var_name])
             # Without a thread-block map every thread handles one iteration and masks the trailing blocks,
             # and the kernel map's own WCR accumulators fold across the block.
             reductions = []
@@ -580,7 +580,8 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
             warp_dim_bounds = [max_elem + 1 for max_elem in map_range.max_element()]
             num_warps = product(warp_dim_bounds)
 
-            ids_ctype = common.gpu_thread_id_type().ctype
+            ids_dtype = common.gpu_thread_id_type()
+            ids_ctype = ids_dtype.ctype
 
             self.handle_GPU_Warp_scope_guards(
                 state_dfg, node, map_range, warp_dim, num_threads_in_block, num_warps, callsite_stream
@@ -597,14 +598,14 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
             callsite_stream.write(
                 f"{ids_ctype} {threadID_name} = ({flat_thread_idx_expr}) / {warpSize};", cfg, state_id, node
             )
-            self._dispatcher.defined_vars.add(threadID_name, DefinedType.Scalar, ids_ctype)
+            self._dispatcher.defined_vars.add(threadID_name, DefinedType.Scalar, ids_dtype)
 
             # Compute the map indices (the warp indices), in reverse parameter order.
             for i in range(warp_dim):
                 var_name = scope_map.params[-i - 1]
                 expr = warp_index_expr(threadID_name, warp_dim_bounds, i)
                 callsite_stream.write(f"{ids_ctype} {var_name} = {expr};", cfg, state_id, node)
-                self._dispatcher.defined_vars.add(var_name, DefinedType.Scalar, ids_ctype)
+                self._dispatcher.defined_vars.add(var_name, DefinedType.Scalar, ids_dtype)
 
             self.codegen._frame.allocate_arrays_in_scope(sdfg, cfg, node, function_stream, callsite_stream)
 

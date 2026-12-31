@@ -188,7 +188,7 @@ def test_a_scatter_too_large_for_shared_memory_is_a_slice_of_a_global_buffer_per
         _, code = kernel_code(scatter_add, f"bps_global_code_{backend}", "global")
     assert "__shared__ double" not in code and "__shared__ __align__(128) double" not in code
     # The block's own slice of the buffer, which the lanes update; the array itself only takes the commit
-    slice_ = re.search(rf"double \* (\w+_slice);\s*\1 = &\w+\[\(?{BINS} \* \w+\)?\];", code).group(1)
+    slice_ = re.search(rf"double\* (\w+_slice);\s*\1 = &\w+\[\(?{BINS} \* \w+\)?\];", code).group(1)
     assert f"&{slice_}[0]" in kernel_bodies(code)
     assert atomics_into(code, "h") and all("_commit_k" in p for p in atomics_into(code, "h"))
 
@@ -211,7 +211,7 @@ def test_a_symbolic_extent_gets_a_version_per_copy_its_size_allows():
     # Every warp's slice holds the capped size, so the shared buffer stays within the shared capacity
     assert re.search(r"__shared__ (?:__align__\(\d+\) )?double \w+_warp_private\[2048\];", code)
     assert re.search(r"__shared__ (?:__align__\(\d+\) )?double \w+_block_private\[2048\];", code)
-    assert re.search(r"double \* __restrict__ \w+_block_private\w*,", code)
+    assert re.search(r"double\* __restrict__ \w+_block_private\w*,", code)
     assert "if ((M <= 2048))" in code and "if ((M <= 8192))" in code
     # Four kernels: per warp, shared, global, and the original atomics
     assert len(re.findall(r"__global__ void", kernel_bodies(code))) == 4

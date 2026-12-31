@@ -90,7 +90,7 @@ def test_select_mask_retyped_and_results_unchanged() -> None:
     # generator's spelling; extended's default readable generator indexes arrays without connectors.
     with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
         code = sdfg.generate_code()[0].clean_code
-    assert "(bool *)" not in code and "int m = mask[" in code
+    assert "(bool*)" not in code.replace(" *", "*") and "int m = mask[" in code
     a = np.random.rand(33).astype(np.float32)
     b = np.zeros(33, dtype=np.float32)
     sdfg(A=a, B=b, N=33)

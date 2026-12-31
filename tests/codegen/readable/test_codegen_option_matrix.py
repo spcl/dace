@@ -217,7 +217,7 @@ def test_explicit_copy_always_lifts_in_readable() -> None:
 
 def test_readonly_scalar_arg_binds_by_reference() -> None:
     """The nested SDFG's READ-ONLY SCALAR connector binds by const reference."""
-    assert "const double&  sc" in cpp_text("nv_const_scalar_abi")
+    assert "const double& sc" in cpp_text("nv_const_scalar_abi")
 
 
 def test_readonly_integer_scalar_arg_binds_by_value() -> None:
