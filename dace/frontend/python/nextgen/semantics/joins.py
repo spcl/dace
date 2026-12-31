@@ -138,9 +138,7 @@ def merge_branches(
         state.context.bind(name, merged)
 
 
-def store_value(
-    name: str, binding: Binding, value: Any, statement: ast.stmt, state
-) -> tuple[str, tn.ScheduleTreeNode]:
+def store_value(name: str, binding: Binding, value: Any, statement: ast.stmt, state) -> tuple[str, tn.ScheduleTreeNode]:
     """
     Creates a scalar for the value of a name that refers to a symbol or compile-time number.
 

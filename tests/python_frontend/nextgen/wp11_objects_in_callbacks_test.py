@@ -21,7 +21,7 @@ WINDOW = slice(1, 3)
 WEIGHTS = np.arange(4.0)
 COUNTER = 0
 NUMPY_GLOBAL = np.float32(2.5)
-Pair = namedtuple("Pair", ["first", "second"])
+Pair = namedtuple("Pair", ["first", "second"])  # noqa: PYI024
 
 
 def types_of(*values):
@@ -161,7 +161,7 @@ def special_classes(n):
             return "failure"
 
     try:
-        raise Failure()
+        raise Failure()  # noqa: RSE102
     except ValueError as error:
         text = str(error)
     return Point(n) == Point(n, 1.5), Point(n).y, Color.BLUE.value, Color(1).name, text
@@ -215,7 +215,7 @@ def loop_variable_assigned_after_class(n):
 
     reader, values = Reader(), []
     for k in range(3):
-        values.append(reader.read())
+        values.append(reader.read())  # noqa: PERF401
     return values
 
 

@@ -404,7 +404,9 @@ def _local_type(expected: data.Data, statement: ast.stmt, state: LoweringState) 
         callback.
     """
     shape = _array_shape(expected)
-    if any(isinstance(symbol, symbolic.UndefinedSymbol) for size in shape for symbol in symbolic.symlist(size).values()):
+    if any(
+        isinstance(symbol, symbolic.UndefinedSymbol) for size in shape for symbol in symbolic.symlist(size).values()
+    ):
         raise state.context.unsupported("The size in the return type hint is not known", statement, "return-value")
     return data.Array(expected.dtype, shape) if shape and shape != [1] else data.Scalar(expected.dtype)
 
@@ -950,7 +952,9 @@ def _store_array(return_name: str, value: ast.expr, statement: ast.Return, state
         if isinstance(source.dtype, dtypes.pyobject) and existing is not None:
             if not isinstance(existing.dtype, dtypes.pyobject):
                 description = context.describe_expression(value)
-                raise context.unsupported(f'The type of "{description}" is not known', statement, "pyobject-propagation")
+                raise context.unsupported(
+                    f'The type of "{description}" is not known', statement, "pyobject-propagation"
+                )
         # As in NumPy, ``A[0:1]`` keeps its dimension of size 1
         shape = access.numpy_shape or [1]
         if not transient:

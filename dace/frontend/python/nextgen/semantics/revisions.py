@@ -123,7 +123,11 @@ ObservedNestedDict = _observed(
     NestedDict, "ObservedNestedDict", "The same as ObservedDict for a dictionary with dotted paths.", _KEYED, _OTHERS
 )
 ObservedSet = _observed(
-    set, "ObservedSet", "A set that records changes.", (), ("add", "clear", "discard", "pop", "remove", "update", "__ior__")
+    set,
+    "ObservedSet",
+    "A set that records changes.",
+    (),
+    ("add", "clear", "discard", "pop", "remove", "update", "__ior__"),
 )
 ObservedList = _observed(
     list,

@@ -251,7 +251,9 @@ def test_persistent_arrays():
     for i in range(3):
         assert np.array_equal(boxes[i].value, (np.arange(4.0) + i) * 2)
         assert np.array_equal(parts[i], (np.arange(4.0) + i)[1:3] * 2)
-    lifetimes = [each.lifetime for _, name, each in not_kept.to_sdfg(simplify=False).arrays_recursive() if name[0] == "B"]
+    lifetimes = [
+        each.lifetime for _, name, each in not_kept.to_sdfg(simplify=False).arrays_recursive() if name[0] == "B"
+    ]
     assert lifetimes == [lifetime]
 
 

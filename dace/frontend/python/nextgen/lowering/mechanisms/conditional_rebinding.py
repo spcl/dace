@@ -109,8 +109,10 @@ def _always_assigned(loop: ast.For | ast.While, state: LoweringState) -> set[str
     """The names that a loop certainly assigns: its range is not empty, and nothing leaves it before the assignment."""
     arguments = loop.iter.args if isinstance(loop, ast.For) and isinstance(loop.iter, ast.Call) else ()
     values = [each.value if isinstance(each, ast.Constant) else None for each in arguments]
-    if not values or not all(isinstance(each, int) for each in values) or not cpa.is_range_iterator(
-        loop.iter, state.context.globals
+    if (
+        not values
+        or not all(isinstance(each, int) for each in values)
+        or not cpa.is_range_iterator(loop.iter, state.context.globals)
     ):
         return set()
     if len(range(*values)) == 0:

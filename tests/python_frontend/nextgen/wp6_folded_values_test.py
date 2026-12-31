@@ -82,7 +82,7 @@ D = {"a": 1.0}
 
 @scenario(lambda: D.update(b=5.0), setg(D={"a": 1.0}))
 def dict_items(A):
-    for k, v in D.items():
+    for k, v in D.items():  # noqa: PERF102
         A += v
 
 

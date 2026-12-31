@@ -25,7 +25,6 @@ from dace.frontend.python.nextgen.semantics.liveness import inherit_liveness
 from dace.frontend.python.nextgen.semantics.type_hints import hint_descriptor, item_hint
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
-
 #: The prefix of names for the arrays that loops iterate over
 ITERABLE_PREFIX = "__iterable"
 

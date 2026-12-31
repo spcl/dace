@@ -264,6 +264,7 @@ def test_null_test_changes_in_loop():
 
     check(program, (np.arange(4.0), np.arange(4.0), 3), callbacks=0)
 
+
 def test_size_changes_in_loop():
     def program(A, B, m):
         n = len(A)
@@ -411,7 +412,7 @@ def test_null_test_in_expression(is_null):
     """An optional array can be null in a program that was compiled for an array."""
 
     @dace.program
-    def program(A: Optional[dace.float64[4]]):
+    def program(A: Optional[dace.float64[4]]):  # noqa: UP045
         r = np.zeros(2)
         r[0] = A is None
         return r[0]
@@ -559,7 +560,6 @@ def test_sequence_of_previous_value():
         return x[0] - x[1]
 
     check(program, (3,))
-
 
 
 if __name__ == "__main__":

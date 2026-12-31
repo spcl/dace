@@ -15,9 +15,9 @@ namespace dace {
      * Programs do not throw C++ exceptions and do not need Python. They record the first exception, whose name is not
      * null, and return. The caller obtains this object with ``__dace_get_exception``.
      *
-     * If a callback into Python raises an exception, the function that called it only sets ``failed``. In both cases, the
-     * program tests this flag after the call and jumps to its end.
-     * dace.codegen.compiled_sdfg.ProgramException must have the same layout.
+     * If a callback into Python raises an exception, the function that called it only sets ``failed``. In both cases,
+     * the program tests this flag after the call and jumps to its end. dace.codegen.compiled_sdfg.ProgramException must
+     * have the same layout.
      */
     struct ProgramException {
         static constexpr std::size_t ARGUMENT_BYTES = 16;

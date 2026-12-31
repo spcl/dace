@@ -915,7 +915,9 @@ def lower_indirect_write(
     for connector, operand in operands:
         if isinstance(operand.descriptor.dtype, dtypes.pyobject):
             raise state.context.unsupported(
-                f'The type of "{state.context.describe_expression(value)}" is not known', statement, "pyobject-propagation"
+                f'The type of "{state.context.describe_expression(value)}" is not known',
+                statement,
+                "pyobject-propagation",
             )
         in_memlets[connector] = Memlet(data=operand.container, subset=operand.subset)
 
@@ -977,9 +979,7 @@ def _squeeze_index_to_memlet(index: ast.expr, subset: subsets.Range) -> ast.expr
     return kept[0] if len(kept) == 1 else ast.Tuple(elts=kept, ctx=ast.Load())
 
 
-def indexed_subset(
-    access: DataAccess, params: list[str], result_shape: Sequence[Any] | None = None
-) -> subsets.Range:
+def indexed_subset(access: DataAccess, params: list[str], result_shape: Sequence[Any] | None = None) -> subsets.Range:
     """
     Computes the element of an access that one iteration of a map over the result uses.
 

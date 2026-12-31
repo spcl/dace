@@ -115,7 +115,11 @@ def connect_reachable_arrays(root: tn.ScheduleTreeRoot) -> None:
         for name, needed in scopes_of.items():
             # The size of an array may be computed after this callback
             is_allocated = name in seen or not defined & {str(s) for s in root.containers[name].free_symbols}
-            if is_allocated and name not in created and all(any(scope is other for other in scopes) for scope in needed):
+            if (
+                is_allocated
+                and name not in created
+                and all(any(scope is other for other in scopes) for scope in needed)
+            ):
                 node.reachable_arrays.append(name)
         node.reachable_arrays = list(dict.fromkeys(node.reachable_arrays + visible))
 

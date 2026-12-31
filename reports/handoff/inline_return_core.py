@@ -7,6 +7,7 @@ runs to its end. ``InlineMultistateSDFG`` lowers the returns of the middle SDFG 
 ``ControlFlowRaising`` raises loops before returns. The frontend avoids it by marking such calls ``no_inline``.
 
 Run with PYTHONPATH=<repo>. The exit status is 1 while the defect exists."""
+
 import sys
 import warnings
 
@@ -74,5 +75,7 @@ for simplify in (False, True):
         program(A=A)
         results.append(float(A[0]))
     failed |= results != [5.0, 4.0, 3.0]
-    print(f"simplify={simplify!s:5}", results, "SAME" if results == [5.0, 4.0, 3.0] else "DIFFERENT from [5.0, 4.0, 3.0]")
+    print(
+        f"simplify={simplify!s:5}", results, "SAME" if results == [5.0, 4.0, 3.0] else "DIFFERENT from [5.0, 4.0, 3.0]"
+    )
 sys.exit(failed)

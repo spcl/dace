@@ -236,11 +236,37 @@ def test_effects():
     def check(source):
         return may_have_effects(ast.parse(source, mode="eval").body, global_vars)
 
-    for source in ("a + b[c].d", "abs(a)", "np.sqrt(a)", "np.sum(a, axis=0)", "max(a, b)", "dace.float32(a)", "np.pi", "x.sum()"):
+    for source in (
+        "a + b[c].d",
+        "abs(a)",
+        "np.sqrt(a)",
+        "np.sum(a, axis=0)",
+        "max(a, b)",
+        "dace.float32(a)",
+        "np.pi",
+        "x.sum()",
+    ):
         assert not check(source), source
-    for source in ("log(a)", "a.pop()", "np.sqrt(a, b)", "np.add(a, 1, out=b)", "np.copyto(a, b)", "np.random.rand()", "x.sort()"):
+    for source in (
+        "log(a)",
+        "a.pop()",
+        "np.sqrt(a, b)",
+        "np.add(a, 1, out=b)",
+        "np.copyto(a, b)",
+        "np.random.rand()",
+        "x.sort()",
+    ):
         assert check(source), source
-    for source in ("(a := 1)", "range(3)", "sum(a)", "next(a)", "max(a)", "abs(*a)", "a[log(1)]", "[log(x) for x in y]"):
+    for source in (
+        "(a := 1)",
+        "range(3)",
+        "sum(a)",
+        "next(a)",
+        "max(a)",
+        "abs(*a)",
+        "a[log(1)]",
+        "[log(x) for x in y]",
+    ):
         assert check(source), source
 
     for source in ("a", "-1", "np.pi", "a.T", "x.shape", "x.shape[0]"):

@@ -30,7 +30,6 @@ still replaced by their values.
 """
 
 import ast
-import collections
 import enum
 import numbers
 import re

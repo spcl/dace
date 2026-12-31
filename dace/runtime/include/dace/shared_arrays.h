@@ -14,8 +14,9 @@ namespace dace {
     /**
      * The arrays of a program that callbacks receive, and that currently exist.
      *
-     * The program allocates and frees the arrays. If Python created a view of an array, the program instead gives up its
-     * reference with a call into Python. The memory is freed when no view exists either (see dace.dtypes.ArrayHandle).
+     * The program allocates and frees the arrays. If Python created a view of an array, the program instead gives up
+     * its reference with a call into Python. The memory is freed when no view exists either (see
+     * dace.dtypes.ArrayHandle).
      */
     class SharedArrays {
         struct Allocation {
@@ -29,7 +30,7 @@ namespace dace {
         std::vector<Allocation> allocations;
         void (*release_function)(void *begin) = nullptr;
 
-      public:
+    public:
         /// Records a new array
         template <typename T>
         T *add(T *begin, std::size_t size, std::size_t alignment) {

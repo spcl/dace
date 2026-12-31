@@ -214,7 +214,9 @@ def test_optional_local(function):
     assert not program.to_sdfg(A, simplify=False).callback_sources
 
 
-@pytest.mark.parametrize("value", [["a", 1], (1, None), [None], ["a", "b"], [[1], [2, 3]], [(1,), (2,)], [{}, 1], (1, 2)])
+@pytest.mark.parametrize(
+    "value", [["a", 1], (1, None), [None], ["a", "b"], [[1], [2, 3]], [(1,), (2,)], [{}, 1], (1, 2)]
+)
 def test_other_sequences_are_objects(value):
     program = dace.program(describe)
     descriptor, _ = descriptor_of(program, value)

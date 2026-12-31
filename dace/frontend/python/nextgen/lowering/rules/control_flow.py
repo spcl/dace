@@ -432,9 +432,7 @@ def _parse_map_ranges(
     return ranges
 
 
-def _bound(
-    node, default, state: LoweringState, dynamic_inputs: list[tn.DynScopeCopyNode], is_symbolic: bool = False
-):
+def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScopeCopyNode], is_symbolic: bool = False):
     """
     Converts a bound of a ``dace.map`` range to a symbolic expression. Each value that is read from data (``A_row[i]``,
     or ``tmp`` in ``tmp + 1``) becomes a new symbol (see :func:`_dynamic_bound`).

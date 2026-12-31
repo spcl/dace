@@ -952,8 +952,9 @@ class DesugarStatements(_BodyTransformer):
             name = self.context.fresh_name("__chained")
             statements.append(_assign(name, value, statement))
             value = _name_load(name, statement)
-        for target in targets:
-            statements.append(_located(ast.Assign(targets=[target], value=astutils.copy_tree(value)), statement))
+        statements.extend(
+            _located(ast.Assign(targets=[target], value=astutils.copy_tree(value)), statement) for target in targets
+        )
         return statements
 
     def _is_part_of_object(self, node: ast.expr) -> bool:
@@ -1840,9 +1841,7 @@ class ANFTransform(_BodyTransformer):
         """Assigns a flat expression to a temporary, if effects of later expressions could change its value."""
         return expr if is_settled(expr, self.context.global_vars) else self._hoist(expr, hoisted)
 
-    def _flatten_part(
-        self, expr: ast.expr, hoisted: list[ast.stmt], level: str, later: list[ast.expr]
-    ) -> ast.expr:
+    def _flatten_part(self, expr: ast.expr, hoisted: list[ast.stmt], level: str, later: list[ast.expr]) -> ast.expr:
         """
         Flattens a part of an expression or statement.
 

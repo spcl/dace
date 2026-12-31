@@ -702,7 +702,11 @@ def _check_initial_copy(
     def written(node: tn.ScheduleTreeNode, include_kept: bool = True) -> set[str]:
         nodes = [each for each in node.preorder_traversal() if not isinstance(each, tn.ScheduleTreeScope)]
         result = {memlet.data for each in nodes for memlet in each.output_memlets(state.emitter.root)}
-        if include_kept and is_read and any(isinstance(each, tn.PythonCallbackNode) and each.modifies_arrays for each in nodes):
+        if (
+            include_kept
+            and is_read
+            and any(isinstance(each, tn.PythonCallbackNode) and each.modifies_arrays for each in nodes)
+        ):
             result |= kept
         return result
 
@@ -723,7 +727,9 @@ def _check_initial_copy(
                 message = f'A loop modifies the array of "{name}" and assigns another one to it'
                 receivers = context.receivers_capturing(name, flow.reads | flow.modified)
                 if receivers:  # Otherwise, nothing would notice that the loop uses a copy
-                    detail = f'Python may still use "{name}", which the loop modifies before it assigns a new array to it'
+                    detail = (
+                        f'Python may still use "{name}", which the loop modifies before it assigns a new array to it'
+                    )
                     raise KeptArrayError(message, context.filename, statement, "loop-stability", receivers, detail)
                 raise context.unsupported(message, statement, "loop-stability")
             if not assigned.isdisjoint(names) and not isinstance(

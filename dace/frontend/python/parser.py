@@ -33,7 +33,9 @@ if TYPE_CHECKING:
     from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 #: Names in explicit dataflow, which has a different meaning if Python runs it
-_EXPLICIT_DATAFLOW = frozenset({"tasklet", "consume", "mapscope", "consumescope", "define_stream", "define_streamarray"})
+_EXPLICIT_DATAFLOW = frozenset(
+    {"tasklet", "consume", "mapscope", "consumescope", "define_stream", "define_streamarray"}
+)
 
 try:
     import mpi4py
@@ -1105,7 +1107,9 @@ class DaceProgram(pycommon.SDFGConvertible):
             lambda: not attempt.is_repeatable,
         )
 
-    def _retry_with_callbacks(self, function: Callable[[], Any], has_started: Callable[[], bool] = lambda: False) -> Any:
+    def _retry_with_callbacks(
+        self, function: Callable[[], Any], has_started: Callable[[], bool] = lambda: False
+    ) -> Any:
         """
         Runs a function that parses the program. If a statement passes the next-generation frontend, but causes an
         error when its SDFG is converted, validated or compiled, the function runs again, and the statement becomes a

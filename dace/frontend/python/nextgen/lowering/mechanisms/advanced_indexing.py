@@ -40,7 +40,14 @@ from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import LoopRegion
 
 #: Operators that can update the elements of a mask. Every element is written once, so that their order does not matter
-UPDATE_OPERATORS = {**WCR_OPERATORS, ast.FloorDiv: "//", ast.Mod: "%", ast.Pow: "**", ast.LShift: "<<", ast.RShift: ">>"}
+UPDATE_OPERATORS = {
+    **WCR_OPERATORS,
+    ast.FloorDiv: "//",
+    ast.Mod: "%",
+    ast.Pow: "**",
+    ast.LShift: "<<",
+    ast.RShift: ">>",
+}
 
 
 @dataclass(frozen=True)

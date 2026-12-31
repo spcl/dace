@@ -1,5 +1,6 @@
 """Wrong result with frontend.function_call_regions=False: a callback and a ``return`` in a loop, two calls deep.
 Run with PYTHONPATH=<repo>. The exit status is 1 if a result differs from Python."""
+
 import sys
 import warnings
 

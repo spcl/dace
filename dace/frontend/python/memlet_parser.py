@@ -476,7 +476,9 @@ def parse_memlet(
         dstexpr = ParseMemlet(visitor, defined_arrays_and_symbols, dst, is_nonnegative=is_nonnegative)
 
     if srcexpr is not None and dstexpr is not None:
-        raise DaceUsageError(visitor, src, "A memlet connects a container to a local variable, not to another container")
+        raise DaceUsageError(
+            visitor, src, "A memlet connects a container to a local variable, not to another container"
+        )
     elif srcexpr is not None:
         expr = srcexpr
     else:

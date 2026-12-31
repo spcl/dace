@@ -241,9 +241,7 @@ def _kept_by_callback(
     return result
 
 
-def _may_reach(
-    name: str, calls: list[ast.Call], statements: list[ast.stmt], is_native: Callable[[str], bool]
-) -> bool:
+def _may_reach(name: str, calls: list[ast.Call], statements: list[ast.stmt], is_native: Callable[[str], bool]) -> bool:
     """
     Whether an array can reach one of the given calls, or an object that exists after the statements.
 
@@ -472,8 +470,7 @@ def _names_with_same_type(statements: list[ast.stmt], flow: NameFlow, state: Low
         for name, dtype in candidates.items()
         if name not in values
         or any(
-            name_flow(value).reads & (flow.bound - candidates.keys() - result)
-            or not _has_type(value, dtype, state)
+            name_flow(value).reads & (flow.bound - candidates.keys() - result) or not _has_type(value, dtype, state)
             for value in values[name]
         )
     }:
@@ -481,9 +478,7 @@ def _names_with_same_type(statements: list[ast.stmt], flow: NameFlow, state: Low
     return result | candidates.keys()
 
 
-def _kept_results(
-    names: set[str], statements: list[ast.stmt], flow: NameFlow, state: LoweringState
-) -> set[str]:
+def _kept_results(names: set[str], statements: list[ast.stmt], flow: NameFlow, state: LoweringState) -> set[str]:
     """
     Finds the arrays that a callback both creates and passes to a function that may keep them. If the declared container
     of the name received a copy of the result, the kept array would miss later changes. The name refers to the object.
@@ -550,7 +545,9 @@ def _assigned_values(
     }
     # Names that do not appear as targets are bound by other means, such as an exception handler or import
     result = {name: each for name, each in values.items() if name not in others and name in flow.bound}
-    assignments = {node.targets[0].id for node in nodes if isinstance(node, ast.Assign) and id(node.targets[0]) in visible}
+    assignments = {
+        node.targets[0].id for node in nodes if isinstance(node, ast.Assign) and id(node.targets[0]) in visible
+    }
     assignments |= {node.target.id for node in nodes if isinstance(node, ast.AnnAssign) and id(node.target) in visible}
     return result, (updated & flow.bound) - assignments - others
 
@@ -659,9 +656,7 @@ def _create_modified_lists(
                 context.bind(other, context.container_of(name))
 
 
-def _add_result(
-    name: str, descriptor: data.Data | None, statement: OpaqueStmt, state: LoweringState
-) -> None:
+def _add_result(name: str, descriptor: data.Data | None, statement: OpaqueStmt, state: LoweringState) -> None:
     """
     Adds a container for a name that a callback defines.
 

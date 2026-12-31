@@ -5,10 +5,8 @@ that read the array they write.
 """
 
 import numpy as np
-import pytest
 
 import dace
-from dace.frontend.python.common import DaceSyntaxError
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 

@@ -50,7 +50,7 @@ def internal_error(error: Exception) -> UnsupportedFeatureError:
     location = ""
     for frame in reversed(traceback.extract_tb(error.__traceback__)):
         if frame.filename.startswith(_FRONTEND_DIRECTORY):
-            location = f" (in {frame.filename[len(_FRONTEND_DIRECTORY):]}, line {frame.lineno}, {frame.name})"
+            location = f" (in {frame.filename[len(_FRONTEND_DIRECTORY) :]}, line {frame.lineno}, {frame.name})"
             break
     return UnsupportedFeatureError(f"{type(error).__name__}: {error}{location}", category="internal-error")
 

@@ -33,7 +33,6 @@ from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import names_read, names_written
 
-
 #: Methods of the containers of Python that store their arguments
 _STORING_METHODS = frozenset(
     {"add", "append", "appendleft", "extend", "extendleft", "insert", "setdefault", "update", "__setitem__"}
@@ -57,7 +56,9 @@ class KeptArray:
     def message(self, consequences: Iterable[str]) -> str:
         """The warning about everything that the call causes."""
         if self.stored_by is not None:
-            subject = f'"{self.function}" in the function "{self.stored_by}" stores the array "{self.array}", which DaCe '
+            subject = (
+                f'"{self.function}" in the function "{self.stored_by}" stores the array "{self.array}", which DaCe '
+            )
             subject += "manages"
         elif self.function is None:
             subject = f'Python may keep the array "{self.array}", which DaCe manages'

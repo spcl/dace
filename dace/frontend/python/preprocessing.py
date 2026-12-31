@@ -2838,7 +2838,9 @@ def preprocess_dace_program(
     :return: A 2-tuple of the AST and its reduced (used) closure.
     """
     src_ast, src_file, src_line, src = astutils.function_to_ast(f)
-    constant_parameters = {name for name, hint in getattr(f, "__annotations__", {}).items() if is_compiletime_hint(hint)}
+    constant_parameters = {
+        name for name, hint in getattr(f, "__annotations__", {}).items() if is_compiletime_hint(hint)
+    }
     if native_callbacks and constant_parameters:
         _check_constant_parameters(src_ast.body[0], constant_parameters)
     namespace = folding.Namespace(f, global_vars, constant_names, current_constants)

@@ -115,9 +115,7 @@ def _is_result(name: str, descriptor: data.Data, state: LoweringState) -> bool:
     )
 
 
-def _assign_new_container(
-    name: str, descriptor: data.Data, statement: ast.stmt, state: LoweringState
-) -> ast.stmt:
+def _assign_new_container(name: str, descriptor: data.Data, statement: ast.stmt, state: LoweringState) -> ast.stmt:
     """
     Binds the target of an assignment to a new container of a known type.
 
@@ -135,9 +133,7 @@ def _assign_new_container(
     return statement
 
 
-def _fallback_with_exits(
-    statement: ast.stmt, state: LoweringState, reason: str, results: dict[str, data.Data]
-) -> None:
+def _fallback_with_exits(statement: ast.stmt, state: LoweringState, reason: str, results: dict[str, data.Data]) -> None:
     """
     Runs a statement that contains ``return``, or leaves a loop around it. The callback stores what to do, and the
     program does it afterwards (see :mod:`~dace.frontend.python.nextgen.canonical.exits`).

@@ -12,7 +12,7 @@ import builtins
 import inspect
 import math
 import sys
-from functools import lru_cache
+from functools import cache
 from typing import Any
 
 import numpy
@@ -22,9 +22,22 @@ from dace import dtypes
 #: Built-in functions that do not change anything, and return the same result if they are called again. Functions such as
 #: ``sum`` are not among them, since they can advance an iterator.
 _PURE_BUILTINS = (
-    (abs, bool, complex, divmod, enumerate, float, int, isinstance, len, pow, range, reversed, round, slice, str)
-    + (type, zip)
-)
+    abs,
+    bool,
+    complex,
+    divmod,
+    enumerate,
+    float,
+    int,
+    isinstance,
+    len,
+    pow,
+    range,
+    reversed,
+    round,
+    slice,
+    str,
+) + (type, zip)
 
 #: Functions of NumPy that modify an argument or call other functions
 _IMPURE_FUNCTIONS = frozenset(
@@ -52,7 +65,9 @@ SHADOWED, ARRAY = ShadowedName(), ShadowedName()
 _ARRAY_PROPERTIES = frozenset({"shape", "ndim", "size", "dtype", "itemsize", "nbytes"})
 
 #: Methods of arrays that change the array
-MODIFYING_METHODS = frozenset({"byteswap", "fill", "itemset", "partition", "put", "resize", "setfield", "setflags", "sort"})
+MODIFYING_METHODS = frozenset(
+    {"byteswap", "fill", "itemset", "partition", "put", "resize", "setfield", "setflags", "sort"}
+)
 
 
 def may_have_effects(node: ast.AST | None, global_vars: dict[str, Any]) -> bool:
@@ -120,7 +135,7 @@ def _is_pure_call(call: ast.Call, global_vars: dict[str, Any]) -> bool:
     return False
 
 
-@lru_cache(maxsize=None)
+@cache
 def _output_position(function: Any) -> int:
     """The number of positional arguments that a function of NumPy can have before the ``out`` argument."""
     try:

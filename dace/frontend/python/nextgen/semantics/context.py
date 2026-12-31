@@ -182,9 +182,7 @@ def name_facts(body: list[ast.stmt] | None, parameters: Mapping[str, bool] | Non
         frozenset(summary.definitions),
         frozenset(data_sourced),
         frozenset(_python_number_names(summary, parameters)),
-        frozenset(
-            name for name, each in summary.definitions.items() if len(each) > 1 or each[0].value is None
-        ),
+        frozenset(name for name, each in summary.definitions.items() if len(each) > 1 or each[0].value is None),
         frozenset(_foldable_names(summary)),
         {name: annotations[0] for name, annotations in summary.annotations.items()},
         {name: summary.reads.get(name, []) for name in summary.definitions},
@@ -297,9 +295,7 @@ def _is_proven(expression: sympy.Expr, ranges: Ranges, facts: SignFacts) -> bool
     factor = expression.expand().coeff(extremum) if extremum is not None else None
     if factor is None or not factor.is_number or factor == 0:
         return False
-    results = (
-        _is_proven(expression.expand().subs(extremum, argument), ranges, facts) for argument in extremum.args
-    )
+    results = (_is_proven(expression.expand().subs(extremum, argument), ranges, facts) for argument in extremum.args)
     # The expression is at least the smallest or the largest result
     return all(results) if isinstance(extremum, sympy.Min) == (factor > 0) else any(results)
 
@@ -645,8 +641,7 @@ class ProgramContext(Observed):
                     values[previous] = values[source_name]
             rename = astutils.ASTFindReplace({source_name: ast.Name(previous, ast.Load())})
             elements = [
-                rename.visit(astutils.copy_tree(each)) if isinstance(each, ast.AST) else each
-                for each in value.elements
+                rename.visit(astutils.copy_tree(each)) if isinstance(each, ast.AST) else each for each in value.elements
             ]
             value = StaticSequence(elements, value.kind)
         if self._refers_to(value, source_name):  # Through the elements of another sequence
@@ -798,7 +793,7 @@ class ProgramContext(Observed):
         :param names: The meaning of the names.
         :param live: The names that are live, or None if all of them are.
         """
-        for name, binding in names.bindings.items():
+        for name in names.bindings:
             if name == source_name or not self.live_names.contains(name, live):
                 continue
             if any(self.aliases.may_alias(each, container) for each in self._containers_of(name, names)):

@@ -357,7 +357,9 @@ def test_updates_in_map_resolve_conflicts():
     A, bins, result = np.arange(64.0), np.arange(64) % 4, np.zeros(4)
     histogram(A, bins, result)
     assert np.array_equal(result, [np.sum(A[k::4] ** 2) for k in range(4)])
-    memlets = [edge.data for edge, _ in histogram.to_sdfg(simplify=False).all_edges_recursive() if hasattr(edge.data, "wcr")]
+    memlets = [
+        edge.data for edge, _ in histogram.to_sdfg(simplify=False).all_edges_recursive() if hasattr(edge.data, "wcr")
+    ]
     assert any(memlet.wcr is not None for memlet in memlets)
 
 

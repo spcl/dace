@@ -1392,7 +1392,7 @@ def test_types_in_callbacks(function):
         array, outcome = np.arange(6.0), []
         arguments = [[1.5, 2.5], array] if function is list_named_like_keyword else [array]
         for _ in range(2):
-            outcome.append(_plain(program(*arguments)))
+            outcome.append(_plain(program(*arguments)))  # noqa: PERF401
         return copy.deepcopy([outcome, array, CALLS, KEPT])
 
     expected = run(function)
