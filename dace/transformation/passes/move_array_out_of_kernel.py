@@ -1257,6 +1257,13 @@ class MoveArrayOutOfKernel(ppl.Pass):
         handled = 0
         moved: OrderedSet = OrderedSet()
         for name, desc, owner, kernels in candidates:
+            # One thread leaves the array for the kernel after it: a register would end with the first kernel
+            if (
+                len(kernels) > 1
+                and desc.storage == dtypes.StorageType.GPU_Global
+                and all(entry.map.range.num_elements() == 1 for entry, state in kernels)
+            ):
+                continue
             registers = fits_registers(desc, array_limit(owner, self.register_limit))
             if registers and python_backend and indexed_at_run_time(owner, name):
                 registers = False

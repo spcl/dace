@@ -935,6 +935,28 @@ def test_a_transient_shared_by_two_kernels_is_refused():
         lift(sdfg)
 
 
+# Reproducer (never remove): ``buf`` became a register, an array on the host stack that both kernels got a pointer to
+def test_an_array_that_one_thread_hands_to_the_next_kernel_stays_in_device_memory():
+    sdfg = dace.SDFG("handed_on")
+    for name in "AB":
+        sdfg.add_array(name, [1], dace.float64, storage=GLOBAL)
+    sdfg.add_transient("buf", [2], dace.float64, storage=GLOBAL)
+    fill, use = sdfg.add_state(is_start_block=True), sdfg.add_state()
+    sdfg.add_edge(fill, use, dace.InterstateEdge())
+    entry, exit_node = fill.add_map("fill", dict(i="0:1"), schedule=GPU_DEVICE)
+    write, buf = fill.add_tasklet("write", {"a"}, {"o"}, "o = a"), fill.add_access("buf")
+    fill.add_memlet_path(fill.add_read("A"), entry, write, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    fill.add_edge(write, "o", buf, None, dace.Memlet("buf[1]"))
+    fill.add_nedge(buf, exit_node, dace.Memlet())
+    entry, exit_node = use.add_map("use", dict(i="0:1"), schedule=GPU_DEVICE)
+    read, buf = use.add_tasklet("read", {"a"}, {"o"}, "o = a"), use.add_access("buf")
+    use.add_nedge(entry, buf, dace.Memlet())
+    use.add_edge(buf, None, read, "a", dace.Memlet("buf[1]"))
+    use.add_memlet_path(read, exit_node, use.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
+    MoveArrayOutOfKernel().apply_pass(sdfg, {})
+    assert sdfg.arrays["buf"].storage == GLOBAL and tuple(sdfg.arrays["buf"].shape) == (2,)
+
+
 def test_code_mentioning_the_name_without_subscripting_it_is_returned_verbatim():
     """A name that only appears as a substring must not count as a rewrite, not even through reformatting."""
     code = "x+1 if tmp_flag else 0"
@@ -2141,6 +2163,7 @@ if __name__ == "__main__":
     test_two_nests_defining_the_same_name_are_each_lifted_once()
     test_a_transient_inside_a_loop_of_the_nested_body_is_lifted()
     test_a_transient_shared_by_two_kernels_is_refused()
+    test_an_array_that_one_thread_hands_to_the_next_kernel_stays_in_device_memory()
     test_code_mentioning_the_name_without_subscripting_it_is_returned_verbatim()
     test_a_small_accumulator_is_lifted_not_demoted()
     test_a_contiguous_lifted_accumulator_sums_each_row()
