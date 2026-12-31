@@ -6,6 +6,7 @@ Conditions that a program checks before an operation, for exceptions of Python a
 import ast
 
 from dace import symbolic
+from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.nextgen.canonical import cpa
 from dace.frontend.python.nextgen.lowering.registry import LoweringState, lower_statement
@@ -32,6 +33,18 @@ def raise_if(condition: str, exception: str, message: str, statement: ast.stmt, 
     _raise_if(condition, exception, message, statement, state)
 
 
+def check(condition: str, exception: str, message: str, statement: ast.stmt, state: LoweringState) -> None:
+    """
+    Raises a built-in exception if a condition is true when the program runs, in the strict Python mode
+    (``frontend.strict_python``). Without it, the program does not check the condition: such a check is a branch that
+    leaves the program, which prevents loops from being parallelized.
+
+    See :func:`raise_if` for the parameters.
+    """
+    if Config.get_bool("frontend", "strict_python"):
+        _raise_if(condition, exception, message, statement, state)
+
+
 def _raise_if(condition: str | None, exception: str, message: str, statement: ast.stmt, state: LoweringState) -> None:
     code = ast.parse(f"raise {exception}({message!r})").body[0]
     result = cpa.OpaqueStmt(code, f"[runtime-check] {message}", {exception}, set())
@@ -47,8 +60,8 @@ def check_broadcast(
 ) -> None:
     """
     Raises the exception of NumPy when the program runs, if a dimension of an operand has neither the size of the result
-    nor size 1.
+    nor size 1. The program only checks this in the strict Python mode.
     """
     code, expected = (f"({astutils.unparse(astutils.symbolic_ast(each)).strip()})" for each in (size, target))
     message = f"operands could not be broadcast together: a dimension has size {size} instead of {target}"
-    raise_if(f"{code} != {expected} and {code} != 1", "ValueError", message, statement, state)
+    check(f"{code} != {expected} and {code} != 1", "ValueError", message, statement, state)

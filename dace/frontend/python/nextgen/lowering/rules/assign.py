@@ -269,11 +269,14 @@ def _lower_unpacking(statement: ast.Assign, state: LoweringState) -> None:
 
 
 def _check_unpacked_length(length: Any, count: int, statement: ast.Assign, state: LoweringState) -> None:
-    """Raises an exception at run time if an array with a symbolic size does not have the right number of elements."""
+    """
+    Raises an exception at run time if an array with a symbolic size does not have the right number of elements, in the
+    strict Python mode.
+    """
     size = astutils.unparse(astutils.symbolic_ast(length)).strip()
     for operator, problem in ((">", "too many"), ("<", "not enough")):
         message = f"{problem} values to unpack (expected {count})"
-        runtime_checks.raise_if(f"{size} {operator} {count}", "ValueError", message, statement, state)
+        runtime_checks.check(f"{size} {operator} {count}", "ValueError", message, statement, state)
 
 
 def _raise_unpacking_error(length: int, count: int, statement: ast.Assign, state: LoweringState) -> None:

@@ -268,7 +268,9 @@ PROGRAMS = [
 
 @pytest.mark.parametrize("function, arguments", PROGRAMS, ids=lambda each: getattr(each, "__name__", None))
 def test_program(function, arguments):
-    _check(function, *arguments)
+    """The programs run in the strict Python mode, which checks sizes that are only known when a program runs."""
+    with dace.config.set_temporary("frontend", "strict_python", value=True):
+        _check(function, *arguments)
 
 
 def test_loop_variable_in_tasklet():

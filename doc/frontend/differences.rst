@@ -177,7 +177,8 @@ What still differs from Python
   another object that the program uses afterwards, there is an error (see :ref:`rebound-values`).
 - Integers have a fixed size, so that large values overflow as they do in NumPy.
 - An operation on an element of an integer array and a constant that does not fit into its type raises an
-  ``OverflowError``, as in NumPy: ``a[0] + 200`` if ``a`` has the type ``int8``. In contrast to NumPy, the assignment
+  ``OverflowError``, as in NumPy: ``a[0] + 200`` if ``a`` has the type ``int8``. A Python integer that is not a constant
+  (``a[0] + n``) wraps around, unless ``frontend.strict_python`` is enabled. In contrast to NumPy, the assignment
   ``a[0] = 200`` wraps around, and an argument that is a NumPy scalar can behave like a Python number.
 - Parallel sums of floating-point numbers can differ from the Python loop in the last bits, because the threads add the
   numbers in another order. Updates with ``-=`` and ``/=`` in parallel maps are reductions as well.
@@ -224,7 +225,11 @@ What still differs from Python
   ``bitwise_or``, ``bitwise_xor``, ``logical_and`` and ``logical_or`` update the array in any order, which can change
   rounding errors.
 - Two arrays with different symbolic sizes can be broadcast if one of the sizes is 1 when the program runs. If the sizes do
-  not fit, there is a ``ValueError``, also for an array without elements and one with a single element.
+  not fit, the program accesses memory outside of the smaller array, as for slices. With ``frontend.strict_python``,
+  there is a ``ValueError``, also for an array without elements and one with a single element. The same applies to the
+  number of values that is assigned through a mask (``a[mask] = b``), and to the number of elements of an array with a
+  symbolic size that is unpacked (``x, y = b``). Sizes that do not fit and are known when the program is compiled are
+  always errors.
 - ``not a`` and ``a and b`` of arrays are computed for each element.
 - ``np.maximum(x, y)`` and ``np.minimum(x, y)`` return ``y`` if one of the values is NaN, which avoids another
   comparison for each element. In NumPy, they return NaN. Updates of a minimum or maximum in a map ignore NaN.

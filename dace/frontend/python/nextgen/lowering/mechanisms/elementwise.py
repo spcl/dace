@@ -67,7 +67,7 @@ def check_operands(
 ) -> None:
     """
     Checks that every dimension of the operands has the size of the result or size 1. If this is only known when the
-    program runs, the check is part of the program, before the operation.
+    program runs, the check is part of the program in the strict Python mode, before the operation.
 
     :raises UnsupportedFeatureError: If an operand never fits, so that NumPy raises the exception.
     """
@@ -175,13 +175,17 @@ def _check_operands_of_operator(value: ast.BinOp, statement: ast.stmt, state: Lo
 def _check_python_integers(value: ast.BinOp, operand_values: list, statement: ast.stmt, state: LoweringState) -> None:
     """
     Emits a check for the value of a Python integer in an operation with an array of narrower integers, which NumPy
-    converts to the type of the array. There is no check for scalars, as it could prevent loops from being parallelized.
+    converts to the type of the array. A value that is not a constant is only checked if ``frontend.strict_python`` is
+    enabled. There is no check for scalars.
     """
     for side, array in zip((value.left, value.right), reversed(operand_values)):
         if not isinstance(array, data.Array) or not state.inference.is_python_number(side):
             continue
         dtype = numpy.dtype(array.dtype.type)
-        if dtype.kind not in "iu" or dtype.itemsize == 8 or state.inference.infer(side).dtype != dtypes.int64:
+        inferred = state.inference.infer(side)
+        if dtype.kind not in "iu" or dtype.itemsize == 8 or inferred.dtype != dtypes.int64:
+            continue
+        if inferred.kind != "constant" and not Config.get_bool("frontend", "strict_python"):
             continue
         code, limits = f"({astutils.unparse(side)})", numpy.iinfo(dtype)
         message = f"Python integer out of bounds for {dtype}"

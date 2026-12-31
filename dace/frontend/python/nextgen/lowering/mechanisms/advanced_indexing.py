@@ -422,7 +422,7 @@ def _emit_masked_scatter(
         state.emitter.emit_tasklet(f"masked_write_{line}", code, inputs, outputs)
 
     selected = _emit_selection(region, mask_container, state, write)
-    runtime_checks.raise_if(
+    runtime_checks.check(
         f"{selected} != ({symbolic.symstr(count)}) and ({symbolic.symstr(count)}) != 1",
         "ValueError",
         "NumPy boolean array indexing assignment: the mask selects another number of elements than the value has",

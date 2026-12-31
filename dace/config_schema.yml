@@ -876,17 +876,26 @@ required:
                     each time before it uses a slice whose bounds are outside
                     of the array, for all bounds that may be out of range
                     according to the surrounding loops and maps, conditions,
-                    and assertions; and (2) raises a ``ZeroDivisionError``
+                    and assertions; (2) raises a ``ZeroDivisionError``
                     before it divides a Python number by zero (``/``, ``//``
-                    and ``%``), unless the divisor is known to be nonzero. A
-                    loop that contains such a check is not converted to a map,
-                    so that programs can run slower. If disabled (default),
-                    there are no such checks: a slice out of range accesses
+                    and ``%``), unless the divisor is known to be nonzero;
+                    (3) raises a ``ValueError`` if arrays with symbolic sizes
+                    cannot be broadcast, if a mask selects another number of
+                    elements than the assigned array has, or if an array that
+                    is unpacked has another number of elements than there are
+                    targets; and (4) raises an ``OverflowError`` for a Python
+                    integer that does not fit into the type of the integer
+                    array it is combined with. A loop that contains such a
+                    check is not converted to a map, so that programs can run
+                    slower. If disabled (default), there are no such checks: a
+                    slice out of range or a size that does not fit accesses
                     memory outside of the array, a floating-point division by
-                    zero gives infinity or NaN as in NumPy, and an integer
-                    division by zero is undefined. Slices that are always out of
-                    range are errors, and a division by a constant zero raises,
-                    in both cases. Only applies to the new Python frontend.
+                    zero gives infinity or NaN as in NumPy, an integer division
+                    by zero is undefined, and integers wrap around. Errors that
+                    are known when the program is compiled are raised in both
+                    cases: slices and sizes that never fit, a division by a
+                    constant zero, and a constant integer that is out of range.
+                    Only applies to the new Python frontend.
 
             verbose_errors:
                 type: bool

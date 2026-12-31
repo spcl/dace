@@ -17,6 +17,13 @@ from dace.transformation.interstate import LoopToMap
 N, M = dace.symbol("N"), dace.symbol("M")
 
 
+@pytest.fixture
+def strict_python():
+    """Runs a test in the mode in which a program checks values that are only known when it runs."""
+    with dace.config.set_temporary("frontend", "strict_python", value=True):
+        yield
+
+
 def _run(function, args):
     try:
         return function(*args)
@@ -151,6 +158,7 @@ def test_mask_of_one_axis():
         compare(program, VALUES.reshape(6, 1).copy(), VALUES > 2, np.zeros((6, 1)))
 
 
+@pytest.mark.usefixtures("strict_python")
 @pytest.mark.parametrize("count", [1, 2, 3])
 def test_number_of_masked_values(count):
     def program(A, mask, v):
@@ -260,6 +268,7 @@ def test_split_returns_views():
 # Broadcasting
 
 
+@pytest.mark.usefixtures("strict_python")
 @pytest.mark.parametrize("sizes", [(6, 6), (6, 1), (1, 6), (6, 3), (1, 1)])
 def test_symbolic_sizes(sizes):
     def program(A: dace.float64[N], B: dace.float64[M]):
@@ -270,6 +279,7 @@ def test_symbolic_sizes(sizes):
     compare(program, *(np.arange(1.0, size + 1) for size in sizes))
 
 
+@pytest.mark.usefixtures("strict_python")
 @pytest.mark.parametrize("sizes", [(6, 6), (6, 1), (1, 6), (6, 3)])
 def test_target_with_symbolic_size(sizes):
     def program(A: dace.float64[N], B: dace.float64[M]):
@@ -279,6 +289,7 @@ def test_target_with_symbolic_size(sizes):
     compare(program, *(np.arange(1.0, size + 1) for size in sizes))
 
 
+@pytest.mark.usefixtures("strict_python")
 @pytest.mark.parametrize("bounds", [(3, 3), (3, 1), (3, 2), (-3, 3)])
 def test_sizes_of_slices(bounds):
     def program(A, B, n, m):
@@ -288,6 +299,7 @@ def test_sizes_of_slices(bounds):
     compare(program, VALUES, VALUES * 2, *bounds)
 
 
+@pytest.mark.usefixtures("strict_python")
 def test_check_in_nested_map():
     @dace.program
     def program(A: dace.float64[N], indices: dace.int64[4], size: dace.int64, out: dace.float64[4, 4]):
@@ -540,6 +552,7 @@ def test_type_of_argument_is_not_cached():
             program(1.0, 0.0)
 
 
+@pytest.mark.usefixtures("strict_python")
 def test_integers_out_of_bounds():
     def literal(A):
         return A + 200
@@ -555,6 +568,32 @@ def test_integers_out_of_bounds():
     compare(variable, np.arange(3, dtype=np.int8), 200)
     compare(variable, np.arange(3, dtype=np.int8), 100)
     compare(comparison, np.arange(3, dtype=np.uint8))
+
+
+def test_sizes_and_values_are_not_checked_by_default():
+    """
+    Without ``frontend.strict_python``, a program does not check sizes and values that are only known when it runs, so
+    that it contains no branch that raises an exception. Errors that are known when it is compiled are still raised.
+    """
+
+    @dace.program
+    def program(A: dace.float64[N], B: dace.float64[M], C: dace.int8[3], mask: dace.bool[N], n: dace.int64):
+        A[mask] = B
+        first, second = B
+        return A * B + first + second, C + n
+
+    @dace.program
+    def constant(C: dace.int8[3]):
+        return C + 200
+
+    arguments = np.ones(4), np.ones(2), np.ones(3, np.int8), np.full(4, True), 5
+    for strict in (False, True):
+        with dace.config.set_temporary("frontend", "strict_python", value=strict):
+            sdfg = program.to_sdfg(*arguments, simplify=False)
+        raised = [text for text in sdfg.callback_sources.values() if "raise " in text]
+        assert len(raised) > 3 if strict else not raised
+    with pytest.raises(OverflowError):
+        constant(np.ones(3, np.int8))
 
 
 if __name__ == "__main__":
