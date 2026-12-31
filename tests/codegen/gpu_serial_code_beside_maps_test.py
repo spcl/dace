@@ -173,7 +173,8 @@ def fill_own_array(size: int) -> Build:
 
 
 def push_then_pop(body: dace.SDFG) -> None:
-    body.add_stream("Q", dace.int32, buffer_size=ROWS * THREADS, storage=GLOBAL, transient=True)
+    # Every block of the device pushes, not one per iteration of the kernel map
+    body.add_stream("Q", dace.int32, buffer_size=2**16, storage=GLOBAL, transient=True)
     push = body.add_state("push", is_start_block=True)
     add_map(push, Schedule.GPU_ThreadBlock, THREADS, "o = v", {"v": "A[j]"}, "Q[0]")
     pop = body.add_state_after(push)
