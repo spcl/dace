@@ -5,6 +5,7 @@ universal functions, and operators of Python numbers and NumPy scalars.
 """
 
 import copy
+import re
 import warnings
 
 import numpy as np
@@ -349,6 +350,71 @@ def test_division(operands):
     with dace.config.set_temporary("frontend", "strict_python", value=True):
         for each in (divide, floor, modulo):
             compare(each, *operands)
+
+
+def test_operator_with_none():
+    """An operator with None raises the exception of Python when it runs, also if the code is not simplified."""
+
+    @dace.program
+    def program(A: dace.float64[3], value: float | None, apply: dace.bool_):
+        if apply:
+            return A * value
+        return A + 1
+
+    A = np.arange(3.0)
+    sdfg = program.to_sdfg(A, None, True, simplify=False)
+    np.testing.assert_array_equal(sdfg(A=A, apply=False), A + 1)
+    with pytest.raises(TypeError, match=re.escape("unsupported operand type(s) for *: 'float' and 'NoneType'")):
+        sdfg(A=A, apply=True)
+
+
+def test_array_with_another_type():
+    """A copy of an array with another element type converts the elements, also if the code is not simplified."""
+
+    @dace.program
+    def program(A: dace.float64[4]):
+        B = np.array(A, dtype=np.int32)
+        C = np.asarray(A, dtype=np.float32)
+        return B, C
+
+    A = np.arange(4.0) + 0.75
+    B, C = program.to_sdfg(simplify=False)(A=A)
+    assert B.dtype == np.int32 and C.dtype == np.float32
+    np.testing.assert_array_equal(B, A.astype(np.int32))
+    np.testing.assert_array_equal(C, A.astype(np.float32))
+
+
+def test_result_of_function_with_another_type():
+    """The integer that a function returns is converted to the type of the array, also if the code is not simplified."""
+
+    def double(value):
+        return value * 2
+
+    @dace.program
+    def program(A: dace.float64[4]):
+        for i in range(4):
+            A[i] = double(i)
+
+    A = np.zeros(4)
+    program.to_sdfg(simplify=False)(A=A)
+    np.testing.assert_array_equal(A, [0.0, 2.0, 4.0, 6.0])
+
+
+def test_masked_ufunc_into_returned_array():
+    """The output of a ufunc with a mask can be the array that the program returns, also if the code is not simplified."""
+
+    @dace.program
+    def program(A: dace.float64[6]):
+        C = np.full(6, -1.0)
+        np.add(A, A, C, where=A > 2)
+        return C, np.add.accumulate(A)
+
+    A = np.arange(6.0)
+    sdfg = program.to_sdfg(simplify=False)
+    sdfg.validate()
+    C, accumulated = sdfg(A=A)
+    np.testing.assert_array_equal(C, [-1.0, -1.0, -1.0, 6.0, 8.0, 10.0])
+    np.testing.assert_array_equal(accumulated, np.add.accumulate(A))
 
 
 def test_division_by_zero_is_not_checked_by_default():

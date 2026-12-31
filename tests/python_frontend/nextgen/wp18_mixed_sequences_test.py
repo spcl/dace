@@ -12,6 +12,7 @@ import pytest
 
 import dace
 from dace import data
+from tests.callback_report import generated_callbacks
 
 
 def described(value):
@@ -168,7 +169,8 @@ def test_optional_number(function, hint):
     for arguments in given + [()] * (function is replaced_none):
         A = np.arange(3.0)
         np.testing.assert_array_equal(program(A, *arguments), function(A, *arguments))
-        assert not program.to_sdfg(A, *arguments, simplify=False).callback_sources
+        # The operation with None, which does not run, raises an exception. This is not a callback
+        assert not generated_callbacks(program.to_sdfg(A, *arguments, simplify=False))
 
 
 def local_hint(A):

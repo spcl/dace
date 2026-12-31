@@ -91,11 +91,43 @@ def emit_computation(target: DataAccess, value: ast.expr, statement: ast.stmt, s
         if any(isinstance(each, (ast.Tuple, ast.List)) for each in operands):
             raise state.context.unsupported("Generated code does not support operators on sequences", value, "operator")
     if isinstance(value, ast.BinOp):
+        if _raise_for_none(value, statement, state):
+            return
         _check_operands_of_operator(value, statement, state)
     value = replace_boolean_inversion(value, state)
     code, operands = substitute_data_operands(value, state)
     code = _cast_operands(code, value, state)
     emit_elementwise(target, code, operands, statement, state)
+
+
+def _raise_for_none(value: ast.BinOp, statement: ast.stmt, state: LoweringState) -> bool:
+    """
+    Raises the exception of Python for an operator on a number and None (``a * None``), instead of computing it. A
+    program only contains such an operation in code that does not run, as in ``given = x is not None`` followed by
+    ``if given: a * x``, where the condition is a value of the program.
+
+    :return: True if the operation raises an exception.
+    """
+    if state.emitter.in_dataflow_scope:
+        return False
+    samples = []
+    for operand in (state.inference.infer(value.left), state.inference.infer(value.right)):
+        if operand.kind == "constant":
+            samples.append(operand.value)
+        elif operand.is_data and issubclass(operand.descriptor.dtype.type, numpy.number | numpy.bool_):
+            samples.append(operand.descriptor.dtype.type(1).item())
+        elif operand.kind == "symbolic":
+            samples.append(1)
+        else:
+            return False
+    if not any(sample is None for sample in samples):
+        return False
+    try:
+        BINARY_OPERATORS[type(value.op)](*samples)
+    except TypeError as error:
+        runtime_checks.raise_error("TypeError", str(error), statement, state)
+        return True
+    return False
 
 
 def _check_operands_of_operator(value: ast.BinOp, statement: ast.stmt, state: LoweringState) -> None:
@@ -444,8 +476,8 @@ def emit_copy(target: DataAccess, source: DataAccess, statement: ast.stmt | None
 
 
 def _converts_elements(source: data.Data, target: data.Data) -> bool:
-    """Whether a copy between two arrays converts their elements to another type."""
-    if not isinstance(source, data.Array) or not isinstance(target, data.Array):
+    """Whether a copy between two arrays or numbers converts their elements to another type."""
+    if not isinstance(source, data.Array | data.Scalar) or not isinstance(target, data.Array | data.Scalar):
         return False
     types = {source.dtype, target.dtype}
     return len(types) == 2 and all(issubclass(each.type, numpy.number | numpy.bool_) for each in types)
