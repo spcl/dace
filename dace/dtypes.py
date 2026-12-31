@@ -144,6 +144,10 @@ class ScheduleType(ExtensibleAttributeEnum):
         chunk_size: int = 0
         #: Number of (outermost) map dimensions to collapse into the parallel range.
         collapse: int = 1
+        #: Give each thread its own copy of the array pointers and symbols that the map uses (the arrays themselves
+        #: remain shared). Otherwise, threads read them through the shared variables. A compiler then has to assume that
+        #: some stores in the map change them, e.g., all stores to 8-bit types, which prevents vectorization.
+        firstprivate: bool = True
 
     @dataclass(frozen=True)
     class CPU_Persistent:
