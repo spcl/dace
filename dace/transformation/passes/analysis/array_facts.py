@@ -20,6 +20,7 @@ consumer's conflict query as axioms instantiated over the array reads the query 
 """
 
 import ast
+import itertools
 from collections import Counter
 from collections.abc import Collection, Iterable
 from typing import Any, NamedTuple
@@ -2593,37 +2594,41 @@ def fact_axioms(facts: Iterable[Fact], arrays: dict[str, Any], terms: list[Any],
     return axioms
 
 
-def row_injective_axioms(name: str, terms: list[Any]) -> list:
-    """``A[r][x] != A[r][y]`` for ``x != y``, over every pair of two-dimensional reads ``A[r][x]`` in ``terms``."""
-    reads: dict[str, Any] = {}
+def element_reads(name: str, terms: list[Any]) -> list[tuple[Any, list[Any]]]:
+    """Every read of one element of ``name``, a container of two or more dimensions, in ``terms``, with its indices. A
+    read with fewer indices is a row, which no premise compares."""
+    reads: dict[str, tuple[Any, list[Any]]] = {}
     pending = list(terms)
     while pending:
         term = pending.pop()
+        if z3.is_quantifier(term):
+            continue  # the index is bound in the summand, no term of the query
         pending += term.children()
-        if z3.is_select(term) and z3.is_select(term.arg(0)) and str(term.arg(0).arg(0)) == name:
-            reads.setdefault(term.sexpr(), term)
-    pairs = list(reads.values())
+        if not (z3.is_select(term) and z3.is_int(term)):
+            continue
+        root, indices = term, []
+        while z3.is_select(root):
+            indices.insert(0, root.arg(1))
+            root = root.arg(0)
+        if str(root) == name and len(indices) > 1:
+            reads.setdefault(term.sexpr(), (term, indices))
+    return list(reads.values())
+
+
+def row_injective_axioms(name: str, terms: list[Any]) -> list:
+    """``A[r][x] != A[r][y]`` for ``x != y``, over every pair of reads ``A[r][x]`` in ``terms``; ``r`` stands for all
+    indices before the last."""
     return [
-        z3.Implies(z3.And(a.arg(0).arg(1) == b.arg(0).arg(1), a.arg(1) != b.arg(1)), a != b)
-        for x, a in enumerate(pairs)
-        for b in pairs[x + 1 :]
+        z3.Implies(z3.And(*[r == s for r, s in zip(first[:-1], second[:-1])], first[-1] != second[-1]), a != b)
+        for (a, first), (b, second) in itertools.combinations(element_reads(name, terms), 2)
     ]
 
 
 def column_injective_axioms(name: str, terms: list[Any]) -> list:
     """``A[x][c] != A[y][c]`` for ``x != y``, over every pair of two-dimensional reads ``A[x][c]`` in ``terms``."""
-    reads: dict[str, Any] = {}
-    pending = list(terms)
-    while pending:
-        term = pending.pop()
-        pending += term.children()
-        if z3.is_select(term) and z3.is_select(term.arg(0)) and str(term.arg(0).arg(0)) == name:
-            reads.setdefault(term.sexpr(), term)
-    pairs = list(reads.values())
     return [
-        z3.Implies(z3.And(a.arg(1) == b.arg(1), a.arg(0).arg(1) != b.arg(0).arg(1)), a != b)
-        for x, a in enumerate(pairs)
-        for b in pairs[x + 1 :]
+        z3.Implies(z3.And(first[1] == second[1], first[0] != second[0]), a != b)
+        for (a, first), (b, second) in itertools.combinations(element_reads(name, terms), 2)
     ]
 
 

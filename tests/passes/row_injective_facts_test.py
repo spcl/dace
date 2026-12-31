@@ -5,11 +5,14 @@ per-k-point G-to-grid maps ``nlk``). Declared, it proves a scatter through one r
 through a whole copy of the row; undeclared, ``ScatterToGuardedMaps`` checks every row once at the entry."""
 
 import numpy as np
+import z3
 
 import dace
 from dace import PremiseKind as P
+from dace import symbolic
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.symbolic import DistinctGroup, FactKind, Premise
+from dace.transformation.passes.analysis import array_facts, smt_dependence
 from dace.transformation.passes.parallelization.contracts.guarded_scatter import ScatterToGuardedMaps
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
@@ -101,7 +104,33 @@ def test_the_row_guard_checks_every_row_once_at_the_entry_and_falls_back_on_a_re
         assert np.array_equal(y, ref)
 
 
+def follows(reads: list[str], assumed: list[z3.BoolRef], claim) -> bool:
+    """Whether the row premise on ``A`` and ``assumed`` prove ``claim`` of the terms of ``reads``."""
+    symbols, arrays = {}, {}
+    terms = [smt_dependence._sympy_to_z3(symbolic.pystr_to_symbolic(read), symbols, arrays) for read in reads]
+    solver = z3.Solver()
+    solver.add(*array_facts.fact_axioms([("A", ROW)], arrays, terms, symbols), *assumed, z3.Not(claim(*terms)))
+    return solver.check() == z3.unsat
+
+
+# Reproducer (never remove): the reads A[b, r, x] and A[b, q, x] told Z3 that the whole rows r and q differ, which the
+# premise does not say
+def test_two_equal_rows_of_a_three_dimensional_table_are_allowed():
+    q, r = z3.Ints("q r")
+    assert not follows(["A[b, r, x]", "A[b, q, x]"], [q != r], lambda a, b: a.arg(0) != b.arg(0))
+    assert not follows(["A[b, r, x]", "A[b, q, x]"], [q != r], lambda a, b: a != b)
+
+
+def test_two_entries_of_one_row_differ_in_a_table_of_any_rank():
+    x, y = z3.Ints("x y")
+    for row in ("r", "b, r"):
+        assert follows([f"A[{row}, x]", f"A[{row}, y]"], [x != y], lambda a, b: a != b)
+    assert not follows(["A[r, x]", "A[q, y]"], [x != y], lambda a, b: a != b)
+
+
 if __name__ == "__main__":
+    test_two_equal_rows_of_a_three_dimensional_table_are_allowed()
+    test_two_entries_of_one_row_differ_in_a_table_of_any_rank()
     test_a_row_injective_fact_holds_of_a_two_dimensional_table_and_serializes()
     test_a_scatter_through_one_row_maps_its_inner_loop_and_keeps_the_outer_one()
     test_a_scatter_through_a_copied_row_maps_under_the_declared_fact()
