@@ -272,8 +272,8 @@ def get_reduction_schedule(
     else:
         # we are reducing a non-contiguous dimension
 
-        # Each lane of a warp computes one output value, and the warps of the block share the reduced axis. The
-        # expansion places the tiles of the output one warp size apart.
+        # Each lane of a warp computes one output value. The warps of the block share the reduced axis.
+        # The expansion places the output tiles one warp size apart.
         schedule.grid = shape[: axes[0]]  # add all leading dimensions into the grid
         grid_dim = symbolic.int_ceil(shape[contiguous_dimension], warp_size)
         schedule.grid.append(grid_dim)

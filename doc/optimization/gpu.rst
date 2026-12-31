@@ -116,10 +116,20 @@ of the shared array will be outside the thread-block map (such that the copy is 
 
 .. _gpu_code_generators:
 
-**Code generators**: The :envvar:`compiler.cuda.implementation` configuration entry chooses between two GPU code
-generators, ``new`` (the default) and ``old``. ``new`` runs all GPU work on one stream. The host waits only before it
-uses results of the GPU, and the threads of a kernel wait only where they access each other's data. The next two
-paragraphs describe ``old``.
+**Code generators**: DaCe has two GPU code generators. The :envvar:`compiler.cuda.implementation` configuration
+entry selects ``new`` (the default) or ``old``.
+
+The ``new`` generator works in two steps. First, passes change the SDFG:
+
+* Copies become copy library nodes.
+* All GPU work goes on one GPU stream.
+* The host waits become synchronization nodes. The host waits only where it must, for example before it reads GPU
+  results.
+* The barriers in kernels become synchronization nodes. Threads wait only where they access each other's data.
+
+Then the generator prints the SDFG. It adds no copy, stream or host wait of its own.
+
+The next two paragraphs (**Streams** and **Synchronization**) describe the ``old`` generator.
 
 **Streams**: Streams are used to overlap computation and data transfer. During code generation, DaCe will automatically
 infer the streams that are needed for each kernel, and will create them.

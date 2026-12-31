@@ -622,7 +622,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
             return
         elif nodedesc.storage == dtypes.StorageType.Register and nodedesc.dtype == dtypes.gpuStream_t:
-            # The stream array aliases the context's streams; a pointer, so nested SDFGs take ``gpuStream_t*``
+            # Point at the streams of the context. Nested SDFGs then take ``gpuStream_t*``.
             stream_type = dtypes.pointer(dtypes.gpuStream_t)
             declaration = VariableType(stream_type).declare(name)
             allocation_stream.write(f"{declaration} = __state->gpu_context->streams;\n", cfg, state_id, node)
@@ -1628,7 +1628,7 @@ class CPUCodeGen(TargetCodeGenerator):
                 local_name,
                 defined,
                 memlet_type.dtype,
-                # A launch may take its stream under the name of another launch around it
+                # Nested launches may take the stream under the same name
                 allow_shadowing=allow_shadowing or desc.dtype == dtypes.gpuStream_t,
                 read_only=memlet_type.read_only,
             )

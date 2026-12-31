@@ -4,7 +4,7 @@ from dace.codegen import common
 
 
 def cmake_packages_for_backend() -> list[str]:
-    """HIP builds find their toolchain in the runtime CMake file; ``FindCUDA`` would fail without a CUDA toolkit."""
+    """Returns no package for HIP, because ``FindCUDA`` fails without a CUDA toolkit."""
     return [] if common.get_gpu_backend() == "hip" else ["CUDA"]
 
 
@@ -27,7 +27,7 @@ class CUDA:
 
 
 class TaskletProperty:
-    """An environment that needs nothing, and only says something of its tasklets."""
+    """Base of the environments that only mark a property of a tasklet."""
 
     cmake_minimum_version = None
     cmake_packages = []
@@ -47,32 +47,29 @@ class TaskletProperty:
 
 @dace.library.environment
 class CooperativeLaunch(TaskletProperty):
-    """Of a tasklet that makes the blocks of a grid wait for each other: the device must run all of them at once, so
-    the kernel around it is launched cooperatively."""
+    """Marks a tasklet that makes the blocks of a grid wait for each other. Its kernel is launched cooperatively."""
 
 
 @dace.library.environment
 class BlockBarrier(TaskletProperty):
-    """Of a tasklet that contains a barrier of the thread block, and shared memory of its own around it."""
+    """Marks a tasklet with a block barrier and shared memory of its own."""
 
 
 @dace.library.environment
 class BlockCollective(TaskletProperty):
-    """Of a tasklet that the threads of a block run together: it waits for all of them before it starts, and gives all of
-    them the same outputs, complete when it ends."""
+    """Marks a tasklet that waits for all threads of a block, then gives all of them the same complete outputs."""
 
 
 @dace.library.environment
 class BlockShare(TaskletProperty):
-    """Of a tasklet that is complete only when every thread of the block ran it, as each does a part (e.g., copies a
-    part of the elements). It does not wait for the other threads."""
+    """Marks a tasklet where each thread of a block does a part. It is complete when all did. It does not wait."""
 
 
 @dace.library.environment
 class QueueTask(TaskletProperty):
-    """Of a tasklet that counts the open tasks of a queue or ends one, while other threads push and pop."""
+    """Marks a tasklet that counts or ends open tasks of a queue while other threads push and pop."""
 
 
 @dace.library.environment
 class QueueReset(TaskletProperty):
-    """Of a tasklet that empties the queue it writes to, which any thread may have pushed to before."""
+    """Marks a tasklet that empties its output queue. Any thread may have pushed to the queue before."""

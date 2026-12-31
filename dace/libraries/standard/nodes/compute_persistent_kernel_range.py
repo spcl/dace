@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""``ComputePersistentKernelRange``: the host computes how many thread blocks of a cooperative kernel fit the device,
-before launching it."""
+"""Before the launch of a cooperative kernel, the host counts how many of its blocks fit the device."""
 
 import dace
 from dace import dtypes, library, nodes, properties
@@ -12,14 +11,12 @@ RESIDENT_BLOCKS_CONNECTOR = "resident_blocks"
 
 
 def persistent_blocks_name(handle: str) -> str:
-    """The host function returning how many blocks of the persistent kernel whose map is labeled ``handle`` fit the
-    device, which the CUDA/HIP code generator emits next to the kernel's launcher."""
+    """Returns the name of the host function that counts the blocks of the kernel with map label ``handle``."""
     return f"__dace_persistent_blocks_{handle}"
 
 
 def sizing_code(handle: str, dynamic_shared_bytes: str = "0") -> str:
-    """The C++ code that sizes the kernel labeled ``handle``, whose blocks use ``dynamic_shared_bytes`` of dynamic shared
-    memory. The code generator, which plans the shared memory, sets them."""
+    """Returns the C++ code that sizes kernel ``handle``. The code generator sets ``dynamic_shared_bytes``."""
     return f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(handle)}(__state, {dynamic_shared_bytes});"
 
 
@@ -30,10 +27,9 @@ def is_sizing_code(code: str, handle: str) -> bool:
 
 @library.node
 class ComputePersistentKernelRange(nodes.LibraryNode):
-    """Writes to :data:`RESIDENT_BLOCKS_CONNECTOR` how many blocks of the cooperative kernel whose map is labeled
-    ``kernel_handle`` are resident on the device at once, within the share its
-    schedule asks for (``sm_fraction`` and ``blocks_per_sm``). The kernel's map range takes this count, so
-    all its blocks are resident and its grid barriers are legal.
+    """Writes how many blocks of a cooperative kernel fit the device to :data:`RESIDENT_BLOCKS_CONNECTOR`.
+
+    ``kernel_handle`` is the label of the kernel map. The map ranges over this count, so grid barriers are legal.
     """
 
     implementations = {}
@@ -63,7 +59,7 @@ class ComputePersistentKernelRange(nodes.LibraryNode):
 
 @library.register_expansion(ComputePersistentKernelRange, "native")
 class ExpandNative(ExpandTransformation):
-    """Calls the host function the CUDA/HIP code generator emits next to the kernel's launcher."""
+    """Calls the host function of :func:`persistent_blocks_name`."""
 
     environments = []
 
