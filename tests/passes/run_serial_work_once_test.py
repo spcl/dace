@@ -8,6 +8,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.transformation.passes.gpu_specialization.run_serial_work_once import RunSerialWorkOnce
+from dace.transformation.passes.lower_persistent_gpu_maps import LowerPersistentGPUMaps
 from tests.utils import generated
 
 GLOBAL = dtypes.StorageType.GPU_Global
@@ -117,21 +118,147 @@ def test_the_maps_of_a_kernel_still_decide_its_block_size():
     assert kernel.map.schedule.block_size is None
 
 
-# Reproducer (never remove): the elements that a state pushed were lost before the state that takes them (#2259 review 5, 7)
-def test_a_stream_keeps_the_elements_of_an_earlier_state():
-    def build(body):
-        body.add_stream("queue", dace.int32, buffer_size=64, storage=GLOBAL, transient=True)
-        body.add_transient("chunk", [THREADS], dace.int32, storage=SHARED)
-        seed = body.add_state("seed", is_start_block=True)
-        threads_map(seed, THREADS, "o = t", {}, "queue[0]")
-        take = body.add_state_after(seed, "take")
-        chunk = dace.Memlet("queue[0]", other_subset=f"0:{THREADS}", dynamic=True)
-        take.add_nedge(take.add_read("queue"), take.add_write("chunk"), chunk)
+def push(body: dace.SDFG, before=None, collect: bool = False) -> dace.SDFGState:
+    """A state in which each thread pushes its number, and ``collect`` moves the queue into ``A``."""
+    state = body.add_state(is_start_block=True) if before is None else body.add_state_after(before)
+    threads_map(state, THREADS, "o = t", {}, "queue[0]")
+    if collect:
+        queue = next(node for node in state.data_nodes() if node.data == "queue")
+        state.add_nedge(queue, state.add_write("A"), dace.Memlet(f"A[0:{THREADS}]", dynamic=True))
+    return state
 
-    sdfg = persistent_kernel("seeded", build)
+
+def pop_into(body: dace.SDFG, before: dace.SDFGState, target: str) -> None:
+    state = body.add_state_after(before)
+    chunk = dace.Memlet("queue[0]", other_subset=f"0:{THREADS}", dynamic=True)
+    state.add_nedge(state.add_read("queue"), state.add_write(target), chunk)
+
+
+def add_queue(body: dace.SDFG) -> None:
+    body.add_stream("queue", dace.int32, buffer_size=2**16, storage=GLOBAL, transient=True)
+
+
+def push_twice(body: dace.SDFG) -> None:
+    add_queue(body)
+    pop_into(body, push(body, push(body)), "A")
+
+
+def push_and_collect(body: dace.SDFG) -> None:
+    add_queue(body)
+    push(body, collect=True)
+
+
+def push_below(body: dace.SDFG) -> None:
+    inner = dace.SDFG("inner")
+    inner.add_array("A", [THREADS], dace.int32, storage=GLOBAL)
+    push_twice(inner)
+    state = body.add_state()
+    call = state.add_nested_sdfg(inner, {}, {"A"})
+    state.add_edge(call, "A", state.add_write("A"), None, dace.Memlet(f"A[0:{THREADS}]"))
+
+
+# Reproducer (never remove): a queue was emptied before each state that pushes, which lost the elements of earlier states
+# and loop iterations (#2259 review 5, 7 and review 8)
+@pytest.mark.parametrize("build, resets", ((push_twice, 0), (push_and_collect, 1), (push_below, 1)))
+def test_a_stream_is_emptied_only_where_its_elements_are_gone(build, resets):
+    sdfg = persistent_kernel(build.__name__, build)
     RunSerialWorkOnce().apply_pass(sdfg, {})
-    labels = [s.label for nested in sdfg.all_sdfgs_recursive() for s in nested.states() if "reset" in s.label]
-    assert labels == ["reset_streams_of_seed"]
+    tasklets = [node.label for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Tasklet)]
+    assert tasklets.count("reset_queue") == resets
+
+
+def test_a_stream_that_one_state_collects_and_another_fills_is_refused():
+    def build(body):
+        add_queue(body)
+        push(body, push(body), collect=True)
+
+    with pytest.raises(NotImplementedError, match="Push and collect in one state"):
+        RunSerialWorkOnce().apply_pass(persistent_kernel("mixed_queue", build), {})
+
+
+# Reproducer (never remove): the code that one thread runs got the queue as a pointer to its elements (#2259 review 8)
+def test_a_pop_outside_of_maps_names_the_queue():
+    _, code = generated(persistent_kernel("pop_once", push_twice), "new")
+    assert "GPUQueue<int>& queue" in code and "int* queue" not in code
+
+
+def below_sequential_map(nested: bool) -> dace.SDFG:
+    """A persistent kernel whose sequential map over ``k`` holds a device map and an update of ``count``."""
+    sdfg = dace.SDFG(f"below_sequential_{nested}")
+    sdfg.add_array("A", [4, 100], dace.int32, storage=GLOBAL)
+    sdfg.add_array("count", [4], dace.int32, storage=GLOBAL)
+    state = sdfg.add_state()
+    scopes = [
+        state.add_map("kernel", {"block": "0:4"}, schedule=dtypes.ScheduleType.GPU_Persistent),
+        state.add_map("loop", {"k": "0:4"}, schedule=dtypes.ScheduleType.Sequential),
+    ]
+    entries, exits = [entry for entry, _ in scopes], [exit_node for _, exit_node in reversed(scopes)]
+    targets = {"A": dace.Memlet("A[k, i]"), "count": dace.Memlet("count[k]", wcr="lambda x, y: x + y")}
+    inside = state
+    if nested:
+        body = dace.SDFG("body")
+        for name in targets:
+            body.add_array(name, sdfg.arrays[name].shape, dace.int32, storage=GLOBAL)
+        body.add_symbol("k", dace.int32)
+        inside = body.add_state()
+        call = state.add_nested_sdfg(body, {}, set(targets), {"k": "k"})
+        state.add_memlet_path(*entries, call, memlet=dace.Memlet())
+        for name in targets:
+            whole = dace.Memlet.from_array(name, sdfg.arrays[name])
+            state.add_memlet_path(call, *exits, state.add_write(name), src_conn=name, memlet=whole)
+        entries, exits = [], []
+    device, device_exit = inside.add_map("device", {"i": "0:100"}, schedule=dtypes.ScheduleType.GPU_Device)
+    number = inside.add_tasklet("number", {}, {"o"}, "o = 100 * k + i")
+    inside.add_memlet_path(*entries, device, number, memlet=dace.Memlet())
+    inside.add_memlet_path(number, device_exit, *exits, inside.add_write("A"), src_conn="o", memlet=targets["A"])
+    update = inside.add_tasklet("update", {}, {"o"}, "o = 1")
+    if entries:
+        inside.add_nedge(entries[-1], update, dace.Memlet())
+    inside.add_memlet_path(update, *exits, inside.add_write("count"), src_conn="o", memlet=targets["count"])
+    return sdfg
+
+
+# Reproducer (never remove): every thread ran the update beside a device map below a sequential map (#2259 review 8)
+@pytest.mark.parametrize("nested", (False, True))
+def test_an_update_below_a_sequential_map_runs_once(nested):
+    sdfg = below_sequential_map(nested)
+    LowerPersistentGPUMaps().apply_pass(sdfg, {})
+    assert RunSerialWorkOnce().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
+    assert runs_once(sdfg, "update") and not runs_once(sdfg, "number")
+
+
+@pytest.mark.gpu
+@pytest.mark.new_gpu_codegen_only
+@pytest.mark.parametrize("nested", (False, True))
+def test_an_update_below_a_sequential_map_computes(nested):
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A, count = cp.zeros((4, 100), cp.int32), cp.zeros(4, cp.int32)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        below_sequential_map(nested)(A=A, count=count)
+    assert (A.get().ravel() % 100 == list(range(100)) * 4).all() and (count.get() == 1).all()
+
+
+# Reproducer (never remove): every thread updated pinned memory whose new value the threads also need (#2259 review 8)
+def test_an_update_of_pinned_memory_beside_a_value_of_every_thread_is_refused():
+    def build(body):
+        for owner in (body, body.parent_sdfg):
+            if owner is not None:
+                owner.arrays["count"].storage = dtypes.StorageType.CPU_Pinned
+        body.add_scalar("value", dace.int32, storage=dtypes.StorageType.Register, transient=True)
+        first = body.add_state(is_start_block=True)
+        load = first.add_tasklet("load", {"i"}, {"o"}, "o = i")
+        first.add_edge(first.add_read("A"), None, load, "i", dace.Memlet("A[0]"))
+        value = first.add_access("value")
+        first.add_edge(load, "o", value, None, dace.Memlet("value[0]"))
+        add = first.add_tasklet("add", {"i"}, {"o"}, "o = i")
+        first.add_edge(value, None, add, "i", dace.Memlet("value[0]"))
+        first.add_edge(add, "o", first.add_write("count"), None, dace.Memlet("count[0]", wcr="lambda x, y: x + y"))
+        threads_map(body.add_state_after(first), THREADS, "o = i", {"i": "value[0]"}, "A[t]")
+
+    with pytest.raises(NotImplementedError, match="states of their own"):
+        RunSerialWorkOnce().apply_pass(persistent_kernel("pinned", build), {})
 
 
 def copy_state(body: dace.SDFG, before: dace.SDFGState | None, source: str, target: str) -> dace.SDFGState:
@@ -324,7 +451,14 @@ if __name__ == "__main__":
     test_a_nested_sequential_map_runs_once("old", "blockIdx.x == 0")
     test_a_nested_sequential_map_runs_once("new", "__dace_blk == 0")
     test_the_maps_of_a_kernel_still_decide_its_block_size()
-    test_a_stream_keeps_the_elements_of_an_earlier_state()
+    for queue_user, number in ((push_twice, 0), (push_and_collect, 1), (push_below, 1)):
+        test_a_stream_is_emptied_only_where_its_elements_are_gone(queue_user, number)
+    test_a_stream_that_one_state_collects_and_another_fills_is_refused()
+    test_a_pop_outside_of_maps_names_the_queue()
+    for in_nested_sdfg in (False, True):
+        test_an_update_below_a_sequential_map_runs_once(in_nested_sdfg)
+        test_an_update_below_a_sequential_map_computes(in_nested_sdfg)
+    test_an_update_of_pinned_memory_beside_a_value_of_every_thread_is_refused()
     test_a_copy_to_shared_memory_in_a_persistent_kernel_runs_in_all_threads()
     for generator in ("old", "new"):
         test_a_copy_of_shared_memory_in_a_persistent_kernel_is_complete(reverse_through_shared_memory, generator)

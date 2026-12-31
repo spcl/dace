@@ -35,14 +35,26 @@ THREAD_POSITION = {
 BLOCKS = "__dace_nblk"
 
 
+def is_spread(gpu_map: nodes.Map) -> bool:
+    """Whether a map in a persistent kernel gives each thread its own iterations. Each thread that reaches any other
+    sequential map runs all of it."""
+    return gpu_map.schedule != dtypes.ScheduleType.Sequential or BLOCKS in gpu_map.range.free_symbols
+
+
 def is_spread_over_threads(graph: SDFG | StateSubgraphView) -> bool:
-    """Whether a map in ``graph``, also through NestedSDFGs, gives each thread of a persistent kernel its own iterations.
-    Each thread that reaches any other sequential map runs all of it."""
-    return any(
-        isinstance(node, nodes.MapEntry)
-        and (node.map.schedule != dtypes.ScheduleType.Sequential or BLOCKS in node.map.range.free_symbols)
-        for node, _ in graph.all_nodes_recursive()
-    )
+    """Whether a map in ``graph``, also through NestedSDFGs, is spread over the threads of a persistent kernel."""
+    return any(isinstance(node, nodes.MapEntry) and is_spread(node.map) for node, _ in graph.all_nodes_recursive())
+
+
+def is_run_by_every_thread(state: SDFGState, node: nodes.Node) -> bool:
+    """Whether each thread that reaches the scope around ``node`` runs all of it: only maps that are not spread over the
+    threads surround the node in ``state``."""
+    scope = state.entry_node(node)
+    while scope is not None:
+        if not isinstance(scope, nodes.MapEntry) or is_spread(scope.map):
+            return False
+        scope = state.entry_node(scope)
+    return True
 
 
 def is_shared_out(graph: SDFG | StateSubgraphView) -> bool:

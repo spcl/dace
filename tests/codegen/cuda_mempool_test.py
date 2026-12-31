@@ -279,6 +279,14 @@ def test_pooled_array_is_freed_once(implementation, lifetime):
         assert frees[0] > code.index("__dace_exit_"), "a persistent pooled array is released before exit"
 
 
+# Reproducer (never remove): the host waited for the kernels of each state that uses a pooled global array (#2259 review 8, D1)
+def test_a_pooled_global_array_needs_no_wait_between_its_kernels():
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
+        code = pooled_through_two_states(dace.AllocationLifetime.Global).generate_code()[0].clean_code
+    calls = [code.index(f"__dace_runkernel_{kernel}", code.index("__program_")) for kernel in ("fill", "drain")]
+    assert "StreamSynchronize" not in code[calls[0] : calls[1]]
+
+
 # Reproducer (never remove): the instrumentation of a state that releases a pooled array ended twice (#2259 review 4, 1)
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_a_timed_state_that_releases_a_pooled_array_ends_once(implementation):
@@ -402,6 +410,7 @@ if __name__ == "__main__":
             test_pooled_array_of_a_single_state_in_a_loop(codegen, state_after)
         test_pooled_array_of_a_nested_sdfg_in_a_host_loop(codegen)
         test_pooled_array_of_a_skipped_branch(codegen)
+    test_a_pooled_global_array_needs_no_wait_between_its_kernels()
     test_memory_pool()
     test_memory_pool_state()
     test_memory_pool_tasklet()

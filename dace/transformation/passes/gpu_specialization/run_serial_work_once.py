@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Runs what a persistent kernel does outside of its maps once, and not in every thread."""
 
+from collections.abc import Iterable
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -9,19 +10,27 @@ from dace import Memlet, data, dtypes, properties, symbolic
 from dace.libraries.standard.environments.cuda import BlockBarrier, BlockCollective, BlockShare, QueueReset
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import StateSubgraphView
-from dace.sdfg.utils import concurrent_subgraphs
+from dace.sdfg.utils import concurrent_subgraphs, is_array_stream_view
 from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import Level, declares
+from dace.transformation.passes.gpu_specialization.helpers.program_walk import Container, Containers
 from dace.transformation.passes.gpu_strided_maps import _wrap_in_map
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols, guard_block
-from dace.transformation.passes.lower_persistent_gpu_maps import is_shared_out, is_spread_over_threads
+from dace.transformation.passes.lower_persistent_gpu_maps import (
+    is_run_by_every_thread,
+    is_shared_out,
+    is_spread_over_threads,
+)
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel, fits_registers
 
 NUM_POPPED = data.Stream.NUM_POPPED_CONNECTOR
 
 #: The symbol that holds the block of the grid, in the body of a persistent kernel and below
 BLOCK = "__dace_blk"
+
+#: The memory that all threads of the grid share
+GRID_STORAGES = (dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned)
 
 
 def restrict_threads(state: SDFGState, component: OrderedSet, one_thread: bool, one_block: bool) -> None:
@@ -63,7 +72,7 @@ def who_needs(state: SDFGState, name: str) -> Level | None:
         return Level.THREAD
     if desc.storage == dtypes.StorageType.GPU_Shared:
         return Level.BLOCK
-    if desc.storage not in (dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned):
+    if desc.storage not in GRID_STORAGES:
         return None
     if not desc.transient or isinstance(desc, (data.View, data.Reference, data.Stream)):
         return Level.GRID
@@ -76,19 +85,24 @@ def who_needs(state: SDFGState, name: str) -> Level | None:
 
 
 def updates_global_memory(part: StateSubgraphView, state: SDFGState) -> bool:
-    """Whether ``part`` adds to global memory, or changes what it reads there: it may then not run twice."""
-    for edge, parent in part.all_edges_recursive():
-        if isinstance(edge.data, Memlet) and edge.data.wcr is not None:
-            desc = (state if parent is part else parent).sdfg.arrays[edge.data.data]
-            if desc.storage == dtypes.StorageType.GPU_Global and not desc.transient:
-                return True
+    """Whether ``part`` uses a stream, adds to global or pinned memory, or changes what it reads there: it may then not
+    run twice."""
+    edges = OrderedSet(edge for node in part.nodes() for edge in state.all_edges(node) if not edge.data.is_empty())
+    inside = [
+        (edge.data, parent.sdfg)
+        for edge, parent in part.all_edges_recursive()
+        if parent is not part and isinstance(edge.data, Memlet) and not edge.data.is_empty()
+    ]
+    for memlet, sdfg in [*((edge.data, state.sdfg) for edge in edges), *inside]:
+        desc = sdfg.arrays[memlet.data]
+        if isinstance(desc, data.Stream) or (memlet.wcr is not None and desc.storage in GRID_STORAGES):
+            return True
     if any(isinstance(node, nodes.NestedSDFG) for node in part.nodes()):
         return False  # The connectors of one name do not tell whether it changes an element
-    read, written = part.read_and_write_sets()
-    return any(
-        state.sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global and not state.sdfg.arrays[name].transient
-        for name in read & written
-    )
+    read = {edge.src.data for edge in edges if isinstance(edge.src, nodes.AccessNode)}
+    written = {edge.dst.data for edge in edges if isinstance(edge.dst, nodes.AccessNode)}
+    descs = [state.sdfg.arrays[name] for name in read & written]
+    return any(desc.storage in GRID_STORAGES and not desc.transient for desc in descs)
 
 
 def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bool:
@@ -111,9 +125,9 @@ def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bo
     needed = OrderedSet(who_needs(state, name) for name in results or written) - {None}
     if not needed:
         return False
-    if len(needed) > 1 and Level.GRID in needed and updates_global_memory(part, state):
+    if len(needed) > 1 and updates_global_memory(part, state):
         raise NotImplementedError(
-            f"State {state.label} of a persistent kernel updates global memory once and computes a value that several "
+            f"State {state.label} of a persistent kernel pushes to a stream or updates memory once and computes a value that several "
             f"threads need, both in the part that writes {sorted(written)}. Put the two into states of their own"
         )
     level = min(needed)
@@ -130,7 +144,7 @@ def give_updates_a_tasklet(state: SDFGState, component: OrderedSet) -> list[node
     :raises NotImplementedError: Such an edge updates several elements.
     """
     tasklets = []
-    for source in [n for n in component if isinstance(n, nodes.AccessNode) and state.entry_node(n) is None]:
+    for source in [n for n in component if isinstance(n, nodes.AccessNode) and is_run_by_every_thread(state, n)]:
         for edge in state.out_edges(source):
             if not isinstance(edge.dst, nodes.AccessNode) or edge.data.wcr is None:
                 continue
@@ -150,33 +164,68 @@ def give_updates_a_tasklet(state: SDFGState, component: OrderedSet) -> list[node
     return tasklets
 
 
-def reset_streams(state: SDFGState) -> int:
-    """Empties the streams of ``state`` before it, if they live no longer than the kernel: the host allocates them once."""
-    streams = OrderedSet(
-        node.data
-        for node in state.data_nodes()
-        if isinstance(node.desc(state), data.Stream) and node.desc(state).lifetime.is_automatic
-    )
-    # A state that takes elements which it has not pushed itself needs those of the states before it
-    streams -= OrderedSet(node.data for node in state.data_nodes() if state.in_degree(node) == 0)
-    if not streams:
-        return 0
-    before = state.parent_graph.add_state_before(
-        state, f"reset_streams_of_{state.label}", is_start_block=state.parent_graph.start_block is state
-    )
+def pushes_beside_arrays(sdfg: SDFG, containers: Containers) -> set[Container]:
+    """The streams to which a state pushes that does not hand the elements to an array itself."""
+    return {
+        containers(state.sdfg, node.data, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.AccessNode)
+        and isinstance(node.desc(state), data.Stream)
+        and not is_array_stream_view(state.sdfg, state, node)
+        and any(not isinstance(state.memlet_path(e)[0].src, nodes.NestedSDFG) for e in state.in_edges(node))
+    }
+
+
+def add_resets(before: SDFGState, streams: Iterable[str]) -> None:
     for stream in streams:
         tasklet = before.add_tasklet(f"reset_{stream}", {}, {"__stream"}, "__stream.reset();", dtypes.Language.CPP)
         tasklet.environments = {QueueReset.full_class_path()}
         before.add_edge(
             tasklet, "__stream", before.add_write(stream), None, Memlet(data=stream, subset="0", dynamic=True)
         )
+
+
+def reset_collected(state: SDFGState, containers: Containers, pushed_beside: set[Container]) -> int:
+    """Empties, before ``state``, the streams that lie over an array it fills: nothing pops the elements.
+
+    :raises NotImplementedError: Another state pushes elements for the array.
+    """
+    streams = OrderedSet(
+        node.data
+        for node in state.data_nodes()
+        if isinstance(node.desc(state), data.Stream)
+        and state.in_degree(node) > 0
+        and is_array_stream_view(state.sdfg, state, node)
+    )
+    for stream in streams:
+        if containers(state.sdfg, stream, state) in pushed_beside:
+            raise NotImplementedError(
+                f"State {state.label} of a persistent kernel collects the elements of {stream} in an array, and another "
+                "state pushes to it as well. Push and collect in one state"
+            )
+    if streams:
+        is_start = state.parent_graph.start_block is state
+        label = f"reset_streams_of_{state.label}"
+        add_resets(state.parent_graph.add_state_before(state, label, is_start_block=is_start), streams)
+    return len(streams)
+
+
+def reset_own_streams(body: SDFG) -> int:
+    """Empties the streams of a nested SDFG when it starts: each call has new ones, but the host allocates them once."""
+    streams = [
+        name
+        for name, desc in body.arrays.items()
+        if isinstance(desc, data.Stream) and desc.transient and desc.lifetime.is_automatic
+    ]
+    if streams:
+        add_resets(body.add_state_before(body.start_block, "reset_streams", is_start_block=True), streams)
     return len(streams)
 
 
 @properties.make_properties
 class RunSerialWorkOnce(ppl.Pass):
     """Guards the parts of a persistent kernel that write global or shared memory outside of its maps, so that one thread
-    of the grid or of each block runs them, and empties its streams before each state that uses them.
+    of the grid or of each block runs them, and empties the streams whose elements nothing pops.
 
     Runs after :class:`~dace.transformation.passes.lower_persistent_gpu_maps.LowerPersistentGPUMaps`.
     """
@@ -190,6 +239,8 @@ class RunSerialWorkOnce(ppl.Pass):
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """:returns: the number of parts guarded and streams emptied, or ``None``."""
         changed = 0
+        containers = Containers()
+        pushed_beside = pushes_beside_arrays(sdfg, containers)
         for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
             if kernel.map.schedule != dtypes.ScheduleType.GPU_Persistent or kernel.map.schedule.grid_strided:
                 continue  # The kernel of a grid-strided map runs only that map
@@ -200,13 +251,13 @@ class RunSerialWorkOnce(ppl.Pass):
                 if BLOCK not in call.sdfg.symbols:
                     call.sdfg.add_symbol(BLOCK, dtypes.int64)
                 call.symbol_mapping[BLOCK] = symbolic.pystr_to_symbolic(kernel.map.params[0])
-                found += self.run_once(call.sdfg)
+                found += self.run_once(call.sdfg, containers, pushed_beside)
             if found and not dimensions.has_tbmap and kernel.map.schedule.block_size is None:
                 kernel.map.schedule = kernel.map.schedule.replace(block_size=dimensions.block_size)
             changed += found
         return changed or None
 
-    def run_once(self, body: SDFG) -> int:
+    def run_once(self, body: SDFG, containers: Containers, pushed_beside: set[Container]) -> int:
         """Handles the states of ``body`` and of the nested SDFGs in it whose maps are spread over the threads."""
         changed = 0
         for state in list(body.states()):
@@ -214,18 +265,18 @@ class RunSerialWorkOnce(ppl.Pass):
                 component = OrderedSet(view.nodes())
                 has_map = any(isinstance(node, nodes.MapEntry) for node in component)
                 if has_map or is_spread_over_threads(view) or is_shared_out(view):
-                    for call in [node for node in component if isinstance(node, nodes.NestedSDFG)]:
-                        is_spread = is_spread_over_threads(call.sdfg) or is_shared_out(call.sdfg)
-                        if state.entry_node(call) is None and is_spread:
+                    serial = [node for node in component if is_run_by_every_thread(state, node)]
+                    for call in [node for node in serial if isinstance(node, nodes.NestedSDFG)]:
+                        if is_spread_over_threads(call.sdfg) or is_shared_out(call.sdfg):
                             forward_symbols(state, call, [BLOCK])
-                            changed += self.run_once(call.sdfg)
-                        elif state.entry_node(call) is None:
+                            changed += self.run_once(call.sdfg, containers, pushed_beside)
+                            changed += reset_own_streams(call.sdfg)
+                        else:
                             changed += guard_part(state, OrderedSet([call]), written_containers(state, call))
                     updates = give_updates_a_tasklet(state, component)
-                    for tasklet in [*(node for node in component if isinstance(node, nodes.Tasklet)), *updates]:
-                        if state.entry_node(tasklet) is None:
-                            changed += guard_part(state, OrderedSet([tasklet]), written_containers(state, tasklet))
+                    for tasklet in [*(node for node in serial if isinstance(node, nodes.Tasklet)), *updates]:
+                        changed += guard_part(state, OrderedSet([tasklet]), written_containers(state, tasklet))
                     continue
                 changed += guard_part(state, component, view.read_and_write_sets()[1])
-            changed += reset_streams(state)
+            changed += reset_collected(state, containers, pushed_beside)
         return changed

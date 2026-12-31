@@ -519,10 +519,6 @@ class CUDACodeGen(TargetCodeGenerator):
                             terminator = an1
                             break
 
-                    # Enforce a cuda_stream field so that the state-wide deallocation would work
-                    if not hasattr(an1, "_cuda_stream"):
-                        an1._cuda_stream = "nullptr"
-
                     # If access node was found, find the point where all its reads are complete
                     terminators = set()
                     if terminator is not None:
@@ -2620,9 +2616,11 @@ gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), d
                     # A DefinedType.Pointer registers the POINTER type, as every other allocation
                     # site does; the element type here makes consumers that adopt the defined type
                     # (``emit_memlet_reference``) declare the parameter one indirection short.
-                    self._dispatcher.defined_vars.add(
-                        inner_name, DefinedType.Pointer, dtypes.pointer(desc.dtype), allow_shadowing=True
-                    )
+                    if isinstance(desc, dt.Stream):
+                        defined_type, dtype = DefinedType.Stream, argument.dtype
+                    else:
+                        defined_type, dtype = DefinedType.Pointer, dtypes.pointer(desc.dtype)
+                    self._dispatcher.defined_vars.add(inner_name, defined_type, dtype, allow_shadowing=True)
 
     def write_persistent_blocks_function(
         self,
