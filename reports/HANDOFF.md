@@ -61,28 +61,29 @@ NOT run anywhere: the rest of `tests/` (among them `tests/transformations` as a 
 
 ### After the handoff: the final code, on a second machine
 
-Run once on `f6f7e40364` (both remaining items done), on the maintainer's machine: Linux x86-64 under WSL2, 6 cores,
-Python 3.14.2, NumPy 2.4.1, SymPy 1.14.0, GCC, with `mpi4py`, LAPACK and `cupy` installed, the GPU not accessible from
-the sandbox, and a personal `~/.dace.conf` (`-O3` in the compiler arguments, a default GPU block size of 64). Suites
-ran with `pytest -n 4 --timeout=300`, each with its own build folder; probes with `-j 4` and `DACE_debugprint=0`.
+Run on `a5c19b3585` (both remaining items done, run-time slice checks as a mode, all files formatted), on the
+maintainer's machine: Linux x86-64 under WSL2, 6 cores, Python 3.14.2, NumPy 2.4.1, SymPy 1.14.0, GCC, with `mpi4py`,
+LAPACK and `cupy` installed, the GPU not accessible from the sandbox, and a personal `~/.dace.conf` (`-O3` in the
+compiler arguments, a default GPU block size of 64). Suites ran with `pytest -n 4 --timeout=300`, each with its own
+build folder; probes with `-j 4` and `DACE_debugprint=0`. An earlier run on `f6f7e40364` (before the mode and the
+formatting) gave the same picture.
 
 | Check | Result | Compared with the reference lists |
 | --- | --- | --- |
-| Probe suite, strict mode | 520 ok, 10 rejected, 4 wrong, 1 skipped of 535 | Identical to a run on `c45bed853a` on this machine (0 changed). Against the cloud reference: `linalg_solvers` and `linalg_solvers__0` are rejected (the `Getrs` defect below, LAPACK is installed here), one probe is skipped (no `pandas`) |
-| `tests/python_frontend/nextgen` (without `differential`) | 2,766 passed, 3 failed | The 5 of the reference pass here (`mpi4py`). 2 of the 3 pass when run alone; the third is `wp10_numpy_fidelity_test.py::test_linear_algebra`, the `Getrs` defect |
+| Probe suite, strict mode, slice checks on | 520 ok, 10 rejected, 4 wrong, 1 skipped of 535 | Identical to a run on `c45bed853a` on this machine (0 changed). Against the cloud reference: `linalg_solvers` and `linalg_solvers__0` are rejected (the `Getrs` defect below, LAPACK is installed here), one probe is skipped (no `pandas`) |
+| `tests/python_frontend/nextgen` (without `differential`) | 2,769 passed, 2 failed | The 5 of the reference pass here (`mpi4py`). One of the 2 passes when run alone; the other is `wp10_numpy_fidelity_test.py::test_linear_algebra`, the `Getrs` defect |
 | `tests/schedule_tree`, `tests/transformations/interstate`, `tests/passes` | 1,551 passed, 19 failed | The 7 of the reference, and 12 that pass when run alone |
-| `tests/numpy`, `tests/python_frontend` (without `nextgen`), new frontend | 1,729 passed, 19 failed | All 19 are among the 31 of the reference |
+| `tests/numpy`, `tests/python_frontend` (without `nextgen`), new frontend | 1,724 passed, 24 failed | 19 of the 31 of the reference, and 5 in `power_operator_test.py` that pass when run alone |
 | The same, `DACE_frontend_use_nextgen=0` | 1,675 passed, 28 failed | All 28 are among the 45 of the reference |
-| `tests/codegen` | 927 passed, 66 failed, 21 errors | 58 ids of the reference, and 10 others: 3 in `build_type_flags_test.py` (the personal `-O3`), 6 GPU tests (block size of the personal configuration, no GPU access), and one test file that is not part of the branch |
+| `tests/codegen` | 900 passed, 53 failed, 21 errors | Ids of the reference, and 7 others: 3 in `build_type_flags_test.py` (the personal `-O3`), 3 GPU tests (personal configuration, no GPU access), and one test file that is not part of the branch |
 
-The tests that only fail with `-n 4` share a build folder between workers, as several programs have the same name
-(`tests/passes/loop_local_memory_reduction_test.py`, `condition_map_interchange_test.py`,
-`loop_to_map_test.py::test_rotated_loop_to_map`, `parallel_parsing_test.py`, `wp7_flow_facts_test.py`); all were rerun
-alone and pass. The GPU tests that fail only here were not compared with `73d56b1f8` on this machine: unknown, not
-regressions. The reference lists are those of the cloud machine and were not replaced.
+The tests that only fail with `-n 4` share a build folder between workers, as several programs have the same name;
+which ones fail differs between runs. All were rerun alone and pass (176 passed with their files). The GPU tests that
+fail only here were not compared with `73d56b1f8` on this machine: unknown, not regressions. The reference lists are
+those of the cloud machine and were not replaced.
 
-Not run on the final code: the probe suite with `--classic` and `--fallback`, the callback report, and everything
-listed as not run above.
+Not run on the final code: the probe suite with `--classic` and `--fallback`, the callback report, the real
+`pre-commit` (the hooks were run by hand at the pinned versions), and everything listed as not run above.
 
 ## How to run things
 
