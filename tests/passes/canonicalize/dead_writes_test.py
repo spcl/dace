@@ -203,7 +203,34 @@ def test_the_order_through_a_dead_write_stays(writes_more: bool):
     np.testing.assert_array_equal(x, old_values)
 
 
+# Reproducer (never remove): the first write of the map counted as overwritten by itself and went (jfnk_bratu)
+def test_a_map_that_writes_two_nodes_does_not_overwrite_its_own_write():
+    sdfg = dace.SDFG("both_columns")
+    sdfg.add_array("u", [N, N], dace.float64)
+    sdfg.add_array("out", [N, N], dace.float64)
+    sdfg.add_transient("F", [N, N], dace.float64)
+    state = sdfg.add_state()
+    first, last = state.add_access("F"), state.add_access("F")
+    entry, exit_node = state.add_map("columns", {"i": "0:N"})
+    u = state.add_read("u")
+    for column, node in (("0", first), ("N - 1", last)):
+        copy = state.add_tasklet(f"copy_{len(state.nodes())}", {"a": None}, {"b": None}, "b = a")
+        state.add_memlet_path(u, entry, copy, dst_conn="a", memlet=Memlet(f"u[i, {column}]"))
+        state.add_memlet_path(copy, exit_node, node, src_conn="b", memlet=Memlet(f"F[i, {column}]"))
+    state.add_nedge(first, last, Memlet())
+    state.add_nedge(last, state.add_write("out"), Memlet("F[0:N, 0:N] -> [0:N, 0:N]"))
+    sdfg.validate()
+
+    EliminateDeadStores().apply_pass(sdfg, {})
+
+    sdfg.validate()
+    values, out = np.random.default_rng(0).random((5, 5)), np.zeros((5, 5))
+    sdfg(u=values, out=out, N=5)
+    np.testing.assert_array_equal(out[:, [0, 4]], values[:, [0, 4]])
+
+
 if __name__ == "__main__":
+    test_a_map_that_writes_two_nodes_does_not_overwrite_its_own_write()
     test_an_argument_write_later_writes_cover_goes()
     test_an_argument_read_between_its_writes_keeps_both()
     test_a_zeroing_a_diagonal_write_only_bounds_stays()
