@@ -1,4 +1,5 @@
 // Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_PERF_REPORTING_H
 #define __DACE_PERF_REPORTING_H
 
@@ -93,7 +94,8 @@ namespace dace {
              * @param cat:      Comma separated categories the event belongs to.
              * @param tstart:   Start timestamp of the event.
              * @param tend:     End timestamp of the event.
-             * @param cfg_id:   Control flow graph ID of the element associated with this event.
+             * @param cfg_id:   Control flow graph ID of the element associated with this
+             * event.
              * @param state_id: State ID of the element associated with this event.
              * @param el_id:    ID of the element associated with this event.
              */

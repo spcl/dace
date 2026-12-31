@@ -1,4 +1,5 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 from copy import deepcopy
 
@@ -6,6 +7,7 @@ from dace import properties
 from dace.frontend.python import astutils
 from dace.sdfg.sdfg import SDFG, ControlFlowBlock, InterstateEdge
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.symbol_scopes import keep_iterator_type
 from dace.transformation import transformation
 from dace.transformation.interstate.loop_detection import DetectLoop
 
@@ -28,7 +30,18 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
         cond_edge = self.loop_condition_edge()
         if not cond_edge or cond_edge.data.condition is None:
             return False
-        return True
+
+        # The loop binds its iterator, so an input of that name or a later read would lose its value.
+        loop_info = self.loop_information()
+        if loop_info is None or (self.expr_index in (0, 1) and self._get_to_execute_before() is not None):
+            return True
+        after_loop = InterstateEdge(assignments=self.loop_exit_edge().data.assignments)
+        reads = after_loop.free_symbols
+        if loop_info[0] not in after_loop.assignments:
+            reads = reads.union(
+                self.exit_state.free_symbols, *(e.data.free_symbols for e in graph.out_edges(self.exit_state))
+            )
+        return loop_info[0] not in reads and not (loop_info[0] in sdfg.symbols and loop_info[0] in sdfg.free_symbols)
 
     def _get_to_execute_before(self) -> ControlFlowBlock | None:
         # Some loops may have a state that is executed before the condition check - specifically, this is the case for
@@ -124,8 +137,8 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
 
             pre_block = deepcopy(exec_before_loop)
             pre_block.label = label + "_pre_" + exec_before_loop.label
-            graph.add_node(pre_block)
-            graph.add_node(loop)
+            graph.add_node(pre_block, ensure_unique_name=True)
+            graph.add_node(loop, ensure_unique_name=True)
             graph.add_edge(
                 init_edge.src,
                 pre_block,
@@ -211,7 +224,7 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
                 #   exiting). Fixing that requires an inverted (do-while) region, which downstream transformations
                 #   such as LoopToMap do not currently expect for lifted self loops.
                 loop_guard_conditional = ConditionalBlock(label + "_guard_conditional")
-                graph.add_node(loop_guard_conditional)
+                graph.add_node(loop_guard_conditional, ensure_unique_name=True)
                 new_init_edge = InterstateEdge(condition=init_edge.data.condition, assignments=left_over_assignments)
                 if loop_info is not None:
                     new_init_edge.assignments[loop_info[0]] = init_edge.data.assignments[loop_info[0]]
@@ -229,7 +242,7 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
 
                 to_connect = loop_guard_conditional
             else:
-                graph.add_node(loop)
+                graph.add_node(loop, ensure_unique_name=True)
                 graph.add_edge(
                     init_edge.src,
                     loop,
@@ -240,4 +253,7 @@ class LoopLifting(DetectLoop, transformation.MultiStateTransformation):
         # Connect the loop to everything after the loop.
         graph.add_edge(to_connect, after, InterstateEdge(assignments=exit_edge.data.assignments))
 
-        sdfg.reset_cfg_list()
+        # A loop that binds the iterator hides it from the SDFG. A rotated loop leaves it to the edges
+        if loop.loop_variable and itvar in sdfg.symbols:
+            keep_iterator_type(loop, sdfg.symbols[itvar], sdfg.symbols)
+            sdfg.remove_symbol(itvar)

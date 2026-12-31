@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests allocation lifetimes of transients that GPU kernels use."""
 
 import itertools
@@ -63,7 +64,6 @@ def _kernel(kind: str, storage: StorageType, lifetime: AllocationLifetime, name:
         body.add_nedge(block_entry, write, dace.Memlet())
         body.add_memlet_path(read, block_exit, body.add_access("A"), src_conn="out", memlet=dace.Memlet("A[i]"))
     else:
-        nested.add_symbol("t", dace.int64)
         loop = LoopRegion("loop", "t < 3", "t", "t = 0", "t = t + 1")
         nested.add_node(loop, is_start_block=True)
         body = loop.add_state("body", is_start_block=True)
@@ -113,7 +113,10 @@ def test_global_memory_outside_of_kernel(lifetime):
     """All iterations use the same element, so an allocation outside of the kernel needs memory for every iteration."""
     host, device, messages = _generate(_kernel("flat", StorageType.GPU_Global, LIFETIMES[lifetime], "global_memory"))
     is_outside = lifetime in ("state", "region", "sdfg")
-    assert bool(re.search(r"cudaMalloc\(\(void\*\*\)&tmp, 64 \* sizeof\(double\)\)", host + device)) == is_outside
+    assert (
+        bool(re.search(r"cudaMalloc\(\(void\*\*\)&(__state->__\d+_)?tmp, 64 \* sizeof\(double\)\)", host + device))
+        == is_outside
+    )
     assert bool(re.search(ARRAY_DECLARATION, device)) != is_outside
     assert not messages
 
@@ -131,10 +134,70 @@ def test_device_function(kind, lifetime, storage):
     ]
     assert function >= 0
     assert "tmp = nullptr" not in device
-    in_loop = "for (t = 0" in device[function:declaration]
+    in_loop = bool(re.search(r"for \((int )?t = 0", device[function:declaration]))
     assert in_loop == (kind == "loop" and lifetime in ("scope", "state", "region"))
     if kind == "two states":
         assert any("tmp" in message for message in messages) == (lifetime in ("scope", "state", "region"))
+
+
+# Reproducer (never remove): a Global array of a nested SDFG had two names in its kernel, which did not compile (gpu-codegen review F12, cf795bd247)
+@pytest.mark.parametrize("lifetime", (dace.AllocationLifetime.Global, dace.AllocationLifetime.Persistent))
+def test_kernel_parameter_of_nested_program_long_array(lifetime):
+    """The kernel's parameter and body name an array of a nested SDFG alike."""
+    nested = dace.SDFG("inner")
+    nested.add_array("A", [16], dace.float64, storage=StorageType.GPU_Global)
+    nested.add_transient("tmp", [16], dace.float64, storage=StorageType.GPU_Global, lifetime=lifetime)
+    fill = nested.add_state()
+    fill.add_mapped_tasklet(
+        "fill",
+        {"i": "0:16"},
+        {"a": dace.Memlet("A[i]")},
+        "t = a + 1",
+        {"t": dace.Memlet("tmp[i]")},
+        schedule=ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    # Two states and a host map around the nested SDFG keep it from being inlined
+    drain = nested.add_state_after(fill)
+    drain.add_nedge(drain.add_read("tmp"), drain.add_write("A"), dace.Memlet("A[0:16]"))
+    sdfg = dace.SDFG(f"nested_{lifetime.name.lower()}_parameter")
+    sdfg.add_array("A", [16], dace.float64, storage=StorageType.GPU_Global)
+    state = sdfg.add_state()
+    node = state.add_nested_sdfg(nested, {"A"}, {"A"})
+    entry, exit_node = state.add_map("repeat", {"k": "0:2"}, schedule=ScheduleType.Sequential)
+    state.add_memlet_path(state.add_read("A"), entry, node, dst_conn="A", memlet=dace.Memlet("A[0:16]"))
+    state.add_memlet_path(node, exit_node, state.add_write("A"), src_conn="A", memlet=dace.Memlet("A[0:16]"))
+    _, device, _ = _generate(sdfg)
+    ((parameters, body),) = re.findall(r"__global__ void[^\n]*?fill_map\w*\(([^\n]*)\) \{(.*?)\n\}", device, re.DOTALL)
+    name = re.search(r"(\w*tmp)\[", body).group(1)
+    assert re.search(rf"\* __restrict__ {name}\b", parameters), parameters
+
+
+# Reproducer (never remove): a setzero GPU array was zeroed on the default stream, unordered with its kernels (gpu-codegen review F11, cf795bd247)
+@pytest.mark.parametrize("implementation", ("legacy", "experimental"))
+def test_zeroing_is_queued_on_the_stream_of_the_kernels(implementation):
+    """A zeroing on the default stream is not ordered before the kernels of a non-blocking stream."""
+    sdfg = dace.SDFG(f"zeroed_{implementation}")
+    sdfg.add_array("A", [16], dace.float64, storage=StorageType.GPU_Global)
+    sdfg.add_transient("tmp", [16], dace.float64, storage=StorageType.GPU_Global)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "add",
+        {"i": "0:16"},
+        {"a": dace.Memlet("A[i]")},
+        "t = a",
+        {"t": dace.Memlet("tmp[i]", wcr="lambda x, y: x + y")},
+        schedule=ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    tmp = next(n for n in state.data_nodes() if n.data == "tmp")
+    tmp.setzero = True
+    state.add_nedge(tmp, state.add_write("A"), dace.Memlet("A[0:16]"))
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        host, _, _ = _generate(sdfg)
+    # The old generator runs a single component's kernels on the default stream, the experimental one on stream 0
+    stream = "nullptr" if implementation == "legacy" else r"__state->gpu_context->streams\[0\]"
+    assert re.search(rf"cudaMemsetAsync\((__state->__0_)?tmp, 0, [^;]*, {stream}\)\);", host), host
 
 
 def test_array_that_kernel_cannot_allocate():

@@ -1,3 +1,6 @@
+.. Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+.. SPDX-License-Identifier: GPL-3.0-or-later
+
 .. _debugging:
 
 Debugging
@@ -32,8 +35,8 @@ using the :func:`dace.sdfg.sdfg.SDFG.validate` method. It can be useful to detec
 Memlets that mismatch their context, out of bounds access, undefined symbol use, scopes that are not properly closed,
 and many more.
 
-On validation failure, (unless specified) a copy of the failing SDFG will be saved in the current working directory,
-under ``_dacegraphs/invalid.sdfg``, which includes the source of the error. Opening it in the Visual Studio Code
+On validation failure, (unless specified) a copy of the failing SDFG will be saved
+under ``_dacegraphs/invalid.sdfgz`` beside the build folder, which includes the source of the error. Opening it in the Visual Studio Code
 extension even zooms in on the issue automatically!
 
 .. _recompilation:
@@ -169,6 +172,12 @@ a crashing program and how the process works:
     at /path/.dacecache/example/src/cpu/example.cpp:27
     27                  b[5000000] = __out;
 
+
+A crash can also mean that a stack is too small. Small temporary arrays, and arrays of a map iteration or loop body
+whose size only the run knows, are on the stack of their thread. A program asks for room for them when it is
+initialized: it raises the soft stack limit to the hard one and gives OpenMP threads larger stacks. It cannot do so for
+a team that another library started before it, or beyond the hard limit. In these cases, set ``OMP_STACKSIZE`` and
+``ulimit -s`` before starting the process.
 
 You can also use the Visual Studio Code extension to debug Python programs by using the ``DaCe debugger`` debug provider.
 It even supports mapping breakpoints from the Python code to the generated code.

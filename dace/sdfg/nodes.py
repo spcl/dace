@@ -1,17 +1,19 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes implementing the different types of nodes of the stateful
 dataflow multigraph representation."""
 
 import ast
+import collections.abc
 import contextlib
 import contextvars
 import dataclasses
 import itertools
 import pydoc
 import warnings
-from collections.abc import KeysView
+from collections.abc import Iterable, KeysView, Mapping
 from copy import deepcopy as dcpy
-from typing import Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 import sympy as sp
 
@@ -40,7 +42,8 @@ from dace.properties import (
 )
 from dace.sdfg import graph
 from dace.sdfg import tasklet_validation as tval
-from dace.sdfg.type_inference import infer_iteration_symbol_type, infer_types
+from dace.sdfg.symbol_repo import holds_integer, is_integer_type, is_narrower
+from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type, infer_types
 from dace.symbolic import issymbolic, pystr_to_symbolic
 
 #: Reserved implementation of every library node, including ones defined outside DaCe: a tasklet
@@ -115,12 +118,38 @@ class Node:
         "and under the per-component strategy every node of a GPU component. None when on no stream.",
         serialize_if=lambda node: node.gpu_stream_id is not None,
     )
+    specialization_hint = Property(
+        dtype=str,
+        default=None,
+        allow_none=True,
+        category="Analysis",
+        desc="A note about how this node got its shape, recorded where "
+        "it applies. Two kinds: a device specialization a canonicalizing "
+        "pass considered and did not take (canonicalization picks the "
+        "most parallel form; the hint says what a target-specific pass "
+        "could trade it for and on which device the trade pays), and the "
+        "kind of loop a scope is -- parallel, sequential with a proven "
+        "carried dependence, or neither proven (AnnotateLoopKinds). "
+        "Rendered as a comment by the standalone (CPF) rendering and "
+        "ignored everywhere else. Never a directive: nothing in the "
+        "pipeline dispatches on it. None when nothing was recorded.",
+    )
+
+    if TYPE_CHECKING:
+        # Type-only: every concrete node class defines a ``label``; the base does not.
+        @property
+        def label(self) -> str: ...
 
     def __init__(self, in_connectors=None, out_connectors=None):
-        # Convert connectors to typed connectors with autodetect type
-        if isinstance(in_connectors, (set, list, KeysView)):
+        # Convert connectors to typed connectors with autodetect type. A plain set is sorted: its iteration order
+        # follows PYTHONHASHSEED, and the connector order reaches the generated code.
+        if isinstance(in_connectors, (set, frozenset)):
+            in_connectors = sorted(in_connectors)
+        if isinstance(out_connectors, (set, frozenset)):
+            out_connectors = sorted(out_connectors)
+        if isinstance(in_connectors, (collections.abc.Set, list, KeysView)):
             in_connectors = dict.fromkeys(in_connectors)
-        if isinstance(out_connectors, (set, list, KeysView)):
+        if isinstance(out_connectors, (collections.abc.Set, list, KeysView)):
             out_connectors = dict.fromkeys(out_connectors)
 
         self.in_connectors = in_connectors or {}
@@ -416,6 +445,17 @@ class AccessNode(Node):
 
         node._guid = graph.generate_element_id(node)
 
+        # The assignments above are a hot-path shortcut over the base class's copy of __dict__, and
+        # a shortcut that lists fields by hand goes stale: a Property added to Node later is not
+        # copied, and reading it on the copy raises AttributeError instead of returning its default
+        # -- which is how ``specialization_hint`` disappeared from every deepcopied AccessNode.
+        # Backfill whatever the enumeration missed so the next Property cannot repeat it.
+        copied = vars(node)
+        for name in type(self).__properties__:
+            field = f"_{name}"
+            if field not in copied:
+                copied[field] = dcpy(vars(self).get(field), memo=memo)
+
         return node
 
     @property
@@ -652,6 +692,12 @@ class Tasklet(CodeNode):
             for stmt in self.code.code:
                 for n in ast.walk(stmt):
                     if isinstance(n, ast.Call):
+                        # A method of a computed value (``(a * b).real()``, QE h_psi) names no callback
+                        root = n.func
+                        while isinstance(root, ast.Attribute):
+                            root = root.value
+                        if not isinstance(root, ast.Name):
+                            continue
                         cname = rname(n.func)
                         # If the function name is a symbol or a Scalar data descriptor, it may be a dace.callback,
                         # which means side effects are possible unless otherwise mentioned
@@ -796,6 +842,9 @@ class NestedSDFG(CodeNode):
 
             # Integrate nested SDFG into its parent SDFG
             self.integrate_into_parent()
+            # Its regions join the parent's list: with ids of their own they name other regions of the parent
+            if context is not None and context.parent_graph is not None:
+                context.parent_graph.reset_cfg_list()
 
     def integrate_into_parent(self):
         """
@@ -876,6 +925,19 @@ class NestedSDFG(CodeNode):
     def free_symbols(self) -> set[str]:
         return self.used_symbols(all_symbols=True)
 
+    def symbols_to_map(self) -> set[str]:
+        """The symbols of the nested SDFG that need a value from the symbol mapping. More than the arguments of the
+        generated code (``used_symbols(all_symbols=False)``): a library node reads the shape of a view and the end of a
+        memlet when it expands, and a connector's descriptor is compared in the caller's symbols."""
+        named = set().union(*(state.used_symbols(all_symbols=True) for state in self.sdfg.states()))
+        symbols = self.sdfg.used_symbols(all_symbols=False) | (named & self.sdfg.free_symbols)
+        for conn in self.in_connectors.keys() | self.out_connectors.keys():
+            if conn in self.sdfg.arrays:
+                symbols |= {str(sym) for sym in self.sdfg.arrays[conn].free_symbols}
+        # A declared symbol a constant pins (``specialize``) is still the parent's symbol (``add_nested_sdfg``)
+        symbols |= self.sdfg.symbols.keys() & self.sdfg.constants_prop.keys()
+        return symbols - self.sdfg.arrays.keys()
+
     def infer_connector_types(self, sdfg, state):
         # Avoid import loop
         from dace.sdfg.infer_types import infer_aliasing, infer_connector_types
@@ -912,7 +974,6 @@ class NestedSDFG(CodeNode):
             connectors = self.in_connectors.keys() | self.out_connectors.keys()
             # Connector descriptors are compared as if written in the parent's symbols (see ``Data.is_equivalent``)
             replacements = dace.symbolic.symbol_replacements(self.symbol_mapping)
-            connector_symbols: set[str] = set()
             for conn in sorted(connectors):
                 if conn in self.sdfg.symbols:
                     raise ValueError(
@@ -929,7 +990,6 @@ class NestedSDFG(CodeNode):
                 # nested SDFG for every name it uses, it cannot be compared with the external one.
                 inner_desc = self.sdfg.arrays[conn]
                 desc_symbols = {str(s) for s in inner_desc.free_symbols}
-                connector_symbols |= desc_symbols
                 undeclared = sorted(desc_symbols - self.sdfg.symbols.keys())
                 if undeclared:
                     raise ValueError(
@@ -1001,16 +1061,104 @@ class NestedSDFG(CodeNode):
             undeclared_symbols = sorted(s for s in symbols if s not in self.sdfg.symbols)
             if undeclared_symbols:
                 raise ValueError(f"Symbols {undeclared_symbols} are mapped into the nested SDFG but not declared in it")
+            from dace.sdfg.state import SymbolResolver  # Avoid import loop
 
-            # The shapes of connector descriptors are not "used" by the nested SDFG, but they are given by the mapping
-            symbols |= connector_symbols
+            resolver = context.get("symbol_resolver") or SymbolResolver()
+            self.validate_mapped_types(state, resolver)
+            self.validate_premises(state, resolver)
+
             extra_symbols = self.symbol_mapping.keys() - symbols
+            if extra_symbols:
+                extra_symbols -= self.symbols_to_map()
             if len(extra_symbols) > 0:
                 # TODO: Elevate to an error?
                 warnings.warn(f"{self.label} maps to unused symbol(s): {extra_symbols}")
 
             # Recursively validate nested SDFG
             self.sdfg.validate(references, **context)
+
+    def declare_mapped_symbols(self, outer_types: Mapping[str, dtypes.typeclass]) -> None:
+        """Declares the mapped symbols that the nested SDFG does not declare, with the types of their values.
+
+        :param outer_types: The types of the names visible at this node.
+        """
+        parent = self.sdfg.parent_sdfg
+        outer_types = {
+            dace.symbolic.NUM_THREADS_SYMBOL: dace.symbolic.NUM_THREADS_TYPE,
+            # A symbol may take its value from a scalar
+            **({} if parent is None else {name: desc.dtype for name, desc in parent.arrays.items()}),
+            **outer_types,
+            **({} if parent is None else _constant_types(parent)),
+        }
+        for name, value in self.symbol_mapping.items():
+            if name not in self.sdfg.symbols:
+                self.sdfg.add_symbol(name, infer_expr_type(value, outer_types) or dace.symbolic.DEFAULT_SYMBOL_TYPE)
+
+    def validate_mapped_types(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
+        """Raises ``ValueError`` if the nested SDFG declares a symbol with a type that does not hold its value."""
+        containers = {name: desc.dtype for name, desc in state.sdfg.arrays.items()}
+        outer_types = {**containers, **symbols.defined_at(state, self), **_constant_types(state.sdfg)}
+        for name, value in self.symbol_mapping.items():
+            declared, number = self.sdfg.symbols.get(name), pystr_to_symbolic(value)
+            if number.has(dace.symbolic.int_floor, dace.symbolic.CMod):
+                floating = sorted(str(s) for s in number.free_symbols if outer_types.get(str(s)) in dtypes.FLOAT_TYPES)
+                if floating:
+                    raise ValueError(
+                        f'The value "{value}" of "{name}" in {self.label} divides the floating-point symbols {floating} '
+                        f"as integers. Compute it in a tasklet, or use integer symbols."
+                    )
+            if number.is_number and (not number.is_Integer or holds_integer(declared, int(number))):
+                continue
+            needed = infer_iteration_symbol_type(value, symbols=outer_types)
+            # An integer type of the same size may not hold a number either: ``-1`` in an unsigned type
+            if is_narrower(declared, needed) or (number.is_Integer and is_integer_type(declared)):
+                raise ValueError(
+                    f'Symbol "{name}" of {self.label} has the type {declared}, but its value "{value}" needs {needed}. '
+                    f"Declare it as {needed} in the nested SDFG."
+                )
+
+    def provable_value(self, name: str, value: Any) -> sp.Expr | None:
+        """The value of a mapped symbol as an expression to reason about, or None if the program may compute another
+        number."""
+        number = pystr_to_symbolic(value)
+        if number.is_Float and self.sdfg.symbols.get(name) in dtypes.FLOAT_TYPES:
+            return number
+        return dace.symbolic.provable_expression(value)
+
+    def validate_premises(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
+        """Raises ``ValueError`` if a premise of the nested SDFG is not provable here. Accepts any premise where no execution
+        reaches the node."""
+        premises = self.sdfg.symbol_repo.declared_relations()
+        checked = [r for r in premises if dace.symbolic.relation_names(r) <= self.symbol_mapping.keys()]
+        if not checked:
+            return
+        facts = symbols.facts_at(state, self)
+        if not facts.reachable:
+            return
+        for relation in checked:
+            values = {name: self.symbol_mapping[name] for name in sorted(dace.symbolic.relation_names(relation))}
+            mapped = {name: self.provable_value(name, value) for name, value in values.items()}
+            for name, value in values.items():
+                if mapped[name] is None:
+                    raise ValueError(
+                        f'{self.label} needs {dace.symbolic.relation_text(relation)}, but the value "{value}" of '
+                        f'"{name}" proves nothing: only integer arithmetic without "/" does. Write an integer division '
+                        f'as "//", or assign the value to a symbol and declare the premise on that symbol.'
+                    )
+            outer = relation.replaced(mapped)
+            if dace.symbolic.holds(outer, facts):
+                continue
+            text = dace.symbolic.relation_text(outer)
+            examples = [
+                f'dace.symbol("{name}", {predicate.name.lower()}=True)'
+                for name in dace.symbolic.relation_names(outer)
+                for predicate in dace.symbolic.Predicate
+                if dace.symbolic.predicate_relation(predicate, dace.symbolic.symbol(name)) == outer
+            ]
+            examples.append(f'sdfg.add_symbol_relation("{text}")')
+            raise ValueError(
+                f"{self.label} needs {text}. Declare it on the caller, for example {' or '.join(examples)}."
+            )
 
 
 # ------------------------------------------------------------------------------
@@ -1022,6 +1170,10 @@ class EntryNode(Node):
 
     def validate(self, sdfg, state):
         self.map.validate(sdfg, state, self)
+
+    def bound_names(self) -> set[str]:
+        """The iterators and dynamic inputs of this scope."""
+        return {*self.map.params, *(connector for connector in self.in_connectors if not connector.startswith("IN_"))}
 
     add_scope_connectors = Node._add_scope_connectors
 
@@ -1040,6 +1192,14 @@ class ExitNode(Node):
 
 
 # ------------------------------------------------------------------------------
+
+
+def dynamic_input_type(
+    entry: "EntryNode", sdfg: "dace.sdfg.SDFG", edge: "graph.MultiConnectorEdge"
+) -> dtypes.typeclass:
+    """The connector or source-data type of a dynamic scope input."""
+    connector = entry.in_connectors[edge.dst_conn]
+    return connector if connector is not None and connector.type is not None else sdfg.arrays[edge.data.data].dtype
 
 
 @dace.serialize.serializable
@@ -1102,21 +1262,16 @@ class MapEntry(EntryNode):
 
     def new_symbols(self, sdfg, state, symbols) -> dict[str, dtypes.typeclass]:
         result = {}
-        # Dynamic map ranges first: a bound may name one, and the connector type is the declared
-        # answer for it. Inferring the parameter without them falls back to the dtype the bound's
-        # symbol instance happens to carry, and that is not a stable property -- symbol identity is
-        # by name, so an expression rebuilt from a string (any ``replace_dict`` substitution) mints
-        # its names untyped, while deserialization rebuilds them from the declared table. The same
-        # map would then report two different parameter types across a save/load round trip.
+        # Types the dynamic inputs first: the map bounds may read them
         dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
         for e in state.in_edges(self):
             if e.dst_conn in dyn_inputs:
-                result[e.dst_conn] = self.in_connectors[e.dst_conn] or sdfg.arrays[e.data.data].dtype
+                result[e.dst_conn] = dynamic_input_type(self, sdfg, e)
 
         # Add map params
         known = {**symbols, **_constant_types(sdfg), **result}
         for p, rng in zip(self._map.params, self._map.range):
-            result[p] = infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
+            known[p] = result[p] = infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
 
         return result
 
@@ -1360,6 +1515,30 @@ class Map:
         default=dtypes.InstrumentationType.No_Instrumentation,
     )
 
+    omp_team_work = SymbolicProperty(
+        default=0,
+        category="Scheduling",
+        desc="Iterations one execution of the loop under a CPU_Persistent map shares out among its team (set by "
+        "HoistParallelRegion); the team takes at most one thread per "
+        "PARALLEL_MIN_WORK_PER_THREAD of them. 0 emits no clause",
+        serialize_if=lambda m: m.schedule == dtypes.ScheduleType.CPU_Persistent,
+    )
+    omp_parallel_if = SymbolicProperty(
+        default=None,
+        allow_none=True,
+        category="Scheduling",
+        desc="Runtime condition for entering an OpenMP team instead of executing its map serially (set by "
+        "DecideCpuParallelAxes when a region's symbolic work cannot be costed statically)",
+        serialize_if=lambda m: m.omp_parallel_if is not None,
+    )
+    omp_simd = Property(
+        dtype=bool,
+        default=False,
+        category="Scheduling",
+        desc="Vectorize the innermost loop with an OpenMP simd clause",
+        serialize_if=lambda m: m.omp_simd,
+    )
+
     def __init__(
         self,
         label,
@@ -1522,9 +1701,13 @@ class ConsumeEntry(EntryNode):
         # Try to get connector type from connector
         for e in state.in_edges(self):
             if e.dst_conn in dyn_inputs:
-                result[e.dst_conn] = self.in_connectors[e.dst_conn] or sdfg.arrays[e.data.data].dtype
+                result[e.dst_conn] = dynamic_input_type(self, sdfg, e)
 
         return result
+
+    def new_symbol_names(self, sdfg, state) -> set[str]:
+        dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
+        return {self._consume.pe_index} | {e.dst_conn for e in state.in_edges(self) if e.dst_conn in dyn_inputs}
 
 
 @dace.serialize.serializable
@@ -1683,6 +1866,59 @@ def full_class_path(cls_or_obj: type | object):
 
 @make_properties
 class LibraryNode(CodeNode):
+    #: How the node reads an operand memlet over a slice of a larger array: ``None`` -- not at all, a View gives the
+    #: operand its own descriptor; ``"exact"`` -- as every dimension of the subset, which it numbers in its properties;
+    #: ``"squeeze"`` -- as the subset's dimensions of extent other than 1 and as many of its unit dimensions as the
+    #: operand has dimensions more (a matrix connector keeps its 2-D subset whole and fills none). Its expansions find offset, leading dimension and step in the memlet.
+    operand_subsets: str | None = None
+    #: The connectors an expansion reads as matrices: a 2-D subset keeps both its dimensions, whatever their extent.
+    matrix_connectors: tuple[str, ...] = ()
+
+    def operand_dims(self, connector: str, subset: sbs.Subset, array, operand, state=None) -> list[int] | None:
+        """The dimensions of ``subset`` of ``array`` that are the operand on ``connector`` of descriptor ``operand`` (a
+        View of that slice), read under :attr:`operand_subsets`: every dimension of extent other than 1 and, of the
+        unit dimensions, the first ones that leave the operand's rank. ``None`` where the node cannot read the subset
+        in its place. The frontend and ``RemoveViews`` both decide by it."""
+        if self.operand_subsets is None or not isinstance(subset, sbs.Range):
+            return None
+        size = subset.size()
+        rank = len(operand.shape)
+        if self.operand_subsets == "exact" or (connector in self.matrix_connectors and len(size) == 2):
+            candidates = [list(range(len(size)))]
+        else:
+            units = [i for i, n in enumerate(size) if dace.symbolic.equal(n, 1) is True]
+            moving = [i for i in range(len(size)) if i not in units]
+            if len(moving) > rank or (connector in self.matrix_connectors and len(moving) != rank):
+                return None
+            candidates = [sorted(moving + list(kept)) for kept in itertools.combinations(units, rank - len(moving))]
+        for dims in candidates:
+            if len(dims) != rank:
+                continue
+            if any(dace.symbolic.equal(size[i], n) is not True for i, n in zip(dims, operand.shape)):
+                continue
+            # The stride of a unit dimension reaches no element: the expansion takes the array's
+            if all(
+                dace.symbolic.equal(size[i], 1) is True
+                or dace.symbolic.equal(array.strides[i] * subset.ranges[i][2], t) is True
+                for i, t in zip(dims, operand.strides)
+            ):
+                return dims
+        return None
+
+    def rebind_operand(self, connector: str, dims: list[int]) -> None:
+        """Called once ``connector`` reads a subset whose dimensions ``dims`` (:meth:`operand_dims`) were the operand's
+        own: a property numbering the operand's dimensions moves with them."""
+
+    def folds_onto_output(self) -> bool:
+        """Whether the node folds its result onto the output's PRIOR value in place (``C = alpha*A@B + beta*C`` with a
+        nonzero ``beta``, a reduction without an identity), so its write is a read-modify-write with no read edge to
+        show it. ``False`` unless the library node says otherwise."""
+        return False
+
+    def rename_symbols(self, repl: dict[str, str]) -> None:
+        """Called before ``repl`` reaches this node's properties; a node that holds a body of its own, closed over
+        names of the caller, renames them there."""
+
     name = Property(dtype=str, category="General", desc="Name of node")
     implementation = LibraryImplementationProperty(
         dtype=str,
@@ -1708,6 +1944,69 @@ class LibraryNode(CodeNode):
         desc="Measure execution statistics with given method",
         default=dtypes.InstrumentationType.No_Instrumentation,
     )
+
+    #: Whether this node must be expanded before other library nodes in the same state.
+    #: Set on nodes whose expansion *reads* neighbouring library nodes and therefore needs
+    #: to see them un-expanded -- e.g. ``BackwardPass``, which differentiates the forward
+    #: subgraph and has per-library-node backward rules (a ``Reduce`` it can differentiate
+    #: directly becomes an opaque C++ tasklet once expanded). ``SDFG.expand_library_nodes``
+    #: honours this ordering. Class-level attribute rather than a Property: it describes the
+    #: node type, is not part of the serialised SDFG, and lets the core stay unaware of the
+    #: libraries that set it.
+    expand_before_peers: bool = False
+
+    #: Connector names whose descriptor must stay in HOST memory whatever the node's schedule is.
+    #: A node whose expansion is a device kernel can still keep part of its interface on the host:
+    #: ``ScatterConflictCheck`` tags on the device out of the CUB scratch pool but reads its flag,
+    #: and sizes its buffer from a scratch array, on the host. An offloader that moves every array a
+    #: node touches onto the device therefore has to be told. Class-level attribute for the same
+    #: reason as ``expand_before_peers``: it describes the node type, not a serialised value.
+    host_connectors: frozenset = frozenset()
+
+    #: Connector names whose single-element operand the device expansions read from EITHER memory
+    #: space, so an offloader may leave it on the host; every :attr:`coefficient_properties` connector is one.
+    #: A vendor BLAS call takes ``alpha``/``beta`` through a host or a device pointer (the pointer mode follows
+    #: the storage), and a kernel takes a host scalar by value. An expansion that is a device map over the
+    #: operand, like ``MergeLibraryNode``'s, dereferences it inside the kernel, where a host pointer faults
+    #: (QE vexx_k's ``np.where(nonsing, fac, -exxdiv)``). Unlike :attr:`host_connectors` this is a permission,
+    #: not a pin. Same class-level-attribute rationale.
+    host_or_device_connectors: frozenset = frozenset()
+
+    #: Coefficient connector -> the property it supplies at run time (a BLAS ``alpha``). A coefficient is data, not
+    #: structure: a symbol only a coefficient property reads is demoted to a scalar wired to the connector.
+    coefficient_properties: dict[str, str] = {}
+
+    #: The :attr:`coefficient_properties` connectors whose scalar multiplies the property; for the others a wired
+    #: scalar replaces it.
+    composed_coefficients: frozenset = frozenset()
+
+    #: Whether device auto-selection (``auto_optimize.set_fast_implementations``) may overwrite
+    #: :attr:`implementation`. False for nodes whose lowering is chosen DELIBERATELY by a
+    #: transformation rather than by the target device -- the tile ops, whose backend is picked from
+    #: the vectorizer's ``target_isa``. Auto-selection would silently reset those to the generic
+    #: fallback and the ISA-native path would vanish with no error. Same class-level-attribute
+    #: rationale as :attr:`expand_before_peers`: it describes the node type, is not serialised, and
+    #: keeps the core unaware of the libraries that set it.
+    auto_select_implementation: bool = True
+
+    #: Whether the expansions store their result without combining it with what the output holds, so that a
+    #: write-conflict resolution on an output edge would be lost. ``ExpandTransformation.apply`` then lets the node
+    #: write a scratch container and folds that into the output.
+    expansions_overwrite_outputs: bool = False
+
+    #: The input connector of the value ``beta`` scales (``_c`` of ``C = alpha * A @ B + beta * C``), named as the output
+    #: that takes the sum. An edge there gives that value, whatever memory it comes from; without one it is the value
+    #: the output holds. ``ExpandTransformation.apply`` copies it into the output where it is elsewhere, so that an
+    #: expansion may update the output in place.
+    prior_operand: str | None = None
+
+    #: The input connectors of the matrices and vectors a vendor routine reads in one element type, that of the output.
+    #: ``ExpandTransformation.apply`` converts an operand of another type before the call of such an expansion.
+    promoted_operands: tuple[str, ...] = ()
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls.host_or_device_connectors = cls.host_or_device_connectors | frozenset(cls.coefficient_properties)
 
     #: Whether the node legitimately connects containers in different storage types (e.g., a copy between
     #: host and device, or a communication call with host control values and device buffers). Its default
@@ -1863,8 +2162,10 @@ class LibraryNode(CodeNode):
         transformation.setup_match(sdfg, cfg_id, state_id, subgraph, 0)
         if not transformation.can_be_applied(actual_state, 0, sdfg):
             raise RuntimeError("Library node expansion applicability check failed.")
-        sdfg.append_transformation(transformation)
+        entry = sdfg.append_transformation(transformation)
         transformation.apply(actual_state, sdfg, **expansion_kwargs)
+        if entry is not None:
+            entry.record(transformation)
         return target_implementation
 
     @classmethod
@@ -1917,13 +2218,26 @@ class LibraryNode(CodeNode):
 
         return exchange.read_prompt_response(self, state, response)
 
-    @property
-    def free_symbols(self) -> set[str]:
+    def property_symbols(self, excluded: Iterable[str] = ()) -> set[str]:
+        """The symbols of the node's symbolic properties, but the ``excluded`` ones."""
         fsyms = super().free_symbols
         for p, v in self.properties():
-            if isinstance(p, SymbolicProperty) and issymbolic(v):
+            if p.attr_name not in excluded and isinstance(p, SymbolicProperty) and issymbolic(v):
                 fsyms.update(str(s) for s in v.free_symbols)
         return fsyms
+
+    @property
+    def free_symbols(self) -> set[str]:
+        return self.property_symbols()
+
+    @property
+    def structural_free_symbols(self) -> set[str]:
+        """:attr:`free_symbols` without the coefficients: those are data a scalar connector can carry."""
+        return self.property_symbols(self.coefficient_properties.values())
+
+    def add_coefficient_connector(self, connector: str) -> None:
+        """Declares ``connector`` of :attr:`coefficient_properties`, to be wired to a scalar."""
+        self.add_in_connector(connector)
 
 
 class UnregisteredLibraryNode(LibraryNode):

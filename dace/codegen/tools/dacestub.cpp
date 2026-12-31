@@ -1,4 +1,5 @@
-// Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 /**
  * Stub library that can load other libraries for use in as DaCe programs
  **/
@@ -11,8 +12,12 @@
 #define DACE_EXPORTED extern "C"
 #endif
 
-// Workaround (see unload_library)
+#ifdef _WIN32
+// Workaround (see unload_library), guarded with its only use.
+#ifdef _OPENMP
 #include <omp.h>
+#endif
+#endif
 
 // Loads a library and returns a handle to it, or NULL if there was an error
 // NOTE: On Windows, path must be given as a Unicode string (UTF-16, or
@@ -40,13 +45,24 @@ DACE_EXPORTED int is_library_loaded(const char *filename) {
     void *hLibrary = nullptr;
 
 #ifdef _WIN32
+    // GetModuleHandleW does not increment the module's reference count, so there is nothing to give
+    // back here.
     hLibrary = (void *)GetModuleHandleW((const wchar_t *)filename);
-#else
-    hLibrary = dlopen(filename, RTLD_LOCAL | RTLD_NOW | RTLD_NOLOAD);
-#endif
-
     if (hLibrary)
         return 1;
+#else
+    hLibrary = dlopen(filename, RTLD_LOCAL | RTLD_NOW | RTLD_NOLOAD);
+    if (hLibrary) {
+        // RTLD_NOLOAD still takes a reference on a library that IS loaded, and this function only
+        // answers a question. Leaking it here pins the library for the lifetime of the process: a
+        // later dlopen of the same path then hands back the object already mapped instead of the file
+        // just rebuilt, so a program silently runs the code of whichever same-named program was
+        // compiled before it.
+        dlclose(hLibrary);
+        return 1;
+    }
+#endif
+
     return 0;
 }
 
@@ -73,12 +89,34 @@ DACE_EXPORTED void unload_library(void *hLibrary) {
     if (!hLibrary)
         return;
 
-    // Workaround so that OpenMP does not go ballistic when calling dlclose()
-    omp_get_max_threads();
-
+    // Workaround so that OpenMP does not go ballistic when calling dlclose(): the runtime must be live
+    // and must outlive the library.
 #ifdef _WIN32
+#ifdef _OPENMP
+    omp_get_max_threads();
+#endif
     FreeLibrary((HMODULE)hLibrary);
 #else
+    // The runtime is the one the LIBRARY links, found through the library rather than linked into the
+    // stub: a strong reference made a stub whose link line lacked the runtime fail to load on
+    // "undefined symbol: omp_get_max_threads". Pinned with RTLD_NODELETE, which is what a runtime on
+    // the stub's own link line used to guarantee; without it dlclose unmaps the runtime under its threads.
+    if (void *query = dlsym(hLibrary, "omp_get_max_threads")) {
+        reinterpret_cast<int (*)()>(query)();
+        Dl_info owner;
+        if (dladdr(query, &owner) && owner.dli_fname)
+            dlopen(owner.dli_fname, RTLD_NOW | RTLD_NODELETE);
+    }
+    // The GPU runtime must outlive the program too, and is pinned the same way: unmapped with the last library that
+    // loaded it, HIP/HSA cannot start again in this process, so any later user (CuPy, the next program) finds no
+    // device.
+    const char *kept_symbols[] = {"hipGetDevice", "cudaGetDevice"};
+    for (const char *kept_symbol : kept_symbols) {
+        void *query = dlsym(hLibrary, kept_symbol);
+        Dl_info owner;
+        if (query && dladdr(query, &owner) && owner.dli_fname)
+            dlopen(owner.dli_fname, RTLD_NOW | RTLD_NODELETE);
+    }
     dlclose(hLibrary);
 #endif
 }

@@ -1,13 +1,17 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Helper function to compute GPU schedule for reduction node "GPUAuto" expansion."""
 
 import dataclasses
 
+import sympy
 from sympy import Expr
 
 from dace import symbolic
 from dace.data import Array
-from dace.frontend.python.replacements.utils import Size
+
+#: One extent of a shape: a constant or a symbol.
+Size = int | symbolic.symbol
 
 
 def expr_is_contained(expr, other_expr):
@@ -45,28 +49,26 @@ def combine(shape, strides, dims):
     return combined_shape, combined_strides
 
 
+def contiguous_runs(dims: list[int], shape: list[Size], strides: list[Size]) -> list[list[int]]:
+    """Maximal runs of two or more consecutive ``dims`` in which each neighbor pair is one run of memory."""
+    runs = []
+    run = dims[:1]
+    for outer, inner in zip(dims, dims[1:]):
+        if inner == outer + 1 and symbolic.equal(strides[outer], strides[inner] * shape[inner]) is True:
+            run.append(inner)
+            continue
+        if len(run) > 1:
+            runs.append(run)
+        run = [inner]
+    if len(run) > 1:
+        runs.append(run)
+    return runs
+
+
 def simplify_input(shape, strides, axes):
     # simplifies the input tensor by combining neighboring reduced axes and neighboring non-reduced axes
     # returns new shape, new strides, new axes and also output shape and output strides
-    dimensions_to_combine = []
-    prev = axes[0]
-    prev_combined = False
-    curr_dimensions = []
-    for curr in axes[1:]:
-        if prev == curr - 1:
-            # found contiguous axes
-            if not prev_combined:
-                curr_dimensions.append(prev)
-            curr_dimensions.append(curr)
-            prev_combined = True
-        else:
-            prev_combined = False
-            if curr_dimensions != []:
-                dimensions_to_combine.append(curr_dimensions)
-                curr_dimensions = []
-        prev = curr
-    if curr_dimensions != []:
-        dimensions_to_combine.append(curr_dimensions)
+    dimensions_to_combine = contiguous_runs(axes, shape, strides)
 
     num_axes_combined = 0
     for dims in dimensions_to_combine:
@@ -81,17 +83,7 @@ def simplify_input(shape, strides, axes):
         axes = new_axes
 
     # now combine the non-reduced axes
-    dimensions_to_combine = []
-    prev_axis = axes[0]
-    if axes[0] >= 2:
-        dimensions_to_combine.append(list(range(axes[0])))
-    for ax in axes[1:]:
-        if ax - prev_axis > 2:
-            dimensions_to_combine.append(list(range(prev_axis + 1, ax)))
-        prev_axis = ax
-
-    if len(shape) - axes[-1] > 2:
-        dimensions_to_combine.append(list(range(axes[-1] + 1, len(shape))))
+    dimensions_to_combine = contiguous_runs([i for i in range(len(shape)) if i not in axes], shape, strides)
 
     num_axes_combined = 0
     for dims in dimensions_to_combine:
@@ -117,13 +109,23 @@ def simplify_input(shape, strides, axes):
         s = shape[rem[0]]
         for i in range(len(out_strides)):
             if (out_strides[i] > r) == True or r == 1 or expr_is_contained(r, out_strides[i]):
-                out_strides[i] = symbolic.int_floor(out_strides[i], s)
+                out_strides[i] = symbolic.py_floor(out_strides[i], s)
 
     return shape, strides, axes, out_shape, out_strides
 
 
+#: Lanes per wide load the CUDA reduce expansion emits (``ExpandReduceGPUAuto``'s vector accumulator).
+VECTOR_WIDTHS = (2, 4)
+
+
 def get_reduction_schedule(
-    in_array: Array, axes: list[int], use_vectorization=True, use_mini_warps=True, warp_size=32, wide_load_bytes=16
+    in_array: Array,
+    axes: list[int],
+    use_vectorization=True,
+    use_mini_warps=True,
+    warp_size=32,
+    wide_load_bytes=16,
+    facts: symbolic.Facts | None = None,
 ):
     """
     Computes a data movement minimizing GPU reduction schedule depending on the input data shape and
@@ -167,6 +169,9 @@ def get_reduction_schedule(
         changed_axes: list[int]  #: The axis to reduce of the single axis reduction inside a multi-axes reduction
 
         error: str  #: if not "", error contains the error reason as warning
+        split_contiguous: bool = (
+            False  #: True when a small-grid contiguous reduction splits its reduced axis across blocks
+        )
 
     # initialize empty schedule
     schedule = ReductionSchedule(
@@ -200,6 +205,12 @@ def get_reduction_schedule(
             if axes[j] > i:
                 axes[j] -= 1
 
+    if not axes or not shape:
+        raise ValueError(
+            f"Reduction planner: no non-degenerate axis to reduce in shape {initial_shape} (a copy), "
+            "the caller must expand it as a pure reduction"
+        )
+
     # simplify the input
     shape, strides, axes, out_shape, out_strides = simplify_input(shape, strides, axes)
 
@@ -209,9 +220,21 @@ def get_reduction_schedule(
     schedule.out_shape = out_shape
     schedule.out_strides = out_strides
 
+    # The contiguous dimension is the stride-1 dimension (NOT necessarily the
+    # innermost). If some dimension has stride 1, use it. If none does -- a strided
+    # input, e.g. a non-unit-stride View (``x[:, ::2]``) whose access ``view[i]``
+    # addresses ``i * stride`` -- take the smallest-stride dimension as the innermost
+    # and emit a STRIDED reduction (``strided_input`` below): CUB handles a static
+    # stride and memory accesses use the folded ``in_strides``, so it is correct;
+    # the contiguous-vectorized fast path (which assumes unit stride) is disabled.
+    contiguous_dimension = None
     for i, s in enumerate(strides):
         if s == 1:
             contiguous_dimension = i
+    strided_input = contiguous_dimension is None
+    if strided_input:
+        concrete = [i for i, s in enumerate(strides) if not symbolic.issymbolic(s)]
+        contiguous_dimension = min(concrete, key=lambda i: strides[i]) if concrete else len(strides) - 1
 
     if len(axes) > 1:
         # we need to compute a multi-axes reduction
@@ -227,20 +250,37 @@ def get_reduction_schedule(
 
         axes = schedule.changed_axes
         shape = schedule.changed_in_shape
+        # Recompute the contiguous dimension over the inner reduction's strides (a
+        # different index space than the full input), with the same stride-1 /
+        # smallest-stride-strided fallback as above.
+        contiguous_dimension = None
         for i, s in enumerate(schedule.changed_in_strides):
             if s == 1:
                 contiguous_dimension = i
+        strided_input = contiguous_dimension is None
+        if strided_input:
+            concrete = [i for i, s in enumerate(schedule.changed_in_strides) if not symbolic.issymbolic(s)]
+            contiguous_dimension = (
+                min(concrete, key=lambda i: schedule.changed_in_strides[i])
+                if concrete
+                else len(schedule.changed_in_strides) - 1
+            )
 
     # now compute the schedule depending on contiguous or strided reduction
     if contiguous_dimension in axes:
         # we are reducing the contiguous dimension
         schedule.contiguous_dim = True
 
-        # TODO: Fix vectorization for non-exact-fitting sizes
+        # TODO: Fix vectorization for non-exact-fitting sizes.
+        # Vectorized loads assume a unit-stride contiguous dimension; a strided
+        # input (no stride-1 dimension) must not vectorize -- it reduces with the
+        # folded ``in_strides`` instead.
         if (
             (shape[contiguous_dimension] > 32) == True
             and (shape[contiguous_dimension] % num_loaded_elements == 0) == True
             and use_vectorization
+            and num_loaded_elements in VECTOR_WIDTHS
+            and not strided_input
         ):
             schedule.vectorize = True
 
@@ -268,23 +308,34 @@ def get_reduction_schedule(
             schedule.one_d_reduction = True
             # increase schedule.grid to appropriate value --> each block sums up 1024 values
             schedule.grid = [symbolic.int_ceil(schedule.in_shape[0], 1024)]
+        elif (
+            not schedule.multi_axes
+            and facts is not None
+            and symbolic.is_small_extent(sympy.Mul(*(sympy.sympify(g) for g in schedule.grid)), facts)
+            and not symbolic.is_small_extent(sympy.sympify(shape[contiguous_dimension]), facts)
+        ):
+            # Too few output elements for one warp per output to fill the device (e.g. a SMALL block
+            # count reducing a wide inner slab): split the contiguous axis across blocks, like 1-D.
+            schedule.split_contiguous = True
+            schedule.additional_grid = [sympy.Min(2048, symbolic.int_ceil(shape[contiguous_dimension], 1024))]
 
     else:
         # we are reducing a non-contiguous dimension
 
+        # Each block computes warp_size output values, with 512 // warp_size threads per output value
         schedule.grid = shape[: axes[0]]  # add all leading dimensions into the grid
-        grid_dim = symbolic.int_ceil(shape[contiguous_dimension], 32)  # each block computes 32 output values
+        grid_dim = symbolic.int_ceil(shape[contiguous_dimension], warp_size)
         schedule.grid.append(grid_dim)
 
-        schedule.block = [16, 32]  # we use 16 threads per output value (could be any value in {1, ... , 32})
+        schedule.block = [512 // warp_size, warp_size]
 
-        schedule.shared_mem_size = 32  # each block uses 32 shared memory locations
-        schedule.sequential = [shape[axes[0]]]  # the 16 threads sum up the whole axis
+        schedule.shared_mem_size = warp_size  # one shared memory location per output value
+        schedule.sequential = [shape[axes[0]]]  # the schedule.block[0] threads sum up the whole axis
 
         if use_mini_warps and (shape[contiguous_dimension] <= 16) == True:
             # we turn on mini_warps
             schedule.mini_warps = True
-            schedule.num_mini_warps = symbolic.int_floor(warp_size, shape[contiguous_dimension])
+            schedule.num_mini_warps = symbolic.py_floor(warp_size, shape[contiguous_dimension])
             # we now use 16 * schedule.num_mini_warps threads to compute 1 output element
             schedule.block = [16, shape[contiguous_dimension]]
             schedule.shared_mem_size = shape[contiguous_dimension]
@@ -295,7 +346,7 @@ def get_reduction_schedule(
         num_threads *= t
     if (num_threads > 1024) == True:
         # too many threads per block
-        schedule.error = "Schedule is invalid (more than 1024 threads per block). Falling back to pure expansion."
+        schedule.error = "Schedule is invalid (more than 1024 threads per block)."
     whole_grid = schedule.additional_grid + schedule.grid
     last_grid_dim = 1
     for b in whole_grid[:-2]:
@@ -306,6 +357,6 @@ def get_reduction_schedule(
         or (last_grid_dim > 65535) == True
     ):
         # grid dimension must not exceed 2147483647, resp . 65535
-        schedule.error = "Schedule is invalid (some grid dimension too large). Falling back to pure expansion."
+        schedule.error = "Schedule is invalid (some grid dimension too large)."
 
     return schedule

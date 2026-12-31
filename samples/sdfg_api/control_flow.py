@@ -1,4 +1,5 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """SDFG API sample that showcases state machine creation and the `simplify` call, which will fuse them."""
 
 import numpy as np
@@ -14,7 +15,7 @@ sdfg = dace.SDFG("cflow")
 # Add global arrays and the symbol from above to the SDFG
 sdfg.add_array("A", [2], dace.float32)
 sdfg.add_array("B", [2], dace.float32)
-sdfg.add_symbol("T", T.dtype)
+sdfg.add_symbol(T)
 
 
 # Sample state contents

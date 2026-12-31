@@ -1,10 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Shared fixtures for the AI library node tests."""
 
 import pytest
 
-# The AI library needs the ``dace[agent]`` extras; without pydantic, skip this directory instead of failing collection
-pytest.importorskip("pydantic", reason="the DaCe AI library needs pydantic (pip install 'dace[agent]')")
+# The AI library needs the ``dace-extended[agent]`` extras; without pydantic, skip this directory instead of failing collection
+pytest.importorskip("pydantic", reason="the DaCe AI library needs pydantic (pip install 'dace-extended[agent]')")
 
 from tests.library.ai.ai_test_utils import offline  # noqa: E402
 

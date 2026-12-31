@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Modulo semantics of the Python frontend, tasklets, symbolic expressions and inter-state edges."""
 
 import itertools
@@ -38,7 +39,7 @@ def modulo_program(dtype):
 
 def operand_pairs(nptype):
     pairs = list(itertools.product(VALUES, VALUES))
-    return (np.array([x for x, _ in pairs], dtype=nptype), np.array([y for _, y in pairs], dtype=nptype))
+    return (np.array([pair[0] for pair in pairs], dtype=nptype), np.array([pair[1] for pair in pairs], dtype=nptype))
 
 
 @pytest.mark.parametrize("name,dtype,nptype", DTYPES)
@@ -97,40 +98,53 @@ def test_a_symbolic_modulo_reads_back_from_its_string_with_its_own_rounding():
     assert floored_back.subs({I: 0, N: 5}) == 3
     assert truncating_back.subs({I: 0, N: 5}) == -2
     assert "py_mod(" in symbolic.symstr(floored, cpp_mode=True)
-    assert "%" in symbolic.symstr(truncating, cpp_mode=True)
+    # C's modulo prints as ``%`` on operands proven integer and as the ``c_mod`` helper otherwise (C has no ``%`` on
+    # floating point); either way it truncates.
+    printed = symbolic.symstr(truncating, cpp_mode=True)
+    assert "%" in printed or "c_mod(" in printed
 
 
 def test_the_c_modulo_of_a_nonnegative_dividend_and_a_positive_divisor_is_sympy_mod():
     """The two roundings agree there, so simplification sees a single form."""
-    k = dace.symbol("k", nonnegative=True)
-    m = dace.symbol("m", positive=True)
+    # SymPy's own assumptions; a dace.symbol's sign facts live in the symbol registry, not on the sympy symbol.
+    k = sympy.Symbol("k", integer=True, nonnegative=True)
+    m = sympy.Symbol("m", integer=True, positive=True)
 
     assert isinstance(symbolic.pystr_to_symbolic("CMod(k, m)", symbol_map={"k": k, "m": m}), sympy.Mod)
+
+
+def test_the_c_modulo_of_an_absolute_value_by_a_positive_expression_is_sympy_mod():
+    k, m = dace.symbol("k"), dace.symbol("m")
+    assert isinstance(symbolic.CMod(sympy.Abs(k), m**2 + 1), sympy.Mod)
 
 
 def test_the_floored_spellings_are_one_sympy_mod_and_simplify_as_one():
     """``Mod``, ``PyMod`` and ``FtnModulo`` parse to ``sympy.Mod``, so SymPy's floored rules apply to all."""
     m = dace.symbol("m", positive=True)
-    symbols = {"I": I, "m": m}
+    # Integer by declaration: a DaCe symbol is integer through its dtype and the facts, not a SymPy assumption
+    integer = sympy.Symbol("I", integer=True)
+    symbols = {"I": integer, "m": m}
 
     spellings = [
         symbolic.pystr_to_symbolic(f"{name}(I + m, m)", symbol_map=symbols) for name in ("Mod", "PyMod", "FtnModulo")
     ]
 
-    assert spellings == [sympy.Mod(I, m)] * 3
+    assert spellings == [sympy.Mod(integer, m)] * 3
     assert symbolic.pystr_to_symbolic("FtnModulo(2*I, 2)", symbol_map=symbols) == 0
 
 
 def test_the_truncating_spellings_simplify_only_where_truncation_allows():
     """``FtnMod`` is ``CMod``: a period shift is kept for a dividend of unknown sign, an exact multiple folds."""
     m = dace.symbol("m", positive=True)
-    symbols = {"I": I, "m": m}
+    # Integer by declaration: a DaCe symbol is integer through its dtype and the facts, not a SymPy assumption
+    integer = sympy.Symbol("I", integer=True)
+    symbols = {"I": integer, "m": m}
 
     shifted = symbolic.pystr_to_symbolic("FtnMod(I + m, m)", symbol_map=symbols)
 
     assert shifted == symbolic.pystr_to_symbolic("CMod(I + m, m)", symbol_map=symbols)
     assert isinstance(shifted, symbolic.CMod)
-    assert shifted.subs({I: -2, m: 4}) == 2 and symbolic.CMod(-2, 4) == -2
+    assert shifted.subs({integer: -2, m: 4}) == 2 and symbolic.CMod(-2, 4) == -2
     assert symbolic.pystr_to_symbolic("FtnMod(2*I, 2)", symbol_map=symbols) == 0
 
 
@@ -189,6 +203,19 @@ def test_a_tasklet_modulo_computes_what_its_spelling_names(label, code, types, r
     sdfg(a=a, b=b, out=out, N=a.shape[0])
 
     assert np.array_equal(out, reference(a, b))
+
+
+@pytest.mark.parametrize("label,code", (("pymod", "z = PyMod(x, y)"), ("ftnmodulo", "z = FtnModulo(x, y)")))
+def test_a_floored_modulo_stays_exact_where_the_quotient_rounds(label, code):
+    """``a - floor(a / b) * b`` rounds the division first: ``1.0 % 0.1`` left the range and ``5 % inf`` was NaN."""
+    a = np.array([1.0, 1e17, 1e20, -1.0, 5.0, -5.0])
+    b = np.array([0.1, 7.0, 3.0, 0.1, np.inf, np.inf])
+    sdfg = elementwise_tasklet_sdfg(f"floored_modulo_exact_{label}", code, dace.float64)
+
+    out = np.zeros(a.shape, dtype=np.float64)
+    sdfg(a=a, b=b, out=out, N=a.shape[0])
+
+    assert np.array_equal(out, np.mod(a, b))
 
 
 def interstate_modulo_sdfg(name: str, assignment: str) -> dace.SDFG:
@@ -309,7 +336,7 @@ def called_modulos(
 def test_a_python_program_calls_each_modulo_spelling_like_a_builtin():
     """Fortran's ``MOD(-7, 3)`` is ``-1`` (as ``np.fmod``), ``MODULO(-7, 3)`` is ``2`` (as ``np.mod``)."""
     a, b = operand_pairs(np.int64)
-    python, truncated, floored = (np.zeros(a.shape, dtype=np.int64) for _ in range(3))
+    python, truncated, floored = (np.zeros(a.shape, dtype=np.int64) for unused in range(3))
     sdfg = called_modulos.to_sdfg()
 
     code = sdfg.generate_code()[0].clean_code
@@ -344,6 +371,22 @@ def test_a_python_program_modulo_in_a_condition_floors():
     assert out[0] == 1
 
 
+@dace.program
+def cast_of_a_symbolic_modulo(a: dace.float64[N], S: dace.int64):
+    for i in range(N):
+        a[i] = float((i - S) * 7 % N)
+
+
+def test_a_cast_of_a_symbolic_modulo_floors():
+    """``float(...)`` of a symbolic ``%`` takes the expression, not the call's result list, and keeps Python's
+    floored rounding for a negative dividend."""
+    a = np.zeros(8)
+
+    cast_of_a_symbolic_modulo(a=a, S=5, N=8)
+
+    np.testing.assert_array_equal(a, [float((i - 5) * 7 % 8) for i in range(8)])
+
+
 def test_a_python_program_floor_division_in_a_condition_floors():
     """``(0 - 7) // 2`` is ``-4`` in Python and ``-3`` in C; the condition parses (it printed through SymPy's pycode)."""
     out = np.zeros(1, dtype=np.int64)
@@ -370,11 +413,14 @@ if __name__ == "__main__":
         test_a_constant_modulo_folds_with_the_rounding_its_spelling_names(text, value)
     test_a_symbolic_modulo_reads_back_from_its_string_with_its_own_rounding()
     test_the_c_modulo_of_a_nonnegative_dividend_and_a_positive_divisor_is_sympy_mod()
+    test_the_c_modulo_of_an_absolute_value_by_a_positive_expression_is_sympy_mod()
     test_the_floored_spellings_are_one_sympy_mod_and_simplify_as_one()
     test_the_truncating_spellings_simplify_only_where_truncation_allows()
     test_a_floating_point_modulo_or_division_prints_as_a_runtime_call_in_cpp()
     for label, code, types, reference in TASKLET_CASES:
         test_a_tasklet_modulo_computes_what_its_spelling_names(label, code, types, reference)
+    test_a_floored_modulo_stays_exact_where_the_quotient_rounds("pymod", "z = PyMod(x, y)")
+    test_a_floored_modulo_stays_exact_where_the_quotient_rounds("ftnmodulo", "z = FtnModulo(x, y)")
     for label, assignment, value in (("percent", "(I - 7) % 3", -1), ("pymod", "PyMod(I - 7, 3)", 2)):
         test_an_interstate_edge_modulo_computes_what_its_spelling_names(label, assignment, value)
     for label, assignment, value in (("floordiv", "z // 2", -4.0), ("percent", "z % 2", -1.5)):
@@ -387,3 +433,4 @@ if __name__ == "__main__":
     test_a_python_program_floor_division_in_a_condition_floors()
     test_a_python_program_calls_each_modulo_spelling_like_a_builtin()
     test_a_call_in_a_subscript_indexes_with_its_result()
+    test_a_cast_of_a_symbolic_modulo_floors()

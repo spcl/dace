@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests the types with which generated code declares variables. Whether data is read-only is a property of the variable
 that accesses it and never of its data type, as type objects are shared between containers.

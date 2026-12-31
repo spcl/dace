@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Class for defining the reversal of pure SDFG nodes: AccessNode, Tasklet, MapEntry/Exit, NestedSDFG
 Each method should return a tuple (reversed_node, BackwardResult)
@@ -12,25 +13,60 @@ from typing import TYPE_CHECKING
 
 import astunparse
 import sympy as sp
+from ordered_set import OrderedSet
 
 # DaCe imports
 import dace
 import dace.autodiff.utils as ad_utils
+import dace.sdfg.nodes as nodes
 from dace import dtypes
 
 # Autodiff imports
 from dace.autodiff.base_abc import AutoDiffException, BackwardResult
-from dace.data import Reference, Structure
-from dace.sdfg import SDFGState, nodes
+from dace.data import Reference, Structure, View
+from dace.sdfg import SDFGState
+from dace.sdfg import utils as sdutil
 
 if TYPE_CHECKING:
     from dace.autodiff.backward_pass_generator import BackwardPassGenerator
 
 
+def rebind_view(forward: dace.SDFG, backward: dace.SDFG, name: str) -> str:
+    """Make every read of the View ``name`` in ``backward`` view the same data, through the same memlet, as it does in
+    ``forward``.
+
+    :returns: The name of the viewed data, which ``backward`` then takes as an input.
+    """
+    edge, origin = next(
+        (sdutil.get_view_edge(state, n), sdutil.get_view_node(state, n))
+        for state in forward.states()
+        for n in state.data_nodes()
+        if n.data == name
+    )
+    if isinstance(forward.arrays[origin.data], View):
+        raise AutoDiffException(f"View '{name}' views another View '{origin.data}', which is not yet supported")
+    backward.arrays[name] = copy.deepcopy(forward.arrays[name])
+    if origin.data not in backward.arrays:
+        backward.add_datadesc(origin.data, copy.deepcopy(forward.arrays[origin.data]))
+    for state in backward.states():
+        for read in [n for n in state.data_nodes() if n.data == name and state.in_degree(n) == 0]:
+            read.add_in_connector("views", force=True)
+            state.add_edge(state.add_read(origin.data), None, read, "views", copy.deepcopy(edge.data))
+    return origin.data
+
+
 class DaceNodeBackwardImplementations:
     def __init__(self, backward_pass_generator: "BackwardPassGenerator"):
         self.bwd_engine = backward_pass_generator
-        pass
+        # Keyed by exact node type, as the getattr-on-a-built-name dispatch it replaces was: a
+        # subclass never resolved to its base's rule either.
+        self.reverse_dispatch = {
+            nodes.NestedSDFG: self._reverse_NestedSDFG,
+            nodes.AccessNode: self._reverse_AccessNode,
+            nodes.MapEntry: self._reverse_MapEntry,
+            nodes.MapExit: self._reverse_MapExit,
+            nodes.Tasklet: self._reverse_Tasklet,
+        }
 
     def _reverse_NestedSDFG(
         self,
@@ -54,11 +90,20 @@ class DaceNodeBackwardImplementations:
         # sdfg fails otherwise
         deferred_edges = []
 
-        inputs = {backward_result.given_grad_names[name] for name in sorted(given_gradients)}
+        inputs: OrderedSet[str] = OrderedSet(backward_result.given_grad_names[name] for name in sorted(given_gradients))
         # loop through the arrays that we need from the forward pass
         for name, desc in sorted(backward_input_arrays.items()):
             # Existing inputs and outputs can be read through the parent SDFG.
-            if name not in node.in_connectors and name not in node.out_connectors:
+            internal = name not in node.in_connectors and name not in node.out_connectors
+            if internal and isinstance(node.sdfg.arrays[name], View):
+                # A View (an inlined expansion's reshape of a sliced operand) holds no value of its own: the backward
+                # SDFG views the same data, which is handed to it in the View's place
+                name = rebind_view(node.sdfg, reverse_nsdfg, name)
+                internal = name not in node.in_connectors and name not in node.out_connectors
+            if name in inputs:
+                # Already handed over, as the data another View views
+                continue
+            if internal:
                 # Expose an internal intermediate to the backward pass.
                 # 1) add it to the current SDFG, and to self.bwd_engine.backward_input_arrays
                 # 2) add an out connector to the forward nested SDFG, add a write node to the current state, and an edge
@@ -103,7 +148,15 @@ class DaceNodeBackwardImplementations:
                 )
             inputs.add(name)
 
-        outputs = {backward_result.required_grad_names[name] for name in required_gradients}
+        # Some required-gradient inputs are non-differentiable (e.g. the integer
+        # "split" lengths input of an ONNX Split, or other index/shape inputs) and
+        # therefore have no gradient produced by the child backward pass. Skip those
+        # rather than raising a KeyError.
+        outputs: OrderedSet[str] = OrderedSet(
+            backward_result.required_grad_names[name]
+            for name in sorted(required_gradients)
+            if name in backward_result.required_grad_names
+        )
 
         for inp in inputs:
             if inp in reverse_nsdfg.arrays:
@@ -119,6 +172,8 @@ class DaceNodeBackwardImplementations:
             # Rebound below for every connector that names a symbol; identity is right for the rest,
             # the backward SDFG being built from this SDFG's own descriptors.
             symbol_mapping=ad_utils.backward_symbol_mapping(reverse_nsdfg, backward_state),
+            # The backward map around the node is not connected yet, so its parameters have no type there
+            defined_symbols={**backward_state.defined_symbols(), **node.sdfg.symbols},
         )
 
         # If any input connectors point to symbols
@@ -350,13 +405,17 @@ class DaceNodeBackwardImplementations:
             Required gradient: dx (∂L/∂x)
             Generated code: ``dx_gradient = dy_gradient * (2*x + 2)``
         """
+        # The code may also read the variables of the loops around the state, which the backward loops define too
+        symbols = {
+            name: dtype for name, dtype in forward_state.symbols_defined_at_state().items() if name not in sdfg.arrays
+        }
         connector_dtypes = {
             edge.dst_conn: sdfg.arrays[edge.data.data].dtype
             for edge in forward_state.in_edges(tasklet)
             if edge.dst_conn and edge.data.data and edge.data.data in sdfg.arrays
         }
         output_exprs, indexed_objects_map = ad_utils.code_to_exprs(
-            code_str, tasklet, sdfg.symbols, connector_dtypes=connector_dtypes
+            code_str, tasklet, symbols, connector_dtypes=connector_dtypes
         )
 
         # for each output that an input is used in, there will be an entry for the expression of the
@@ -405,10 +464,8 @@ class DaceNodeBackwardImplementations:
                 if isinstance(output_expr, numbers.Real):
                     output_expr = sp.Float(output_expr)
 
-                # Differentiate against the instance already inside the expression: a re-minted
-                # equivalent compares unequal to it while still substituting, so diff() returns a
-                # silent zero for a symbol and a KroneckerDelta for an Indexed. A connector absent
-                # from the expression falls back to a fresh symbol, where zero is the right answer.
+                # Differentiate against the occurrence in the expression. A connector absent from it gets
+                # a fresh symbol, where zero is the right answer.
                 indices = indexed_objects_map.get(inp)
                 if indices is None:
                     occurrences = [s for s in output_expr.free_symbols if str(s) == inp]
@@ -445,9 +502,8 @@ class DaceNodeBackwardImplementations:
 
                 string_symbols = {str(symb) for symb in input_symbols}
 
-                # If there are any symbols that are defined at the global SDFG scope
-                # We do not need to add these as inputs to the reverse tasklet
-                string_symbols = string_symbols.difference(set(sdfg.symbols.keys()))
+                # Symbols that the state sees are no inputs of the reverse tasklet
+                string_symbols = string_symbols.difference(symbols)
                 rev_inputs |= string_symbols | {rev_input_grad_name}
 
                 diff_code_str = f"{rev_input_grad_name} * ({str(diff_expr)})"

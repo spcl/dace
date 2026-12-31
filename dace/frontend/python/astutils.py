@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Various AST parsing utilities for DaCe."""
 
 import ast
@@ -8,6 +9,7 @@ import linecache
 import numbers
 import sys
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from io import StringIO
 from types import FunctionType, MethodType
 from typing import Any
@@ -22,7 +24,8 @@ from dace import symbolic
 # ``newast``. Declared as class-level defaults so readers use plain attribute access instead of
 # ``getattr(node, name, default)`` -- ``ast`` nodes cannot take an ``__init__`` default. The defaults
 # are immutable and only ever overridden per-instance (never mutated in place), so sharing them across
-# every node of the class is safe.
+# every node of the class is safe. ``toplevel`` lives on the ``ast.AST`` base because it is read while
+# walking nodes of every type; ``skip_args`` / ``skip_keywords`` are only set on and read from calls.
 ast.AST.toplevel = False
 ast.Call.skip_args = ()
 ast.Call.skip_keywords = ()
@@ -327,10 +330,11 @@ def unparse(node):
         v = StringIO()
         ExtUnparser(node, file=v)
         return v.getvalue().strip()
-    # Support for SymPy expressions (with DaCe's functions, such as integer division and bitwise operators)
+    # Support for SymPy expressions: the shared Python printer spells every head finally (a floored
+    # ``Mod`` as ``Mod(...)``, a truncating ``CMod`` as ``c_mod(...)``), so the text re-parses to the same
+    # expression under the SDFG's C-truncating ``%``.
     if isinstance(node, sympy.Basic):
-        # DaCe's printer: it spells py_floor, CMod and the other DaCe functions so the string parses back the same
-        return symbolic.symstr(node)
+        return symbolic.symstr(node, cpp_mode=False)
     # Support for numerical constants
     if isinstance(node, (numbers.Number, numpy.bool_)):
         return str(node)
@@ -522,6 +526,45 @@ def _bool_expr(node_a, node_b, op: type[ast.boolop]):
         return ast.fix_missing_locations(newexpr)
 
 
+class TreeCopier(ast.NodeTransformer):
+    """The visitor behind :func:`copy_tree`, defined once rather than per call."""
+
+    def visit_Constant(self, node):
+        # Ignore value
+        return ast.copy_location(ast.Constant(value=node.value, kind=node.kind), node)
+
+    def visit(self, node):
+        if node.__class__.__name__ == "Constant":
+            method = "visit_" + node.__class__.__name__
+            visitor = getattr(self, method, self.generic_visit)
+            return visitor(node)
+        newnode = copy.copy(node)
+        return self.generic_visit(newnode)
+
+    def generic_visit(self, node):
+        for field, old_value in ast.iter_fields(node):
+            if isinstance(old_value, list):
+                new_values = []
+                for value in old_value:
+                    if isinstance(value, ast.AST):
+                        value = self.visit(value)
+                        if value is None:
+                            continue
+                        elif not isinstance(value, ast.AST):
+                            new_values.extend(value)
+                            continue
+                    new_values.append(value)
+                # Copy list instead of modifying it in-place
+                setattr(node, field, new_values)
+            elif isinstance(old_value, ast.AST):
+                new_node = self.visit(old_value)
+                if new_node is None:
+                    delattr(node, field)
+                else:
+                    setattr(node, field, new_node)
+        return node
+
+
 #: The comparison operator that holds exactly where each one does not
 NEGATED_COMPARISONS: dict[type[ast.cmpop], type[ast.cmpop]] = {
     ast.Lt: ast.GtE,
@@ -617,44 +660,7 @@ def copy_tree(node: ast.AST) -> ast.AST:
     :param node: The tree to copy.
     :return: The copied tree.
     """
-
-    class Copier(ast.NodeTransformer):
-        def visit_Constant(self, node):
-            # Ignore value
-            return ast.copy_location(ast.Constant(value=node.value, kind=node.kind), node)
-
-        def visit(self, node):
-            if node.__class__.__name__ in {"Num", "Constant"}:
-                method = "visit_" + node.__class__.__name__
-                visitor = getattr(self, method, self.generic_visit)
-                return visitor(node)
-            newnode = copy.copy(node)
-            return self.generic_visit(newnode)
-
-        def generic_visit(self, node):
-            for field, old_value in ast.iter_fields(node):
-                if isinstance(old_value, list):
-                    new_values = []
-                    for value in old_value:
-                        if isinstance(value, ast.AST):
-                            value = self.visit(value)
-                            if value is None:
-                                continue
-                            elif not isinstance(value, ast.AST):
-                                new_values.extend(value)
-                                continue
-                        new_values.append(value)
-                    # Copy list instead of modifying it in-place
-                    setattr(node, field, new_values)
-                elif isinstance(old_value, ast.AST):
-                    new_node = self.visit(old_value)
-                    if new_node is None:
-                        delattr(node, field)
-                    else:
-                        setattr(node, field, new_node)
-            return node
-
-    return Copier().visit(node)
+    return TreeCopier().visit(node)
 
 
 class ExtNodeTransformer(ast.NodeTransformer):
@@ -923,7 +929,7 @@ class ConstantExtractor(ast.NodeTransformer):
 class ASTHelperMixin:
     """A mixin that adds useful helper functions for AST node transformers and visitors"""
 
-    def generic_visit_filtered(self, node: ast.AST, filter: set[str] | None = None):
+    def generic_visit_filtered(self, node: ast.AST, filter: AbstractSet[str] | None = None):
         """
         Modification of ast.NodeTransformer.generic_visit that visits all fields without the
         set of filtered fields.

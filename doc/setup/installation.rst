@@ -1,3 +1,6 @@
+.. Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+.. SPDX-License-Identifier: GPL-3.0-or-later
+
 .. _installation:
 
 Installation
@@ -39,10 +42,6 @@ DaCe natively supports this module, install with ``pip install opt_einsum``.
 **Sparse arrays and scientific operations**: ``scipy`` provides sparse data structures (e.g., CSR matrices) and
 scientific operations (such as convolution). Install with ``pip install scipy``.
 
-**MLIR support**: To use MLIR code directly in SDFGs, the ``pymlir`` module is necessary to parse the code. Install with
-``pip install pymlir``.
-
-
 Installing with ``pip``
 -----------------------
 
@@ -56,6 +55,8 @@ The easiest way to get started with DaCe is to install the latest release versio
 
   pip install dace
 
+DaCe extended, the version this documentation describes, is the package ``dace-extended``. Both packages provide the
+module ``dace``, so install only one of them. Optional dependencies follow the package, as in ``dace-extended[ml]``.
 
 Installing the latest *development* version can be done by using the main branch directly (be warned that it may be unstable):
 
@@ -87,7 +88,8 @@ the framework in ``editable`` mode, which makes the package available in your Py
   pip install --editable .
 
 
-**Testing**: To be able to run all the unit tests, some more packages are required. Install them by replacing ``.`` with ``.[testing]``.
+**Testing**: To be able to run all the unit tests, some more packages are required. Install them with
+``pip install --group testing`` (pip 25.1 or newer) or ``uv sync --group testing``.
 Running all the tests can be done by calling ``pytest tests/`` on the DaCe folder. If you want to disable/enable some
 tests, see the markers available with ``pytest --markers`` on the main folder.
 
@@ -104,7 +106,7 @@ Troubleshooting
 Common issues with the DaCe Python module
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-  * **Depedency errors**: If you are unable to install DaCe from ``pip`` due to a required dependency (most commonly CMake or ``scikit-build``
+  * **Depedency errors**: If you are unable to install DaCe from ``pip`` due to a required dependency (most commonly CMake
     on certain platforms), install CMake separately, make sure ``cmake`` is in your ``PATH`` environment variable, and
     try reinstalling DaCe.
   * **Missing includes/imports**: If you are using DaCe from the git repository (installed from source) and getting

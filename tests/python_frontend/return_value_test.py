@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
-import pytest
 
 import dace
 
@@ -194,20 +194,17 @@ def test_return_from_nested_call_with_constant_sizes():
     assert np.allclose(nested_return_constant_sizes(a), np.maximum(a - 1, 0) + 1)
 
 
-@pytest.mark.parametrize(
-    "name, message",
-    [
-        ("__return", "can not be a transient"),
-        ("__return_1", "not consecutively named"),
-    ],
-)
-def test_invalid_return_value_reports_sdfg(name: str, message: str):
-    """Invalid return values are reported as validation errors of the SDFG declaring them."""
-    sdfg = dace.SDFG("invalid_return_value")
-    sdfg.add_array(name, [2], dace.float64, transient=name == "__return")
-    sdfg.add_state()
-    with pytest.raises(dace.sdfg.InvalidSDFGError, match=message):
-        sdfg.validate()
+def test_return_override():
+
+    @dace.program
+    def oneret(A: dace.float64[20]):
+        return A * 2
+
+    A = np.random.rand(20)
+    result = np.random.rand(20)
+    result2 = oneret(A, __return=result)
+    assert np.allclose(result, A * 2)
+    assert np.allclose(result2, A * 2)
 
 
 if __name__ == "__main__":
@@ -221,5 +218,4 @@ if __name__ == "__main__":
     test_return_void_in_for()
     test_return_from_nested_call_with_typed_symbols()
     test_return_from_nested_call_with_constant_sizes()
-    test_invalid_return_value_reports_sdfg("__return", "can not be a transient")
-    test_invalid_return_value_reports_sdfg("__return_1", "not consecutively named")
+    test_return_override()

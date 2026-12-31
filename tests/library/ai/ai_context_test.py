@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests of the context collection, on a hierarchy of a GPU kernel, nested SDFGs, a loop and a map, with a
 different symbol name at every level.
@@ -60,7 +61,6 @@ def _build_level1() -> dace.SDFG:
         "sweep", condition_expr="s < n", loop_var="s", initialize_expr="s = 0", update_expr="s = s + tile"
     )
     sdfg.add_node(loop, is_start_block=True)
-    sdfg.add_symbol("s", dace.int64)
 
     body = loop.add_state("sweep_body", is_start_block=True)
     nested = body.add_nested_sdfg(_build_level2(), {"a2"}, {"b2"}, symbol_mapping={"m": "n", "k": "tile", "off": "s"})

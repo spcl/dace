@@ -1,4 +1,5 @@
-// Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_STREAM_CUH
 #define __DACE_STREAM_CUH
 
@@ -9,22 +10,16 @@
 #include <new>  // Used for the in-memory ctor call in the move assignment operator below
 #include <vector>
 
+// Only the cooperative-groups header differs here; the gpu* runtime aliases this file uses come
+// from cudacommon.cuh below, which is where all of them live.
 #ifdef __HIPCC__
 #include <hip/hip_cooperative_groups.h>
 #include <hip/hip_runtime.h>
-#define gpuLaunchKernel hipLaunchKernel
-#define gpuMalloc hipMalloc
-#define gpuMemset hipMemset
-#define gpuFree hipFree
 #else
 #include <cooperative_groups.h>
 #include <cuda/atomic>
 #include <cuda/std/chrono>
 #include <cuda_runtime.h>
-#define gpuLaunchKernel cudaLaunchKernel
-#define gpuMalloc cudaMalloc
-#define gpuMemset cudaMemset
-#define gpuFree cudaFree
 #endif
 
 #include "cudacommon.cuh"
@@ -32,7 +27,8 @@
 namespace dace {
 // Adapted from
 // https://devblogs.nvidia.com/cuda-pro-tip-optimized-filtering-warp-aggregated-atomics/
-#ifndef __HIPCC__
+// Not __HIPCC__: it is set on HIP's NVIDIA platform, which has no __shfl/__ballot.
+#if defined(__CUDACC__)
     __inline__ __device__ uint32_t atomicAggInc(uint32_t *ctr) {
         auto g = cooperative_groups::coalesced_threads();
         uint32_t warp_res;
@@ -375,6 +371,18 @@ namespace dace {
                 fetch_add(pending_counter(), 0u - count);
         }
 
+        // Drops what the queue holds. One thread calls it, while no other uses the queue
+        __device__ void reset() const {
+            store(pending_counter(), 0u);
+            if (load(head()) == load(tail()))
+                return;  // Empty: the cells are ready for the next lap
+            for (uint32_t i = 0; i <= m_mask; ++i)
+                store(m_seq + i, i);
+            store(head(), 0u);
+            store(tail(), 0u);
+            store(queued(), 0u);
+        }
+
         __device__ __forceinline__ void push(const T &item) const {
             fetch_add(pending_counter(), 1u);
             const uint32_t pos = fetch_add(tail(), 1u);
@@ -531,16 +539,13 @@ namespace dace {
     }
 
     template <typename T, bool IS_POW2>
-    void FreeGPUArrayStreamView(GPUStream<T, IS_POW2> &stream) {
-        gpuFree(stream.m_start);
-        gpuFree(stream.m_end);
-        gpuFree(stream.m_pending);
+    gpuError_t FreeGPUArrayStreamView(GPUStream<T, IS_POW2> &stream) {
+        return cuda::free_all(stream.m_start, stream.m_end, stream.m_pending);
     }
 
     template <typename T, bool IS_POW2>
-    void FreeGPUStream(GPUStream<T, IS_POW2> &stream) {
-        FreeGPUArrayStreamView(stream);
-        gpuFree(stream.m_data);
+    gpuError_t FreeGPUStream(GPUStream<T, IS_POW2> &stream) {
+        return cuda::free_all(stream.m_start, stream.m_end, stream.m_pending, stream.m_data);
     }
 
     ////////////////////////////////////////////////////////////
@@ -575,10 +580,8 @@ namespace dace {
     }
 
     template <typename T>
-    void FreeGPUStream(GPUQueue<T> &queue) {
-        gpuFree(queue.m_data);
-        gpuFree(queue.m_seq);
-        gpuFree(queue.m_counters);
+    gpuError_t FreeGPUStream(GPUQueue<T> &queue) {
+        return cuda::free_all(queue.m_data, queue.m_seq, queue.m_counters);
     }
 
 }  // namespace dace

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for heap-transient allocation alignment in the generated CPU code.
 
 An alignment attribute on the element type of a ``new`` expression never
@@ -14,6 +15,9 @@ import pytest
 
 import dace
 from dace.config import set_temporary
+
+#: The element count of a heap allocation: a literal (``2``) or a size helper (``tmp_size()``).
+COUNT = r"(?:\d+|\w+_size\(\))"
 
 
 def _heap_transient_sdfg(name: str) -> dace.SDFG:
@@ -31,7 +35,7 @@ def _heap_transient_sdfg(name: str) -> dace.SDFG:
 
 def test_aligned_allocation_property():
     """Checks if the `.alignment` property is honored."""
-    new_code = r"dace::aligned_new_array<double>\(2, {alignment}\);"
+    new_code = r"dace::aligned_new_array<double>\(" + COUNT + r", {alignment}\);"
     del_code = r"dace::aligned_delete_array\(tmp, {alignment}\);"
     for alignment in [-1, 0, 64, 128]:
         name_suffix = str(alignment) if alignment >= 0 else f"m{str(abs(alignment))}"
@@ -41,7 +45,7 @@ def test_aligned_allocation_property():
         code = sdfg.generate_code()[0].clean_code
 
         if alignment < 0:
-            assert re.search(r"tmp\s+=\s*new\s+double\s*\[2\]\s*;", code)
+            assert re.search(r"tmp\s+=\s*new\s+double\s*\[" + COUNT + r"\]\s*;", code)
             assert re.search(r"delete\[\]\s+tmp\s*;", code)
 
         elif alignment == 0:
@@ -53,12 +57,14 @@ def test_aligned_allocation_property():
             assert re.search(del_code.format(alignment=alignment), code)
 
 
-def _address_sdfg(name: str, storage: dace.StorageType, alignment: int, start_offset: int = 0) -> dace.SDFG:
+def _address_sdfg(
+    name: str, storage: dace.StorageType, alignment: int, start_offset: int = 0, dtype: dace.typeclass = dace.float64
+) -> dace.SDFG:
     """An SDFG that returns the address of the first element of a transient modulo 4096."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("address", [1], dace.uint64)
     desc = dace.data.Array(
-        dace.float64,
+        dtype,
         [33],
         transient=True,
         storage=storage,
@@ -73,7 +79,7 @@ def _address_sdfg(name: str, storage: dace.StorageType, alignment: int, start_of
     state.add_edge(write, "o", tmp, None, dace.Memlet("tmp[0]"))
     read = state.add_tasklet(
         "read",
-        {"p": dace.pointer(dace.float64)},
+        {"p": dace.pointer(dtype)},
         {"o"},
         "o = reinterpret_cast<uintptr_t>(p) % 4096;",
         dace.Language.CPP,
@@ -100,6 +106,14 @@ def test_allocated_address_is_aligned_before_the_start_offset(storage):
     assert address[0] % 128 == 3 * 8
 
 
+# Reproducer (never remove): a complex stack array is raw bytes, which were aligned to 64 bytes whatever was asked for
+def test_a_complex_stack_array_has_the_alignment_it_asks_for():
+    register = dace.StorageType.Register
+    for alignment, text in ((1024, "alignas(1024)"), (0, "alignas(64)"), (-1, "alignas(alignof(dace::complex128))")):
+        sdfg = _address_sdfg(f"complex_stack_{abs(alignment)}", register, alignment, dtype=dace.complex128)
+        assert f"{text} unsigned char tmp_storage" in sdfg.generate_code()[0].clean_code
+
+
 def test_stack_array_without_alignment():
     code = _address_sdfg("unaligned_stack_array", dace.StorageType.Register, -1).generate_code()[0].clean_code
     assert re.search(r"double tmp\[33\]\s*;", code)
@@ -108,7 +122,7 @@ def test_stack_array_without_alignment():
 def test_heap_allocation_aligned_new_cpp17():
     """With cpp_standard >= 17 (the default), heap arrays use aligned operator new/delete."""
     code = _heap_transient_sdfg("aligned_new_probe").generate_code()[0].clean_code
-    assert "dace::aligned_new_array<double>(2, 64);" in code
+    assert re.search(r"dace::aligned_new_array<double>\(" + COUNT + r", 64\);", code)
     assert "dace::aligned_delete_array(tmp, 64);" in code
     assert "DACE_ALIGN(64)[" not in code  # the attribute is invalid in a new expression
     assert "delete[] tmp" not in code  # would pair the unaligned deallocation function
@@ -118,7 +132,7 @@ def test_heap_allocation_plain_new_below_cpp17():
     """Below C++17 there is no aligned operator new; emit no annotation at all."""
     with set_temporary("compiler", "cpp_standard", value="14"):
         code = _heap_transient_sdfg("plain_new_probe").generate_code()[0].clean_code
-    assert re.search(r"new\s+double\s*\[2\]", code)
+    assert re.search(r"new\s+double\s*\[" + COUNT + r"\]", code)
     assert "delete[] tmp" in code
     assert "align_val_t" not in code
     assert "DACE_ALIGN(64)[" not in code
@@ -156,7 +170,7 @@ DACE_EXPORTED int counted_live() { return counted::live; }
     sdfg.add_transient("tmp", [8], dace.opaque("counted"), storage=dace.StorageType.CPU_Heap)
     state = sdfg.add_state()
     state.add_edge(state.add_tasklet("touch", {}, {"t"}, ""), "t", state.add_write("tmp"), None, dace.Memlet("tmp[0]"))
-    assert "dace::aligned_new_array<counted>(8, 64)" in sdfg.generate_code()[0].clean_code
+    assert re.search(r"dace::aligned_new_array<counted>\(" + COUNT + r", 64\)", sdfg.generate_code()[0].clean_code)
 
     csdfg = sdfg.compile()
     csdfg()

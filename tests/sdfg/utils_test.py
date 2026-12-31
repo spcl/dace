@@ -1,4 +1,5 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import dace
 from dace import nodes
 from dace.sdfg import utils
@@ -73,6 +74,28 @@ def test_get_view_node() -> None:
     assert viewed == expected
 
 
-if __name__ == "__main":
+def two_views_viewing_each_other() -> tuple[dace.SDFGState, nodes.AccessNode]:
+    sdfg = dace.SDFG("view_cycle")
+    sdfg.add_view("A", [4], dace.float64)
+    sdfg.add_view("B", [4], dace.float64)
+    state = sdfg.add_state()
+    a = state.add_access("A")
+    b = state.add_access("B")
+    state.add_edge(a, "views", b, None, dace.Memlet("B[0:4]"))
+    state.add_edge(b, "views", a, None, dace.Memlet("A[0:4]"))
+    return state, a
+
+
+# Reproducer: two views that each view the other made the view chain walkers loop forever.
+def test_view_chain_walkers_stop_on_a_view_cycle() -> None:
+    state, a = two_views_viewing_each_other()
+
+    assert utils.get_last_view_node(state, a) is None
+    assert utils.get_all_view_nodes(state, a) is None
+    assert len(utils.get_all_view_edges(state, a)) == 1
+
+
+if __name__ == "__main__":
     test_traverse_sdfg_with_defined_symbols()
     test_get_view_node()
+    test_view_chain_walkers_stop_on_a_view_cycle()

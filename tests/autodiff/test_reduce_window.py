@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Backward passes of reductions that read and write parts of larger containers.
 
@@ -26,13 +27,13 @@ def _reduce_into_window(wcr: str, identity: float) -> dace.SDFG:
     sdfg.add_node(loop, is_start_block=True)
     body = loop.add_state("body", is_start_block=True)
     reduce = body.add_reduce(wcr, axes=[2], identity=identity)
-    body.add_edge(body.add_read("X"), None, reduce, None, dace.Memlet("X[0:4, i, 0:5]"))
-    body.add_edge(reduce, None, body.add_write("B"), None, dace.Memlet("B[0:4, i]"))
+    body.add_edge(body.add_read("X"), None, reduce, "_in", dace.Memlet("X[0:4, i, 0:5]"))
+    body.add_edge(reduce, "_out", body.add_write("B"), None, dace.Memlet("B[0:4, i]"))
 
     total = sdfg.add_state_after(loop, "total")
     total_reduce = total.add_reduce("lambda a, b: a + b", axes=None, identity=0)
-    total.add_edge(total.add_read("B"), None, total_reduce, None, dace.Memlet("B[0:4, 0:3]"))
-    total.add_edge(total_reduce, None, total.add_write("__return"), None, dace.Memlet("__return[0]"))
+    total.add_edge(total.add_read("B"), None, total_reduce, "_in", dace.Memlet("B[0:4, 0:3]"))
+    total.add_edge(total_reduce, "_out", total.add_write("__return"), None, dace.Memlet("__return[0]"))
     sdfg.validate()
     return sdfg
 

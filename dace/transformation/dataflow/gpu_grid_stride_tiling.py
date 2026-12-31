@@ -1,4 +1,5 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """This module contains classes and functions that implement the grid-strided map tiling
 transformation."""
 
@@ -45,6 +46,17 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
 
         outer_map_entry = self.outer_map_entry
         inner_map_entry = self.inner_map_entry
+
+        # It rewrites a kernel. A host map has its arrays on the host, where the kernel made of it could not reach them
+        if outer_map_entry.map.schedule != dtypes.ScheduleType.GPU_Device:
+            return False
+
+        # ``LowerStridedGPUMaps`` strides a map that asks for it
+        inner = inner_map_entry.map.schedule
+        if outer_map_entry.map.schedule.grid_strided or (
+            inner == dtypes.ScheduleType.GPU_ThreadBlock and inner.strided
+        ):
+            return False
 
         # Check that the destination of all the outgoing edges
         # from the outer map's entry is the inner map's entry.
@@ -108,7 +120,10 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
         tile_o_dim_new = self._find_new_dim(sdfg, graph, o_entry, new_dim_prefix, o_entry.map.params[0])
         tile_i_dim_new = self._find_new_dim(sdfg, graph, i_entry, new_dim_prefix, i_entry.map.params[0])
 
-        grid_dim = sympy.Min(max_grid_dim, (o_to + 1 - o_from) // o_step)
+        # int_CEIL, and int_ceil rather than `//`: with a step wider than one element -- which is what a
+        # strip-mined kernel map has -- a floor rounds a domain shorter than one block down to a grid of
+        # ZERO blocks, and the codegen's `grid <= 0` guard then skips the launch and computes nothing.
+        grid_dim = sympy.Min(max_grid_dim, symbolic.int_ceil(o_to + 1 - o_from, o_step))
 
         # TODO: how to deal with approximated values?
         # begin, end, step of all four maps
@@ -122,7 +137,8 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
             o_entry.map.label,
             [tile_o_dim_new],
             subsets.Range([tile_o_range_new]),
-            schedule=dtypes.ScheduleType.GPU_Device,
+            # The new device map is the kernel now: it takes the launch attributes, its thread-block map sizes the block
+            schedule=o_entry.map.schedule.replace(block_size=None),
         )
         tile_i_map = nodes.Map(
             i_entry.map.label,
@@ -281,7 +297,7 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
                 tile_i_entry.remove_in_connector(e.dst_conn)
 
         # Interchange middle two maps
-        MapInterchange.apply_to(sdfg, outer_map_entry=o_entry, inner_map_entry=tile_i_entry)
+        MapInterchange.apply_to(sdfg, outer_map_entry=o_entry, inner_map_entry=tile_i_entry, annotate=False)
 
     @staticmethod
     def annotates_memlets():

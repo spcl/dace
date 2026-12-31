@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Passes that place the shared memory of GPU kernels, run by the CUDA code generator before code generation.
 
@@ -27,6 +28,9 @@ from dace.transformation import pass_pipeline as ppl
 #: Alignment of every container in dynamic shared memory, which suffices for all types up to 16-byte vectors
 DYNAMIC_SHARED_MEMORY_ALIGNMENT = 16
 
+#: Alignment of every container in static shared memory, which the memory engine (TMA) needs
+STATIC_SHARED_MEMORY_ALIGNMENT = 128
+
 #: Name of the symbol that holds the offset of a nested SDFG's part of dynamic shared memory, if not a constant
 DYNAMIC_SHARED_MEMORY_BASE = "__dace_dynsmem_base"
 
@@ -35,8 +39,8 @@ DYNAMIC_SHARED_MEMORY_BUFFER = "__dace_dynsmem"
 
 
 def _aligned(size: int) -> int:
-    """The bytes a static shared memory container of ``size`` bytes occupies (they are aligned like dynamic ones)."""
-    return -(-size // DYNAMIC_SHARED_MEMORY_ALIGNMENT) * DYNAMIC_SHARED_MEMORY_ALIGNMENT
+    """The bytes a static shared memory container of ``size`` bytes occupies."""
+    return -(-size // STATIC_SHARED_MEMORY_ALIGNMENT) * STATIC_SHARED_MEMORY_ALIGNMENT
 
 
 def _nested_sdfg_nodes(sdfg: SDFG) -> list[nodes.NestedSDFG]:

@@ -1,4 +1,5 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import numpy as np
 import pytest
@@ -43,14 +44,17 @@ def use_persistent_dynamic_schedules(sdfg: dace.SDFG) -> None:
 
 
 @pytest.mark.gpu
+@pytest.mark.old_gpu_codegen_only  # uses dynamic GPU_ThreadBlock / GPU_Persistent schedules (not supported by experimental codegen)
 def test_persistent_dynamic_map():
     sdfg = spmv.to_sdfg()
     sdfg.apply_gpu_transformations()
+
     use_persistent_dynamic_schedules(sdfg)
     verify(sdfg)
 
 
 @pytest.mark.gpu
+@pytest.mark.old_gpu_codegen_only  # uses dynamic GPU_ThreadBlock / GPU_Persistent schedules (not supported by experimental codegen)
 def test_persistent_dynamic_map_with_step():
     @dace.program
     def stepped(a: dace.float32[H, W]):
@@ -70,6 +74,7 @@ def test_persistent_dynamic_map_with_step():
 
 
 @pytest.mark.gpu
+@pytest.mark.old_gpu_codegen_only  # uses dynamic GPU_ThreadBlock / GPU_Persistent schedules (not supported by experimental codegen)
 def test_persistent_default():
     sdfg = spmv.to_sdfg()
     sdfg.apply_gpu_transformations()

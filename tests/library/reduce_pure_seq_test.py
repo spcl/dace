@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The sequential ``Reduce`` expansion that ``auto`` picks inside a parallel map keeps the input type until the
 store."""
 
@@ -17,8 +18,8 @@ def reduce_sdfg(name: str, wcr: str, in_dtype, out_dtype, identity) -> dace.SDFG
     state = sdfg.add_state()
     red = Reduce("reduce", wcr, axes=None, identity=identity)
     state.add_node(red)
-    state.add_edge(state.add_read("A"), None, red, None, dace.Memlet(f"A[0:{N}]"))
-    state.add_edge(red, None, state.add_write("B"), None, dace.Memlet("B[0]"))
+    state.add_edge(state.add_read("A"), None, red, "_in", dace.Memlet(f"A[0:{N}]"))
+    state.add_edge(red, "_out", state.add_write("B"), None, dace.Memlet("B[0]"))
     return sdfg
 
 

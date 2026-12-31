@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Reduction operations for ONNX.
 
@@ -25,6 +26,7 @@ from dace.libraries.onnx.op_implementations.utils import (
     out_desc_with_name,
     program_for_node,
 )
+from dace.libraries.standard.helper import free_parameters, map_ranges
 from dace.sdfg.nodes import Node
 from dace.sdfg.utils import in_edge_with_name
 
@@ -304,11 +306,11 @@ class PureSum(ONNXForward):
         nstate = nsdfg.add_state()
         # we know all shapes are equal to the output shape
         shape = out_desc_with_name(node, state, sdfg, "sum").shape
-        map_ranges = {f"i{i}": f"0:{s}" for i, s in enumerate(shape)}
-        index_str = f"{', '.join(map_ranges.keys())}"
+        params = free_parameters([f"i{i}" for i in range(len(shape))], nsdfg.arrays.values())
+        index_str = ", ".join(params)
         tasklet, _, _ = nstate.add_mapped_tasklet(
             node.name + "_tasklet",
-            map_ranges=map_ranges,
+            map_ranges=map_ranges(shape, params),
             inputs={f"__{inp}": dace.Memlet(f"{inp}[{index_str}]") for inp in input_names},
             code=f"__sum = {' + '.join(f'__{inp}' for inp in input_names)}",
             outputs={"__sum": dace.Memlet(f"sum[{index_str}]")},

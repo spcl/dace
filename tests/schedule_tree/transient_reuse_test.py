@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for reusing the memory of transients and moving small transients to the stack in schedule trees."""
 
 from collections.abc import Callable
@@ -196,7 +197,9 @@ def test_move_to_stack_zero_initialized() -> None:
     assert move_small_transients_to_stack(stree, zero_read_before_written=True) == 2
     assert stree.zero_initialized == {"P"}
     sdfg = stree.as_sdfg(simplify=False)
-    code = sdfg.generate_code()[0].clean_code
+    # ``for (k = 0`` is main's CPU generator's spelling; extended's default readable one declares ``k`` in the loop
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
+        code = sdfg.generate_code()[0].clean_code
     declarations = [line for line in code.splitlines() if " P[" in line and "DACE_ALIGN" in line]
     assert len(declarations) == 1 and "= {0}" in declarations[0]
     assert code.index(declarations[0]) < code.index("for (k = 0")

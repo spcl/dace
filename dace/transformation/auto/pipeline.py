@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The auto-optimization pass pipeline."""
 
 from collections.abc import Iterable, Iterator
@@ -9,7 +10,6 @@ import sympy
 
 from dace import SDFG, config, dtypes, properties
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.auto.data_placement import (
     ApplyGPUStorage,
     MakeTransientsPersistent,
@@ -29,7 +29,6 @@ from dace.transformation.auto.wcr_tiling import TileWCRs
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class DisableOpenMPSections(ppl.Pass):
     """
     Disables OpenMP parallel sections in an SDFG and its nested SDFGs. This usually increases performance at the
@@ -59,7 +58,6 @@ class DisableOpenMPSections(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SpecializeSymbols(ppl.Pass):
     """Specializes an SDFG for known values of its free symbols."""
 
@@ -113,7 +111,6 @@ def _contained_passes(pipeline: ppl.Pipeline) -> Iterator[ppl.Pass]:
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AutoOptimizePass(ppl.Pipeline):
     """
     A pipeline of heuristics that optimizes an SDFG to decent performance on a device. In order, it:
@@ -123,7 +120,7 @@ class AutoOptimizePass(ppl.Pipeline):
         * Simplifies the SDFG and greedily fuses maps, then stencils
         * Moves loops into maps
         * Tiles maps with write-conflict resolution and streams, and collapses the resulting maps
-        * Chooses the fastest implementation of every library node and expands it
+        * Chooses the fastest implementation of every library node, which code generation expands
         * Disables OpenMP sections, moves small arrays to the stack, and makes other transients persistent
         * Specializes the SDFG for the given symbol values
 
@@ -239,7 +236,8 @@ class AutoOptimizePass(ppl.Pipeline):
         gpu_passes = [ApplyGPUStorage(), OffloadToGPU()]
         passes: list[ppl.Pass] = [
             EliminateTrivialMaps(validate_all=validate_all),
-            AutoParallelize(validate_all=validate_all),
+            # The CPU lifts a loop that refills a problem-sized buffer, its private copies on the heap
+            AutoParallelize(validate_all=validate_all, private_large_fills=device == dtypes.DeviceType.CPU),
             CollapseMaps(validate_all=validate_all),
             *gpu_passes,
             SimplifyAndFuseMaps(validate_all=validate_all),
@@ -249,7 +247,8 @@ class AutoOptimizePass(ppl.Pipeline):
             TileWCRs(tile_size, prefer_partial_parallelism),
             CollapseOptimizedMaps(validate_all=validate_all),
             SetFastImplementations(device, library_priority, library_blocklist),
-            ExpandLibraryNodes(),
+            # Code generation expands the nodes: until then, a Gemm is a Gemm to whatever pass comes next
+            ExpandLibraryNodes(expand=False),
             DisableOpenMPSections(),
             MoveSmallArraysToStack(tile_size),
             MakeTransientsPersistent(device),

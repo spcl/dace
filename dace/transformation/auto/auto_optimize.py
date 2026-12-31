@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Automatic optimization routines for SDFGs.
 
@@ -9,16 +10,17 @@ functions in this module apply (parts of) that pipeline.
 from collections.abc import Callable
 
 from dace import dtypes
-from dace.sdfg import SDFG
+from dace.sdfg import SDFG, nodes
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.auto.data_placement import ApplyGPUStorage, MakeTransientsPersistent, MoveSmallArraysToStack
+from dace.transformation.auto.data_placement import ApplyGPUStorage, MoveSmallArraysToStack, interstate_read_names
 from dace.transformation.auto.fusion import GreedySubgraphFusion, SimplifyAndFuseMaps, StencilFusion
 from dace.transformation.auto.library_nodes import SetFastImplementations, find_fast_library
 from dace.transformation.auto.pipeline import AutoOptimizePass
 from dace.transformation.auto.wcr_tiling import TileWCRs
 from dace.transformation.passes.full_map_fusion import FullMapFusion
+from dace.transformation.passes.persistent_transients import MakeTransientsPersistent
 
 GraphViewType = SDFG | SDFGState | SubgraphView | ControlFlowRegion
 
@@ -27,6 +29,7 @@ __all__ = [
     "auto_optimize",
     "find_fast_library",
     "greedy_fuse",
+    "interstate_read_names",
     "make_transients_persistent",
     "move_small_arrays_to_stack",
     "set_fast_implementations",
@@ -119,6 +122,7 @@ def set_fast_implementations(
     device: dtypes.DeviceType,
     blocklist: list[str] | None = None,
     find_fast_library_fn: Callable[[dtypes.DeviceType], list[str]] | None = None,
+    selects: Callable[[nodes.LibraryNode, SDFGState], bool] | None = None,
 ) -> None:
     """
     Set fast library node implementations for the given device
@@ -129,10 +133,11 @@ def set_fast_implementations(
     :param find_fast_library_fn: function that returns the prioritized list of
                                   implementations for the given device, which will take priority over
                                   the built-in ``find_fast_library`` function.
+    :param selects: if given, only the library nodes it accepts (node, state) are touched.
     :note: Operates in-place on the given SDFG.
     """
     priority = find_fast_library_fn(device) if find_fast_library_fn is not None else None
-    SetFastImplementations(device, priority, blocklist).apply_pass(sdfg, {})
+    SetFastImplementations(device, priority, blocklist).set_implementations(sdfg, selects)
 
 
 def make_transients_persistent(
@@ -142,22 +147,23 @@ def make_transients_persistent(
     Helper function to change several storage and scheduling properties
 
         * Makes non-view array lifetimes persistent, with some restrictions depending on the device
-        * Reset nonatomic WCR edges on GPU
 
-    The only arrays that are made persistent by default are ones that do not exist inside a scope (and thus may be
-    allocated multiple times), and whose symbols are always given as parameters to the SDFG (so that they can be
-    allocated in a persistent manner).
+    The promotion itself is :class:`~dace.transformation.passes.persistent_transients.MakeTransientsPersistent`:
+    arrays outside every scope whose size reads only top-level parameters that are never reassigned.
 
     :param sdfg: SDFG
     :param device: Device type
     :param toplevel_only: If True, only converts access nodes that do not appear in any scope.
     :return: A dictionary mapping SDFG IDs to a set of transient arrays that were made persistent.
     """
-    return MakeTransientsPersistent(device, toplevel_only).apply_pass(sdfg, {})
+    # The device is not passed on: the pass would reset the nonatomic WCR edges of a GPU, which the caller may have proven
+    persistent = MakeTransientsPersistent(toplevel_only=toplevel_only).apply_pass(sdfg, {}) or {}
+    # Callers may index any cfg_id; the pass returns None where nothing qualified
+    return {nsdfg.cfg_id: persistent.get(nsdfg.cfg_id, set()) for nsdfg in sdfg.all_sdfgs_recursive()}
 
 
 def apply_gpu_storage(sdfg: SDFG) -> None:
-    """Changes the storage of the SDFG's input and output data to GPU global memory."""
+    """Changes the storage of the SDFG's input and output arrays to GPU global memory. Scalars stay on the host."""
     ApplyGPUStorage().apply_pass(sdfg, {})
 
 
@@ -169,6 +175,7 @@ def auto_optimize(
     symbols: dict[str, int] | None = None,
     use_gpu_storage: bool = False,
     find_fast_library_fn: Callable[[dtypes.DeviceType], list[str]] | None = None,
+    expand: bool = True,
 ) -> SDFG:
     """
     Optimizes a given SDFG to decent performance with the default heuristics of
@@ -185,6 +192,9 @@ def auto_optimize(
     :param find_fast_library_fn: Optional function that returns the prioritized list of
                                  implementations for the given device, which will take priority over
                                  the existing set of fast libraries found using auto-optimize.
+    :param expand: If True (default), select fast library implementations for the device. Library
+                   nodes are left un-expanded either way -- codegen expands whatever remains -- so
+                   this only decides whether ``implementation`` is set.
     :return: The optimized SDFG.
     :note: Operates in-place on the given SDFG.
     :note: This function is still experimental and may harm correctness in
@@ -195,6 +205,7 @@ def auto_optimize(
         symbols=symbols,
         use_gpu_storage=use_gpu_storage,
         library_priority=find_fast_library_fn(device) if find_fast_library_fn is not None else None,
+        skip=None if expand else {"SetFastImplementations", "ExpandLibraryNodes"},
         validate=validate,
         validate_all=validate_all,
     ).apply_pass(sdfg, {})

@@ -1,4 +1,5 @@
-// Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+// Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 #include <cuda_runtime.h>
@@ -37,8 +38,7 @@ namespace dace {
 
             cusparseHandle_t &Get() {
                 if (!handle_) {
-                    auto handle = CreateCusparseHandle();
-                    handle_ = handle;
+                    handle_ = CreateCusparseHandle();
                 }
                 return *handle_;
             }

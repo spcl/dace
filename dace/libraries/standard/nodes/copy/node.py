@@ -1,11 +1,19 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``CopyLibraryNode``: an explicit copy between two data containers."""
 
 from typing import TYPE_CHECKING
 
-from dace import dtypes, library, nodes, properties
-from dace.libraries.standard.helper import CPU_RESIDENT_STORAGES, CURRENT_STREAM_NAME
-from dace.libraries.standard.nodes.copy.common import INPUT_CONNECTOR_NAME, OUTPUT_CONNECTOR_NAME
+from dace import data, dtypes, library, nodes, properties, subsets
+from dace.libraries.standard import block_reduce
+from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_RESIDENT_STORAGES, host_storages
+from dace.libraries.standard.nodes.copy.common import (
+    INPUT_CONNECTOR_NAME,
+    MEMORY_ENGINE_BARRIER_INPUT_NAME,
+    OUTPUT_CONNECTOR_NAME,
+    copy_assignment_code,
+)
+from dace.sdfg.scope import is_devicelevel_gpu
 
 if TYPE_CHECKING:
     pass
@@ -16,17 +24,22 @@ class CopyLibraryNode(nodes.LibraryNode):
     """Library node representing a data copy between two access nodes. Implementations:
     ``MappedTasklet`` (element-wise tasklet, also the rank-mismatch/reshape and large-CPU-copy
     path), ``Tasklet`` (bare assignment, no map), ``MemcpyCPU`` (single ``std::memcpy``),
-    ``MemcpyCUDA1D``/``2D`` (``cudaMemcpyAsync``/``cudaMemcpy2DAsync``), ``MemcpyCUDANDStrided``
-    (Sequential map of ``cudaMemcpyAsync``), ``SharedMemoryCollective`` (block-collective
-    ``dace::GlobalToShared1D`` / ``dace::SharedToGlobal1D`` or ``dace::CopyND`` fallback +
-    optional ``__syncthreads()`` barriers controlled by ``sync``), ``Cast`` (the only implementation
-    that may change dtype: an element-wise cast, staged through a pooled device buffer across the
-    CPU/GPU boundary).
+    ``MemcpyCUDA1D``/``2D`` (``gpuMemcpyAsync``/``cudaMemcpy2DAsync``), ``MemcpyCUDANDStrided``
+    (Sequential map of ``gpuMemcpyAsync``), ``SharedMemoryCollective`` (block-collective
+    ``dace::BlockCollective3D``, loops around it above rank 3, with a trailing ``__syncthreads()``
+    controlled by ``sync``), ``Cast`` (the only implementation that may change dtype: an element-wise cast,
+    staged through a pooled device buffer across the CPU/GPU boundary), ``MemoryEngineBulk``
+    (block-collective TMA copy between ``GPU_Global`` and ``GPU_Shared`` on compute capability
+    9.0+, leading ``__syncthreads()`` controlled by ``sync``, loads are asynchronous when
+    ``asynchronous`` is set and ``InsertAsyncWaits`` placed their wait).
 
     Does NOT accept dynamic (Scalar) input connectors -- subset expressions must use symbols
     already in scope at construction time, so the auto selector reasons purely from static
     memlet subsets.
     """
+
+    #: Its expansions read the operands from the memlet subsets, element by element in row-major order
+    operand_subsets = "squeeze"
 
     implementations = {}
     default_implementation = "Auto"
@@ -39,12 +52,23 @@ class CopyLibraryNode(nodes.LibraryNode):
         dtype=bool,
         default=True,
         category="Scheduling",
-        desc="Emit __syncthreads() barriers around the SharedMemoryCollective copy (default True).",
+        desc="Emit the trailing __syncthreads() after the SharedMemoryCollective "
+        "copy (default True). A pass chaining several staged copies clears it on "
+        "all but the last so the chain costs one barrier.",
     )
 
-    def __init__(self, name, *args, sync=True, **kwargs):
+    asynchronous = properties.Property(
+        dtype=bool,
+        default=True,
+        category="Scheduling",
+        desc="Let a MemoryEngineBulk load only issue the copy; ``InsertAsyncWaits`` places the wait before the "
+        "first reader. Stores and other implementations ignore it, and so does a load whose wait was not placed.",
+    )
+
+    def __init__(self, name, *args, sync=True, asynchronous=True, **kwargs):
         super().__init__(name, *args, inputs={INPUT_CONNECTOR_NAME}, outputs={OUTPUT_CONNECTOR_NAME}, **kwargs)
         self.sync = sync
+        self.asynchronous = asynchronous
 
     def src_storage(self, state) -> dtypes.StorageType:
         """Storage of the array feeding ``_cpy_in``, or ``Default`` if unwired.
@@ -95,7 +119,8 @@ class CopyLibraryNode(nodes.LibraryNode):
         out_subset = oe.data.subset
         out_name = oe.src_conn
 
-        reserved = {INPUT_CONNECTOR_NAME, CURRENT_STREAM_NAME}
+        # The mbarrier of an asynchronous memory engine copy is wired by ``InsertAsyncWaits``
+        reserved = {INPUT_CONNECTOR_NAME, CURRENT_STREAM_NAME, MEMORY_ENGINE_BARRIER_INPUT_NAME}
         extra = [ie.dst_conn for ie in state.in_edges(self) if ie.dst_conn not in reserved and not ie.data.is_empty()]
         if extra:
             raise ValueError(
@@ -130,7 +155,7 @@ class CopyLibraryNode(nodes.LibraryNode):
 
         # Two host storages differ only in the allocator, so a plain memcpy between them is correct;
         # only a CPU/GPU (or other target-specific) pairing genuinely needs a different expansion.
-        host_pair = {inp.storage, out.storage} <= (CPU_RESIDENT_STORAGES | {dtypes.StorageType.Default})
+        host_pair = {inp.storage, out.storage} <= host_storages(self, state)
         if not allow_cross_storage and inp.storage != out.storage and not host_pair:
             raise ValueError(
                 f"Input and output storage types must match for this expansion "
@@ -139,3 +164,30 @@ class CopyLibraryNode(nodes.LibraryNode):
             )
 
         return inp_name, inp, in_subset, out_name, out, out_subset
+
+
+def copy_node(
+    state,
+    label: str,
+    anchor: nodes.Node,
+    inp: data.Data,
+    in_subset: subsets.Subset,
+    out: data.Data,
+    out_subset: subsets.Subset,
+) -> nodes.CodeNode:
+    """The node to copy ``inp[in_subset]`` into ``out[out_subset]`` with, wired through ``_cpy_in``/``_cpy_out``: the
+    assignment tasklet ``_cpy_out = _cpy_in`` when one element moves on one side of the CPU/GPU boundary, else a
+    :class:`CopyLibraryNode`. The caller adds it to ``state``.
+
+    :param anchor: A node of ``state`` in the scope the copy goes into.
+    """
+    one = in_subset.num_elements_exact() == 1 and out_subset.num_elements_exact() == 1
+    if one and (
+        is_devicelevel_gpu(state.sdfg, state, anchor) or not {inp.storage, out.storage} & GPU_RESIDENT_STORAGES
+    ):
+        code = copy_assignment_code(inp, out, INPUT_CONNECTOR_NAME, OUTPUT_CONNECTOR_NAME)
+        return nodes.Tasklet(label, {INPUT_CONNECTOR_NAME: inp.dtype}, {OUTPUT_CONNECTOR_NAME: out.dtype}, code)
+    return CopyLibraryNode(label)
+
+
+block_reduce.LANE_MAP_NODES.append(CopyLibraryNode)

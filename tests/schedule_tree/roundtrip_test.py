@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests conversion of schedule trees to SDFGs.
 """
@@ -9,6 +10,7 @@ import pytest
 
 import dace
 from dace import library
+from dace.codegen.premises import program_premises
 from dace.properties import CodeBlock
 from dace.sdfg import dealias
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s
@@ -309,7 +311,8 @@ def _inverted_loop_sdfg(name: str, loop: LoopRegion) -> dace.SDFG:
     """
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [10], dace.float64)
-    sdfg.add_symbol("i", dace.int64)
+    if not loop.loop_variable:
+        sdfg.add_symbol("i", dace.int64)
     init = sdfg.add_state("init", is_start_block=True)
     sdfg.add_node(loop)
     sdfg.add_edge(init, loop, dace.InterstateEdge(assignments={} if loop.loop_variable else {"i": "0"}))
@@ -531,8 +534,7 @@ def _nested_return_sdfg(in_map: bool, in_loop: bool) -> dace.SDFG:
     inner.add_array("X", [1], dace.float64)
     increment = dace.SDFGState("increment")
     if in_loop:
-        # for j in range(3): if j >= N: return; X[0] += 1
-        inner.add_symbol("j", dace.int64)
+        # for j in range(3): if j >= N: return; X[0] += 1 (the loop binds ``j``; it is not also a symbol)
         loop = LoopRegion("loop", "j < 3", "j", "j = 0", "j = j + 1")
         inner.add_node(loop, is_start_block=True)
         loop.add_node(increment)
@@ -618,7 +620,9 @@ def test_state_machine_if_else():
     _roundtrip_and_compare(sdfg, tn.GBlock, dict(A=np.zeros(2), N=1), dict(A=np.zeros(2), N=-1))
 
 
-def test_state_machine_loop():
+@pytest.mark.parametrize("after_code, raised", [("out = i + 100", False), ("out = 100", True)])
+def test_state_machine_loop(after_code: str, raised: bool):
+    """A loop region binds its iterator, so only a loop whose iterator is not read afterwards can be raised."""
     sdfg = dace.SDFG("tester")
     sdfg.add_symbol("i", dace.int64)
     sdfg.add_symbol("N", dace.int64)
@@ -628,7 +632,7 @@ def test_state_machine_loop():
     body = sdfg.add_state("body")
     after = sdfg.add_state("after")
     _write_tasklet(body, "out = i", {}, "A[i]")
-    _write_tasklet(after, "out = i + 100", {}, "A[9]")
+    _write_tasklet(after, after_code, {}, "A[9]")
     sdfg.add_edge(init, guard, dace.InterstateEdge(assignments={"i": "0"}))
     sdfg.add_edge(guard, body, dace.InterstateEdge("i < N"))
     sdfg.add_edge(guard, after, dace.InterstateEdge("i >= N"))
@@ -636,11 +640,12 @@ def test_state_machine_loop():
 
     new_sdfg = _roundtrip_and_compare(sdfg, tn.GBlock, dict(A=np.zeros(10), N=5), dict(A=np.zeros(10), N=0))
 
-    # The loop can be raised again after the conversion
+    # Whether the loop can be raised again after the conversion
     if not dace.config.Config.get_bool("optimizer", "automatic_simplification"):
         dace.sdfg.utils.inline_control_flow_regions(new_sdfg)
         FixedPointPipeline([ControlFlowRaising()]).apply_pass(new_sdfg, {})
-        assert any(isinstance(block, LoopRegion) for block in new_sdfg.all_control_flow_blocks(recursive=True))
+        loops = [b for b in new_sdfg.all_control_flow_blocks(recursive=True) if isinstance(b, LoopRegion)]
+        assert bool(loops) is raised
 
 
 def test_state_machine_in_loop():
@@ -800,6 +805,35 @@ def test_consume_body(in_map: bool, push: bool, multistate: bool):
     )
     # A body that requires multiple states is nested (within the nested SDFG of the map, if any)
     assert len(list(new_sdfg.all_sdfgs_recursive())) == 1 + int(multistate) * (1 + int(in_map))
+    # Reproducer (never remove): only the last consumed element was left in R, in both programs compared above
+    result = np.zeros(1, np.int32)
+    new_sdfg(V=np.arange(4, dtype=np.int32), R=result)
+    # A body that pushes consumes 0, 1, 2, 3, 1, 2, 1. Each element adds 2x, or x + 1 where the body overwrites
+    assert result[0] == {(False, False): 12, (False, True): 10, (True, False): 20, (True, True): 17}[push, multistate]
+
+
+@pytest.mark.parametrize("wcr", (False, True))
+def test_copy_out_of_scope(wcr: bool):
+    """A copy of a scope-local value through the map exit writes the outer array, plainly or folding into it."""
+    sdfg = dace.SDFG("tester")
+    sdfg.add_array("A", [4], dace.int32)
+    sdfg.add_array("B", [1 if wcr else 4], dace.int32)
+    sdfg.add_transient("t", [1], dace.int32)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("map", dict(i="0:4"))
+    tasklet = state.add_tasklet("add", {"inp"}, {"out"}, "out = inp + 1")
+    local = state.add_access("t")
+    state.add_memlet_path(state.add_read("A"), entry, tasklet, dst_conn="inp", memlet=dace.Memlet("A[i]"))
+    state.add_edge(tasklet, "out", local, None, dace.Memlet("t[0]"))
+    memlet = dace.Memlet("B[0]", wcr="lambda a, b: a + b") if wcr else dace.Memlet("B[i]")
+    state.add_memlet_path(local, exit_node, state.add_write("B"), memlet=memlet)
+
+    new_sdfg = _roundtrip(sdfg, tn.CopyNode)
+    new_sdfg.name = "tester_roundtrip"
+    result = np.zeros(1 if wcr else 4, np.int32)
+    new_sdfg(A=np.arange(4, dtype=np.int32), B=result)
+    # Reproducer (never remove): the copy was turned around and left B untouched
+    assert np.array_equal(result, [10] if wcr else [1, 2, 3, 4])
 
 
 def test_reference_set_from_tasklet():
@@ -1269,6 +1303,87 @@ def test_roundtrip_empty_memlet_boundaries(name: str):
     )
 
 
+def test_roundtrip_keeps_what_the_program_checks_on_entry():
+    """Declared facts remain checked after a schedule-tree round trip."""
+    K = dace.symbol("K", dace.int64, positive=True)
+    n, m = dace.symbol("N", dace.int64), dace.symbol("M", dace.int64)
+
+    @dace.program
+    def entry_checks(A: dace.int64[1]):
+        A[0] = K + n + m
+
+    sdfg = entry_checks.to_sdfg()
+    sdfg.add_symbol_relation(n <= m)
+    checked = program_premises(sdfg)
+    assert len(checked) == 2
+
+    roundtripped = t2s.from_schedule_tree(sdfg.as_schedule_tree())
+    assert set(program_premises(roundtripped)) == set(checked)
+
+
+def test_roundtrip_filters_only_descriptor_facts() -> None:
+    sdfg = dace.SDFG("descriptor_facts")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_array("A", ["N"], dace.float64)
+    sdfg.add_state(is_start_block=True)
+    n, m = dace.symbolic.symbol("N"), dace.symbolic.symbol("M")
+    extent_fact = dace.symbolic.Relation(dace.symbolic.RelationKind.LE, 0, n)
+    declared = [
+        dace.symbolic.Relation(dace.symbolic.RelationKind.LE, n, m),
+        dace.symbolic.Relation(dace.symbolic.RelationKind.LE, m, n),
+        dace.symbolic.Relation(dace.symbolic.RelationKind.EQ, n, m),
+    ]
+    for relation in declared:
+        sdfg.add_symbol_relation(relation)
+
+    stree = sdfg.as_schedule_tree()
+    assert dace.symbolic.ask(extent_fact, stree.facts) is dace.symbolic.Truth.TRUE
+    roundtripped = t2s.from_schedule_tree(stree)
+    assert set(roundtripped.symbol_repo.relations) == set(declared)
+    assert dace.symbolic.ask(extent_fact, roundtripped.facts()) is dace.symbolic.Truth.TRUE
+
+
+# Reproducer: a premise of a nested SDFG became a premise of the whole program (sdfg_to_tree.py)
+def test_roundtrip_keeps_nested_facts_out_of_the_program() -> None:
+    inner = dace.SDFG("nested_facts_inner")
+    inner.add_array("B", [1], dace.int64)
+    inner.add_symbol(dace.symbol("k", dace.int64, positive=True))
+    state = inner.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("use", {}, {"o"}, "o = k")
+    state.add_edge(tasklet, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
+
+    # ``0 < N`` only holds inside the map
+    outer = dace.SDFG("nested_facts_outer")
+    outer.add_symbol("N", dace.int64)
+    outer.add_array("A", [1], dace.int64)
+    state = outer.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("m", {"i": "0:N"})
+    nested = state.add_nested_sdfg(inner, {}, {"B"}, {"k": "N"})
+    state.add_nedge(entry, nested, dace.Memlet())
+    state.add_memlet_path(nested, exit_node, state.add_write("A"), src_conn="B", memlet=dace.Memlet("A[0]"))
+    outer.validate()
+
+    roundtripped = t2s.from_schedule_tree(outer.as_schedule_tree())
+    assert not program_premises(roundtripped)
+
+
+# Reproducer (never remove): a round trip dropped ``N >= 0`` and turned predicates into relations (schedule tree) (#2673)
+def test_roundtrip_keeps_the_declarations():
+    sdfg = dace.SDFG("declarations")
+    sdfg.add_symbol(dace.symbol("K", dace.int64, positive=True))
+    sdfg.add_symbol(dace.symbol("N", dace.int64, nonnegative=True))
+    sdfg.add_symbol("M", dace.int64)
+    sdfg.add_symbol_relation("M >= 0")
+    sdfg.add_transient("T", ["K", "N", "M"], dace.float64)
+    sdfg.add_state(is_start_block=True)
+    roundtripped = t2s.from_schedule_tree(sdfg.as_schedule_tree())
+    assert roundtripped.symbol_repo == sdfg.symbol_repo
+
+    tree = tn.ScheduleTreeRoot(name="tree", children=[], symbols={"K": dace.symbol("K", dace.int64, positive=True)})
+    assert t2s.from_schedule_tree(tree).add_symbol(dace.symbol("K", dace.int64, positive=True)) == "K"
+
+
 if __name__ == "__main__":
     test_implicit_inline_and_constants()
     test_name_propagation()
@@ -1291,7 +1406,8 @@ if __name__ == "__main__":
             test_nested_sdfg_return(in_map, in_loop)
     test_break_in_conditional()
     test_state_machine_if_else()
-    test_state_machine_loop()
+    test_state_machine_loop("out = i + 100", False)
+    test_state_machine_loop("out = 100", True)
     test_state_machine_in_loop()
     test_consume_fibonacci(False)
     test_consume_fibonacci(True)
@@ -1319,3 +1435,7 @@ if __name__ == "__main__":
     test_sdfg_metadata()
     for name in _EMPTY_MEMLET_ROUNDTRIPS:
         test_roundtrip_empty_memlet_boundaries(name)
+    test_roundtrip_keeps_what_the_program_checks_on_entry()
+    test_roundtrip_filters_only_descriptor_facts()
+    test_roundtrip_keeps_nested_facts_out_of_the_program()
+    test_roundtrip_keeps_the_declarations()

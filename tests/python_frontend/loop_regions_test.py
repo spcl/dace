@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import json
 import tempfile
 
@@ -611,28 +612,57 @@ def test_for_while_with_return():
     assert rval2 == expected2
 
 
+def test_for_with_field():
+    struct = dace.data.Structure({"data": dace.float64[20], "length": dace.int32}, name="MyStruct")
+
+    @dace.program
+    def for_with_field(S: struct):
+        for i in range(S.length):
+            S.data[i] = S.data[i] + 1.0
+
+    A = np.random.rand(20)
+    inp_struct = struct.make_argument(data=A, length=10)
+    expected = np.copy(A)
+    expected[:10] += 1.0
+    for_with_field(inp_struct)
+    assert np.allclose(A, expected)
+
+
+def test_a_loop_counter_does_not_rebind_a_captured_extent_of_the_same_name():
+    """A program built inside a library expansion captures its extent from the caller, where the symbol
+    can be named like one of the program's own counters (Cholesky's ``k``); the extent must stay fixed."""
+    n = dace.symbol("k")
+
+    @dace.program
+    def lower_row_sums(a: dace.float64[n, n], out: dace.float64[n]):
+        for j in range(n):
+            total = 0.0
+            for k in range(j):
+                total = total + a[j, k]
+            out[j] = total
+
+    a = np.arange(1, 26, dtype=np.float64).reshape(5, 5).copy()
+    out = np.zeros(5)
+    lower_row_sums(a, out, k=5)
+    expected = np.array([a[j, :j].sum() for j in range(5)])
+    assert np.array_equal(out, expected), (out, expected)
+
+
+def test_an_inner_loop_bound_keeps_a_captured_extent_named_like_the_outer_counter():
+    """The pure linalg expansions run ``for k in range(n)`` around ``for i in range(k + 1, n)``; when the
+    caller's extent is itself named ``k``, the inner bound must still read the extent, not the counter."""
+    n = dace.symbol("k")
+
+    @dace.program
+    def strict_lower_counts(out: dace.float64[n]):
+        for k in range(n):
+            for i in range(k + 1, n):
+                out[i] = out[i] + 1
+
+    out = np.zeros(5)
+    strict_lower_counts(out, k=5)
+    assert np.array_equal(out, np.arange(5, dtype=np.float64)), out
+
+
 if __name__ == "__main__":
-    test_for_loop()
-    test_for_loop_with_break_continue()
-    test_nested_for_loop()
-    test_while_loop()
-    test_while_loop_with_break_continue()
-    test_nested_while_loop()
-    test_nested_for_while_loop()
-    test_nested_while_for_loop()
-    test_map_with_break_continue()
-    test_nested_map_for_loop()
-    test_nested_map_for_for_loop()
-    test_nested_for_map_for_loop()
-    test_nested_map_for_loop_with_tasklet()
-    test_nested_map_for_for_loop_with_tasklet()
-    test_nested_for_map_for_loop_with_tasklet()
-    test_nested_map_for_loop_2()
-    test_nested_map_for_loop_with_tasklet_2()
-    test_nested_map_with_symbol()
-    test_for_else()
-    test_while_else()
-    test_branch_in_for()
-    test_branch_in_while()
-    test_for_with_return()
-    test_for_while_with_return()
+    pytest.main([__file__])

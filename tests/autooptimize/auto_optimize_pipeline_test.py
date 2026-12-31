@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests the auto-optimization pass pipeline and its parameters."""
 
 import json
@@ -8,6 +9,7 @@ import pytest
 import sympy
 
 import dace
+import dace.codegen.cpf
 from dace.sdfg import nodes
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.auto.auto_optimize import auto_optimize
@@ -192,6 +194,26 @@ def test_validation(monkeypatch):
         assert check(len(calls)), (options, len(calls))
 
 
+def test_pass_names_are_unique():
+    """Passes are loaded by their class name, so no other pass may share the name of one in the pipeline."""
+    names = [p.__name__ for p in ppl.Pass.subclasses_recursive()]
+    pipeline = AutoOptimizePass(device=dace.DeviceType.GPU, use_gpu_storage=True)
+    assert not [type(p).__name__ for p in pipeline.passes if names.count(type(p).__name__) != 1]
+
+
+def test_library_nodes_stay_unexpanded():
+    @dace.program
+    def product(A: dace.float64[20, 20], B: dace.float64[20, 20], C: dace.float64[20, 20]):
+        C[:] = A @ B
+
+    for expand in (True, False):
+        sdfg = product.to_sdfg(simplify=True)
+        auto_optimize(sdfg, dace.DeviceType.CPU, expand=expand)
+        library_nodes = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.LibraryNode)]
+        assert library_nodes
+        assert all((n.implementation is not None) == expand for n in library_nodes)
+
+
 def test_serialization():
     pipeline = AutoOptimizePass(
         device=dace.DeviceType.GPU,
@@ -222,4 +244,6 @@ if __name__ == "__main__":
     test_parameters_reach_passes()
     test_tile_size()
     test_symbols()
+    test_pass_names_are_unique()
+    test_library_nodes_stay_unexpanded()
     test_serialization()

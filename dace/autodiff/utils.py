@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import collections
 import copy
@@ -8,20 +9,23 @@ import re
 
 import astunparse
 import sympy as sp
+from ordered_set import OrderedSet
 
 # DaCe imports
 import dace
+import dace.sdfg.utils as utils
 from dace import data as dt
 from dace import dtypes, symbolic
 
 # Autodiff imports
 from dace.autodiff.base_abc import AutoDiffException, BackwardContext, BackwardResult
 from dace.frontend.python.parser import DaceProgram
-from dace.sdfg import SDFG, SDFGState, utils
+from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes as nd
 from dace.sdfg import state as dstate
 from dace.sdfg.state import LoopRegion
+from dace.sdfg.symbol_scopes import take_types_of_parent
 from dace.transformation.passes.analysis import loop_analysis
 
 #: Global that the generated ``symbolic_execution`` source reads its pre-built symbols from, so
@@ -94,23 +98,18 @@ def add_backward_desc(
     return backward_sdfg.add_datadesc(backward_name, new_desc)
 
 
-def connector_symbol(name: str, dtype: dtypes.typeclass | None = None) -> symbolic.symbol:
-    """Mint the DaCe symbol standing for a tasklet connector or an SDFG symbol.
+def connector_symbol(name: str, dtype: dtypes.typeclass | None = None) -> sp.Symbol:
+    """Mint the symbol standing for a tasklet connector or an SDFG symbol.
 
-    Always a ``symbolic.symbol``, never a bare ``sympy.Symbol``: the two compare unequal while
-    still substituting for one another, which is what makes ``diff()`` return a silent zero.
-    ``integer=None`` where the dtype is unknown, so that ``symbol``'s int32 default does not
-    assert an integer assumption the declaration never made. Floating-point connectors are
-    marked ``real=True`` so SymPy can differentiate real-valued functions such as ``Abs``.
+    A DaCe symbol is a real scalar, so a complex connector gets a ``sympy.Symbol``. The two compare unequal, and
+    ``diff()`` returns zero for a symbol of the other kind: differentiate against the symbol in the expression.
     """
-    if dtype is not None and dtype.type is not None:
-        if dtype in dtypes.FLOAT_TYPES:
-            return symbolic.symbol(name, dtype, real=True)
-        return symbolic.symbol(name, dtype)
-    return symbolic.symbol(name, integer=None)
+    if dtype in (dtypes.complex64, dtypes.complex128):
+        return sp.Symbol(name)
+    return symbolic.symbol(name, dtype)
 
 
-def backward_symbol_mapping(nested_sdfg: SDFG, parent_state: SDFGState) -> dict[str, symbolic.symbol]:
+def backward_symbol_mapping(nested_sdfg: SDFG, parent_state: SDFGState) -> dict[str, sp.Symbol]:
     """Symbol mapping for a backward nested SDFG, resolved against the scope it is placed in.
 
     Backward SDFGs are assembled from descriptors deep-copied out of the parent, so identity is the
@@ -118,8 +117,11 @@ def backward_symbol_mapping(nested_sdfg: SDFG, parent_state: SDFGState) -> dict[
     only *after* its own missing-symbol check, which therefore can never fire, and the default maps
     every symbol to a bare name, dropping the dtype the parent declared for it. A symbol the parent
     does not declare is scope-local (a map parameter, say) and has no dtype to carry over.
+
+    Gives the symbols that ``nested_sdfg`` declares the types of the parent.
     """
     parent_symbols = parent_state.sdfg.symbols
+    take_types_of_parent(nested_sdfg, parent_symbols)
     return {name: connector_symbol(name, parent_symbols.get(name)) for name in sorted(nested_sdfg.free_symbols)}
 
 
@@ -156,8 +158,8 @@ def add_empty_sdfg_for_node(
     outputs_to_connect_from_forward = []
 
     result = BackwardResult.empty()
-    inputs = set()
-    outputs = set()
+    inputs: OrderedSet[str] = OrderedSet()
+    outputs: OrderedSet[str] = OrderedSet()
 
     for name in required_descriptors:
         if name.endswith("_grad"):
@@ -478,9 +480,8 @@ def code_to_exprs(
             real_arg = ", real=True" if conn_dtype.base_type in dtypes.FLOAT_TYPES else ""
             indexed_objects_code += f"    {conn} = sp.IndexedBase('{conn}'{real_arg})\n"
             for idx in indexed_objects_map[conn]:
-                idx_sym = connector_symbol(idx, symbols.get(idx) or _connector_dtype(idx))
-                # An Idx label must be integral, so a non-integer declaration cannot supply one.
-                symbol_table[idx] = sp.Idx(idx_sym if idx_sym.is_integer else symbolic.symbol(idx))
+                # Keeps existing entries for SDFG symbols
+                symbol_table.setdefault(idx, connector_symbol(idx))
                 indexed_objects_code += f"    {idx} = {SYMBOL_TABLE_GLOBAL}['{idx}']\n"
 
     code_fn = """
@@ -555,6 +556,44 @@ def invert_map_connector(conn: str) -> str:
         return "IN" + conn[3:]
     else:
         raise AutoDiffException(f"Could not parse map connector '{conn}'")
+
+
+def carries_gradient(edge: dgraph.MultiConnectorEdge) -> bool:
+    """Whether a reverse traversal of the dataflow may follow ``edge``.
+
+    A non-empty memlet moves a value and always may. An empty memlet is an ordering edge and moves
+    nothing, so it carries no gradient -- except for the one shape DaCe gives no alternative: the
+    edge that ties a node without data inputs (or outputs) to its enclosing scope. Dropping those
+    would leave a map body without its entry. Every other ordering edge must be left alone;
+    following one drags unrelated dataflow -- an already generated backward pass, for instance --
+    into the differentiated subgraph.
+    """
+    return not edge.data.is_empty() or isinstance(edge.src, nd.EntryNode) or isinstance(edge.dst, nd.ExitNode)
+
+
+def reverse_bfs_gradient_nodes(state: dstate.StateSubgraphView, sources: list[nd.Node]) -> OrderedSet[nd.Node]:
+    """Collect the endpoints of every edge a reverse BFS from ``sources`` reaches along gradients.
+
+    :param state: The state (or subgraph view) to traverse.
+    :param sources: The nodes to start from.
+    :return: The endpoints of the traversed edges, in BFS order.
+    """
+    reached: OrderedSet[nd.Node] = OrderedSet()
+    visited: OrderedSet[nd.Node] = OrderedSet()
+    queue = collections.deque(sources)
+    while queue:
+        node = queue.popleft()
+        if node in visited:
+            continue
+        visited.add(node)
+        for edge in state.in_edges(node):
+            if not carries_gradient(edge):
+                continue
+            reached.add(edge.src)
+            reached.add(edge.dst)
+            if edge.src not in visited:
+                queue.append(edge.src)
+    return reached
 
 
 def memlet_in_subgraph(edge: dgraph.MultiConnectorEdge, subgraph: dstate.StateSubgraphView) -> bool:

@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from dace.codegen import cppunparse
 
 
@@ -66,7 +67,7 @@ def test():
     auto result = 0;
     while (((i < woo) && (i > 0))) {
         for (auto j : range(i)) {
-            result += dace::math::pow(py_floor(2, 1), j);
+            result += dace::math::pow((2 / 1), j);
         }
     }
     return result;
@@ -142,6 +143,29 @@ if (something) {
     assert success
 
 
+def test_typecast_function_namespacing():
+    """A bare DaCe typeclass cast (e.g. ``float64(x)`` emitted by sympy
+    lowering or the Fortran bridge) must be namespaced to its ``dace::``
+    typedef so it resolves in generated C++, the same as ``dace.float64(x)``.
+    The plain C++ builtins (``int`` / ``float`` / ``bool``) stay bare."""
+    success = True
+    # Sized typeclasses get the ``dace::`` prefix.
+    success &= _test_pyexpr2cpp("float64(x)", "dace::float64(x)")
+    success &= _test_pyexpr2cpp("int32(a + b)", "dace::int32((a + b))")
+    # The call name is qualified: a bare ``sqrt`` binds to ``std::sqrt``, whose float,
+    # double and long double overloads are all equally good for a 16-bit float, so nvcc
+    # rejects the translation unit as ambiguous. What this case is about is the CAST inside
+    # the call, which is namespaced either way.
+    success &= _test_pyexpr2cpp("sqrt(float64(i + k))", "dace::math::sqrt(dace::float64((i + k)))")
+    success &= _test_pyexpr2cpp("uint64(n)", "dace::uint64(n)")
+    # The explicit attribute form matches the bare form.
+    success &= _test_pyexpr2cpp("dace.float64(x)", "dace::float64(x)")
+    # Plain C++ builtin casts must NOT be namespaced (there is no dace::int).
+    success &= _test_pyexpr2cpp("int(x)", "int(x)")
+    success &= _test_pyexpr2cpp("float(x)", "float(x)")
+    assert success
+
+
 def test_chained_assignment():
     # The value goes to the last target, and each target to the one before it
     assert _test_py2cpp("a = b = c + 1", "auto b = (c + 1);\nauto a = b;")
@@ -153,4 +177,5 @@ def test_chained_assignment():
 if __name__ == "__main__":
     test()
     test_annotated_definition()
+    test_typecast_function_namespacing()
     test_chained_assignment()

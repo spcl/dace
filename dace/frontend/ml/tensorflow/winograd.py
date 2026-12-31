@@ -1,8 +1,10 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import re
 from math import ceil
 
 import numpy as np
+from ordered_set import OrderedSet
 
 import dace
 from dace import dtypes
@@ -223,7 +225,7 @@ def mm(
     # Create tasklet
     tasklet = state.add_tasklet(
         name=label + "_" + "mm_tasklet",
-        inputs={"a", "b"},
+        inputs=OrderedSet(("a", "b")),
         outputs={"c"},
         code=f"""
         cublasSetStream(handle, __dace_current_stream);

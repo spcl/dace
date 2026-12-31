@@ -1,10 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the lowering of dynamic thread-block maps into thread-block maps that drive a work queue."""
 
 import pytest
 
 import dace
-from dace.codegen import common
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -52,11 +52,7 @@ def queue_code(sdfg: dace.SDFG, backend: str, **config: str) -> str:
         dace.config.Config.set("compiler", "cuda", "backend", value=backend)
         for key, value in config.items():
             dace.config.Config.set("compiler", "cuda", key, value=value)
-        common.get_gpu_backend.cache_clear()
-        try:
-            return "\n".join(c.code for c in sdfg.generate_code())
-        finally:
-            common.get_gpu_backend.cache_clear()
+        return "\n".join(c.code for c in sdfg.generate_code())
 
 
 def test_the_kernel_gets_a_thread_block_map_and_the_dynamic_map_a_queue():
@@ -81,12 +77,13 @@ def test_the_kernel_gets_a_thread_block_map_and_the_dynamic_map_a_queue():
     assert any("i <= (H - 1)" in condition.as_string for g in guards for condition, _ in g.branches if condition)
 
 
+@pytest.mark.old_gpu_codegen_only  # dynamic GPU_ThreadBlock maps: not supported by the experimental CUDA codegen
 @pytest.mark.parametrize("backend,warp_size,state", [("cuda", 32, 8192), ("hip", 64, 4)])
 def test_the_queue_follows_the_warp_size(backend: str, warp_size: int, state: int):
     """Fine-grained, CUDA lists the items of each warp in shared memory; HIP's 64-wide warps shuffle instead."""
     code = queue_code(spmv_sdfg(f"lower_dynamic_warp_{backend}", block_size=(128, 1, 1)), backend)
     assert f"dace::DynamicMap<true, 128, {warp_size}, int>::block_claim(" in code
-    assert f"__shared__ __align__(16) int __dace_dynmap_state[{state}];" in code
+    assert f"__shared__ __align__(128) int __dace_dynmap_state[{state}];" in code
     # A warp barrier publishes the lists of the warps on CUDA
     assert ("__syncwarp();" in code) == (backend == "cuda")
 
@@ -125,11 +122,7 @@ def test_the_listed_items_run_in_a_counted_loop():
     sdfg = spmv_sdfg("lower_dynamic_counted_items")
     with dace.config.temporary_config():
         dace.config.Config.set("compiler", "cuda", "backend", value="cuda")
-        common.get_gpu_backend.cache_clear()
-        try:
-            assert LowerDynamicThreadBlockMaps().apply_pass(sdfg, {}) == 1
-        finally:
-            common.get_gpu_backend.cache_clear()
+        assert LowerDynamicThreadBlockMaps().apply_pass(sdfg, {}) == 1
     sdfg.validate()
 
     regions = sdfg.all_control_flow_regions(recursive=True)
@@ -163,8 +156,19 @@ def test_the_dynamic_maps_of_a_kernel_share_one_queue_state(fine_grained: tuple[
     code = queue_code(sdfg, "cuda", default_block_size="32,1,1")
     assert code.count("dace::DynamicMap<true, 32, 32, int>::open(") == sum(fine_grained)
     assert code.count("dace::DynamicMap<false, 32, 32, int>::open(") == 2 - sum(fine_grained)
-    assert code.count("__shared__ __align__(16) int __dace_dynmap_state[") == 1
-    assert "__shared__ __align__(16) int __dace_dynmap_state[2048];" in code
+    assert code.count("__shared__ __align__(128) int __dace_dynmap_state[") == 1
+    assert "__shared__ __align__(128) int __dace_dynmap_state[2048];" in code
+
+
+def test_the_extents_keep_their_types():
+    """The nested SDFG of the queue declares the sizes of its arrays with the types around it, not the default type."""
+    sdfg = spmv_sdfg("lower_dynamic_extent_types")
+    for nested in sdfg.all_sdfgs_recursive():
+        for name in list(nested.symbols):
+            nested.set_symbol_type(name, dace.int64)
+    sdfg.validate()
+    assert LowerDynamicThreadBlockMaps().apply_pass(sdfg, {}) == 1
+    sdfg.validate()
 
 
 def test_what_is_ordered_after_a_dynamic_map_still_runs_after_it():
@@ -211,4 +215,5 @@ if __name__ == "__main__":
     test_the_listed_items_run_in_a_counted_loop()
     test_the_dynamic_maps_of_a_kernel_share_one_queue_state((True, True))
     test_the_dynamic_maps_of_a_kernel_share_one_queue_state((True, False))
+    test_the_extents_keep_their_types()
     test_what_is_ordered_after_a_dynamic_map_still_runs_after_it()

@@ -1,4 +1,5 @@
 // Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 #include <cuda_runtime.h>
@@ -17,6 +18,13 @@ namespace dace {
             if (status != CUBLAS_STATUS_SUCCESS) {
                 throw std::runtime_error("cuBLAS failed with error code: " + std::to_string(status));
             }
+        }
+
+        // Whether the GPU runtime still answers. At process exit it may already be unloading; a handle is then the
+        // driver's to reclaim, and destroying it would fail or reach into a runtime that is gone.
+        static bool GpuRuntimeAlive() {
+            int device = 0;
+            return cudaGetDevice(&device) == cudaSuccess;
         }
 
         static cublasHandle_t CreateCublasHandle() {
@@ -128,7 +136,7 @@ namespace dace {
 
             cublasHandle_t &Get() {
                 if (!handle_) {
-                    auto handle = CreateCublasHandle();
+                    cublasHandle_t handle = CreateCublasHandle();
                     cublasSetPointerMode(handle, CUBLAS_POINTER_MODE_DEVICE);
                     handle_ = handle;
                 }
@@ -142,10 +150,12 @@ namespace dace {
             }
 
             // A destructor that throws terminates the process. Teardown failures have nowhere left to go, so
-            // they are dropped rather than turned into a crash that hides whatever the program computed.
+            // they are dropped rather than turned into a crash that hides whatever the program computed. A handle
+            // that lives across calls is destroyed at unload or at exit, where the runtime may be gone: then it is
+            // left to the driver.
             ~CublasHandle() {
-                if (handle_)
-                    CheckCublasError(cublasDestroy(*handle_));
+                if (handle_ && GpuRuntimeAlive())
+                    (void)cublasDestroy(*handle_);
             }
 
             CublasHandle &operator=(CublasHandle const &) = delete;

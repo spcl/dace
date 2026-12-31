@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Provider-independent interface to the language model: the response model, its parser, and provider selection."""
 
 import hashlib
@@ -234,7 +235,7 @@ def missing_sdk_error(provider: str, package: str, extra: str, exc: BaseExceptio
     """
     error = AIExpansionError(
         f"The '{provider}' provider needs the {package} Python package, which is not installed.\n"
-        f"    pip install 'dace[{extra}]'   (in a DaCe checkout: uv sync --extra {extra})\n"
+        f"    pip install 'dace-extended[{extra}]'   (in a DaCe checkout: uv sync --extra {extra})\n"
         f"Configured provider: {provider} (change it with DACE_ai_provider)."
     )
     error.__cause__ = exc

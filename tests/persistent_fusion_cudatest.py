@@ -1,4 +1,5 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import networkx as nx
 import numpy as np
@@ -17,10 +18,10 @@ def _make_sdfg():
     bfs = dace.SDFG("bfs")
 
     # Inputs to the BFS SDFG
-    bfs.add_array("col_index", shape=[nnz], dtype=dace.int32)
-    bfs.add_array("row_index", shape=[N + 1], dtype=dace.int32)
+    bfs.add_array("col_index", shape=[nnz], dtype=dace.uint32)
+    bfs.add_array("row_index", shape=[N + 1], dtype=dace.uint32)
     bfs.add_scalar("root", dtype=dace.int32)
-    bfs.add_array("result", shape=[N], dtype=dace.int32)
+    bfs.add_array("result", shape=[N], dtype=dace.uint32)
     bfs.add_symbol("depth", dace.int32)
 
     # Transients fot interstate data transfers
@@ -290,14 +291,14 @@ if res[neighbor] == -1:
     state.add_memlet_path(s_frontier_io, front_out, memlet=dace.Memlet.simple(front_out.data, "0"))
 
 
-@pytest.mark.gpu
-def test_persistent_fusion():
+def fused_bfs() -> dace.SDFG:
+    """The search as two persistent kernels, one that initializes and one that searches."""
     sdfg, s_init = _make_sdfg()
 
     sdfg.apply_gpu_transformations(validate=False, simplify=False)  # Only validate after fusion
 
-    # All nodes but copy-in, copy-out, and init
-    content_nodes = set(sdfg.nodes()) - {sdfg.start_state, sdfg.sink_nodes()[0], s_init}
+    # All nodes but copy-in, copy-out, and init: GPU copies land right before the first use, so copy-in is two states
+    content_nodes = {node for node in sdfg.nodes() if not node.label.startswith("copy_")} - {s_init}
 
     subgraph = SubgraphView(sdfg, content_nodes)
     transform = GPUPersistentKernel()
@@ -312,6 +313,22 @@ def test_persistent_fusion():
     transform.apply(sdfg)
 
     sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): count2, which only the search kernel uses, stayed on the host and validation refused the
+# program. No CI runs the GPU test below
+@pytest.mark.old_gpu_codegen_only  # uses SDFG Stream data descriptors (not supported by experimental codegen)
+def test_what_only_one_persistent_kernel_uses_lives_on_the_device():
+    sdfg = fused_bfs()
+    assert sdfg.arrays["count2"].storage == dace.StorageType.GPU_Global
+    sdfg.generate_code()
+
+
+@pytest.mark.gpu
+@pytest.mark.old_gpu_codegen_only  # uses SDFG Stream data descriptors (not supported by experimental codegen)
+def test_persistent_fusion():
+    sdfg = fused_bfs()
 
     V = 1024
     E = 2048
@@ -346,6 +363,7 @@ def test_persistent_fusion():
 
 
 @pytest.mark.gpu
+@pytest.mark.old_gpu_codegen_only  # uses SDFG Stream data descriptors (not supported by experimental codegen)
 def test_persistent_fusion_interstate():
     N = dace.symbol("N", dtype=dace.int64)
 
@@ -429,7 +447,9 @@ def test_persistent_fusion_rejects_return():
 
 
 # Actual execution
+
 if __name__ == "__main__":
+    test_what_only_one_persistent_kernel_uses_lives_on_the_device()
     test_persistent_fusion()
     test_persistent_fusion_interstate()
     test_persistent_fusion_keeps_data_used_in_regions_outside()

@@ -1,4 +1,5 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 from typing import TYPE_CHECKING
 
@@ -6,7 +7,7 @@ import sympy as sp
 
 import dace.autodiff.utils as ad_utils
 from dace import data as dt
-from dace import dtypes, symbolic
+from dace import dtypes, subsets, symbolic
 
 # Autodiff imports
 from dace.autodiff.base_abc import AutoDiffException
@@ -16,7 +17,7 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import graph as dgraph
 from dace.sdfg import state as dstate
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ControlFlowBlock, LoopRegion
 
 if TYPE_CHECKING:
     from dace.autodiff.backward_pass_generator import BackwardPassGenerator
@@ -132,41 +133,10 @@ def _store_data(
                     shape[i] = s.subs(loop_index_sym, loop_size_sym)
 
     # Plus the size of any enclosing loops
-    enclosed, _ = ad_utils.state_within_loop(forward_state=forward_state)
-    nb_enclosing_loops = 0
-    loop_param_list = []
-    if enclosed:
-        # Get all enclosing loops
-        all_encolsing_loops = _get_all_enclosing_loops(forward_state=forward_state)
-        nb_enclosing_loops = len(all_encolsing_loops)
-        # Get the size of each loop and add it to the list
-        for loop in all_encolsing_loops:
-            # Get the end of the loop
-            start, end = ad_utils.extract_loop_region_info(loop)
-
-            # Check if the loop is increasing or decreasing
-            # First, try to convert the strings to ints if possible
-            # Note that we look for the start or end of the loop
-            # And not the size of the loop.
-            # This is because we access using the loop indices
-            # Using the loop sizes instead would require shifting accesses
-            _, new_dim = ad_utils.get_loop_end(start, end, loop)
-
-            # First we check if the new dimension contains symbols
-            # These will need to be replaced with scalars for correct allocation
-            # The sdfg symbols are allowed to be in the shape
-            if ad_utils.shape_has_symbols_to_replace(bwd_generator.sdfg, new_dim):
-                # Take the expression to sympy for easier processing
-                if isinstance(new_dim, str):
-                    new_dim = symbolic.pystr_to_symbolic(new_dim)
-
-                # Try to replace the symbols with the loop size
-                loop_size, loop_index = _get_symbol_upper_bound_from_loop(bwd_generator, new_dim, all_encolsing_loops)
-                loop_index_sym = symbolic.pystr_to_symbolic(loop_index)
-                loop_size_sym = loop_size if isinstance(loop_size, int) else symbolic.pystr_to_symbolic(loop_size)
-                new_dim = new_dim.subs(loop_index_sym, loop_size_sym)
-            shape.insert(0, new_dim)
-            loop_param_list.insert(0, loop.loop_variable)
+    loop_sizes, loop_param_list = enclosing_loop_dimensions(bwd_generator, forward_state)
+    shape = loop_sizes + shape
+    nb_enclosing_loops = len(loop_param_list)
+    enclosed = nb_enclosing_loops > 0
 
     # Add the array descriptor and AccessNode to the forward state
     original_desc = forward_an.desc(forward_state)
@@ -393,7 +363,10 @@ def _store_data(
 
                 # We need to add an empty memlet from the new store tasklet to everything else that reads from that connector
                 for out_edge in collusion_edges:
-                    forward_state.add_edge(assign_tasklet_node, None, out_edge.dst, None, Memlet())
+                    if isinstance(out_edge.dst, nodes.CodeNode):
+                        forward_state.add_order(assign_tasklet_node, out_edge.dst)
+                    else:
+                        forward_state.add_edge(assign_tasklet_node, None, out_edge.dst, None, Memlet())
 
     return new_store_node, memlets_stack
 
@@ -480,6 +453,19 @@ def _connect_stored_data_to_target(
             # Change the memlet data to read from the stored data and not the original data
             memlet_data.data = replicated_source_node.data
 
+            # A nested SDFG connector that is the whole forward container (see
+            # ``dace.sdfg.dealias.integrate_nested_sdfg``) is indexed inside in that container's coordinates: it takes
+            # the stored iteration's whole container, not the window it reads, which would offset its indices again
+            forward_desc = forward_node.desc(bwd_generator.sdfg)
+            if (
+                isinstance(child_node, nodes.NestedSDFG)
+                and not isinstance(forward_desc, dt.View)
+                and tuple(child_node.sdfg.arrays[child_node_in_connector].shape) == tuple(forward_desc.shape)
+            ):
+                kept = memlet_data.subset.ndrange()[: len(memlet_data.subset) - len(forward_desc.shape)]
+                memlet_data.subset = subsets.Range(kept + [(0, s - 1, 1) for s in forward_desc.shape])
+                memlet_data.volume = memlet_data.subset.num_elements()
+
             # Add the final connection to the source node
             backward_state.add_edge(replicated_source_node, None, child_node, child_node_in_connector, memlet_data)
 
@@ -540,11 +526,7 @@ def _get_assign_tasklet(
                 memlet_access_iterators.append(str(element[0]))
             else:
                 # This is a range tuple we need to add an iterator for
-                # Create a random new free symbol
-                free_symbol = forward_state.sdfg.find_new_symbol("si")
-
-                # Add the new symbol here so that find_new_symbol doesn't return it again
-                forward_state.sdfg.add_symbol(free_symbol, dtypes.int64)
+                free_symbol = forward_state.sdfg.find_new_symbol(f"si_{len(param_dict)}")
                 memlet_access_iterators.append(free_symbol)
                 param_dict.update({free_symbol: element})
 
@@ -715,7 +697,50 @@ def _get_symbol_upper_bound_from_loop(
     return loop_size, loop_index
 
 
-def _get_all_enclosing_loops(forward_state: SDFGState) -> list[LoopRegion]:
+def enclosing_loop_dimensions(
+    bwd_generator: "BackwardPassGenerator", block: ControlFlowBlock
+) -> tuple[list[int | str | sp.Expr], list[str]]:
+    """
+    Get the dimensions that an array needs to keep one value per iteration of the loops around a block.
+
+    :param block: the block of the forward pass that computes the value.
+    :return: the sizes and the loop variables, from the outermost to the innermost loop.
+    """
+    sizes = []
+    loop_variables = []
+    loops = _get_all_enclosing_loops(block)
+    # Get the size of each loop and add it to the list
+    for loop in loops:
+        # Get the end of the loop
+        start, end = ad_utils.extract_loop_region_info(loop)
+
+        # Check if the loop is increasing or decreasing
+        # First, try to convert the strings to ints if possible
+        # Note that we look for the start or end of the loop
+        # And not the size of the loop.
+        # This is because we access using the loop indices
+        # Using the loop sizes instead would require shifting accesses
+        _, new_dim = ad_utils.get_loop_end(start, end, loop)
+
+        # First we check if the new dimension contains symbols
+        # These will need to be replaced with scalars for correct allocation
+        # The sdfg symbols are allowed to be in the shape
+        if ad_utils.shape_has_symbols_to_replace(bwd_generator.sdfg, new_dim):
+            # Take the expression to sympy for easier processing
+            if isinstance(new_dim, str):
+                new_dim = symbolic.pystr_to_symbolic(new_dim)
+
+            # Try to replace the symbols with the loop size
+            loop_size, loop_index = _get_symbol_upper_bound_from_loop(bwd_generator, new_dim, loops)
+            loop_index_sym = symbolic.pystr_to_symbolic(loop_index)
+            loop_size_sym = loop_size if isinstance(loop_size, int) else symbolic.pystr_to_symbolic(loop_size)
+            new_dim = new_dim.subs(loop_index_sym, loop_size_sym)
+        sizes.insert(0, new_dim)
+        loop_variables.insert(0, loop.loop_variable)
+    return sizes, loop_variables
+
+
+def _get_all_enclosing_loops(forward_state: ControlFlowBlock) -> list[LoopRegion]:
     """
     Check if this state will be executed several times within a loop.
     We check if any of the parents of this state is a loop region.

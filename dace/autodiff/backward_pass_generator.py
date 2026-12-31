@@ -1,19 +1,24 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import copy
 from collections.abc import Sequence
+
+from ordered_set import OrderedSet
 
 # DaCe imports
 import dace
 import dace.transformation.transformation as xf
 from dace import data as dt
 from dace import dtypes
+from dace import graphlib as nx
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, dealias, nodes
 from dace.sdfg import state as dstate
 from dace.sdfg import utils as dace_utils
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import ControlFlowBlock, LoopRegion
+from dace.transformation.dataflow.redundant_array import order_write_guards
 
 try:
     from dace.libraries.onnx.forward_implementation_abc import ONNXForward
@@ -35,6 +40,7 @@ from dace.autodiff.base_abc import (
     find_backward_implementation,
 )
 from dace.autodiff.data_forwarding.manager import DataForwardingManager
+from dace.autodiff.data_forwarding.store import enclosing_loop_dimensions
 from dace.autodiff.implementations.dace_nodes import DaceNodeBackwardImplementations
 
 
@@ -153,6 +159,12 @@ class BackwardPassGenerator:
             for assign_symbol, assignment in edge.data.assignments.items():
                 self.interstate_symbols[assign_symbol] = assignment
 
+        #: Names whose value in the backward pass can differ from the one a forward condition read
+        self.changing_names: set[str] = self.find_changing_names()
+
+        #: Conditions to store in the forward pass: (block that evaluates it, condition, stored element)
+        self.conditions_to_store: list[tuple[ControlFlowBlock, str, Memlet]] = []
+
         # Validate parameters and setup SDFG configuration
         self._validate_gradients()
         self._setup_sdfg_configuration(sdfg, backward_sdfg, given_gradients)
@@ -266,6 +278,9 @@ class BackwardPassGenerator:
 
         # Forward required data by the backward pass according to a user defined strategy
         self.data_forwarding_manager.forward_data_to_backward_pass()
+
+        # Store the branch conditions that the backward pass can not evaluate again
+        self.store_conditions()
 
         # The reversed nested SDFG's connectors describe the forward node's narrowed descriptors; restate them
         self._integrate_reversed_nested_sdfgs()
@@ -435,6 +450,53 @@ class BackwardPassGenerator:
 
                 bwd_parent_graph.add_edge(src=reversed_loop, dst=bwd_src, data=dace.InterstateEdge())
 
+    def find_changing_names(self) -> set[str]:
+        """Find the data and symbols that the backward pass can not read again to evaluate a forward condition."""
+        assignments: dict[str, set[str]] = {}
+        for edge in self.sdfg.all_interstate_edges():
+            for symbol, value in edge.data.assignments.items():
+                assignments.setdefault(symbol, set()).add(str(value))
+        loop_variables = {r.loop_variable for r in self.sdfg.all_control_flow_regions() if isinstance(r, LoopRegion)}
+
+        # The backward pass repeats each assignment once, at its start. This gives the same value only if
+        # there is one assignment, which reads nothing that changes.
+        changing = set(self.sdfg.arrays.keys()) - self.read_only_arrays
+        size = -1
+        while size != len(changing):
+            size = len(changing)
+            for symbol, values in assignments.items():
+                reads = set().union(*(CodeBlock(value).get_free_symbols() for value in values))
+                if len(values) > 1 or reads & (changing | loop_variables):
+                    changing.add(symbol)
+        return changing
+
+    def backward_condition(self, edge: dstate.Edge[dace.InterstateEdge]) -> str:
+        """Get the expression that gives the value of a forward edge condition in the backward pass."""
+        condition = edge.data.condition
+        if not condition.get_free_symbols() & self.changing_names:
+            return condition.as_string
+
+        # Keep one value per iteration of the enclosing loops
+        sizes, loop_variables = enclosing_loop_dimensions(self, edge.src)
+        name, desc = self.sdfg.add_transient("stored_condition", sizes or [1], dtypes.bool_, find_new_name=True)
+        if self.separate_sdfgs:
+            self.backward_input_arrays[name] = desc
+            backward_desc = copy.deepcopy(desc)
+            backward_desc.transient = False
+            self.backward_sdfg.add_datadesc(name, backward_desc)
+        element = f"{name}[{', '.join(loop_variables) or '0'}]"
+        self.conditions_to_store.append((edge.src, condition.as_string, Memlet(element)))
+        return element
+
+    def store_conditions(self) -> None:
+        """Evaluate and store the recorded conditions in the forward pass, right before they are used."""
+        for block, condition, memlet in self.conditions_to_store:
+            symbol = self.sdfg.find_new_symbol("condition")
+            self.sdfg.add_symbol(symbol, dtypes.bool_)
+            state = block.parent_graph.add_state_after(block, "store_condition", assignments={symbol: condition})
+            tasklet = state.add_tasklet("store_condition", {}, {"stored"}, f"stored = {symbol}")
+            state.add_edge(tasklet, "stored", state.add_write(memlet.data), None, memlet)
+
     def _fill_interstate_edge_conditions_in_scope(self, graph: SDFG | LoopRegion) -> None:
         """
         Get all the nodes within this graph in topological order,
@@ -501,7 +563,7 @@ class BackwardPassGenerator:
                 src_condition = conditions_map[src_node]
 
                 # Add the condition in the current edge
-                current_edge_condition = edge.data.condition.as_string
+                current_edge_condition = self.backward_condition(edge)
 
                 # New backward edge condition
                 # Handle "1" (unconditional) to avoid creating expressions like "1 and condition"
@@ -788,11 +850,10 @@ class BackwardPassGenerator:
             transient_desc.transient = True
 
             # Add the new array to the sdfg
-            transient_name = self.array_grad_name(forward_node.data) + "_tmp"
-
-            # Check if the array is already in the backward sdfg
-            if transient_name not in self.backward_sdfg.arrays:
-                self.backward_sdfg.add_datadesc(transient_name, transient_desc)
+            # Each access has its own: two saves to one container race if the accesses share a state
+            transient_name = self.backward_sdfg.add_datadesc(
+                self.array_grad_name(forward_node.data) + "_tmp", transient_desc, find_new_name=True
+            )
 
             # Create an AcessNode for this transient and add it to backward state
             transient_node = backward_state.add_read(transient_name)
@@ -862,11 +923,9 @@ class BackwardPassGenerator:
         To calculate the gradients for a node x in ``required_gradients``, we need to sum up the gradient
         contributions from every node y where x is used as an input.
         """
-        backward_nodes: set[nodes.Node] = set()
-        given_gradients_all_states = set(self.given_gradients_data)
-
-        required_gradients_all_states = set(self.required_gradients_data)
-        given_gradients_all_states = given_gradients_all_states | required_gradients_all_states
+        backward_nodes: OrderedSet[nodes.Node] = OrderedSet()
+        given_gradients_all_states = OrderedSet(self.given_gradients_data)
+        given_gradients_all_states.update(self.required_gradients_data)
 
         # Do the backward BFS iteratively
         for state in reversed(self.state_order):
@@ -874,7 +933,7 @@ class BackwardPassGenerator:
                 node for node in state if isinstance(node, nodes.AccessNode) and node.data in given_gradients_all_states
             ]
 
-            backward_nodes = {n for e in state.edge_bfs(state_given_gradients, reverse=True) for n in [e.src, e.dst]}
+            backward_nodes = ad_utils.reverse_bfs_gradient_nodes(state, state_given_gradients)
             nodes_list = list(backward_nodes)
 
             # Clean up unwanted elements
@@ -907,9 +966,7 @@ class BackwardPassGenerator:
                 )
 
                 # Do reverse BFS starting from this new set of nodes
-                backward_nodes = {
-                    n for e in state.edge_bfs(state_given_gradients, reverse=True) for n in [e.src, e.dst]
-                }
+                backward_nodes = ad_utils.reverse_bfs_gradient_nodes(state, state_given_gradients)
 
                 view_nodes = list(backward_nodes)
                 self._remove_maps_without_input_connectors(nodes_list, state)
@@ -1323,7 +1380,7 @@ class BackwardPassGenerator:
                     for impl in impls:
                         if impl.forward_can_be_applied(node, parent_graph, self.sdfg):
                             # Configure the module-level expansion class
-                            ExpansionTemplate.environments = impl.environments if hasattr(impl, "environments") else []
+                            ExpansionTemplate.environments = impl.environments
                             ExpansionTemplate._impl = impl
                             ExpansionTemplate._match_node = xf.PatternNode(type(node))
                             ExpansionTemplate.apply_to(parent_graph.parent, verify=False, _match_node=node)
@@ -1334,17 +1391,10 @@ class BackwardPassGenerator:
                 # on to the next expansion. For now we will just apply the first one that matches, prioritizing ones that
                 # have "pure" in the name
                 if isinstance(node, nodes.LibraryNode) and not (ONNX_AVAILABLE and isinstance(node, ONNXOp)):
-                    # Try to select an expansion
-                    if hasattr(node, "implementations"):
-                        implementations = node.implementations
-
-                        pure_candidates = [name for name, _ in sorted(implementations.items()) if "pure" in name]
-                        if len(pure_candidates) > 0:
-                            expansion = pure_candidates[0]
-                        else:
-                            expansion = node.implementation
-                    else:
-                        expansion = node.implementation
+                    # Try to select an expansion. Every expandable library node declares
+                    # ``implementations``; @dace.library.node refuses to register one that does not.
+                    pure_candidates = [name for name in sorted(node.implementations) if "pure" in name]
+                    expansion = pure_candidates[0] if pure_candidates else node.implementation
 
                     node.implementation = expansion
                     node.expand(parent_graph)
@@ -1601,16 +1651,25 @@ class BackwardPassGenerator:
 
                 # Output names on the forward node
                 # (for which the gradient will be connected as an input on the reverse node)
+                # An empty memlet is an ordering edge: it carries no data and no connector, so it
+                # names no gradient. Without this it contributes ``None`` to the list, which the
+                # map reversal then feeds to ``invert_map_connector``.
                 given_gradients = [
-                    edge.src_conn for edge in subgraph.out_edges(node) if ad_utils.memlet_in_subgraph(edge, subgraph)
+                    edge.src_conn
+                    for edge in subgraph.out_edges(node)
+                    if not edge.data.is_empty() and ad_utils.memlet_in_subgraph(edge, subgraph)
                 ]
 
                 # Input names on the forward node that gradients should be generated for
                 # note that the edge for the conditional is not included
+                # An empty memlet is an ordering edge: it carries no data, so it has no gradient and
+                # no ``data`` to look the descriptor up by. Tested first -- it is a field read, and
+                # it guards the dict lookup that would otherwise raise ``KeyError: None``.
                 required_gradients = [
                     edge.dst_conn
                     for edge in subgraph.in_edges(node)
-                    if ad_utils.memlet_in_subgraph(edge, subgraph)
+                    if not edge.data.is_empty()
+                    and ad_utils.memlet_in_subgraph(edge, subgraph)
                     and self.sdfg.arrays[edge.data.data].dtype != dace.bool
                 ]
 
@@ -1673,6 +1732,11 @@ class BackwardPassGenerator:
 
                     # If there is an incoming edge, we need to zero-out the gradient
                     for edge in incoming_edges:
+                        # An ordering edge writes nothing, so it overwrites nothing and there is no
+                        # gradient to clear. It also has no subset to measure.
+                        if edge.data.is_empty():
+                            continue
+
                         # Check, if possible, if the written subset is not zero
                         write_size = edge.data.subset.num_elements()
 
@@ -1708,6 +1772,49 @@ class BackwardPassGenerator:
 
             except AutoDiffException as e:
                 raise AutoDiffException(f"Failed at node {node}: {str(e)}") from e
+
+        self.reverse_access_order(forward_state, backward_state)
+
+    def reverse_access_order(self, forward_state: SDFGState, backward_state: SDFGState) -> None:
+        """Order the accesses of each gradient in the opposite order of the forward accesses of its container.
+
+        Dataflow between two forward accesses is reversed with its nodes. An ordering edge, or a writer without a
+        reverse such as ``A[1] = 0``, leaves nothing between the reversed accesses.
+
+        :raises AutoDiffException: If the reversed dataflow needs the forward order.
+        """
+        accesses: dict[str, list[nodes.AccessNode]] = {}
+        for node in dace_utils.dfs_topological_sort(forward_state, forward_state.source_nodes()):
+            if (
+                isinstance(node, nodes.AccessNode)
+                and forward_state.entry_node(node) is None
+                and self.reverse_map.get(node) in backward_state.nodes()
+            ):
+                accesses.setdefault(node.data, []).append(node)
+
+        for same_data in accesses.values():
+            for i, later in enumerate(same_data):
+                # The nearest accesses come first, so that most of the others are ordered already
+                for earlier in reversed(same_data[:i]):
+                    if not nx.has_path(forward_state.nx, earlier, later):
+                        continue
+                    first, second = self.reverse_map[later], self.reverse_map[earlier]
+                    if nx.has_path(backward_state.nx, second, first):
+                        raise AutoDiffException(f"Cannot reverse the order of two accesses of {later.data}")
+                    for done in self.cleared_nodes(backward_state, first) or [first]:
+                        if not nx.has_path(backward_state.nx, done, second):
+                            backward_state.add_order(done, second)
+                    order_write_guards(backward_state, second)
+
+    def cleared_nodes(self, backward_state: SDFGState, gradient: nodes.AccessNode) -> list[nodes.AccessNode]:
+        """The accesses that ``_zero_out_gradient`` writes after ``gradient`` is saved."""
+        clears = [
+            edge.dst
+            for saved in self.zeroed_out.get(gradient, [])
+            for edge in backward_state.out_edges(saved)
+            if edge.data.is_empty() and isinstance(edge.dst, nodes.MapEntry)
+        ]
+        return [edge.dst for clear in clears for edge in backward_state.out_edges(backward_state.exit_node(clear))]
 
     def _set_wcr_if_needed(
         self, backward_state: SDFGState, backward_node: nodes.Node, edge: dstate.MultiConnectorEdge
@@ -1765,6 +1872,12 @@ class BackwardPassGenerator:
                 # skip connecting edges for which we don't need to generate grads.
                 continue
 
+            # An ordering edge carries no data, so there is no gradient to route back along it and
+            # no ``data`` to look the descriptor up by. Checked after the conditional-block branch
+            # above, which owns the empty edges the backward pass itself inserts.
+            if edge.data.is_empty():
+                continue
+
             # Skip connecting boolean edges
             if self.sdfg.arrays[edge.data.data].dtype == dace.bool:
                 # we also need to remove this connector otherwise it will be dangling
@@ -1816,7 +1929,7 @@ class BackwardPassGenerator:
                         zero_in_dege = backward_state.in_edges(node)
                         assert len(zero_in_dege) == 1
                         zeroed_memlet = zero_in_dege[0].data
-                        if zeroed_memlet.subset == edge.data.subset:
+                        if zeroed_memlet.subset == edge.data.get_dst_subset(edge, forward_state):
                             backward_dst_node = node
                             break
 
@@ -1840,24 +1953,11 @@ class BackwardPassGenerator:
 
                 # If this is a connection between two access nodes we need to flip the memlet subsets
                 if isinstance(forward_node, nodes.AccessNode):
-                    # Special case for when the two access nodes are the same
-                    if forward_node.data == dest_node.data and fwd_memlet.other_subset is not None:
-                        new_memlet = dace.Memlet(
-                            data=self.reverse_map[forward_node].data,
-                            subset=copy.deepcopy(fwd_memlet.other_subset),
-                            other_subset=copy.deepcopy(fwd_memlet.subset),
-                        )
-                    else:
-                        new_memlet = dace.Memlet(
-                            data=self.reverse_map[forward_node].data,
-                            subset=copy.deepcopy(
-                                fwd_memlet.subset if fwd_memlet.data == forward_node.data else fwd_memlet.other_subset
-                            ),
-                            other_subset=copy.deepcopy(
-                                fwd_memlet.other_subset if fwd_memlet.data == forward_node.data else fwd_memlet.subset
-                            ),
-                        )
-                    memlet = new_memlet
+                    memlet = dace.Memlet(
+                        data=self.reverse_map[forward_node].data,
+                        subset=copy.deepcopy(fwd_memlet.get_src_subset(edge, forward_state)),
+                        other_subset=copy.deepcopy(fwd_memlet.get_dst_subset(edge, forward_state)),
+                    )
             if input_conn not in self.result_map[dest_node].required_grad_names:
                 continue
             new_edge = backward_state.add_edge(
@@ -2165,8 +2265,8 @@ class BackwardPassGenerator:
         """
 
         # (1)
-        if hasattr(self.dace_node_impl, "_reverse_" + type(node).__name__):
-            reverse_method = getattr(self.dace_node_impl, f"_reverse_{type(node).__name__}")
+        reverse_method = self.dace_node_impl.reverse_dispatch.get(type(node))
+        if reverse_method is not None:
             return reverse_method(state, backward_state, node, given_gradients, required_gradients)
 
         # (2)
@@ -2184,7 +2284,8 @@ class BackwardPassGenerator:
                 given_gradients=given_gradients,
                 required_gradients=required_gradients,
             )
-            if isinstance(backward_node, nodes.LibraryNode) and hasattr(node, "schedule"):
+            # ``schedule`` is a declared Property, so ask the node's schema rather than the instance.
+            if isinstance(backward_node, nodes.LibraryNode) and "schedule" in type(node).__properties__:
                 backward_node.schedule = node.schedule
             return backward_node, backward_result
 

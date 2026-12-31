@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
+import pytest
 
 import dace
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.state import BreakBlock, LoopRegion
 from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
 
 
@@ -257,6 +259,44 @@ def test_an_assignment_after_the_loop_reads_the_one_before_it():
     assert out[0] == 8
 
 
+def counter_read_after(kind: str) -> dace.SDFG:
+    """``m = P[0]``, an empty loop over ``m`` up to ``Q[0]``, then ``out[0] = m``."""
+    sdfg = dace.SDFG(f"counter_read_after_{kind}")
+    sdfg.add_array("P", [1], dace.int64)
+    sdfg.add_array("Q", [1], dace.int64)
+    sdfg.add_array("out", [1], dace.int64)
+    first = sdfg.add_state("first", is_start_block=True)
+    loop = LoopRegion("counts", "m < Q[0]", "m", "m = 2", "m = m + 3", inverted=kind == "inverted")
+    if kind == "breaks":
+        loop.add_node(BreakBlock("stop"), is_start_block=True)
+    else:
+        loop.add_state("nothing", is_start_block=True)
+    sdfg.add_node(loop)
+    last = sdfg.add_state("last")
+    write = last.add_tasklet("write", {}, {"o"}, "o = m")
+    last.add_edge(write, "o", last.add_write("out"), None, dace.Memlet("out[0]"))
+    sdfg.add_edge(first, loop, dace.InterstateEdge(assignments={"m": "P[0]"}))
+    sdfg.add_edge(loop, last, dace.InterstateEdge())
+    return sdfg
+
+
+@pytest.mark.parametrize("kind", ["counted", "breaks", "inverted"])
+@pytest.mark.parametrize("bound", [0, 9])
+def test_a_counter_read_after_its_empty_loop_keeps_its_value(kind, bound):
+    sdfg = counter_read_after(kind)
+    EmptyLoopElimination().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert any(isinstance(n, LoopRegion) for n, _ in sdfg.all_nodes_recursive()) == (kind == "inverted")
+    out = np.zeros(1, np.int64)
+    sdfg(P=np.array([77]), Q=np.array([bound]), out=out)
+    m = 2
+    if kind != "breaks":
+        m += 3 * (kind == "inverted")
+        while m < bound:
+            m += 3
+    assert out[0] == m
+
+
 if __name__ == "__main__":
     test_regular_loop()
     test_negative()
@@ -268,3 +308,6 @@ if __name__ == "__main__":
     test_partially_nested_empty_loops()
     test_empty_loop_with_symbolic_bounds()
     test_an_assignment_after_the_loop_reads_the_one_before_it()
+    for loop_kind in ("counted", "breaks", "inverted"):
+        for loop_bound in (0, 9):
+            test_a_counter_read_after_its_empty_loop_keeps_its_value(loop_kind, loop_bound)

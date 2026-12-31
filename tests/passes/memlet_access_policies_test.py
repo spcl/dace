@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for memlet access policies: AssignLoopCursors (analysis) + LowerMemletAccessPolicies (codegen-window
 lowering of policies to loop-carried cursor symbols and flat references)."""
 
@@ -21,8 +22,18 @@ from dace.transformation.passes.memlet_access_policy_lowering import LowerMemlet
 N = dace.symbol("N")
 
 
+def plain_accesses(code: str) -> str:
+    """``code`` with ``A[A_idx(i)]`` as ``A[i]`` for the flat pointers, whose index helper returns its argument."""
+
+    def plain(match: re.Match) -> str:
+        index = match[1]
+        return f"[{index}]" if index.isidentifier() or index.startswith("(") else f"[({index})]"
+
+    return re.sub(r"\[__dace_flat_\w+_idx\(((?:[^()]|\([^()]*\))*)\)\]", plain, code)
+
+
 def _code(sdfg: dace.SDFG) -> str:
-    return "\n".join(c.clean_code for c in sdfg.generate_code())
+    return plain_accesses("\n".join(c.clean_code for c in sdfg.generate_code()))
 
 
 def _policy_memlets(sdfg: dace.SDFG):
@@ -451,8 +462,14 @@ def test_policy_survives_serialization():
     assert _code(sdfg3) == _code(sdfg2)
 
 
+@dace.program
+def _strided_concrete_tall(A: dace.float32[128, 16], B: dace.float32[64]):
+    for i in range(0, 64, 4):
+        B[i] = A[i, 5]
+
+
 def test_stale_policy_is_dropped_not_miscompiled():
-    sdfg = _strided_concrete.to_sdfg()
+    sdfg = _strided_concrete_tall.to_sdfg()
     AssignLoopCursors(scope="all").apply_pass(sdfg, {})
     # Simulate a transformation that changed the subset after policy assignment (step would now be 2*64).
     for m in _policy_memlets(sdfg):
@@ -464,10 +481,10 @@ def test_stale_policy_is_dropped_not_miscompiled():
     assert low["dropped"] == 1
     assert any("stale" in str(x.message) for x in w)
     assert all(m.data != "A" for m in _policy_memlets(sdfg))
-    A = np.random.default_rng(3).random((64, 16)).astype(np.float32)
+    A = np.random.default_rng(3).random((128, 16)).astype(np.float32)
     B = np.zeros(64, np.float32)
     sdfg(A=A, B=B)
-    np.testing.assert_allclose(B[::4][:8], A[::8, 5][:8])
+    np.testing.assert_allclose(B[::4], A[::8, 5])
 
 
 def test_lowering_is_idempotent():
@@ -530,7 +547,7 @@ def test_gpu_kernel_loop_gets_cursors_in_kernel_code(backend):
         low = LowerMemletAccessPolicies().apply_pass(sdfg, {})
         assert low["cursors"] >= 1
         sdfg.validate()
-        gpu_code = [c.clean_code for c in sdfg.generate_code() if c.title == "CUDA"][0]
+        gpu_code = plain_accesses([c.clean_code for c in sdfg.generate_code() if c.title == "CUDA"][0])
         assert "__global__" in gpu_code
         header = _for_header(gpu_code)
         loop = [l for l in _loops(sdfg) if _cursors(l)][0]
@@ -638,7 +655,6 @@ def _window_sdfg(write: bool) -> dace.SDFG:
     tile and reduce it into ``out[i]`` (``write=False``), or copy a 2x2 source into that block (``write=True``)."""
     sdfg = dace.SDFG("window_write" if write else "window_read")
     sdfg.add_array("A", [N, M], dace.float32)
-    sdfg.add_symbol("i", dace.int64)
     loop = LoopRegion("loop", "i < N - 1", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
     state = loop.add_state("body", is_start_block=True)
@@ -699,7 +715,6 @@ def _access_map_access_sdfg() -> dace.SDFG:
     sdfg.add_array("A", [N, M], dace.float32)
     sdfg.add_array("B", [N, M], dace.float32)
     sdfg.add_scalar("tmp", dace.float32, transient=True)
-    sdfg.add_symbol("i", dace.int64)
     loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
     sdfg.add_node(loop, is_start_block=True)
     state = loop.add_state("body", is_start_block=True)

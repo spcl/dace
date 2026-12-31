@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import numpy as np
 import pytest
@@ -25,8 +26,8 @@ def test_copy_libnode_basic_auto():
     state.add_edge(state.add_read("x"), None, copy, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet(f"x[0:{N}]"))
     state.add_edge(copy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, y, None, dace.Memlet(f"y[0:{N}]"))
     red = state.add_reduce("lambda a, b: a + b", axes=None, identity=0.0)
-    state.add_edge(y, None, red, None, dace.Memlet(f"y[0:{N}]"))
-    state.add_edge(red, None, state.add_write("loss"), None, dace.Memlet("loss[0]"))
+    state.add_edge(y, None, red, "_in", dace.Memlet(f"y[0:{N}]"))
+    state.add_edge(red, "_out", state.add_write("loss"), None, dace.Memlet("loss[0]"))
 
     add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["loss"])
     sdfg.validate()
@@ -82,8 +83,8 @@ def test_copy_libnode_gradient_accumulation():
         output_nodes={"z": z},
     )
     red = state.add_reduce("lambda a, b: a + b", axes=None, identity=0.0)
-    state.add_edge(z, None, red, None, dace.Memlet(f"z[0:{N}]"))
-    state.add_edge(red, None, state.add_write("loss"), None, dace.Memlet("loss[0]"))
+    state.add_edge(z, None, red, "_in", dace.Memlet(f"z[0:{N}]"))
+    state.add_edge(red, "_out", state.add_write("loss"), None, dace.Memlet("loss[0]"))
 
     add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["loss"])
     sdfg.validate()
@@ -185,8 +186,8 @@ def test_copy_libnode_strided_subslice():
         output_nodes={"z": z},
     )
     red = state.add_reduce("lambda a, b: a + b", axes=None, identity=0.0)
-    state.add_edge(z, None, red, None, dace.Memlet("z[0:2, 0:3]"))
-    state.add_edge(red, None, state.add_write("loss"), None, dace.Memlet("loss[0]"))
+    state.add_edge(z, None, red, "_in", dace.Memlet("z[0:2, 0:3]"))
+    state.add_edge(red, "_out", state.add_write("loss"), None, dace.Memlet("loss[0]"))
 
     add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["loss"])
     sdfg.validate()
@@ -232,8 +233,8 @@ def test_copy_libnode_reshape():
         output_nodes={"z": z},
     )
     red = state.add_reduce("lambda a, b: a + b", axes=None, identity=0.0)
-    state.add_edge(z, None, red, None, dace.Memlet("z[0:6]"))
-    state.add_edge(red, None, state.add_write("loss"), None, dace.Memlet("loss[0]"))
+    state.add_edge(z, None, red, "_in", dace.Memlet("z[0:6]"))
+    state.add_edge(red, "_out", state.add_write("loss"), None, dace.Memlet("loss[0]"))
 
     add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["loss"])
     sdfg.validate()
@@ -282,6 +283,7 @@ def test_copy_libnode_strided_reshape_no_atomics():
     """Non-contiguous rank-mismatched copy stays affine on the WCR write (no atomics even under OpenMP)."""
     M = dace.symbol("M")
     sdfg = dace.SDFG("copy_libnode_strided_reshape")
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("x", [2 * M, 3], dace.float64)
     sdfg.add_array("w", [3 * M], dace.float64)
     sdfg.add_array("y", [3 * M], dace.float64, transient=True)
@@ -309,8 +311,8 @@ def test_copy_libnode_strided_reshape_no_atomics():
         output_nodes={"z": z},
     )
     red = state.add_reduce("lambda a, b: a + b", axes=None, identity=0.0)
-    state.add_edge(z, None, red, None, dace.Memlet("z[0:3*M]"))
-    state.add_edge(red, None, state.add_write("loss"), None, dace.Memlet("loss[0]"))
+    state.add_edge(z, None, red, "_in", dace.Memlet("z[0:3*M]"))
+    state.add_edge(red, "_out", state.add_write("loss"), None, dace.Memlet("loss[0]"))
 
     add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["loss"])
     sdfg.validate()
@@ -346,8 +348,8 @@ def test_copy_libnode_fortran_strided_loop_order():
     state.add_edge(state.add_read("x"), None, copy, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("x[0:4, 1:5:2]"))
     state.add_edge(copy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, y, None, dace.Memlet("y[0:4, 0:2]"))
     red = state.add_reduce("lambda a, b: a + b", axes=None, identity=0.0)
-    state.add_edge(y, None, red, None, dace.Memlet("y[0:4, 0:2]"))
-    state.add_edge(red, None, state.add_write("loss"), None, dace.Memlet("loss[0]"))
+    state.add_edge(y, None, red, "_in", dace.Memlet("y[0:4, 0:2]"))
+    state.add_edge(red, "_out", state.add_write("loss"), None, dace.Memlet("loss[0]"))
 
     add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["loss"])
     sdfg.validate()

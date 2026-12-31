@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Anthropic Messages API provider."""
 
 from dace.config import Config
@@ -11,7 +12,7 @@ class AnthropicProvider:
 
     def __init__(self) -> None:
         try:
-            import anthropic  # Optional dependency (dace[agent-anthropic])
+            import anthropic  # Optional dependency (dace-extended[agent-anthropic])
         except ImportError as e:
             raise backend.missing_sdk_error("anthropic", "anthropic", "agent-anthropic", e)
 

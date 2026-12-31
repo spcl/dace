@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``FillLibraryNode``: write one constant over a contiguous output subset, or broadcast a
 single-element value supplied through an input connector."""
 
@@ -6,6 +7,7 @@ from typing import Any
 
 import dace
 from dace import library, nodes, properties
+from dace.libraries.standard import block_reduce
 from dace.libraries.standard.helper import CURRENT_STREAM_NAME
 
 
@@ -17,6 +19,9 @@ class FillLibraryNode(nodes.LibraryNode):
     unwired. When wired, the input must be a single-element subset from an access node and its
     dtype must match the output array's dtype.
     """
+
+    #: Its expansions write the output subset element by element in row-major order
+    operand_subsets = "squeeze"
 
     implementations = {}
     default_implementation = "Auto"
@@ -119,3 +124,6 @@ class FillLibraryNode(nodes.LibraryNode):
         out_name = oe.src_conn
 
         return out_name, out, out_subset
+
+
+block_reduce.LANE_MAP_NODES.append(FillLibraryNode)

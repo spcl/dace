@@ -1,12 +1,15 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains functionality to perform find-and-replace of symbols in SDFGs."""
 
 import ast
 import re
 import warnings
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Optional
 
+import numpy as np
 import sympy as sp
 
 import dace
@@ -50,7 +53,58 @@ def _internal_replace(sym, symrepl):
     if not newrepl:
         return sym
 
-    return sym.subs(newrepl)
+    return symbolic.subs_folded(sym, newrepl)
+
+
+def symbol_names(exprs: Iterable[Any]) -> dict[str, None] | None:
+    """Names of every Symbol node in ``exprs``, bound or free, including the container of a ``Subscript``.
+
+    :param exprs: SymPy expressions, ``SymExpr`` pairs and plain numbers.
+    :return: The names, or ``None`` when an expression is of a type whose symbols cannot be listed.
+    """
+    names: dict[str, None] = {}
+    for expr in exprs:
+        if isinstance(expr, symbolic.SymExpr):
+            names.update(dict.fromkeys(atom.name for atom in expr.expr.atoms(sp.Symbol)))
+            names.update(dict.fromkeys(atom.name for atom in expr.approx.atoms(sp.Symbol)))
+        elif isinstance(expr, sp.Basic):
+            names.update(dict.fromkeys(atom.name for atom in expr.atoms(sp.Symbol)))
+        elif not isinstance(expr, (int, float)):
+            return None
+    return names
+
+
+def replacements_for(exprs: Iterable[Any], symrepl: dict[Any, Any]) -> dict[Any, Any]:
+    """The entries of ``symrepl`` that ``subs`` can apply to any of ``exprs``, in the order of ``symrepl``.
+
+    ``subs`` applies the entries one after another, so an entry counts if its key names a symbol of an expression or
+    of a value an earlier counted entry brings in. The dropped entries change nothing, so ``subs`` of the result
+    equals ``subs(symrepl)``. A key that is not a Symbol, a value that is a string, or an expression whose symbols
+    cannot be listed keeps the whole mapping.
+
+    :param exprs: The expressions ``symrepl`` is about to be substituted into.
+    :param symrepl: The symbolic replacement mapping.
+    :return: The entries that can apply; empty when none can.
+    """
+    if any(not isinstance(key, sp.Symbol) or isinstance(value, str) for key, value in symrepl.items()):
+        return symrepl
+    names = symbol_names(exprs)
+    if names is None:
+        return symrepl
+    chosen: dict[Any, None] = {}
+    grew = True
+    while grew:
+        grew = False
+        for key, value in symrepl.items():
+            if key in chosen or key.name not in names:
+                continue
+            value_names = symbol_names((value,))
+            if value_names is None:
+                return symrepl
+            names.update(value_names)
+            chosen[key] = None
+            grew = True
+    return {key: value for key, value in symrepl.items() if key in chosen}
 
 
 def _replsym(symlist, symrepl):
@@ -67,6 +121,140 @@ def _replsym(symlist, symrepl):
     return symlist
 
 
+def symbolic_replacements(repl: dict[str, Any], symbols: dict[str, "dace.dtypes.typeclass"]) -> dict:
+    """``repl`` as symbolic expressions."""
+    if not repl:
+        return {}
+    return {
+        symbolic.pystr_to_symbolic(k): symbolic.pystr_to_symbolic(v) if isinstance(v, str) else v
+        for k, v in repl.items()
+    }
+
+
+class CastNarrowed(ast.NodeTransformer):
+    """Keep the type of integer operands that are about to become literals. C++ types a small literal ``int``, so an
+    operation between such a literal and a narrower variable would be computed in 32 bits.
+
+    ``wide`` names the type wider than ``int`` of a leaf that becomes a literal (else ``None``), ``type_of`` the type
+    of any other leaf (``None`` where unknown). The literal side of an operation is cast where the other side is
+    neither as wide nor a float; arithmetic between literals alone is left to the code generator.
+    """
+
+    def __init__(
+        self,
+        wide: Callable[[ast.expr], dtypes.typeclass | None],
+        type_of: Callable[[ast.expr], dtypes.typeclass | None],
+    ) -> None:
+        self.wide = wide
+        self.type_of = type_of
+
+    def literal_type(self, node: ast.expr) -> tuple[bool, dtypes.typeclass | None]:
+        """Whether ``node`` is literals alone, and the widest type one of them had."""
+        if self.wide(node) is not None:
+            return True, self.wide(node)
+        if isinstance(node, ast.Constant):
+            return not isinstance(node.value, float), None
+        parts = self.operands(node)
+        if not parts:
+            return False, None
+        found = [self.literal_type(part) for part in parts]
+        return all(literal for literal, _ in found), next((dtype for _, dtype in found if dtype is not None), None)
+
+    @staticmethod
+    def operands(node: ast.expr) -> list[ast.expr]:
+        if isinstance(node, ast.BinOp):
+            return [node.left, node.right]
+        if isinstance(node, ast.UnaryOp):
+            return [node.operand]
+        if isinstance(node, ast.IfExp):
+            return [node.body, node.orelse]
+        return list(node.args) if isinstance(node, ast.Call) else []
+
+    def holds(self, node: ast.expr) -> bool:
+        """Whether an operation with ``node`` is computed in 64 bits or in floating point as written."""
+        if isinstance(node, ast.Constant):
+            return isinstance(node.value, float)
+        if isinstance(node, ast.BinOp):
+            return self.holds(node.left) or self.holds(node.right)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) in ("dace.int64", "dace.uint64"):
+            return True
+        dtype = self.type_of(node)
+        return dtype is not None and (np.dtype(dtype.type).kind in "fc" or dtype.bytes >= 8)
+
+    def cast_beside(self, operands: list[ast.expr]) -> list[ast.expr]:
+        """``operands`` of one operation, the literal ones cast where the others do not keep their type."""
+        operands = [self.visit(operand) for operand in operands]
+        found = [self.literal_type(operand) for operand in operands]
+        others = [operand for operand, (literal, _) in zip(operands, found) if not literal]
+        if not others or any(self.holds(operand) for operand in others):
+            return operands
+        return [
+            ast.Call(ast.parse(f"dace.{dtype.to_string()}", mode="eval").body, [operand], [])
+            if literal and dtype is not None
+            else operand
+            for operand, (literal, dtype) in zip(operands, found)
+        ]
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        node.left, node.right = self.cast_beside([node.left, node.right])
+        return node
+
+    def visit_IfExp(self, node: ast.IfExp) -> ast.AST:
+        node.test = self.visit(node.test)
+        node.body, node.orelse = self.cast_beside([node.body, node.orelse])
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        node.args = self.cast_beside(node.args)
+        return node
+
+
+def integer_literal_expression(text: str) -> bool:
+    """Whether ``text`` is integer arithmetic between literals alone."""
+    try:
+        tree = ast.parse(text.strip(), mode="eval").body
+    except SyntaxError:
+        return False
+    return cppunparse.fold_integer_literals(tree) is not None
+
+
+def keep_literal_types(
+    state: "StateSubgraphView", node: nodes.Tasklet, repl: dict[str, Any], sdfg: "dace.SDFG"
+) -> None:
+    """Cast, ahead of :func:`replace_dict`, the names of Python ``node`` that become literals of a narrower type."""
+    if node.code.language is not dtypes.Language.Python:
+        return
+    wide = {
+        str(name): sdfg.symbols[str(name)]
+        for name, value in repl.items()
+        if str(name) in sdfg.symbols
+        and np.dtype(sdfg.symbols[str(name)].type).kind in "iu"
+        and not np.can_cast(sdfg.symbols[str(name)].type, np.int32)
+        and str(name) not in node.in_connectors
+        and integer_literal_expression(str(value))
+    }
+    if not wide:
+        return
+    read = {n.id for stmt in node.code.code for n in ast.walk(stmt) if isinstance(n, ast.Name)}
+    if not read & wide.keys():
+        return
+    # A connector is typed as declared, else as the data its memlet reads
+    connectors = {name: dtype for name, dtype in node.in_connectors.items() if dtype.type is not None}
+    for edge in state.in_edges(node):
+        if edge.dst_conn is not None and edge.data.data in sdfg.arrays:
+            connectors.setdefault(edge.dst_conn, sdfg.arrays[edge.data.data].dtype)
+
+    def type_of(expr: ast.expr) -> dtypes.typeclass | None:
+        if isinstance(expr, ast.Subscript):
+            expr = expr.value
+        if not isinstance(expr, ast.Name):
+            return None
+        return connectors.get(expr.id) or sdfg.symbols.get(expr.id)
+
+    caster = CastNarrowed(lambda expr: wide.get(expr.id) if isinstance(expr, ast.Name) else None, type_of)
+    node.code.code = [ast.fix_missing_locations(caster.visit(stmt)) for stmt in node.code.code]
+
+
 def replace_dict(
     subgraph: "StateSubgraphView",
     repl: dict[str, str],
@@ -79,13 +267,7 @@ def replace_dict(
     :param repl: Dictionary of replacements (key -> value).
     :param symrepl: Optional cached dictionary of ``repl`` as symbolic expressions.
     """
-    if symrepl is None:
-        symrepl = {
-            symbolic.pystr_to_symbolic(symname): symbolic.pystr_to_symbolic(new_name)
-            if isinstance(new_name, str)
-            else new_name
-            for symname, new_name in repl.items()
-        }
+    symrepl = symrepl or symbolic_replacements(repl, subgraph.sdfg.symbols)
 
     # Replace AccessNode with tasklet with constant value
     sdfg = subgraph.sdfg
@@ -105,11 +287,20 @@ def replace_dict(
                 if state.in_degree(node) == 0 and not desc.transient and isinstance(desc, data.Scalar):
                     node_data_symbolic = dace.symbolic.pystr_to_symbolic(node.data)
                     if node_data_symbolic in symrepl:
+                        repl_val = symrepl[node_data_symbolic]
+                        # Skip when the replacement is a sympy symbol / expression (representing
+                        # another array name, not a literal constant) -- wrapping in a constant
+                        # tasklet is the wrong transformation. The branch is for literal-constant
+                        # scalar inputs only, which a sympy number (``pystr_to_symbolic('5')``) is too.
+                        if isinstance(repl_val, dace.symbolic.SymExpr) or (
+                            isinstance(repl_val, sp.Basic) and not repl_val.is_number
+                        ):
+                            continue
                         tasklet = state.add_tasklet(
                             name="constant",
                             inputs={},
                             outputs={f"{node.data}_value"},
-                            code=f"{node.data}_value = {symrepl[node_data_symbolic]}",
+                            code=f"{node.data}_value = {repl_val}",
                         )
                         # Type the container like the scalar it replaces, so connectors below keep matching
                         access_node_name, _ = sdfg.add_transient(f"{node.data}", [1], desc.dtype, find_new_name=True)
@@ -129,8 +320,16 @@ def replace_dict(
                             state.remove_edge(edge)
                         state.remove_node(node)
 
+    # A renamed scope parameter changes the names the SDFG binds
+    if sdfg is not None and any(
+        isinstance(node, nodes.MapEntry) and repl.keys() & set(node.map.params) for node in subgraph.nodes()
+    ):
+        sdfg.forget_bound_names()
+
     # Replace in node properties
     for node in subgraph.nodes():
+        if isinstance(node, nodes.Tasklet) and sdfg is not None:
+            keep_literal_types(subgraph, node, repl, sdfg)
         replace_properties_dict(node, repl, symrepl, sdfg)
 
     # Replace in memlets
@@ -141,6 +340,8 @@ def replace_dict(
             edge.data.subset = _replsym(edge.data.subset, symrepl)
         if edge.data.other_subset is not None and repl.keys() & edge.data.other_subset.free_symbols:
             edge.data.other_subset = _replsym(edge.data.other_subset, symrepl)
+        # By name, like the subsets above: symbol identity includes the dtype, and the keys are minted
+        # from bare names, so an intersection of instances would miss the very symbols to replace.
         if repl.keys() & set(map(str, edge.data.volume.free_symbols)):
             edge.data.volume = _replsym(edge.data.volume, symrepl)
 
@@ -204,6 +405,34 @@ def declared_ctype(name: str, sdfg: Optional["dace.SDFG"]) -> str | None:
     return None
 
 
+def inferred_ctype(expression: Any, sdfg: Optional["dace.SDFG"]) -> str | None:
+    """C type of ``expression`` from the types ``sdfg`` declares for the names in it; ``None`` when one of them
+    is undeclared (a map parameter) or the expression has no inferable type."""
+    if sdfg is None:
+        return None
+    from dace.sdfg.type_inference import infer_expr_type  # dace.sdfg.type_inference imports dace.sdfg
+
+    expr = symbolic.pystr_to_symbolic(expression) if isinstance(expression, str) else expression
+    if not all(str(free) in sdfg.symbols for free in getattr(expr, "free_symbols", ())):
+        return None
+    try:
+        dtype = infer_expr_type(str(expression), sdfg.symbols)
+    except (SyntaxError, TypeError, ValueError, KeyError):
+        return None
+    return dtype.ctype if isinstance(dtype, dtypes.typeclass) else None
+
+
+def shadowed_names(code: str) -> set[str]:
+    """The names that the declarations :func:`replace_in_codeblock` put ahead of C++ ``code`` define."""
+    names: set[str] = set()
+    for line in code.splitlines():
+        declared = re.match(r"[A-Za-z_][\w:<>, ]* (\w+) = [^;]*;$", line)
+        if declared is None:
+            break
+        names.add(declared[1])
+    return names
+
+
 def replace_in_codeblock(
     codeblock: properties.CodeBlock,
     repl: dict[str, str],
@@ -216,20 +445,36 @@ def replace_in_codeblock(
         if lang is dtypes.Language.CPP:  # Replace in C++ code
             prefix = ""
             tokenized = tokenize_cpp.findall(code)
+            local = shadowed_names(code)
             active_replacements = set()
             for name, new_name in repl.items():
-                if name not in tokenized:
+                # A name that an earlier replacement declares ahead of the code is a local variable now
+                if name not in tokenized or name in local:
+                    continue
+                new_text = cppunparse.pyexpr2cpp(new_name)
+                if new_text == name:
+                    # A same-name rebind -- a symbol re-minted to carry new sympy assumptions keeps
+                    # its spelling. The C++ already names the
+                    # right thing, and shadowing it would emit ``int inc = inc;``: a local
+                    # initialized from ITSELF, i.e. an uninitialized read.
+                    continue
+                if name in tokenize_cpp.findall(new_text):
+                    # Self-referential (``i`` -> ``i + b``): a shadowing declaration would read the
+                    # new name in its own initializer, so substitute the name textually instead.
+                    code = re.sub(rf"(?<![.>:])\b{name}\b", lambda m: f"({new_name})", code)
                     continue
                 # Shadow with the declared type: ``auto`` deduces from the replacement expression,
-                # so ``i = 2`` would narrow an int64 symbol to int. A map parameter has no declared
-                # type here, and ``auto`` then copies the index variable's own.
-                ctype = declared_ctype(name, sdfg) or "auto"
-                replacement = f"{ctype} {name} = {cppunparse.pyexpr2cpp(new_name)};\n"
+                # so ``i = 2`` would narrow an int64 symbol to int. A name the SDFG does not declare
+                # (a nested SDFG's symbol, replaced by its mapping as it is inlined: einsum's ``M``
+                # by ``NQ * NR``) takes the type of the expression it becomes, spelled. A map
+                # parameter has no declared type here, and ``auto`` then copies the index variable's own.
+                ctype = declared_ctype(name, sdfg) or inferred_ctype(new_name, sdfg) or "auto"
+                replacement = f"{ctype} {name} = {new_text};\n"
                 prefix = replacement + prefix
                 active_replacements.add(name)
 
+            codeblock.code = prefix + code
             if prefix:
-                codeblock.code = prefix + code
                 if node and isinstance(node, dace.nodes.Tasklet):
                     # Ignore replaced symbols since they no longer exist as reads
                     node.ignored_symbols = node.ignored_symbols.union(active_replacements)
@@ -276,7 +521,8 @@ def replace_list_property_item(
     )
     if element_type in (int, float) or is_symbolic_type:
         try:
-            newitem = symbolic.pystr_to_symbolic(str(item)).subs(symrepl)
+            newitem = symbolic.pystr_to_symbolic(str(item))
+            newitem = newitem.subs(replacements_for((newitem,), symrepl))
         except (AttributeError, TypeError, ValueError, SyntaxError, sp.SympifyError):
             return item
         if element_type in (int, float):
@@ -295,13 +541,10 @@ def replace_properties_dict(
     symrepl: dict[symbolic.SymbolicType, symbolic.SymbolicType] | None = None,
     sdfg: Optional["dace.SDFG"] = None,
 ):
-    if symrepl is None:
-        symrepl = {
-            symbolic.pystr_to_symbolic(symname): symbolic.pystr_to_symbolic(new_name)
-            if isinstance(new_name, str)
-            else new_name
-            for symname, new_name in repl.items()
-        }
+    symrepl = symrepl or symbolic_replacements(repl, sdfg.symbols if sdfg is not None else {})
+
+    if isinstance(node, nodes.LibraryNode):
+        node.rename_symbols(repl)
 
     for propclass, propval in node.properties():
         if propval is None:
@@ -318,24 +561,29 @@ def replace_properties_dict(
                 setattr(node, pname, repl[propval])
         elif isinstance(propclass, properties.RangeProperty):
             # A Range is mutable: substitute in place, which keeps its tile sizes.
-            propval.replace(symrepl)
+            bounds = [
+                b
+                for (begin, end, step), tile in zip(propval.ranges, propval.tile_sizes)
+                for b in (begin, end, step, tile)
+            ]
+            range_repl = replacements_for(bounds, symrepl)
+            if range_repl:
+                propval.replace(range_repl)
         elif isinstance(propclass, properties.ShapeProperty):
             setattr(node, pname, _replsym(list(propval), symrepl))
         elif isinstance(propclass, properties.CodeProperty):
             # Don't replace variables that appear as an input or an output
             # connector, as this should shadow the outer declaration.
-            reduced_repl = set(repl.keys())
+            # C++ code declares the replaced names in front, in this order.
+            reduced_repl = repl
             if isinstance(node, nodes.Node):
-                reduced_repl -= set(node.in_connectors.keys()) | set(node.out_connectors.keys())
-            reduced_repl = {k: repl[k] for k in reduced_repl}
+                shadowed = node.in_connectors.keys() | node.out_connectors.keys()
+                reduced_repl = {k: v for k, v in repl.items() if k not in shadowed}
             replace_in_codeblock(propval, reduced_repl, node, sdfg)
         elif isinstance(propclass, properties.DictProperty) and pname == "symbol_mapping":
             # Symbol mappings for nested SDFGs
             for symname, sym_mapping in propval.items():
-                # A string round trip re-mints every symbol in the value with the default dtype and no assumptions.
-                if not isinstance(sym_mapping, sp.Basic):
-                    sym_mapping = symbolic.pystr_to_symbolic(str(sym_mapping))
-                propval[symname] = _internal_replace(sym_mapping, symrepl)
+                propval[symname] = _internal_replace(symbolic.pystr_to_symbolic(sym_mapping), symrepl)
         elif isinstance(propclass, properties.ListProperty):
             newval = [replace_list_property_item(item, propclass.element_type, repl, symrepl) for item in propval]
             if any(new is not old for new, old in zip(newval, propval)):

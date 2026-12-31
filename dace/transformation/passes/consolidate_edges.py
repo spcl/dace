@@ -1,7 +1,9 @@
 # Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 from dace import SDFG, properties
 from dace.sdfg import utils as sdutil
+from dace.sdfg.sdfg import memoize_facts
 from dace.transformation import pass_pipeline as ppl
 
 
@@ -33,7 +35,9 @@ class ConsolidateEdges(ppl.Pass):
                                  pipeline, an empty dictionary is expected.
         :return: Number of edges removed, or None if nothing was performed.
         """
-        edges_removed = sdutil.consolidate_edges(sdfg)
+        # Consolidation rewrites memlets and connectors only, so the facts of every SDFG hold throughout
+        with memoize_facts(sdfg):
+            edges_removed = sdutil.consolidate_edges(sdfg)
         if edges_removed == 0:
             return None
         return edges_removed

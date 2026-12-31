@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Array and Tensor Manipulation Operations for ONNX in DaCe.
 
@@ -34,6 +35,7 @@ from dace.libraries.onnx.op_implementations.utils import (
     program_for_node,
     python_pure_op_implementation,
 )
+from dace.libraries.standard.helper import free_parameters, map_ranges
 from dace.sdfg.nodes import Node
 from dace.sdfg.utils import in_desc_with_name, in_edge_with_name, out_desc_with_name
 from dace.transformation.onnx import constant_folding
@@ -79,6 +81,7 @@ class PureConcat(ONNXForward):
 
         nstate = nsdfg.add_state()
         out_write = nstate.add_write(out_name)
+        params = free_parameters([f"i{i}" for i in range(len(out_shape))], nsdfg.arrays.values())
 
         for inp_idx in range(num_inputs):
             inp_read = nstate.add_read(inp_name(inp_idx))
@@ -90,19 +93,16 @@ class PureConcat(ONNXForward):
                 "out = inp",
             )
 
-            map_entry, map_exit = nstate.add_map(
-                f"concat_map_{inp_idx}", {f"i{i}": f"0:{s}" for i, s in enumerate(inp_shapes[inp_idx])}
-            )
+            map_entry, map_exit = nstate.add_map(f"concat_map_{inp_idx}", map_ranges(inp_shapes[inp_idx], params))
 
-            inp_access = [f"i{i}" for i, _ in enumerate(inp_shapes[inp_idx])]
-            inp_access_str = ", ".join(inp_access)
+            inp_access_str = ", ".join(params)
             inp_memlet = dace.Memlet(f"{inp_name(inp_idx)}[{inp_access_str}]")
 
             stack_idx_offset = ""
             for i in range(inp_idx):
                 stack_idx_offset += f" + ({inp_shapes[i][axis]})"
 
-            out_access = [f"i{i}" for i, _ in enumerate(out_shape)]
+            out_access = list(params)
             if stack_idx_offset:
                 out_access[axis] += stack_idx_offset
             out_access_str = ", ".join(out_access)
@@ -451,8 +451,15 @@ class SplitPure(ONNXForward):
         nsdfg = dace.SDFG(node.label + "_expansion")
         nstate = nsdfg.add_state()
 
-        split_dim = node.axis
         idesc = in_desc_with_name(node, state, sdfg, "input")
+
+        # Normalize a possibly-negative axis (e.g. ONNX export of torch.unbind emits
+        # Split with axis=-2). Without this, the `j != split_dim` check below never
+        # matches the intended dimension and every output aliases the first slice.
+        split_dim = node.axis
+        if split_dim < 0:
+            split_dim += len(idesc.shape)
+
         nsdfg.add_datadesc("input", copy.deepcopy(idesc))
         nsdfg.arrays["input"].transient = False
 
@@ -542,7 +549,8 @@ class PureShape(ONNXForward):
             copy.deepcopy(data_desc),
         )
         nsdfg.arrays["data"].transient = False
-        nsdfg.add_array("shape", shape_val.shape, dtype=dace.int64)
+        nsdfg.add_datadesc("shape", copy.deepcopy(out_desc_with_name(node, state, sdfg, "shape")))
+        nsdfg.arrays["shape"].transient = False
         s = nstate.add_write("shape")
 
         for i, v in enumerate(shape_val):
@@ -578,7 +586,8 @@ class PureGather(ONNXForward):
 
         axis = node.axis
 
-        map_ranges = [(f"i{i}", f"0:{s}") for i, s in enumerate(out_shape)]
+        params = free_parameters([f"i{i}" for i in range(len(out_shape))], nsdfg.arrays.values())
+        ranges = [(p, f"0:{s}") for p, s in zip(params, out_shape)]
         # the map ranges can be partitioned into two parts.
         # the first part is the range over the indices, the second part is the
         # range over the data
@@ -588,27 +597,27 @@ class PureGather(ONNXForward):
             idx_len = 0
         else:
             idx_len = len(idx_shape)
-        map_ranges_indices = map_ranges[axis : axis + idx_len]
-        map_ranges_data = map_ranges[:axis] + map_ranges[axis + idx_len :]
+        ranges_indices = ranges[axis : axis + idx_len]
+        ranges_data = ranges[:axis] + ranges[axis + idx_len :]
 
         # compute the indexing expressions
         fst = lambda x: x[0]
-        output_idx_str = "output[" + ", ".join(map(fst, map_ranges)) + "]"
+        output_idx_str = "output[" + ", ".join(map(fst, ranges)) + "]"
         # the memlet string used to read data, which reads the whole axis
-        data_memlet_elems = list(map(fst, map_ranges_data))
+        data_memlet_elems = list(map(fst, ranges_data))
         data_memlet_elems.insert(axis, f"0:{data_shape[axis]}")
 
         data_memlet_str = "data[" + ", ".join(data_memlet_elems) + "]"
 
         indices_idx_str = "indices"
-        if map_ranges_indices:
-            indices_idx_str += "[" + ", ".join(map(fst, map_ranges_indices)) + "]"
+        if ranges_indices:
+            indices_idx_str += "[" + ", ".join(map(fst, ranges_indices)) + "]"
         else:
             indices_idx_str += "[0]"
 
         tasklet, me, mx = nstate.add_mapped_tasklet(
             node.label + "_tasklet",
-            map_ranges=map_ranges,
+            map_ranges=ranges,
             inputs={
                 "__data": dace.Memlet(data_memlet_str),
                 "idx": dace.Memlet(indices_idx_str),
@@ -670,11 +679,11 @@ class PureCast(ONNXForward):
             nsdfg, nstate, _, _ = empty_sdfg_for_node(sdfg, state, node, add_access_nodes=False)
 
             shape = out_desc_with_name(node, state, sdfg, "output").shape
-            map_ranges = {f"i{i}": f"0:{s}" for i, s in enumerate(shape)}
-            index_str = f"{', '.join(map_ranges.keys())}"
+            params = free_parameters([f"i{i}" for i in range(len(shape))], nsdfg.arrays.values())
+            index_str = ", ".join(params)
             tasklet, _, _ = nstate.add_mapped_tasklet(
                 node.label + "_tasklet",
-                map_ranges=map_ranges,
+                map_ranges=map_ranges(shape, params),
                 inputs={"__input": dace.Memlet(f"input[{index_str}]")},
                 code="__output = __input",
                 outputs={"__output": dace.Memlet(f"output[{index_str}]")},

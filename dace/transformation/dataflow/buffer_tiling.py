@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes that implement the BufferTiling transformation."""
 
 from dace.properties import ShapeProperty, make_properties
@@ -59,7 +60,7 @@ class BufferTiling(transformation.SingleStateTransformation):
             # Check that the data consumed is provided.
             provided = graph.in_edges(buf)[0].data.subset
             consumed = graph.out_edges(buf)[0].data.subset
-            if not provided.covers(consumed):
+            if not provided.covers(consumed, graph.facts_at(buf)):
                 return False
 
             # Check that buffers occur only once in this state.
@@ -101,6 +102,7 @@ class BufferTiling(transformation.SingleStateTransformation):
             array=some_buffer,
             second_map_entry=tile_map2_entry,
             verify=True,
+            annotate=False,
         )
 
         # Optimize the simple cases
@@ -115,6 +117,6 @@ class BufferTiling(transformation.SingleStateTransformation):
 
         if any(ts == 1 for ts in self.tile_sizes):
             if any(r[0] == r[1] for r in map1_entry.map.range):
-                TrivialMapElimination.apply_to(sdfg, map_entry=map1_entry)
+                TrivialMapElimination.apply_to(sdfg, map_entry=map1_entry, annotate=False)
             if any(r[0] == r[1] for r in map2_entry.map.range):
-                TrivialMapElimination.apply_to(sdfg, map_entry=map2_entry)
+                TrivialMapElimination.apply_to(sdfg, map_entry=map2_entry, annotate=False)

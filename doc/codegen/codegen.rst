@@ -37,7 +37,7 @@ There are many features that are enabled by generating code from SDFGs:
 
 
 After the code is generated, ``compiler.py`` will invoke CMake on the build folder (e.g., ``.dacecache/<program>/build``)
-with the CMake file in ``dace/codegen/CMakelists.txt``. This will generate a Makefile or Visual Studio solution,
+with the CMake file in ``dace/codegen/CMakeLists.txt``. This will generate a Makefile or Visual Studio solution,
 which is then built by the compiler Python interface. The resulting dynamic library is then loaded into a :class:`~dace.codegen.compiled_sdfg.CompiledSDFG`
 object, which calls the three C functions ``initialize`` (on init), ``program`` (every SDFG invocation), and ``finalize``
 (on destruction).
@@ -47,10 +47,15 @@ File Structure
 
 The files in ``dace/codegen`` are organized into several categories:
 
-  * The ``targets`` folder contains target-specific backends
+  * The ``targets`` folder contains target-specific backends. The CPU and CUDA targets each have a ``legacy`` and an
+    experimental implementation (``cpu.py`` and ``experimental_cpu.py``, ``cuda.py`` and ``experimental_cuda.py``),
+    selected by :envvar:`compiler.cpu.implementation` and :envvar:`compiler.cuda.implementation`. ``cuda_tile.py``
+    writes tile kernels as CUDA Tile C++
+  * The ``python`` folder contains the Python backend (:envvar:`compiler.backend` set to ``python``), which emits an SDFG
+    as one Python function over NumPy arrays. ``tile_kernels.py`` finds the maps that the CUDA generator writes as tile kernels
   * ``codegen.py`` controls the code generation API and process, with ``codeobject.py, common.py, dispatcher.py, exceptions.py`` and the ``tools`` subfolder as helpers
   * ``prettycode.py`` prints nicely indented C/C++ code
-  * ``control_flow.py`` contains control flow analysis to recover structured control flow (e.g., for loops, if conditions) from SDFG state machines
+  * ``control_flow.py`` converts the control flow regions of an SDFG (loops, conditionals, state sequences) into structured C++ control flow
   * ``cppunparse.py`` takes (limited) Python codes and outputs matching C++ codes. This is used in Tasklets and inter-state edges
   * The ``instrumentation`` folder contains implementations of :ref:`SDFG instrumentation <profiling>` providers
   * ``compiler.py`` and ``CMakeLists.txt`` contain all the utilities necessary to interoperate with the CMake compiler
@@ -72,17 +77,15 @@ which will later traverse the graph and invoke the other targets. The targets ar
 followed by each one preprocessing the SDFG for metadata collection as necessary. The frame-code generator then
 calls its own :func:`~dace.codegen.targets.framecode.DaCeCodeGenerator.generate_code` method, which will generate the headers, footers, and frame, as well as dispatch the other targets.
 
-To generate compiler (and user) friendly code, the state machine of the SDFG is first converted into a structured control-flow
-tree by calling :func:`~dace.codegen.control_flow.structured_control_flow_tree`.
-This tree is then traversed by the frame-code generator to create ``for`` loops, ``if`` conditions, and ``switch`` statements,
-among others.
+To generate compiler (and user) friendly code, the frame-code generator converts each control flow region of the SDFG
+into structured ``for`` loops and ``if`` conditions by calling :func:`~dace.codegen.control_flow.control_flow_region_to_code`.
 
-Within the control flow tree, each state is visited by the frame-code generator, which will then dispatch the other targets
+Within the control flow, each state is visited by the frame-code generator, which will then dispatch the other targets
 using the :class:`~dace.codegen.dispatcher.TargetDispatcher` class. Code generator targets register themselves
 with the dispatcher by extending the :class:`~dace.codegen.target.TargetCodeGenerator` class, and then
 the dispatcher via the ``register_*_dispatcher`` methods (e.g., :func:`~dace.codegen.dispatcher.TargetDispatcher.register_node_dispatcher`)
 in their constructor. The dispatcher will then call the given predicate function to determine whether the target
-should be invoked for the given node. For example, an excerpt from the GPU code generator is shown below:
+should be invoked for the given node. For example, an excerpt from the ``legacy`` GPU code generator is shown below:
 
 .. code-block:: python
 
@@ -159,7 +162,7 @@ Debugging Code Generation
 
 
 If the code generator fails to generate code for a given SDFG, it will raise an exception. Along with the exception message,
-the failing pre-processed SDFG will be saved to ``_dacegraphs/failing.sdfg``. This file can first be inspected for structural
+the failing pre-processed SDFG will be saved to ``_dacegraphs/failing.sdfgz`` beside the build folder. This file can first be inspected for structural
 issues.
 
 The code generator itself can be debugged in different ways. If the code generation process is failing,

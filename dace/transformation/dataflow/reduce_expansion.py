@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """This module contains classes that implement the reduce-map transformation."""
 
 from copy import deepcopy as dcpy
@@ -48,7 +49,7 @@ class ReduceExpansion(transformation.SingleStateTransformation):
         default=None,
         choices=[
             "pure",
-            "OpenMP",
+            "CPU",
             "CUDA (device)",
             "CUDA (block)",
             "CUDA (block allreduce)",
@@ -85,7 +86,7 @@ class ReduceExpansion(transformation.SingleStateTransformation):
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         reduce_node = self.reduce
-        inedge = graph.in_edges(reduce_node)[0]
+        inedge = reduce_node.input_edge(graph)
         input_dims = inedge.data.subset.dims()
         axes = reduce_node.axes
         # we cannot expand upon full reduction
@@ -119,15 +120,15 @@ class ReduceExpansion(transformation.SingleStateTransformation):
         """
 
         # get out storage node, might be hidden behind view node
-        out_data = graph.out_edges(reduce_node)[0].data
+        out_data = reduce_node.output_edge(graph).data
         out_storage_node = reduce_node
         while not isinstance(out_storage_node, nodes.AccessNode):
-            out_storage_node = graph.out_edges(out_storage_node)[0].dst
+            out_storage_node = utils.data_out_edges(graph, out_storage_node)[0].dst
 
         if isinstance(sdfg.data(out_storage_node.data), View):
-            out_storage_node = graph.out_edges(out_storage_node)[0].dst
+            out_storage_node = utils.data_out_edges(graph, out_storage_node)[0].dst
             while not isinstance(out_storage_node, nodes.AccessNode):
-                out_storage_node = graph.out_edges(out_storage_node)[0].dst
+                out_storage_node = utils.data_out_edges(graph, out_storage_node)[0].dst
 
         # get other useful quantities from the original reduce node
         wcr = reduce_node.wcr
@@ -137,7 +138,7 @@ class ReduceExpansion(transformation.SingleStateTransformation):
         # remove the reduce identity, will get reassigned after expansion
         reduce_node.identity = None
         # expand the reduce node
-        in_edge = graph.in_edges(reduce_node)[0]
+        in_edge = reduce_node.input_edge(graph)
         nsdfg = self._expand_reduce(sdfg, graph, reduce_node)
         # find the new nodes in the nested sdfg created
         nstate = nsdfg.sdfg.nodes()[0]
@@ -247,12 +248,12 @@ class ReduceExpansion(transformation.SingleStateTransformation):
         # replace inner map with new reduction node
         edge_tmp = graph.in_edges(inner_entry)[0]
         memlet_src_reduce = dcpy(edge_tmp.data)
-        graph.add_edge(edge_tmp.src, edge_tmp.src_conn, reduce_node_new, None, memlet_src_reduce)
+        graph.add_edge(edge_tmp.src, edge_tmp.src_conn, reduce_node_new, "_in", memlet_src_reduce)
 
         edge_tmp = graph.out_edges(inner_exit)[0]
         memlet_reduce_dst = Memlet(data=edge_tmp.data.data, volume=1, subset=edge_tmp.data.subset)
 
-        graph.add_edge(reduce_node_new, None, edge_tmp.dst, edge_tmp.dst_conn, memlet_reduce_dst)
+        graph.add_edge(reduce_node_new, "_out", edge_tmp.dst, edge_tmp.dst_conn, memlet_reduce_dst)
 
         identity_tasklet = graph.out_edges(inner_entry)[0].dst
         graph.remove_node(inner_entry)
@@ -294,8 +295,8 @@ class ReduceExpansion(transformation.SingleStateTransformation):
         # taken from legacy expand_reduce.py
 
         node.validate(sdfg, state)
-        inedge: graph.MultiConnectorEdge = state.in_edges(node)[0]
-        outedge: graph.MultiConnectorEdge = state.out_edges(node)[0]
+        inedge: graph.MultiConnectorEdge = node.input_edge(state)
+        outedge: graph.MultiConnectorEdge = node.output_edge(state)
         input_dims = len(inedge.data.subset)
         output_dims = len(outedge.data.subset)
         input_data = sdfg.arrays[inedge.data.data]
@@ -372,10 +373,6 @@ class ReduceExpansion(transformation.SingleStateTransformation):
             nstate.add_memlet_path(t, imx, w, src_conn="out", memlet=outm)
 
         # Rename outer connectors and add to node
-        inedge._dst_conn = "_in"
-        outedge._src_conn = "_out"
-        node.add_in_connector("_in")
-        node.add_out_connector("_out")
 
         nsdfg = state.add_nested_sdfg(nsdfg, node.in_connectors, node.out_connectors, name=node.name)
 

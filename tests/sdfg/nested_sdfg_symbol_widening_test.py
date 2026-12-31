@@ -1,24 +1,28 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 import pathlib
 import tempfile
 
 import numpy as np
+import pytest
 
 import dace
 from dace.sdfg import infer_types
+from dace.sdfg.validation import InvalidSDFGError
 
 N = dace.symbol("N", dace.int64)
 
 OFFSET = 2**33
 
 
-def _map_over_nested_sdfg(mapped_value: str = "i", start: int = 0) -> dace.SDFG:
+def _map_over_nested_sdfg(inner_type: dace.typeclass, mapped_value: str = "i", start: int = 0) -> dace.SDFG:
     """
-    A map over ``start:start + N`` whose body is a nested SDFG writing its undeclared symbol ``n``, which is mapped to
-    ``mapped_value``, to ``A[i - start]``.
+    A map over ``start:start + N`` whose body is a nested SDFG writing its symbol ``n``, which is declared
+    ``inner_type`` and mapped to ``mapped_value``, to ``A[i - start]``.
     """
     inner = dace.SDFG("inner")
+    inner.add_symbol("n", inner_type)
     inner.add_array("a", [1], dace.int64)
     inner_state = inner.add_state()
     tasklet = inner_state.add_tasklet("write_n", {}, {"o"}, "o = n")
@@ -69,37 +73,59 @@ def inferred_declaration(sdfg: dace.SDFG) -> dace.typeclass:
     return next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG)).symbols["n"]
 
 
-def test_symbol_mapped_to_a_wider_map_parameter_is_widened():
-    sdfg = _map_over_nested_sdfg()
-    inner = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
-    # Declared before the node was placed in the map, so the map parameter was not visible yet
-    assert inner.symbols["n"] == dace.int32
-    infer_types.infer_connector_types(sdfg)
-    assert inner.symbols["n"] == dace.int64
+def test_symbol_narrower_than_a_map_parameter_is_an_error():
+    with pytest.raises(InvalidSDFGError, match='"n" of inner has the type int, but its value "i" needs int64'):
+        _map_over_nested_sdfg(dace.int32).validate()
+
+
+# Reproducer (never remove): uint32 row pointers became int64 symbols, the iterator over a row stayed uint32 (spmv_2x)
+def test_an_iterator_over_unsigned_row_pointers_is_as_wide_as_their_symbols():
+    @dace.program
+    def row_sums(starts: dace.uint32[5], values: dace.float64[8], sums: dace.float64[4]):
+        for i in range(4):
+            first = starts[i]
+            last = starts[i + 1]
+            for j in dace.map[first:last]:
+                sums[i] += values[j]
+
+    starts, values, sums = np.array([0, 2, 2, 5, 8], np.uint32), np.arange(8.0), np.zeros(4)
+    row_sums.to_sdfg(simplify=True).validate()
+    row_sums(starts, values, sums)
+    assert np.array_equal(sums, [1, 0, 9, 18])
 
 
 def test_value_beyond_32_bits_reaches_the_nested_sdfg():
-    sdfg = _map_over_nested_sdfg(start=OFFSET)
+    sdfg = _map_over_nested_sdfg(dace.int64, start=OFFSET)
     A = np.zeros(4, dtype=np.int64)
     sdfg(A=A, N=4)
     assert np.array_equal(A, np.arange(4, dtype=np.int64) + OFFSET)
 
 
 def test_declared_wider_symbol_is_kept():
-    sdfg = _map_over_nested_sdfg()
-    inner = next(n.sdfg for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
-    inner.symbols["n"] = dace.int64
-    sdfg.symbols["N"] = dace.int32
-    infer_types.infer_connector_types(sdfg)
-    assert inner.symbols["n"] == dace.int64
-
-
-def test_explicitly_narrow_declaration_is_widened_within_its_kind():
-    sdfg = nested_symbol_program("explicit_int8_widening", dace.int64, dace.int8, "o = n")
+    sdfg = _map_over_nested_sdfg(dace.int64)
+    sdfg.set_symbol_type("N", dace.int32)
     assert inferred_declaration(sdfg) == dace.int64
-    A = np.zeros(8)
-    sdfg(A=A, s=300)
-    assert np.array_equal(A, np.full(8, 300.0)), A
+
+
+def test_a_number_needs_a_type_that_holds_it():
+    _map_over_nested_sdfg(dace.int8, "100").validate()
+    with pytest.raises(InvalidSDFGError, match='its value "300" needs int'):
+        _map_over_nested_sdfg(dace.int8, "300").validate()
+
+
+def test_a_specialized_symbol_keeps_its_type():
+    sdfg = dace.SDFG("specialized")
+    sdfg.add_symbol("n", dace.int32)
+    sdfg.specialize({"n": 8})
+    assert sdfg.constants_prop["n"][0].dtype == dace.int32
+    with pytest.raises(TypeError, match="does not hold"):
+        sdfg.specialize({"n": OFFSET})
+
+
+def test_a_literal_does_not_make_an_expression_wider():
+    sdfg = _map_over_nested_sdfg(dace.int32, "i + 1")
+    sdfg.set_symbol_type("N", dace.int32)
+    sdfg.validate()
 
 
 def test_integer_symbol_mapped_to_a_float_stays_integer():
@@ -113,8 +139,8 @@ def test_integer_symbol_mapped_to_a_float_stays_integer():
 
 def test_unsigned_value_keeps_a_signed_declaration_signed():
     """``n - 10`` with n = 5 is -5, not 2**64 - 5."""
-    sdfg = nested_symbol_program("signed_symbol_unsigned_value", dace.uint64, dace.int32, "o = n - 10")
-    assert inferred_declaration(sdfg) == dace.int32
+    sdfg = nested_symbol_program("signed_symbol_unsigned_value", dace.uint64, dace.int64, "o = n - 10")
+    assert inferred_declaration(sdfg) == dace.int64
     A = np.zeros(8)
     sdfg(A=A, s=5)
     assert np.array_equal(A, np.full(8, -5.0)), A
@@ -143,10 +169,13 @@ def test_a_nested_sdfg_declares_a_parent_symbol_with_the_parent_type(tmp_path):
 
 
 if __name__ == "__main__":
-    test_symbol_mapped_to_a_wider_map_parameter_is_widened()
+    test_symbol_narrower_than_a_map_parameter_is_an_error()
+    test_an_iterator_over_unsigned_row_pointers_is_as_wide_as_their_symbols()
     test_value_beyond_32_bits_reaches_the_nested_sdfg()
     test_declared_wider_symbol_is_kept()
-    test_explicitly_narrow_declaration_is_widened_within_its_kind()
+    test_a_number_needs_a_type_that_holds_it()
+    test_a_specialized_symbol_keeps_its_type()
+    test_a_literal_does_not_make_an_expression_wider()
     test_integer_symbol_mapped_to_a_float_stays_integer()
     test_unsigned_value_keeps_a_signed_declaration_signed()
     test_a_nested_sdfg_declares_a_parent_symbol_with_the_parent_type(pathlib.Path(tempfile.mkdtemp()))

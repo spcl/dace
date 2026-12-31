@@ -71,7 +71,8 @@ What does the pass contain?
 The auto-optimization pipeline includes the following passes, applied in this order:
 
   * Loop-to-map conversion (auto-parallelization), alternating with :ref:`simplify`:
-    :class:`~dace.transformation.auto.parallelization.AutoParallelize`
+    :class:`~dace.transformation.auto.parallelization.AutoParallelize`. The loops are lifted by
+    :class:`~dace.transformation.passes.parallelization.parallelize_loops.ParallelizeLoops`.
   * Multi-dimensional map collapse to parallelize across multiple dimensions: :class:`~dace.transformation.auto.parallelization.CollapseMaps`
   * If the device is a GPU, offloading: :class:`~dace.transformation.auto.data_placement.OffloadToGPU`
   * Greedy subgraph and stencil fusion (fusing contents of maps with common dimensions to reduce data movement):
@@ -83,7 +84,7 @@ The auto-optimization pipeline includes the following passes, applied in this or
     sizes are configurable via
     :envvar:`optimizer.autotile_size`). Partial parallelism (non-conflicting dimensions) can also be extracted to convert
     atomics to simple updates (configurable in :envvar:`optimizer.autotile_partial_parallelism`, True by default).
-  * Set all library nodes to expand to fast implementations
+  * Set all library nodes to expand to fast implementations during code generation
     (:class:`~dace.transformation.auto.library_nodes.SetFastImplementations`): first using the ``fast`` expansion if exists, and then via
     heuristics for choosing the fastest library for the target device (e.g., MKL on CPU if available, CUBLAS on GPU).
   * Disable OpenMP sections (usually increases performance at the expense of reducing parallelism within a state).

@@ -1,9 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests the extensible attributed enum class.
 """
 
 import pickle
+import subprocess
+import sys
 from dataclasses import dataclass
 from enum import Enum, auto
 
@@ -236,6 +239,15 @@ def test_pickling():
         assert pickle.loads(pickle.dumps(member)) is member
 
 
+# Reproducer (never remove): Python 3.12 warned at import that StorageType's nested dataclasses stop being members in
+# 3.13, which pytest -W error turns into a collection error
+def test_dace_imports_without_the_enum_class_warning():
+    result = subprocess.run(
+        [sys.executable, "-W", "error::DeprecationWarning", "-c", "import dace.dtypes"], capture_output=True, text=True
+    )
+    assert "classes created inside an enum" not in result.stderr, result.stderr
+
+
 def test_attributes_and_replace():
     """A template reads its defaults and an instance its values; ``replace`` returns the registered instance with the
     given attributes changed, from a template or from an instance."""
@@ -282,5 +294,6 @@ if __name__ == "__main__":
     test_serialization_nestedclass()
     test_alias()
     test_pickling()
+    test_dace_imports_without_the_enum_class_warning()
     test_attributes_and_replace()
     test_serialization_tuple_attribute()

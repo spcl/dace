@@ -1,9 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import contextlib
+import copy
 import io
 import os
 import platform
-import tempfile
 import threading
 import warnings
 from typing import Any
@@ -23,6 +24,8 @@ def set_temporary(*path, value):
             print(Config.get("compiler", "build_type")
         print(Config.get("compiler", "build_type")
     """
+    if len(path) == 1 and "." in path[0]:
+        path = tuple(path[0].split("."))
     old_value = Config.get(*path)
     Config.set(*path, value=value)
     try:
@@ -43,13 +46,13 @@ def temporary_config():
             Config.set("optimizer", "autooptimize", value=True)
             foo()
     """
-    with tempfile.TemporaryFile(mode="w+t") as fp:
-        Config.save(file=fp)
-        try:
-            yield Config
-        finally:
-            fp.seek(0)  # rewind to the beginning of the file.
-            Config.load(file=fp)
+    # Restore the exact values, not a save/load round trip: loading re-applies the ``DACE_*``
+    # environment, which would silently undo every value set before the context was entered.
+    saved = copy.deepcopy(Config._data._config)
+    try:
+        yield Config
+    finally:
+        Config._data._config = saved
 
 
 def _env2bool(envval):
@@ -578,5 +581,28 @@ class Config:
         """
         return Config._data.set(*key_hierarchy, value=value)
 
-    def nondefaults(self) -> dict[str, Any]:
+    @staticmethod
+    def nondefaults() -> dict[str, Any]:
         return Config._data.nondefaults()
+
+
+def config_str(*key_hierarchy: str) -> str:
+    """The current value of a string configuration entry (``Config.get`` returns any schema type)."""
+    value = Config.get(*key_hierarchy)
+    if not isinstance(value, str):
+        raise TypeError(f"configuration entry {'.'.join(key_hierarchy)} is {value!r}, not a string")
+    return value
+
+
+def config_int(*key_hierarchy: str) -> int:
+    """The current value of an integer configuration entry (``Config.get`` returns any schema type)."""
+    value = Config.get(*key_hierarchy)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"configuration entry {'.'.join(key_hierarchy)} is {value!r}, not an integer")
+    return value
+
+
+def debug_graph_path(filename: str) -> str:
+    """The path of a graph DaCe saves for inspection: in ``_dacegraphs`` beside the build folder, which is the working
+    directory unless ``default_build_folder`` names another place."""
+    return os.path.join(os.path.dirname(os.path.normpath(Config.get("default_build_folder"))), "_dacegraphs", filename)

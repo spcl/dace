@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Contains the DaCe code generator target dispatcher, which is responsible for
 flexible code generation with multiple backends by dispatching certain
@@ -9,7 +10,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import auto
 
-from dace import attr_enum, config, dtypes, nodes
+from ordered_set import OrderedSet
+
+from dace import attr_enum, config, dtypes, nodes, symbolic
 from dace import data as dt
 from dace.codegen import exceptions as cgx
 from dace.codegen import prettycode, target
@@ -32,6 +35,7 @@ class DefinedType(attr_enum.ExtensibleAttributeEnum):
     Object = auto()  # An object moved by reference
     Stream = auto()  # A stream object moved by reference and accessed via a push/pop API
     StreamArray = auto()  # An array of Streams
+    GPUStream = auto()  # A backend GPU stream handle (e.g., cudaStream_t / hipStream_t)
 
 
 @dataclass(frozen=True)
@@ -104,9 +108,10 @@ class _Definition:
     defined_type: DefinedType
     dtype: dtypes.typeclass
     read_only: bool
+    restrict: bool = False
 
     def __str__(self) -> str:
-        return f"{VariableType(self.dtype, self.read_only)} ({self.defined_type.name})"
+        return f"{VariableType(self.dtype, self.read_only, restrict=self.restrict)} ({self.defined_type.name})"
 
 
 class DefinedMemlets:
@@ -153,6 +158,14 @@ class DefinedMemlets:
         """
         return self._find(name, ancestor, is_global).read_only
 
+    def is_restrict(self, name: str, ancestor: int = 0, is_global: bool = False) -> bool:
+        """
+        Returns whether a pointer variable is declared ``__restrict__``.
+
+        :see: get
+        """
+        return self._find(name, ancestor, is_global).restrict
+
     def _find(self, name: str, ancestor: int, is_global: bool) -> _Definition:
         for parent, scope, can_access_parent in reversed(self._scopes):
             last_parent = parent
@@ -183,7 +196,9 @@ class DefinedMemlets:
         raise KeyError(f"Variable {name} has not been defined")
 
     @staticmethod
-    def _define(name: str, defined_type: DefinedType, dtype: dtypes.typeclass, read_only: bool) -> _Definition:
+    def _define(
+        name: str, defined_type: DefinedType, dtype: dtypes.typeclass, read_only: bool, restrict: bool = False
+    ) -> _Definition:
         if not isinstance(name, str):
             raise TypeError(f"Variable name type cannot be {type(name).__name__}")
         if not isinstance(dtype, dtypes.typeclass):
@@ -191,7 +206,7 @@ class DefinedMemlets:
                 f"The type of variable {name} must be a data type, not {type(dtype).__name__} ({dtype}). Use "
                 "``dtypes.opaque`` for C++ types that are not data types in DaCe."
             )
-        return _Definition(defined_type, dtype, read_only)
+        return _Definition(defined_type, dtype, read_only, restrict)
 
     def add(
         self,
@@ -201,6 +216,7 @@ class DefinedMemlets:
         ancestor: int = 0,
         allow_shadowing: bool = False,
         read_only: bool = False,
+        restrict: bool = False,
     ) -> None:
         """
         Defines a variable in the current scope.
@@ -211,8 +227,9 @@ class DefinedMemlets:
         :param ancestor: The number of inner scopes to skip.
         :param allow_shadowing: Allow another definition with the same name in outer scopes.
         :param read_only: The data of the variable cannot be written through this variable.
+        :param restrict: The pointer variable is declared ``__restrict__``.
         """
-        definition = self._define(name, defined_type, dtype, read_only)
+        definition = self._define(name, defined_type, dtype, read_only, restrict)
         if name.startswith("__state->"):
             return self.add_global(name, defined_type, dtype, read_only)
 
@@ -235,6 +252,15 @@ class DefinedMemlets:
         Adds a global variable (top scope)
         """
         self._scopes[0][1][name] = self._define(name, defined_type, dtype, read_only)
+
+    def snapshot(self) -> list[tuple[dict, dict]]:
+        """Each scope with a copy of its definitions, for :meth:`restore`."""
+        return [(entry[1], dict(entry[1])) for entry in self._scopes]
+
+    def restore(self, snapshot: list[tuple[dict, dict]]) -> None:
+        """Define again what was removed from each scope since ``snapshot``."""
+        for scope, entries in snapshot:
+            scope.update({name: entry for name, entry in entries.items() if name not in scope})
 
     def remove(self, name: str, ancestor: int = 0, is_global: bool = False) -> None:
         for parent, scope, can_access_parent in reversed(self._scopes):
@@ -295,8 +321,13 @@ class TargetDispatcher:
         from dace.codegen.targets import framecode as fc
 
         self.frame: fc.DaCeCodeGenerator = framecode
-        self._used_targets: set[target.TargetCodeGenerator] = set()
-        self._used_environments = set()
+        # OrderedSet, not set: these hold TargetCodeGenerator instances and environment
+        # classes, neither of which overrides __hash__, so a plain set orders them by id()
+        # -- which ASLR moves every process. framecode iterates used_targets to emit the
+        # header includes, the __dace_init_/__dace_exit_ declarations AND the order the
+        # __dace_init_<target>() calls are made in, so that ordering reaches the output.
+        self._used_targets: set[target.TargetCodeGenerator] = OrderedSet()
+        self._used_environments = OrderedSet()
 
         self.instrumentation: dict[
             dtypes.InstrumentationType | dtypes.DataInstrumentationType, instrumentation.InstrumentationProvider
@@ -597,7 +628,8 @@ class TargetDispatcher:
         state = cfg.state(state_id)
         disp = self.get_node_dispatcher(sdfg, state, node)
         self._used_targets.add(disp)
-        disp.generate_node(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
+        with symbolic.printing_facts(lambda: self.frame._symbol_resolver.facts_at(state, node)):
+            disp.generate_node(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
 
     def get_scope_dispatcher(self, schedule: dtypes.ScheduleType) -> target.TargetCodeGenerator:
         return self._map_dispatchers[schedule]
@@ -618,9 +650,12 @@ class TargetDispatcher:
         entry_node = sub_dfg.source_nodes()[0]
         self.defined_vars.enter_scope(entry_node)
         self._used_targets.add(self._map_dispatchers[map_schedule])
-        self._map_dispatchers[map_schedule].generate_scope(
-            sdfg, cfg, sub_dfg, state_id, function_stream, callsite_stream
-        )
+        state = cfg.state(state_id)
+        # The bounds of the scope are read even if its range is empty, so its own range proves nothing about them
+        with symbolic.printing_facts(lambda: self.frame._symbol_resolver.facts_at(state, entry_node)):
+            self._map_dispatchers[map_schedule].generate_scope(
+                sdfg, cfg, sub_dfg, state_id, function_stream, callsite_stream
+            )
         self.defined_vars.exit_scope(entry_node)
 
     def get_array_dispatcher(self, storage: dtypes.StorageType) -> target.TargetCodeGenerator:

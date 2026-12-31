@@ -74,18 +74,18 @@ Providers
       - Install
       - Description
     * - ``anthropic`` (default)
-      - ``pip install 'dace[agent-anthropic]'``
+      - ``pip install 'dace-extended[agent-anthropic]'``
       - Anthropic Messages API. The key is read from ``ANTHROPIC_API_KEY``, or the SDK's
         credential lookup.
     * - ``openai``
-      - ``pip install 'dace[agent-openai]'``
+      - ``pip install 'dace-extended[agent-openai]'``
       - OpenAI Responses API. The key is read from ``OPENAI_API_KEY``.
     * - ``manual``
       - --
       - Writes the prompt to a file, to be pasted into a chat interface, and reads the reply from
         the terminal or from a response file.
 
-``pip install 'dace[agent]'`` installs both SDKs; in a DaCe checkout, use ``uv sync --extra agent``.
+``pip install 'dace-extended[agent]'`` installs both SDKs; in a DaCe checkout, use ``uv sync --extra agent``.
 :envvar:`ai.base_url` sets the API endpoint, e.g. for a gateway or a compatible server.
 
 .. code-block:: bash

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Regressions tests to ensure LRU cache is type-aware
 """
@@ -10,7 +11,7 @@ import dace
 
 
 def _fresh_cache() -> None:
-    """Clear the ``simplify`` cache so each test is order independent."""
+    """Clear the cache of ``simplify`` so each test is order independent."""
     dace.symbolic.simplify.cache_clear()
 
 
@@ -61,10 +62,10 @@ def test_simplify_symbolic_expressions_still_cache():
     """Normal symbolic inputs are unaffected and are still served from the cache."""
     _fresh_cache()
     n = sympy.Symbol("N")
-    assert dace.symbolic.simplify(n + 1 - n) == 1
-    assert dace.symbolic.simplify((n**2 - 1) / (n - 1)) == n + 1
-    # Same expression again: served from the cache with the same result.
-    assert dace.symbolic.simplify(n + 1 - n) == 1
+    assert dace.symbolic.simplify(n + 1 - n, dace.symbolic.Facts.none()) == 1
+    assert dace.symbolic.simplify((n**2 - 1) / (n - 1), dace.symbolic.Facts.none()) == n + 1
+    # Same expressions again: the one sympy simplifies is served from the cache with the same result.
+    assert dace.symbolic.simplify((n**2 - 1) / (n - 1), dace.symbolic.Facts.none()) == n + 1
     assert dace.symbolic.simplify.cache_info().hits >= 1
 
 

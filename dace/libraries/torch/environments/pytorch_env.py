@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import os
 
 try:
@@ -6,7 +7,7 @@ try:
     # rather than from somewhere deep in codegen. The heavy submodule import is deferred below.
     import torch  # noqa: F401
 except ImportError as e:
-    raise ImportError("PyTorch is required for torch integration. Install with: pip install dace[ml]") from e
+    raise ImportError("PyTorch is required for torch integration. Install with: pip install dace-extended[ml]") from e
 
 import dace.library
 from dace.codegen.common import get_gpu_backend, platform_library_name

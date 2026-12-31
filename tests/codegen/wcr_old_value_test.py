@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Reading the old value of a write-conflict resolution (an atomic read-modify-write), and its memory ordering.
 
 Assigning a connector of a dynamic WCR memlet updates the data atomically and leaves the old value in the connector.
@@ -123,7 +124,8 @@ def test_unread_update_is_relaxed():
     sdfg = unread.to_sdfg(simplify=True)
     code = _code(sdfg)
     assert "wcr_acq_rel" not in code
-    assert "dace::wcr_fixed<dace::ReductionType::Sum, int>::reduce_atomic(" in code
+    # A relaxed atomic, or (experimental code generator) a private OpenMP reduction, which needs no atomic at all
+    assert "dace::wcr_fixed<dace::ReductionType::Sum, int>::reduce_atomic(" in code or "reduction(+:" in code
     counter = np.full(1, 64, np.int32)
     sdfg(counter=counter, last=np.zeros(64, np.int32), N=64)
     assert counter[0] == 0

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Nesting and dealiasing tests for schedule trees.
 """
@@ -78,6 +79,7 @@ def test_stree_mpath_nested():
 @pytest.mark.parametrize("dst_subset", (False, True))
 def test_stree_copy_same_scope(dst_subset):
     sdfg = dace.SDFG("tester")
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", [3 * N], dace.float64)
     sdfg.add_array("B", [3 * N], dace.float64)
     state = sdfg.add_state()
@@ -98,6 +100,7 @@ def test_stree_copy_same_scope(dst_subset):
 @pytest.mark.parametrize("dst_subset", (False, True))
 def test_stree_copy_different_scope(dst_subset):
     sdfg = dace.SDFG("tester")
+    sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", [3 * N], dace.float64)
     sdfg.add_array("B", [3 * N], dace.float64)
     state = sdfg.add_state()

@@ -1,8 +1,17 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import contextlib
+from unittest import mock
+
 import numpy as np
 import pytest
 
 import dace
+from dace.libraries.linalg.nodes.tensordot import TensorDot
+
+
+def tensordot_implementation(implementation: str) -> contextlib.AbstractContextManager:
+    """Select ``implementation`` for every ``TensorDot`` the program expands: the node's own default decides."""
+    return mock.patch.object(TensorDot, "default_implementation", implementation)
 
 
 def generate_invertible_matrix(size, dtype):
@@ -75,7 +84,7 @@ def test_tensordot_0():
 
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="pure"):
+    with tensordot_implementation("pure"):
         assert np.allclose(tensordot_0(A.copy(), B.copy()), tensordot_0.f(A, B))
 
 
@@ -87,8 +96,28 @@ def test_tensordot_01():
 
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="TTGT"):
+    with tensordot_implementation("TTGT"):
         assert np.allclose(tensordot_0(A.copy(), B.copy()), tensordot_0.f(A, B))
+
+
+def test_tensordot_ttgt_of_a_slice():
+    """A slice of a larger array (a convolution tap, resnet's ``pad_act[:, ki:ki + H, kj:kj + W, :]``) keeps the
+    strides of the array it is cut from, so TTGT cannot view it as a matrix in place; it read the wrong elements."""
+
+    @dace.program
+    def tap_left(P: dace.float64[2, 6, 6, 3], K: dace.float64[3, 4]):
+        return np.tensordot(P[:, 1:5, 1:5, :], K, axes=([3], [0]))
+
+    @dace.program
+    def tap_right(K: dace.float64[4, 3], P: dace.float64[3, 6, 6]):
+        return np.tensordot(K, P[:, 1:5, 1:5], axes=([1], [0]))
+
+    rng = np.random.default_rng(0)
+    p4, k34 = rng.random((2, 6, 6, 3)), rng.random((3, 4))
+    k43, p3 = rng.random((4, 3)), rng.random((3, 6, 6))
+    with tensordot_implementation("TTGT"):
+        assert np.allclose(tap_left(p4.copy(), k34.copy()), np.tensordot(p4[:, 1:5, 1:5, :], k34, axes=([3], [0])))
+        assert np.allclose(tap_right(k43.copy(), p3.copy()), np.tensordot(k43, p3[:, 1:5, 1:5], axes=([1], [0])))
 
 
 @pytest.mark.gpu
@@ -100,7 +129,7 @@ def test_tensordot_02():
 
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="cuTENSOR"):
+    with tensordot_implementation("cuTENSOR"):
         assert np.allclose(tensordot_0(A.copy(), B.copy()), tensordot_0.f(A, B))
 
 
@@ -112,7 +141,7 @@ def test_tensordot_1():
 
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="pure"):
+    with tensordot_implementation("pure"):
         assert np.allclose(tensordot_1(A.copy(), B.copy()), tensordot_1.f(A, B))
 
 
@@ -124,7 +153,7 @@ def test_tensordot_11():
 
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="TTGT"):
+    with tensordot_implementation("TTGT"):
         assert np.allclose(tensordot_1(A.copy(), B.copy()), tensordot_1.f(A, B))
 
 
@@ -137,7 +166,7 @@ def test_tensordot_12():
 
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="cuTENSOR"):
+    with tensordot_implementation("cuTENSOR"):
         assert np.allclose(tensordot_1(A.copy(), B.copy()), tensordot_1.f(A, B))
 
 
@@ -150,7 +179,7 @@ def test_tensordot_2():
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     ref = np.transpose(np.tensordot(A, B, axes=([0, 3], [4, 2])), axes=[7, 6, 5, 4, 3, 2, 1, 0])
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="pure"):
+    with tensordot_implementation("pure"):
         assert np.allclose(tensordot_2a(A.copy(), B.copy()), ref)
 
     @dace.program
@@ -160,7 +189,7 @@ def test_tensordot_2():
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     ref = np.transpose(np.tensordot(A, B, axes=([0, 3], [4, 2])), axes=[0, 7, 1, 6, 2, 5, 3, 4])
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="pure"):
+    with tensordot_implementation("pure"):
         assert np.allclose(tensordot_2b(A.copy(), B.copy()), ref)
 
 
@@ -173,7 +202,7 @@ def test_tensordot_21():
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     ref = np.transpose(np.tensordot(A, B, axes=([0, 3], [4, 2])), axes=[7, 6, 5, 4, 3, 2, 1, 0])
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="TTGT"):
+    with tensordot_implementation("TTGT"):
         assert np.allclose(tensordot_2a(A.copy(), B.copy()), ref)
 
     @dace.program
@@ -183,7 +212,7 @@ def test_tensordot_21():
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     ref = np.transpose(np.tensordot(A, B, axes=([0, 3], [4, 2])), axes=[0, 7, 1, 6, 2, 5, 3, 4])
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="TTGT"):
+    with tensordot_implementation("TTGT"):
         assert np.allclose(tensordot_2b(A.copy(), B.copy()), ref)
 
 
@@ -197,7 +226,7 @@ def test_tensordot_22():
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     ref = np.transpose(np.tensordot(A, B, axes=([0, 3], [4, 2])), axes=[7, 6, 5, 4, 3, 2, 1, 0])
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="cuTENSOR"):
+    with tensordot_implementation("cuTENSOR"):
         assert np.allclose(tensordot_2a(A.copy(), B.copy()), ref)
 
     @dace.program(device=dace.dtypes.DeviceType.GPU, auto_optimize=True)
@@ -207,7 +236,7 @@ def test_tensordot_22():
     A = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     B = np.arange(3**6, dtype=np.float32).reshape(3, 3, 3, 3, 3, 3)
     ref = np.transpose(np.tensordot(A, B, axes=([0, 3], [4, 2])), axes=[0, 7, 1, 6, 2, 5, 3, 4])
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="cuTENSOR"):
+    with tensordot_implementation("cuTENSOR"):
         assert np.allclose(tensordot_2b(A.copy(), B.copy()), ref)
 
 
@@ -221,7 +250,7 @@ def test_tensordot_cutensor_extent_buffer_covers_every_mode():
         return np.transpose(np.tensordot(A, B, axes=([0, 3], [4, 2])), axes=[3, 2, 7, 1, 6, 0, 5, 4])
 
     A = np.zeros((3, 3, 3, 3, 3, 3), dtype=np.float32)
-    with dace.config.set_temporary("library", "linalg", "default_implementation", value="cuTENSOR"):
+    with tensordot_implementation("cuTENSOR"):
         code = "\n".join(o.clean_code for o in tensordot_extents.to_sdfg(A, A).generate_code())
 
     size = int(re.search(r"std::vector<int64_t> extent\((\d+)\)", code).group(1))
@@ -240,6 +269,7 @@ if __name__ == "__main__":
     test_linalg_cholesky()
     test_tensordot_0()
     test_tensordot_01()
+    test_tensordot_ttgt_of_a_slice()
     test_tensordot_02()
     test_tensordot_1()
     test_tensordot_11()

@@ -1,4 +1,7 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+import sympy
 
 import dace
 from dace.dtypes import Language
@@ -522,7 +525,30 @@ def test_3_fold_nested_loop():
     state_check_executions(loop_3, 1330)
 
 
+# Reproducer (never remove): SymPy searched without end for the execution count of a tiled nest (four_lvl stencil)
+def test_a_tiled_nest_with_a_branch_keeps_its_count_as_a_sum():
+    n = dace.symbol("N", dtype=dace.int64)
+
+    @dace.program
+    def tiled(a: dace.float64[n, n]):
+        W1, W2 = 6, 4
+        for i1 in range(0, n, W1):
+            for j1 in range(0, n, W1):
+                for i2 in range(i1, min(i1 + W1, n), W2):
+                    for j2 in range(j1, min(j1 + W1, n), W2):
+                        for i in range(i2, min(i2 + W2, i1 + W1, n)):
+                            for j in range(j2, min(j2 + W2, j1 + W1, n)):
+                                if a[i, j] > 0:
+                                    a[i, j] = 1
+                                else:
+                                    a[i, j] = 2
+
+    sdfg = tiled.to_sdfg(simplify=False)
+    assert any(state.executions.has(sympy.Sum) for state in sdfg.states())
+
+
 if __name__ == "__main__":
+    test_a_tiled_nest_with_a_branch_keeps_its_count_as_a_sum()
     test_3_fold_nested_loop()
     test_3_fold_nested_loop_with_symbolic_bounds()
     test_while_with_nested_full_merge_branch()

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Backward pass implementation for :class:`~dace.libraries.standard.nodes.copy.CopyLibraryNode`."""
 
 import functools
@@ -147,7 +148,9 @@ class ReverseCopy(BackwardImplementation):
             schedule = dtypes.ScheduleType.Sequential
         elif on_gpu:
             schedule = dtypes.ScheduleType.GPU_Device
-        elif is_in_parallel_scope(forward_node, context.forward_state) or not is_parallel_cpu_transfer_size(total):
+        elif is_in_parallel_scope(forward_node, context.forward_state) or not is_parallel_cpu_transfer_size(
+            total, context.forward_state.facts_at(forward_node)
+        ):
             schedule = dtypes.ScheduleType.Sequential
         else:
             schedule = dtypes.ScheduleType.Default

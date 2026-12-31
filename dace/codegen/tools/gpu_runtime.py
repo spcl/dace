@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 GPU runtime testing functionality. Used for checking error codes after GPU-capable SDFG execution.
 """
@@ -13,6 +13,7 @@ class GPURuntime:
 
     def __init__(self, backend_name: str, path: str) -> None:
         self.backend = backend_name
+        self.path = path
         self.library = ctypes.CDLL(path)
 
         # Prefetch runtime functions

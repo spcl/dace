@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pass that stores transient boolean arrays used as predicates in loops as integers.
 
 A 1-byte ``bool`` array that selects between floating-point values in a loop (``mask[i] ? a : b``) keeps compilers

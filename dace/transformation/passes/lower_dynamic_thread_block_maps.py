@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lowering of dynamic thread-block maps into thread-block maps that drive the ``dace::DynamicMap`` work queue."""
 
 import copy
@@ -470,7 +471,7 @@ class KernelLowering:
             raise NotImplementedError(f"The dynamic map {entry.map.label} is connected to a non-access node")
 
         lowered = SDFG(f"{entry.map.label}_lowered")
-        moved = self.add_descriptors(lowered, state, entry, dynamic_inputs + inputs + outputs)
+        moved = self.add_descriptors(lowered, state, entry, dynamic_inputs + inputs + outputs, defined)
 
         program = QueueProgram(lowered, entry.map.label)
         self.add_opening(program, dynamic_inputs, entry.map.range[0])
@@ -507,16 +508,28 @@ class KernelLowering:
         self.lowered += 1
         return node
 
-    def add_descriptors(self, lowered: SDFG, state: SDFGState, entry: nodes.MapEntry, edges: list) -> OrderedSet[str]:
+    def add_descriptors(
+        self,
+        lowered: SDFG,
+        state: SDFGState,
+        entry: nodes.MapEntry,
+        edges: list,
+        defined: dict[str, dtypes.typeclass],
+    ) -> OrderedSet[str]:
         """Declares in ``lowered`` what the map uses; returns the transients of the map body, which move along."""
         sdfg = state.sdfg
+        passed = OrderedSet(e.data.data for e in edges)
+        body = state.all_nodes_between(entry, state.exit_node(entry))
+        moved = OrderedSet(n.data for n in body if isinstance(n, nodes.AccessNode) and n.data not in passed)
+        # Symbols first: a shape would declare them with the default type
+        for size in sorted({str(s) for name in passed | moved for s in sdfg.arrays[name].free_symbols}):
+            if size in defined:
+                lowered.add_symbol(size, defined[size])
         # The map's data, whole, under the same names: its subsets keep their meaning
-        for name in OrderedSet(e.data.data for e in edges):
+        for name in passed:
             desc = copy.deepcopy(sdfg.arrays[name])
             desc.transient = False
             lowered.add_datadesc(name, desc)
-        body = state.all_nodes_between(entry, state.exit_node(entry))
-        moved = OrderedSet(n.data for n in body if isinstance(n, nodes.AccessNode) and n.data not in lowered.arrays)
         for name in moved:
             lowered.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]))
 
@@ -694,7 +707,7 @@ class KernelLowering:
         for name in (OWNER, SYMBOLS["first"], SYMBOLS["count"], SYMBOLS["stride"]):
             lowered.add_symbol(name, self.index_type)
         if self.listed:
-            for name in (ITEM, SYMBOLS["items_begin"], SYMBOLS["items_end"]):
+            for name in (SYMBOLS["items_begin"], SYMBOLS["items_end"]):
                 lowered.add_symbol(name, self.index_type)
         lowered.add_symbol(SYMBOLS["more"], dtypes.bool_)
         sources = {}

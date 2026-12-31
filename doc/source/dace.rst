@@ -1,3 +1,6 @@
+.. Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+.. SPDX-License-Identifier: GPL-3.0-or-later
+
 ``dace`` package
 ================
 
@@ -78,6 +81,14 @@ dace.memlet module
 
 .. automodule:: dace.memlet
    :members:
+   :undoc-members:
+   :show-inheritance:
+
+dace.premises.kinds module
+--------------------------
+
+.. automodule:: dace.premises.kinds
+   :members: PremiseKind
    :undoc-members:
    :show-inheritance:
 

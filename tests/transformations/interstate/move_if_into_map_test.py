@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """``MoveIfIntoMap``: ``map i: { guard; if c: map j }`` becomes ``map i: map j: { guard; if c }``, one test per shape
 of guard, plus the shapes it must refuse."""
 
@@ -391,6 +392,50 @@ def test_a_body_reading_the_guards_data_from_the_entry_refuses_the_move():
     assert MoveIfIntoMap.fits(GuardMatch(sdfg, state, [], {"flag"}, set(), set(), set()), entry)
 
 
+# Reproducer (never remove): the shape of guard data declared an int64 size as int32 in the inner SDFG (#2673)
+def test_the_size_of_guard_data_keeps_its_type():
+    body = dace.SDFG("body")
+    body.add_array("b", [N, M], dace.float64)
+    body.add_symbol("i", dace.int64)
+    body.add_symbol("j", dace.int64)
+    state = body.add_state()
+    state.add_edge(
+        state.add_tasklet("one", {}, {"o"}, "o = 1"), "o", state.add_write("b"), None, dace.Memlet("b[i, j]")
+    )
+
+    guarded = dace.SDFG("guarded")
+    guarded.add_symbol("K", dace.int64)
+    guarded.add_symbol("i", dace.int64)
+    guarded.add_symbol("c", dace.float64)
+    guarded.add_array("g", ["K"], dace.float64)
+    guarded.add_array("b", [N, M], dace.float64)
+    condition = ConditionalBlock("condition")
+    guarded.add_node(condition)
+    guarded.add_edge(guarded.add_state(is_start_block=True), condition, InterstateEdge(assignments={"c": "g[i]"}))
+    branch = ControlFlowRegion("branch")
+    condition.add_branch(CodeBlock("c > 0.5"), branch)
+    state = branch.add_state(is_start_block=True)
+    entry, exit_ = state.add_map("inner", {"j": f"0:{M}"})
+    node = state.add_nested_sdfg(body, {}, {"b"}, {"i": "i", "j": "j"})
+    state.add_nedge(entry, node, dace.Memlet())
+    whole = f"[0:{N}, 0:{M}]"
+    state.add_memlet_path(node, exit_, state.add_write("b"), src_conn="b", memlet=dace.Memlet(f"b{whole}"))
+
+    sdfg = dace.SDFG("guard_data_size")
+    sdfg.add_symbol("K", dace.int64)
+    sdfg.add_array("G", ["K"], dace.float64)
+    sdfg.add_array("B", [N, M], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("outer", {"i": f"0:{N}"})
+    node = state.add_nested_sdfg(guarded, {"g"}, {"b"}, {"K": "K", "i": "i"})
+    state.add_memlet_path(state.add_read("G"), entry, node, dst_conn="g", memlet=dace.Memlet("G[0:K]"))
+    state.add_memlet_path(node, exit_, state.add_write("B"), src_conn="b", memlet=dace.Memlet(f"B{whole}"))
+
+    assert sdfg.apply_transformations_repeated(MoveIfIntoMap) == 1
+    assert body.symbols["K"] == dace.int64
+    sdfg.validate()
+
+
 if __name__ == "__main__":
     test_a_flag_guard_moves_into_the_inner_map()
     test_a_guard_on_the_outer_parameter_is_evaluated_per_inner_iteration()
@@ -407,3 +452,4 @@ if __name__ == "__main__":
     test_a_refused_shape_leaves_the_graph_untouched(body_rebinding_a_guard_symbol)
     test_a_refused_shape_leaves_the_graph_untouched(copy_beside_the_inner_map)
     test_a_body_reading_the_guards_data_from_the_entry_refuses_the_move()
+    test_the_size_of_guard_data_keeps_its_type()

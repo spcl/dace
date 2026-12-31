@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import argparse
 
 import numpy as np
+import pytest
 import scipy
 
 import dace
@@ -23,6 +25,7 @@ def pure_graph(implementation, dtype, veclen):
 
     vtype = dace.vector(dtype, veclen)
 
+    sdfg.add_symbol("n", dace.int32)
     sdfg.add_array("x", [n / veclen], vtype)
     sdfg.add_array("y", [n / veclen], vtype)
     sdfg.add_array("r", [1], dtype)
@@ -69,6 +72,31 @@ def run_test(target, size, vector_length):
         raise ValueError(f"Unexpected result returned from dot product: got {result[0]}, expected {ref}")
 
     return sdfg
+
+
+def test_validate_accepts_reparsed_symbol_instances():
+    """Same-named ``n`` reaching Dot.validate as two symbol objects, one of them
+    declared positive, must compare equal by name -- and a
+    genuine size mismatch must still be rejected."""
+    plain = dace.symbol("N")
+    positive = dace.symbol("N", positive=True)
+    sdfg = dace.SDFG("dot_validate_symbol_identity")
+    sdfg.add_array("x", [plain], dace.float64)
+    sdfg.add_array("y", [positive], dace.float64)
+    sdfg.add_array("r", [1], dace.float64)
+    state = sdfg.add_state()
+    node = blas.Dot("dot")
+    state.add_node(node)
+    state.add_edge(state.add_read("x"), None, node, "_x", Memlet.from_array("x", sdfg.arrays["x"]))
+    state.add_edge(state.add_read("y"), None, node, "_y", Memlet.from_array("y", sdfg.arrays["y"]))
+    state.add_edge(node, "_result", state.add_write("r"), None, Memlet.from_array("r", sdfg.arrays["r"]))
+    node.validate(sdfg, state)  # must not raise
+
+    sdfg.arrays["y"].shape = (dace.symbol("P"),)
+    y_edge = next(e for e in state.in_edges(node) if e.dst_conn == "_y")
+    y_edge.data = Memlet.from_array("y", sdfg.arrays["y"])
+    with pytest.raises(ValueError):
+        node.validate(sdfg, state)
 
 
 def test_dot_pure():

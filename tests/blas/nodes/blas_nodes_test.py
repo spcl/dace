@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -181,13 +182,22 @@ def test_openblas_gemv_prints_a_symbolic_extent_as_cpp():
     np.testing.assert_allclose(y, a @ x)
 
 
-def test_openblas_gemm_of_integers_falls_back_to_pure():
-    """BLAS has no integer routine, and Gemv, Dot and the new nodes all route such a type to pure."""
+def integer_gemm_sdfg(name: str, implementation: str) -> dace.SDFG:
     node = Gemm("gemm")
-    node.implementation = "OpenBLAS"
+    node.implementation = implementation
     arrays = {name: ([2, 2], dace.int32, None) for name in ("a", "b", "c")}
-    sdfg = wired_sdfg("gemm_integers", node, {"_a": "a", "_b": "b"}, {"_c": "c"}, arrays)
+    return wired_sdfg(name, node, {"_a": "a", "_b": "b"}, {"_c": "c"}, arrays)
 
+
+def test_openblas_gemm_of_integers_is_refused():
+    """BLAS has no integer routine: the OpenBLAS expansion raises instead of expanding pure."""
+    sdfg = integer_gemm_sdfg("gemm_integers_openblas", "OpenBLAS")
+    with pytest.raises(NotImplementedError, match="BLAS has no gemm for int"):
+        sdfg.expand_library_nodes()
+
+
+def test_pure_gemm_of_integers_computes_the_product():
+    sdfg = integer_gemm_sdfg("gemm_integers_pure", "pure")
     a, c = np.arange(4, dtype=np.int32).reshape(2, 2).copy(), np.zeros((2, 2), dtype=np.int32)
     sdfg(a=a, b=a, c=c)
 
@@ -278,7 +288,8 @@ if __name__ == "__main__":
     test_gemv_scales_by_the_whole_expression()
     test_axpy_scales_by_the_whole_expression()
     test_openblas_gemv_prints_a_symbolic_extent_as_cpp()
-    test_openblas_gemm_of_integers_falls_back_to_pure()
+    test_openblas_gemm_of_integers_is_refused()
+    test_pure_gemm_of_integers_computes_the_product()
     test_a_scaled_matmul_of_two_vectors_is_refused()
     test_openblas_transpose_of_a_single_row_passes_a_valid_leading_dimension()
     test_gemv_beta_expression_is_parsed_before_it_is_compared_with_zero()

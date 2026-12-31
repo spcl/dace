@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains the GPU Transform Map transformation."""
 
 from dace import data, dtypes
@@ -10,6 +11,7 @@ from dace.sdfg.graph import SubgraphView
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.transformation import helpers, transformation
+from dace.transformation import pass_pipeline as ppl
 
 
 @make_properties
@@ -94,21 +96,33 @@ class GPUTransformMap(transformation.SingleStateTransformation):
     def apply(self, graph: SDFGState, sdfg: SDFG):
         if self.expr_index == 0:
             map_entry = self.map_entry
+            if not self.sequential_innermaps:
+                # The offloading keeps the thread-block maps of what is a kernel already
+                map_entry.map.schedule = dtypes.ScheduleType.GPU_Device
+                maps_in_kernel_to_thread_blocks(graph, map_entry)
             nsdfg_node = helpers.nest_state_subgraph(sdfg, graph, graph.scope_subgraph(map_entry))
         else:
             cnode = self.reduce
             nsdfg_node = helpers.nest_state_subgraph(sdfg, graph, SubgraphView(graph, [cnode]))
 
         # Avoiding import loops
-        from dace.transformation.interstate import GPUTransformSDFG
+        from dace.transformation.passes.offloading.offload_to_accelerator import OffloadToAccelerator
 
-        transformation = GPUTransformSDFG()
-        transformation.setup_match(sdfg, 0, -1, {}, 0)
-        transformation.register_trans = self.register_trans
-        transformation.sequential_innermaps = self.sequential_innermaps
-        transformation.toplevel_trans = self.toplevel_trans
-
-        transformation.apply(nsdfg_node.sdfg, nsdfg_node.sdfg)
+        # The nested SDFG this just built is a whole program as far as the offloading is concerned,
+        # which is the only offloader there is: it decides placement from the control flow and
+        # copies where the location changes.
+        ppl.Pipeline([OffloadToAccelerator()]).apply_pass(nsdfg_node.sdfg, {})
 
         # Inline back as necessary
         sdfg.simplify()
+
+
+def maps_in_kernel_to_thread_blocks(state: SDFGState, kernel: nodes.MapEntry | None) -> None:
+    """Gives the outermost maps in the scope of ``kernel``, nested SDFGs included, to the threads of a block, as code
+    generation does for ``Default`` maps. The offloading has to know: a buffer that they share is no register."""
+    for node in state.scope_children()[kernel]:
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.Default:
+            node.map.schedule = dtypes.ScheduleType.GPU_ThreadBlock
+        elif isinstance(node, nodes.NestedSDFG):
+            for inner in node.sdfg.states():
+                maps_in_kernel_to_thread_blocks(inner, None)

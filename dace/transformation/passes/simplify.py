@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +14,7 @@ from dace.transformation.passes.dead_state_elimination import DeadStateEliminati
 from dace.transformation.passes.empty_loop_elimination import EmptyLoopElimination
 from dace.transformation.passes.fusion_inline import FuseStates, InlineControlFlowRegions, InlineSDFGs
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
+from dace.transformation.passes.lower_symbol_mapping_reads import LowerSymbolMappingScalarReads
 from dace.transformation.passes.optional_arrays import OptionalArrayInference
 from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 from dace.transformation.passes.reference_reduction import ReferenceToView
@@ -20,12 +22,16 @@ from dace.transformation.passes.scalar_to_symbol import ScalarToSymbolPromotion
 from dace.transformation.passes.simplification.continue_to_condition import ContinueToCondition
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 from dace.transformation.passes.simplification.prune_empty_conditional_branches import PruneEmptyConditionalBranches
+from dace.transformation.passes.simplification.truncate_integer_divisions import TruncateIntegerDivisions
+from dace.transformation.passes.simplify_induction_variables import SimplifyInductionVariables
 from dace.transformation.passes.symbol_propagation import SymbolPropagation
 
 SIMPLIFY_PASSES = [
+    LowerSymbolMappingScalarReads,  # First: every later pass needs the edge
     InlineSDFGs,
     InlineControlFlowRegions,
     ScalarToSymbolPromotion,
+    TruncateIntegerDivisions,
     ControlFlowRaising,
     FuseStates,
     OptionalArrayInference,
@@ -41,6 +47,7 @@ SIMPLIFY_PASSES = [
     ConsolidateEdges,
     ContinueToCondition,
     EmptyLoopElimination,
+    SimplifyInductionVariables,
 ]
 
 _recursive_passes = [
@@ -118,6 +125,8 @@ class SimplifyPass(ppl.FixedPointPipeline):
         pass_opts = {
             "InlineControlFlowRegions.no_inline_function_call_regions": self.no_inline_function_call_regions,
             "InlineControlFlowRegions.no_inline_named_regions": self.no_inline_named_regions,
+            # The fixed point would peel a loop body's dead chain one link per round of every pass.
+            "DeadDataflowElimination.converge_self_reaching_states": True,
         }
         if pass_options:
             pass_opts.update(pass_options)

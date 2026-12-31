@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes that implement the map-collapse transformation."""
 
 from dace.properties import make_properties
@@ -20,6 +21,11 @@ class MapCollapse(transformation.SingleStateTransformation):
 
     outer_map_entry = transformation.PatternNode(nodes.MapEntry)
     inner_map_entry = transformation.PatternNode(nodes.MapEntry)
+
+    @staticmethod
+    def annotates_memlets():
+        # The merged map keeps the outer map's external memlets, which already hold the union over both maps
+        return True
 
     @classmethod
     def expressions(cls):

@@ -1,0 +1,84 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""An answer of the prover uses the names and containers of its own question, not those of an equal earlier one."""
+
+import pytest
+import sympy
+
+from dace import symbolic
+from dace.symbolic import Facts, Relation, RelationKind
+
+
+def loop_facts(iterator: str, size: str = "N") -> Facts:
+    """``0 <= iterator <= size - 3``."""
+    i, n = symbolic.symbol(iterator), symbolic.symbol(size)
+    return Facts(
+        [Relation(RelationKind.LE, sympy.Integer(0), i), Relation(RelationKind.LE, i, n - 3)],
+        frozenset({iterator, size}),
+        check=False,
+    )
+
+
+def largest(name: str, size: str) -> sympy.Expr:
+    return sympy.Max(symbolic.symbol(name), symbolic.symbol(size) - 1, evaluate=False)
+
+
+# Reproducer: SimplifyInductionVariables folded ``4 * j + offs[lv]`` as ``4 * j + values[lv]`` after another program had
+# asked for ``values[...]``
+def test_an_answer_reads_the_container_of_its_own_question() -> None:
+    symbolic.simplify.cache_clear()
+    for container, index, name in (("values", "k", "b"), ("offs", "lv", "j")):
+        expr = symbolic.pystr_to_symbolic(f"2 * ({container}[{index}] + {name}) - {name}")
+        answer = symbolic.simplify(expr)
+        assert symbolic.arrays(answer) == {container}
+        assert str(answer) == f"{name} + 2*{container}[{index}]"
+
+
+def test_names_sympy_orders_differently_are_not_shared() -> None:
+    """``sympy.simplify`` picks the sign of a denominator by the order of its generators, which is not that of the
+    names (``i8`` precedes ``K``): names in different generator orders keep their own answers."""
+    symbolic.simplify.cache_clear()
+    for names in (("K", "L", "M", "N"), ("K", "M5", "M9", "i8")):
+        k, m, n, i = map(sympy.Symbol, names)
+        expr = -1 / (-2 * m + 2 * n + i - 2 * k + 4)
+        assert symbolic.simplify(expr) == sympy.simplify(expr)
+
+
+def test_facts_of_another_order_are_not_shared() -> None:
+    """``i <= N - 3`` says nothing of ``j`` when it is ``j`` that is bounded below by ``N``."""
+    n, j = symbolic.symbol("N"), symbolic.symbol("j")
+    above = Facts([Relation(RelationKind.LE, n, j)], frozenset({"N", "j"}))
+    assert symbolic.simplify(sympy.Max(symbolic.symbol("i"), n), loop_facts("i")) == n
+    assert symbolic.simplify(sympy.Max(j, n), above) == j
+
+
+def test_a_contradiction_is_reported_in_the_names_given() -> None:
+    for name in ("length", "width"):
+        size = symbolic.symbol(name)
+        contradiction = (
+            Relation(RelationKind.LE, size, sympy.Integer(3)),
+            Relation(RelationKind.LT, sympy.Integer(5), size),
+        )
+        with pytest.raises(symbolic.InconsistentPremisesError, match=name):
+            Facts(contradiction, frozenset({name}))
+
+
+def reads_under(kind: RelationKind, container: str, index: str, name: str) -> Facts:
+    """``container[index]`` against ``name``, alone."""
+    relation = Relation(kind, symbolic.pystr_to_symbolic(f"{container}[{index}]"), symbolic.symbol(name))
+    return Facts([relation], frozenset({index, name}), check=False)
+
+
+def test_a_proof_uses_the_container_of_its_own_facts() -> None:
+    """``n == offs[i]`` proves ``n <= offs[i]`` and says nothing of ``values[i]``, which an equal question read."""
+    for container, index, name in (("values", "a", "m"), ("offs", "i", "n")):
+        facts = reads_under(RelationKind.EQ, container, index, name)
+        for read in ("values", "offs"):
+            bound = symbolic.pystr_to_symbolic(f"{read}[{index}]")
+            assert symbolic.provably_le(symbolic.symbol(name), bound, facts) is (read == container)
+
+
+if __name__ == "__main__":
+    test_names_sympy_orders_differently_are_not_shared()
+    test_facts_of_another_order_are_not_shared()
+    test_a_contradiction_is_reported_in_the_names_given()

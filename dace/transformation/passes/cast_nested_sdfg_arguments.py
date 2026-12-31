@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Converting copies around nested SDFG arguments whose dtype differs from the container passed in."""
 
 import copy
@@ -12,7 +13,6 @@ from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.sdfg import SDFG
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 
 def retyped(desc: data.Data, dtype: dtypes.typeclass) -> data.Data:
@@ -39,7 +39,6 @@ def dtype_only_mismatch(inner: data.Data, outer: data.Data, symbol_mapping: dict
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class CastNestedSDFGArguments(ppl.Pass):
     """Passes every nested SDFG argument whose dtype differs from the container through a converting copy.
 

@@ -1,4 +1,5 @@
 // Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_INTEROP_H
 #define __DACE_INTEROP_H
 
@@ -6,7 +7,8 @@
 
 #include "types.h"
 
-// Various classes to simplify interoperability with python in code converted to C++
+// Various classes to simplify interoperability with python in code converted to
+// C++
 
 class range {
 public:
@@ -50,29 +52,24 @@ private:
 
 typedef void *pyobject;
 
-// True if any argument is a dace::float16: Min/Max then compare in the common type
-// instead of the first argument's type, so Min(h, 1e-20) is not rounded to half.
-template <typename... Ts>
-struct _dace_has_half : std::disjunction<std::is_same<Ts, dace::float16>...> {};
+// Floating-point for Min/Max: the built-in types and dace::float16.
+template <typename T>
+inline constexpr bool dace_is_float_v = std::is_floating_point_v<T> || std::is_same_v<T, dace::float16>;
 
 // Sympy functions
+// Min/Max compare in the common type: the first argument's type would wrap Max(1, N) on an int64 N
+// and round Min(h, 1e-20) to half.
+// constexpr: the
+// ``<array>_idx`` index helpers are constexpr, and a stride may take a Min or Max.
 template <typename U, typename... T>
-static DACE_HDFI auto Min(U val, T... vals) {
-    if constexpr (_dace_has_half<U, T...>::value) {
-        using R = typename std::common_type<U, T...>::type;
-        return min(R(val), R(vals)...);
-    } else {
-        return min(val, vals...);
-    }
+static DACE_CONSTEXPR DACE_HDFI auto Min(U val, T... vals) {
+    using R = typename std::common_type<U, T...>::type;
+    return min(R(val), R(vals)...);
 }
 template <typename U, typename... T>
-static DACE_HDFI auto Max(U val, T... vals) {
-    if constexpr (_dace_has_half<U, T...>::value) {
-        using R = typename std::common_type<U, T...>::type;
-        return max(R(val), R(vals)...);
-    } else {
-        return max(val, vals...);
-    }
+static DACE_CONSTEXPR DACE_HDFI auto Max(U val, T... vals) {
+    using R = typename std::common_type<U, T...>::type;
+    return max(R(val), R(vals)...);
 }
 // Deduced, not ``T``: ``abs`` of a complex value is real, so pinning the return to the argument
 // type turns ``Abs(z)`` back into a complex and every comparison on it loses its candidate.

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Connectors built by expansions and transformations are ordered (dicts), never taken from a set."""
 
 import warnings
@@ -20,8 +21,8 @@ def test_reduce_pure_seq_expansion_builds_ordered_tasklet_connectors():
     node = standard.Reduce("sum", wcr="lambda a, b: a + b", axes=[1], identity=0)
     node.implementation = "pure-seq"
     state.add_node(node)
-    state.add_edge(state.add_read("A"), None, node, None, dace.Memlet("A[0:8, 0:8]"))
-    state.add_edge(node, None, state.add_write("B"), None, dace.Memlet("B[0:8]"))
+    state.add_edge(state.add_read("A"), None, node, "_in", dace.Memlet("A[0:8, 0:8]"))
+    state.add_edge(node, "_out", state.add_write("B"), None, dace.Memlet("B[0:8]"))
 
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message="Using sets for connectors")
@@ -56,7 +57,7 @@ def test_loop_to_map_nested_sdfg_connectors_are_sorted():
 
     assert sdfg.apply_transformations_repeated(LoopToMap) == 1
 
-    nsdfg = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
+    nsdfg = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG))
     assert list(nsdfg.in_connectors) == sorted(nsdfg.in_connectors)
     assert list(nsdfg.out_connectors) == sorted(nsdfg.out_connectors)
 

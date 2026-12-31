@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Base classes of auto-optimization passes that apply transformations or other passes repeatedly."""
 
 from dataclasses import dataclass
@@ -11,7 +12,6 @@ from dace.transformation.passes.pattern_matching import PatternMatchAndApplyRepe
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class RepeatedTransformationPass(ppl.Pass):
     """
     Base class of passes that apply one pattern-matching transformation throughout an SDFG until it no longer matches.
@@ -59,7 +59,6 @@ class RepeatedTransformationPass(ppl.Pass):
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class AlternatingPipeline(ppl.Pipeline):
     """
     Base class of pipelines that apply their passes in succession until the last listed pass no longer applies.

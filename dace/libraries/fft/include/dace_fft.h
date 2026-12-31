@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
 #include <map>
@@ -62,6 +63,20 @@ namespace dace {
             Destroy destroy_ = nullptr;
             std::map<std::vector<long long>, Plan> plans_;
         };
+
+        namespace {
+
+            // A unit without program state (DaCe's CPF) keeps its plans here. Internal linkage: a function-template
+            // static with external linkage is one object per process, shared by every loaded program, and two programs
+            // may bind the same planner symbols to different libraries (FFTW3, or MKL's FFTW3 interface once MKL is
+            // loaded).
+            template <typename Plan>
+            PlanCache<Plan> &Plans() {
+                static PlanCache<Plan> cache;
+                return cache;
+            }
+
+        }  // namespace
 
     }  // namespace fft
 

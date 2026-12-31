@@ -76,14 +76,6 @@ dace.transformation.dataflow.map\_for\_loop module
    :undoc-members:
    :show-inheritance:
 
-dace.transformation.dataflow.map\_fusion module
------------------------------------------------
-
-.. automodule:: dace.transformation.dataflow.map_fusion
-   :members:
-   :undoc-members:
-   :show-inheritance:
-
 dace.transformation.dataflow.map\_interchange module
 ----------------------------------------------------
 

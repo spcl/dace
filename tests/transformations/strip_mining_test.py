@@ -1,8 +1,11 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 
 import dace
 from dace.transformation.dataflow.strip_mining import StripMining
+
+N = dace.symbol("N", dtype=dace.int64)
 
 
 def test_strip_mining():
@@ -23,9 +26,7 @@ def test_strip_mining():
     map_entry, map_exit = state.add_map("map", dict(i="0:64"))
 
     # Assign tasklet
-    tasklet = state.add_tasklet(
-        "assign", inputs=dict(), outputs={"_out"}, code="_out = 1;", language=dace.dtypes.Language.CPP
-    )
+    tasklet = state.add_tasklet("assign", inputs=dict(), outputs={"_out"}, code="_out = 1")
 
     # Write first 1 to B[0] then B[0] to A[i]
     state.add_edge(map_entry, None, tasklet, None, dace.Memlet())

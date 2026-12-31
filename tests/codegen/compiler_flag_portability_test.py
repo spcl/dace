@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Each family's ``compiler.*.args`` default must compile under that family. The GCC/Clang defaults
 have four switches nvc++ rejects, so :mod:`dace.codegen.compiler_family` picks a per-family default.
 Absent compilers yield no test case (not a skip); CI has no NVHPC, so nvc++ runs on dev machines."""
@@ -128,6 +129,18 @@ def test_hand_written_args_are_left_alone(monkeypatch):
     monkeypatch.setattr(compiler_family, "detect", lambda _executable: "nvhpc")
     with set_temporary("compiler", "cpu", "args", value="-fPIC -my-own-flag"):
         assert compiler_family.cpu_args() == "-fPIC -my-own-flag"
+
+
+# Reproducer: consolidate_edges_test lost two elements in some runs on Grace with GCC 14 (plain C++ does too)
+@pytest.mark.parametrize("written", [None, "-O2 -my-own-flag"])
+def test_gcc_never_writes_elements_of_another_thread_back(written, monkeypatch):
+    """GCC builds go without predictive commoning, also under hand-written flags; other compilers refuse the switch."""
+    args = Config.get_default("compiler", "cpu", "args") if written is None else written
+    with set_temporary("compiler", "cpu", "args", value=args):
+        for family in ("gnu", "clang", "nvhpc"):
+            monkeypatch.setattr(compiler_family, "detect", lambda _executable, family=family: family)
+            flags = compiler_family.cpu_args().split()
+            assert ("-fno-predictive-commoning" in flags) == (family == "gnu"), (family, flags)
 
 
 def test_nvhpc_default_avoids_the_switches_nvcpp_rejects():

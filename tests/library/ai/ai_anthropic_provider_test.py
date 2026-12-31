@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests of the Anthropic provider against a local HTTP server: the request it builds and the parsing of a
 streamed response. Skipped without the SDK.
@@ -14,7 +15,9 @@ import dace
 from dace.libraries.ai import backend
 from dace.libraries.ai.exceptions import AIExpansionError
 
-anthropic = pytest.importorskip("anthropic", reason="needs the Anthropic SDK (pip install dace[agent-anthropic])")
+anthropic = pytest.importorskip(
+    "anthropic", reason="needs the Anthropic SDK (pip install dace-extended[agent-anthropic])"
+)
 
 from dace.libraries.ai.providers.anthropic_provider import AnthropicProvider  # noqa: E402
 

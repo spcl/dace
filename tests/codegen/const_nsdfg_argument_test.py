@@ -23,6 +23,8 @@ def _signature(inner: dace.SDFG, in_conns, out_conns, wirings) -> str:
     state = sdfg.add_state("main")
     entry, exit_ = state.add_map("m", dict(i="0:16"))
     nsdfg = state.add_nested_sdfg(inner, dict.fromkeys(in_conns), dict.fromkeys(out_conns))
+    # Checks the parameters of the nested SDFG's function, so the nested SDFG is not inlined
+    nsdfg.no_inline = True
     for conn, oname, sub, is_input in wirings:
         access = state.add_access(oname)
         if is_input:
@@ -102,6 +104,7 @@ def test_a_read_view_of_a_const_input_is_emitted_const():
     state = sdfg.add_state("main")
     entry, exit_ = state.add_map("m", dict(i="0:16"))
     nsdfg = state.add_nested_sdfg(inner, {"a": None}, {"b": None})
+    nsdfg.no_inline = True  # keeps the view inside the nested SDFG
     state.add_memlet_path(state.add_access("A"), entry, nsdfg, dst_conn="a", memlet=dace.Memlet("A[i, 0:8]"))
     state.add_memlet_path(nsdfg, exit_, state.add_access("B"), src_conn="b", memlet=dace.Memlet("B[i, 0:8]"))
     nsdfg.integrate_into_parent()

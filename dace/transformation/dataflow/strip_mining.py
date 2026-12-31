@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """This module contains classes and functions that implement the strip-mining
 transformation."""
 
@@ -170,12 +171,11 @@ class StripMining(transformation.SingleStateTransformation):
 
     def _find_new_dim(self, sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, prefix: str, target_dim: str):
         """Finds a variable that is not already defined in scope."""
-        stree = state.scope_tree()
         if len(prefix) == 0:
             return target_dim
         candidate = f"{prefix}_{target_dim}"
         index = 1
-        defined_vars = {str(s) for s in (state.symbols_defined_at(entry).keys() | sdfg.symbols.keys())}
+        defined_vars = state.symbols_defined_at(entry).keys() | sdfg.symbols.keys()
         while candidate in defined_vars:
             candidate = "%s%d_%s" % (prefix, index, target_dim)
             index += 1
@@ -268,7 +268,7 @@ class StripMining(transformation.SingleStateTransformation):
         else:
             # include offset
             td_from_new_exact = symbolic.pystr_to_symbolic(
-                f"max({symbolic.symstr(td_from)},{symbolic.symstr(td_from)} + {symbolic.symstrtr(tile_stride)} * {symbolic.symstr(new_dim)} - {symbolic.symstr(offset)})"
+                f"max({symbolic.symstr(td_from)},{symbolic.symstr(td_from)} + {symbolic.symstr(tile_stride)} * {symbolic.symstr(new_dim)} - {symbolic.symstr(offset)})"
             )
             td_from_new_approx = symbolic.pystr_to_symbolic(
                 f"{symbolic.symstr(td_from)} + {symbolic.symstr(tile_stride)} * {symbolic.symstr(new_dim)} - {symbolic.symstr(offset)} "
@@ -313,15 +313,17 @@ class StripMining(transformation.SingleStateTransformation):
         new_map = nodes.Map(map_entry.map.label, [new_dim], subsets.Range([new_dim_range]))
 
         dimsym = dace.symbolic.pystr_to_symbolic(new_dim)
-        td_from_new = (dimsym * size) // number_of_tiles
+        # py_floor, never sympy `floor(...)`: sympy distributes that over the sum and each term then
+        # truncates on its own (`((t+1)*size)//tiles` -> `t/2 + 1/2` -> `t/2 + 0`). py_floor survives to C intact.
+        td_from_new = symbolic.py_floor(dimsym * size, number_of_tiles)
         if divides_evenly:
-            td_to_new = ((dimsym + 1) * size) // number_of_tiles - 1
+            td_to_new = symbolic.py_floor((dimsym + 1) * size, number_of_tiles) - 1
         else:
             if isinstance(td_to, dace.symbolic.SymExpr):
                 td_to = td_to.expr
             td_to_new = dace.symbolic.SymExpr(
-                sympy.Min(((dimsym + 1) * size) // number_of_tiles, td_to + 1) - 1,
-                ((dimsym + 1) * size) // number_of_tiles - 1,
+                sympy.Min(symbolic.py_floor((dimsym + 1) * size, number_of_tiles), td_to + 1) - 1,
+                symbolic.py_floor((dimsym + 1) * size, number_of_tiles) - 1,
             )
         td_step_new = td_step
         return new_dim, new_map, (td_from_new, td_to_new, td_step_new)
@@ -414,7 +416,7 @@ class StripMining(transformation.SingleStateTransformation):
                     if memlet.dynamic:
                         new_memlet.num_accesses = memlet.num_accesses
                     else:
-                        new_memlet.num_accesses = new_memlet.num_elements().simplify()
+                        new_memlet.num_accesses = new_memlet.num_elements()
                     new_in_edges[key] = new_memlet
             else:
                 if src_conn is not None and src_conn[:4] == "OUT_":
@@ -464,7 +466,7 @@ class StripMining(transformation.SingleStateTransformation):
                     if memlet.dynamic:
                         new_memlet.num_accesses = memlet.num_accesses
                     else:
-                        new_memlet.num_accesses = new_memlet.num_elements().simplify()
+                        new_memlet.num_accesses = new_memlet.num_elements()
                     new_out_edges[key] = new_memlet
             else:
                 if dst_conn is not None and dst_conn[:3] == "IN_":

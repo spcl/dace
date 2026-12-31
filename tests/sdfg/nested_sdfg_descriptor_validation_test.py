@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests the validation of nested SDFG connector descriptors against the containers they are connected to."""
 
+import warnings
 from collections.abc import Sequence
 
 import pytest
@@ -202,6 +203,29 @@ def test_a_specialized_extent_stays_mapped_into_a_nested_sdfg():
     sdfg.validate()
 
 
+def test_a_symbol_specialize_pins_inside_a_nested_sdfg_is_a_used_mapping():
+    # Reproducer: add_nested_sdfg maps a declared symbol specialize pinned (NB) to the parent's on purpose, but
+    # validation called it unused ("maps to unused symbol(s): {'NB'}"), as NB is no longer free inside
+    inner = dace.SDFG("pinned_inside")
+    inner.add_symbol("NB", dace.int64)
+    inner.add_array("A", [4], dace.float64)
+    inner.add_state().add_mapped_tasklet(
+        "write", {"i": "0:NB"}, {}, "o = 1", {"o": dace.Memlet("A[i]")}, external_edges=True
+    )
+    inner.specialize({"NB": 1})
+    outer = dace.SDFG("pins_a_nested_symbol")
+    outer.add_symbol("NB", dace.int64)
+    outer.add_array("A", [4], dace.float64)
+    state = outer.add_state()
+    nested = state.add_nested_sdfg(inner, {}, {"A": None})
+    state.add_edge(nested, "A", state.add_write("A"), None, dace.Memlet("A[0:4]"))
+    assert "NB" in nested.symbol_mapping
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        outer.validate()
+    assert not [w for w in caught if "unused symbol" in str(w.message)], [str(w.message) for w in caught]
+
+
 if __name__ == "__main__":
     test_mapped_expression()
     test_mapped_expression_in_inner_shape()
@@ -220,3 +244,4 @@ if __name__ == "__main__":
     test_is_equivalent_symbol_mapping_stream()
     test_is_equivalent_symbol_mapping_structure()
     test_a_specialized_extent_stays_mapped_into_a_nested_sdfg()
+    test_a_symbol_specialize_pins_inside_a_nested_sdfg_is_a_used_mapping()

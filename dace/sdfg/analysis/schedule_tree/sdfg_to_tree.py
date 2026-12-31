@@ -1,14 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import copy
 import sys
 import time
 from collections import defaultdict
 
-import networkx as nx
-
 import dace
 from dace import data, symbolic, utils
+from dace import graphlib as nx
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import negate_expr
 from dace.memlet import Memlet
@@ -20,7 +20,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.memlet_utils import MemletReplacer
+from dace.sdfg.memlet_utils import MemletReplacer, unnamed_subset
 from dace.sdfg.propagation import align_memlet
 from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import (
@@ -36,6 +36,9 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.sdfg.symbol_repo import integer_names
+from dace.sdfg.symbol_scopes import scope_bound_names
+from dace.transformation import helpers as xfh
 from dace.transformation.passes.analysis import StateReachability
 
 NODE_TO_SCOPE_TYPE = {
@@ -69,7 +72,7 @@ class _InterstateMemletReplacer(MemletReplacer):
         result.data = self.mapping[memlet.data].data
         return result
 
-    def _rename(self, node: ast.Name) -> ast.Name:
+    def rename_name(self, node: ast.Name) -> ast.Name:
         self.replace_count += 1
         return ast.copy_location(ast.Name(id=self.mapping[node.id].data, ctx=node.ctx), node)
 
@@ -78,7 +81,7 @@ class _InterstateMemletReplacer(MemletReplacer):
             return node
         if isinstance(self.arrays[node.id], data.Scalar):
             return self._replace(node)
-        return self._rename(node)
+        return self.rename_name(node)
 
     def visit_Compare(self, node: ast.Compare):
         # ``arr is [not] None`` refers to the container itself and must keep a bare name
@@ -91,7 +94,7 @@ class _InterstateMemletReplacer(MemletReplacer):
             and isinstance(node.left, ast.Name)
         ):
             if node.left.id in self.array_filter:
-                node.left = self._rename(node.left)
+                node.left = self.rename_name(node.left)
             return node
         return self.generic_visit(node)
 
@@ -406,24 +409,16 @@ def _prepare_schedule_tree_edges(
             if not isinstance(dst, (dace.nodes.AccessNode, dace.nodes.EntryNode)):
                 continue
 
-            # If the edge destination is the innermost node, it is a downward-pointing path
-            is_target_dst = e.dst is dst
-
-            innermost_node = dst if is_target_dst else src
-            outermost_node = src if is_target_dst else dst
-
-            # Normalize memlets to their innermost node, or source->destination if it is a same-scope edge
-            if e.src is src and e.dst is dst:
-                outermost_node = src
-                innermost_node = dst
-
             if isinstance(dst, dace.nodes.EntryNode):
                 # Special case: dynamic map range has no data
                 result[e] = tn.DynScopeCopyNode(target=e.dst_conn, memlet=e.data)
             else:
-                target_name = innermost_node.data
-                new_memlet = normalize_memlet(sdfg, state, e, outermost_node.data)
-                result[e] = tn.CopyNode(target=target_name, memlet=new_memlet)
+                # A copy node reads its memlet's data and writes its target, whether the path enters or leaves a scope
+                new_memlet = normalize_memlet(sdfg, state, e, src.data)
+                if new_memlet.subset is None:
+                    # The memlet does not name the source side
+                    new_memlet.subset = unnamed_subset(new_memlet.other_subset, sdfg.arrays[src.data])
+                result[e] = tn.CopyNode(target=dst.data, memlet=new_memlet)
 
             scope = state.entry_node(e.dst if mtree.downwards else e.src)
             scope_to_edges[scope].append(e)
@@ -795,12 +790,16 @@ def _generate_views_in_scope(
 
 
 def _prepare_sdfg_for_conversion(sdfg: SDFG, *, toplevel: bool) -> None:
-    from dace.transformation import helpers as xfh  # Avoid import loop
-
     # Split edges with assignments and conditions
     xfh.split_interstate_edges(sdfg)
 
     if toplevel:  # Top-level SDFG preparation (only perform once)
+        # Flattening nested SDFGs would drop a resolution that only their output edge has
+        # Avoid import loop
+        from dace.transformation.passes.canonicalize.normalization.normalize_wcr import resolve_nested_output_wcr
+
+        resolve_nested_output_wcr(sdfg)
+
         # Handle name collisions (in arrays, state labels, symbols)
         _remove_name_collisions(sdfg)
 
@@ -811,22 +810,25 @@ def _prepare_sdfg_for_conversion(sdfg: SDFG, *, toplevel: bool) -> None:
 def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot) -> None:
     """
     Creates a single descriptor repository from an SDFG and all nested SDFGs. This includes
-    data containers, symbols, constants, etc.
+    data containers, symbols, constants, facts, etc. Only the facts of the top-level SDFG hold everywhere in the tree.
 
     :param sdfg: The top-level SDFG to create the repository from.
     :param stree: The tree root in which to make the unified descriptor repository.
     """
+    relations = sdfg.facts().relations
     stree.containers = sdfg.arrays
-    stree.symbols = sdfg.symbols
+    stree.symbols = dict(sdfg.symbols)
+    stree.symbol_repo = sdfg.symbol_repo
     stree.constants = sdfg.constants_prop
     stree.callback_mapping = dict(sdfg.callback_mapping)
     stree.arg_names = list(sdfg.arg_names)
 
     # Since the SDFG is assumed to be de-aliased and contain unique names, we union the contents of
-    # the nested SDFGs' descriptor repositories
+    # the nested SDFGs' descriptor repositories. A name a loop or map scope binds is defined by that scope.
+    bound = set().union(*(scope_bound_names(nsdfg) for nsdfg in sdfg.all_sdfgs_recursive()))
     for nsdfg in sdfg.all_sdfgs_recursive():
         transients = {k: v for k, v in nsdfg.arrays.items() if v.transient}
-        symbols = {k: v for k, v in nsdfg.symbols.items() if k not in stree.symbols}
+        symbols = {k: v for k, v in nsdfg.symbols.items() if k not in stree.symbols and k not in bound}
         constants = {k: v for k, v in nsdfg.constants_prop.items() if k not in stree.constants}
         stree.containers.update(transients)
         stree.symbols.update(symbols)
@@ -845,6 +847,7 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
                     merged[target] = CodeBlock(block.as_string, block.language)
                 elif block.as_string.strip() and block.as_string not in merged[target].as_string:
                     merged[target] = CodeBlock(merged[target].as_string + "\n" + block.as_string, block.language)
+    stree.facts = symbolic.Facts(relations, integer_names(stree.symbols))
 
 
 def _nested_schedule_tree(sdfg: SDFG, allocations: dict[int, list[str]]) -> tn.ScheduleTreeScope:

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Lowering of :class:`~dace.sdfg.memlet_access_policies.loop_cursor.LoopCursor` policies to ordinary SDFG constructs
 (called by :class:`~dace.transformation.passes.memlet_access_policy_lowering.LowerMemletAccessPolicies` through
 :meth:`LoopCursor.lower <dace.sdfg.memlet_access_policies.loop_cursor.LoopCursor.lower>`).
@@ -29,13 +30,13 @@ from dace.sdfg.state import LoopRegion
 from dace.subsets import Range
 from dace.transformation import gpu_helpers
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.passes.analysis.loop_analysis import enclosing_loops
 from dace.transformation.passes.memlet_access_policies.assign_loop_cursors import (
     OffsetDecomposition,
     decompose_on_path,
 )
 from dace.transformation.passes.memlet_access_policies.helpers import (
     GlobalPath,
-    enclosing_loops,
     flat_addressable_array,
     flat_length,
     inner_symbols,

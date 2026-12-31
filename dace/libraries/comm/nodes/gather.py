@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from dace import dtypes, library
 from dace.codegen.targets.cpp import sym2cpp
 from dace.libraries.comm import environments, utils
@@ -130,12 +131,13 @@ class ExpandBlockGatherMPI(ExpandTransformation):
             raise ValueError("BlockGather requires an incoming _gather_grid connector")
 
         if reduce_grid:
+            reduced_type = utils.mpi_reduction_type(inp_buffer.dtype.base_type)
             code = f"""
                 if (__state->{gather_grid}_valid) {{
-                    MPI_Reduce(MPI_IN_PLACE, _inp_buffer, {sym2cpp(_prod(inp_buffer.shape))}, {mpi_dtype_str}, MPI_SUM, __state->{reduce_grid}_rank, _reduce_grid);
+                    MPI_Reduce(MPI_IN_PLACE, _inp_buffer, {sym2cpp(_prod(inp_buffer.shape))}, {reduced_type}, MPI_SUM, __state->{reduce_grid}_rank, _reduce_grid);
                     MPI_Gatherv(_inp_buffer, {sym2cpp(_prod(inp_buffer.shape))}, {mpi_dtype_str}, _out_buffer, __state->{subarray_type}_counts, __state->{subarray_type}_displs, __state->{subarray_type}, 0, _gather_grid);
                 }} else if (__state->{reduce_grid}_valid) {{
-                    MPI_Reduce(_inp_buffer, _inp_buffer, {sym2cpp(_prod(inp_buffer.shape))}, {mpi_dtype_str}, MPI_SUM, 0, _reduce_grid);
+                    MPI_Reduce(_inp_buffer, _inp_buffer, {sym2cpp(_prod(inp_buffer.shape))}, {reduced_type}, MPI_SUM, 0, _reduce_grid);
                 }}
             """
         else:
@@ -150,6 +152,10 @@ class ExpandBlockGatherMPI(ExpandTransformation):
 
 @library.node
 class BlockGather(CommNode):
+    #: shortcut: the MPI subarray types of this node describe its whole descriptor, so a slice keeps its View;
+    #: size the buffers from the memlet when a program slices one.
+    operand_subsets = None
+
     # Global properties
     implementations = {
         "MPI": ExpandBlockGatherMPI,

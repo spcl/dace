@@ -1,16 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Greedy subgraph fusion passes."""
 
 from dataclasses import dataclass
 from typing import Any
 
+from ordered_set import OrderedSet
+
 from dace import SDFG, dtypes, properties
 from dace.libraries.standard.nodes import Reduce
-from dace.sdfg import nodes
+from dace.sdfg import nodes, propagation
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import AbstractControlFlowRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.auto.repetition import AlternatingPipeline
 from dace.transformation.dataflow import ReduceExpansion
 from dace.transformation.estimator.enumeration import GreedyEnumerator
@@ -22,7 +24,6 @@ from dace.transformation.subgraph.composite import CompositeFusion
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class SimplifyAndFuseMaps(AlternatingPipeline):
     """
     Alternates between simplification and the fusion of pairs of maps until no more maps can be fused. Map fusion removes
@@ -41,7 +42,6 @@ class SimplifyAndFuseMaps(AlternatingPipeline):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class GreedySubgraphFusion(ppl.Pass):
     """
     Greedily fuses the maps of every state with ``CompositeFusion``, including the maps in nested SDFGs. In a pipeline,
@@ -115,11 +115,15 @@ class GreedySubgraphFusion(ppl.Pass):
         else:
             state = graph.graph if isinstance(graph, SubgraphView) else graph
             reductions = [(n, state) for n in graph.nodes() if isinstance(n, Reduce)]
+        expanded: OrderedSet[SDFGState] = OrderedSet()
         for node, state in reductions:
             try:
-                ReduceExpansion.apply_to(state.sdfg, reduce=node)
+                ReduceExpansion.apply_to(state.sdfg, reduce=node, annotate=False)
             except ValueError:  # This reduction cannot be expanded
                 continue
+            expanded.add(state)
+        for state in expanded:
+            propagation.propagate_memlets_state(state.sdfg, state)
 
     def _fuse(self, graph: AbstractControlFlowRegion | SDFGState | SubgraphView) -> int:
         if isinstance(graph, AbstractControlFlowRegion):
@@ -158,7 +162,6 @@ class GreedySubgraphFusion(ppl.Pass):
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class StencilFusion(GreedySubgraphFusion):
     """
     Greedily fuses the maps of stencil computations, which access neighboring elements of the data between them, by

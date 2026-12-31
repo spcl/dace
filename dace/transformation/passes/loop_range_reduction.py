@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Pass that shrinks a loop's iteration range from a conditional that guards its whole body."""
 
 import ast
@@ -17,6 +18,7 @@ from dace.properties import CodeBlock, Property, make_properties
 from dace.sdfg import InterstateEdge
 from dace.sdfg import nodes as nd
 from dace.sdfg.analysis.intervals import UNBOUNDED, Interval
+from dace.sdfg.propagation import connector_offset_shift
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
 from dace.sdfg.utils import point_nested_sdfgs_at_their_parents
 from dace.transformation import pass_pipeline as ppl
@@ -217,7 +219,10 @@ def _map_translation(state: SDFGState, entry: nd.MapEntry, nsdfg: nd.NestedSDFG)
             if memlet.subset.num_elements() == 1 and len(indices) == constant.ndim:
                 translation[name] = f"{memlet.data}[{', '.join(symbolic.symstr(index) for index in indices)}]"
         elif isinstance(inner_desc, dt.Array) and not isinstance(inner_desc, dt.View) and not is_scalar:
-            translation[name] = memlet.data
+            # Only the name is swapped, so both descriptors must count from the same origin
+            shift = connector_offset_shift(inner_desc, containers[memlet.data], nsdfg.symbol_mapping)
+            if shift is not None and not any(shift):
+                translation[name] = memlet.data
     # Constants are shared with the parent SDFG; names that are not shadowed inside read the same from outside.
     for name in constants:
         if name not in translation and name not in inner.arrays and name not in inner.symbols:

@@ -1,0 +1,111 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Idiom recognition: every recognizer that lifts a normalized loop nest to the library node or closed form it
+computes, as one pass of sub-passes in dependence order.
+
+Each sub-pass recognizes one idiom family; :class:`IdiomRecognition` runs them in the order their matchers need (a
+factorization before the contraction that would take its inner product, the reduction preprocessing before the
+recurrence lifts). Run it again wherever a later rewrite exposes new candidates: ``only`` restricts the rerun to the
+recurrence recognizers on the given loops (the segments of a split).
+"""
+
+from typing import Any
+
+from dace import SDFG
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.analysis import canon_stats
+from dace.transformation.passes.canonicalize.dead_stores import EliminateDeadStores
+from dace.transformation.passes.canonicalize.guards import NormalizeGuards
+from dace.transformation.passes.canonicalize.idiom_recognition.candidates import index_loops
+from dace.transformation.passes.canonicalize.idiom_recognition.carried import LiftReductions
+from dace.transformation.passes.canonicalize.idiom_recognition.find_first import LiftFindFirst
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_contractions import LiftContractions
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_preprocess import LiftPreprocess
+from dace.transformation.passes.canonicalize.idiom_recognition.lift_scans import LiftScans
+from dace.transformation.passes.canonicalize.idiom_recognition.linear_algebra import LiftLinearAlgebra
+from dace.transformation.passes.canonicalize.idiom_recognition.masked import MaskGuards
+from dace.transformation.passes.canonicalize.symmetrize import LiftSymmetrize
+
+#: Indices one find-first chunk searches (CPU: last-level-cache sized, GPU: ~4x a full grid).
+FIND_FIRST_CHUNK: dict[str, int] = {"cpu": 1 << 20, "gpu": 1 << 21}
+
+
+def recurrence_recognizers(target: str, only: list | None) -> list[ppl.Pass]:
+    """The recognizers of a loop-carried recurrence in the paper's order, scans then reductions.
+
+    ``only`` restricts them to those loops. One LiftScans call owns the scan family in its general/residual/general
+    order and one LiftReductions call owns every reduction row. Only the CPU moves a carry loop into the map it wraps.
+    """
+    return [
+        LiftScans(
+            interchange_carry_with_map=target == "cpu",
+            target=target,
+            lift_counter=False,
+            lift_compaction=False,
+            lift_residual=True,
+            only=only,
+        ),
+        LiftReductions(only=only),
+    ]
+
+
+def recognizers(target: str, find_first_chunk: int) -> list[ppl.Pass]:
+    """Every recognizer of the full run in the paper's Stage 2 order: bulk operators, scans, reductions, composites."""
+    units: list[ppl.Pass] = []
+    # Bulk operators: the linear-algebra routines first, before LiftContractions takes the inner product out of the nest
+    units += [LiftLinearAlgebra(target=target), LiftSymmetrize(), MaskGuards(), LiftContractions()]
+    # A last-only store the recurrence matchers would read as a carried value is dead before they run
+    units += [EliminateDeadStores(peel=False), LiftPreprocess()]
+    units += recurrence_recognizers(target, None)
+    if target == "gpu":
+        # One guard per nest, then its gathered products become one batched call the compaction below feeds
+        units += [NormalizeGuards(), LiftContractions(gathered=True)]
+    # Composites: find-first, then S1/S2/S4 take the seed, combine, and chained-accumulation sites of a stream
+    # compaction; the family normalizes only its own lifts.
+    units += [
+        LiftFindFirst(find_first_chunk),
+        LiftScans(interchange_carry_with_map=target == "cpu", target=target, lift_counter=False, lift_scan=False),
+    ]
+    return units
+
+
+class IdiomRecognition(ppl.Pass):
+    """Run every idiom recognizer in dependence order; ``only`` reruns the recurrence recognizers on those loops."""
+
+    CATEGORY: str = "Canonicalization"
+
+    def __init__(self, target: str = "cpu", only: list | None = None) -> None:
+        super().__init__()
+        if only is None:
+            self.units = recognizers(target, FIND_FIRST_CHUNK[target])
+        else:
+            self.units = recurrence_recognizers(target, only)
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return modified != ppl.Modifies.Nothing
+
+    def depends_on(self) -> list[type[ppl.Pass] | ppl.Pass]:
+        return []
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        # The stage statistics name the recognizer that lifted a loop, as if each ran as its own stage
+        recorder = canon_stats.of(sdfg)
+        label = recorder.stage[0] if recorder is not None else ""
+        results = {index_loops.__name__: index_loops(sdfg)}
+        lifted = 0
+        for unit in self.units:
+            if recorder is not None:
+                recorder.stage_start(label, unit)
+            changed = unit.apply_pass(sdfg, results) is not None
+            if recorder is not None:
+                recorder.stage_done(sdfg)
+            if changed:
+                lifted += 1
+                results = {index_loops.__name__: index_loops(sdfg)}
+        if recorder is not None:
+            # The caller's own stage_done then finds nothing left to attribute
+            recorder.stage_start(label, self)
+        return lifted or None

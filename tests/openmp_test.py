@@ -58,19 +58,19 @@ def test_omp_props():
     mapnode.schedule = dtypes.ScheduleType.CPU_Multicore
 
     code = sdfg.generate_code()[0].clean_code
-    assert "#pragma omp parallel for" in code
+    assert "#pragma omp parallel for simd" in code
 
     mapnode.schedule = mapnode.schedule.replace(num_threads=10)
     code = sdfg.generate_code()[0].clean_code
-    assert "#pragma omp parallel for num_threads(10)" in code
+    assert "#pragma omp parallel for simd num_threads(10)" in code
 
     mapnode.schedule = mapnode.schedule.replace(schedule=dtypes.OMPScheduleType.Guided)
     code = sdfg.generate_code()[0].clean_code
-    assert "#pragma omp parallel for schedule(guided) num_threads(10)" in code
+    assert "#pragma omp parallel for simd schedule(guided) num_threads(10)" in code
 
     mapnode.schedule = mapnode.schedule.replace(chunk_size=5)
     code = sdfg.generate_code()[0].clean_code
-    assert "#pragma omp parallel for schedule(guided, 5) num_threads(10)" in code
+    assert "#pragma omp parallel for simd schedule(guided, 5) num_threads(10)" in code
 
     # Assigning the bare schedule kind keeps the attributes
     mapnode.schedule = dtypes.ScheduleType.CPU_Multicore

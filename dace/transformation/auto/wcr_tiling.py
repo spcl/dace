@@ -1,14 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Auto-optimization pass that reduces the number of atomic operations in write-conflicted maps."""
 
+import itertools
 from typing import Any
+
+from ordered_set import OrderedSet
 
 from dace import SDFG, Memlet, config, dtypes, properties
 from dace import data as dt
 from dace.codegen.targets import cpp
 from dace.frontend import operations
 from dace.sdfg import graph as gr
-from dace.sdfg import nodes
+from dace.sdfg import nodes, propagation
 from dace.sdfg.state import AbstractControlFlowRegion, SDFGState
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
@@ -18,13 +22,31 @@ from dace.transformation.dataflow import AccumulateTransient, MapTiling, StreamT
 ConflictedEdges = list[tuple[gr.MultiConnectorEdge[Memlet], nodes.MapEntry]]
 
 
+def map_touches_gpu_global(state: SDFGState, map_entry: nodes.MapEntry) -> bool:
+    """Whether the scope rooted at ``map_entry`` reads or writes a ``GPU_Global`` array."""
+    map_exit = state.exit_node(map_entry)
+    for boundary_edge in itertools.chain(state.in_edges(map_entry), state.out_edges(map_exit)):
+        for path_edge in state.memlet_path(boundary_edge):
+            for endpoint in (path_edge.src, path_edge.dst):
+                if isinstance(endpoint, nodes.AccessNode):
+                    if state.sdfg.arrays[endpoint.data].storage == dtypes.StorageType.GPU_Global:
+                        return True
+    return False
+
+
+def make_small_map_sequential(state: SDFGState, map_entry: nodes.MapEntry) -> None:
+    """Schedule a map smaller than a tile sequentially, unless it touches ``GPU_Global`` data, which a
+    sequential (host) loop cannot."""
+    if not map_touches_gpu_global(state, map_entry):
+        map_entry.map.schedule = dtypes.ScheduleType.Sequential
+
+
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class TileWCRs(ppl.Pass):
     """
     Reduces the number of atomic operations in maps with parallel write-conflict resolution (WCR), by extracting the
     map dimensions without conflicts, or by tiling the map and accumulating each tile on a transient. Maps that are
-    smaller than a tile become sequential.
+    smaller than a tile become sequential, unless they use GPU memory.
     """
 
     CATEGORY: str = "Optimization"
@@ -88,14 +110,18 @@ class TileWCRs(ppl.Pass):
             partial_parallelism = config.Config.get_bool("optimizer", "autotile_partial_parallelism")
 
         conflicted_edges = self._find_conflicted_edges(parent, graph)
-        transformed: set[nodes.MapEntry] = set()
+        transformed: OrderedSet[nodes.MapEntry] = OrderedSet()
         if partial_parallelism:
             transformed |= self._extract_parallel_dimensions(parent, conflicted_edges, tile_size)
 
+        accumulated = False
         for _, map_entry in conflicted_edges:
             if map_entry not in transformed:
-                self._tile_map(parent, map_entry, tile_size)
+                accumulated |= self._tile_map(parent, map_entry, tile_size)
                 transformed.add(map_entry)
+        if accumulated:
+            # Once, after the last map: the transients and nests only change this state
+            propagation.propagate_memlets_state(parent.sdfg, parent)
         return len(transformed)
 
     def report(self, pass_retval: int) -> str:
@@ -129,14 +155,14 @@ class TileWCRs(ppl.Pass):
 
     def _extract_parallel_dimensions(
         self, state: SDFGState, conflicted_edges: ConflictedEdges, tile_size: int
-    ) -> set[nodes.MapEntry]:
+    ) -> OrderedSet[nodes.MapEntry]:
         """Moves the dimensions without conflicts of partially conflicted maps to an outer parallel map."""
-        transformed: set[nodes.MapEntry] = set()
+        transformed: OrderedSet[nodes.MapEntry] = OrderedSet()
         for map_entry in dict.fromkeys(me for _, me in conflicted_edges):
-            conflicts: set[str] = set()
+            conflicts: OrderedSet[str] = OrderedSet()
             for edge, me in conflicted_edges:
                 if me is map_entry:
-                    conflicts |= set(cpp.write_conflicted_map_params(map_entry, edge))
+                    conflicts |= OrderedSet(cpp.write_conflicted_map_params(map_entry, edge))
 
             dims = [i for i, p in enumerate(map_entry.params) if p not in conflicts]
             if not dims:
@@ -149,16 +175,22 @@ class TileWCRs(ppl.Pass):
             transformed.add(map_entry)
         return transformed
 
-    def _tile_map(self, state: SDFGState, map_entry: nodes.MapEntry, tile_size: int):
-        """Tiles a map and accumulates its conflicted output, or makes the map sequential if it is small."""
+    def _tile_map(self, state: SDFGState, map_entry: nodes.MapEntry, tile_size: int) -> bool:
+        """Tiles a map and accumulates its conflicted output, or makes the map sequential if it is small.
+
+        :return: Whether the output is accumulated, which leaves the memlets of the state to propagate.
+        """
         # NOTE: The test "(x < y) == True" below is crafted for SymPy to be "definitely True"
         if all((s < tile_size) == True for s in map_entry.map.range.size()):
-            map_entry.map.schedule = dtypes.ScheduleType.Sequential
-            return
+            make_small_map_sequential(state, map_entry)
+            return False
 
         # MapTiling -> AccumulateTransient / StreamTransient
         sdfg = state.sdfg
         outer_map_entry = MapTiling.apply_to(sdfg, dict(tile_sizes=(tile_size,)), map_entry=map_entry)
+        # The tile body accumulates one element after another, which is what removes the atomics. MapTiling copies the
+        # schedule onto both halves, which would make the body a kernel inside a kernel on the GPU.
+        map_entry.map.schedule = dtypes.ScheduleType.Sequential
         map_exit = state.exit_node(map_entry)
         outer_map_exit = state.exit_node(outer_map_entry)
 
@@ -190,6 +222,8 @@ class TileWCRs(ppl.Pass):
                 )
 
         # Make transient only if there is one WCR/stream
-        if len(candidates) == 1:
-            xform, options, pattern = candidates[0]
-            xform.apply_to(sdfg, options=options, **pattern)
+        if len(candidates) != 1:
+            return False
+        xform, options, pattern = candidates[0]
+        xform.apply_to(sdfg, options=options, annotate=False, **pattern)
+        return True

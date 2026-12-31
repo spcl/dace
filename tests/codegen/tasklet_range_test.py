@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Loops over ``range`` in tasklets follow Python: they end once the index reaches or passes the end."""
 
 import numpy as np

@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 from dace.autodiff.backward_pass_generator import BackwardPassGenerator
 from dace.sdfg import SDFG, nodes

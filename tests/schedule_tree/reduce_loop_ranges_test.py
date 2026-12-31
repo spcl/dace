@@ -1,10 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for the schedule-tree loop range reduction pass."""
 
 from typing import Any
 
 import numpy as np
 import pytest
+from guard_folding_test import read_loop_variable_after_loop
 
 import dace
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -251,7 +253,8 @@ def test_stree_contradiction_removes_scope() -> None:
             if i > 100:
                 B[i] = A[i] + 1.0
 
-    stree = _tree(prog.to_sdfg())
+    # Extended's simplification already drops a branch the map range contradicts: keep the guard for the pass
+    stree = _tree(prog.to_sdfg(simplify=False))
     assert _reduce(stree) == 1
     assert not _nodes(stree, tn.MapScope)
 
@@ -263,9 +266,9 @@ def test_stree_loop_variable_read_after_loop_untouched() -> None:
         for i in range(20):
             if i >= 3:
                 B[i] = A[i] + 1.0
-        out[0] = i
 
     stree = _tree(prog.to_sdfg())
+    read_loop_variable_after_loop(stree, "i")
     assert _nodes(stree, tn.IfScope)
     assert _reduce(stree) == 0
     assert _nodes(stree, tn.IfScope)

@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Python interface for DaCe functions."""
 
 import inspect
@@ -39,6 +40,7 @@ def program(
     regenerate_code: bool = True,
     recompile: bool = True,
     constant_functions=False,
+    premises: parser.PremisesSpec | None = None,
     **kwargs,
 ) -> Callable[..., parser.DaceProgram]: ...
 
@@ -55,6 +57,7 @@ def program(
     distributed_compilation: bool = False,
     constant_functions=False,
     use_explicit_cf=True,
+    premises: parser.PremisesSpec | None = None,
     **kwargs,
 ) -> Callable[..., parser.DaceProgram]:
     """
@@ -84,6 +87,9 @@ def program(
                             ``LoopRegion`` and ``ConditionalBlock``). False is a debugging mode that inlines every
                             region into a plain state machine of states and interstate edges right after parsing;
                             simplification raises it back into regions, so inspect it with ``to_sdfg(simplify=False)``.
+    :param premises: The input contracts of the program: a symbol or argument name to a list of
+                     :class:`dace.PremiseKind` members, called with arguments where a kind takes any. A premise of a
+                     symbol is checked on every call; one of an array is trusted (see :meth:`SDFG.add_premise`).
     :note: If arguments are defined with type hints, the program can be compiled
            ahead-of-time with ``.compile()``.
     """
@@ -102,6 +108,7 @@ def program(
         recompile=recompile,
         distributed_compilation=distributed_compilation,
         use_explicit_cf=use_explicit_cf,
+        premises=premises,
     )
 
 

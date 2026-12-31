@@ -1,4 +1,5 @@
 // Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_ALLOC_H
 #define __DACE_ALLOC_H
 
@@ -24,7 +25,11 @@ namespace dace {
     DACE_ALLOC_ATTR T *aligned_new_array(std::size_t size, std::size_t alignment) {
 #if defined(__cpp_aligned_new)
         // Compiler supports aligned new (C++17 feature)
-        if constexpr (std::is_trivially_destructible<T>::value) {
+        if constexpr (std::is_same<T, complex64>::value || std::is_same<T, complex128>::value) {
+            // new T[size] would zero every element through the default constructor. The raw allocation implicitly
+            // creates the objects, and aligned_delete_array frees it.
+            return static_cast<T *>(::operator new[](size * sizeof(T), std::align_val_t(alignment)));
+        } else if constexpr (std::is_trivially_destructible<T>::value) {
             return new (std::align_val_t(alignment)) T[size];
         } else {
             return new T[size];

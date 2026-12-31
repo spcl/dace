@@ -1,4 +1,5 @@
 # Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from collections.abc import Callable
 
 import dace
@@ -22,7 +23,7 @@ def expand_onnx_nodes(sdfg: dace.SDFG, predicate: Callable[[nd.Node], bool] | No
     try:
         from dace.libraries.onnx.nodes.onnx_op import ONNXOp  # avoid import loop
     except ImportError:
-        raise ImportError("expand_onnx_nodes requires ONNX. Install with: pip install dace[ml]")
+        raise ImportError("expand_onnx_nodes requires ONNX. Install with: pip install dace-extended[ml]")
 
     if predicate is None:
         new_predicate = lambda n: isinstance(n, (ONNXOp, blas.MatMul))
@@ -44,7 +45,7 @@ def auto_optimize_onnx(sdfg: dace.SDFG, cuda, simplify=False, fold_constants=Tru
     try:
         from dace.transformation.onnx import ConstantFolding  # avoid import loop
     except ImportError:
-        raise ImportError("auto_optimize_onnx requires ONNX. Install with: pip install dace[ml]")
+        raise ImportError("auto_optimize_onnx requires ONNX. Install with: pip install dace-extended[ml]")
 
     if config.Config.get_bool("debugprint"):
         print("Applying automatic optimizations")

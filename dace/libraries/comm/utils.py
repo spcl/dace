@@ -1,9 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import dace
 from dace import dtypes
 
+#: The half-precision types, which have no MPI type: two bytes MPI can move and not compute with.
+_HALF_PRECISION = (dtypes.float16, dtypes.bfloat16)
+
+
+def mpi_reduction_type(dtype: dtypes.typeclass) -> str:
+    """The MPI type that reduces elements of ``dtype``."""
+    if dtype in _HALF_PRECISION:
+        raise NotImplementedError(f"MPI cannot reduce {dtype}: it would combine the values as integers")
+    return MPI_DDT(dtype)
+
 
 def MPI_DDT(dtype):
+    """The MPI type that moves elements of ``dtype``; :func:`mpi_reduction_type` is the one that reduces them."""
     mpi_dtype_str = "MPI_BYTE"
     if dtype == dace.dtypes.float32:
         mpi_dtype_str = "MPI_FLOAT"
@@ -31,6 +43,8 @@ def MPI_DDT(dtype):
         mpi_dtype_str = "MPI_UNSIGNED"
     elif dtype == dace.dtypes.uint64:
         mpi_dtype_str = "MPI_UNSIGNED_LONG_LONG"
+    elif dtype in _HALF_PRECISION:
+        mpi_dtype_str = "MPI_UINT16_T"
     else:
         raise ValueError("DDT of " + str(dtype) + " not supported yet.")
     return mpi_dtype_str
@@ -43,7 +57,12 @@ def is_access_contiguous(memlet, data):
     (``other_subset``) is unsupported."""
     if memlet.other_subset is not None:
         raise ValueError("Other subset must be None, reshape in send not supported")
-    return memlet.subset.is_contiguous_subset(data)
+    return is_empty(memlet.subset) or memlet.subset.is_contiguous_subset(data)
+
+
+def is_empty(subset) -> bool:
+    """Whether ``subset`` provably has no element (a zero extent): an empty message is contiguous, count 0."""
+    return (subset.num_elements_exact() == 0) == True  # noqa: E712 (symbolic comparison)
 
 
 def is_column_major(desc) -> bool:
@@ -56,6 +75,14 @@ def create_vector_ddt(memlet, data):
 
     if is_access_contiguous(memlet, data):
         return None
+    if len(data.shape) == 1:
+        # A strided vector, such as a view of a column: one element per block
+        return dict(
+            blocklen="1",
+            oldtype=str(MPI_DDT(data.dtype)),
+            count=sym2cpp(memlet.subset.num_elements_exact()),
+            stride=sym2cpp(data.strides[0] * memlet.subset[0][2]),
+        )
     if len(data.shape) != 2:
         raise ValueError("Dimensionality of access not supported atm.")
     # Rows run along the dimension of unit stride: the last of a row-major array, the first of a column-major one

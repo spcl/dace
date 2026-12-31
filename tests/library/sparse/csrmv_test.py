@@ -1,4 +1,5 @@
 # Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import numpy as np
@@ -64,6 +65,8 @@ def make_sdfg(alpha: float, beta: float, implementation: str, dtype) -> dace.SDF
         pytest.param(1.0, 1.0, "MKL", dace.float64, marks=pytest.mark.mkl),
         pytest.param(2.0, 1.0, "MKL", dace.float32, marks=pytest.mark.mkl),
         pytest.param(2.0, 1.0, "MKL", dace.float64, marks=pytest.mark.mkl),
+        pytest.param(1.0, 0.0, "MKL", dace.complex128, marks=pytest.mark.mkl),
+        pytest.param(2.0, 1.0, "MKL", dace.complex64, marks=pytest.mark.mkl),
         pytest.param(1.0, 0.0, "cuSPARSE", dace.float32, marks=pytest.mark.gpu),
         pytest.param(1.0, 0.0, "cuSPARSE", dace.float64, marks=pytest.mark.gpu),
         pytest.param(1.0, 1.0, "cuSPARSE", dace.float32, marks=pytest.mark.gpu),

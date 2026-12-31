@@ -1,10 +1,13 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import ast
 import collections
+import contextlib
 import copy
 import ctypes
 import functools
 import gzip
+import importlib.metadata
 import json
 import os
 import pathlib
@@ -12,11 +15,16 @@ import random
 import re
 import shutil
 import sys
+import time
+import types
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from hashlib import md5, sha256
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, AnyStr, BinaryIO, Optional, Union
+
+import sympy
 
 import dace
 import dace.serialize
@@ -24,10 +32,11 @@ from dace import data as dt
 from dace import dtypes, hooks, symbolic, utils
 from dace import memlet as mm
 from dace import subsets as sbs
-from dace.config import Config
+from dace.config import Config, debug_graph_path
 from dace.data.distributed import ProcessGrid, RedistrArray, SubArray
 from dace.dtypes import validate_name
 from dace.frontend.python import astutils
+from dace.premises import PremiseKind, PremiseUse, as_use
 from dace.properties import (
     CodeBlock,
     CodeProperty,
@@ -41,9 +50,22 @@ from dace.properties import (
     make_properties,
 )
 from dace.sdfg import nodes as nd
-from dace.sdfg.graph import SubgraphView, generate_element_id
-from dace.sdfg.replace import replace_properties_dict
+from dace.sdfg.graph import (
+    SubgraphView,
+    copy_edge_index,
+    copy_graph_field,
+    copy_node_index,
+    generate_element_id,
+)
+from dace.sdfg.premise_repo import PremiseRepo
+from dace.sdfg.replace import replace_properties_dict, symbolic_replacements
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.symbol_repo import SymbolRepo, holds_integer, integer_names, is_integer_type
+from dace.sdfg.symbol_scopes import (
+    drop_listed_iterators,
+    interstate_bound_names,
+    scope_bound_names,
+)
 from dace.sdfg.type_inference import infer_expr_type
 from dace.sdfg.validation import InvalidSDFGError, validate_sdfg
 
@@ -51,9 +73,26 @@ from dace.sdfg.validation import InvalidSDFGError, validate_sdfg
 ShapeType = Sequence[Integral | str | symbolic.symbol | symbolic.SymExpr | symbolic.sympy.Basic]
 RankType = Integral | str | symbolic.symbol | symbolic.SymExpr | symbolic.sympy.Basic
 
-#: How a launcher tells a task its rank, most specific first. Read instead of importing mpi4py,
-#: which is optional and initializes MPI. All are job-unique; node-local counters are not.
-LAUNCHER_RANK_VARS = (
+
+def normalize_shape_entry(entry: Integral | str | symbolic.SymbolicType) -> int | symbolic.SymbolicType:
+    """One shape entry as an ``int`` or a symbolic expression, never truncated: ``int(4.7)`` floors, so only
+    integers and integer strings go through ``int`` and the descriptor's integral check sees everything else."""
+    if isinstance(entry, Integral):
+        return int(entry)
+    if isinstance(entry, str):
+        try:
+            return int(entry)
+        except ValueError:
+            pass
+    if isinstance(entry, symbolic.symbol):
+        return entry  # The parse cache may hold an equal symbol of another program, with another declaration
+    return dace.symbolic.pystr_to_symbolic(entry)
+
+
+#: How an MPI launcher tells a rank its rank, most specific first. Read instead of importing
+#: mpi4py, which is optional and initializes MPI. All are job-unique; node-local counters are not.
+#: Only these mean "this process is a rank of an MPI job" -- a Slurm task is not.
+MPI_RANK_VARS = (
     "OMPI_COMM_WORLD_RANK",  # Open MPI and the vendor MPIs built on it
     "MV2_COMM_WORLD_RANK",  # MVAPICH2
     "PMIX_RANK",  # Open MPI 4+, Slurm pmix
@@ -62,8 +101,11 @@ LAUNCHER_RANK_VARS = (
     "FLUX_TASK_RANK",  # Flux
     "PALS_RANKID",  # HPE/Cray PALS
     "ALPS_APP_PE",  # Cray ALPS
-    "SLURM_PROCID",  # srun with no MPI
 )
+
+#: How any launcher tells a task its rank. Adds the Slurm task id, which srun sets whether or not
+#: the step runs MPI at all -- enough to name a build folder, not enough to call MPI_Init on.
+LAUNCHER_RANK_VARS = MPI_RANK_VARS + ("SLURM_PROCID",)  # srun with no MPI
 
 if TYPE_CHECKING:
     from dace.codegen.compiled_sdfg import CompiledSDFG
@@ -151,18 +193,62 @@ def _nested_arrays_from_json(obj, context=None):
     return NestedDict({k: dace.serialize.from_json(v, context) for k, v in obj.items()})
 
 
-def _replace_dict_keys(d, old, new):
-    # Keys are names, but a replacement may be given as a symbolic expression
-    old = str(old)
-    new = str(new)
-    if old == new:
-        warnings.warn(f"Trying to replace key with the same name {old} ... skipping.")
-        return
-    if old in d:
+def root_sdfg(anchor: Any) -> "SDFG":
+    """The outermost SDFG holding ``anchor``, an SDFG or a block of one."""
+    sdfg = anchor if isinstance(anchor, SDFG) else anchor.sdfg
+    while sdfg.parent_sdfg is not None:
+        sdfg = sdfg.parent_sdfg
+    return sdfg
+
+
+@contextlib.contextmanager
+def memoize_facts(anchor: Any, active: bool = True) -> Iterator[None]:
+    """Compute ``SDFG.facts()`` once per SDFG of ``anchor``'s SDFG tree inside the block, or, with ``active=False``,
+    suspend an enclosing memo. The memo lives on the root SDFG.
+
+    ``facts()`` walks every interstate edge and data descriptor of the SDFG, so a span probing one graph many times
+    pays it once per SDFG. The caller owns invalidation: it drops every SDFG it changes with :func:`forget_facts`,
+    and suspends the memo while a change is under way.
+    """
+    root = root_sdfg(anchor)
+    enclosing = root._facts_memo
+    root._facts_memo = {} if active else None
+    try:
+        yield
+    finally:
+        root._facts_memo = enclosing
+
+
+def forget_facts(sdfg: "SDFG") -> None:
+    """Drop the memoized facts of ``sdfg``, after a change to its symbols, data descriptors or interstate edges."""
+    memo = root_sdfg(sdfg)._facts_memo
+    if memo is not None:
+        memo.pop(sdfg, None)
+
+
+def forget_all_facts(anchor: Any) -> None:
+    """Drop every memoized fact of ``anchor``'s SDFG tree, after a change whose reach over the tree the caller does
+    not track."""
+    memo = root_sdfg(anchor)._facts_memo
+    if memo is not None:
+        memo.clear()
+
+
+def _replace_dict_keys(d, renames: Mapping) -> None:
+    """Renames the keys of ``d`` simultaneously. Supports swaps (``a -> b``, ``b -> a``) and symbolic replacements."""
+    renames = {str(old): str(new) for old, new in renames.items() if str(old) != str(new) and str(old) in d}
+    values = {old: d.pop(old) for old in renames}
+    for old, new in renames.items():
         if new in d:
             warnings.warn(f'"{new}" already exists in SDFG')
-        d[new] = d[old]
-        del d[old]
+        d[new] = values[old]
+
+
+def _dimensions_and_strides(desc: dt.Data) -> list[symbolic.SymbolicType]:
+    """The strides and then the dimensions of a data descriptor and of its members."""
+    members = desc.members.values() if isinstance(desc, dt.Structure) else ()
+    inner = [size for member in members if isinstance(member, dt.Data) for size in _dimensions_and_strides(member)]
+    return [*inner, *(desc.strides if isinstance(desc, dt.Array) else ()), *desc.shape]
 
 
 def _remove_dict_keys(d, old):
@@ -170,10 +256,10 @@ def _remove_dict_keys(d, old):
         del d[old]
 
 
-def _replace_dict_values(d, old, new):
+def _replace_dict_values(d, renames: Mapping[str, str]) -> None:
     for k, v in d.items():
-        if v == old:
-            d[k] = new
+        if v in renames:
+            d[k] = renames[v]
 
 
 def _sdfg_build_folder_getter(sdfg: "SDFG") -> str:
@@ -199,9 +285,17 @@ def _sdfg_build_folder_getter(sdfg: "SDFG") -> str:
         # saving space and potentially build time
         return os.path.join(base_folder, "single_cache")
     elif cache_config == "hash":
-        # Any change to the SDFG will result in a new cache folder
-        md5_hash = md5(str(sdfg.to_json()).encode("utf-8")).hexdigest()
-        return os.path.join(base_folder, f"{sdfg.name}_{md5_hash}")
+        # Any change to the SDFG will result in a new cache folder. `hash_sdfg()`, not raw
+        # `to_json()`: every SDFG/state/node/edge gets a fresh `uuid4` `guid` at construction
+        # (`generate_element_id`), so `str(sdfg.to_json())` differs on every build of the SAME
+        # program and the folder name -- thus the cache -- would never hit. `hash_sdfg()` strips
+        # `guid` along with the other derived/non-identity keys (name, transformation history,
+        # instrumentation) before hashing, so it is stable across identical builds while still
+        # covering everything that can change the generated code (dataflow, symbols, constants). The compiler
+        # configuration picks the backend and its dialect, so the same SDFG built under another one is another program.
+        compiler_config = json.dumps(Config.get("compiler"), sort_keys=True, default=str)
+        key = sha256((sdfg.hash_sdfg() + compiler_config).encode("utf-8")).hexdigest()
+        return os.path.join(base_folder, f"{sdfg.name}_{key}")
     elif cache_config == "unique":
         # Base name on location in memory, so no caching is possible between
         # processes or subsequent invocations
@@ -297,6 +391,15 @@ class LogicalGroup:
         return ret
 
 
+def serialized_assignment(rhs: str) -> str:
+    """``rhs`` respelled through SymPy, unless it divides with ``/``: the generated C divides integers by truncation,
+    SymPy by true division, which it distributes (``(n + 255) / 256`` read back as ``int_floor(n, 256) + 0.99609375``).
+    """
+    if any(isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div) for node in ast.walk(ast.parse(rhs))):
+        return rhs
+    return symbolic.symstr(symbolic.pystr_to_symbolic(rhs))
+
+
 @functools.lru_cache(maxsize=16384, typed=True)
 def assignment_rhs_symbol_names(rhs: str) -> frozenset[str]:
     """The names an interstate-edge assignment reads: a function of its text alone, which every symbol walk asks for."""
@@ -319,12 +422,8 @@ class InterstateEdge:
         # NOTE: We serialize assignments as symbolic expressions but store them as strings of CodeBlocks (mostly with
         #       language=Python). In a future version, we will modify the value type to sympy.Basic and store the
         #       assignments as symbolic expressions without specialized to/from_json functions.
-        to_json=lambda d: {k: symbolic.symstr(symbolic.pystr_to_symbolic(v)) for k, v in d.items()},
-        from_json=(
-            lambda d, *args, context=None, **kwargs: {
-                k: symbolic.symstr(symbolic.pystr_to_symbolic(v)) for k, v in d.items()
-            }
-        ),
+        to_json=lambda d: {k: serialized_assignment(v) for k, v in d.items()},
+        from_json=lambda d, *args, context=None, **kwargs: {k: serialized_assignment(v) for k, v in d.items()},
     )
     condition = CodeProperty(category="Semantics", desc="Transition condition", default=CodeBlock("1"))
     guid = Property(dtype=str, allow_none=False, category="(Debug)")
@@ -417,7 +516,11 @@ class InterstateEdge:
         #       excluding keys from being considered "defined" if they have been already read.
 
         # Symbols in conditions are always free, because the condition is executed before the assignments
-        cond_symbols = set(map(str, dace.symbolic.symbols_in_ast(self.condition.code[0])))
+        cond_code = self.condition.code[0]
+        if isinstance(cond_code, ast.Expr) and isinstance(cond_code.value, ast.Constant):
+            cond_symbols = set()  # An unconditional edge carries no names to walk for.
+        else:
+            cond_symbols = set(map(str, dace.symbolic.symbols_in_ast(cond_code)))
         # Symbols in assignment keys are candidate defined symbols
         lhs_symbols = set()
         # Symbols in assignment values are candidate free symbols
@@ -479,11 +582,11 @@ class InterstateEdge:
         if not repl:
             return
 
-        if replace_keys:
-            for name, new_name in repl.items():
-                # As for the SDFG's own keys, an expression replaces uses only and never becomes an assignment target
-                if validate_name(str(new_name)):
-                    _replace_dict_keys(self.assignments, name, new_name)
+        if replace_keys and self.assignments:
+            # As for the SDFG's own keys, an expression replaces uses only and never becomes an assignment target.
+            # Only the assigned names are asked about: ``str(v)`` prints an expression, for every edge of the tree
+            renames = {k: v for k, v in repl.items() if str(k) in self.assignments and validate_name(str(v))}
+            _replace_dict_keys(self.assignments, renames)
 
         # Rewrite only what names a key: re-spelling the rest would drop the parsed condition and its caches.
         for k, v in self.assignments.items():
@@ -508,11 +611,21 @@ class InterstateEdge:
         """
         self.replace_dict({name: new_name}, replace_keys)
 
+    def bound_names(self) -> set[str]:
+        """The names this edge assigns."""
+        return set(self.assignments)
+
     def new_symbols(self, sdfg, symbols) -> dict[str, dtypes.typeclass]:
         """
         Returns a mapping between symbols defined by this edge (i.e.,
-        assignments) to their type.
+        assignments) to their type. A symbol that the SDFG declares keeps its type. A type that cannot be inferred is
+        the default one.
         """
+        inferred = self.inferred_symbols(sdfg, symbols)
+        return {name: dtype or symbolic.DEFAULT_SYMBOL_TYPE for name, dtype in inferred.items()}
+
+    def inferred_symbols(self, sdfg, symbols) -> dict[str, dtypes.typeclass | None]:
+        """:meth:`new_symbols` with None for a type that ``symbols`` do not suffice to infer."""
 
         if not self.assignments:
             return {}
@@ -531,18 +644,29 @@ class InterstateEdge:
             alltypes = symbols
 
         inferred_lhs_symbols = {k: infer_expr_type(v, alltypes) for k, v in self.assignments.items()}
+        if sdfg is not None:
+            # The generated code stores the value in the variable of the declared type
+            declared = sdfg.symbols
+            inferred_lhs_symbols = {k: declared.get(k, v) for k, v in inferred_lhs_symbols.items()}
+        lhs_symbols = self.new_symbol_names()
+        return {k: v for k, v in inferred_lhs_symbols.items() if k in lhs_symbols}
 
+    def new_symbol_names(self) -> dict[str, None]:
+        """
+        The symbols this edge defines -- the keys of :meth:`new_symbols` -- without inferring their types.
+        """
         # Symbols in assignment keys are candidate newly defined symbols
-        lhs_symbols = set()
+        lhs_symbols = {}
         # Symbols already defined
         rhs_symbols = set()
         for lhs, rhs in self.assignments.items():
-            rhs_symbols |= symbolic.free_symbols_and_functions(rhs)
+            # A right-hand side whose text holds no assigned name reads none, which spares its parse
+            if any(name in str(rhs) for name in self.assignments):
+                rhs_symbols |= assignment_rhs_symbol_names(rhs)
             # Only add LHS to the set of candidate newly defined symbols if it has not been defined yet
             if lhs not in rhs_symbols:
-                lhs_symbols.add(lhs)
-
-        return {k: v for k, v in inferred_lhs_symbols.items() if k in lhs_symbols}
+                lhs_symbols[lhs] = None
+        return lhs_symbols
 
     def get_read_memlets(self, arrays: dict[str, dt.Data], include_scalars: bool = False) -> list[mm.Memlet]:
         """
@@ -628,7 +752,6 @@ class SDFG(ControlFlowRegion):
         to_json=_arrays_to_json,
         from_json=_nested_arrays_from_json,
     )
-    symbols = DictProperty(str, dtypes.typeclass, category="General", desc="Global symbols for this SDFG")
 
     instrument = EnumProperty(
         dtype=dtypes.InstrumentationType,
@@ -683,6 +806,14 @@ class SDFG(ControlFlowRegion):
         setter=_sdfg_build_folder_setter,
     )
 
+    @property
+    def build_folder_is_default(self) -> bool:
+        """Whether the build folder follows the ``cache`` policy rather than being assigned.
+
+        An assigned folder belongs to whoever assigned it, so nothing may reclaim it.
+        """
+        return self._build_folder is None
+
     def __init__(
         self, name: str, constants: dict[str, tuple[dt.Data, Any]] = None, propagate: bool = True, parent=None
     ):
@@ -710,7 +841,15 @@ class SDFG(ControlFlowRegion):
 
         self._propagate = propagate
         self._parent = parent
-        self.symbols = {}
+        self._symbol_repo = SymbolRepo()
+        self._premise_repo = PremiseRepo()
+        self._bound_names: tuple[frozenset[str], frozenset[str]] | None = None
+        #: Per-state ``(len(symbols), defined_symbols())`` of one ``expand_library_nodes`` sweep; ``None`` outside it
+        self._expansion_symbols: dict[SDFGState, tuple[int, dict[str, dt.Data]]] | None = None
+        #: The ``CanonStats`` recording a ``canonicalize(stats=...)`` run of this root SDFG; ``None`` otherwise
+        self._canon_stats = None
+        #: SDFG of this tree -> its ``facts()``, while :func:`memoize_facts` is active on this root; ``None`` otherwise
+        self._facts_memo: dict[SDFG, symbolic.Facts] | None = None
         self._parent_sdfg = None
         self._parent_nsdfg_node = None
         self._arrays = NestedDict()  # type: Dict[str, dt.Array]
@@ -742,6 +881,7 @@ class SDFG(ControlFlowRegion):
         for k, v in self.__dict__.items():
             # Skip derivative attributes and GUID
             if k in (
+                "_start_block",
                 "_cached_start_block",
                 "_edges",
                 "_nodes",
@@ -751,19 +891,25 @@ class SDFG(ControlFlowRegion):
                 "_cfg_list",
                 "_transformation_hist",
                 "guid",
+                "_premise_repo",
             ):
                 continue
-            setattr(result, k, copy.deepcopy(v, memo))
+            if k in ("_expansion_symbols", "_canon_stats", "_facts_memo"):
+                setattr(result, k, None)
+                continue
+            setattr(result, k, copy_graph_field(self, k, v, memo))
         # Copy edges and nodes
-        result._edges = copy.deepcopy(self._edges, memo)
-        result._nodes = copy.deepcopy(self._nodes, memo)
+        result._edges = copy_edge_index(self._edges, memo)
+        result._nodes = copy_node_index(self._nodes, memo)
+        # Both name a block, so they are copied with the nodes to land on the copies rather than the originals.
+        result._start_block = copy.deepcopy(self._start_block, memo)
+        # After the graph: its scopes are keyed by the copied regions
+        result._premise_repo = copy.deepcopy(self._premise_repo, memo)
         result._cached_start_block = copy.deepcopy(self._cached_start_block, memo)
         # Copy parent attributes
         result._parent = memo.get(id(self._parent))
         result._parent_sdfg = memo.get(id(self._parent_sdfg))
         result._parent_nsdfg_node = memo.get(id(self._parent_nsdfg_node))
-        # Copy SDFG list and transformation history
-        result._transformation_hist = copy.deepcopy(self._transformation_hist, memo)
         result._cfg_list = []
         if self._parent_sdfg is None:
             # Avoid import loops
@@ -773,6 +919,8 @@ class SDFG(ControlFlowRegion):
             fixed = FixNestedSDFGReferences().apply_pass(result, {})
             if fixed:
                 warnings.warn(f"Fixed {fixed} nested SDFG parent references during deep copy.")
+        # An entry holds no graph object (``append_transformation``), so it needs nothing of what was copied above
+        result._transformation_hist = copy.deepcopy(self._transformation_hist)
 
         return result
 
@@ -850,13 +998,12 @@ class SDFG(ControlFlowRegion):
             self.reset_cfg_list()
             source_files = self.compute_debuginfo_files()
 
-        # Serialize the control-flow graph (states and interstate edges) under this
-        # SDFG's declared symbols, so symbolic expressions outside any dataflow scope
-        # (e.g. interstate-edge conditions/assignments) emit a deterministic dtype.
-        # Each nested SDFG re-pushes its own symbols, and the previous authority is
-        # restored on exit.
-        with symbolic.serialization_symbol_dtypes(self.symbols):
-            tmp = super().to_json()
+        tmp = super().to_json()
+        repo_json = self._symbol_repo.to_json()
+        # Readers of SDFG files, such as the viewer, find the types under ``symbols``
+        tmp["attributes"]["symbols"] = repo_json.pop("types")
+        tmp["attributes"]["symbol_repo"] = repo_json
+        tmp["attributes"]["premise_repo"] = self._premise_repo.to_json(self)
         if is_root:
             tmp["source_files"] = source_files
 
@@ -900,6 +1047,15 @@ class SDFG(ControlFlowRegion):
             raise TypeError("Class type mismatch")
 
         attrs = dict(json_obj["attributes"])
+        has_repository = "symbol_repo" in attrs
+        if "params" in attrs.get("symbol_repo", {}):
+            writer = f"dace-extended {context['version']}" if context["version"] else "dace-extended 1.2.1 or older"
+            raise ValueError(
+                f'SDFG "{attrs["name"]}" was saved by {writer}, and dace-extended {dace.__version__} cannot read it. '
+                f"Create the SDFG again from its program with this version, and save it again."
+            )
+        repo_json = {"types": attrs.pop("symbols", {}), **attrs.pop("symbol_repo", {})}
+        premise_json = attrs.pop("premise_repo", None) or {}
         json_obj = dict(json_obj)
         json_obj["attributes"] = attrs
         nodes = json_obj["nodes"]
@@ -927,21 +1083,35 @@ class SDFG(ControlFlowRegion):
             nci["sdfg"] = ret
 
             block = dace.serialize.from_json(n, context=nci)
-            # Resetting the CFG list walks the whole SDFG, so it is done once below rather than per region
-            ret.add_node(block, reset_cfg_list=False)
+            ret.add_node(block)
             nodelist.append(block)
 
         for e in edges:
             e = dace.serialize.from_json(e, context=context)
             ret.add_edge(nodelist[int(e.src)], nodelist[int(e.dst)], e.data)
 
-        if "start_block" in json_obj:
-            ret._start_block = json_obj["start_block"]
+        if json_obj.get("start_block") is not None:
+            # An INDEX into the node list, which is what ``to_json`` wrote and what the getter
+            # resolves through ``self.node()``. Storing the block here instead makes every read of
+            # a pinned entry raise on a deserialized SDFG.
+            ret._start_block = int(json_obj["start_block"])
 
+        ret._symbol_repo = SymbolRepo.from_json(repo_json, context)
+        if not has_repository:
+            drop_listed_iterators(ret)
+        ret._premise_repo = PremiseRepo.from_json(premise_json, ret)
         ret.reset_cfg_list()
 
         if "source_files" in json_obj:  # This will only happen on the root SDFG, once deserialization is complete
             ret.rematerialize_debuginfo_files(json_obj["source_files"])
+
+        if ret.parent_sdfg is None:
+            # `to_json` rebuilds the CFG list before writing, but it is derived state that the JSON
+            # does not carry: on the way back in it is only whatever the nested `add_node` calls
+            # happened to accumulate. Left stale, `cfg_id` no longer round-trips, so every
+            # `PatternNode` lookup resolves against the wrong region and `can_be_applied` raises
+            # `NodeNotFoundError` -- which the matcher swallows, silently declining every match.
+            ret.reset_cfg_list()
 
         return ret
 
@@ -1053,6 +1223,8 @@ class SDFG(ControlFlowRegion):
         """
 
         repldict = {k: v for k, v in repldict.items() if k != v}
+        # Renames map parameters and interstate assignments in place
+        self.forget_bound_names()
         if symrepl is None:
             symrepl = {
                 symbolic.pystr_to_symbolic(k): symbolic.pystr_to_symbolic(v) if isinstance(k, str) else v
@@ -1061,61 +1233,294 @@ class SDFG(ControlFlowRegion):
         else:
             symrepl = {k: v for k, v in symrepl.items() if str(k) != str(v)}
 
+        symrepl = symrepl or symbolic_replacements(repldict, self.symbols)
+
         # Replace in arrays and symbols (if a variable name)
         if replace_keys:
             # Filter out nested data names, as we cannot and do not want to replace names in nested data descriptors
-            repldict_filtered = {k: v for k, v in repldict.items() if "." not in k}
-            for name, new_name in repldict_filtered.items():
-                if validate_name(new_name):
-                    _replace_dict_keys(self._arrays, name, new_name)
-                    _replace_dict_keys(self.symbols, name, new_name)
-                    _replace_dict_keys(self.constants_prop, name, new_name)
-                    _replace_dict_keys(self.callback_mapping, name, new_name)
-                    _replace_dict_values(self.callback_mapping, name, new_name)
-                else:
-                    _remove_dict_keys(self._arrays, name)
-                    if name in self.symbols:
-                        old_sym = self.symbols[name]
-                        del self.symbols[name]
-                        new_syms = symrepl[symbolic.pystr_to_symbolic(name)].free_symbols
-                        self.symbols.update({str(s): old_sym for s in new_syms})
+            repldict_filtered = {k: str(v) for k, v in repldict.items() if "." not in k}
+            renames = {name: value for name, value in repldict_filtered.items() if validate_name(value)}
+            self._symbol_repo.replace(
+                repldict_filtered,
+                {name: sympy.sympify(symrepl[symbolic.pystr_to_symbolic(name)]) for name in repldict_filtered},
+                check=True,
+            )
+            self._premise_repo.replace(
+                {name: symrepl[symbolic.pystr_to_symbolic(name)] for name in repldict_filtered},
+                renames,
+                in_scopes=not replace_in_graph,
+            )
+            for entries in (self._arrays, self.constants_prop, self.callback_mapping):
+                _replace_dict_keys(entries, renames)
+                for name in repldict_filtered.keys() - renames.keys():
+                    _remove_dict_keys(entries, name)
+            _replace_dict_values(self.callback_mapping, renames)
 
-                    _remove_dict_keys(self.constants_prop, name)
-                    _remove_dict_keys(self.callback_mapping, name)
+        token = symbolic.substituted_integers.set(integer_names(self.symbols))
+        try:
+            # Replace inside data descriptors
+            for array in self.arrays.values():
+                replace_properties_dict(array, repldict, symrepl)
 
-        # Replace inside data descriptors
-        for array in self.arrays.values():
-            replace_properties_dict(array, repldict, symrepl)
+            super().replace_dict(repldict, symrepl, replace_in_graph, replace_keys)
+        finally:
+            symbolic.substituted_integers.reset(token)
 
-        super().replace_dict(repldict, symrepl, replace_in_graph, replace_keys)
+    def add_symbol(
+        self,
+        name,
+        stype=None,
+        find_new_name: bool = False,
+        predicates: frozenset[symbolic.Predicate] = frozenset(),
+    ):
+        """Adds a symbol to the SDFG. Adding a symbol again with the same type and predicates does nothing.
 
-    def add_symbol(self, name, stype, find_new_name: bool = False):
-        """Adds a symbol to the SDFG.
-
-        :param name: Symbol name.
-        :param stype: Symbol type.
+        :param name: Symbol name, or a symbol object whose declaration is used.
+        :param stype: Symbol type. With a symbol object, it must be None or the object's declared type.
         :param find_new_name: Find a new name.
+        :param predicates: Sign predicates declared for the symbol. With a symbol object, they must be empty or the
+                           object's declared predicates.
+        :return: The declared symbol name.
+        :raise FileExistsError: If the name is used by a data descriptor.
+        :raise ValueError: If ``stype`` or ``predicates`` disagree with the declaration of a symbol object.
+        :raise InconsistentPremisesError: If the symbol exists with another type or other predicates, or the
+                                          predicates contradict the SDFG's facts.
         """
+        dtype = stype if stype is None or isinstance(stype, dtypes.typeclass) else dtypes.dtype_to_typeclass(stype)
+        if isinstance(name, symbolic.symbol):
+            declared = name.declaration
+            if dtype is not None and dtype != declared.dtype:
+                raise ValueError(f'Symbol "{name}" is declared {declared.dtype}, not {dtype}')
+            if predicates and predicates != declared.predicates:
+                raise ValueError(f'Symbol "{name}" is declared with {set(declared.predicates)}, not {set(predicates)}')
+            name, dtype, predicates = name.name, name.declared_type, declared.predicates
+        if not isinstance(dtype, dtypes.typeclass):
+            raise TypeError(f'Invalid type {stype} for symbol "{name}"')
         if find_new_name:
             name = self._find_new_name(name)
-        else:
-            # We do not check for data constant, because there is a link between the constants and
-            #  the data descriptors.
-            if name in self.symbols:
-                raise FileExistsError(f'Symbol "{name}" already exists in SDFG')
-            if name in self.arrays:
-                raise FileExistsError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
-        if not isinstance(stype, dtypes.typeclass):
-            stype = dtypes.dtype_to_typeclass(stype)
-        self.symbols[name] = stype
+        elif name in self.arrays:
+            # Data constants are not checked, as they are linked to the data descriptors.
+            raise FileExistsError(f'Cannot create symbol "{name}", the name is used by a data descriptor.')
+        self._symbol_repo.add(name, dtype, predicates)
         return name
 
+    def set_symbol_type(self, name: str, dtype: dtypes.typeclass) -> None:
+        """Changes the type of a declared symbol and keeps its predicates.
+
+        :raise KeyError: If the symbol is not declared.
+        """
+        self._symbol_repo.set_type(name, dtype)
+
+    def set_symbol_predicates(self, name: str, predicates: frozenset[symbolic.Predicate]) -> None:
+        """Replaces the sign predicates assumed for a declared symbol.
+
+        :raise KeyError: If the symbol is not declared.
+        :raise InconsistentPremisesError: If the predicates contradict the SDFG's facts.
+        """
+        self._symbol_repo.set_predicates(name, predicates)
+
+    def add_symbol_relation(self, relation: symbolic.Relation | sympy.Basic | str) -> None:
+        """Assumes a relation between declared symbols. Adding a known relation again does nothing.
+
+        For example, ``sdfg.add_symbol_relation(A > B)``, ``sdfg.add_symbol_relation(A > 2)`` or
+        ``sdfg.add_symbol_relation("A == B")``. Python checks it on every call. The generated code does not.
+
+        :param relation: A comparison of two symbolic expressions, its text, or a ``Relation``.
+        :raise ValueError: If ``relation`` is not a comparison.
+        :raise KeyError: If the relation names an undeclared symbol.
+        :raise InconsistentPremisesError: If the relation contradicts the SDFG's facts.
+        """
+        relation = symbolic.as_relation(relation)
+        undeclared = sorted(symbolic.relation_names(relation) - self.symbols.keys())
+        if undeclared:
+            raise KeyError(f'Symbol "{undeclared[0]}" is not declared')
+        self._symbol_repo.add_relation(relation)
+
+    def add_premise(self, name: str, premise: PremiseKind | PremiseUse) -> None:
+        """States an input contract of the program. The name decides what it is about: a premise of a symbol is a
+        fact of the symbol repository, checked on every call, and one of a data container is a fact of the premise
+        repository, trusted without a check, so a wrong one gives wrong results. Stating a premise again does nothing.
+
+        :param name: A symbol, or a non-transient data container.
+        :param premise: The kind, called with its arguments if it takes any: ``PremiseKind.BOUNDED(low=0, high='N')``.
+        :raise KeyError: If the SDFG has no such symbol or container.
+        :raise TypeError: If ``premise`` is no premise kind.
+        :raise ValueError: If the kind is not one a symbol, or a container, can have.
+        :raise InconsistentPremisesError: If the premise contradicts what is known of the symbol, or cannot hold
+                                             for the container (see :meth:`check_premise`).
+        """
+        use = as_use(name, premise)
+        if name not in self.symbols:
+            for container, fact in self.container_facts(name, use):
+                self._premise_repo.add(container, fact)
+            return
+        record = use.kind.spec.symbol
+        if record is None:
+            raise ValueError(f'{use.kind} is a premise of a data container, "{name}" is a symbol of "{self.name}"')
+        record(self, name, use.args)
+
+    def set_premises(self, name: str, premises: Iterable[PremiseKind | PremiseUse]) -> None:
+        """Replaces the facts assumed of data container ``name`` when the program is called by those ``premises``
+        state (see :meth:`add_premise`)."""
+        facts = [fact for premise in premises for fact in self.container_facts(name, as_use(name, premise))]
+        self._premise_repo.set(name, [])
+        for container, fact in facts:
+            self._premise_repo.add(container, fact)
+
+    def container_facts(self, name: str, use: PremiseUse) -> list[tuple[str, symbolic.Premise]]:
+        """The checked facts ``use`` states of data container ``name``, with the container each is about."""
+        if name not in self._arrays:
+            raise KeyError(f'Premise {use.kind.name}: "{name}" is no symbol or data container of SDFG "{self.name}"')
+        if use.kind.spec.container is None:
+            raise ValueError(
+                f'{use.kind} is a premise of a symbol, "{name}" is a data container of "{self.name}": declare it as a '
+                "dace.symbol"
+            )
+        facts = use.kind.spec.container(self, name, use.args)
+        if not facts:
+            warnings.warn(f'{use.kind} on "{name}" of SDFG "{self.name}" has no effect: no analysis records it yet')
+        for container, fact in facts:
+            self.check_premise(container, fact)
+        return facts
+
+    def check_premise(self, name: str, fact: symbolic.Premise) -> None:
+        """Raises if ``fact`` cannot hold for container ``name``: a fact not stated for any rank (see
+        :meth:`~dace.symbolic_facts.Premise.any_rank`) on a container that is not one-dimensional
+        (``SYMMETRIC_ADJACENCY``: not at least two-dimensional, or a block table of another shape), a ``COLUMN``
+        ``DISTINCT`` on one that is not two-dimensional, a named container that does not exist, a ``COLOR``
+        ``DISTINCT`` without a color container of the same shape, a ``HERMITIAN`` without partners and grid, a
+        ``SYMMETRIC_LAST_TWO_AXES`` on one whose last two extents are provably unequal, or a sentinel-free ``ALL``
+        ``DISTINCT`` whose value range is provably smaller than the container's extent.
+
+        :raise KeyError: If the container does not exist.
+        :raise InconsistentPremisesError: If the fact cannot hold.
+        """
+        desc = self._arrays.get(name)
+        if desc is None:
+            raise KeyError(f'Container "{name}" does not exist')
+        problems = []
+        if fact.kind is symbolic.FactKind.SYMMETRIC_ADJACENCY:
+            blocks = self._arrays.get(fact.segments) if fact.segments is not None else desc
+            if len(desc.shape) < 2 or (blocks is not None and list(blocks.shape) != list(desc.shape)):
+                problems.append(
+                    f"a neighbour table needs shape (degree, *entities) shared by its blocks, not {desc.shape}"
+                )
+        elif fact.kind is symbolic.FactKind.SYMMETRIC_LAST_TWO_AXES:
+            if len(desc.shape) < 2 or symbolic.holds(
+                symbolic.Relation(symbolic.RelationKind.NE, desc.shape[-2], desc.shape[-1]), self.facts()
+            ):
+                problems.append(f"{fact.kind.name} needs two equal last axes, not shape {desc.shape}")
+        elif not fact.any_rank() and len(desc.shape) != 1:
+            problems.append(f"{fact.kind.name} needs a one-dimensional container, not shape {desc.shape}")
+        distinct = fact.kind is symbolic.FactKind.DISTINCT
+        if distinct and fact.group is symbolic.DistinctGroup.COLUMN and len(desc.shape) != 2:
+            problems.append(f"a COLUMN DISTINCT needs a two-dimensional container, not shape {desc.shape}")
+        problems += [f'"{other}" is not a container' for other in fact.containers() if other not in self._arrays]
+        coloring = self._arrays.get(fact.segments) if distinct and fact.group is symbolic.DistinctGroup.COLOR else desc
+        if coloring is None or (coloring is not desc and list(coloring.shape) != list(desc.shape)):
+            problems.append(f"a coloring needs a color container of shape {desc.shape}")
+        if fact.kind is symbolic.FactKind.HERMITIAN and (fact.partners is None or not fact.grid):
+            problems.append("HERMITIAN needs its partner index arrays and the grid shape")
+        if (
+            distinct
+            and fact.group is symbolic.DistinctGroup.ALL
+            and fact.sentinel is None
+            and fact.lo is not None
+            and len(desc.shape) == 1
+            and symbolic.holds(
+                symbolic.Relation(symbolic.RelationKind.LT, fact.hi - fact.lo + 1, desc.shape[0]), self.facts()
+            )
+        ):
+            problems.append(f"{desc.shape[0]} distinct entries cannot lie in [{fact.lo}, {fact.hi}]")
+        if problems:
+            raise symbolic.InconsistentPremisesError(name, [fact.text(name), *problems])
+
+    def premises(self, name: str) -> tuple[symbolic.Premise, ...]:
+        """The facts assumed of the contents of container ``name`` when the program is called."""
+        return self._premise_repo.get(name)
+
+    def facts(self, assigned: AbstractSet[str] | None = None) -> symbolic.Facts:
+        """The facts assumed about this SDFG's symbols, and that a symbol a data descriptor's dimension is a positive
+        multiple of (``N``, ``2 * N``) is nonnegative, for explicit use in proofs. What is assumed of a symbol holds
+        for its value on entry only, so nothing is assumed of one an interstate edge assigns.
+
+        :param assigned: ``interstate_bound_names(self)``, when the caller keeps it up to date; walked otherwise.
+        """
+        memo = root_sdfg(self)._facts_memo
+        if memo is None:
+            return self.derive_facts(assigned)
+        facts = memo.get(self)
+        if facts is None:
+            facts = memo[self] = self.derive_facts(assigned)
+        return facts
+
+    def derive_facts(self, assigned: AbstractSet[str] | None = None) -> symbolic.Facts:
+        """``facts()``, computed from the graph regardless of an active :func:`memoize_facts`."""
+        own = self._symbol_repo.facts()
+        if assigned is None:
+            assigned = interstate_bound_names(self)
+        extents = sorted(
+            {
+                name
+                for desc in self._arrays.values()
+                if isinstance(desc, dt.Data)
+                for name in desc.scaled_symbols()
+                if name in self.symbols
+            }
+        )
+        nonnegative = [symbolic.predicate_relation(symbolic.Predicate.NONNEGATIVE, symbolic.symbol(n)) for n in extents]
+        lasting = [r for r in (*own.relations, *nonnegative) if not symbolic.relation_names(r) & assigned]
+        bounds = [bound for name, bound in self.small_bounds().items() if name not in assigned]
+        return symbolic.Facts((*lasting, *bounds, *self._symbol_repo.unsigned_relations()), own.integers)
+
+    def small_bounds(self) -> dict[str, symbolic.Relation]:
+        """By symbol, a relation that bounds it by a small literal (``small_bounds``). A nested SDFG has the bounds of the
+        symbols it is mapped to."""
+        own = symbolic.small_bounds(self._symbol_repo.relations)
+        node, around = self.parent_nsdfg_node, self.parent_sdfg
+        if node is None or around is None or not (outer := around.small_bounds()):
+            return own
+        # A scope or an interstate edge may give the name another value at the node
+        hidden = interstate_bound_names(around) | scope_bound_names(around)
+        bounds = {name: relation for name, relation in outer.items() if name not in hidden}
+        for name, value in node.symbol_mapping.items():
+            if name not in own and (bound := symbolic.small_bound_of(value, bounds)) is not None:
+                own[name] = symbolic.Relation(symbolic.RelationKind.LE, symbolic.symbol(name), bound)
+        return own
+
+    def graph_bound_names(self) -> tuple[frozenset[str], frozenset[str]]:
+        """The names this SDFG's scopes bind (see ``scope_bound_names``) and those its interstate edges assign, for
+        picking names that clash with neither. Cached: an added scope entry or assigning interstate edge extends the
+        cache, an added region or state holding a scope entry, or any removal, drops it. A name bound by editing an
+        existing map or edge in place is seen after the next drop. Facts and validation walk the graph instead, as a
+        stale name there would be unsound."""
+        if self._bound_names is None:
+            self._bound_names = (frozenset(scope_bound_names(self)), frozenset(interstate_bound_names(self)))
+        return self._bound_names
+
+    @property
+    def symbol_repo(self) -> SymbolRepo:
+        """The types and premises of this SDFG's symbols."""
+        return self._symbol_repo
+
+    @property
+    def premise_repo(self) -> PremiseRepo:
+        """The premises about the contents of this SDFG's containers, on entry and inside region scopes."""
+        return self._premise_repo
+
+    @property
+    def symbols(self) -> Mapping[str, dtypes.typeclass]:
+        """Read-only view of the symbol types. Change symbols with ``add_symbol``, ``remove_symbol``,
+        ``set_symbol_type``, ``set_symbol_predicates`` and ``add_symbol_relation``."""
+        return types.MappingProxyType(self._symbol_repo.types)
+
     def remove_symbol(self, name):
-        """Removes a symbol from the SDFG.
+        """Removes a symbol from the SDFG, together with the relations that use it.
 
         :param name: Symbol name.
         """
-        del self.symbols[name]
+        self._symbol_repo.drop_relations(name)
+        self._symbol_repo.remove(name)
         # Clean up from symbol mapping if this SDFG is nested
         nsdfg = self.parent_nsdfg_node
         if nsdfg is not None and name in nsdfg.symbol_mapping:
@@ -1238,25 +1643,28 @@ class SDFG(ControlFlowRegion):
 
     def append_transformation(self, transformation):
         """
-        Appends a transformation to the transformation history of this SDFG.
+        Appends a record of a transformation to the transformation history of this SDFG.
         If this is the first transformation being applied, it also saves the
         initial state of the SDFG to return to and play back the history.
 
         :param transformation: The transformation to append.
+        :return: The history entry (``TransformationBase.record``), or None if no history is kept.
         """
         if Config.get_bool("store_history") is False:
-            return
+            return None
         # Make sure the transformation is appended to the root SDFG.
         if self.cfg_id != 0:
-            self.cfg_list[0].append_transformation(transformation)
-            return
+            return self.cfg_list[0].append_transformation(transformation)
 
         if not self.orig_sdfg:
             clone = copy.deepcopy(self)
             clone.transformation_hist = []
             clone.orig_sdfg = None
             self.orig_sdfg = clone
-        self.transformation_hist.append(transformation)
+        entry = type(transformation).__new__(type(transformation))
+        entry.record(transformation)
+        self.transformation_hist.append(entry)
+        return entry
 
     ##########################################
     # Instrumentation-related methods
@@ -1460,6 +1868,7 @@ class SDFG(ControlFlowRegion):
                         )
 
         del self._arrays[name]
+        self._premise_repo.remove(name)
 
     def reset_sdfg_list(self):
         """
@@ -1571,11 +1980,6 @@ class SDFG(ControlFlowRegion):
     def parent_nsdfg_node(self, value):
         self._parent_nsdfg_node = value
 
-    def remove_node(self, node: SDFGState):
-        if node is self._cached_start_block:
-            self._cached_start_block = None
-        return super().remove_node(node)
-
     def arrays_recursive(self, include_nested_data: bool = False):
         """Iterate over all arrays in this SDFG, including arrays within
         nested SDFGs. Yields 3-tuples of (sdfg, array name, array).
@@ -1619,6 +2023,10 @@ class SDFG(ControlFlowRegion):
 
         defined_syms |= set(self.constants_prop.keys())
 
+        # Every call checks the orders the program was optimized under, so the program takes their symbols
+        for relation in self._symbol_repo.runtime_premises:
+            free_syms |= symbolic.relation_names(relation)
+
         # Add used symbols from init and exit code
         for code in self.init_code.values():
             free_syms |= symbolic.symbols_in_code(code.as_string, self.symbols.keys())
@@ -1641,10 +2049,39 @@ class SDFG(ControlFlowRegion):
         # counts an array referenced only by a code-block guard as used.
         res_free, res_defined, res_before = result
         if with_contents:
-            read_set, write_set = self.read_and_write_sets()
-            for name in (read_set | write_set) & self.arrays.keys():
-                res_free |= {str(s) for s in self.arrays[name].used_symbols(all_symbols)}
-            res_free -= res_defined  # drop symbols defined inside (e.g. loop vars)
+            # Gate: the used arrays' extents are a subset of every array's, so when none of the
+            # latter is missing from ``res_free`` the read/write walk cannot add anything.
+            # ``symbol.name`` is what ``str`` prints, without the sympy printer.
+            array_names = self.arrays.keys()  # Hoisted: NestedDict.keys() rescans every entry.
+            per_array_extents = {}
+            all_extents = set()
+            for name in array_names:
+                desc = self.arrays[name]
+                # A Structure / Tensor member can be a SYMBOL rather than a descriptor -- a Tensor
+                # carries its ``value_count`` that way -- and a symbol has no extents of its own.
+                if not isinstance(desc, dt.Data):
+                    continue
+                syms = {s.name if isinstance(s, sympy.Symbol) else str(s) for s in desc.used_symbols(all_symbols)}
+                per_array_extents[name] = syms
+                all_extents |= syms
+            extents = set()
+            if all_extents - res_free:
+                read_set, write_set = self.read_and_write_sets()
+                for name in (read_set | write_set) & array_names:
+                    extents |= per_array_extents.get(name, set())
+                extents -= res_free
+            if extents:
+                # A transient sized by its enclosing map parameter (``t[_loop_it_0]`` under ``map
+                # _loop_it_0``) is allocated where that parameter is defined, so its extent is no
+                # argument; the block analysis already dropped it and this must not put it back.
+                scope_syms = set()
+                for state in self.states():
+                    for node in state.nodes():
+                        if isinstance(node, nd.EntryNode):
+                            scope_syms |= node.new_symbol_names(self, state)
+                res_free |= extents - scope_syms
+            # Drop symbols defined inside (e.g. loop variables) and those a scope binds (e.g. map parameters)
+            res_free -= res_defined | scope_bound_names(self)
         return res_free, res_defined, res_before
 
     def get_all_toplevel_symbols(self) -> set[str]:
@@ -1683,11 +2120,10 @@ class SDFG(ControlFlowRegion):
         read_set = set()
         write_set = set()
         for state in self.states():
-            # Get dictionaries of subsets read and written from each state
-            rs, ws = state._read_and_write_subsets()
-            # NOTE: ``set |= dict.keys()`` creates a new set, so the sets are updated in-place instead
-            read_set.update(rs.keys())
-            write_set.update(ws.keys())
+            # Name-level: only the keys were used, and the subset dicts cost a Range per edge.
+            rs, ws = state.read_and_write_sets()
+            read_set |= rs
+            write_set |= ws
 
         array_names = self.arrays.keys()
         for edge in self.all_interstate_edges():
@@ -1699,6 +2135,38 @@ class SDFG(ControlFlowRegion):
             read_set |= cfr.used_symbols(all_symbols=True, with_contents=False) & array_names
 
         return read_set, write_set
+
+    def interface_symbols(self) -> set[str]:
+        """Symbols the SDFG's own signature is described in: those in the shape, strides or offset
+        of a non-transient descriptor, and registered in :attr:`symbols`.
+
+        These belong to the ABI rather than to the body, so they must not come and go as passes
+        rewrite the code that happens to mention them.
+
+        Only a top-level SDFG has an ABI. A nested one is called through its symbol mapping, which
+        the parent resolves from its own defined symbols, so a name that only its shapes mention is
+        nothing a caller could pass. A compile-time constant and the undefined placeholder are no
+        arguments either: the first is baked into the code, the second has no value to pass. Nor is a
+        symbol an interstate edge of this SDFG assigns: the body computes it, and a read of it before
+        that assignment already puts it in :meth:`used_symbols`.
+        """
+        if self.parent_sdfg is not None:
+            return set()
+        found: set[str] = set()
+        for desc in self.arrays.values():
+            if desc.transient:
+                continue
+            found |= {str(s) for s in desc.free_symbols}
+        assigned = {name for edge in self.all_interstate_edges() for name in edge.data.assignments}
+        return {
+            name
+            for name in found
+            if name in self.symbols
+            and name not in assigned
+            and name not in self.constants_prop
+            and name != symbolic.UNDEFINED_NAME
+            and not name.startswith("__dace")
+        }
 
     def arglist(self, scalars_only=False, free_symbols=None) -> dict[str, dt.Data]:
         """
@@ -1730,7 +2198,24 @@ class SDFG(ControlFlowRegion):
 
         # Add global free symbols used in the generated code to scalar arguments
         free_symbols = free_symbols if free_symbols is not None else self.used_symbols(all_symbols=False)
-        scalar_args.update({k: dt.Scalar(self.symbols[k]) for k in free_symbols if not k.startswith("__dace")})
+        # An undefined symbol has no declaration. Code generation rejects it by its name.
+        types = {"?": symbolic.DEFAULT_SYMBOL_TYPE, **self.symbols}
+        scalar_args.update({k: dt.Scalar(types[k]) for k in free_symbols if not k.startswith("__dace")})
+
+        # A symbol in a NON-TRANSIENT descriptor's shape is part of the interface, so it stays in the
+        # signature whether or not the generated code still mentions it. Deriving the signature from
+        # the code alone made it depend on which passes ran: canonicalize removed the last use of an
+        # extent symbol and dropped it, then offloading reintroduced a use (the host-to-device copy
+        # needs the length) and brought it back, so one program had two signatures at two points in
+        # the same pipeline and a caller holding the earlier one could not call the later graph.
+        # An argument the code ignores costs nothing; a signature that moves under optimization does.
+        scalar_args.update(
+            {
+                name: dt.Scalar(self.symbols[name])
+                for name in self.interface_symbols()
+                if name not in scalar_args and name not in data_args
+            }
+        )
 
         # Fill up ordered dictionary
         result = collections.OrderedDict()
@@ -2032,7 +2517,8 @@ class SDFG(ControlFlowRegion):
             return True
         if name in self.constants_prop:
             return True
-        return False
+        # Scopes and interstate edges bind names the symbol table does not declare
+        return any(name in bound for bound in self.graph_bound_names())
 
     def is_name_free(self, name: str) -> bool:
         """Test if `name` is free, i.e. is not used by anything else."""
@@ -2071,39 +2557,39 @@ class SDFG(ControlFlowRegion):
         find_new_name=False,
         alignment=0,
         may_alias=False,
+        premises: Iterable[PremiseKind | PremiseUse] = (),
     ) -> tuple[str, dt.Array]:
-        """Adds an array to the SDFG data descriptor store."""
+        """Adds an array to the SDFG data descriptor store; ``premises`` are stated of its contents (:meth:`add_premise`)."""
 
-        # convert strings to int if possible
-        newshape = []
-        for s in shape:
-            try:
-                newshape.append(int(s))
-            except:
-                newshape.append(dace.symbolic.pystr_to_symbolic(s))
-        shape = newshape
+        shape = [normalize_shape_entry(s) for s in shape]
         strides = strides or None
 
         if isinstance(dtype, type) and dtype in dtypes._CONSTANT_TYPES[:-1]:
             dtype = dtypes.typeclass(dtype)
 
-        desc = dt.Array(
-            dtype,
-            shape,
-            storage=storage,
-            location=location,
-            allow_conflicts=allow_conflicts,
-            transient=transient,
-            strides=strides,
-            offset=offset,
-            lifetime=lifetime,
-            alignment=alignment,
-            debuginfo=debuginfo,
-            total_size=total_size,
-            may_alias=may_alias,
-        )
+        # An extent of a declared floating-point symbol is an error
+        declared = self.symbols if any(symbolic.issymbolic(entry) for entry in shape) else {}
+        with symbolic.printing_symbol_types(declared) if declared else contextlib.nullcontext():
+            desc = dt.Array(
+                dtype,
+                shape,
+                storage=storage,
+                location=location,
+                allow_conflicts=allow_conflicts,
+                transient=transient,
+                strides=strides,
+                offset=offset,
+                lifetime=lifetime,
+                alignment=alignment,
+                debuginfo=debuginfo,
+                total_size=total_size,
+                may_alias=may_alias,
+            )
 
-        return self.add_datadesc(name, desc, find_new_name=find_new_name), desc
+        name = self.add_datadesc(name, desc, find_new_name=find_new_name)
+        for premise in premises:
+            self.add_premise(name, premise)
+        return name, desc
 
     def add_view(
         self,
@@ -2122,14 +2608,7 @@ class SDFG(ControlFlowRegion):
     ) -> tuple[str, dt.ArrayView]:
         """Adds a view to the SDFG data descriptor store."""
 
-        # convert strings to int if possible
-        newshape = []
-        for s in shape:
-            try:
-                newshape.append(int(s))
-            except:
-                newshape.append(dace.symbolic.pystr_to_symbolic(s))
-        shape = newshape
+        shape = [normalize_shape_entry(s) for s in shape]
 
         if isinstance(dtype, type) and dtype in dtypes._CONSTANT_TYPES[:-1]:
             dtype = dtypes.typeclass(dtype)
@@ -2168,14 +2647,7 @@ class SDFG(ControlFlowRegion):
     ) -> tuple[str, dt.Reference]:
         """Adds a reference to the SDFG data descriptor store."""
 
-        # convert strings to int if possible
-        newshape = []
-        for s in shape:
-            try:
-                newshape.append(int(s))
-            except:
-                newshape.append(dace.symbolic.pystr_to_symbolic(s))
-        shape = newshape
+        shape = [normalize_shape_entry(s) for s in shape]
 
         if isinstance(dtype, type) and dtype in dtypes._CONSTANT_TYPES[:-1]:
             dtype = dtypes.typeclass(dtype)
@@ -2364,6 +2836,16 @@ class SDFG(ControlFlowRegion):
         descriptor store."""
         debuginfo = debuginfo or desc.debuginfo
         dtype = dtype or desc.dtype
+        if isinstance(desc, dt.ArrayView):
+            # A new container views nothing: it is a contiguous array of the view's shape.
+            return self.add_transient(
+                name or self.temp_data_name(),
+                desc.shape,
+                dtype,
+                storage=desc.storage,
+                debuginfo=debuginfo,
+                find_new_name=True,
+            )
         newdesc = desc.clone()
         newdesc.dtype = dtype
         newdesc.transient = True
@@ -2372,14 +2854,18 @@ class SDFG(ControlFlowRegion):
             return self.add_datadesc(name, newdesc, find_new_name=True), newdesc
         return self.add_datadesc(self.temp_data_name(), newdesc), newdesc
 
-    def add_datadesc(self, name: str, datadesc: dt.Data, find_new_name=False) -> str:
+    def add_datadesc(
+        self, name: str, datadesc: dt.Data, find_new_name=False, bound_names: AbstractSet[str] = frozenset()
+    ) -> str:
         """Adds an existing data descriptor to the SDFG array store.
 
         :param name: Name to use.
         :param datadesc: Data descriptor to add.
         :param find_new_name: If True and data descriptor with this name
                               exists, finds a new name to add.
+        :param bound_names: Names that scopes will bind, so shapes naming them declare no symbol.
         :return: Name of the new data descriptor
+        :raise InconsistentPremisesError: If a symbol object in the shape disagrees with the declaration of its name.
         """
         if not isinstance(name, str):
             raise TypeError(f"Data descriptor name must be a string. Got {type(name).__name__}")
@@ -2406,19 +2892,39 @@ class SDFG(ControlFlowRegion):
             if name in self.symbols:
                 raise FileExistsError(f'Can not create data descriptor "{name}", the name is used by a symbol.')
 
-        def _add_symbols(sdfg: SDFG, desc: dt.Data):
-            if isinstance(desc, dt.Structure):
-                for v in desc.members.values():
-                    if isinstance(v, dt.Data):
-                        _add_symbols(sdfg, v)
-            for sym in desc.free_symbols:
-                if sym.name not in sdfg.symbols and sym.name not in sdfg.arg_names:
-                    sdfg.add_symbol(sym.name, sym.dtype)
+        # Declare the symbols that size the container. Only a dimension or stride that is a symbol, such as ``N``,
+        # declares it. Other expressions, such as ``N + 1``, declare nothing. A declared symbol keeps its type and
+        # gains the predicates of the symbol object.
+        others = self.constants_prop.keys() | bound_names | set(self.arg_names)
+        sizes = [s for s in _dimensions_and_strides(datadesc) if type(s) is symbolic.symbol]
+        # Symbol objects with a given type come first
+        for symbol in sorted(sizes, key=lambda size: not size.declaration.explicit):
+            size, new = symbol.name, symbol.declaration
+            if size in others or (size not in self.symbols and size in scope_bound_names(self)):
+                continue
+            if size in self._arrays:
+                raise FileExistsError(
+                    f'Cannot create symbol "{size}" for shape {tuple(datadesc.shape)} of data descriptor "{name}": '
+                    f'"{size}" is already a data descriptor ({self._arrays[size]}). An extent must be symbolic at '
+                    f'parse time, so declare "{size}" as a dace.symbol instead of passing it as a scalar argument.'
+                )
+            reserved = size == symbolic.NUM_THREADS_SYMBOL
+            dtype = self.symbols.get(size, symbolic.NUM_THREADS_TYPE if reserved else symbol.declared_type)
+            signs = self._symbol_repo.predicates.get(size, frozenset())
+            if new.explicit and dtype != new.dtype:
+                raise symbolic.InconsistentPremisesError(
+                    size,
+                    [f"declared {dtype}", f'the shape of "{name}" uses {new.dtype}. Use one type'],
+                )
+            if size not in self.symbols and not new.explicit and not reserved:
+                warnings.warn(
+                    f'Symbol "{size}" of data descriptor "{name}" is not declared, so it gets the default type '
+                    f"{dtype}; declare it with add_symbol first."
+                )
+            if size not in self.symbols or not new.predicates <= signs:
+                self._symbol_repo.declare(size, dtype, new.predicates | signs)
 
-        # Add the data descriptor to the SDFG and all symbols that are not yet known.
         self._arrays[name] = datadesc
-        _add_symbols(self, datadesc)
-
         return name
 
     def add_datadesc_view(self, name: str, datadesc: dt.Data, find_new_name=False) -> str:
@@ -2742,13 +3248,16 @@ class SDFG(ControlFlowRegion):
             raise TypeError(f"state_id_or_label is not an int nor string: {state_id_or_label}")
 
     def specialize(self, symbols: dict[str, Any]):
-        """Sets symbolic values in this SDFG to constants.
+        """Sets symbolic values in this SDFG to constants. A constant takes the type of the symbol it replaces.
 
         :param symbols: Values to specialize.
+        :raise TypeError: If the type of an integer symbol does not hold its value.
         """
-        # Update constants
-        for k, v in symbols.items():
-            self.add_constant(str(k), v)
+        for name, value in ((str(key), value) for key, value in symbols.items()):
+            dtype = self.symbols.get(name)
+            if is_integer_type(dtype) and isinstance(value, Integral) and not holds_integer(dtype, int(value)):
+                raise TypeError(f'Symbol "{name}" has the type {dtype}, which does not hold {value}')
+            self.add_constant(name, value, None if dtype is None else dt.Scalar(dtype))
 
     def is_loaded(self, folder_mode: str | None = None) -> bool:
         """
@@ -2773,7 +3282,9 @@ class SDFG(ControlFlowRegion):
         dll = cs.ReloadableDLL(binary_filename)
         return dll.is_loaded()
 
-    def compile(self, output_file=None, validate=True, return_program_handle=True) -> "CompiledSDFG":
+    def compile(
+        self, output_file=None, validate=True, return_program_handle=True, stats: dict | None = None
+    ) -> "CompiledSDFG":
         """Compiles a runnable binary from this SDFG.
 
         :param output_file: If not None, copies the output library file to
@@ -2781,14 +3292,33 @@ class SDFG(ControlFlowRegion):
         :param validate: If True, validates the SDFG prior to generating
                          code.
         :param return_program_handle: If False, does not load the generated library.
+        :param stats: If given, filled with the wall-clock seconds of each step: ``codegen_seconds`` (copying the
+                      SDFG, generating and writing the code), ``compile_seconds`` (configuring and building the
+                      library) and ``load_seconds``; ``cached`` is True when a previously built library was loaded
+                      and nothing was generated or built.
         :return: A callable CompiledSDFG object, or None if ``return_program_handle=False``.
         """
+        stats = {} if stats is None else stats
+        stats.update(codegen_seconds=0.0, compile_seconds=0.0, load_seconds=0.0, cached=False)
+
+        plugin = Config.get("compiler", "build_plugin")
+        if plugin:
+            # An installed package builds the program its own way (config ``compiler.build_plugin``)
+            entries = importlib.metadata.entry_points(group="dace.build_plugins", name=plugin)
+            if not entries:
+                raise ValueError(
+                    f"compiler.build_plugin = {plugin!r}: no installed package registers it under "
+                    "the dace.build_plugins entry point group"
+                )
+            build = next(iter(entries)).load()
+            return build(self, output_file=output_file, validate=validate, return_program_handle=return_program_handle)
 
         # Importing these outside creates an import loop
         from dace.codegen import codegen, compiler
 
         # Compute build folder path before running codegen
         build_folder = self.build_folder
+        compiler.register_disposable_folder(self)
 
         # Get the folder mode, but if the folder already exists, then use the `FOLDER_MODE` file.
         folder_mode = compiler.get_folder_mode(build_folder, probe=True)
@@ -2801,6 +3331,7 @@ class SDFG(ControlFlowRegion):
                 object_folder=build_folder, sdfg_name=self.name, folder_mode=folder_mode
             )
             if lib_path.is_file():
+                stats["cached"] = True
                 if return_program_handle:
                     # NOTE: We should not pass `self` as `sdfg` argument, but instead deepcopy it.
                     #   The reason is that if code is generated the `CompiledSDFG.sdfg` attribute
@@ -2812,6 +3343,7 @@ class SDFG(ControlFlowRegion):
         ############################
         # DaCe Compilation Process #
 
+        start = time.perf_counter()
         if self.regenerate_code or not os.path.isdir(build_folder):
             # Clone SDFG as the other modules may modify its contents
             sdfg = copy.deepcopy(self)
@@ -2842,7 +3374,7 @@ class SDFG(ControlFlowRegion):
                 #  It is not yet written to disc.
                 program_objects = codegen.generate_code(sdfg, validate=validate)
             except Exception:
-                fpath = os.path.join("_dacegraphs", "failing.sdfgz")
+                fpath = debug_graph_path("failing.sdfgz")
                 self.save(fpath, compress=True)
                 print(f"Failing SDFG saved for inspection in {os.path.abspath(fpath)}")
                 raise
@@ -2857,8 +3389,12 @@ class SDFG(ControlFlowRegion):
             # NOTE: See the note above about deepcopying.
             sdfg = self
 
+        stats["codegen_seconds"] = time.perf_counter() - start
+
         # Compile the code and get the shared library path
+        start = time.perf_counter()
         shared_library = compiler.configure_and_compile(program_folder, sdfg.name, folder_mode=folder_mode)
+        stats["compile_seconds"] = time.perf_counter() - start
 
         # If provided, save output to path or filename
         if output_file is not None:
@@ -2868,7 +3404,10 @@ class SDFG(ControlFlowRegion):
 
         # Get the function handle
         if return_program_handle:
-            return compiler.load_precompiled_sdfg(folder=build_folder, sdfg=sdfg)
+            start = time.perf_counter()
+            handle = compiler.load_precompiled_sdfg(folder=build_folder, sdfg=sdfg)
+            stats["load_seconds"] = time.perf_counter() - start
+            return handle
 
     def argument_typecheck(self, args, kwargs, types_only=False):
         """Checks if arguments and keyword arguments match the SDFG
@@ -3056,6 +3595,7 @@ class SDFG(ControlFlowRegion):
         :param xforms: One or more PatternTransformation objects or classes.
         :param options: Zero or more transformation initialization option dictionaries.
         :return: List of PatternTransformation objects inititalized with their properties.
+        :raises ValueError: If an option names no property of its transformation.
         """
         from dace.transformation import PatternTransformation  # Avoid import loops
 
@@ -3083,6 +3623,8 @@ class SDFG(ControlFlowRegion):
                     t = xftype()
                     # Set manually
                     for oname, oval in opts.items():
+                        if oname not in xftype.__properties__:
+                            raise ValueError(f'Property "{oname}" not found in transformation {xftype.__name__}')
                         setattr(t, oname, oval)
                     result.append(t)
 
@@ -3249,63 +3791,82 @@ class SDFG(ControlFlowRegion):
             return 0
         return sum(len(v) for v in results.values())
 
-    def apply_gpu_transformations(
-        self,
-        states=None,
-        validate=True,
-        validate_all=False,
-        permissive=False,
-        sequential_innermaps=True,
-        register_transients=True,
-        simplify=True,
-        host_maps=None,
-        host_data=None,
-    ):
-        """Applies a series of transformations on the SDFG for it to
-        generate GPU code.
+    def apply_gpu_transformations(self, states=None, validate=True, validate_all=False, simplify=True, host_maps=None):
+        """Folds constant tables with ``fold_constant_tables``, then offloads the SDFG to the accelerator with
+        ``OffloadToAccelerator``, inserting the copies that decision implies.
 
-        :param sequential_innermaps: Make all internal maps Sequential.
-        :param register_transients: Make all transients inside GPU maps registers.
-        :note: It is recommended to apply redundant array removal
-               transformation after this transformation. Alternatively,
-               you can ``simplify()`` after this transformation.
+        :param states: unused; kept so a caller passing it keeps working.
+        :param validate: validate the SDFG afterwards.
+        :param validate_all: as ``validate``.
+        :param simplify: simplify afterwards, folding the copy states the offloading inserted.
+        :param host_maps: labels or ``MapEntry`` nodes of maps that keep a host schedule, so the maps under them
+                          become the kernels. ``None`` names none. A map holding a callback stays on the host
+                          whatever this says.
+        :return: the containers the offloading left on the device, or None if it placed none.
         :note: This is an in-place operation on the SDFG.
         """
         # Avoiding import loops
-        from dace.transformation.interstate import GPUTransformSDFG
-
-        self.apply_transformations(
-            GPUTransformSDFG,
-            options=dict(
-                sequential_innermaps=sequential_innermaps,
-                register_trans=register_transients,
-                simplify=simplify,
-                host_maps=host_maps,
-                host_data=host_data,
-            ),
-            validate=validate,
-            validate_all=validate_all,
-            permissive=permissive,
-            states=states,
+        from dace.transformation import pass_pipeline as ppl
+        from dace.transformation.passes.offloading.offload_to_accelerator import (
+            OffloadToAccelerator,
+            fold_constant_tables,
         )
+        from dace.transformation.passes.undefined_stores import DropUndefinedStores
 
-    def expand_library_nodes(self, recursive=True):
+        DropUndefinedStores().apply_pass(self, {})  # it would become a kernel of its own
+        fold_constant_tables(self, host_maps)
+        # The pipeline runs ControlFlowRaising first, which the offloading depends on.
+        results = ppl.Pipeline([OffloadToAccelerator(host_maps=host_maps)]).apply_pass(self, {}) or {}
+        placed = results.get(OffloadToAccelerator.__name__)
+        # ``simplify`` is this method's contract: the offloading leaves the copy states it inserted
+        # unfused, so a caller that asked for a simplified graph has to get one.
+        if simplify:
+            self.simplify()
+        if validate or validate_all:
+            self.validate()
+        return placed
+
+    def expand_library_nodes(self, recursive=True, predicate=None):
         """
         Recursively expand all unexpanded library nodes in the SDFG,
         resulting in a "pure" SDFG that the code generator can handle.
 
         :param recursive: If True, expands all library nodes recursively,
                           including library nodes that expand to library nodes.
+        :param predicate: Optional ``node -> bool``. When given, only library nodes for
+                          which it returns True are expanded; the rest are left in place
+                          (e.g. an opaque node whose expansion is deferred to a later
+                          stage). Nested SDFGs are still descended into either way.
         """
 
+        outermost = self._expansion_symbols is None
+        if outermost:
+            self._expansion_symbols = {}
+        try:
+            self._expand_library_nodes(recursive, predicate)
+        finally:
+            if outermost:
+                self._expansion_symbols = None
+
+    def _expand_library_nodes(self, recursive: bool, predicate: Callable[[nd.LibraryNode], bool] | None) -> None:
         states = list(self.states())
         while len(states) > 0:
             state = states.pop()
             expanded_something = False
-            for node in list(state.nodes()):  # Make sure we have a copy
+            # Expand ``expand_before_peers`` nodes first: their expansion inspects neighbouring
+            # library nodes and must see them un-expanded (``BackwardPass`` differentiates a
+            # ``Reduce`` via its registered backward rule, but only while it is still a library
+            # node -- once expanded it is an opaque C++ tasklet that autodiff cannot reverse).
+            # ``state.nodes()`` is otherwise in arbitrary graph order, so this was a coin flip.
+            for node in sorted(
+                state.nodes(),  # sorted() also gives us the required copy
+                key=lambda n: not (isinstance(n, nd.LibraryNode) and n.expand_before_peers),
+            ):
                 if isinstance(node, nd.NestedSDFG):
-                    node.sdfg.expand_library_nodes(recursive=recursive)  # Call recursively
+                    node.sdfg.expand_library_nodes(recursive=recursive, predicate=predicate)  # Call recursively
                 elif isinstance(node, nd.LibraryNode):
+                    if predicate is not None and not predicate(node):
+                        continue
                     impl_name = node.expand(state)
                     if Config.get_bool("debugprint"):
                         print(f'Automatically expanded library node "{str(node)}" with implementation "{impl_name}".')

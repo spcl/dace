@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """DaCe library environment for the NVIDIA cuTENSOR backend."""
 
+import ctypes.util
+
 import dace.library
 
 
@@ -12,10 +14,11 @@ class cuTensor:
     cmake_packages = ["CUDA"]
     cmake_variables = {}
     cmake_includes = []
-    cmake_libraries = ["cutensor"]
+    # Resolved by cutensor.cmake, which says why
+    cmake_libraries = ["${DACE_CUTENSOR_LIBRARY}"]
     cmake_compile_flags = []
-    cmake_link_flags = ["-L -lcutensor"]
-    cmake_files = []
+    cmake_link_flags = []
+    cmake_files = ["cutensor"]
 
     headers = {"frame": ["dace/dace_cutensor.h"], "cuda": ["dace/dace_cutensor.h"]}
     state_fields = ["dace::linalg::CuTensorHandle cutensor_handle;"]
@@ -37,6 +40,15 @@ class cuTensor:
         dace.complex64: ("CUTENSOR_C_32F", "CUTENSOR_COMPUTE_DESC_32F", "float"),
         dace.complex128: ("CUTENSOR_C_64F", "CUTENSOR_COMPUTE_DESC_64F", "double"),
     }
+
+    #: cuTENSOR contracts every type it permutes, so the contraction map is TYPE_MAP itself. In hipTensor
+    #: the two maps differ; see its environment.
+    CONTRACTION_TYPE_MAP = TYPE_MAP
+
+    @staticmethod
+    def is_installed():
+        """Whether the cuTENSOR library is on this host; without it canonicalize's GPU library list leaves it out."""
+        return ctypes.util.find_library("cutensor") is not None
 
     @staticmethod
     def handle_setup_code(node):

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """OpenAI Responses API provider."""
 
 from dace.config import Config
@@ -11,7 +12,7 @@ class OpenAIProvider:
 
     def __init__(self) -> None:
         try:
-            import openai  # Optional dependency (dace[agent-openai])
+            import openai  # Optional dependency (dace-extended[agent-openai])
         except ImportError as e:
             raise backend.missing_sdk_error("openai", "openai", "agent-openai", e)
 

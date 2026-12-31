@@ -1,9 +1,9 @@
 # Copyright 2019-2024 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """State elimination transformations"""
 
-import networkx as nx
-
 from dace import data as dt
+from dace import graphlib as nx
 from dace import sdfg, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -105,11 +105,13 @@ class StartStateElimination(transformation.MultiStateTransformation):
 
     def apply(self, graph, sdfg):
         state = self.start_state
-        # Move assignments to the nested SDFG node's symbol mappings
+        # Move assignments to the nested SDFG node's symbol mappings, rewritten in outer symbols
         node = sdfg.parent_nsdfg_node
         edge = graph.out_edges(state)[0]
         for k, v in edge.data.assignments.items():
-            node.symbol_mapping[k] = v
+            rhs = symbolic.pystr_to_symbolic(v)
+            subs = {sym: node.symbol_mapping[str(sym)] for sym in rhs.free_symbols if str(sym) in node.symbol_mapping}
+            node.symbol_mapping[k] = rhs.subs(subs, simultaneous=True)
         graph.remove_node(state)
 
 
@@ -221,11 +223,12 @@ class StateAssignElimination(transformation.MultiStateTransformation):
 
 
 def _alias_assignments(sdfg: SDFG, edge: InterstateEdge):
-    return {
+    assignments_to_consider = {
         var: assign
         for var, assign in edge.assignments.items()
         if assign in sdfg.symbols or (assign in sdfg.arrays and isinstance(sdfg.arrays[assign], dt.Scalar))
     }
+    return assignments_to_consider
 
 
 class SymbolAliasPromotion(transformation.MultiStateTransformation):
@@ -439,6 +442,7 @@ class HoistState(transformation.SingleStateTransformation):
         # Get internal state and interstate edge
         source_state: SDFGState = nsdfg.sdfg.start_state
         nisedge = nsdfg.sdfg.out_edges(source_state)[0]
+        assigned_types = {**nisedge.data.new_symbols(nsdfg.sdfg, nsdfg.sdfg.symbols), **nsdfg.sdfg.symbols}
 
         # Add state contents (nodes)
         new_state.add_nodes_from(source_state.nodes())
@@ -474,10 +478,12 @@ class HoistState(transformation.SingleStateTransformation):
             isedge.data.assignments[newname] = aval
 
             # Add symbol to outer SDFG
-            sdfg.add_symbol(newname, nsdfg.sdfg.symbols[akey])
+            sdfg.add_symbol(newname, assigned_types[akey])
 
             # Add symbol mapping to nested SDFG
             nsdfg.symbol_mapping[akey] = newname
+            if akey not in nsdfg.sdfg.symbols:
+                nsdfg.sdfg.add_symbol(akey, assigned_types[akey])
 
         isedge.data.condition = nisedge.data.condition
 

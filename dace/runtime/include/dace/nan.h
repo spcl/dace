@@ -1,4 +1,5 @@
 // Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+// SPDX-License-Identifier: GPL-3.0-or-later
 #ifndef __DACE_NAN_H
 #define __DACE_NAN_H
 
@@ -124,7 +125,7 @@ namespace dace {
 
         DACE_HDFI typeless_nan ipow(const typeless_nan &, const unsigned int &) { return typeless_nan{}; }
 
-        // These functions allows to perfrom operations with `typeless_nan` instances.
+// These functions allows to perfrom operations with `typeless_nan` instances.
 #define FADAPT(F) \
     DACE_CONSTEXPR DACE_HDFI typeless_nan F(const typeless_nan &) noexcept { return typeless_nan{}; }
 #define FADAPT2(F)                                                                                 \

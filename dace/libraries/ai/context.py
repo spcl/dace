@@ -11,12 +11,13 @@ import platform
 from dataclasses import dataclass, field
 from typing import Any
 
-# The next five imports register the environments that DaCe otherwise registers on first use. The
+# The next six imports register the environments that DaCe otherwise registers on first use. The
 # environment listing, and so the answer cache key, must not depend on what the program imported
 # or compiled before.
 import dace.codegen.instrumentation  # noqa: F401
+import dace.codegen.targets.cuda_tile  # noqa: F401
+import dace.libraries.comm  # noqa: F401
 import dace.libraries.fft  # noqa: F401
-import dace.libraries.mpi  # noqa: F401
 import dace.libraries.pblas  # noqa: F401
 import dace.libraries.sparse  # noqa: F401
 import dace.library
@@ -449,7 +450,7 @@ def collect_capabilities(
 
     # A GPU stream is in scope for host code that operates on memory the device can reach
     touches_gpu_memory = any(
-        storage is not dtypes.StorageType.Register and dtypes.can_access(dtypes.ScheduleType.GPU_Device, storage)
+        storage != dtypes.StorageType.Register and dtypes.can_access(dtypes.ScheduleType.GPU_Device, storage)
         for storage in storages.values()
     )
 

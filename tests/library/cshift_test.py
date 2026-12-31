@@ -45,7 +45,7 @@ def test_numpy_direction_is_roll(dim, shift):
 def test_direction_survives_serialization():
     sdfg = cshift_sdfg((5,), 1, 2, ShiftDirection.NUMPY)
     loaded = dace.SDFG.from_json(sdfg.to_json())
-    (node,) = [n for n, _ in loaded.all_nodes_recursive() if isinstance(n, CShift)]
+    (node,) = [n for n, parent in loaded.all_nodes_recursive() if isinstance(n, CShift)]
     assert node.direction is ShiftDirection.NUMPY
     assert node.shift == 2
 
@@ -53,6 +53,19 @@ def test_direction_survives_serialization():
 def test_dim_out_of_range_is_refused():
     with pytest.raises(dace.sdfg.validation.InvalidSDFGNodeError, match="out of range"):
         cshift_sdfg((5,), 2, 1).validate()
+
+
+# Reproducer (never remove): a rotation in place read elements its own map had already overwritten
+# (ExpandCShiftPure, B12 review)
+def test_a_rotation_in_place_is_refused():
+    sdfg = dace.SDFG("cshift_in_place")
+    sdfg.add_array("v", [5], dace.float64)
+    state = sdfg.add_state()
+    node = CShift("cshift", shift=1)
+    state.add_edge(state.add_read("v"), None, node, "_x", dace.Memlet("v[0:5]"))
+    state.add_edge(node, "_out", state.add_write("v"), None, dace.Memlet("v[0:5]"))
+    with pytest.raises(ValueError, match="in place"):
+        sdfg.expand_library_nodes()
 
 
 if __name__ == "__main__":

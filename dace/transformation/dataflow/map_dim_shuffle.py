@@ -1,4 +1,5 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Implements the map-dim shuffle transformation."""
 
 from dace.properties import ListProperty, make_properties
@@ -22,6 +23,11 @@ class MapDimShuffle(transformation.SingleStateTransformation):
     parameters = ListProperty(
         element_type=str, default=None, category="Parameters", desc="Desired order of map parameters"
     )
+
+    @staticmethod
+    def annotates_memlets():
+        # A permutation of the parameters changes no footprint
+        return True
 
     @classmethod
     def expressions(cls):

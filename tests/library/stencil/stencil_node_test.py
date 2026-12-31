@@ -1,5 +1,7 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
+import pytest
 
 import dace
 from dace.libraries.stencil import Stencil
@@ -15,6 +17,7 @@ def make_sdfg_1d(implementation: str, vector_length: int):
     vtype = dace.vector(dace.typeclass(DTYPE), vector_length) if vector_length > 1 else DTYPE
 
     sdfg = dace.SDFG(f"stencil_node_test_1d_w{vector_length}")
+    sdfg.add_symbol("size", dace.int32)
     _, a_desc = sdfg.add_array("a", (SIZE / vector_length,), dtype=vtype)
     _, res_desc = sdfg.add_array("res", (SIZE / vector_length,), dtype=vtype)
 
@@ -45,6 +48,7 @@ def make_sdfg_2d(implementation: str, vector_length: int):
     vtype = dace.vector(dace.typeclass(DTYPE), vector_length) if vector_length > 1 else DTYPE
 
     sdfg = dace.SDFG(f"stencil_node_test_2d_w{vector_length}")
+    sdfg.add_symbol("cols", dace.int32)
     _, a_desc = sdfg.add_array("a", (ROWS, COLS / vector_length), dtype=vtype)
     _, b_desc = sdfg.add_array("b", (ROWS,), dtype=DTYPE)
     sdfg.add_symbol("c", DTYPE)
@@ -107,6 +111,41 @@ def test_stencil_node_2d():
     run_stencil_2d(make_sdfg_2d("pure", 1), 16, 32, False)
 
 
+def copy_boundary_sdfg(code: str) -> dace.SDFG:
+    """``res = code`` over ``a`` with a copy boundary on ``a``."""
+    sdfg = dace.SDFG("stencil_copy_boundary")
+    _, a_desc = sdfg.add_array("a", (SIZE,), dtype=DTYPE)
+    _, res_desc = sdfg.add_array("res", (SIZE,), dtype=DTYPE)
+    state = sdfg.add_state()
+    stencil_node = Stencil(
+        "copy_boundary", code, inputs={"a"}, outputs={"res"}, boundary_conditions={"a": {"btype": "copy"}}
+    )
+    stencil_node.implementation = "pure"
+    state.add_node(stencil_node)
+    state.add_edge(state.add_read("a"), None, stencil_node, "a", dace.Memlet.from_array("a", a_desc))
+    state.add_edge(stencil_node, "res", state.add_write("res"), None, dace.Memlet.from_array("res", res_desc))
+    return sdfg
+
+
+# Reproducer: a copy boundary raised NameError (``center``) instead of reading the center element.
+def test_a_copy_boundary_reads_the_center_element_out_of_range():
+    a = np.arange(1, 9, dtype=DTYPE)
+    res = np.zeros_like(a)
+    sdfg = copy_boundary_sdfg("res[0] = a[-1] + a[0] + a[1]")
+    sdfg.expand_library_nodes()
+    sdfg(a=a, res=res, size=a.size)
+    padded = np.concatenate([a[:1], a, a[-1:]])
+    np.testing.assert_allclose(res, padded[:-2] + padded[1:-1] + padded[2:])
+
+
+def test_a_copy_boundary_without_a_center_read_is_refused():
+    sdfg = copy_boundary_sdfg("res[0] = a[-1] + a[1]")
+    with pytest.raises(ValueError, match="needs the stencil to read its center"):
+        sdfg.expand_library_nodes()
+
+
 if __name__ == "__main__":
     test_stencil_node_1d()
     test_stencil_node_2d()
+    test_a_copy_boundary_reads_the_center_element_out_of_range()
+    test_a_copy_boundary_without_a_center_read_is_refused()

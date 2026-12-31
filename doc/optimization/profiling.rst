@@ -149,7 +149,7 @@ The data will be serialized (keeping each version if the access node is encounte
 
 This feature is crucial for reproducibility and validation purposes, as it allows to run the same program multiple times
 with the same input data, and compare the output data to the original output data. Data instrumentation powers cutout-based
-auto-tuning (:class:`~dace.optimization.cutout_tuner.CutoutTuner`), which looks at subsets of a program at a time.
+workflows, which look at subsets of a program at a time.
 
 The folder structure of a data report is as follows: ``.dacecache/<program name>/data/<array name>/<uuid>_<version>.bin``,
 where ``<array name>`` is the data container name in the SDFG, ``<uuid>`` is a unique identifier to the access node from

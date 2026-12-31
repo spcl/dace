@@ -1,5 +1,8 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 from typing import Any
+
+import pytest
 
 import dace
 from dace import properties as dace_properties
@@ -110,6 +113,15 @@ def test_apply_transformations_once_no_order_by_transformation():
             assert "1.0" not in node.code.as_string
 
 
+def test_an_option_the_transformation_does_not_have_raises():
+    """A removed or misspelled option was ignored, so the transformation ran as if nobody had asked."""
+    sdfg = dace.SDFG("unknown_option")
+    sdfg.add_state().add_tasklet("one", {}, {}, "pass")
+    with pytest.raises(ValueError, match="no_such_option"):
+        sdfg.apply_transformations_repeated(DummyTransformation, options={"no_such_option": True})
+
+
 if __name__ == "__main__":
+    test_an_option_the_transformation_does_not_have_raises()
     test_apply_transformations_once()
     test_apply_transformations_once_no_order_by_transformation()

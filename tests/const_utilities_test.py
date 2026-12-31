@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import copy
 
 import dace
@@ -224,6 +225,8 @@ def _generate_and_transform_sdfg():
     return original_sdfg, transformed_sdfg, original_state, transformed_state
 
 
+# Reproducer: get_constant_symbols without offset symbols reported the GPU map's range symbol N, as
+# used_symbols_within_scope names the map's own ranges (compensation reverted by bfb8f8793e).
 def test_const_utilities_case_non_const_input_not_present_in_output():
     _, transformed_sdfg, original_state, transformed_state = _generate_and_transform_sdfg()
 

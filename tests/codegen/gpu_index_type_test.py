@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """
 Tests the types that GPU map indices are declared with.
 
@@ -35,15 +36,13 @@ def _cuda_code(sdfg: dace.SDFG, backend: str = "cuda", **config) -> str:
         dace.config.Config.set("compiler", "cuda", "default_block_size", value="32,1,1")
         for key, value in config.items():
             dace.config.Config.set("compiler", "cuda", key, value=value)
-        # The backend and chiplet count are cached for the whole process; clear them before and after, so that the
-        # backend set above reaches the code generator and does not leak into other tests
-        common.get_gpu_backend.cache_clear()
+        # The backend is read from the configuration on every call, but the chiplet count is cached for the whole
+        # process; clear it before and after, so that it does not leak into other tests
         common.get_gpu_chiplet_count.cache_clear()
         try:
             # The GPU code object is named the same for every backend, while its language is the file extension
             return next(c for c in sdfg.generate_code() if c.name == f"{sdfg.name}_cuda").clean_code
         finally:
-            common.get_gpu_backend.cache_clear()
             common.get_gpu_chiplet_count.cache_clear()
 
 
@@ -157,8 +156,10 @@ def test_each_dimension_takes_its_own_type():
             A[i, j, k] = 1.0
 
     code = _cuda_code(_gpu(mixed.to_sdfg(simplify=True)))
-    assert _declaration(code, "b_i").startswith("int64_t b_i = static_cast<int64_t>(blockIdx.z)")
-    assert _declaration(code, "b_j") == "int b_j = blockIdx.y;"
+    # The grid's z may exceed 65535 blocks: y takes the place of x (one block wide here), and z spreads over y and z
+    blocks = "static_cast<int64_t>(blockIdx.y) + static_cast<int64_t>(blockIdx.z) * static_cast<int64_t>(gridDim.y)"
+    assert _declaration(code, "b_i") == f"int64_t b_i = ({blocks});"
+    assert _declaration(code, "b_j") == "int b_j = (8 * blockIdx.x);"
     assert _declaration(code, "b_k").startswith("int b_k = ")
 
 
@@ -175,7 +176,7 @@ def test_threadblock_map_keeps_its_own_type():
     assert _declaration(code, "j") == "int j = threadIdx.x;"
 
 
-def test_nested_device_map():
+def nested_device_map_code() -> str:
     sdfg = dace.SDFG("nested_device_index_type")
     sdfg.add_array("A", [N, N], dace.float64, storage=dace.StorageType.GPU_Global)
     state = sdfg.add_state()
@@ -188,9 +189,30 @@ def test_nested_device_map():
         tasklet, inner_exit, outer_exit, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i, j]")
     )
 
-    code = _cuda_code(sdfg)
-    assert _declaration(code, "i") == "int64_t i = (static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x);"
-    assert _declaration(code, "j") == "int64_t j = static_cast<int64_t>(blockIdx.y);"
+    return _cuda_code(sdfg)
+
+
+#: ``i`` spans the grid's second dimension, which ``N`` may push past the 65535 blocks of ``gridDim.y``: the grid
+#: folds its rows into ``gridDim.z``
+FOLDED_B_I = (
+    "int64_t b_i = (static_cast<int64_t>(blockIdx.y) + static_cast<int64_t>(blockIdx.z) * "
+    "static_cast<int64_t>(gridDim.y));"
+)
+
+
+def test_nested_device_map():
+    # The inner map becomes a dimension of the kernel, as wide as it
+    code = nested_device_map_code()
+    assert _declaration(code, "b_i") == FOLDED_B_I
+    assert _declaration(code, "b_j") == "int64_t b_j = (32 * static_cast<int64_t>(blockIdx.x));"
+
+
+@pytest.mark.new_gpu_codegen_only
+def test_nested_device_map_is_lowered_to_one_two_dimensional_kernel_map():
+    code = nested_device_map_code()
+    assert _declaration(code, "b_i") == FOLDED_B_I
+    assert _declaration(code, "i") == "int64_t i = (threadIdx.y + b_i);"
+    assert _declaration(code, "j") == "int64_t j = (threadIdx.x + b_j);"
 
 
 def test_nested_sdfg_receives_wide_index():
@@ -209,19 +231,24 @@ def test_nested_sdfg_receives_wide_index():
     assert _declaration(code, "i") == "int64_t i = (threadIdx.x + b_i);"
 
 
+@pytest.mark.old_gpu_codegen_only
 def test_persistent_map():
-    code = _cuda_code(_persistent(persistent_offset_indices.to_sdfg(simplify=False)))
+    sdfg = persistent_offset_indices.to_sdfg(simplify=False)
+    sdfg.arrays["out"].storage = dace.StorageType.GPU_Global
+    code = _cuda_code(_persistent(sdfg))
+    # A grid-stride loop over the threads of the grid, from the 64-bit offset
     header = _declaration(code, "i")
-    assert header == "for (int64_t i = (O + (static_cast<int64_t>(blockIdx.x) * 32 + threadIdx.x));", header
-    assert "i += static_cast<int64_t>(gridDim.x) * 32" in code
+    assert header == "for (int64_t i = ((O + (__dace_blk * __dace_nthr)) + __dace_tid);", header
+    assert "i += (__dace_nblk * __dace_nthr)" in code
 
 
+@pytest.mark.old_gpu_codegen_only
 @pytest.mark.parametrize("step", [1, 2])
 def test_dynamic_map(step: int):
     code = _cuda_code(_spmv(step, block_size=64))
     # The queue, its shared state (fine-grained: two lists of 32 * 32 indices per warp) and the batches of the
     # dynamic map all take the 64-bit index type
-    assert "__shared__ __align__(16) int64_t __dace_dynmap_state[4096];" in code
+    assert "__shared__ __align__(128) int64_t __dace_dynmap_state[4096];" in code
     assert "dace::DynamicMap<true, 64, 32, int64_t>::block_claim(" in code
     if step == 1:
         assert "for (int64_t j = __dace_dynmap_first_sym;" in code
@@ -229,15 +256,22 @@ def test_dynamic_map(step: int):
         assert re.search(r"for \(int64_t j = \(\(2 \* __dace_dynmap_first_sym\) \+ \w+\);", code)
 
 
+@pytest.mark.old_gpu_codegen_only
 @pytest.mark.parametrize("default_block_size", ["32,1,1", "8,4,1"])
 def test_dynamic_map_default_types(default_block_size: str):
     """Without a block size in the kernel schedule, the configured default applies, as one dimension."""
+    # A name of its own: SymPy's cache shares a symbol with every module that declares ``M`` with another type
+    M32 = dace.symbol("M32", dace.int32)
 
     @dace.program
     def spmv32(
-        A_row: dace.uint32[M + 1], A_col: dace.uint32[M], A_val: dace.float32[M], x: dace.float32[M], b: dace.float32[M]
+        A_row: dace.uint32[M32 + 1],
+        A_col: dace.uint32[M32],
+        A_val: dace.float32[M32],
+        x: dace.float32[M32],
+        b: dace.float32[M32],
     ):
-        for i in dace.map[0:M]:
+        for i in dace.map[0:M32]:
             for j in dace.map[A_row[i] : A_row[i + 1]]:
                 b[i] += A_val[j] * x[A_col[j]]
 
@@ -247,7 +281,7 @@ def test_dynamic_map_default_types(default_block_size: str):
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.Sequential:
             node.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True)
     code = _cuda_code(sdfg, default_block_size=default_block_size)
-    assert "__shared__ __align__(16) int __dace_dynmap_state[2048];" in code
+    assert "__shared__ __align__(128) int __dace_dynmap_state[2048];" in code
     assert "dace::DynamicMap<true, 32, 32, int>::block_claim(" in code
 
 
@@ -295,6 +329,7 @@ def test_block_index_products_beyond_32_bits():
     assert np.array_equal(out, np.arange(size - tail, size, dtype=np.int64))
 
 
+@pytest.mark.old_gpu_codegen_only
 @pytest.mark.gpu
 def test_persistent_indices_beyond_32_bits():
     size, offset = 1000, 2**33 + 5
@@ -306,6 +341,7 @@ def test_persistent_indices_beyond_32_bits():
     assert np.array_equal(out, np.arange(size, dtype=np.int64) + offset)
 
 
+@pytest.mark.old_gpu_codegen_only
 @pytest.mark.gpu
 @pytest.mark.parametrize("fine_grained,block_size", [(True, 64), (True, 128), (False, 128)])
 def test_dynamic_map_with_64bit_row_pointers(fine_grained: bool, block_size: int):
@@ -322,6 +358,8 @@ def test_dynamic_map_with_64bit_row_pointers(fine_grained: bool, block_size: int
     b = np.zeros(height, dtype=np.float32)
 
     sdfg = _spmv(block_size=block_size, fine_grained=fine_grained)
+    # Parametrizations run in parallel and must not share a build folder
+    sdfg.name = f"spmv_{fine_grained}_{block_size}"
     sdfg(A_row=A_row, A_col=A_col, A_val=A_val, x=x, b=b, H=height, W=width, nnz=A_row[-1])
 
     expected = np.array([A_val[A_row[r] : A_row[r + 1]] @ x[A_col[A_row[r] : A_row[r + 1]]] for r in range(height)])
@@ -334,10 +372,11 @@ if __name__ == "__main__":
     test_each_dimension_takes_its_own_type()
     test_threadblock_map_keeps_its_own_type()
     test_nested_device_map()
+    test_nested_device_map_is_lowered_to_one_two_dimensional_kernel_map()
     test_nested_sdfg_receives_wide_index()
     test_persistent_map()
-    test_dynamic_map(1)
-    test_dynamic_map(2)
+    for step in [1, 2]:
+        test_dynamic_map(step)
     test_dynamic_map_default_types("32,1,1")
     test_dynamic_map_default_types("8,4,1")
     test_chiplet_distribution()
@@ -345,6 +384,5 @@ if __name__ == "__main__":
     test_indices_beyond_32_bits()
     test_block_index_products_beyond_32_bits()
     test_persistent_indices_beyond_32_bits()
-    test_dynamic_map_with_64bit_row_pointers(True, 64)
-    test_dynamic_map_with_64bit_row_pointers(True, 128)
-    test_dynamic_map_with_64bit_row_pointers(False, 128)
+    for fine_grained, block_size in [(True, 64), (True, 128), (False, 128)]:
+        test_dynamic_map_with_64bit_row_pointers(fine_grained, block_size)

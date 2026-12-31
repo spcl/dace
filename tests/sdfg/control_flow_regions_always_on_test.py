@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Control flow regions are always used: no SDFG flag or transformation marker decides whether passes may run."""
 
 import json

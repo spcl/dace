@@ -1,5 +1,8 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Tests atomic WCR detection in code generation."""
+
+import numpy as np
 
 import dace
 
@@ -80,9 +83,15 @@ def _nested_wcr_sdfg(through_view: bool) -> dace.SDFG:
     return sdfg
 
 
-def test_wcr_nested_atomic():
-    code: str = _nested_wcr_sdfg(through_view=False).generate_code()[0].code
-    assert code.count("atomic(") == 1
+# Reproducer: ault gate 940285. A map folding into one element through a nested SDFG takes a reduction clause on
+# that element (2007bb83fe) instead of an atomic per write; the run checks the clause reaches the nested write.
+def test_wcr_nested_one_element_takes_the_reduction_clause():
+    sdfg = _nested_wcr_sdfg(through_view=False)
+    code: str = sdfg.generate_code()[0].code
+    assert "reduction(+:A[5:1])" in code and code.count("atomic(") == 0
+    A = np.zeros(1000)
+    sdfg(A=A)
+    assert A[5] == 1000 and np.count_nonzero(A) == 1
 
 
 def test_wcr_through_view_atomic():
@@ -90,10 +99,31 @@ def test_wcr_through_view_atomic():
     assert code.count("atomic(") == 1
 
 
+def test_wcr_through_view_leaving_the_map_exit_atomic():
+    """A WCR write through a view whose ``views`` edge leaves through the parallel map exit is atomic."""
+    size = 1000
+    sdfg = dace.SDFG("wcr_view_through_exit")
+    sdfg.add_array("A", [size], dace.float64)
+    sdfg.add_view("V", [5], dace.float64)
+    state = sdfg.add_state()
+    me, mx = state.add_map("m", dict(i=f"0:{size}"), schedule=dace.ScheduleType.CPU_Multicore)
+    tasklet = state.add_tasklet("t", {}, {"o"}, "o = 1.0")
+    view = state.add_access("V")
+    state.add_nedge(me, tasklet, dace.Memlet())
+    state.add_edge(tasklet, "o", view, None, dace.Memlet("V[0]", wcr="lambda a, b: a + b"))
+    mx.add_in_connector("IN_A")
+    mx.add_out_connector("OUT_A")
+    state.add_edge(view, "views", mx, "IN_A", dace.Memlet("A[5:10]"))
+    state.add_edge(mx, "OUT_A", state.add_write("A"), None, dace.Memlet(f"A[0:{size}]"))
+    sdfg.validate()
+    assert sdfg.generate_code()[0].code.count("atomic(") == 1
+
+
 if __name__ == "__main__":
     test_wcr_overlapping_atomic()
     test_wcr_strided_atomic()
     test_wcr_strided_nonatomic()
     test_wcr_strided_nonatomic_offset()
-    test_wcr_nested_atomic()
+    test_wcr_nested_one_element_takes_the_reduction_clause()
     test_wcr_through_view_atomic()
+    test_wcr_through_view_leaving_the_map_exit_atomic()

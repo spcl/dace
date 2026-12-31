@@ -1,4 +1,9 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+from unittest.mock import patch
+
+import sympy
+
 import dace
 from dace.transformation.dataflow import MapTiling
 
@@ -170,7 +175,33 @@ def test_symbol_rename_reaches_strip_mined_bound():
     assert not stale, f"stale tile iterator left in memlets: {stale}"
 
 
+# Reproducer (never remove): strip mining ran sympy's simplify on every tile memlet's volume, most of
+# AddThreadBlockMaps' time in code generation (resnet18, resnet101).
+def test_tiling_simplifies_no_volume():
+    sdfg = dace.SDFG("tiled_volumes")
+    for name in ("H", "C"):
+        sdfg.add_symbol(name, dace.int64)
+    for name in ("A", "B"):
+        sdfg.add_array(name, ["(H // 4) * (H // 4)", "2 * C"], dace.float64)
+    state = sdfg.add_state()
+    _, entry, _ = state.add_mapped_tasklet(
+        "copy",
+        {"i": "0:(H // 4) * (H // 4)", "j": "0:2 * C"},
+        {"x": dace.Memlet("A[i, j]")},
+        "y = x",
+        {"y": dace.Memlet("B[i, j]")},
+        external_edges=True,
+    )
+    with patch.object(sympy.Basic, "simplify", autospec=True, side_effect=sympy.Basic.simplify) as simplify:
+        MapTiling.apply_to(sdfg, options={"tile_sizes": [32, 1], "tile_trivial": True}, map_entry=entry)
+    assert simplify.call_count == 0
+    sdfg.validate()
+    # The tile's volume is still the number of elements it moves.
+    assert [str(e.data.volume) for e in state.out_edges(state.entry_node(entry))] == ["32"]
+
+
 if __name__ == "__main__":
     test_map_tiling_with_strides()
     test_memlet_tree()
     test_symbol_rename_reaches_strip_mined_bound()
+    test_tiling_simplifies_no_volume()

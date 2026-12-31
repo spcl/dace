@@ -1,4 +1,5 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 import numpy as np
 import pytest
 
@@ -18,6 +19,7 @@ def make_sdfg(dtype):
     state = sdfg.add_state("dataflow")
 
     sdfg.add_array("inA", [n], dtype, transient=False)
+    sdfg.add_symbol(p)
     sdfg.add_array("outA", [n * p], dtype, transient=False)
     inA = state.add_access("inA")
     outA = state.add_access("outA")

@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """The numpy.fft functions the Python frontend lowers, each against numpy itself.
 
 The real-input family (``rfft``, ``irfft``, ``rfftn``, ``irfftn``, ``rfft2``, ``irfft2``) keeps only the
@@ -36,7 +37,7 @@ def run(program, implementation: str, gpu: bool = False, **arguments):
     sdfg.name = f"{sdfg.name}_{implementation}"
     if gpu:
         sdfg.apply_gpu_transformations()
-    for node, _ in sdfg.all_nodes_recursive():
+    for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, (FFT, IFFT)):
             node.implementation = implementation
     with warnings.catch_warnings():
@@ -138,12 +139,20 @@ def test_the_real_input_family_keeps_half_the_spectrum_on_the_gpu(vendor):
 
 def test_a_real_transform_outputs_the_halved_shape_and_real_type():
     sdfg = rfft_of_rows.to_sdfg(simplify=False)
-    node = next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, FFT))
+    node = next(n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, FFT))
     assert node.half_spectrum
     assert node.axes == [1]
     inverse = irfft_to_an_odd_length.to_sdfg(simplify=False)
     returned = inverse.arrays["__return"]
     assert returned.dtype == dace.float64 and returned.shape[1] == 9
+
+
+def test_irfft_of_the_default_length_reads_the_input_extent_unchanged():
+    sdfg = irfft_of_rows.to_sdfg(simplify=False)
+    state, node = next((s, n) for n, s in sdfg.all_nodes_recursive() if isinstance(n, IFFT))
+    source = next(iter(state.in_edges(node))).data.data
+    assert source == "x"
+    assert [str(extent) for extent in sdfg.arrays[source].shape] == ["M", "N"]
 
 
 def test_rfft_refuses_a_complex_input():
@@ -322,7 +331,7 @@ def test_a_typed_extent_is_not_resized_to_itself():
         return np.fft.fft(x)
 
     sdfg = typed_extent.to_sdfg(simplify=True)
-    assert not any(isinstance(node, nodes.MapEntry) for node, _ in sdfg.all_nodes_recursive())
+    assert not any(isinstance(node, nodes.MapEntry) for node, parent in sdfg.all_nodes_recursive())
 
 
 def test_a_one_point_axis_is_a_scaled_copy():
@@ -369,3 +378,4 @@ if __name__ == "__main__":
     test_a_typed_extent_is_not_resized_to_itself()
     test_a_one_point_axis_is_a_scaled_copy()
     test_norm_none_is_backward()
+    test_irfft_of_the_default_length_reads_the_input_extent_unchanged()

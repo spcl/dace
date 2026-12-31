@@ -1,4 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Contains classes that distribute Map computations"""
 
 from copy import deepcopy
@@ -6,6 +7,7 @@ from functools import reduce
 from numbers import Number
 
 import sympy
+from ordered_set import OrderedSet
 
 import dace
 from dace import data, subsets, symbolic
@@ -13,6 +15,14 @@ from dace.sdfg import dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import transformation as pm
 from dace.transformation.subgraph.helpers import subgraph_from_maps
+
+
+def process_count(sdfg: dace.SDFG, name: str) -> symbolic.symbol:
+    """A symbol for a number of processes. Declares it unless the SDFG has it."""
+    count = dace.symbol(name, dtype=dace.int32, positive=True)
+    if name not in sdfg.symbols:
+        sdfg.add_symbol(count)
+    return count
 
 
 class ElementWiseArrayOperation(pm.SingleStateTransformation):
@@ -74,6 +84,8 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
 
         outputs = dict()
         for _, _, _, _, m in graph.in_edges(map_exit):
+            if not m.data:
+                continue
             if m.wcr:
                 return False
             desc = sdfg.arrays[m.data]
@@ -102,7 +114,7 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
         map_entry = self.map_entry
         map_exit = graph.exit_node(map_entry)
 
-        sz = dace.symbol("commsize", dtype=dace.int32)
+        sz = process_count(sdfg, "commsize")
 
         def _prod(sequence):
             return reduce(lambda a, b: a * b, sequence, 1)
@@ -127,18 +139,15 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
 
         from dace.libraries.comm import Bcast, Gather, Scatter
 
-        inputs = set()
+        inputs = OrderedSet()
         for src, _, _, _, m in graph.in_edges(map_entry):
             if not isinstance(src, nodes.AccessNode):
                 raise NotImplementedError
             desc = src.desc(sdfg)
             if not isinstance(desc, (data.Scalar, data.Array)):
                 raise NotImplementedError
-            if list(desc.shape) != m.src_subset.size_exact():
-                # Second attempt
-                # TODO: We need a solution for symbols not matching
-                if str(list(desc.shape)) != str(m.src_subset.size_exact()):
-                    raise NotImplementedError
+            if not symbolic.same_value(list(desc.shape), m.src_subset.size_exact()):
+                raise NotImplementedError
             inputs.add(src)
 
         for inp in inputs:
@@ -156,7 +165,7 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
 
             elif isinstance(desc, data.Array):
                 local_name, local_arr = sdfg.add_temp_transient(
-                    [sympy.floor(desc.total_size / sz)], dtype=desc.dtype, storage=desc.storage
+                    [symbolic.py_floor(desc.total_size, sz)], dtype=desc.dtype, storage=desc.storage
                 )
                 local_access = graph.add_access(local_name)
                 scatter_node = Scatter("_Scatter_")
@@ -177,7 +186,7 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
             else:
                 raise NotImplementedError
 
-        outputs = set()
+        outputs = OrderedSet()
         for _, _, dst, _, m in graph.out_edges(map_exit):
             if not isinstance(dst, nodes.AccessNode):
                 raise NotImplementedError
@@ -185,17 +194,11 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
             if not isinstance(desc, data.Array):
                 raise NotImplementedError
             try:
-                if list(desc.shape) != m.dst_subset.size_exact():
-                    # Second attempt
-                    # TODO: We need a solution for symbols not matching
-                    if str(list(desc.shape)) != str(m.dst_subset.size_exact()):
-                        raise NotImplementedError
+                if not symbolic.same_value(list(desc.shape), m.dst_subset.size_exact()):
+                    raise NotImplementedError
             except AttributeError:
-                if list(desc.shape) != m.subset.size_exact():
-                    # Second attempt
-                    # TODO: We need a solution for symbols not matching
-                    if str(list(desc.shape)) != str(m.subset.size_exact()):
-                        raise NotImplementedError
+                if not symbolic.same_value(list(desc.shape), m.subset.size_exact()):
+                    raise NotImplementedError
             outputs.add(dst)
 
         for out in outputs:
@@ -204,7 +207,7 @@ class ElementWiseArrayOperation(pm.SingleStateTransformation):
                 raise NotImplementedError
             elif isinstance(desc, data.Array):
                 local_name, local_arr = sdfg.add_temp_transient(
-                    [sympy.floor(desc.total_size / sz)], dtype=desc.dtype, storage=desc.storage
+                    [symbolic.py_floor(desc.total_size, sz)], dtype=desc.dtype, storage=desc.storage
                 )
                 local_access = graph.add_access(local_name)
                 scatter_node = Gather("_Gather_")
@@ -282,6 +285,8 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
 
         outputs = dict()
         for _, _, _, _, m in graph.in_edges(map_exit):
+            if not m.data:
+                continue
             if m.wcr:
                 return False
             desc = sdfg.arrays[m.data]
@@ -312,9 +317,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
         map_entry = self.map_entry
         map_exit = graph.exit_node(map_entry)
 
-        sz = dace.symbol("commsize", dtype=dace.int32, integer=True, positive=True)
-        Px = dace.symbol("Px", dtype=dace.int32, integer=True, positive=True)
-        Py = dace.symbol("Py", dtype=dace.int32, integer=True, positive=True)
+        Px, Py = process_count(sdfg, "Px"), process_count(sdfg, "Py")
 
         from dace.utils import prod as _prod
 
@@ -331,7 +334,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
             params = ["__iflat"]
             sizes = map_entry.map.range.size_exact()
             total_size = _prod(sizes)
-            ranges = [(0, (total_size) / sz - 1, 1)]
+            ranges = [(0, (total_size) / process_count(sdfg, "commsize") - 1, 1)]
             strides = [_prod(sizes[i + 1 :]) for i in range(len(sizes))]
 
         root_name = sdfg.temp_data_name()
@@ -343,18 +346,15 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
         from dace.libraries.comm import Bcast
         from dace.libraries.pblas import BlockCyclicGather, BlockCyclicScatter
 
-        inputs = set()
+        inputs = OrderedSet()
         for src, _, _, _, m in graph.in_edges(map_entry):
             if not isinstance(src, nodes.AccessNode):
                 raise NotImplementedError
             desc = src.desc(sdfg)
             if not isinstance(desc, (data.Scalar, data.Array)):
                 raise NotImplementedError
-            if list(desc.shape) != m.src_subset.size_exact():
-                # Second attempt
-                # TODO: We need a solution for symbols not matching
-                if str(list(desc.shape)) != str(m.src_subset.size_exact()):
-                    raise NotImplementedError
+            if not symbolic.same_value(list(desc.shape), m.src_subset.size_exact()):
+                raise NotImplementedError
             inputs.add(src)
 
         for inp in inputs:
@@ -372,7 +372,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
 
             elif isinstance(desc, data.Array):
                 local_name, local_arr = sdfg.add_temp_transient(
-                    [symbolic.int_floor(desc.shape[0], Px), symbolic.int_floor(desc.shape[1], Py)],
+                    [symbolic.py_floor(desc.shape[0], Px), symbolic.py_floor(desc.shape[1], Py)],
                     dtype=desc.dtype,
                     storage=desc.storage,
                 )
@@ -383,7 +383,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
                     "_set_bsizes_",
                     {},
                     {"__out"},
-                    f"__out[0] = {(desc.shape[0]) // Px}; __out[1] = {(desc.shape[1]) // Py}",
+                    f"__out[0] = {symbolic.py_floor(desc.shape[0], Px)}; __out[1] = {symbolic.py_floor(desc.shape[1], Py)}",
                 )
                 graph.add_edge(
                     bsizes_tasklet, "__out", bsizes_access, None, dace.Memlet.from_array(bsizes_name, bsizes_arr)
@@ -420,7 +420,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
             else:
                 raise NotImplementedError
 
-        outputs = set()
+        outputs = OrderedSet()
         for _, _, dst, _, m in graph.out_edges(map_exit):
             if not isinstance(dst, nodes.AccessNode):
                 raise NotImplementedError
@@ -428,17 +428,11 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
             if not isinstance(desc, data.Array):
                 raise NotImplementedError
             try:
-                if list(desc.shape) != m.dst_subset.size_exact():
-                    # Second attempt
-                    # TODO: We need a solution for symbols not matching
-                    if str(list(desc.shape)) != str(m.dst_subset.size_exact()):
-                        raise NotImplementedError
+                if not symbolic.same_value(list(desc.shape), m.dst_subset.size_exact()):
+                    raise NotImplementedError
             except AttributeError:
-                if list(desc.shape) != m.subset.size_exact():
-                    # Second attempt
-                    # TODO: We need a solution for symbols not matching
-                    if str(list(desc.shape)) != str(m.subset.size_exact()):
-                        raise NotImplementedError
+                if not symbolic.same_value(list(desc.shape), m.subset.size_exact()):
+                    raise NotImplementedError
             outputs.add(dst)
 
         for out in outputs:
@@ -447,7 +441,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
                 raise NotImplementedError
             elif isinstance(desc, data.Array):
                 local_name, local_arr = sdfg.add_temp_transient(
-                    [symbolic.int_floor(desc.shape[0], Px), symbolic.int_floor(desc.shape[1], Py)],
+                    [symbolic.py_floor(desc.shape[0], Px), symbolic.py_floor(desc.shape[1], Py)],
                     dtype=desc.dtype,
                     storage=desc.storage,
                 )
@@ -458,7 +452,7 @@ class ElementWiseArrayOperation2D(pm.SingleStateTransformation):
                     "_set_bsizes_",
                     {},
                     {"__out"},
-                    f"__out[0] = {(desc.shape[0]) // Px}; __out[1] = {(desc.shape[1]) // Py}",
+                    f"__out[0] = {symbolic.py_floor(desc.shape[0], Px)}; __out[1] = {symbolic.py_floor(desc.shape[1], Py)}",
                 )
                 graph.add_edge(
                     bsizes_tasklet, "__out", bsizes_access, None, dace.Memlet.from_array(bsizes_name, bsizes_arr)
@@ -620,6 +614,8 @@ class StencilOperation(pm.SingleStateTransformation):
 
         outputs = dict()
         for _, _, _, _, m in graph.in_edges(map_exit):
+            if not m.data:
+                continue
             if m.wcr:
                 return False
             desc = sdfg.arrays[m.data]
@@ -702,6 +698,8 @@ class OuterProductOperation(pm.SingleStateTransformation):
 
         outputs = dict()
         for _, _, _, _, m in graph.in_edges(map_exit):
+            if not m.data:
+                continue
             if m.wcr:
                 return False
             desc = sdfg.arrays[m.data]
