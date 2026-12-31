@@ -34,6 +34,7 @@ from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes import ArrayFission, PrivatizeScalarsAndArrays, ScalarFission
 from dace.transformation.passes.analysis import ArrayWriteShadowScopes, fully_overwritten_arrays
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
+from dace.transformation.passes.scalar_fission import AccessIndex, DefiniteWrites, MustDefinition
 
 N = 16
 M = 8
@@ -876,6 +877,46 @@ def test_a_store_that_leaves_old_values_starts_no_version(store: str, whole_pipe
     assert np.allclose(got, reference(A, idx), rtol=1e-14, atol=0), got
 
 
+# Reproducer (never remove): the memlet of a copy may name its target alone. Such a read of the source counted as no read,
+# so an array filled part by part looked unread, and its first parts were dropped (raman_fitting's start values)
+def test_a_copy_that_names_only_its_target_reads_the_source():
+    sdfg = dace.SDFG("copy_names_its_target")
+    sdfg.add_transient("start", [4], dace.float64)
+    sdfg.add_array("p", [4], dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    start = state.add_access("start")
+    last = state.add_tasklet("last", {}, {"o"}, "o = 1")
+    state.add_edge(last, "o", start, None, dace.Memlet("start[3]"))
+    state.add_nedge(start, state.add_write("p"), dace.Memlet("p[0:4]"))
+
+    assert MustDefinition(DefiniteWrites("start", sdfg.facts()), AccessIndex(sdfg)).exposed(sdfg)
+
+
+def test_an_array_filled_part_by_part_and_copied_keeps_every_part():
+    N = dace.symbol("N")
+
+    @dace.program
+    def filled_by_parts(y: dace.float64[N], out: dace.float64[3 * N + 1]):
+        guess = np.empty(3 * N + 1, dtype=np.float64)
+        guess[0 : 3 * N : 3] = 5.0
+        guess[1 : 3 * N : 3] = 10.0
+        guess[2 : 3 * N : 3] = np.max(y)
+        guess[3 * N] = np.min(y)
+        p = guess.copy()
+        for _ in range(3):
+            halves = p * 0.5
+            if np.sum(halves) > 1.0:
+                p[:] = halves
+        out[:] = p
+
+    sdfg = filled_by_parts.to_sdfg(simplify=True)
+    canonicalize(sdfg)
+    out = np.zeros(16)
+    sdfg(y=np.arange(1.0, 6.0), out=out, N=5)
+    # The three steps halve the start values each time: their sum stays above one
+    np.testing.assert_allclose(out, np.array([5.0, 10.0, 5.0] * 5 + [1.0]) / 8)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
     for refill in REFILLS:
@@ -883,3 +924,5 @@ if __name__ == "__main__":
     for partial in PARTIAL_STORES:
         for pipeline in (False, True):
             test_a_store_that_leaves_old_values_starts_no_version(partial, pipeline)
+    test_a_copy_that_names_only_its_target_reads_the_source()
+    test_an_array_filled_part_by_part_and_copied_keeps_every_part()
