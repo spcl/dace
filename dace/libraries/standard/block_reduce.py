@@ -404,7 +404,7 @@ def is_lane_map(scope: nodes.Map) -> bool:
     """Whether ``scope`` is a collective's lane map (:func:`add_block_lane_map`): one thread-block dimension of
     :data:`BLOCK_COLLECTIVE_THREADS` lanes from zero."""
     return (
-        scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+        dtypes.is_static_thread_block(scope.schedule)
         and len(scope.range) == 1
         and symbolic.equal_valued(0, scope.range[0][0])
         and symbolic.equal_valued(BLOCK_COLLECTIVE_THREADS, scope.range.num_elements())
@@ -426,7 +426,7 @@ def kernel_lanes(node: nodes.Node, state: SDFGState) -> int:
     widths = {
         int(scope.range.num_elements())
         for _, scope in get_internal_scopes(state, kernel)
-        if scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+        if dtypes.is_static_thread_block(scope.schedule)
     }
     if len(widths) > 1:
         raise ValueError(f"Kernel {kernel.map.label} holds thread-block maps of widths {sorted(widths)}.")
@@ -437,7 +437,6 @@ def holds_thread_block_maps(node: nodes.Node, state: SDFGState, count_lane_maps:
     """Whether the kernel around ``node`` already has thread-block maps of its own, other than collectives' lane
     maps unless ``count_lane_maps``: a lane map beside them would give the kernel a second block shape. Another lane map has the same one (a
     block fill in one branch, a block copy in the other)."""
-    block_schedules = (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
     graph, inner = state, node
     while graph is not None:
         scope = graph.entry_node(inner)
@@ -447,7 +446,8 @@ def holds_thread_block_maps(node: nodes.Node, state: SDFGState, count_lane_maps:
                 internal = get_internal_scopes(graph, scope, recursive_scope_tree=tree)
                 immediate = get_internal_scopes(graph, scope, immediate=True, recursive_scope_tree=tree)
                 return any(
-                    m.schedule in block_schedules and (count_lane_maps or not is_lane_map(m)) for _, m in internal
+                    m.schedule == dtypes.ScheduleType.GPU_ThreadBlock and (count_lane_maps or not is_lane_map(m))
+                    for _, m in internal
                 ) or any(m.schedule == dtypes.ScheduleType.Default for _, m in immediate)
             scope = graph.entry_node(scope)
         inner, graph = graph.sdfg.parent_nsdfg_node, graph.sdfg.parent
@@ -457,7 +457,6 @@ def holds_thread_block_maps(node: nodes.Node, state: SDFGState, count_lane_maps:
 #: Schedules whose code already runs per thread: a collective there would be entered once per lane.
 THREAD_LEVEL_SCHEDULES = (
     dtypes.ScheduleType.GPU_ThreadBlock,
-    dtypes.ScheduleType.GPU_ThreadBlock_Dynamic,
     dtypes.ScheduleType.GPU_Warp,
 )
 
@@ -624,7 +623,7 @@ def release_kernel_block_size(node: nodes.Node, state: SDFGState) -> None:
     """Clear the declared block size of the kernels around ``node``, which a block collective's lane map now sets."""
     for entry in enclosing_maps(node, state):
         if entry.map.schedule == dtypes.ScheduleType.GPU_Device:
-            entry.map.gpu_block_size = None
+            entry.map.schedule = entry.map.schedule.replace(block_size=None)
 
 
 def spread_over_lanes(sdfg: SDFG, label: str) -> SDFG:
@@ -633,7 +632,7 @@ def spread_over_lanes(sdfg: SDFG, label: str) -> SDFG:
     for state in sdfg.states():
         for entry in [n for n in state.scope_children()[None] if isinstance(n, nodes.MapEntry)]:
             lanes, lanes_exit = add_block_lane_map(state, f"{label}_lanes", used=[state.scope_subgraph(entry)])
-            lanes.map.gpu_force_syncthreads = True
+            lanes.map.schedule = lanes.map.schedule.replace(force_syncthreads=True)
             stride_over_lanes(state, entry, lanes.map.params[0])
             entry.map.schedule = dtypes.ScheduleType.Sequential
             reroute_through(state, entry, lanes, inward=True)

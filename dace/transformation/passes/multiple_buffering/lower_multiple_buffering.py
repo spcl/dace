@@ -221,7 +221,6 @@ def _needs_war_barrier(sdfg: SDFG, staged: list[StagedBuffer]) -> bool:
         return False
     sub_block = [
         dtypes.ScheduleType.GPU_ThreadBlock,
-        dtypes.ScheduleType.GPU_ThreadBlock_Dynamic,
         dtypes.ScheduleType.GPU_Warp,
     ]
     return not is_in_scope(sdfg, None, None, sub_block)

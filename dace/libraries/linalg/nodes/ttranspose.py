@@ -156,9 +156,10 @@ class ExpandCUDABlock(ExpandTransformation):
         ranges = {param: (0, extent - 1, 1) for param, extent in zip(params, inp_shape)}
         ranges[params[-1]] = (lane, inp_shape[-1] - 1, BLOCK_COLLECTIVE_THREADS)
         lanes, lanes_exit = state.add_map(
-            f"{node.label}_lanes", {lane: f"0:{BLOCK_COLLECTIVE_THREADS}"}, dtypes.ScheduleType.GPU_ThreadBlock
+            f"{node.label}_lanes",
+            {lane: f"0:{BLOCK_COLLECTIVE_THREADS}"},
+            dtypes.ScheduleType.GPU_ThreadBlock(force_syncthreads=True),
         )
-        lanes.map.gpu_force_syncthreads = True
         entry, leave = state.add_map(f"{node.label}_elements", ranges, dtypes.ScheduleType.Sequential)
         out_subset = ",".join(params[i] for i in node.axes)
         code = "_out = _inp" if node.alpha == 1 else f"_out = decltype(_inp)({node.alpha}) * _inp"

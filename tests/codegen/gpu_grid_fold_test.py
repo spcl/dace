@@ -31,7 +31,7 @@ def tall_sdfg(rows) -> dace.SDFG:
     sdfg = tall.to_sdfg(simplify=True)
     for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-            node.map.gpu_block_size = [4, 1, 1]
+            node.map.schedule = node.map.schedule.replace(block_size=(4, 1, 1))
     return sdfg
 
 

@@ -11,6 +11,7 @@ This module contains the base ``Data`` class and all core descriptor classes:
 import copy as cp
 import ctypes
 import dataclasses
+import warnings
 from collections import OrderedDict
 from collections.abc import Sequence
 from numbers import Integral
@@ -92,11 +93,21 @@ class Data:
                 if isinstance(v, Data):
                     v.transient = value
 
+    def _storage_setter(self, value):
+        # A bare template of the current kind keeps the attributes of the storage (e.g., the memory pool hint)
+        if isinstance(value, dtypes.StorageType):
+            value = value.assigned_over(self.__dict__.get("_storage"))
+        self._storage = value
+
     dtype = TypeClassProperty(default=dtypes.int32, category="General")
     shape = ShapeProperty(default=[], category="General")
     transient = Property(dtype=bool, default=False, setter=_transient_setter, category="Memory")
     storage = EnumProperty(
-        dtype=dtypes.StorageType, category="Memory", desc="Storage location", default=dtypes.StorageType.Default
+        dtype=dtypes.StorageType,
+        category="Memory",
+        desc="Storage location, along with the attributes of how it is allocated",
+        default=dtypes.StorageType.Default,
+        setter=_storage_setter,
     )
     lifetime = EnumProperty(
         dtype=dtypes.AllocationLifetime,
@@ -112,6 +123,33 @@ class Data:
 
     #: ``(shape, names)`` of the last :meth:`scaled_symbols`, so the names are derived once per shape.
     _scaled_symbols: tuple[tuple, frozenset[str]] | None = None
+
+    @property
+    def pool(self) -> bool:
+        """
+        Deprecated: whether the data is allocated from a memory pool. Use the ``pool`` attribute of the storage
+        (``StorageType.GPU_Global(pool=True)``) instead.
+        """
+        warnings.warn(
+            "``pool`` is deprecated; use the storage attribute instead: ``StorageType.GPU_Global(pool=True)``",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return self.storage == dtypes.StorageType.GPU_Global and self.storage.pool
+
+    @pool.setter
+    def pool(self, value: bool) -> None:
+        warnings.warn(
+            "``pool`` is deprecated; use the storage attribute instead: ``StorageType.GPU_Global(pool=True)``",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        if self.storage != dtypes.StorageType.GPU_Global:
+            raise ValueError(
+                f"Cannot set ``pool`` on data with storage {self.storage}, which has no such attribute. Set the storage "
+                "with the attribute instead: ``StorageType.GPU_Global(pool=...)``"
+            )
+        self.storage = self.storage.replace(pool=bool(value))
 
     def __init__(self, dtype, shape, transient, storage, location, lifetime, debuginfo):
         self.dtype = dtype
@@ -430,10 +468,6 @@ class Scalar(Data):
         return False
 
     @property
-    def pool(self) -> bool:
-        return False
-
-    @property
     def may_alias(self) -> bool:
         return False
 
@@ -450,14 +484,14 @@ class Scalar(Data):
         return True
 
     def as_arg(self, with_types=True, for_call=False, name=None):
-        if self.storage is dtypes.StorageType.GPU_Global:
+        if self.storage == dtypes.StorageType.GPU_Global:
             return Array(self.dtype, [1]).as_arg(with_types, for_call, name)
         if not with_types or for_call:
             return name
         return self.dtype.as_arg(name)
 
     def as_python_arg(self, with_types=True, for_call=False, name=None):
-        if self.storage is dtypes.StorageType.GPU_Global:
+        if self.storage == dtypes.StorageType.GPU_Global:
             return Array(self.dtype, [1]).as_python_arg(with_types, for_call, name)
         if not with_types or for_call:
             return name
@@ -753,9 +787,6 @@ class Array(Data):
         "If False, the array must not be None. If option is not set, "
         "it is inferred by other properties and the OptionalArrayInference pass.",
     )
-    pool = Property(
-        dtype=bool, default=False, category="Memory", desc="Hint to the allocator that using a memory pool is preferred"
-    )
     placement = Property(
         dtype=placement.Placement,
         default=None,
@@ -795,7 +826,8 @@ class Array(Data):
         self.optional = optional
         if optional is None and self.transient:
             self.optional = False
-        self.pool = pool
+        if pool:
+            self.pool = pool  # Deprecated, goes through the storage
 
         if strides is not None:
             self.strides = cp.copy(strides)
@@ -839,7 +871,6 @@ class Array(Data):
             self.total_size,
             self.start_offset,
             self.optional,
-            self.pool,
         )
         ret.placement = self.placement
         return ret
@@ -1474,7 +1505,7 @@ class Structure(Data):
         return f"{self.name} ({', '.join([f'{k}: {v}' for k, v in self.members.items()])})"
 
     def as_arg(self, with_types=True, for_call=False, name=None):
-        if self.storage is dtypes.StorageType.GPU_Global:
+        if self.storage == dtypes.StorageType.GPU_Global:
             return Array(self.dtype, [1]).as_arg(with_types, for_call, name)
         if not with_types or for_call:
             return name
@@ -1533,11 +1564,6 @@ class Structure(Data):
         return Structure(
             self.members, self.name, self.transient, self.storage, self.location, self.lifetime, self.debuginfo
         )
-
-    # NOTE: Like scalars?
-    @property
-    def pool(self) -> bool:
-        return False
 
     def make_argument(self, **fields) -> ctypes.Structure:
         """
@@ -1639,7 +1665,6 @@ class View:
                 total_size=viewed_container.total_size,
                 start_offset=viewed_container.start_offset,
                 optional=viewed_container.optional,
-                pool=viewed_container.pool,
             )
         elif isinstance(viewed_container, (Array, Scalar)):
             result = ArrayView(
@@ -1657,7 +1682,6 @@ class View:
                 total_size=viewed_container.total_size,
                 start_offset=viewed_container.start_offset,
                 optional=viewed_container.optional,
-                pool=viewed_container.pool,
             )
         else:
             # In undefined cases, make a container array view of size 1
@@ -1710,7 +1734,6 @@ class Reference:
                 total_size=1,
                 start_offset=0,
                 optional=viewed_container.optional,
-                pool=False,
                 byval=False,
             )
         else:  # In undefined cases, make a container array reference of size 1

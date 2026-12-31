@@ -21,7 +21,7 @@ def kernel_code() -> str:
     # An unset block size warns, and warnings are errors
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-            node.map.gpu_block_size = [128, 1, 1]
+            node.map.schedule = node.map.schedule.replace(block_size=(128, 1, 1))
     return "\n".join(part.clean_code for part in sdfg.generate_code())
 
 

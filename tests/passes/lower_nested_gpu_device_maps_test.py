@@ -485,7 +485,7 @@ def build_inner_kernel_reusing_the_outer_param(name: str) -> dace.SDFG:
 
     state = sdfg.add_state("s")
     outer_me, outer_mx = state.add_map("outer", dict(i="0:1"), schedule=GPU_DEVICE)
-    outer_me.map.gpu_block_size = [32, 1, 1]
+    outer_me.map.schedule = outer_me.map.schedule.replace(block_size=(32, 1, 1))
     inner_me, inner_mx = state.add_map("inner", dict(i="0:3", j="0:4"), schedule=GPU_DEVICE)
 
     seven = state.add_tasklet("seven", {}, {"b": dace.float64}, "b = 7.0")
@@ -798,7 +798,7 @@ def test_the_lowered_persistent_kernel_computes_each_element_once(tiled: bool):
 
 
 # Reproducer (never remove): the kernel index has 64 bits, the thread body declared it as int32 (persistent_map_cudatest)
-@pytest.mark.old_gpu_codegen_only  # GPU_ThreadBlock_Dynamic maps: not supported by the experimental CUDA codegen
+@pytest.mark.old_gpu_codegen_only  # dynamic GPU_ThreadBlock maps: not supported by the experimental CUDA codegen
 def test_a_dynamic_map_in_a_persistent_kernel_generates_code():
     H, W = dace.symbol("H"), dace.symbol("W")
 
@@ -814,7 +814,7 @@ def test_a_dynamic_map_in_a_persistent_kernel_generates_code():
     schedules = {
         "block": dace.ScheduleType.GPU_Persistent,
         "i": dace.ScheduleType.GPU_Device,
-        "j": dace.ScheduleType.GPU_ThreadBlock_Dynamic,
+        "j": dace.ScheduleType.GPU_ThreadBlock(dynamic=True),
     }
     for node, parent in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.params[0] in schedules:

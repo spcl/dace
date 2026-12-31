@@ -214,7 +214,7 @@ def block_fold_note(
     scopes += [
         node
         for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
-        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+        if isinstance(node, nodes.MapEntry) and dtypes.is_static_thread_block(node.map.schedule)
     ]
     folds = [
         f"each block folds its threads' partials of {red['data']} (gpucub::BlockReduce) and adds them with one atomic"
@@ -243,8 +243,7 @@ def kernel_hint(state: SDFGState, entry: nodes.MapEntry, block_dims: list, fold:
         (
             child
             for child in inner
-            if child.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
-            and str(child.map.range[0][0]) == entry.map.params[-1]
+            if dtypes.is_static_thread_block(child.map.schedule) and str(child.map.range[0][0]) == entry.map.params[-1]
         ),
         None,
     )
@@ -637,7 +636,7 @@ class WarpScopeGenerator(ScopeGenerationStrategy):
         warpSize = common.gpu_warp_size()
 
         parent_map, _ = helpers.get_parent_map(state_dfg, node)
-        if parent_map.schedule != dtypes.ScheduleType.GPU_ThreadBlock:
+        if not dtypes.is_static_thread_block(parent_map.schedule):
             raise ValueError("GPU_Warp map must be nested within a GPU_ThreadBlock map.")
 
         if warp_dim > 3:

@@ -668,7 +668,7 @@ class ChunkAntiDependence(ppl.Pass):
         # left Default, ChooseOmpSchedule reads the inner sweep's param-naming bounds as uneven work
         # and picks guided, whose per-trip atomic grabs among a persistent team's threads cost more
         # than the sweep they share out.
-        outer.map.omp_schedule = dtypes.OMPScheduleType.Static
+        outer.map.schedule = outer.map.schedule.replace(schedule=dtypes.OMPScheduleType.Static)
         # Sequential inner, parallel outer. The differing schedules also stop MapCollapse
         # from fusing the two back into one parallel map, which would race the seam.
         me.map.schedule = dtypes.ScheduleType.Sequential

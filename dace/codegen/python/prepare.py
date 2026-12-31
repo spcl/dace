@@ -49,7 +49,7 @@ def on_gpu_from_host(state: SDFGState, node: nodes.LibraryNode) -> bool:
         return False
     edges = [*state.in_edges(node), *state.out_edges(node)]
     return any(
-        not e.data.is_empty() and state.sdfg.arrays[e.data.data].storage is dtypes.StorageType.GPU_Global for e in edges
+        not e.data.is_empty() and state.sdfg.arrays[e.data.data].storage == dtypes.StorageType.GPU_Global for e in edges
     )
 
 
@@ -92,7 +92,7 @@ def demote_kernel_scalars(sdfg: SDFG) -> None:
     }
     for name in kernel_only_containers(sdfg) - accumulated:
         desc = sdfg.arrays[name]
-        if isinstance(desc, data.Scalar) and desc.transient and desc.storage is dtypes.StorageType.GPU_Global:
+        if isinstance(desc, data.Scalar) and desc.transient and desc.storage == dtypes.StorageType.GPU_Global:
             desc.storage = dtypes.StorageType.Register
 
 

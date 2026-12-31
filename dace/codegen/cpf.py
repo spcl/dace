@@ -312,7 +312,6 @@ DEVICE_SCHEDULES = frozenset(
     {
         dtypes.ScheduleType.GPU_Device,
         dtypes.ScheduleType.GPU_ThreadBlock,
-        dtypes.ScheduleType.GPU_ThreadBlock_Dynamic,
         dtypes.ScheduleType.GPU_Persistent,
     }
 )
@@ -1273,7 +1272,7 @@ def add_workspace(sdfg: SDFG, workspace: str, size: str) -> None:
     if taken:
         raise ValueError(f"CPF cannot add the workspace pair to {sdfg.name}: {taken} already name something in it")
     on_device = any(
-        not desc.transient and desc.storage is dtypes.StorageType.GPU_Global for desc in sdfg.arrays.values()
+        not desc.transient and desc.storage == dtypes.StorageType.GPU_Global for desc in sdfg.arrays.values()
     )
     sdfg.add_symbol(size, dtypes.int64)
     sdfg.add_array(
@@ -2212,7 +2211,7 @@ def render_unit(
                 request = None
                 if signature is not None and signature.workspace is not None and signature.workspace_size is not None:
                     request = cpf_lowering.WorkspaceRequest(signature.workspace, signature.workspace_size)
-                    if prepared.arrays[signature.workspace].storage is not dtypes.StorageType.GPU_Global:
+                    if prepared.arrays[signature.workspace].storage != dtypes.StorageType.GPU_Global:
                         carving = CarveTransientsFromWorkspace(signature.workspace, signature.workspace_size)
                         request.layout = carving.apply_pass(prepared, {})
                 # Persistent buffers not placed in the workspace stay allocated across calls.

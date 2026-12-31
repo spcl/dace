@@ -152,7 +152,7 @@ def apply_thread_block_maps(sdfg: SDFG, xform: transformation.SingleStateTransfo
 
 
 #: The thread-level schedules a map below a megakernel cannot keep: its body already runs per thread.
-THREAD_LEVEL_MAP_SCHEDULES = (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
+THREAD_LEVEL_MAP_SCHEDULES = (dtypes.ScheduleType.GPU_ThreadBlock,)
 
 
 def maps_below(kernel: nodes.MapEntry, state: SDFGState) -> list[nodes.MapEntry]:
@@ -194,7 +194,6 @@ class SequentialMegakernelBodies(ppl.Pass):
                 for inner in maps_below(node, state):
                     if inner.map.schedule in THREAD_LEVEL_MAP_SCHEDULES:
                         inner.map.schedule = dtypes.ScheduleType.Sequential
-                        inner.map.gpu_force_syncthreads = False
                         demoted += 1
         return demoted or None
 
@@ -247,7 +246,7 @@ def hoist_block_uniform_reduction_loop(state, block_entry: nodes.MapEntry) -> bo
 
     :return: whether the maps were interchanged.
     """
-    if block_entry.map.schedule != dtypes.ScheduleType.GPU_ThreadBlock:
+    if not dtypes.is_static_thread_block(block_entry.map.schedule):
         return False
     body = state.scope_children()[block_entry]
     inner = next((n for n in body if isinstance(n, nodes.MapEntry)), None)

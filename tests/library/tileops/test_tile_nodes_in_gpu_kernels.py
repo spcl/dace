@@ -88,7 +88,7 @@ def gpu_sdfg(sdfg: dace.SDFG, group: TileGroup, name: str) -> dace.SDFG:
     if group is TileGroup.THREAD:
         for node, state in sdfg.all_nodes_recursive():
             if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-                node.map.gpu_block_size = [32, 1, 1]
+                node.map.schedule = node.map.schedule.replace(block_size=(32, 1, 1))
     for node, state in tile_nodes(sdfg):
         node.group = group
         node.target_isa = ISA.CUDA

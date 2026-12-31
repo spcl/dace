@@ -561,7 +561,7 @@ def _to_gpu_sdfg(program, arrays):
         for node in state.nodes():
             if isinstance(node, dace.nodes.MapEntry):
                 node.schedule = dace.ScheduleType.GPU_Device
-                node.gpu_block_size = (32, 32)
+                node.schedule = node.schedule.replace(block_size=(32, 32))
             elif isinstance(node, dace.nodes.AccessNode) and node.data in arrays:
                 sdfg.arrays[node.data].storage = _GLOBAL
     AddThreadBlockMaps().apply_pass(sdfg, {})

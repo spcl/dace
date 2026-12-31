@@ -288,28 +288,29 @@ def devicelevel_block_size(
     :return: A tuple of sizes or None if the node is not in device-level
              code.
     """
-
+    kernel_schedule = None
     while sdfg is not None:
         scope = state.entry_node(node)
         while scope is not None:
-            if scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            if dtypes.is_static_thread_block(scope.schedule):
                 return tuple(scope.map.range.size())
-            elif scope.schedule == dtypes.ScheduleType.GPU_Device:
-                # No thread-block map, use config default
-                return tuple(int(s) for s in Config.get("compiler", "cuda", "default_block_size").split(","))
-            elif scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic:
-                # Dynamic thread-block map, use configured value
-                from dace.transformation import gpu_helpers  # Avoid import cycle (transformations import the SDFG)
-
-                return gpu_helpers.dynamic_map_block_dims()
+            elif scope.schedule in dtypes.GPU_KERNEL_SCHEDULES:
+                # Kernel maps may be nested (e.g., in a persistent kernel): the outermost one is launched
+                kernel_schedule = scope.schedule
 
             scope = state.entry_node(scope)
         # Traverse up nested SDFGs, through the node that holds this one (wherever its state sits in the region tree)
         if sdfg.parent is None:
-            return None
+            break
         state, node = sdfg.parent, sdfg.parent_nsdfg_node
         sdfg = state.sdfg
-    return None
+
+    if kernel_schedule is None:
+        return None
+    # No static thread-block map, use the size given in the kernel schedule or the config default
+    if kernel_schedule.block_size is not None:
+        return kernel_schedule.block_size + (1,) * (3 - len(kernel_schedule.block_size))
+    return tuple(int(s) for s in Config.get("compiler", "cuda", "default_block_size").split(","))
 
 
 def nesting_level(levels_up: int, num_levels: int) -> int:

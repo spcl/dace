@@ -86,10 +86,10 @@ def registers_loaded_together(state: SDFGState, kernel: nodes.MapEntry) -> int:
 def fills_registers_with_loads(state: SDFGState, kernel: nodes.MapEntry) -> bool:
     """Whether what a thread of ``kernel`` loads together does not fit the registers it has when two of its blocks share a
     processor. A kernel without a block size of its own is not judged."""
-    if not kernel.map.gpu_block_size:
+    if not kernel.map.schedule.block_size:
         return False
     threads = 1
-    for size in kernel.map.gpu_block_size:
+    for size in kernel.map.schedule.block_size:
         threads *= int(size)
     return registers_loaded_together(state, kernel) > REGISTERS_PER_PROCESSOR // (2 * threads)
 
@@ -100,7 +100,7 @@ def folds_across_lanes(state: SDFGState, kernel: nodes.MapEntry) -> bool:
     scope = state.scope_subgraph(kernel, include_entry=False, include_exit=False)
     for node in scope.nodes():
         lanes = state.entry_node(node) if isinstance(node, nodes.MapEntry) else None
-        if lanes is None or lanes.map.schedule != dtypes.ScheduleType.GPU_ThreadBlock:
+        if lanes is None or not dtypes.is_static_thread_block(lanes.map.schedule):
             continue
         lane, width = lanes.map.params[0], lanes.map.range.num_elements()
         if any(
@@ -132,8 +132,8 @@ class DecideLaunchBounds(ppl.Pass):
         for node, state in sdfg.all_nodes_recursive():
             if not isinstance(node, nodes.MapEntry) or node.map.schedule != dtypes.ScheduleType.GPU_Device:
                 continue
-            unset = node.map.gpu_launch_bounds == "0" and not node.map.gpu_min_warps_per_eu and not node.map.gpu_maxnreg
-            if not unset:
+            launch = node.map.schedule
+            if launch.launch_bounds != "0" or launch.min_warps_per_eu or launch.maxnreg:
                 continue
             owner = state.sdfg
             if id(owner) not in names:
@@ -143,6 +143,6 @@ class DecideLaunchBounds(ppl.Pass):
                 or folds_across_lanes(state, node)
                 or fills_registers_with_loads(state, node)
             ):
-                node.map.gpu_min_warps_per_eu = 1
+                node.map.schedule = launch.replace(min_warps_per_eu=1)
                 decided += 1
         return decided or None

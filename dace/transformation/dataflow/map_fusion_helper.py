@@ -1423,7 +1423,7 @@ def can_topologically_be_fused(
     """
 
     # Ensure that both have the same schedule
-    if first_map_entry.map.schedule != second_map_entry.map.schedule:
+    if first_map_entry.map.schedule.name != second_map_entry.map.schedule.name:
         return None
 
     # Node-local refusals first: an incompatible iteration space rejects the overwhelming majority
@@ -1465,8 +1465,7 @@ def can_topologically_be_fused(
 def has_thread_block_maps(state: dace.SDFGState, entry: nodes.MapEntry) -> bool:
     """Whether a thread-block map is nested in the scope of ``entry``, nested SDFGs included."""
     return any(
-        inner.map.schedule
-        in (dace.dtypes.ScheduleType.GPU_ThreadBlock, dace.dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
+        inner.map.schedule == dace.dtypes.ScheduleType.GPU_ThreadBlock
         for scope_state, inner in helpers.get_internal_scopes(state, entry)
         if isinstance(inner, nodes.MapEntry)
     )

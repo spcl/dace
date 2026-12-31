@@ -86,7 +86,7 @@ def test_unspecialized_cuda_form_uses_the_default_block_and_atomics_and_runs_cor
     sdfg = finalized("cpf_unspecialized_cuda", "gpu", specialize=False)
     for node, owner in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry):
-            assert node.map.gpu_block_size is None, node.map.label
+            assert node.map.schedule.block_size is None, node.map.label
     rendering = render(sdfg, language="cuda")
     default_block = dace.Config.get("compiler", "cuda", "default_block_size").replace(",", ", ")
     assert f"dim3({default_block})" in rendering.device_code, rendering.device_code

@@ -218,11 +218,11 @@ def test_a_widened_block_spans_the_elements_the_unwidened_one_did(program, scala
             for node, _ in sdfg.all_nodes_recursive()
             if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
         ]
-        assert kernel.map.gpu_block_size == scalar
+        assert kernel.map.schedule.block_size == tuple(scalar)
         AutoSpecializeKernels().apply_pass(sdfg, {})
     assert kernel_steps(sdfg) == [16 // sdfg.arrays["a"].dtype.bytes]
     # Reproducer (never remove): 4 threads of 16 bytes walked 64 bytes of each of 64 rows (floyd_warshall)
-    assert kernel.map.gpu_block_size == widened
+    assert kernel.map.schedule.block_size == tuple(widened)
 
 
 # Reproducer (never remove): finalize changed a gpu_block_size the caller had set, [8, 8, 1] to [4, 16, 1] on HIP (1.2.1)
@@ -236,10 +236,10 @@ def test_a_block_the_caller_sets_is_the_block_its_kernel_launches_with(backend: 
             for node, _ in sdfg.all_nodes_recursive()
             if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
         ]
-        kernel.map.gpu_block_size = list(chosen)
+        kernel.map.schedule = kernel.map.schedule.replace(block_size=tuple(chosen))
         finalize_for_target(sdfg, target="gpu")
     assert kernel_steps(sdfg) == [2]
-    assert kernel.map.gpu_block_size == chosen
+    assert kernel.map.schedule.block_size == tuple(chosen)
 
 
 # Reproducer (never remove): HIP narrowed the block DaCe picked, which no run on an AMD GPU had timed (1.2.1)
@@ -249,11 +249,11 @@ def test_the_picked_block_of_a_widened_kernel_stays_on_hip():
         finalize_for_target(sdfg, target="gpu")
     assert kernel_steps(sdfg) == [2]
     blocks = [
-        node.map.gpu_block_size
+        node.map.schedule.block_size
         for node, _ in sdfg.all_nodes_recursive()
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
     ]
-    assert blocks == [[64, 1, 1]]
+    assert blocks == [(64, 1, 1)]
 
 
 def test_a_coarsened_kernel_is_reported():

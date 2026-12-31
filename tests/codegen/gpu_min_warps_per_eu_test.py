@@ -25,7 +25,7 @@ def test_min_warps_per_eu() -> None:
         block_threads *= int(extent)
 
     assert f"__launch_bounds__({block_threads})" in sdfg.generate_code()[1].code
-    mapentry.map.gpu_min_warps_per_eu = 4
+    mapentry.map.schedule = mapentry.map.schedule.replace(min_warps_per_eu=4)
     code = sdfg.generate_code()[1].code
     assert f"__launch_bounds__({block_threads},4)" in code and f"__launch_bounds__({block_threads})" not in code
 

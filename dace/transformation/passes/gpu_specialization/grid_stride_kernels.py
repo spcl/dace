@@ -101,7 +101,7 @@ def thread_block_child(state: SDFGState, entry: nodes.MapEntry) -> nodes.MapEntr
     """
     scope_children = state.scope_children()[entry]
     inner = [n for n in scope_children if isinstance(n, nodes.MapEntry)]
-    if len(inner) != 1 or inner[0].map.schedule != dtypes.ScheduleType.GPU_ThreadBlock:
+    if len(inner) != 1 or not dtypes.is_static_thread_block(inner[0].map.schedule):
         return None
     return inner[0]
 

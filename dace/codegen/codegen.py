@@ -488,7 +488,14 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         FixedPointPipeline([ControlFlowRaising()]).apply_pass(sdfg, {})
 
     # Consume scopes become maps over their processing elements, so they follow map code generation on
-    # every target. Before type inference (the lowering adds tasklets) and before explicit copies.
+    # every target. Before type inference (the lowering adds tasklets) and before explicit copies. A consume
+    # scheduled by default gets its schedule first, so that a CPU one is lowered with the OpenMP attributes of a PE
+    # per thread; the lowered scope is then left to the inference below like any other.
+    if any(
+        isinstance(node, dace.nodes.ConsumeEntry) and node.schedule == dtypes.ScheduleType.Default
+        for node, _ in sdfg.all_nodes_recursive()
+    ):
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
     LowerConsumeScopes().apply_pass(sdfg, {})
     # Data sized by a symbol that a region's incoming edge assigns can only be allocated once the region is entered.
     # A transient each branch of a conditional allocates with its own size gets a copy per branch, allocated there
@@ -549,7 +556,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     kernels = tile_kernels(sdfg)
     check_tile_toolchain(bool(kernels))
     for tile_kernel, _ in kernels:
-        tile_kernel.map.gpu_block_size = [1, 1, 1]
+        tile_kernel.map.schedule = tile_kernel.map.schedule.replace(block_size=(1, 1, 1))
     expand_outside_tile_kernels(sdfg)
     if kernels:
         # A tile kernel is one C++ function, whose nested SDFGs share its names as the Python backend's do

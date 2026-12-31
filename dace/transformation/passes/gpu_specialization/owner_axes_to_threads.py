@@ -173,7 +173,7 @@ class OwnerAxesToThreads(ppl.Pass):
         # Cheapest first: an accumulation leaves the kernel, whose block nothing decided yet
         if not any(e.data.wcr is not None for e in state.in_edges(state.exit_node(kernel))):
             return None
-        if kernel.map.gpu_block_size is not None or kernel.map.collapse > 1:
+        if kernel.map.schedule.block_size is not None:
             return None
         if xfh.gpu_map_has_explicit_threadblocks(state, kernel):
             return None

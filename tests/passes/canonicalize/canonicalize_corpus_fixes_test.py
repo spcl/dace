@@ -413,9 +413,9 @@ def test_offload_to_gpu_sets_domain_matched_block_and_finalize_generates_cuda():
     # on the contiguous axis, two per thread (a 16-byte word).
     lanes = gpu_warp_size() // 2
     step = 2
-    want = [lanes // step, 256 * step // lanes, 1]
-    assert any(n.map.gpu_block_size == want and n.map.range[-1][2] == step for n in gpu_maps), (
-        f"N x N map should get a {want[0]}x{want[1]} block, got {[n.map.gpu_block_size for n in gpu_maps]}"
+    want = (lanes // step, 256 * step // lanes, 1)
+    assert any(n.map.schedule.block_size == want and n.map.range[-1][2] == step for n in gpu_maps), (
+        f"N x N map should get a {want[0]}x{want[1]} block, got {[n.map.schedule.block_size for n in gpu_maps]}"
     )
     titles = [c.title for c in sdfg.generate_code()]
     assert any("cuda" in t.lower() for t in titles), f"expected CUDA codegen, got {titles}"

@@ -1849,6 +1849,16 @@ def small_dimension_params(state: SDFGState, map_entry: nodes.MapEntry, small: A
     return found
 
 
+def collapsed_dimensions(map: nodes.Map) -> int:
+    """How many dimensions OpenMP shares out together; 1 for a map that is no parallel loop."""
+    return map.schedule.collapse if map.schedule == dtypes.ScheduleType.CPU_Multicore else 1
+
+
+def fixed_thread_count(map: nodes.Map) -> int:
+    """The number of OpenMP threads the map fixes; 0 for the default, or for a map that opens no team."""
+    return map.schedule.num_threads if map.schedule in dtypes.CPU_SCHEDULES else 0
+
+
 def share_out_past_leading_small_axes(
     state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver | None = None
 ) -> nodes.MapEntry | None:
@@ -1877,9 +1887,9 @@ def share_out_past_leading_small_axes(
         )
         small = small_map_axes(state, map_entry, resolver)
     first_large = small.index(False)
-    if first_large == 0 or map_entry.map.collapse > first_large:
+    if first_large == 0 or collapsed_dimensions(map_entry.map) > first_large:
         return None
-    map_entry.map.collapse = first_large + 1
+    map_entry.map.schedule = map_entry.map.schedule.replace(collapse=first_large + 1)
     return map_entry
 
 
@@ -1960,7 +1970,7 @@ def gpu_map_has_explicit_threadblocks(state: SDFGState, entry: nodes.EntryNode) 
     rstree = scope_tree_recursive(state, entry)
     internal_maps = get_internal_scopes(state, entry, recursive_scope_tree=rstree)
     if any(
-        m.schedule in (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
+        m.schedule == dtypes.ScheduleType.GPU_ThreadBlock  # Static or dynamic
         for _, m in internal_maps
     ):
         return True
@@ -1977,7 +1987,7 @@ def gpu_map_has_explicit_dyn_threadblocks(state: SDFGState, entry: nodes.EntryNo
     Returns True if GPU_Device map has explicit thread-block maps nested within.
     """
     internal_maps = get_internal_scopes(state, entry)
-    if any(m.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic for _, m in internal_maps):
+    if any(dtypes.is_dynamic_thread_block(m.schedule) for _, m in internal_maps):
         return True
 
     return False

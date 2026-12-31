@@ -67,7 +67,7 @@ def test_a_map_over_csr_rows_is_scheduled_guided():
     """Each row loops over ``indptr[i]..indptr[i+1]``: uneven work per iteration."""
     sdfg = scheduled(csr_row_sums)
     (entry,) = top_maps(sdfg)
-    assert entry.map.omp_schedule == dace.OMPScheduleType.Guided
+    assert entry.map.schedule.schedule == dace.OMPScheduleType.Guided
     indptr = np.array([0, 3, 3, 7, 8], dtype=np.int64)
     vals = np.arange(8, dtype=np.float64)
     out = np.zeros(4)
@@ -78,7 +78,7 @@ def test_a_map_over_csr_rows_is_scheduled_guided():
 def test_a_map_over_dense_rows_keeps_the_default_schedule():
     """Every row loops over the same ``N`` entries: static chunks are right."""
     sdfg = scheduled(dense_row_sums)
-    assert all(e.map.omp_schedule == dace.OMPScheduleType.Default for e in top_maps(sdfg))
+    assert all(e.map.schedule.schedule == dace.OMPScheduleType.Default for e in top_maps(sdfg))
 
 
 def test_a_map_over_triangle_rows_is_scheduled_guided():
@@ -86,7 +86,7 @@ def test_a_map_over_triangle_rows_is_scheduled_guided():
     to the last thread."""
     sdfg = scheduled(lower_triangle_sums)
     (entry,) = top_maps(sdfg)
-    assert entry.map.omp_schedule == dace.OMPScheduleType.Guided
+    assert entry.map.schedule.schedule == dace.OMPScheduleType.Guided
     vals = np.arange(25, dtype=np.float64).reshape(5, 5).copy()
     out = np.zeros(5)
     sdfg(vals=vals, out=out, M=5)
@@ -96,7 +96,7 @@ def test_a_map_over_triangle_rows_is_scheduled_guided():
 def test_a_map_over_shifted_windows_keeps_the_default_schedule():
     """Row ``i`` loops over ``i..i+N``: the window moves with the iteration, its length does not."""
     sdfg = scheduled(shifted_window_sums)
-    assert all(e.map.omp_schedule == dace.OMPScheduleType.Default for e in top_maps(sdfg))
+    assert all(e.map.schedule.schedule == dace.OMPScheduleType.Default for e in top_maps(sdfg))
 
 
 if __name__ == "__main__":

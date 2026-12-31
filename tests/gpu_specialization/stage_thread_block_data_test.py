@@ -42,9 +42,9 @@ def give_thread_rows(sdfg: dace.SDFG, rows: int) -> None:
     grid = state.entry_node(kernel)
     tiling |= {"tile_trivial": True, "tile_sizes": [rows, 1], "prefix": "t"}
     MapTiling.apply_to(state.sdfg, options=tiling, map_entry=kernel)
-    grid.map.schedule, grid.map.gpu_block_size = dtypes.ScheduleType.GPU_Device, [16, 16, 1]
+    grid.map.schedule = dtypes.ScheduleType.GPU_Device(block_size=(16, 16, 1))
     state.entry_node(kernel).map.schedule = dtypes.ScheduleType.GPU_ThreadBlock
-    kernel.map.schedule, kernel.map.gpu_block_size = dtypes.ScheduleType.Sequential, None
+    kernel.map.schedule = dtypes.ScheduleType.Sequential
 
 
 def canonical_gpu(name: str, dtype: dace.typeclass = dace.float64, factor: int = 1) -> dace.SDFG:

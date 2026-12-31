@@ -73,7 +73,7 @@ def test_stencil_reads_go_through_one_shared_tile_after_a_barrier():
     """The tile of ``A`` (halo included) is a shared transient copied in before one barrier; every read of ``A``
     inside the thread-block map comes from it, and ``A`` itself is read only by the copy."""
     sdfg = gpu_sdfg(stencil, "smem_stencil_structure")
-    assert stage(sdfg, block_size=[32, 1, 1]) == ["A_gpu"]
+    assert stage(sdfg, block_size=(32, 1, 1)) == ["A_gpu"]
     state, kernel = kernel_of(sdfg)
     shared = [n for n, d in sdfg.arrays.items() if d.transient and d.storage == dtypes.StorageType.GPU_Shared]
     assert shared == ["shm_A_gpu"]
@@ -91,7 +91,7 @@ def test_stencil_reads_go_through_one_shared_tile_after_a_barrier():
 
 def test_matmul_stages_both_operand_tiles():
     sdfg = gpu_sdfg(matmul, "smem_matmul_structure")
-    assert stage(sdfg, block_size=[16, 8, 1]) == ["A_gpu", "B_gpu"]
+    assert stage(sdfg, block_size=(16, 8, 1)) == ["A_gpu", "B_gpu"]
     shared = {n for n, d in sdfg.arrays.items() if d.storage == dtypes.StorageType.GPU_Shared}
     assert shared == {"shm_A_gpu", "shm_B_gpu"}
     sdfg.validate()
@@ -99,7 +99,7 @@ def test_matmul_stages_both_operand_tiles():
 
 def test_arrays_restricts_what_is_staged():
     sdfg = gpu_sdfg(matmul, "smem_matmul_only_b")
-    assert stage(sdfg, arrays=["B_gpu"], block_size=[16, 8, 1]) == ["B_gpu"]
+    assert stage(sdfg, arrays=["B_gpu"], block_size=(16, 8, 1)) == ["B_gpu"]
     assert [n for n, d in sdfg.arrays.items() if d.storage == dtypes.StorageType.GPU_Shared] == ["shm_B_gpu"]
 
 
@@ -114,7 +114,7 @@ def test_refusals():
 
 def test_a_staged_kernel_is_not_staged_again():
     sdfg = gpu_sdfg(stencil, "smem_twice")
-    stage(sdfg, block_size=[32, 1, 1])
+    stage(sdfg, block_size=(32, 1, 1))
     assert refused(sdfg)
 
 
@@ -122,7 +122,7 @@ def test_a_staged_kernel_is_not_staged_again():
 def test_stencil_on_the_gpu():
     n = 1000
     sdfg = gpu_sdfg(stencil, "smem_stencil_numeric")
-    stage(sdfg, block_size=[64, 1, 1])
+    stage(sdfg, block_size=(64, 1, 1))
     a = np.random.default_rng(0).random(n + 2)
     b = np.zeros(n)
     sdfg(A=a, B=b, N=n)
@@ -135,10 +135,10 @@ def test_matmul_on_the_gpu():
     a, b = rng.random((40, 24)), rng.random((24, 72))
     reference = np.zeros((40, 72))
     unstaged = gpu_sdfg(matmul, "smem_matmul_reference")
-    kernel_of(unstaged)[1].map.gpu_block_size = [16, 16, 1]
+    kernel_of(unstaged)[1].map.schedule = kernel_of(unstaged)[1].map.schedule.replace(block_size=(16, 16, 1))
     unstaged(A=a, B=b, C=reference)
     sdfg = gpu_sdfg(matmul, "smem_matmul_numeric")
-    stage(sdfg, block_size=[16, 16, 1])
+    stage(sdfg, block_size=(16, 16, 1))
     c = np.zeros((40, 72))
     sdfg(A=a, B=b, C=c)
     np.testing.assert_array_equal(c, reference)

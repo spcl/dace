@@ -316,18 +316,20 @@ def test_a_kernel_someone_else_already_shaped_is_left_alone():
 
 @pytest.mark.parametrize("schedule", [dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.GPU_ThreadBlock])
 def test_a_map_that_asks_for_its_own_striding_is_not_folded(schedule):
-    """``LowerStridedGPUMaps`` strides a map that sets ``gpu_grid_strided``: no map takes both rewrites."""
+    """``LowerStridedGPUMaps`` strides a map that asks for it: no map takes both rewrites."""
     sdfg = straight_line(N)
     (asked,) = [n for n in sdfg.start_state.nodes() if isinstance(n, nodes.MapEntry) and n.map.schedule == schedule]
-    asked.map.gpu_grid_strided = True
+    strided = {"grid_strided": True} if schedule == dtypes.ScheduleType.GPU_Device else {"strided": True}
+    asked.map.schedule = asked.map.schedule.replace(**strided)
     assert GridStrideKernels().apply_pass(sdfg, {}) is None
 
 
 def test_a_block_strided_map_is_not_folded_after_its_lowering():
     sdfg = straight_line(N)
     (kernel,) = kernels(sdfg)
-    kernel.map.gpu_block_size = [BLOCK, 1, 1]
-    thread_block_child(sdfg.start_state, kernel).map.gpu_grid_strided = True
+    kernel.map.schedule = kernel.map.schedule.replace(block_size=(BLOCK, 1, 1))
+    lanes = thread_block_child(sdfg.start_state, kernel)
+    lanes.map.schedule = lanes.map.schedule.replace(strided=True)
     assert LowerStridedGPUMaps().apply_pass(sdfg, {}) == 1
     assert GridStrideKernels().apply_pass(sdfg, {}) is None
 

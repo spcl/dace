@@ -334,8 +334,8 @@ class SpecializeScatterReduce(ppl.Pass):
         supported = range_private_scatter.range_unsupported(body, list(descs)) is None
         last = RANGE_PRIVATE if supported else ATOMICS
         # A team the map fixes has as many threads; else the thread count is known at run time
-        threads = entry.map.omp_num_threads or symbolic.NUM_THREADS_SYMBOL
-        if not entry.map.omp_num_threads:
+        threads = helpers.fixed_thread_count(entry.map) or symbolic.NUM_THREADS_SYMBOL
+        if not helpers.fixed_thread_count(entry.map):
             declare_thread_count(state.sdfg)
         versions = []
         if not any(scatter_privatization.accumulator_scales_with_map(desc, entry) for desc in descs.values()):
@@ -458,7 +458,7 @@ class ExpandScatterReduce(ppl.Pass):
         body = copy.deepcopy(node.body)
         scatter, entry = find_parallel_map(body) if on_cpu(body) else (None, None)
         # A team of a size the map fixes can have more threads than the program
-        if entry is not None and not entry.map.omp_num_threads:
+        if entry is not None and not helpers.fixed_thread_count(entry.map):
             for target in node.targets:
                 split_updates_by_team(scatter, target)
         symbols = node.free_symbols | (body.free_symbols & {symbolic.NUM_THREADS_SYMBOL})

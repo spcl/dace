@@ -486,7 +486,8 @@ def nest(
     entry, leave = state.add_map(inner.name, ranges, schedule=schedule)
     if schedule == dtypes.ScheduleType.GPU_Device:
         # one thread per map point; a single-point map gets one thread
-        entry.map.gpu_block_size = [GPU_BLOCK_THREADS if list(ranges.values()) != ["0:1"] else 1, 1, 1]
+        threads = GPU_BLOCK_THREADS if list(ranges.values()) != ["0:1"] else 1
+        entry.map.schedule = entry.map.schedule.replace(block_size=(threads, 1, 1))
     mapping = {name: name for name in inner.free_symbols if name not in inner.arrays}
     # add_nested_sdfg takes None-valued connector dicts but its annotation lacks them
     call = state.add_nested_sdfg(
@@ -646,7 +647,7 @@ def count_moved(
         schedule=single,
         external_edges=True,
     )[1]
-    unit.map.gpu_block_size = [1, 1, 1]
+    unit.map.schedule = unit.map.schedule.replace(block_size=(1, 1, 1))
     chunks = count.add_mapped_tasklet(
         "any_moved",
         {o.c: f"1:{text(node.chunks)}"},
@@ -656,7 +657,7 @@ def count_moved(
         schedule=schedule,
         external_edges=True,
     )[1]
-    chunks.map.gpu_block_size = [GPU_BLOCK_THREADS, 1, 1]
+    chunks.map.schedule = chunks.map.schedule.replace(block_size=(GPU_BLOCK_THREADS, 1, 1))
     return [clear, count]
 
 
@@ -771,7 +772,7 @@ def speculate(
         external_edges=True,
     )[1]
     if schedule == dtypes.ScheduleType.GPU_Device:
-        entry.map.gpu_block_size = [GPU_BLOCK_THREADS, 1, 1]
+        entry.map.schedule = entry.map.schedule.replace(block_size=(GPU_BLOCK_THREADS, 1, 1))
     body = [fix, advance, *count_moved(node, sdfg, schedule, single)]
     if flag != "__scan_flag":
         fetch = dace.SDFGState("fetch_flag", sdfg=sdfg)

@@ -42,14 +42,14 @@ def test_the_outer_axis_becomes_a_serial_loop_of_each_thread():
     sdfg = canonical_gpu("coarsen_default")
     (kernel,) = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     kernel.map.instrument = dtypes.InstrumentationType.GPU_Events
-    block = list(kernel.map.gpu_block_size or [])
+    block = list(kernel.map.schedule.block_size or [])
     assert CoarsenKernelThreads(factor=4).apply_pass(sdfg, {}) == {kernel.map.label: {"i": 4}}
     entries = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
     grid = next(e for e in entries if e.map.schedule == dtypes.ScheduleType.GPU_Device)
     tile = next(e for e in entries if e.map.params == ["i"])
     assert grid.map.params == ["c_i", "j"] and str(grid.map.range[0][2]) == "4"
     assert tile.map.schedule == dtypes.ScheduleType.Sequential
-    assert list(grid.map.gpu_block_size or []) == block
+    assert list(grid.map.schedule.block_size or []) == block
     assert grid.map.instrument == dtypes.InstrumentationType.GPU_Events
     assert tile.map.instrument == dtypes.InstrumentationType.No_Instrumentation
     sdfg.validate()

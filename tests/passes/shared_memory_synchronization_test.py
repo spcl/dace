@@ -88,7 +88,7 @@ def lanes_publishing_global_memory(force: bool) -> dace.SDFG:
     state = sdfg.add_state()
     kentry, kexit = state.add_map("kernel", {"b": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
     tentry, texit = state.add_map("lanes", {"t": "0:32"}, schedule=dace.ScheduleType.GPU_ThreadBlock)
-    tentry.map.gpu_force_syncthreads = force
+    tentry.map.schedule = tentry.map.schedule.replace(force_syncthreads=force)
     w = state.add_tasklet("w", {}, {"_o"}, "_o = t")
     buf, c = state.add_access("buf"), state.add_tasklet("c", {"_i"}, {"_o"}, "_o = _i")
     state.add_nedge(kentry, tentry, dace.Memlet())

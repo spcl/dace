@@ -408,6 +408,6 @@ def free_names(parsed: object) -> set[str]:
 def has_one_thread(shared: nodes.Map) -> bool:
     """Whether the team of a parallel map has one thread at any size: ``if(false)`` or ``num_threads(1)``."""
     condition = shared.omp_parallel_if
-    return shared.omp_num_threads == 1 or (
+    return (shared.schedule in dtypes.CPU_SCHEDULES and shared.schedule.num_threads == 1) or (
         condition is not None and symbolic.pystr_to_symbolic(condition) == sympy.false
     )

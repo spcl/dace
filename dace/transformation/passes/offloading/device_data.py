@@ -68,7 +68,7 @@ def scalars_staging_device_data(host_code: HostCode, sdfg: SDFG, gpu_written: Or
 
     def on_device(name: str) -> bool:
         return name in gpu_written or (
-            name in sdfg.arrays and sdfg.arrays[name].storage is dtypes.StorageType.GPU_Global
+            name in sdfg.arrays and sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global
         )
 
     return OrderedSet(

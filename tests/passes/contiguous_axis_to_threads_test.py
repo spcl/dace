@@ -300,7 +300,7 @@ def test_the_collapsed_kernel_computes_what_the_nest_computed(builder):
         inputs["s"] = 1.5
     sdfg = offloaded(builder)
     assert ContiguousAxisToThreads().apply_pass(sdfg, {}) == 1
-    only_kernel(sdfg)[0].map.gpu_block_size = [128, 1, 1]
+    only_kernel(sdfg)[0].map.schedule = only_kernel(sdfg)[0].map.schedule.replace(block_size=(128, 1, 1))
     out = np.zeros((ROWS, COLS))
     sdfg(**inputs, out=out, K=ROWS, L=COLS)
     np.testing.assert_allclose(out, reference(builder, inputs), rtol=0, atol=0)

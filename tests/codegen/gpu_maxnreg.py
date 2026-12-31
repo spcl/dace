@@ -20,7 +20,7 @@ def test_maxnreg():
             mapentry = n
 
     assert "__launch_bounds__" in sdfg.generate_code()[1].code
-    mapentry.map.gpu_maxnreg = 64
+    mapentry.map.schedule = mapentry.map.schedule.replace(maxnreg=64)
     assert "__maxnreg__(64)" in sdfg.generate_code()[1].code and "__launch_bounds__" not in sdfg.generate_code()[1].code
 
 

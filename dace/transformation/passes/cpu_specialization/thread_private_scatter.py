@@ -26,7 +26,7 @@ from dace.sdfg import nodes
 from dace.sdfg.construction_utils import copy_state_contents
 from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.state import SDFGState
-from dace.transformation.helpers import nest_state_subgraph
+from dace.transformation.helpers import fixed_thread_count, nest_state_subgraph
 from dace.transformation.interstate.move_loop_into_map import wrap_code_node_in_unit_map
 from dace.transformation.passes.analysis.scatter_privatization import same_layout
 from dace.transformation.passes.analysis.scatter_reductions import data_dependent_scatter_wcr_edge
@@ -186,7 +186,7 @@ def one_thread_needs_no_copy(state: SDFGState, entry: nodes.MapEntry, targets: l
     of ``state``: every update has a plain form (:func:`splits_by_team`). A team of a size the map fixes can have more
     threads than the program."""
     updates = [edge for target in targets for _, edge in atomic_updates(state, target)]
-    return not entry.map.omp_num_threads and all(splits_by_team(edge) for edge in updates)
+    return not fixed_thread_count(entry.map) and all(splits_by_team(edge) for edge in updates)
 
 
 def name_update(state: SDFGState, edge: MultiConnectorEdge[Memlet]) -> nodes.Tasklet:
@@ -398,7 +398,7 @@ def in_team(
     team = wrap_code_node_in_unit_map(team_state, nested, dtypes.ScheduleType.CPU_Persistent, "_team")[0]
     # The team opens where the map's own region did, on as many threads
     team.map.omp_parallel_if = entry.map.omp_parallel_if
-    team.map.omp_num_threads = entry.map.omp_num_threads
+    team.map.schedule = team.map.schedule.replace(num_threads=entry.map.schedule.num_threads)
     entry.map.omp_parallel_if = None
-    entry.map.omp_num_threads = 0
+    entry.map.schedule = entry.map.schedule.replace(num_threads=0)
     return outer

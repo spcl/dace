@@ -122,7 +122,7 @@ def thread_block_map(state: SDFGState, kernel: nodes.MapEntry) -> nodes.MapEntry
     children = [
         node
         for node in state.scope_children()[kernel]
-        if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+        if isinstance(node, nodes.MapEntry) and dtypes.is_static_thread_block(node.map.schedule)
     ]
     return children[0] if len(children) == 1 else None
 
@@ -216,7 +216,7 @@ class StageThreadBlockData(ppl.Pass):
         AddThreadBlockMap.apply_to(state.sdfg, map_entry=kernel, verify=False, annotate=False)
         # Staging reads the tile's memlets: the tiled kernel propagates now, the rest of the SDFG did not change
         propagation.propagate_memlets_map_scope(state.sdfg, state, state.entry_node(kernel))
-        if kernel.map.schedule != dtypes.ScheduleType.GPU_ThreadBlock:
+        if not dtypes.is_static_thread_block(kernel.map.schedule):
             return kernel, None
         return state.entry_node(kernel), kernel
 
@@ -470,7 +470,7 @@ class StageLoadsThroughSharedMemory(transformation.SingleStateTransformation):
         names = self.staged_arrays(state, sdfg)
         entry = self.map_entry
         if self.block_size and thread_block_map(state, entry) is None:
-            entry.map.gpu_block_size = list(self.block_size)
+            entry.map.schedule = entry.map.schedule.replace(block_size=tuple(self.block_size))
         stager = StageThreadBlockData(shared_memory_bytes=self.shared_memory_bytes)
         kernel, block = stager.ensure_thread_block_map(state, entry)
         return stager.stage_reads(state, kernel, block, [self.shared_memory_bytes], names)

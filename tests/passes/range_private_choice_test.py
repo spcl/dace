@@ -620,7 +620,7 @@ def test_a_team_of_a_size_the_map_fixes_keeps_its_atomics(supported: bool):
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry):
             node.map.schedule = dace.ScheduleType.CPU_Multicore
-            node.map.omp_num_threads = 4
+            node.map.schedule = node.map.schedule.replace(num_threads=4)
     with (
         mock.patch.object(scatter_privatization, "THREAD_PRIVATE_BYTES", 0),
         mock.patch.object(range_private_scatter, "range_unsupported", autospec=True, return_value=unsupported),

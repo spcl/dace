@@ -152,9 +152,10 @@ def launch_cooperatively(host: SDFGState, node: nodes.NestedSDFG, handle: str, b
 
     # The kernel map's label is the handle the sizing names
     entry, exit_ = host.add_map(
-        handle, {THREAD_INDEX: f"0:{nblk}*{block_size}"}, schedule=dtypes.ScheduleType.GPU_Device
+        handle,
+        {THREAD_INDEX: f"0:{nblk}*{block_size}"},
+        schedule=dtypes.ScheduleType.GPU_Device(block_size=(block_size, 1, 1)),
     )
-    entry.map.gpu_block_size = [block_size, 1, 1]
     for sym in (THREAD_INDEX, THREAD_COUNT):
         node.sdfg.add_symbol(sym, dtypes.int64)
     node.symbol_mapping[THREAD_INDEX] = THREAD_INDEX
@@ -167,8 +168,9 @@ def launch_team(host: SDFGState, node: nodes.NestedSDFG, handle: str, num_thread
     """Wraps ``node`` into a ``CPU_Persistent`` map: one OpenMP team (``omp parallel``) runs every stage. The map's
     parameter is the thread index; its range is not read. The team has ``num_threads`` threads, or OpenMP's default
     for 0; every thread reads the team size into ``THREAD_COUNT`` when the body starts."""
-    entry, exit_ = host.add_map(handle, {THREAD_INDEX: "0:1"}, schedule=dtypes.ScheduleType.CPU_Persistent)
-    entry.map.omp_num_threads = num_threads
+    entry, exit_ = host.add_map(
+        handle, {THREAD_INDEX: "0:1"}, schedule=dtypes.ScheduleType.CPU_Persistent(num_threads=num_threads)
+    )
     body = node.sdfg
     body.add_symbol(THREAD_INDEX, dtypes.int64)
     node.symbol_mapping[THREAD_INDEX] = THREAD_INDEX
@@ -366,7 +368,7 @@ class MegaKernelOptimization(ppl.Pass):
                 elif gpu:
                     grid_stride(body, state, entry, THREAD_INDEX, THREAD_COUNT, self.small_symbols)
                 else:  # Work-shared by the team, which the stage's barrier (if any) waits for
-                    entry.map.omp_schedule = dtypes.OMPScheduleType.Static
+                    entry.map.schedule = entry.map.schedule.replace(schedule=dtypes.OMPScheduleType.Static)
         if not gpu:
             order_in_state_work(body)
 

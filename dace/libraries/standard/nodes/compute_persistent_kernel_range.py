@@ -26,8 +26,8 @@ def sizing_code(handle: str) -> str:
 @library.node
 class ComputePersistentKernelRange(nodes.LibraryNode):
     """Writes to :data:`NBLK_CONNECTOR` how many blocks of the cooperative kernel whose map is labeled ``kernel_handle`` are
-    resident on the device at once, within the configured share (``persistent_map_SM_fraction`` and
-    ``persistent_map_occupancy``). The kernel's grid takes it as a dynamic map range, so its grid barriers are legal.
+    resident on the device at once, within the share that the kernel schedule asks for (``sm_fraction`` and
+    ``blocks_per_sm``). The kernel's grid takes it as a dynamic map range, so its grid barriers are legal.
     """
 
     implementations = {}

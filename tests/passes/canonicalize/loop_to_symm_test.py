@@ -279,7 +279,7 @@ def test_lifted_slice_nest_survives_vectorization():
         for state in sd.states():
             for entry in state.nodes():
                 if isinstance(entry, nodes.MapEntry) and entry.map.schedule in dtypes.CPU_SCHEDULES:
-                    entry.map.omp_num_threads = 4
+                    entry.map.schedule = entry.map.schedule.replace(num_threads=4)
 
     m, n = 20, 30
     A, B, C, alpha, beta = _slice_inputs(m, n)

@@ -107,7 +107,7 @@ def is_move_candidate(desc: dt.Data, register_limit: int) -> bool:
     # A view or reference names other memory, set by its connector, rather than owning any
     if not isinstance(desc, dt.Array) or isinstance(desc, (dt.View, dt.Reference)) or not desc.transient:
         return False
-    if desc.storage is dtypes.StorageType.GPU_Global:
+    if desc.storage == dtypes.StorageType.GPU_Global:
         return True
     return desc.storage == dtypes.StorageType.Register and not fits_registers(desc, register_limit)
 
@@ -127,7 +127,13 @@ def enclosing_entries(
 
 def slicing(entries: list[nodes.EntryNode]) -> list[nodes.MapEntry]:
     """The maps of ``entries`` that give each iteration a slice, outermost first."""
-    return [e for e in reversed(entries) if isinstance(e, nodes.MapEntry) and e.map.schedule in SLICE_SCHEDULES]
+    return [
+        e
+        for e in reversed(entries)
+        if isinstance(e, nodes.MapEntry)
+        and e.map.schedule in SLICE_SCHEDULES
+        and not dtypes.is_dynamic_thread_block(e.map.schedule)
+    ]
 
 
 def make_levels(sdfg: SDFG, state: SDFGState, entries: list[nodes.MapEntry]) -> list[Level]:
@@ -726,10 +732,9 @@ def compute_bound(extent: ExtentBound, kernel: Scope) -> None:
     )
     source = fold
     if extent.on_device:
-        seed_entry.map.gpu_block_size = [1, 1, 1]
-        fold_entry.map.gpu_block_size = [
-            int(size) for size in Config.get("compiler", "cuda", "default_block_size").split(",")
-        ]
+        default = tuple(int(size) for size in Config.get("compiler", "cuda", "default_block_size").split(","))
+        seed_entry.map.schedule = seed_entry.map.schedule.replace(block_size=(1, 1, 1))
+        fold_entry.map.schedule = fold_entry.map.schedule.replace(block_size=default)
         host, desc = sdfg.add_array(
             f"{extent.bound}_host",
             [1],
@@ -1140,7 +1145,7 @@ def copies_global_transient_in_kernel(sdfg: SDFG, state: SDFGState, edge: MultiC
     if any(isinstance(desc, (dt.View, dt.Reference)) for desc in descs):
         return False
     return (
-        all(desc.storage is dtypes.StorageType.GPU_Global for desc in descs)
+        all(desc.storage == dtypes.StorageType.GPU_Global for desc in descs)
         and any(desc.transient for desc in descs)
         and (is_devicelevel_gpu(sdfg, state, edge.src) or is_devicelevel_gpu(sdfg, state, edge.dst))
     )

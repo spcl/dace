@@ -259,7 +259,7 @@ class MapReduceFusion(pm.SingleStateTransformation):
         # (qe_vexx_k's min_expr, a GPU scalar its GPU reduction fills inside a host loop). The offload fuses maps it has
         # scheduled before it places the arrays: there a fused map that is a kernel tells (HB convt3d_bn_sub's mean).
         on_device = (
-            sdfg.arrays[array_edge.data.data].storage is dtypes.StorageType.GPU_Global
+            sdfg.arrays[array_edge.data.data].storage == dtypes.StorageType.GPU_Global
             or tmap_entry.map.schedule in dtypes.GPU_SCHEDULES
         )
         if on_device and not is_devicelevel_gpu(sdfg, graph, tmap_entry):

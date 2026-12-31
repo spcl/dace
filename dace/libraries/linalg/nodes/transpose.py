@@ -443,9 +443,10 @@ class ExpandTransposeCUDABlock(ExpandTransformation):
         ranges = {param: (0, extent - 1, 1) for param, extent in zip(params, in_shape)}
         ranges[params[-1]] = (lane, in_shape[-1] - 1, BLOCK_COLLECTIVE_THREADS)
         lanes, lanes_exit = nstate.add_map(
-            node.label + "_lanes", {lane: f"0:{BLOCK_COLLECTIVE_THREADS}"}, dace.ScheduleType.GPU_ThreadBlock
+            node.label + "_lanes",
+            {lane: f"0:{BLOCK_COLLECTIVE_THREADS}"},
+            dace.ScheduleType.GPU_ThreadBlock(force_syncthreads=True),
         )
-        lanes.map.gpu_force_syncthreads = True
         entry, leave = nstate.add_map(node.label + "_elements", ranges, dace.ScheduleType.Sequential)
         tasklet = nstate.add_tasklet("transpose", {"__inp"}, {"__out"}, "__out = __inp")
         nstate.add_memlet_path(

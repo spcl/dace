@@ -526,7 +526,7 @@ class KernelEmitter(Emitter):
         scope_nodes = state.scope_subgraph(entry)
         for name in sorted({n.data for n in scope_nodes.data_nodes()} - self.allocated):
             desc = sdfg.arrays[name]
-            if desc.storage is dtypes.StorageType.GPU_Global:
+            if desc.storage == dtypes.StorageType.GPU_Global:
                 # A global array, an argument or one the host allocates, the kernel reaches through an access node of
                 # its body (a fused map writes and reads back an argument inside)
                 self.arrays.add(name)

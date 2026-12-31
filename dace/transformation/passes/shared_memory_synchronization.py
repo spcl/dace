@@ -56,7 +56,7 @@ def followed_by_barrier(node: Node, state: SDFGState) -> bool:
 @properties.make_properties
 class DefaultSharedMemorySync(ppl.Pass):
     """Insert a block :class:`Sync` after ``GPU_ThreadBlock`` map exits that write shared memory or ask for one
-    (``gpu_force_syncthreads``: a block lowering whose lanes publish global memory to the next one), and after
+    (``force_syncthreads``: a block lowering whose lanes publish global memory to the next one), and after
     collaborative writes of shared memory.
 
     Barriers stay outside thread-block maps, where thread divergence would deadlock them. So a shared-memory write in
@@ -88,7 +88,7 @@ class DefaultSharedMemorySync(ppl.Pass):
                 kernel = enclosing_kernel(parent_state.sdfg, parent_state, node)
                 if kernel is not None and kernel[1] in synchronized:
                     continue
-            if isinstance(node, MapExit) and node.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            if isinstance(node, MapExit) and dtypes.is_static_thread_block(node.schedule):
                 # The barriers of a tile node's threads are placed by InsertTileSync
                 if not node.map.label.startswith(TILE_THREADS_MAP):
                     tb_map_exits[node] = parent_state
@@ -116,7 +116,7 @@ class DefaultSharedMemorySync(ppl.Pass):
         ):
             return False
         if all(
-            isinstance(pred, MapExit) and pred.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            isinstance(pred, MapExit) and dtypes.is_static_thread_block(pred.map.schedule)
             for pred in state.predecessors(node)
         ):
             return False
@@ -134,7 +134,7 @@ class DefaultSharedMemorySync(ppl.Pass):
         for map_exit, state in tb_map_exits.items():
             map_entry = state.entry_node(map_exit)
             writes_to_smem, race_cond_danger, has_tb_parent = self.tb_exits_analysis(map_entry, map_exit, state)
-            forced = map_exit.map.gpu_force_syncthreads or publishes_to_later_work(state, map_entry, map_exit)
+            forced = map_exit.map.schedule.force_syncthreads or publishes_to_later_work(state, map_entry, map_exit)
             if has_tb_parent or not (writes_to_smem or forced) or followed_by_barrier(map_exit, state):
                 continue
             if race_cond_danger:
@@ -364,7 +364,7 @@ def nested_in_threadblock_map(state: SDFGState, map_entry: MapEntry) -> bool:
     while parent:
         parent_map, parent_state = parent
         assert isinstance(parent_map, MapEntry)
-        if parent_map.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+        if dtypes.is_static_thread_block(parent_map.map.schedule):
             return True
         if parent_map.map.schedule == dtypes.ScheduleType.GPU_Device:
             return False
@@ -393,7 +393,7 @@ def block_steps(
     for node in dfs_topological_sort(state, state.source_nodes()):
         if scopes[node] is not scope:
             continue
-        if isinstance(node, MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+        if isinstance(node, MapEntry) and dtypes.is_static_thread_block(node.map.schedule):
             # The barriers of a tile node's threads are placed by InsertTileSync
             if node.map.label.startswith(TILE_THREADS_MAP):
                 continue

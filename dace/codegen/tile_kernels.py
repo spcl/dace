@@ -24,7 +24,7 @@ def is_tile_kernel(state: SDFGState, entry: nodes.MapEntry) -> bool:
     passes leave alone: a ``GPU_Device`` map over BLOCK tile nodes under ``compiler.cuda.tile_backend: cuda_tile``."""
     return (
         Config.get("compiler", "cuda", "tile_backend") == "cuda_tile"
-        and entry.map.schedule is dtypes.ScheduleType.GPU_Device
+        and entry.map.schedule == dtypes.ScheduleType.GPU_Device
         and holds_tile_ops(state.sdfg, state, entry)
     )
 

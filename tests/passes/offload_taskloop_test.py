@@ -1029,7 +1029,7 @@ def test_the_kernel_after_a_host_fallback_arm_reads_its_writes():
     offloaded(sdfg)
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Device:
-            node.map.gpu_block_size = [128, 1, 1]
+            node.map.schedule = node.map.schedule.replace(block_size=(128, 1, 1))
     A = np.arange(16, dtype=np.float64)
     B = np.zeros(16)
     sdfg(A=A, B=B, n=1)

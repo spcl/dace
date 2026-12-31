@@ -655,7 +655,7 @@ def _interior_copy_sdfg(host_to_device: bool, pool: bool = False) -> tuple[dace.
     src, dst = (host, device) if host_to_device else (device, host)
     sdfg, node = _make_copy_sdfg(src, dst, name=f"copy_interior_{int(host_to_device)}", libnode_name="cp_interior")
     if pool:
-        sdfg.arrays["D"].pool = True
+        sdfg.arrays["D"].storage = sdfg.arrays["D"].storage.replace(pool=True)
     return sdfg, node
 
 
@@ -688,7 +688,7 @@ def test_a_pooled_window_across_the_boundary_is_pitched_on_cuda_and_moves_row_by
     host = _ArraySpec(shape=(4, 9), storage=dace.dtypes.StorageType.CPU_Heap, subset="0:4, 1:8", name="H")
     device = _ArraySpec(shape=(4, 7), storage=dace.dtypes.StorageType.GPU_Global, name="D", transient=True)
     sdfg, node = _make_copy_sdfg(host, device, name="copy_pooled_window", libnode_name="cp_window")
-    sdfg.arrays["D"].pool = True
+    sdfg.arrays["D"].storage = sdfg.arrays["D"].storage.replace(pool=True)
     with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
         expected = "MemcpyCUDA2D" if backend == "cuda" else "MemcpyCUDANDStrided"
         assert select_copy_implementation(node, sdfg.start_state) == expected
@@ -908,7 +908,7 @@ def test_pooled_interior_copy_across_the_boundary_gpu():
     sdfg = dace.SDFG("copy_pooled_interior")
     sdfg.add_array("H", (9, 9, 9), dace.float64, storage=dace.dtypes.StorageType.CPU_Heap)
     sdfg.add_array("D", (9, 9, 9), dace.float64, storage=dace.dtypes.StorageType.GPU_Global, transient=True)
-    sdfg.arrays["D"].pool = True
+    sdfg.arrays["D"].storage = sdfg.arrays["D"].storage.replace(pool=True)
     sdfg.add_array("O", (9, 9, 9), dace.float64, storage=dace.dtypes.StorageType.CPU_Heap)
     first = sdfg.add_state("to_device", is_start_block=True)
     zero = CopyLibraryNode(name="cp_zero")
@@ -1229,7 +1229,9 @@ def test_gpu_to_gpu_cast_is_a_kernel_not_a_memcpy(src_dtype, dst_dtype, single):
     assert not any("Memcpy" in c for c in codes), codes
     if not single:
         maps = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.sdfg.nodes.MapEntry)]
-        assert [(m.map.schedule, m.map.gpu_block_size) for m in maps] == [(dace.ScheduleType.GPU_Device, [256, 1, 1])]
+        assert [(m.map.schedule, m.map.schedule.block_size) for m in maps] == [
+            (dace.ScheduleType.GPU_Device, (256, 1, 1))
+        ]
 
 
 @pytest.mark.gpu
@@ -2770,7 +2772,7 @@ def _shared_stage_sdfg(g_shape, tile, offset, *, s_shape=None, o_shape=None, dty
     # A one-iteration GPU_Device map guards its body down to thread 0, which would run the
     # block collective single-threaded. Range = block size is the shape a kernel really has.
     me, mx = state.add_map("kernel", dict(_k="0:128"), schedule=dace.dtypes.ScheduleType.GPU_Device)
-    me.map.gpu_block_size = [128, 1, 1]
+    me.map.schedule = me.map.schedule.replace(block_size=(128, 1, 1))
     g_acc, s_acc, o_acc = state.add_access("G"), state.add_access("S"), state.add_access("O")
     g_sub = ", ".join(f"{o}:{o + t}" for o, t in zip(offset, tile))
     t_sub = ", ".join(f"0:{t}" for t in tile)
@@ -3041,7 +3043,7 @@ def test_shared_collective_refuses_conflicting_thread_block_sizes():
         if isinstance(n, dace.nodes.MapEntry) and n.schedule == dace.dtypes.ScheduleType.GPU_ThreadBlock
     )
     scope = state.entry_node(tb)
-    scope.map.gpu_block_size = [64, 1, 1]
+    scope.map.schedule = scope.map.schedule.replace(block_size=(64, 1, 1))
     with pytest.raises(Exception, match="single thread-block size"):
         sdfg.expand_library_nodes()
 
@@ -3843,7 +3845,7 @@ def test_host_level_cross_boundary_cast_stages_through_a_pooled_device_buffer():
         for n, d in s.arrays.items()
         if n == "stage" and d.storage == dace.dtypes.StorageType.GPU_Global
     ]
-    assert [(d.dtype, d.pool) for d in stages] == [(dace.float64, True)]
+    assert [(d.dtype, d.storage.pool) for d in stages] == [(dace.float64, True)]
     assert any("dace.float32(" in c for c in tasklet_codes(sdfg))
 
 
@@ -3878,7 +3880,7 @@ def test_a_copy_into_shared_data_inside_a_kernel_runs_on_the_block():
         for n, _ in sdfg.all_nodes_recursive()
         if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.dtypes.ScheduleType.GPU_ThreadBlock
     ]
-    assert len(lanes) == 1 and lanes[0].gpu_force_syncthreads
+    assert len(lanes) == 1 and lanes[0].schedule.force_syncthreads
 
 
 @pytest.mark.gpu

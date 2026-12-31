@@ -126,7 +126,9 @@ def to_json(obj):
         # Serialize dataclass as a dictionary
         retval = {"type": type(obj).__name__}
         for field in obj.__dataclass_fields__.values():
-            retval[field.name] = to_json(getattr(obj, field.name))
+            value = getattr(obj, field.name)
+            # A frozen dataclass holds sequences as (hashable) tuples, which JSON stores as lists
+            retval[field.name] = [to_json(v) for v in value] if isinstance(value, tuple) else to_json(value)
         return retval
     elif isinstance(obj, attr_enum.ExtensibleAttributeEnum):
         if obj._is_template:

@@ -364,7 +364,7 @@ def distance_zero_refusal(
         return f"{later.label} is no worksharing loop over the same iterations"
     first, then = entry.map, later.map
     static = dtypes.OMPScheduleType.Static
-    if first.omp_schedule != static or then.omp_schedule != static:
+    if any(m.schedule != dtypes.ScheduleType.CPU_Multicore or m.schedule.schedule != static for m in (first, then)):
         return "a thread takes the same iterations of both only under static schedules"
     if len(first.params) != len(then.params) or str(first.range) != str(then.range):
         return f"{then.label} runs other iterations than {first.label}"

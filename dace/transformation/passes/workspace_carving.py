@@ -94,7 +94,7 @@ def mapped_and_zeroed_data(sdfg: SDFG) -> tuple[set[str], set[str]]:
 
 def placeable_type(desc: dt.Data) -> bool:
     """Whether ``desc`` is data an allocation points at: an array, or a device scalar (a host scalar is a value)."""
-    return type(desc) is dt.Array or (type(desc) is dt.Scalar and desc.storage is dtypes.StorageType.GPU_Global)
+    return type(desc) is dt.Array or (type(desc) is dt.Scalar and desc.storage == dtypes.StorageType.GPU_Global)
 
 
 @properties.make_properties
@@ -150,7 +150,9 @@ class CarveTransientsFromWorkspace(ppl.Pass):
                 or not {str(s) for s in symbolic.symlist(desc.total_size)} <= arguments
             ):
                 continue
-            desc.lifetime, desc.pool = dtypes.AllocationLifetime.SDFG, False
+            desc.lifetime = dtypes.AllocationLifetime.SDFG
+            if desc.storage == dtypes.StorageType.GPU_Global:
+                desc.storage = desc.storage.replace(pool=False)
             if offsets:
                 end, bound = end + WORKSPACE_STAGGER, bound + WORKSPACE_STAGGER
             offsets[name], descriptors[name] = end, desc

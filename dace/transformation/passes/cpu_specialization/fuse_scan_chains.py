@@ -361,7 +361,7 @@ def scan_in_blocks(whole: SDFG) -> None:
     one_carry = Memlet(f"{carry}[0]")
     for state, body in ((fold_state, fold), (scan_state, scan)):
         entry, leave = state.add_map(state.label, {param: f"0:{threads}"}, schedule=dtypes.ScheduleType.CPU_Multicore)
-        entry.map.omp_schedule = dtypes.OMPScheduleType.Static
+        entry.map.schedule = entry.map.schedule.replace(schedule=dtypes.OMPScheduleType.Static)
         call_block(state, body, bounds, (entry, leave))
     turns = counted_loop("block_values", turn, "0", threads)
     step = tasklet_state(

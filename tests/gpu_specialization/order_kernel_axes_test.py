@@ -78,7 +78,7 @@ def test_a_constant_contiguous_axis_of_16_is_the_x_of_a_4d_kernel(backend: str, 
         sdfg, entry = copy_kernel("axes_vector_grid", [N, N, N, 16], "C", ["i3", "i0", "i1", "i2"])
         OrderKernelAxes().apply_pass(sdfg, {})
         select_gpu_device_block_size(sdfg)
-        assert entry.map.params == ["i0", "i1", "i2", "i3"] and entry.map.gpu_block_size == block
+        assert entry.map.params == ["i0", "i1", "i2", "i3"] and entry.map.schedule.block_size == tuple(block)
 
 
 def kept(sdfg: dace.SDFG, entry: nodes.MapEntry) -> bool:
@@ -103,7 +103,7 @@ def test_a_kernel_without_a_contiguous_axis_keeps_its_order():
 
 def test_a_block_the_user_set_keeps_the_order():
     sdfg, entry = copy_kernel("axes_user_block", [N, N], "C", ["i1", "i0"])
-    entry.map.gpu_block_size = [8, 4, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=(8, 4, 1))
     assert kept(sdfg, entry)
 
 
@@ -176,14 +176,14 @@ def test_a_block_that_folds_a_row_sum_keeps_folding_it():
     sdfg, entry = row_sum("axes_row_sum", "i")
     assert kept(sdfg, entry)
     select_gpu_device_block_size(sdfg)
-    assert entry.map.gpu_block_size == [512, 1, 1]
+    assert entry.map.schedule.block_size == (512, 1, 1)
 
 
 def test_a_full_sum_folds_along_the_contiguous_axis():
     sdfg, entry = row_sum("axes_full_sum", "0")
     assert OrderKernelAxes().apply_pass(sdfg, {}) == 1
     select_gpu_device_block_size(sdfg)
-    assert entry.map.params == ["j", "i"] and entry.map.gpu_block_size == [512, 1, 1]
+    assert entry.map.params == ["j", "i"] and entry.map.schedule.block_size == (512, 1, 1)
 
 
 # Reproducer (never remove): the kernel of tsvc_2_s126 walked two of its three arrays across threadIdx.x, 1.30 times
@@ -315,13 +315,13 @@ def extents(kernel: nodes.MapEntry) -> list[str]:
 def test_an_atomic_scatter_blocks_the_axis_its_target_is_indexed_by_next_to_the_contiguous_one():
     """``out[blk[n, b, p], jk, idx[n, b, p]] += val[b, jk, p]``: ``n`` and ``b`` are the grid, ``jk, p`` the block."""
     kernel = finalized_kernel(table_scatter, "axes_table_scatter")
-    assert extents(kernel) == ["K", "B", "L", "N"] and kernel.map.gpu_block_size == [16, 16, 1]
+    assert extents(kernel) == ["K", "B", "L", "N"] and kernel.map.schedule.block_size == (16, 16, 1)
 
 
 def test_a_gather_through_the_same_tables_keeps_the_stride_order_and_its_3d_block():
     """The same tables without an atomic: the block still spans the three parameters of the smallest strides."""
     kernel = finalized_kernel(table_gather, "axes_table_gather")
-    assert extents(kernel) == ["K", "B", "L", "N"] and kernel.map.gpu_block_size == [16, 8, 4]
+    assert extents(kernel) == ["K", "B", "L", "N"] and kernel.map.schedule.block_size == (16, 8, 4)
 
 
 if __name__ == "__main__":

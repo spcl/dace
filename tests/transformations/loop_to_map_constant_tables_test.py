@@ -12,6 +12,7 @@ import numpy as np
 
 import dace
 from dace.sdfg.state import LoopRegion
+from dace.transformation.helpers import get_parent_map
 from dace.transformation.passes.constant_tables import ConstantTables
 from dace.transformation.passes.parallelization.parallelize_loops import ParallelizeLoops
 
@@ -158,8 +159,8 @@ def test_two_ice_species_melting_into_one_liquid_lift_as_a_sum_over_the_species_
     canonicalize(sdfg, validate=True, validate_all=False, target="cpu")
     assert loops(sdfg) == 0
     for node, parent in sdfg.all_nodes_recursive():
-        if isinstance(node, nodes.MapEntry):
-            node.map.omp_num_threads = 8
+        if isinstance(node, nodes.MapEntry) and get_parent_map(parent, node) is None:
+            node.map.schedule = dace.ScheduleType.CPU_Multicore(num_threads=8)
     rng = np.random.default_rng(2)
     q, x = rng.standard_normal((5, 4000)), rng.standard_normal((5, 4000))
     expected = q.copy()

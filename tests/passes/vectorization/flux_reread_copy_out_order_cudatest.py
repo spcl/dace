@@ -38,7 +38,7 @@ def flux_reread_kernel() -> dace.SDFG:
     device_lf = st.add_access("gpu_lf")
     st.add_nedge(st.add_read("lf"), device_lf, dace.Memlet(f"lf[0:{ROWS + 1}, 0:{COLS}]"))
     ome, omx = st.add_map("rows", {"jk": f"1:{ROWS + 1}"}, schedule=dace.ScheduleType.GPU_Device)
-    ome.map.gpu_block_size = [ROWS, 1, 1]
+    ome.map.schedule = ome.map.schedule.replace(block_size=(ROWS, 1, 1))
     ime, imx = st.add_map("cols", {"jl": f"0:{COLS}"}, schedule=dace.ScheduleType.Sequential)
     first = st.add_tasklet("first", {"_in": None}, {"_out": None}, "_out = _in")
     mid = st.add_access("gpu_rf")

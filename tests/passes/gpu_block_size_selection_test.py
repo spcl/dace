@@ -3,7 +3,7 @@
 """Structural tests for domain-matched GPU device-map block-size selection.
 
 None of these need a GPU: they build SDFGs, run the selection pass, and inspect
-``map.gpu_block_size`` -- pure SDFG manipulation.
+``map.schedule.block_size`` -- pure SDFG manipulation.
 """
 
 import pytest
@@ -101,7 +101,7 @@ def test_tree_reduction_wcr_map_gets_deep_block():
     sdfg, m = make_wcr_reduction_sdfg()
     with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
         select_gpu_device_block_size(sdfg)
-    assert m.gpu_block_size == [512, 1, 1]
+    assert m.schedule.block_size == (512, 1, 1)
 
 
 def test_wcr_map_uses_default_block_under_main_cpu_codegen():
@@ -110,7 +110,7 @@ def test_wcr_map_uses_default_block_under_main_cpu_codegen():
     sdfg, m = make_wcr_reduction_sdfg()
     with dace.config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
         select_gpu_device_block_size(sdfg)
-    assert m.gpu_block_size == BLOCK_1D
+    assert m.schedule.block_size == tuple(BLOCK_1D)
 
 
 def make_row_reduction_sdfg(target: str):
@@ -133,7 +133,7 @@ def test_a_row_reduction_gets_a_one_row_block():
     sdfg, m = make_row_reduction_sdfg("s[i]")
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
         select_gpu_device_block_size(sdfg)
-    assert m.gpu_block_size == [512, 1, 1]
+    assert m.schedule.block_size == (512, 1, 1)
 
 
 def test_a_column_reduction_keeps_the_domain_block():
@@ -141,7 +141,7 @@ def test_a_column_reduction_keeps_the_domain_block():
     sdfg, m = make_row_reduction_sdfg("s[j]")
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
         select_gpu_device_block_size(sdfg)
-    assert m.gpu_block_size != [512, 1, 1]
+    assert m.schedule.block_size != (512, 1, 1)
 
 
 # Reproducer: Canon fixes and performance work (canon-wip WIP 1-32) (eabfcf9196)
@@ -262,15 +262,15 @@ def test_pass_assigns_2d_square():
     assigned = select_gpu_device_block_size(sdfg)
     # 64 x 64: the constant x of 64 is the block, the rows the grid
     assert assigned == {"kernel_map": [64, 1, 1]}
-    assert device_maps(sdfg)[0].gpu_block_size == [64, 1, 1]
+    assert device_maps(sdfg)[0].schedule.block_size == (64, 1, 1)
 
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
 def test_pass_does_not_override_user_block_size():
     sdfg, me = build_2d_map_sdfg(dtypes.ScheduleType.GPU_Device)
-    me.map.gpu_block_size = [8, 8, 1]
+    me.map.schedule = me.map.schedule.replace(block_size=(8, 8, 1))
     assert select_gpu_device_block_size(sdfg) == {}
-    assert device_maps(sdfg)[0].gpu_block_size == [8, 8, 1]
+    assert device_maps(sdfg)[0].schedule.block_size == (8, 8, 1)
 
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
@@ -291,9 +291,9 @@ def test_gpu_transform_end_to_end():
     sdfg.apply_gpu_transformations()
     dmaps = device_maps(sdfg)
     assert len(dmaps) == 1
-    assert dmaps[0].gpu_block_size is None  # transform leaves it unset
+    assert dmaps[0].schedule.block_size is None  # transform leaves it unset
     select_gpu_device_block_size(sdfg)
-    assert dmaps[0].gpu_block_size == block_2d()
+    assert dmaps[0].schedule.block_size == tuple(block_2d())
 
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
@@ -309,7 +309,7 @@ def test_gpu_transform_1d_end_to_end():
     dmaps = device_maps(sdfg)
     assert len(dmaps) == 1
     select_gpu_device_block_size(sdfg)
-    assert dmaps[0].gpu_block_size == BLOCK_1D
+    assert dmaps[0].schedule.block_size == tuple(BLOCK_1D)
 
 
 # Reproducer: canon: schedule-aware finalize + perf/correctness fixes (snapshot) (9501372125)
@@ -341,7 +341,7 @@ def test_pass_skips_a_kernel_that_already_has_a_thread_block_map():
     # codegen refuses.
     sdfg, kernel, _ = build_kernel_over_inner_map(dtypes.ScheduleType.GPU_ThreadBlock)
     assert select_gpu_device_block_size(sdfg) == {}
-    assert kernel.gpu_block_size is None
+    assert kernel.schedule.block_size is None
 
 
 def test_pass_still_sizes_a_kernel_over_an_untagged_sequential_map():
@@ -350,7 +350,7 @@ def test_pass_still_sizes_a_kernel_over_an_untagged_sequential_map():
     sdfg, kernel, _ = build_kernel_over_inner_map(dtypes.ScheduleType.Sequential)
     # A 64-iteration kernel keeps the 64 threads it can use.
     assert select_gpu_device_block_size(sdfg) == {"kernel": [64, 1, 1]}
-    assert kernel.gpu_block_size == [64, 1, 1]
+    assert kernel.schedule.block_size == (64, 1, 1)
 
 
 def test_the_z_axis_stays_within_the_last_dimension_limit():
@@ -367,7 +367,7 @@ def test_pass_is_idempotent():
     select_gpu_device_block_size(sdfg)
     # Re-running assigns nothing (already set) and preserves the value.
     assert select_gpu_device_block_size(sdfg) == {}
-    assert device_maps(sdfg)[0].gpu_block_size == [64, 1, 1]
+    assert device_maps(sdfg)[0].schedule.block_size == (64, 1, 1)
 
 
 # Reproducer: a kernel whose body is a nested SDFG (ICON velocity tendencies through dace-fortran) hid its accesses
