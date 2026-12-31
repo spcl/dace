@@ -6,6 +6,9 @@ import numpy as np
 import pytest
 
 import dace
+from dace.sdfg.state import StateSubgraphView
+from dace.transformation.helpers import nest_state_subgraph
+from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 
 N = dace.symbol("N")
 ENTRIES = dace.symbol("ENTRIES")
@@ -189,6 +192,27 @@ def test_block_strided_accumulates_per_thread():
     assert np.allclose(cp.asnumpy(norms), np.stack([(A * A).sum(axis=1), (B * B).sum(axis=1)], axis=1))
 
 
+# Reproducer (never remove): the nested SDFG of an accumulated update was rebased while the outer exit was unconnected, so
+# the pass crashed
+def test_block_strided_accumulates_the_updates_of_a_nested_sdfg():
+    sdfg = dace.SDFG("strided_nested_updates")
+    sdfg.add_array("A", [N, WIDTH], dace.float64)
+    sdfg.add_array("sums", [N], dace.float64)
+    state = sdfg.add_state()
+    rows, rows_exit = state.add_map("rows", {"i": "0:N"})
+    columns, columns_exit = state.add_map("columns", {"j": f"0:{WIDTH}"}, schedule=TB)
+    add = state.add_tasklet("add", {"a"}, {"total"}, "total = a")
+    state.add_memlet_path(state.add_read("A"), rows, columns, add, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
+    update = dace.Memlet("sums[i]", wcr="lambda x, y: x + y")
+    state.add_memlet_path(add, columns_exit, rows_exit, state.add_write("sums"), src_conn="total", memlet=update)
+    nest_state_subgraph(sdfg, state, StateSubgraphView(state, [add]))
+    _to_gpu(sdfg, ["i"], [64, 1, 1])
+    _mark_strided(sdfg, ["j"])
+    LowerStridedGPUMaps().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert "sums_acc" in sdfg.arrays
+
+
 @pytest.mark.gpu
 @pytest.mark.new_gpu_codegen_only
 def test_block_strided_maps_accumulate_then_reduce_over_the_block():
@@ -282,6 +306,7 @@ if __name__ == "__main__":
     test_block_strided_dynamic_range()
     test_block_strided_moves_arrays_per_thread()
     test_block_strided_accumulates_per_thread()
+    test_block_strided_accumulates_the_updates_of_a_nested_sdfg()
     test_block_strided_maps_accumulate_then_reduce_over_the_block()
     test_block_strided_moving_updates()
     test_grid_strided_map()

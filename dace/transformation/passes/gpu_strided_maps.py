@@ -152,7 +152,7 @@ def _accumulate_per_thread(state: SDFGState, inner_entry: nodes.MapEntry, outer_
     sdfg = state.sdfg
     inner_exit, outer_exit = state.exit_node(inner_entry), state.exit_node(outer_entry)
     params = set(inner_entry.map.params)
-    inputs, outputs, code = {}, {}, []
+    inputs, outputs, code, moved_updates = {}, {}, [], []
     for edge in list(state.edges_between(inner_exit, outer_exit)):
         identity = _accumulable(state, edge, params)
         if identity is None:
@@ -194,7 +194,7 @@ def _accumulate_per_thread(state: SDFGState, inner_entry: nodes.MapEntry, outer_
             if moved_edge is not new_edge:
                 moved_edge.data.subset.offset(offset, True)
                 moved_edge.data.data = name
-        dealias.rebase_reconnected_edges(moved, offset)
+        moved_updates.append((moved, offset))
 
         # After the loop: one update per element
         if len(elements) == 1:
@@ -230,6 +230,8 @@ def _accumulate_per_thread(state: SDFGState, inner_entry: nodes.MapEntry, outer_
         state.add_edge(accumulator, None, flush, connector, memlet)
     for connector, (exit_connector, memlet, _) in outputs.items():
         state.add_edge(flush, connector, outer_exit, exit_connector, memlet)
+    for moved, offset in moved_updates:  # Asks for scopes, which need the outer exit to be connected
+        dealias.rebase_reconnected_edges(moved, offset)
 
 
 class LowerStridedGPUMaps(ppl.Pass):
