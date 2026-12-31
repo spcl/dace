@@ -187,6 +187,16 @@ def mark_device_queues(sdfg: SDFG) -> None:
                     alias._use_gpu_queue = True
 
 
+def array_view_node(sdfg: SDFG, stream: str) -> tuple[SDFGState, nodes.AccessNode] | None:
+    """A node, and its state, that makes ``stream`` a view of an array. The first node of the stream need not be one: it
+    may empty the stream."""
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            if node.data == stream and is_array_stream_view(sdfg, state, node):
+                return state, node
+    return None
+
+
 def compute_pool_release(top_sdfg: SDFG, pool_release: dict) -> bool:
     """Record in ``pool_release`` where each pooled array is last used and released, as
     ``(sdfg, name) -> (state, terminator nodes)``; an empty terminator set means the end of the state.
@@ -1065,7 +1075,10 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
             ctypedef = "dace::GPUStream<{type}, {is_pow2}>".format(**fmtargs)
             self._dispatcher.defined_vars.add(allocname, DefinedType.Stream, ctypedef)
 
-            if is_array_stream_view(sdfg, dfg, node):
+            view = array_view_node(sdfg, node.data)
+            if view is not None:
+                dfg, node = view
+                cfg, state_id = dfg.parent_graph, dfg.block_id
                 edges = dfg.out_edges(node)
                 if len(edges) > 1:
                     raise NotImplementedError("Cannot handle streams writing to multiple arrays.")
@@ -1177,7 +1190,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
     ) -> None:
         dataname = self.ptr(node.data, nodedesc, sdfg)
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
-            if is_array_stream_view(sdfg, dfg, node):
+            if array_view_node(sdfg, node.data) is not None:
                 callsite_stream.write(f"DACE_GPU_CHECK(dace::FreeGPUArrayStreamView({dataname}));", cfg, state_id, node)
             else:
                 callsite_stream.write(f"DACE_GPU_CHECK(dace::FreeGPUStream({dataname}));", cfg, state_id, node)
