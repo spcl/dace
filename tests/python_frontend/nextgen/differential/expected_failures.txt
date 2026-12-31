@@ -1,8 +1,7 @@
 # Probes that are known to fail: name, status, owner.
 #
-# The owner is the work package of doc/frontend/fix-plan.md that fixes the probe. If a probe needs more than one
-# package, the first one is its main owner; delete the line when the last of them is merged. "none" marks documented
-# differences.
+# The owner names the work that fixes the probe; delete the line when it is merged. "none" marks documented differences
+# (see doc/frontend/differences.rst).
 # probe_test.py runs these probes as strict expected failures: delete the line of a probe that passes.
 # The status "flaky" marks a data race or a read of undefined memory whose result differs between runs; that probe may pass or fail.
 
@@ -13,27 +12,27 @@ int_factorial_overflow                               wrong        none
 
 # probes_numpy
 
-out_of_bounds_slice_clamps                           rejected     none  # documented difference (ruling 23): slices that are always outside of the array are errors
+out_of_bounds_slice_clamps                           rejected     none  # documented difference: slices that are always outside of the array are errors
 
 # probes_callbacks
 
 # probes_reviewers
-runtime_slice_bounds_clamp                           rejected     none  # documented difference (ruling 23): slices that are not in the array raise an IndexError instead of ending with it
+runtime_slice_bounds_clamp                           rejected     none  # documented difference: slices that are not in the array raise an IndexError instead of ending with it
 
 # probes_findings
 non_frontend_f6_exception_in_map                     flaky        none  # documented difference: other threads complete their iterations; found since the harness compares arguments after exceptions
-lowering_core_f4_slice_clamp                         rejected     none  # documented difference (ruling 23): slices that are not in the array raise an IndexError instead of ending with it
+lowering_core_f4_slice_clamp                         rejected     none  # documented difference: slices that are not in the array raise an IndexError instead of ending with it
 semantics_f8_callback_return_hint                    rejected     none  # documented difference: a callback's return hint is checked
 
 # probes_split_python
 
 # probes_split_numpy
 
-out_of_bounds_slice_clamps__0                        rejected     none  # documented difference (ruling 23): slices that are always outside of the array are errors
-out_of_bounds_slice_clamps__1                        rejected     none  # documented difference (ruling 23): slices that are always outside of the array are errors
-out_of_bounds_slice_clamps__2                        rejected     none  # documented difference (ruling 23): slices that are always outside of the array are errors
+out_of_bounds_slice_clamps__0                        rejected     none  # documented difference: slices that are always outside of the array are errors
+out_of_bounds_slice_clamps__1                        rejected     none  # documented difference: slices that are always outside of the array are errors
+out_of_bounds_slice_clamps__2                        rejected     none  # documented difference: slices that are always outside of the array are errors
 
 # probes_split_callbacks
 
 # probes_integration
-blocks_with_incomplete_last_block                    rejected     none  # documented difference (ruling 23): slices that are not in the array raise an IndexError instead of ending with it
+blocks_with_incomplete_last_block                    rejected     none  # documented difference: slices that are not in the array raise an IndexError instead of ending with it

@@ -5,9 +5,9 @@ or hang in generated code fails one test instead of the session.
     pytest probe_test.py -k "rv_"                   # only the probes derived from code reading
     PROBE_FRONTEND=classic pytest probe_test.py     # same probes through the classic frontend
 
-``expected_failures.txt`` lists the probes that are known to fail, with their status and the work package of
-``doc/frontend/fix-plan.md`` that owns them. They are strict expected failures: a probe that starts to pass fails the
-run until its line is deleted. Only the status ``flaky`` (a data race) allows both outcomes.
+``expected_failures.txt`` lists the probes that are known to fail, with their status and owner. They are strict expected
+failures: a probe that starts to pass fails the run until its line is deleted. Only the status ``flaky`` (a data race)
+allows both outcomes.
 """
 
 import os

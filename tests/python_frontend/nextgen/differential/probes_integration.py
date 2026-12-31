@@ -1,7 +1,4 @@
-"""Defects that were found while the work packages were integrated, with the smallest program that shows each of them.
-
-The comments name the item of the brief of WP16 (see ``reports/wp16.md``).
-"""
+"""Defects that were found while the work packages were integrated, with the smallest program that shows each of them."""
 
 import contextlib
 import functools
