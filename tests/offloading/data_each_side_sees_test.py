@@ -253,7 +253,8 @@ def test_a_table_that_a_kernel_reads_through_a_view_is_in_device_memory():
     sdfg = table_through_a_view.to_sdfg()
     sdfg.apply_gpu_transformations(simplify=False)
     assert not sdfg.constants
-    views = [d for d in sdfg.arrays.values() if isinstance(d, dace.data.View)]
+    descs = [node.desc(sdfg) for state in sdfg.states() for node in state.data_nodes()]
+    views = [desc for desc in descs if isinstance(desc, dace.data.View)]
     assert views and all(view.storage == GPU for view in views)
 
 
