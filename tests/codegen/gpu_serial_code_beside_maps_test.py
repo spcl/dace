@@ -586,6 +586,56 @@ def test_the_first_pushed_elements_of_a_stream_are_popped_first(build, resets: i
     np.testing.assert_array_equal(arrays["C"].get(), 1)
 
 
+def update_and_share(update: str) -> Build:
+    """An update of shared state in the same part as a register that every thread needs."""
+
+    def build(body: dace.SDFG) -> None:
+        body.add_transient("val", [1], dace.int32, storage=REGISTER)
+        first = body.add_state("first", is_start_block=True)
+        if update == "pop":
+            body.add_stream("Q", dace.int32, buffer_size=2**10, storage=GLOBAL, transient=True)
+            add_store(first, "o = v", "Q[0]", "val[0]")
+        else:
+            add_store(first, "o = v", "A[0]", "val[0]")
+        if update == "pinned":
+            body.arrays["count"].storage = dtypes.StorageType.CPU_Pinned
+            body.parent_sdfg.arrays["count"].storage = dtypes.StorageType.CPU_Pinned
+            add_store(first, "o = v", "val[0]", "count[0]", SUM)
+        elif update == "push":
+            body.add_stream("Q", dace.int32, buffer_size=2**10, storage=GLOBAL, transient=True)
+            add_store(first, "o = v", "val[0]", "Q[0]")
+        elif update == "own":
+            body.add_transient("own", [64], dace.int32, storage=GLOBAL)
+            add_store(first, "o = v", "val[0]", "own[0]", SUM)
+        reads = {"v": "val[0]", "w": "own[0]"} if update == "own" else {"v": "val[0]"}
+        code = "o = v + w" if update == "own" else "o = v"
+        add_map(body.add_state_after(first), Schedule.GPU_ThreadBlock, THREADS, code, reads, "C[j]")
+
+    return build
+
+
+# Reproducer (never remove): every thread updated pinned memory, pushed to or popped from a stream, or added to an array
+# of its block
+@pytest.mark.old_gpu_codegen_only
+@pytest.mark.parametrize("update", ("pinned", "push", "pop", "own"))
+def test_an_update_that_must_run_once_beside_a_value_of_every_thread_is_refused(update: str) -> None:
+    sdfg, body = dace.SDFG(f"mixed_{update}"), dace.SDFG("body")
+    shapes = {"A": [THREADS], "C": [THREADS], "count": [1]}
+    for owner in (sdfg, body):
+        for array, shape in shapes.items():
+            owner.add_array(array, shape, dace.int32, storage=GLOBAL)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"block": "0:4"}, schedule=Schedule.GPU_Persistent)
+    call = state.add_nested_sdfg(body, dict.fromkeys(shapes), dict.fromkeys(shapes))
+    for array, shape in shapes.items():
+        whole = f"{array}[0:{shape[0]}]"
+        state.add_memlet_path(state.add_read(array), entry, call, dst_conn=array, memlet=dace.Memlet(whole))
+        state.add_memlet_path(call, exit_node, state.add_write(array), src_conn=array, memlet=dace.Memlet(whole))
+    update_and_share(update)(body)
+    with pytest.raises(NotImplementedError, match="states of their own"):
+        NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
+
+
 if __name__ == "__main__":
     for build in (store_the_sum, branch_on_the_sum, update_beside_a_map, store_beside_a_map):
         test_code_beside_nested_device_maps_computes(build)
@@ -616,3 +666,5 @@ if __name__ == "__main__":
     for build, resets in STREAMS:
         test_a_stream_is_emptied_at_most_once(build, resets)
         test_the_first_pushed_elements_of_a_stream_are_popped_first(build, resets)
+    for update in ("pinned", "push", "pop", "own"):
+        test_an_update_that_must_run_once_beside_a_value_of_every_thread_is_refused(update)

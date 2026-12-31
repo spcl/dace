@@ -124,12 +124,22 @@ def who_needs(sdfg: SDFG, name: str) -> str | None:
 
 
 def updates_global_memory(state: SDFGState, component: list[nodes.Node]) -> bool:
-    """Whether ``component`` accumulates into global memory of the program, or writes what it reads there."""
+    """Whether ``component`` pushes to or pops from a stream, accumulates into global or pinned memory, or writes what
+    it reads there of the program."""
+    if uses_stream(state, component):
+        return True
     part = StateSubgraphView(state, component)
     read, written = part.read_and_write_sets()
-    updated = {e.data.data for e in part.edges() if e.data.wcr is not None} | (read & written)
-    descs = [state.sdfg.arrays[name] for name in updated]
-    return any(desc.storage == dtypes.StorageType.GPU_Global and not desc.transient for desc in descs)
+    accumulated = OrderedSet(e.data.data for e in part.edges() if e.data.wcr is not None)
+    shared = (dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned)
+    return any(
+        state.sdfg.arrays[name].storage in shared and (name in accumulated or not state.sdfg.arrays[name].transient)
+        for name in accumulated | (read & written)
+    )
+
+
+def uses_stream(state: SDFGState, component: list[nodes.Node]) -> bool:
+    return any(isinstance(n, nodes.AccessNode) and isinstance(n.desc(state), data.Stream) for n in component)
 
 
 def write_scope(sdfg: SDFG, state: SDFGState, component: list[nodes.Node]) -> str:
@@ -143,7 +153,10 @@ def write_scope(sdfg: SDFG, state: SDFGState, component: list[nodes.Node]) -> st
     shared = sdfg.shared_transients()
     results = [n for n in written if not sdfg.arrays[n].transient or n in shared or n in beside]
     needed = OrderedSet(who_needs(sdfg, name) for name in results or written) - {None}
-    if len(needed) > 1 and "grid" in needed and updates_global_memory(state, component):
+    if uses_stream(state, component):
+        # The grid shares a stream
+        needed.add("grid")
+    if len(needed) > 1 and updates_global_memory(state, component):
         raise NotImplementedError(
             f"State {state.label} of a persistent kernel updates global memory, which happens once, and computes a value "
             f"that several threads need, in the part that writes {list(written)}. Put them into states of their own."
