@@ -189,6 +189,11 @@ class NewGPUCodeGen(CUDACodeGen):
                 'or set compiler.cuda.implementation to "old", which synchronizes the grid between them'
             )
 
+    def _reset_shared(self, dataname, nodedesc, cfg, state_id, node, stream) -> None:
+        # In a loop, other threads may still read what the last iteration left
+        stream.write("__syncthreads();\n")
+        super()._reset_shared(dataname, nodedesc, cfg, state_id, node, stream)
+
     def generate_kernel(
         self,
         sdfg: SDFG,

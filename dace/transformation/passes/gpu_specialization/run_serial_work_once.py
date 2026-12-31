@@ -18,6 +18,8 @@ from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_s
 from dace.transformation.passes.lower_persistent_gpu_maps import is_shared_out, is_spread_over_threads
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel, fits_registers
 
+NUM_POPPED = data.Stream.NUM_POPPED_CONNECTOR
+
 #: The symbol that holds the block of the grid, in the body of a persistent kernel and below
 BLOCK = "__dace_blk"
 
@@ -96,6 +98,12 @@ def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bo
     :raises NotImplementedError: Several threads need a value of ``component``, which updates global memory.
     """
     part = StateSubgraphView(state, list(component))
+    counted = [n.data for n in component if isinstance(n, nodes.AccessNode) and NUM_POPPED in n.out_connectors]
+    if any(state.sdfg.arrays[name].storage == dtypes.StorageType.GPU_Shared for name in written if counted):
+        raise NotImplementedError(
+            f"State {state.label} of a persistent kernel counts what it pops from {counted[0]} into shared memory. Let each "
+            "thread pop an element"
+        )
     inside = [node for node, _ in part.all_nodes_recursive() if isinstance(node, nodes.Tasklet)]
     if any(declares(tasklet, BlockBarrier, BlockCollective, QueueReset) for tasklet in inside):
         return False  # The threads of a block run it together

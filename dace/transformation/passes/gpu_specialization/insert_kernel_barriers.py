@@ -25,6 +25,8 @@ from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.add_threadblock_map import to_3d_dims
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import (
+    PUSH,
+    TEND,
     KernelAccesses,
     Level,
     barrier_between,
@@ -111,8 +113,8 @@ class KernelWalk(ProgramWalk):
             if self.in_block_map and not (first.collective or second.collective):
                 continue
             if level > self.reached:
-                if self.has_barriers:
-                    continue  # Its author has placed them
+                if self.has_barriers or {first.kind, second.kind} == {PUSH, TEND}:
+                    continue  # Its author has placed them, or the threads of a consume scope come back for the element
                 raise ValueError(
                     f"Kernel {self.kernel.map.label}: {second.where} needs a barrier of the {level.name.lower()} after "
                     f"{first.where}, but not all threads get there, because they differ in {self.divergence}. Move "

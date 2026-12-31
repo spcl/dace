@@ -32,8 +32,8 @@ from dace.transformation.passes.gpu_specialization.helpers.program_walk import (
 )
 
 READ, WRITE = "read", "write"
-#: What threads do to a queue. A pop may find it empty while others still push. Who counts what it pops or tends the
-#: tasks of the queue comes back until it is empty.
+#: What threads do to a queue: a pop may find it empty while others still push. A thread that counts what it pops, or the
+#: tasks of the queue, tends it: a consume scope does so in a loop, until no task is left.
 PUSH, POP, TEND = "push to a queue", "pop from a queue", "tend a queue"
 
 
@@ -92,9 +92,7 @@ def barrier_between(first: Access, second: Access) -> Level:
     """The barrier ``second`` needs after ``first``; ``THREAD`` if none."""
     if first.container != second.container and UNKNOWN not in (first.container, second.container):
         return Level.THREAD
-    if first.kind == second.kind != WRITE or (
-        WRITE not in (first.kind, second.kind) and TEND in (first.kind, second.kind)
-    ):
+    if first.kind == second.kind != WRITE or {first.kind, second.kind} == {POP, TEND}:
         return Level.THREAD
     needed = max(first.reach, second.reach)
     if needed == Level.BLOCK:

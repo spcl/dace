@@ -290,6 +290,25 @@ def test_an_update_of_global_memory_happens_once(build, expected):
     assert count.get()[0] == expected
 
 
+# Reproducer (never remove): guarding a pop took the queue away from its count, and the pass crashed (#2259 review 8, B4)
+def test_a_counted_pop_into_shared_memory_is_refused():
+    def build(body):
+        body.add_stream("queue", dace.int32, buffer_size=64, storage=GLOBAL, transient=True)
+        body.add_transient("chunk", [THREADS], dace.int32, storage=SHARED)
+        body.add_scalar("popped", dace.int32, storage=dtypes.StorageType.Register, transient=True)
+        push = body.add_state(is_start_block=True)
+        threads_map(push, THREADS, "o = t", {}, "queue[0]")
+        take = body.add_state_after(push)
+        queue, count = take.add_read("queue"), dace.data.Stream.NUM_POPPED_CONNECTOR
+        queue.add_out_connector(count)
+        chunk = dace.Memlet("queue[0]", other_subset=f"0:{THREADS}", dynamic=True)
+        take.add_nedge(queue, take.add_write("chunk"), chunk)
+        take.add_edge(queue, count, take.add_write("popped"), None, dace.Memlet("popped[0]"))
+
+    with pytest.raises(NotImplementedError, match="counts what it pops"):
+        RunSerialWorkOnce().apply_pass(persistent_kernel("counted", build), {})
+
+
 def guards(region) -> list:
     """The conditions of ``region``, if it is a branch."""
     is_branch = isinstance(region, dace.sdfg.state.ConditionalBlock)
@@ -297,6 +316,7 @@ def guards(region) -> list:
 
 
 if __name__ == "__main__":
+    test_a_counted_pop_into_shared_memory_is_refused()
     for memory in (dtypes.StorageType.Register, SHARED):
         test_an_update_through_memory_of_its_own_runs_once(memory)
         test_an_update_beside_a_value_that_other_threads_need_is_refused(memory)

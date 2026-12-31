@@ -160,6 +160,60 @@ def test_a_pop_waits_for_the_pushes_before_it(pops_in_a_map, schedule, scope):
     assert barrier.scope.name == scope
 
 
+# Reproducer (never remove): the count of a pop hid that it needs the pushes before it (#2259 review 8, B1)
+@pytest.mark.parametrize("schedule, scope", ((Schedule.GPU_Device, "BLOCK"), (Schedule.GPU_Persistent, "GRID")))
+def test_a_pop_that_counts_waits_for_the_pushes_before_it(schedule, scope):
+    def build(inner):
+        inner.add_stream("Q", dace.int32, buffer_size=64, storage=GLOBAL, transient=True)
+        inner.add_scalar("count", dace.int32, storage=REGISTER, transient=True)
+        push = inner.add_state("push", is_start_block=True)
+        block_map(push, "A[t]", "Q[0]")
+        pop = inner.add_state_after(push, "pop")
+        queue = pop.add_read("Q")
+        queue.add_out_connector(dace.data.Stream.NUM_POPPED_CONNECTOR)
+        pop.add_nedge(queue, pop.add_write("v"), dace.Memlet("Q[0]", other_subset="0", dynamic=True))
+        counted = dace.Memlet("count[0]")
+        pop.add_edge(queue, dace.data.Stream.NUM_POPPED_CONNECTOR, pop.add_write("count"), None, counted)
+
+    sdfg = kernel(f"counting_pop_{scope}", build, schedule=schedule)
+    assert InsertKernelBarriers().apply_pass(sdfg, {}) == 1
+    (barrier,) = (node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Sync))
+    assert barrier.scope.name == scope
+
+
+# Reproducer (never remove): the next iteration cleared shared memory that other threads still read (#2259 review 8, B2)
+def test_shared_memory_is_cleared_after_the_last_iteration_has_read_it():
+    def build(inner):
+        loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+        inner.add_node(loop, is_start_block=True)
+        state = loop.add_state(is_start_block=True)
+        block_map(state, "A[t]", "S[t]", SUM)
+        (total,) = (node for node in state.data_nodes() if node.data == "S")
+        total.setzero = True
+        reader = block_map(state, f"S[{THREADS - 1} - t]", "B[t]", SUM)
+        (edge,) = (e for e in state.in_edges(reader) if e.src is not total)
+        state.add_edge(total, None, reader, edge.dst_conn, edge.data)
+        state.remove_node(edge.src)
+
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        code = "".join(obj.clean_code for obj in kernel("cleared", build).generate_code() if obj.title == "CUDA")
+    before_reset = code[code.index("for (k = 0") : code.index("::Reset(")]
+    assert "__syncthreads();" in before_reset
+
+
+# Reproducer (never remove): all arrays in dynamic shared memory counted as one, so the kernel was refused (#2259 review 8, B3)
+@pytest.mark.parametrize("dynamic", (False, True))
+def test_arrays_in_dynamic_shared_memory_are_apart(dynamic):
+    def writes(state):
+        for array in "RST":
+            state.sdfg.arrays[array].storage = dtypes.StorageType.GPU_Shared(dynamic=dynamic)
+        block_map(state, "A[t]", "R[t]")
+        block_map(state, "B[t]", "T[t]")
+
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        diverging_branch(writes, f"apart_{dynamic}").generate_code()
+
+
 def test_copies_without_a_use_need_no_barrier():
     def build(inner):
         state = inner.add_state()
@@ -587,6 +641,11 @@ def test_blocks_do_not_agree_on_their_shared_memory():
 
 
 if __name__ == "__main__":
+    test_a_pop_that_counts_waits_for_the_pushes_before_it(Schedule.GPU_Device, "BLOCK")
+    test_a_pop_that_counts_waits_for_the_pushes_before_it(Schedule.GPU_Persistent, "GRID")
+    test_shared_memory_is_cleared_after_the_last_iteration_has_read_it()
+    for is_dynamic in (False, True):
+        test_arrays_in_dynamic_shared_memory_are_apart(is_dynamic)
     for in_a_map in (False, True):
         test_a_pop_waits_for_the_pushes_before_it(in_a_map, Schedule.GPU_Device, "BLOCK")
         test_a_pop_waits_for_the_pushes_before_it(in_a_map, Schedule.GPU_Persistent, "GRID")
