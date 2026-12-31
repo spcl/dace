@@ -14,6 +14,7 @@ from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 # NOTE: This class extends PatternTransformation directly in order to not show up in the matches
@@ -122,31 +123,57 @@ class DetectLoop(transformation.PatternTransformation):
 
     def can_be_applied(
         self, graph: ControlFlowRegion, expr_index: int, sdfg: sd.SDFG, permissive: bool = False
-    ) -> bool:
+    ) -> bool | Refusal:
         if expr_index == 0:
-            return self.detect_loop(graph, multistate_loop=False, accept_missing_itvar=permissive) is not None
+            if self.detect_loop(graph, multistate_loop=False, accept_missing_itvar=permissive) is None:
+                return Refusal(
+                    "The blocks do not form a loop with a guard that enters the body or exits", self.loop_guard
+                )
+            return True
         elif expr_index == 1:
-            return self.detect_loop(graph, multistate_loop=True, accept_missing_itvar=permissive) is not None
+            if self.detect_loop(graph, multistate_loop=True, accept_missing_itvar=permissive) is None:
+                return Refusal(
+                    "The blocks do not form a loop with a guard that enters the body or exits", self.loop_guard
+                )
+            return True
         elif expr_index == 2:
-            return self.detect_rotated_loop(graph, multistate_loop=False, accept_missing_itvar=permissive) is not None
+            if self.detect_rotated_loop(graph, multistate_loop=False, accept_missing_itvar=permissive) is None:
+                return Refusal(
+                    "The blocks do not form a loop with a latch that repeats the body or exits", self.loop_latch
+                )
+            return True
         elif expr_index == 3:
-            return self.detect_rotated_loop(graph, multistate_loop=True, accept_missing_itvar=permissive) is not None
+            if self.detect_rotated_loop(graph, multistate_loop=True, accept_missing_itvar=permissive) is None:
+                return Refusal(
+                    "The blocks do not form a loop with a latch that repeats the body or exits", self.loop_latch
+                )
+            return True
         elif expr_index == 4:
-            return self.detect_self_loop(graph, accept_missing_itvar=permissive) is not None
+            if self.detect_self_loop(graph, accept_missing_itvar=permissive) is None:
+                return Refusal("The block does not form a loop that repeats only this block or exits", self.loop_begin)
+            return True
         elif expr_index in (5, 7):
-            return (
+            if (
                 self.detect_rotated_loop(
                     graph, multistate_loop=True, accept_missing_itvar=permissive, separate_latch=True
                 )
-                is not None
-            )
+                is None
+            ):
+                return Refusal(
+                    "The blocks do not form a loop with an exit test in front of a separate latch", self.loop_latch
+                )
+            return True
         elif expr_index == 6:
-            return (
+            if (
                 self.detect_rotated_loop(
                     graph, multistate_loop=False, accept_missing_itvar=permissive, separate_latch=True
                 )
-                is not None
-            )
+                is None
+            ):
+                return Refusal(
+                    "The blocks do not form a loop with an exit test in front of a separate latch", self.loop_latch
+                )
+            return True
 
         raise ValueError(f"Invalid expression index {expr_index}")
 

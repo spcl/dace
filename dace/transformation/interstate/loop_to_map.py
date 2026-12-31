@@ -30,6 +30,7 @@ from dace.sdfg.type_inference import infer_expr_type
 from dace.transformation import helpers
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.refusal import Refusal
 
 IndexExpr = str | int | symbolic.SymbolicType
 
@@ -434,24 +435,24 @@ class LoopToMap(xf.MultiStateTransformation):
         step = loop_analysis.get_loop_stride(self.loop)
         itervar = self.loop.loop_variable
         if start is None or end is None or step is None or itervar is None:
-            return False
+            return Refusal("The start, end, step or variable of the loop could not be determined", self.loop)
 
         sset = {}
         sset.update(sdfg.symbols)
         sset.update(sdfg.arrays)
         t = dtypes.result_type_of(infer_expr_type(start, sset), infer_expr_type(step, sset), infer_expr_type(end, sset))
         if not t in dtypes.INTEGER_TYPES:
-            return False
+            return Refusal("The loop variable is not an integer", itervar, t)
 
         # Loops containing break, continue, or returns may not be turned into a map.
         for blk in self.loop.all_control_flow_blocks():
             if isinstance(blk, (BreakBlock, ContinueBlock, ReturnBlock)):
-                return False
+                return Refusal("The loop contains a break, continue or return", blk)
 
         # We cannot handle symbols read from data containers unless they are scalar.
         for expr in (start, end, step):
             if symbolic.contains_sympy_functions(expr):
-                return False
+                return Refusal("The start, end or step of the loop reads a data container or calls a function", expr)
 
         # A range symbol the body assigns moves into the NSDFG while the range does not.
         range_syms: OrderedSet[str] = OrderedSet()
@@ -464,7 +465,7 @@ class LoopToMap(xf.MultiStateTransformation):
         for e in self.loop.all_interstate_edges():
             body_assigned_syms.update(e.data.assignments.keys())
         if range_syms & body_assigned_syms:
-            return False
+            return Refusal("The loop body assigns a symbol that the range of the loop uses", self.loop)
 
         loop_states = set(self.loop.states())
         all_loop_blocks = set(self.loop.all_control_flow_blocks())
@@ -472,7 +473,7 @@ class LoopToMap(xf.MultiStateTransformation):
         # Cannot have StructView in loop body
         for loop_state in loop_states:
             if [n for n in loop_state.data_nodes() if isinstance(n.desc(sdfg), dt.StructureView)]:
-                return False
+                return Refusal("The loop body uses a view of a structure", loop_state)
 
         # At most one iteration cannot carry a dependence; a clamped bound only confuses.
         if loop_analysis.loop_provably_at_most_one_iteration(self.loop):
@@ -518,16 +519,23 @@ class LoopToMap(xf.MultiStateTransformation):
                             fsyms = set()
                         if k in fsyms and k not in symbols_that_may_be_used:
                             # ``k = f(k)`` not assigned earlier reads the previous iteration.
-                            return False
+                            return Refusal(
+                                "A symbol is computed from the value that it has in the previous iteration", k, v
+                            )
                         if k not in fsyms:
                             assigned_symbols.add(k)
                     if assigned_symbols & used_before_assignment:
-                        return False
+                        return Refusal(
+                            "The loop body reads a symbol before an edge assigns it, so it sees the previous iteration",
+                            e,
+                        )
 
                     symbols_that_may_be_used |= e.data.assignments.keys()
         assigned_before_use = symbols_assigned_before_use(self.loop, itervar)
         if assigned_before_use is None:
-            return False
+            return Refusal(
+                "The loop body reads a symbol before assigning it, so the read sees the previous iteration", self.loop
+            )
         symbols_that_may_be_used |= assigned_before_use
 
         # Get access nodes from other states to isolate local loop variables
@@ -563,7 +571,11 @@ class LoopToMap(xf.MultiStateTransformation):
                         if e.data.dynamic and e.data.wcr is None:
                             dst_subset = e.data.get_dst_subset(e, state)
                             if not (dst_subset and _check_range(dst_subset, a, itersym, b, step, extents)):
-                                return False
+                                return Refusal(
+                                    "Several iterations may write the same elements through a dynamic memlet",
+                                    dn.data,
+                                    e.data,
+                                )
 
                         # Unique per iteration: ``a*i+b`` with ``|a| >= 1`` and ``i`` used.
                         if e.data.wcr is None:
@@ -575,7 +587,9 @@ class LoopToMap(xf.MultiStateTransformation):
                                 if ok and not _nested_reads_match_writes(e.src, e.src_conn, itersym, a, b, step):
                                     ok = False
                             if not ok and not permissive:
-                                return False
+                                return Refusal(
+                                    "Several iterations may write the same elements of a container", dn.data, e.data
+                                )
 
                         write_memlets[dn.data].append(e.data)
 
@@ -593,7 +607,11 @@ class LoopToMap(xf.MultiStateTransformation):
                     if itersym not in src_subset.free_symbols:
                         continue
                     if not _check_range(src_subset, a, itersym, b, step) and not permissive:
-                        return False
+                        return Refusal(
+                            "A read of a written container does not advance by at least one element per iteration",
+                            data,
+                            src_subset,
+                        )
 
         varying = loop_varying_symbols(self.loop)
 
@@ -607,7 +625,12 @@ class LoopToMap(xf.MultiStateTransformation):
             for x in range(len(reps)):
                 for y in range(x + 1, len(reps)):
                     if _writes_may_overlap(reps[x], reps[y], itersym, step, start, varying) and not permissive:
-                        return False
+                        return Refusal(
+                            "Two writes to a container may reach the same element in different iterations",
+                            data,
+                            reps[x],
+                            reps[y],
+                        )
 
         # After looping over relevant writes, consider reads that may overlap
         for state in loop_states:
@@ -621,7 +644,7 @@ class LoopToMap(xf.MultiStateTransformation):
                             continue
 
                         src_subset = e.data.get_src_subset(e, state)
-                        if not self.test_read_memlet(
+                        result = self.test_read_memlet(
                             sdfg,
                             state,
                             e,
@@ -634,8 +657,9 @@ class LoopToMap(xf.MultiStateTransformation):
                             e.data,
                             src_subset,
                             varying,
-                        ):
-                            return False
+                        )
+                        if not result:
+                            return result
 
         # Consider reads in inter-state edges (could be in assignments or in condition)
         isread_set: set[memlet.Memlet] = set()
@@ -643,10 +667,11 @@ class LoopToMap(xf.MultiStateTransformation):
             isread_set |= set(e.data.get_read_memlets(sdfg.arrays))
         for mmlt in isread_set:
             if mmlt.data in write_memlets:
-                if not self.test_read_memlet(
+                result = self.test_read_memlet(
                     sdfg, None, None, itersym, itervar, start, end, step, write_memlets, mmlt, mmlt.subset, varying
-                ):
-                    return False
+                )
+                if not result:
+                    return result
 
         # No later edge or block may read these symbols before reassigning them.
         in_order_blocks = list(
@@ -656,7 +681,7 @@ class LoopToMap(xf.MultiStateTransformation):
         reassigned_symbols: set[str] = None
         for oe in graph.out_edges(self.loop):
             if symbols_that_may_be_used & oe.data.read_symbols():
-                return False
+                return Refusal("An edge out of the loop reads the loop variable or a symbol that the loop assigns", oe)
             # Check for symbols that are set by all outgoing edges
             # TODO: Handle case of subset of out_edges
             if reassigned_symbols is None:
@@ -676,13 +701,17 @@ class LoopToMap(xf.MultiStateTransformation):
 
             # Check state contents
             if symbols_that_may_be_used & block.free_symbols:
-                return False
+                return Refusal(
+                    "A block after the loop reads the loop variable or a symbol that the loop assigns", block
+                )
 
             # Check inter-state edges
             reassigned_symbols = None
             for e in block.parent_graph.out_edges(block):
                 if symbols_that_may_be_used & e.data.read_symbols():
-                    return False
+                    return Refusal(
+                        "An edge after the loop reads the loop variable or a symbol that the loop assigns", e
+                    )
 
                 # Check for symbols that are set by all outgoing edges
                 # TODO: Handle case of subset of out_edges
@@ -711,7 +740,7 @@ class LoopToMap(xf.MultiStateTransformation):
         mmlt: memlet.Memlet,
         src_subset: subsets.Range,
         varying: set[str],
-    ):
+    ) -> bool | Refusal:
         from dace.sdfg.propagation import align_memlet, propagate_subset
 
         a = sp.Wild("a", exclude=[itersym])
@@ -720,11 +749,15 @@ class LoopToMap(xf.MultiStateTransformation):
 
         if mmlt.dynamic and mmlt.src_subset.num_elements() != 1:
             # If pointers are involved, give up
-            return False
+            return Refusal("A dynamic memlet may read several elements of a container that the loop writes", mmlt)
         if not _check_range(src_subset, a, itersym, b, step):
             # A loop-invariant read conflicts only if it overlaps a write; defer to below.
             if itersym in src_subset.free_symbols:
-                return False
+                return Refusal(
+                    "A read of a written container does not advance by at least one element per iteration",
+                    data,
+                    src_subset,
+                )
 
         # Always use the source data container for the memlet test
         if state is not None and edge is not None:
@@ -762,7 +795,7 @@ class LoopToMap(xf.MultiStateTransformation):
             pwrite = _sanitize_by_index(indices, pwrite.dst_subset if pwrite.dst_subset is not None else pwrite.subset)
             if subsets.intersects(t_pread, pwrite) is False:
                 continue
-            return False
+            return Refusal("An iteration may read an element that another iteration writes", mmlt, candidate)
 
         return True
 

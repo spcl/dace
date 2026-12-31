@@ -13,6 +13,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDF
 from dace.subsets import intersects
 from dace.transformation import helpers, transformation
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.refusal import Refusal
 
 
 class LoopOverwriteElimination(transformation.MultiStateTransformation):
@@ -55,15 +56,17 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         end = loop_analysis.get_loop_end(self.loop)
         stride = loop_analysis.get_loop_stride(self.loop)
         if start is None or end is None or stride is None:
-            return False
+            return Refusal("The start, end or stride of the loop could not be determined", self.loop)
         # Keeping the last iteration runs the body once, so the loop must provably run at least once.
         runs = (end - start) * stride >= 0
         if not (runs is True or runs is sympy.true):
-            return False
+            return Refusal(
+                "The loop does not provably run at least once with its start, end and stride", start, end, stride
+            )
 
         # Check if any continue, break, or return statements are present in the loop.
         if self.loop.has_break or self.loop.has_continue or self.loop.has_return:
-            return False
+            return Refusal("The loop contains a break, continue or return", self.loop)
 
         # Cached lists
         cfbs = set(self.loop.all_control_flow_blocks())
@@ -119,15 +122,25 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
                 for e in state.out_edges(dn):
                     # If pointers are involved or it's not an overwrite, give up
                     if e.data.dynamic or e.data.wcr is not None:
-                        return False
+                        return Refusal(
+                            "A read of a container used only in the loop is dynamic or resolves write conflicts",
+                            dn.data,
+                            e.data,
+                        )
                     read_subsets.add(e.data.get_src_subset(e, state))
                 for e in state.in_edges(dn):
                     # If pointers are involved or it's not an overwrite, give up
                     if e.data.dynamic or e.data.wcr is not None:
-                        return False
+                        return Refusal(
+                            "A write to a container used only in the loop is dynamic or resolves write conflicts",
+                            dn.data,
+                            e.data,
+                        )
                     write_subsets.add(e.data.get_dst_subset(e, state))
                 if any(not intersects(rs, ws) for rs in read_subsets for ws in write_subsets):
-                    return False
+                    return Refusal(
+                        "A container that is only used in the loop is written and read at different subsets", dn.data
+                    )
 
         # Every write needs to be independent of the loop index.
         write_subsets = {}
@@ -138,13 +151,21 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
                 for e in state.in_edges(dn):
                     # If pointers are involved or it's not an overwrite, give up
                     if e.data.dynamic or e.data.wcr is not None:
-                        return False
+                        return Refusal(
+                            "A write to a container used outside of the loop is dynamic or resolves write conflicts",
+                            dn.data,
+                            e.data,
+                        )
 
                     dst_subset = e.data.get_dst_subset(e, state)
                     for rb, re, _ in dst_subset.ndrange():
                         str_set = {str(s) for s in rb.free_symbols.union(re.free_symbols)}
                         if itervar_dep_syms.intersection(str_set):
-                            return False
+                            return Refusal(
+                                "The subset that the loop writes in a container depends on the loop variable",
+                                dst_subset,
+                                dn.data,
+                            )
 
                     if dn.data not in write_subsets:
                         write_subsets[dn.data] = set()
@@ -158,32 +179,40 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
                 for e in state.out_edges(dn):
                     # If pointers are involved or it's not an overwrite, give up
                     if e.data.dynamic or e.data.wcr is not None:
-                        return False
+                        return Refusal(
+                            "A read of a container that the loop also writes is dynamic or resolves write conflicts",
+                            dn.data,
+                            e.data,
+                        )
 
                     src_subset = copy.deepcopy(e.data.get_src_subset(e, state))
                     src_subset.replace({self.loop.loop_variable: end})
                     # None of write_subsets should lie within the new subset
                     if any(intersects(ws_ss, src_subset) for ws_ss in write_subsets[dn.data]):
-                        return False
+                        return Refusal(
+                            "The last iteration reads elements of a container that the loop also writes",
+                            src_subset,
+                            dn.data,
+                        )
 
         # No conditional edge may depend on the loop variable.
         for edge in interstate_edges:
             if itervar_dep_syms.intersection(edge.data.condition.get_free_symbols()):
-                return False
+                return Refusal("The condition of an edge in the loop depends on the loop variable", edge)
 
         # No conditional block or loop may depend on the loop variable.
         for cfb in cfbs:
             if isinstance(cfb, ConditionalBlock):
                 for cond, _ in cfb.branches:
                     if itervar_dep_syms.intersection(cond.get_free_symbols()):
-                        return False
+                        return Refusal("The condition of a branch in the loop depends on the loop variable", cond, cfb)
             elif isinstance(cfb, LoopRegion):
                 if (
                     itervar_dep_syms.intersection(cfb.init_statement.get_free_symbols())
                     or itervar_dep_syms.intersection(cfb.loop_condition.get_free_symbols())
                     or itervar_dep_syms.intersection(cfb.update_statement.get_free_symbols())
                 ):
-                    return False
+                    return Refusal("The range or condition of a nested loop depends on the loop variable", cfb)
 
         return True
 

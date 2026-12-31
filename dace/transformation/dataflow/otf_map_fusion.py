@@ -19,6 +19,7 @@ from dace.sdfg.state import SDFGState, StateSubgraphView
 from dace.transformation import transformation
 from dace.transformation.dataflow.local_storage import InLocalStorage, OutLocalStorage
 from dace.transformation.dataflow.stream_transient import AccumulateTransient
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -41,25 +42,29 @@ class OTFMapFusion(transformation.SingleStateTransformation):
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         # General conditions
         if not sdfg.arrays[self.array.data].transient:
-            return False
+            return Refusal("The container between the maps is not transient", self.array)
         # Stream elements are pushed and popped in order, not indexed, so they cannot be recomputed on the fly
         if isinstance(sdfg.arrays[self.array.data], dt.Stream):
-            return False
+            return Refusal("The container between the maps is a stream", self.array)
         if graph.out_degree(self.first_map_exit) > 1:
-            return False
+            return Refusal("The first map has more than one output", self.first_map_exit)
         if graph.in_degree(self.array) > 1:
-            return False
+            return Refusal("The container between the maps is written more than once", self.array)
 
         # No non-transients in scope of first map
         first_map_entry = graph.entry_node(self.first_map_exit)
         subgraph = graph.scope_subgraph(first_map_entry, include_entry=True, include_exit=True)
         for dnode in subgraph.data_nodes():
             if not sdfg.arrays[dnode.data].transient:
-                return False
+                return Refusal("The first map uses a container that is not transient", self.first_map_exit, dnode)
 
         # Condition: Equations solvable (dims(first map) <= dims(second map))
         if len(first_map_entry.map.params) > len(self.second_map_entry.map.params):
-            return False
+            return Refusal(
+                "The first map has more parameters than the second map",
+                first_map_entry.map.params,
+                self.second_map_entry.map.params,
+            )
 
         # Condition: Consumed is covered by produced data
         produce_edge = next(graph.edges_between(self.first_map_exit, self.array).__iter__())
@@ -68,7 +73,11 @@ class OTFMapFusion(transformation.SingleStateTransformation):
             read_memlet = edge.data
             write_memlet = produce_edge.data
             if not write_memlet.subset.covers_precise(read_memlet.subset):
-                return False
+                return Refusal(
+                    "The second map reads a subset that the first map does not write",
+                    read_memlet.subset,
+                    write_memlet.subset,
+                )
 
         # First memlets
         first_map_dims = set(self.first_map_exit.map.params)
@@ -77,20 +86,22 @@ class OTFMapFusion(transformation.SingleStateTransformation):
             memlet = edge.data
             # Unique
             if memlet.data in produce_memlets:
-                return False
+                return Refusal("More than one edge in the first map writes to the same container", memlet.data)
 
             # Condition: Consecutive produce
             for access in memlet.subset:
                 _, _, step = access
                 # If we skip, we get undefined points in array
                 if step != 1:
-                    return False
+                    return Refusal("The first map writes a subset with a step other than one", memlet.subset)
 
             # Condition: Constant num_elements
             for dim_num_elements in memlet.subset.size_exact():
                 syms = set(map(str, dim_num_elements.free_symbols))
                 if len(syms.intersection(first_map_dims)) > 0:
-                    return False
+                    return Refusal(
+                        "The size of a subset that the first map writes depends on the map parameters", memlet.subset
+                    )
 
             # WCR
             if memlet.wcr is not None:
@@ -102,7 +113,9 @@ class OTFMapFusion(transformation.SingleStateTransformation):
 
                 # Map defines more dimensions than WCR memlet has
                 if len(real_dimensions) == 0 or len(first_map_dims.difference(real_dimensions)) > 0:
-                    return False
+                    return Refusal(
+                        "The first map reduces over some of its parameters", memlet.subset, first_map_entry.map.params
+                    )
 
             produce_memlets[memlet.data] = memlet
 
@@ -116,7 +129,9 @@ class OTFMapFusion(transformation.SingleStateTransformation):
             for dim_num_elements in memlet.subset.size_exact():
                 if len(set(map(str, dim_num_elements.free_symbols)).intersection(second_map_dims)) > 0:
                     # Num elements in dimension depends on map
-                    return False
+                    return Refusal(
+                        "The size of a subset that the second map reads depends on the map parameters", memlet.subset
+                    )
 
             consume_subset = tuple(memlet.subset.ranges)
 
@@ -127,7 +142,12 @@ class OTFMapFusion(transformation.SingleStateTransformation):
             )
 
             if param_mapping is None:
-                return False
+                return Refusal(
+                    "The parameters of the first map cannot be expressed by those of the second map",
+                    first_map_entry.map.params,
+                    self.second_map_entry.map.params,
+                    memlet.data,
+                )
 
         return True
 

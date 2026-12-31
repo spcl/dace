@@ -11,6 +11,7 @@ from dace.sdfg import utils as sdutil
 from dace.transformation import transformation as pm
 from dace.transformation.dataflow.map_collapse import MapCollapse
 from dace.transformation.dataflow.map_fusion_vertical import MapFusionVertical
+from dace.transformation.refusal import Refusal
 
 
 def _subsets_equal(s1: subsets.Subset, s2: subsets.Subset) -> bool:
@@ -66,18 +67,22 @@ class MapReduceFusion(pm.SingleStateTransformation):
         # `shared_transients()` below only ever reports transients, so a non-transient `in_array`
         # passes every remaining check and silently loses the producer this fusion deletes.
         if not sdfg.arrays[in_array.data].transient:
-            return False
+            return Refusal("The container between the map and the reduction is not transient", in_array)
 
         # The init state below cannot write a View: the edge binding it to the viewed data lives in
         # this state, and its subset may name symbols that only this state's scopes define.
         if reduce_node.identity is not None and not self.no_init and isinstance(sdfg.arrays[out_data], dt.View):
-            return False
+            return Refusal("The reduction needs an initial value and writes to a view", reduce_node, out_data)
 
         # Make sure that the array is only accessed by the map and the reduce
         if any(src != tmap_exit for src, _, _, _, memlet in graph.in_edges(in_array)):
-            return False
+            return Refusal(
+                "The intermediate container is also written by another node than the map", in_array, tmap_exit
+            )
         if any(dest != reduce_node for _, _, dest, _, memlet in graph.out_edges(in_array)):
-            return False
+            return Refusal(
+                "The intermediate container is also read by another node than the reduction", in_array, reduce_node
+            )
 
         # ``apply`` rewrites whichever in-edge of the exit carries the intermediate, and does not care
         # which node produced it -- so this check has to look at the same edge set. Reading only the
@@ -86,7 +91,7 @@ class MapReduceFusion(pm.SingleStateTransformation):
         # nbody does six times per build.
         tmem = next((e.data for e in graph.in_edges(tmap_exit) if e.data.data == in_array.data), None)
         if tmem is None:
-            return False
+            return Refusal("No edge inside the map writes to the intermediate container", in_array)
 
         # Make sure that the transient is not accessed anywhere else
         # in this state or other states
@@ -94,18 +99,28 @@ class MapReduceFusion(pm.SingleStateTransformation):
             len([n for n in graph.nodes() if isinstance(n, nodes.AccessNode) and n.data == in_array.data]) > 1
             or in_array.data in sdfg.shared_transients()
         ):
-            return False
+            return Refusal("The intermediate container is also used elsewhere in the SDFG", in_array)
 
         # If memlet already has WCR and it is different from reduce node,
         # do not match
         if tmem.wcr is not None and tmem.wcr != reduce_node.wcr:
-            return False
+            return Refusal(
+                "The map writes to the intermediate container with a different reduction than the reduce node",
+                in_array,
+                tmem.wcr,
+                reduce_node.wcr,
+            )
 
         # Verify that reduction ranges match tasklet map (allowing symbols with differing assumptions).
         tout_memlet = graph.in_edges(in_array)[0].data
         rin_memlet = graph.out_edges(in_array)[0].data
         if not _subsets_equal(tout_memlet.subset, rin_memlet.subset):
-            return False
+            return Refusal(
+                "The map writes a different subset of the intermediate container than the reduction reads",
+                tout_memlet.subset,
+                in_array,
+                rin_memlet.subset,
+            )
 
         return True
 
@@ -246,15 +261,19 @@ class MapWCRFusion(pm.SingleStateTransformation):
 
         # Make sure that the array is only accessed by the map and the reduce
         if any(src != tmap_exit for src, _, _, _, memlet in graph.in_edges(in_array)):
-            return False
+            return Refusal(
+                "The intermediate container is also written by another node than the first map", in_array, tmap_exit
+            )
         if any(dest != rmap_entry for _, _, dest, _, memlet in graph.out_edges(in_array)):
-            return False
+            return Refusal(
+                "The intermediate container is also read by another node than the second map", in_array, rmap_entry
+            )
 
         # Make sure that there is a reduction in the second map
         rmap_cr = self.rmap_in_cr
         reduce_edge = graph.in_edges(rmap_cr)[0]
         if reduce_edge.data.wcr is None:
-            return False
+            return Refusal("The second map does not perform a reduction", rmap_entry)
 
         # Make sure that the transient is not accessed anywhere else
         # in this state or other states
@@ -262,13 +281,18 @@ class MapWCRFusion(pm.SingleStateTransformation):
             len([n for n in graph.nodes() if isinstance(n, nodes.AccessNode) and n.data == in_array.data]) > 1
             or in_array.data in sdfg.shared_transients()
         ):
-            return False
+            return Refusal("The intermediate container is also used elsewhere in the SDFG", in_array)
 
         # Verify that reduction ranges match tasklet map (allowing symbols with differing assumptions).
         tout_memlet = graph.in_edges(in_array)[0].data
         rin_memlet = graph.out_edges(in_array)[0].data
         if not _subsets_equal(tout_memlet.subset, rin_memlet.subset):
-            return False
+            return Refusal(
+                "The first map writes a different subset of the intermediate container than the second map reads",
+                tout_memlet.subset,
+                in_array,
+                rin_memlet.subset,
+            )
 
         return True
 

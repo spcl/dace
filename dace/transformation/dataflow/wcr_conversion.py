@@ -12,6 +12,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.propagation import propagate_memlets_state
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 class AugAssignToWCR(transformation.SingleStateTransformation):
@@ -88,20 +89,20 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
         tasklet = self.tasklet
         outarr = self.output
         if inarr.data != outarr.data:
-            return False
+            return Refusal("The tasklet reads and writes different containers", inarr, outarr)
 
         # Free tasklet
         if expr_index == 0:
             if graph.entry_node(tasklet) is not None:
-                return False
+                return Refusal("The tasklet is inside a scope", tasklet)
 
             inedges = graph.edges_between(inarr, tasklet)
             if len(graph.edges_between(tasklet, outarr)) > 1:
-                return False
+                return Refusal("More than one edge connects the tasklet to its output", tasklet, outarr)
 
             # Make sure augmented assignment can be fissioned as necessary
             if any(not isinstance(e.src, nodes.AccessNode) for e in graph.in_edges(tasklet)):
-                return False
+                return Refusal("The tasklet has an input that does not come from an access node", tasklet)
 
             outedge = graph.edges_between(tasklet, outarr)[0]
         else:  # Free map
@@ -110,25 +111,31 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
 
             # Only free maps supported for now
             if graph.entry_node(me) is not None:
-                return False
+                return Refusal("The map is inside another scope", me)
 
             inedges = graph.edges_between(me, tasklet)
             if len(graph.edges_between(tasklet, mx)) > 1:
-                return False
+                return Refusal("More than one edge connects the tasklet to the map exit", tasklet, mx)
 
             # Make sure augmented assignment can be fissioned as necessary
             if any(
                 e.src is not me and not isinstance(e.src, nodes.AccessNode)
                 for e in graph.in_edges(me) + graph.in_edges(tasklet)
             ):
-                return False
+                return Refusal(
+                    "The map or the tasklet has an input that does not come from an access node", me, tasklet
+                )
 
             outedge = graph.edges_between(tasklet, mx)[0]
 
             # If in map, only match if the subset is independent of any
             # map indices (otherwise no conflict)
             if not permissive and len(outedge.data.subset.free_symbols & set(me.map.params)) == len(me.map.params):
-                return False
+                return Refusal(
+                    "The tasklet writes to another element in every map iteration, so there is no conflict to resolve",
+                    outedge.data.subset,
+                    me,
+                )
 
         # Get relevant output connector
         outconn = outedge.src_conn
@@ -137,7 +144,11 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
         funcs = "|".join(re.escape(o) for o in AugAssignToWCR._FUNCTIONS)
 
         if tasklet.language is dtypes.Language.Python:
-            return AugAssignToWCR.python_update(tasklet, inedges, outedge) is not None
+            if AugAssignToWCR.python_update(tasklet, inedges, outedge) is None:
+                return Refusal(
+                    "The tasklet does not update the element that it reads with a supported operation", tasklet
+                )
+            return True
         elif tasklet.language is dtypes.Language.CPP:
             cstr = tasklet.code.as_string.strip()
             for edge in inedges:
@@ -168,7 +179,9 @@ class AugAssignToWCR(transformation.SingleStateTransformation):
 
                 return True
 
-        return False
+            return Refusal("The tasklet does not update the element that it reads with a supported operation", tasklet)
+
+        return Refusal("The language of the tasklet is neither Python nor C++", tasklet, tasklet.language)
 
     def apply(self, state: SDFGState, sdfg: SDFG):
         input: nodes.AccessNode = self.input
@@ -397,14 +410,14 @@ class WCRToAugAssign(transformation.SingleStateTransformation):
         else:
             edges = graph.edges_between(self.tasklet, self.map_exit)
         if len(edges) != 1:
-            return False
+            return Refusal("The tasklet does not have exactly one edge to its output or to the map exit", self.tasklet)
         if edges[0].data.wcr is None:
-            return False
+            return Refusal("The output of the tasklet is not a reduction", self.tasklet, edges[0].data)
 
         # If the access subset on the WCR edge is overapproximated (i.e., the access may be dynamic), we do not support
         # swapping to an augmented assignment pattern with this transformation.
         if edges[0].data.subset.num_elements() > edges[0].data.volume or edges[0].data.dynamic is True:
-            return False
+            return Refusal("The memlet of the reduction may write fewer elements than its subset holds", edges[0].data)
 
         return True
 

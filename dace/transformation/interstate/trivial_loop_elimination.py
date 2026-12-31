@@ -7,6 +7,7 @@ from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ControlFlowRegion, LoopRegion
 from dace.transformation import helpers, transformation
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.refusal import Refusal
 
 
 class TrivialLoopElimination(transformation.MultiStateTransformation):
@@ -26,17 +27,22 @@ class TrivialLoopElimination(transformation.MultiStateTransformation):
         end = loop_analysis.get_loop_end(self.loop)
         stride = loop_analysis.get_loop_stride(self.loop)
         if start is None or end is None or stride is None:
-            return False
+            return Refusal("The start, end or stride of the loop could not be determined", self.loop)
 
         # Check if this is a trivial loop.
         try:
             if stride > 0 and start + stride < end + 1:
-                return False
+                return Refusal("The loop runs more than once with its start, end and stride", start, end, stride)
             if stride < 0 and start + stride > end - 1:
-                return False
+                return Refusal("The loop runs more than once with its start, end and stride", start, end, stride)
         except:
             # if the relation can't be determined it's not a trivial loop
-            return False
+            return Refusal(
+                "It cannot be determined whether the loop runs more than once with its start, end and stride",
+                start,
+                end,
+                stride,
+            )
 
         return True
 

@@ -18,6 +18,7 @@ from dace.sdfg.graph import MultiConnectorEdge, SubgraphView
 from dace.sdfg.replace import rename_clashing_tasklet_connectors
 from dace.sdfg.state import LoopRegion
 from dace.transformation import helpers, transformation
+from dace.transformation.refusal import Refusal
 
 
 def _is_view_of(state: SDFGState, node: nodes.Node, viewed: nodes.AccessNode) -> bool:
@@ -161,7 +162,7 @@ class InlineSDFG(transformation.SingleStateTransformation):
     @staticmethod
     def _can_drop_shared_paths(
         state: SDFGState, nested_sdfg: nodes.NestedSDFG, conn: str, no_source: bool, no_sink: bool
-    ) -> bool:
+    ) -> bool | Refusal:
         """
         Checks whether a shared input/output connector (see ``_shared_connectors``) without a source (or sink) access
         node in the nested SDFG can be inlined. In that case, the outer input (or output) memlet path of the connector
@@ -173,26 +174,32 @@ class InlineSDFG(transformation.SingleStateTransformation):
         :param conn: The shared connector name.
         :param no_source: True if the connector has no valid source access node in the nested SDFG.
         :param no_sink: True if the connector has no valid sink access node in the nested SDFG.
-        :return: True if the outer paths can be removed, False otherwise.
+        :return: True if the outer paths can be removed, otherwise a refusal with the reason.
         """
         # Outer producers of the input would otherwise be reconnected into the inlined nodes (or lose their
         # ordering with them), and outer consumers of the output likewise
         if no_source:
             root = state.memlet_path(next(state.in_edges_by_connector(nested_sdfg, conn)))[0].src
             if not isinstance(root, nodes.AccessNode) or state.in_degree(root) > 0:
-                return False
+                return Refusal(
+                    "A connector whose input is computed in the same state has no source access node inside",
+                    conn,
+                )
         if no_sink:
             terminal = state.memlet_path(next(state.out_edges_by_connector(nested_sdfg, conn)))[-1].dst
             if not isinstance(terminal, nodes.AccessNode) or state.out_degree(terminal) > 0:
-                return False
+                return Refusal(
+                    "A connector whose output is used in the same state has no sink access node inside",
+                    conn,
+                )
         return True
 
     def can_be_applied(self, graph: SDFGState, expr_index, sdfg, permissive=False):
         nested_sdfg = self.nested_sdfg
         if nested_sdfg.no_inline:
-            return False
+            return Refusal("The nested SDFG is marked as not to be inlined", nested_sdfg)
         if len(nested_sdfg.sdfg.nodes()) != 1 or not isinstance(nested_sdfg.sdfg.nodes()[0], SDFGState):
-            return False
+            return Refusal("The nested SDFG does not consist of exactly one state", nested_sdfg)
 
         # Ensure every connector has one incoming/outgoing edge and that it
         # is not empty
@@ -200,17 +207,21 @@ class InlineSDFG(transformation.SingleStateTransformation):
         out_connectors = set()
         for edge in graph.in_edges(nested_sdfg):
             if edge.dst_conn in in_connectors:
-                return False
+                return Refusal("An input connector of the nested SDFG has more than one edge", edge.dst_conn)
             if edge.data.is_empty() and not isinstance(edge.src, nodes.EntryNode):
-                return False
+                return Refusal(
+                    "An edge without data leads into the nested SDFG from a node that is not a scope entry", edge
+                )
             # NOTE: Empty memlets do not attach to connectors
             if edge.dst_conn or not edge.data.is_empty():
                 in_connectors.add(edge.dst_conn)
         for edge in graph.out_edges(nested_sdfg):
             if edge.src_conn in out_connectors:
-                return False
+                return Refusal("An output connector of the nested SDFG has more than one edge", edge.src_conn)
             if edge.data.is_empty() and not isinstance(edge.dst, nodes.ExitNode):
-                return False
+                return Refusal(
+                    "An edge without data leads out of the nested SDFG to a node that is not a scope exit", edge
+                )
             # NOTE: Empty memlets do not attach to connectors
             if edge.src_conn or not edge.data.is_empty():
                 out_connectors.add(edge.src_conn)
@@ -230,13 +241,19 @@ class InlineSDFG(transformation.SingleStateTransformation):
                         and nstate.out_degree(node) > 0
                         and (node.data not in in_connectors or nstate.in_degree(node) > 0)
                     ):
-                        return False
+                        return Refusal(
+                            "The nested SDFG is in a scope and uses the data of an output connector after writing it",
+                            node,
+                        )
                     if node.data in in_connectors and any(
                         e.dst.data in all_connectors
                         for e in nstate.out_edges(node)
                         if isinstance(e.dst, nodes.AccessNode)
                     ):
-                        return False
+                        return Refusal(
+                            "The nested SDFG is in a scope and copies an input connector directly to another one",
+                            node,
+                        )
 
         # Ensure that every connector has at least one corresponding access
         # node in the (nested) SDFG. Otherwise, inlining is not possible.
@@ -279,18 +296,22 @@ class InlineSDFG(transformation.SingleStateTransformation):
         # A shared connector may lack a source or sink access node, if its outer path can be dropped safely
         for conn in shared_connectors & ((in_connectors - valid_inpconns) | (out_connectors - valid_outconns)):
             no_source, no_sink = conn not in valid_inpconns, conn not in valid_outconns
-            if not self._can_drop_shared_paths(graph, nested_sdfg, conn, no_source, no_sink):
-                return False
+            result = self._can_drop_shared_paths(graph, nested_sdfg, conn, no_source, no_sink)
+            if not result:
+                return result
             valid_inpconns.add(conn)
             valid_outconns.add(conn)
         if len(valid_inpconns) != len(in_connectors) or len(valid_outconns) != len(out_connectors):
-            return False
+            return Refusal(
+                "A connector of the nested SDFG has no source or sink access node outside of the scopes inside it",
+                nested_sdfg,
+            )
         if len(rem_outconns) > 0:
             # Check if remaining outputs would disconnect anything or can be pruned
             for conn in rem_outconns:
                 for e in graph.out_edges_by_connector(nested_sdfg, conn):
                     if graph.out_degree(e.dst) > 0:
-                        return False
+                        return Refusal("An output that the nested SDFG does not access is used after it", conn, e.dst)
 
         if len(rem_inpconns) > 0:
             for inpconn in list(rem_inpconns):
@@ -303,7 +324,9 @@ class InlineSDFG(transformation.SingleStateTransformation):
             for conn in rem_inpconns:
                 for e in graph.in_edges_by_connector(nested_sdfg, conn):
                     if graph.in_degree(e.src) > 0:
-                        return False
+                        return Refusal(
+                            "An input that the nested SDFG does not access is computed before it", conn, e.src
+                        )
 
         # Legacy nested SDFGs must first be converted with ``dealias.convert_legacy_nested_sdfgs``
         windowed = dealias.windowed_connectors(nested_sdfg.sdfg)
@@ -314,7 +337,10 @@ class InlineSDFG(transformation.SingleStateTransformation):
                 "itself, as nested SDFGs built under the earlier semantics do. Convert them first with "
                 "`dace.sdfg.dealias.convert_legacy_nested_sdfgs(sdfg)`."
             )
-            return False
+            return Refusal(
+                "Connectors of the nested SDFG describe a window of the outer container instead of the container",
+                windowed,
+            )
 
         return True
 
@@ -1064,7 +1090,9 @@ class InlineTransients(transformation.SingleStateTransformation):
         nsdfg = self.nsdfg
 
         candidates = InlineTransients._candidates(sdfg, graph, nsdfg)
-        return len(candidates) > 0
+        if len(candidates) == 0:
+            return Refusal("The nested SDFG is not connected to a transient that is used nowhere else", nsdfg)
+        return True
 
     def apply(self, state: SDFGState, sdfg: SDFG):
         nsdfg_node: nodes.NestedSDFG = self.nsdfg
@@ -1140,7 +1168,7 @@ class RefineNestedAccess(transformation.SingleStateTransformation):
         return [sdutil.node_path_graph(cls.nsdfg)]
 
     def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False):
-        return False
+        return Refusal("The transformation is deprecated and no longer applies to any nested SDFG", self.nsdfg)
 
     def apply(self, state: SDFGState, sdfg: SDFG):
         raise NotImplementedError(

@@ -5,6 +5,7 @@ import dace
 from dace import properties, transformation
 from dace.sdfg import SDFG, nodes, propagation
 from dace.transformation.dataflow import map_fusion_helper as mfhelper
+from dace.transformation.refusal import Refusal
 
 
 @properties.make_properties
@@ -127,7 +128,7 @@ class MapFusionHorizontal(transformation.SingleStateTransformation):
         expr_index: int,
         sdfg: dace.SDFG,
         permissive: bool = False,
-    ) -> bool:
+    ) -> bool | Refusal:
         # NOTE: The after this point it is not legal to access the matched nodes
         first_map_entry: nodes.MapEntry = self.first_parallel_map_entry
         second_map_entry: nodes.MapEntry = self.second_parallel_map_entry
@@ -139,17 +140,17 @@ class MapFusionHorizontal(transformation.SingleStateTransformation):
         #  while the other is inside another one.
         scope = graph.scope_dict()
         if scope[first_map_entry] != scope[second_map_entry]:
-            return False
+            return Refusal("The two maps are not in the same scope", first_map_entry, second_map_entry)
 
         # Test if they have they share a node as direct ancestor.
         if self.only_if_common_ancestor:
             first_ancestors: set[nodes.Node] = {e1.src for e1 in graph.in_edges(first_map_entry)}
             if not any(e2.src in first_ancestors for e2 in graph.in_edges(second_map_entry)):
-                return False
+                return Refusal("The two maps do not read from a common node", first_map_entry, second_map_entry)
 
         # We will now check if the two maps are parallel.
         if not mfhelper.is_parallel(graph=graph, node1=first_map_entry, node2=second_map_entry):
-            return False
+            return Refusal("One of the two maps depends on the other one", first_map_entry, second_map_entry)
 
         # Check the structural properties of the Maps. The function will return
         #  the `dict` that describes how the parameters must be renamed (for caching)
@@ -163,7 +164,11 @@ class MapFusionHorizontal(transformation.SingleStateTransformation):
             only_toplevel_maps=self.only_toplevel_maps,
         )
         if param_repl is None:
-            return False
+            return Refusal(
+                "The two maps differ in schedule or scope, are at the wrong nesting level, or have different ranges",
+                first_map_entry,
+                second_map_entry,
+            )
 
         return True
 

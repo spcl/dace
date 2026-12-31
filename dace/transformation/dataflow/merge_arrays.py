@@ -3,6 +3,7 @@ from dace.sdfg import SDFGState, nodes, utils
 from dace.sdfg.graph import OrderedDiGraph
 from dace.sdfg.propagation import propagate_memlet
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 class InMergeArrays(transformation.SingleStateTransformation):
@@ -32,28 +33,28 @@ class InMergeArrays(transformation.SingleStateTransformation):
         arr1 = self.array1
         arr2 = self.array2
         if arr1.data != arr2.data:
-            return False
+            return Refusal("The two access nodes refer to different containers", arr1, arr2)
 
         # Ensure only arr1's node ID contains incoming edges
         if graph.in_degree(arr2) > 0:
-            return False
+            return Refusal("The second access node has incoming edges", arr2)
 
         # Ensure arr1 and arr2's node IDs are ordered (avoid duplicates)
         arr1_id = graph.node_id(self.array1)
         arr2_id = graph.node_id(self.array2)
         if graph.in_degree(arr1) == 0 and graph.in_degree(arr2) == 0 and arr1_id >= arr2_id:
-            return False
+            return Refusal("The two access nodes are matched in the opposite order", arr1, arr2)
 
         map = self.map_entry
 
         # If array's connector leads directly to map, skip it
         if all(e.dst_conn and not e.dst_conn.startswith("IN_") for e in graph.edges_between(arr1, map)):
-            return False
+            return Refusal("The first access node only provides the range of the map", arr1, map)
         if all(e.dst_conn and not e.dst_conn.startswith("IN_") for e in graph.edges_between(arr2, map)):
-            return False
+            return Refusal("The second access node only provides the range of the map", arr2, map)
 
         if any(e.dst != map for e in graph.out_edges(arr1)) or any(e.dst != map for e in graph.out_edges(arr2)):
-            return False
+            return Refusal("One of the two access nodes is also read by another node than the map", arr1, arr2, map)
 
         # Ensure arr1 and arr2 are the first two incoming nodes (avoid further
         # duplicates)
@@ -68,7 +69,9 @@ class InMergeArrays(transformation.SingleStateTransformation):
             and graph.in_degree(e.src) == 0
         }
         if any(nid < arr1_id or nid < arr2_id for nid in all_source_nodes):
-            return False
+            return Refusal(
+                "Another access node of the same container comes before one of the two access nodes", arr1, arr2
+            )
 
         return True
 
@@ -150,20 +153,20 @@ class OutMergeArrays(transformation.SingleStateTransformation):
         arr1 = self.array1
         arr2 = self.array2
         if arr1.data != arr2.data:
-            return False
+            return Refusal("The two access nodes refer to different containers", arr1, arr2)
 
         # Ensure only arr1's node ID contains outgoing edges
         if graph.out_degree(arr2) > 0:
-            return False
+            return Refusal("The second access node has outgoing edges", arr2)
 
         # Ensure arr1 and arr2's node IDs are ordered (avoid duplicates)
         if graph.out_degree(arr1) == 0 and graph.out_degree(arr2) == 0 and arr1_id >= arr2_id:
-            return False
+            return Refusal("The two access nodes are matched in the opposite order", arr1, arr2)
 
         map = self.map_exit
 
         if any(e.src != map for e in graph.in_edges(arr1)) or any(e.src != map for e in graph.in_edges(arr2)):
-            return False
+            return Refusal("One of the two access nodes is also written by another node than the map", arr1, arr2, map)
 
         # Ensure arr1 and arr2 are the first two sink nodes (avoid further
         # duplicates)
@@ -178,7 +181,9 @@ class OutMergeArrays(transformation.SingleStateTransformation):
             and graph.out_degree(e.dst) == 0
         }
         if any(nid < arr1_id or nid < arr2_id for nid in all_sink_nodes):
-            return False
+            return Refusal(
+                "Another access node of the same container comes before one of the two access nodes", arr1, arr2
+            )
 
         return True
 
@@ -251,7 +256,7 @@ class MergeSourceSinkArrays(transformation.SingleStateTransformation):
         is_source = graph.in_degree(arr1) == 0
         is_sink = graph.out_degree(arr1) == 0
         if not is_source and not is_sink:
-            return False
+            return Refusal("The access node is neither a source nor a sink of the state", arr1)
 
         # Ensure array is either a source or sink node, and the first instance of that array
         found = False
@@ -260,7 +265,10 @@ class MergeSourceSinkArrays(transformation.SingleStateTransformation):
             if node.data == arr1.data:
                 if node is arr1:
                     if found:
-                        return False
+                        return Refusal(
+                            "Another source or sink access node of the same container comes before the access node",
+                            arr1,
+                        )
                     else:
                         first = True
                     found = True
@@ -275,7 +283,7 @@ class MergeSourceSinkArrays(transformation.SingleStateTransformation):
                             return True
                         found = True
                         continue
-        return False
+        return Refusal("The container has no other access node that is a source or sink of the state", arr1)
 
     def apply(self, graph, sdfg):
         array = self.array1

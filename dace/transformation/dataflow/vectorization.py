@@ -8,6 +8,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import ScopeSubgraphView
 from dace.transformation import transformation
 from dace.transformation.helpers import replicate_scope
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -57,17 +58,17 @@ class Vectorization(transformation.SingleStateTransformation):
         # Only accept scopes that have one internal tasklet
         scope = graph.scope_subgraph(map_entry, False, False)
         if len(scope.nodes()) != 1:
-            return False
+            return Refusal("The map does not contain exactly one node", map_entry)
         tasklet = scope.nodes()[0]
         if not isinstance(tasklet, nodes.Tasklet):
-            return False
+            return Refusal("The only node in the map is not a tasklet", tasklet)
 
         param = map_entry.map.params[-1]
         found = False
 
         # Strided maps cannot be vectorized
         if map_entry.map.range[-1][2] != 1 and self.strided_map:
-            return False
+            return Refusal("The last dimension of the map has a step other than one", map_entry.map.range[-1])
 
         # Check if all edges, adjacent to the tasklet,
         # use the parameter in their contiguous dimension.
@@ -87,7 +88,7 @@ class Vectorization(transformation.SingleStateTransformation):
 
             # If already vectorized or a pointer, do not apply
             if isinstance(conntype, (dtypes.vector, dtypes.pointer)):
-                return False
+                return Refusal("A connector of the tasklet is already a vector or a pointer", tasklet, conntype)
 
             try:
                 for idx, expr in enumerate(subset):
@@ -99,7 +100,12 @@ class Vectorization(transformation.SingleStateTransformation):
                                 if array.strides[idx] == 1:
                                     found = True
                                 else:
-                                    return False
+                                    return Refusal(
+                                        "The last map parameter indexes a dimension whose stride is not one",
+                                        param,
+                                        e.data,
+                                        array.strides[idx],
+                                    )
                     else:
                         expr = symbolic.pystr_to_symbolic(expr)
                         symbols = expr.free_symbols
@@ -107,11 +113,20 @@ class Vectorization(transformation.SingleStateTransformation):
                             if array.strides[idx] == 1:
                                 found = True
                             else:
-                                return False
+                                return Refusal(
+                                    "The last map parameter indexes a dimension whose stride is not one",
+                                    param,
+                                    e.data,
+                                    array.strides[idx],
+                                )
             except TypeError:  # cannot determine truth value of Relational
-                return False
+                return Refusal(
+                    "The subset or the strides of a memlet of the tasklet cannot be analyzed", e.data, array.strides
+                )
 
-        return found
+        if not found:
+            return Refusal("No memlet of the tasklet is indexed by the last map parameter", tasklet, param)
+        return True
 
     def apply(self, graph: SDFGState, sdfg: SDFG):
         map_entry = self.map_entry

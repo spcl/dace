@@ -14,6 +14,7 @@ from dace.sdfg.nodes import NestedSDFG
 from dace.sdfg.state import AbstractControlFlowRegion, ControlFlowRegion, LoopRegion, SDFGState
 from dace.transformation import transformation as xf
 from dace.transformation.passes.analysis import loop_analysis
+from dace.transformation.refusal import Refusal
 
 
 @make_properties
@@ -47,17 +48,17 @@ class LoopUnroll(xf.MultiStateTransformation):
         step = loop_analysis.get_loop_stride(self.loop)
         itervar = self.loop.loop_variable
         if start is None or end is None or step is None or itervar is None:
-            return False
+            return Refusal("The start, end, step or variable of the loop could not be determined", self.loop)
 
         # If loop stride is not specialized or constant-sized, fail
         if symbolic.issymbolic(step, sdfg.constants):
-            return False
+            return Refusal("The step of the loop is not a constant", step)
         # A zero stride never advances the iterate: no finite unrolling.
         if symbolic.evaluate(step, sdfg.constants) == 0:
-            return False
+            return Refusal("The step of the loop is zero", step)
         # If loop range diff is not constant-sized, fail
         if symbolic.issymbolic(end - start, sdfg.constants):
-            return False
+            return Refusal("The number of iterations of the loop is not a constant", start, end)
         return True
 
     def apply(self, graph: ControlFlowRegion, sdfg):

@@ -9,6 +9,34 @@ did not apply reads the refusal.
 
 from typing import Any, Optional
 
+from dace import InterstateEdge, properties
+from dace.sdfg import graph as gr
+
+
+def describe(element: Any) -> str:
+    """
+    Names a part of a program in the text of a refusal.
+
+    Edges and code blocks have no text of their own, so an edge is shown by the nodes it connects and what it
+    carries, an interstate edge by its condition and assignments, and a code block by its code.
+
+    :param element: A node, edge, block, name, expression or any other object that a refusal refers to.
+    :return: A short text for the element.
+    """
+    if isinstance(element, gr.MultiConnectorEdge):
+        source = str(element.src) if element.src_conn is None else f"{element.src}.{element.src_conn}"
+        destination = str(element.dst) if element.dst_conn is None else f"{element.dst}.{element.dst_conn}"
+        return f"{source} -> {destination} ({describe(element.data)})"
+    if isinstance(element, gr.Edge):
+        return f"{element.src} -> {element.dst} ({describe(element.data)})"
+    if isinstance(element, InterstateEdge):
+        parts = [] if element.is_unconditional() else [element.condition.as_string]
+        parts.extend(f"{name} = {value}" for name, value in element.assignments.items())
+        return "; ".join(parts) or "unconditional"
+    if isinstance(element, properties.CodeBlock):
+        return element.as_string
+    return str(element)
+
 
 class Refusal:
     """
@@ -54,7 +82,7 @@ class Refusal:
     def __str__(self) -> str:
         text = self.reason
         if self.elements:
-            text += ": " + ", ".join(str(element) for element in self.elements)
+            text += ": " + ", ".join(describe(element) for element in self.elements)
         if self.cause is not None:
             text += f" ({self.cause})"
         return text

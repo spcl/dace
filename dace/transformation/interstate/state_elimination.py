@@ -11,6 +11,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import InterstateEdge
 from dace.sdfg.state import ControlFlowRegion
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 
 
 class EndStateElimination(transformation.MultiStateTransformation):
@@ -33,18 +34,18 @@ class EndStateElimination(transformation.MultiStateTransformation):
 
         # If this is an end state, there are no outgoing edges
         if len(out_edges) != 0:
-            return False
+            return Refusal("The state is not an end state, as it has outgoing edges", state)
 
         # We only match end states with one source and no conditions
         if len(in_edges) != 1:
-            return False
+            return Refusal("The state does not have exactly one incoming edge", state)
         edge = in_edges[0]
         if not edge.data.is_unconditional():
-            return False
+            return Refusal("The edge into the state has a condition", edge)
 
         # Only empty states can be eliminated
         if state.number_of_nodes() > 0:
-            return False
+            return Refusal("The state is not empty", state)
 
         return True
 
@@ -77,29 +78,29 @@ class StartStateElimination(transformation.MultiStateTransformation):
 
         # The transformation applies only to nested SDFGs
         if not isinstance(graph, SDFG) or not graph.parent:
-            return False
+            return Refusal("The state is not at the top level of a nested SDFG", state)
 
         # Only empty states can be eliminated
         if state.number_of_nodes() > 0:
-            return False
+            return Refusal("The state is not empty", state)
 
         out_edges = graph.out_edges(state)
         in_edges = graph.in_edges(state)
 
         # If this is a start state, there are no incoming edges
         if len(in_edges) != 0:
-            return False
+            return Refusal("The state is not a start state, as it has incoming edges", state)
 
         # We only match start states with one sink and no conditions
         if len(out_edges) != 1:
-            return False
+            return Refusal("The state does not have exactly one outgoing edge", state)
         edge = out_edges[0]
         if not edge.data.is_unconditional():
-            return False
+            return Refusal("The edge out of the state has a condition", edge)
         # Assignments that make descriptors into symbols cannot be eliminated
         for assign in edge.data.assignments.values():
             if graph.arrays.keys() & (symbolic.free_symbols_and_functions(assign) | symbolic.arrays(assign)):
-                return False
+                return Refusal("An assignment on the edge out of the state reads a data container", assign)
 
         return True
 
@@ -152,14 +153,14 @@ class StateAssignElimination(transformation.MultiStateTransformation):
 
         # We only match end states with one source and at least one assignment
         if len(in_edges) != 1:
-            return False
+            return Refusal("The state does not have exactly one incoming edge", state)
         edge = in_edges[0]
 
         assignments_to_consider = _assignments_to_consider(sdfg, edge)
 
         # No assignments to eliminate
         if len(assignments_to_consider) == 0:
-            return False
+            return Refusal("The edge into the state has no assignments that are independent of data containers", edge)
 
         # If this is an end state, there are no other edges to consider
         if len(out_edges) == 0:
@@ -171,14 +172,14 @@ class StateAssignElimination(transformation.MultiStateTransformation):
             if e is edge:
                 continue
             if e.data.free_symbols & akeys:
-                return False
+                return Refusal("A symbol assigned on the edge into the state is used on another edge", edge, e)
 
         # If used in any state that is not the current one, fail
         for s in sdfg.states():
             if s is state:
                 continue
             if s.free_symbols & akeys:
-                return False
+                return Refusal("A symbol assigned on the edge into the state is used in another state", edge, s)
 
         return True
 
@@ -251,15 +252,15 @@ class SymbolAliasPromotion(transformation.MultiStateTransformation):
         # 1. First state must have unique input edge.
         in_fedges = graph.in_edges(fstate)
         if len(in_fedges) != 1:
-            return False
+            return Refusal("The first state does not have exactly one incoming edge", fstate)
         in_edge = in_fedges[0].data
         # 2. There must be a unique edge from the first state to the second
         # one and no edge from the second state to the first one.
         edges = graph.edges_between(fstate, sstate)
         if len(edges) != 1:
-            return False
+            return Refusal("The two states are not connected by exactly one edge", fstate, sstate)
         if len(graph.edges_between(sstate, fstate)) > 1:
-            return False
+            return Refusal("More than one edge leads from the second state back to the first state", sstate, fstate)
 
         edge = edges[0].data
         in_edge = in_fedges[0].data
@@ -291,7 +292,10 @@ class SymbolAliasPromotion(transformation.MultiStateTransformation):
 
         # No assignments to promote
         if len(to_consider) == 0:
-            return False
+            return Refusal(
+                "The edge between the two states has no assignment of a symbol or scalar that can be propagated",
+                edges[0],
+            )
 
         return True
 
@@ -346,29 +350,29 @@ class HoistState(transformation.SingleStateTransformation):
 
         # Must be a free nested SDFG
         if graph.entry_node(nsdfg) is not None:
-            return False
+            return Refusal("The nested SDFG is inside a scope", nsdfg)
 
         # Must have two states with an empty source state.
         # Otherwise structured control flow (loop init states, for example)
         # may be broken.
         if not permissive:
             if nsdfg.sdfg.number_of_nodes() != 2:
-                return False
+                return Refusal("The nested SDFG does not consist of exactly two states", nsdfg)
             if nsdfg.sdfg.start_state.number_of_nodes() != 0:
-                return False
+                return Refusal("The start state of the nested SDFG is not empty", nsdfg)
             if any(not isinstance(x, SDFGState) for x in nsdfg.sdfg.nodes()):
-                return False
+                return Refusal("The nested SDFG contains control flow blocks other than states", nsdfg)
 
         # Must have at least two states with a hoistable source state
         if nsdfg.sdfg.number_of_nodes() < 2:
-            return False
+            return Refusal("The nested SDFG has fewer than two states", nsdfg)
         # Source state must not lead to more than one state or be conditional
         source_state = nsdfg.sdfg.start_state
         if nsdfg.sdfg.out_degree(source_state) != 1:
-            return False
+            return Refusal("The start state of the nested SDFG does not have exactly one outgoing edge", source_state)
         nisedge = nsdfg.sdfg.out_edges(source_state)[0]
         if not nisedge.data.is_unconditional():
-            return False
+            return Refusal("The edge out of the start state of the nested SDFG has a condition", nisedge)
 
         # Keep all data descriptors to check for potential issues
         data_to_check: set[str] = set()
@@ -379,7 +383,7 @@ class HoistState(transformation.SingleStateTransformation):
             sym = str(sym)
             if sym in nsdfg.sdfg.arrays:
                 if nsdfg.sdfg.arrays[sym].transient:  # Cannot keep transient
-                    return False
+                    return Refusal("The edge out of the start state of the nested SDFG reads a transient", nisedge, sym)
                 data_to_check.add(sym)
 
         # Add data descriptors from access nodes
@@ -388,7 +392,7 @@ class HoistState(transformation.SingleStateTransformation):
             desc = nsdfg.sdfg.arrays[dnode.data]
             # Cannot hoist state with transient
             if not isinstance(desc, dt.View) and desc.transient:
-                return False
+                return Refusal("The start state of the nested SDFG uses a transient", source_state, dnode.data)
 
         # Nested SDFG surrounding edges must contain all of the array
         # TODO(later): Allow this case (with offsetting)
@@ -397,12 +401,18 @@ class HoistState(transformation.SingleStateTransformation):
             if e.dst_conn in data_to_check:
                 outer_data_to_check.add(e.data.data)
                 if any(me != 0 for me in e.data.subset.min_element()):
-                    return False
+                    return Refusal(
+                        "An input that the start state uses does not begin at the start of its container",
+                        e.data,
+                    )
         for e in graph.out_edges(nsdfg):
             if e.src_conn in data_to_check:
                 outer_data_to_check.add(e.data.data)
                 if any(me != 0 for me in e.data.subset.min_element()):
-                    return False
+                    return Refusal(
+                        "An output that the start state uses does not begin at the start of its container",
+                        e.data,
+                    )
 
         # Data validity checks for descriptors in data_to_check:
         # 1. Path to nested SDFG must not go through descriptors,
@@ -418,9 +428,16 @@ class HoistState(transformation.SingleStateTransformation):
                 if nx.has_path(graph._nx, dnode, nsdfg):
                     # NOT OK, some path goes through access node to SDFG,
                     # so state cannot safely be hoisted
-                    return False
+                    return Refusal(
+                        "A container that the start state uses is accessed on a path to the nested SDFG",
+                        dnode,
+                        nsdfg,
+                    )
                 # NOT OK, access node used independently from nsdfg
-                return False
+                return Refusal(
+                    "A container that the start state uses is also accessed independently of the nested SDFG",
+                    dnode,
+                )
 
         return True
 
@@ -507,14 +524,14 @@ class TrueConditionElimination(transformation.MultiStateTransformation):
         edge = graph.edges_between(a, b)[0]
 
         if edge.data.is_unconditional():
-            return False
+            return Refusal("The edge between the two states has no condition", edge)
 
         # Evaluate condition
         scond = edge.data.condition_sympy()
         if scond == True:
             return True
 
-        return False
+        return Refusal("The condition of the edge between the two states is not always true", edge)
 
     def apply(self, graph: ControlFlowRegion, sdfg: SDFG):
         a: SDFGState = self.state_a
@@ -543,22 +560,24 @@ class FalseConditionElimination(transformation.MultiStateTransformation):
 
         # Only apply in cases where DeadStateElimination wouldn't
         if len(in_edges) <= 1:
-            return False
+            return Refusal(
+                "The second state has no other incoming edge, so removing the edge would make it unreachable", b
+            )
 
         # Directed graph has only one edge between two nodes
         edge = graph.edges_between(a, b)[0]
 
         if edge.data.assignments:
-            return False
+            return Refusal("The edge between the two states has assignments", edge)
         if edge.data.is_unconditional():
-            return False
+            return Refusal("The edge between the two states has no condition", edge)
 
         # Evaluate condition
         scond = edge.data.condition_sympy()
         if scond == False:
             return True
 
-        return False
+        return Refusal("The condition of the edge between the two states is not always false", edge)
 
     def apply(self, graph: ControlFlowRegion, sdfg: SDFG):
         a: SDFGState = self.state_a

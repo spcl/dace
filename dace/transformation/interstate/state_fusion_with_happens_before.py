@@ -12,6 +12,7 @@ from dace.sdfg.state import ControlFlowRegion, SDFGState
 from dace.sdfg.validation import InvalidSDFGEdgeError, validate_state
 from dace.transformation import transformation
 from dace.transformation.interstate.state_fusion import StateFusion
+from dace.transformation.refusal import Refusal
 
 
 # Helper class for finding connected component correspondences
@@ -154,12 +155,13 @@ class StateFusionExtended(transformation.MultiStateTransformation):
         # half-filled recorder behind.
         self._connections_to_make.clear()
         self._matched_permissive = permissive
-        if self._check_fusible(graph, sdfg, permissive):
+        result = self._check_fusible(graph, sdfg, permissive)
+        if result:
             return True
         self._connections_to_make.clear()
-        return False
+        return result
 
-    def _check_fusible(self, graph, sdfg, permissive: bool) -> bool:
+    def _check_fusible(self, graph, sdfg, permissive: bool) -> bool | Refusal:
         first_state: SDFGState = self.first_state
         second_state: SDFGState = self.second_state
 
@@ -169,26 +171,36 @@ class StateFusionExtended(transformation.MultiStateTransformation):
         # First state must have only one output edge (with dst the second
         # state).
         if len(out_edges) != 1:
-            return False
+            return Refusal("The first state does not have exactly one outgoing edge", first_state)
         # If both states have more than one incoming edge, some control flow
         # may become ambiguous
         if len(in_edges) > 1 and graph.in_degree(second_state) > 1:
-            return False
+            return Refusal("Both states have more than one incoming edge", first_state, second_state)
         # The interstate edge must not have a condition.
         if not out_edges[0].data.is_unconditional():
-            return False
+            return Refusal("The edge between the two states has a condition", out_edges[0])
         # The interstate edge may have assignments, as long as there are input
         # edges to the first state that can absorb them.
         if out_edges[0].data.assignments:
             if not in_edges:
-                return False
+                return Refusal(
+                    "No edge into the first state could take over the assignments on the edge between the states",
+                    out_edges[0],
+                )
             # Fail if symbol is set before the state to fuse
             new_assignments = set(out_edges[0].data.assignments.keys())
             if any((new_assignments & set(e.data.assignments.keys())) for e in in_edges):
-                return False
+                return Refusal(
+                    "A symbol assigned between the two states is also assigned on an edge into the first state",
+                    out_edges[0],
+                )
             # Fail if symbol is used in the dataflow of that state
             if len(new_assignments & first_state.free_symbols) > 0:
-                return False
+                return Refusal(
+                    "A symbol assigned on the edge between the two states is used in the first state",
+                    out_edges[0],
+                    first_state,
+                )
             # Fail if assignments have free symbols that are updated in the
             # first state
             freesyms = out_edges[0].data.free_symbols
@@ -197,36 +209,51 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                 for n in first_state.nodes()
                 if isinstance(n, nodes.AccessNode) and first_state.in_degree(n) > 0
             ):
-                return False
+                return Refusal(
+                    "The edge between the two states reads a container that the first state writes", out_edges[0]
+                )
             # Fail if symbols assigned on the first edge are free symbols on the
             # second edge
             symbols_used = set(out_edges[0].data.free_symbols)
             for e in in_edges:
                 if e.data.assignments.keys() & symbols_used:
-                    return False
+                    return Refusal(
+                        "The edge between the states reads a symbol assigned on an edge into the first state",
+                        out_edges[0],
+                        e,
+                    )
                 # Also fail in the inverse; symbols assigned on the second edge are free symbols on the first edge
                 if new_assignments & set(e.data.free_symbols):
-                    return False
+                    return Refusal(
+                        "A symbol assigned on the edge between the two states is read on an edge into the first state",
+                        out_edges[0],
+                        e,
+                    )
 
         # There can be no state that have output edges pointing to both the
         # first and the second state. Such a case will produce a multi-graph.
         for src, _, _ in in_edges:
             for _, dst, _ in graph.out_edges(src):
                 if dst == second_state:
-                    return False
+                    return Refusal("A block has edges to both states, and fusing them would create parallel edges", src)
 
         # A side effect (I/O, a callback, a stateful library call) is ordered by the interstate edge, not by
         # dataflow; fused, it could be reordered or run concurrently. ``NestedSDFG.has_side_effects`` recurses.
         for state in (first_state, second_state):
             if any(isinstance(n, nodes.CodeNode) and n.has_side_effects(sdfg) for n in state.nodes()):
-                return False
+                return Refusal(
+                    "A state contains a code node with side effects, whose order the fused state would not keep", state
+                )
 
         if not permissive:
             # Strict mode that inhibits state fusion if Python callbacks are involved
             if Config.get_bool("frontend", "dont_fuse_callbacks"):
                 for node in first_state.data_nodes() + second_state.data_nodes():
                     if node.data == "__pystate":
-                        return False
+                        return Refusal(
+                            "A state contains a Python callback, and the configuration does not allow fusing callbacks",
+                            node,
+                        )
 
             first_scope = first_state.scope_dict()
             top_writes: dict[str, int] = {}
@@ -241,7 +268,10 @@ class StateFusionExtended(transformation.MultiStateTransformation):
             # A container the first state writes only inside a scope has no top-level node the second state's
             # access could merge with or be ordered after (crc16's ``c_0``)
             if (scoped_writes - top_writes.keys()) & {n.data for n in second_state.data_nodes()}:
-                return False
+                return Refusal(
+                    "The second state accesses a container that the first state writes only inside a scope",
+                    second_state,
+                )
             # A transient with two top-level producers in the first state that the second state writes again:
             # the common-data-node merge could bind a reader to the wrong producer, which no ordering edge
             # repairs (nbody's ``__rdo0``)
@@ -250,7 +280,10 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                     continue
                 desc = sdfg.arrays[n.data]
                 if desc.transient and not isinstance(desc, dt.View) and top_writes.get(n.data, 0) >= 2:
-                    return False
+                    return Refusal(
+                        "The first state writes a transient in several places, and the second writes it again",
+                        n.data,
+                    )
 
             # If second state has other input edges, there might be issues
             # Exceptions are when none of the states contain dataflow, unless
@@ -261,7 +294,7 @@ class StateFusionExtended(transformation.MultiStateTransformation):
             if (not second_state.is_empty() or not first_state.is_empty() or len(first_in_edges) == 0) and len(
                 second_in_edges
             ) != 1:
-                return False
+                return Refusal("The second state has more than one incoming edge", second_state)
 
             # Get connected components, in state order (see `in_state_order`)
             first_order = {n: i for i, n in enumerate(first_state.nodes())}
@@ -333,7 +366,10 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                         nx.has_path(second_state._nx, i, accumulated) for i in second_sources if i is not accumulated
                     )
                 ):
-                    return False
+                    return Refusal(
+                        "The second state accumulates into what the first writes, and the order cannot be kept",
+                        e.data.data,
+                    )
                 self._connections_to_make.append(
                     ("seed", list(dict.fromkeys(first_writers[e.data.data])), [accumulated])
                 )
@@ -401,7 +437,10 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                     if consumers is None:
                         consumers = ordering_endpoints(first_readers[wnode.data])
                         if consumers is None:
-                            return False
+                            return Refusal(
+                                "The second state writes a container that a scope without an exit reads in the first",
+                                wnode.data,
+                            )
                     if ordered_by_existing_dataflow(consumers, we):
                         continue
                     if any(subsets.intersects(wsub, rs) is not False for rs in first_read_subsets[wnode.data]):
@@ -423,14 +462,17 @@ class StateFusionExtended(transformation.MultiStateTransformation):
 
             # If any second input appears more than once, fail
             if len(second_input) > len(second_input_names):
-                return False
+                return Refusal("The second state reads a container through more than one access node", second_state)
 
             # If any first output that is an input to the second state
             # appears in more than one CC, fail
             matches = first_output_names & second_input_names
             for match in matches:
                 if sum(1 for cc in first_cc_output if any(n.data == match for n in cc)) > 1:
-                    return False
+                    return Refusal(
+                        "Several connected components of the first state write a container that the second state reads",
+                        match,
+                    )
 
             # Recreate fused connected component correspondences, and then
             # check for hazards
@@ -469,7 +511,10 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                     if not self._check_paths(
                         first_state, second_state, match_nodes, nodes_first, nodes_second, False, False
                     ):
-                        return False
+                        return Refusal(
+                            "Both states write a container, and the fused state would not keep the order of the writes",
+                            cand,
+                        )
                 # End of write-write hazard check
 
                 first_inout = sorted(fused_cc.first_inputs | fused_cc.first_outputs)
@@ -494,7 +539,12 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                                                 if n1.data == src.data:
                                                     for n0 in nodes_first:
                                                         if not nx.has_path(first_state._nx, n0, n1):
-                                                            return False
+                                                            return Refusal(
+                                                                "A read has no path to the node from which its container is overwritten",
+                                                                n0,
+                                                                n1,
+                                                                d,
+                                                            )
                                 # Read-write hazard where an access node is connected
                                 # to more than one output at once: (a) -> (b)  |  (d) -> [code] -> (d)
                                 #                                     \-> (c)  |
@@ -503,7 +553,10 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                                 if not self._check_all_paths(
                                     first_state, second_state, match_nodes, nodes_first, nodes_second, True, False
                                 ):
-                                    return False
+                                    return Refusal(
+                                        "The second state could overwrite a container before the first state reads it",
+                                        d,
+                                    )
                                 # Same-cc write-after-read is ordered by the WAR edges recorded above
 
                         continue
@@ -531,7 +584,10 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                 for inout in sorted(second_inout):
                     nodes_first = [n for n in match_nodes if n.data == inout]
                     if any(first_state.out_degree(n) > 0 for n in nodes_first):
-                        return False
+                        return Refusal(
+                            "The access node that joins the states is read in the first and overwritten in the second",
+                            inout,
+                        )
 
                     # If we have potential candidates, check if there is a
                     # path from the first read to the second write (in that
@@ -549,7 +605,10 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                     if not self._check_paths(
                         first_state, second_state, match_nodes, nodes_first, nodes_second, True, False
                     ):
-                        return False
+                        return Refusal(
+                            "The second state writes a container without a path from each of its uses in the first",
+                            inout,
+                        )
 
                 # End of read-write hazard check
 
@@ -576,7 +635,12 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                                         found = outnode
                                     else:
                                         # No path: ambiguous match
-                                        return False
+                                        return Refusal(
+                                            "Two unordered writes may both provide what the second state reads",
+                                            found,
+                                            outnode,
+                                            inpnode,
+                                        )
                                 found = outnode
 
         return True

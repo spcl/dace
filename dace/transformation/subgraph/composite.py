@@ -12,6 +12,7 @@ from dace.sdfg import SDFG
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import SDFGState, StateSubgraphView
 from dace.transformation import transformation
+from dace.transformation.refusal import Refusal
 from dace.transformation.subgraph import MultiExpansion, SubgraphFusion, helpers
 from dace.transformation.subgraph.stencil_tiling import StencilTiling
 
@@ -55,12 +56,13 @@ class CompositeFusion(transformation.SubgraphTransformation):
         category="Applicability", desc="Allow MultiExpansion to split up maps, if enabled", dtype=bool, default=True
     )
 
-    def can_be_applied(self, sdfg: SDFG, subgraph: StateSubgraphView) -> bool:
+    def can_be_applied(self, sdfg: SDFG, subgraph: StateSubgraphView) -> bool | Refusal:
         graph: SDFGState = subgraph.graph
         if self.allow_expansion == True:
             subgraph_fusion = SubgraphFusion()
             subgraph_fusion.setup_match(subgraph)
-            if subgraph_fusion.can_be_applied(sdfg, subgraph):
+            fusion_result = subgraph_fusion.can_be_applied(sdfg, subgraph)
+            if fusion_result:
                 # try w/o copy first
                 return True
 
@@ -78,7 +80,7 @@ class CompositeFusion(transformation.SubgraphTransformation):
                         par_graph_copy = cfr
                         break
                 if not par_graph_copy:
-                    return False
+                    return Refusal("The region of the subgraph was not found in a copy of the SDFG", graph)
                 graph_copy = par_graph_copy.node(graph.block_id)
                 subgraph_copy = SubgraphView(graph_copy, [graph_copy.nodes()[i] for i in graph_indices])
                 expansion.cfg_id = par_graph_copy.cfg_id
@@ -101,7 +103,8 @@ class CompositeFusion(transformation.SubgraphTransformation):
         else:
             subgraph_fusion = SubgraphFusion()
             subgraph_fusion.setup_match(subgraph)
-            if subgraph_fusion.can_be_applied(sdfg, subgraph):
+            fusion_result = subgraph_fusion.can_be_applied(sdfg, subgraph)
+            if fusion_result:
                 return True
 
         if self.allow_tiling == True:
@@ -109,8 +112,9 @@ class CompositeFusion(transformation.SubgraphTransformation):
             stencil_tiling.setup_match(subgraph)
             if stencil_tiling.can_be_applied(sdfg, subgraph):
                 return True
+            return Refusal("The maps of the subgraph can be neither fused nor tiled", cause=fusion_result)
 
-        return False
+        return Refusal("The maps of the subgraph cannot be fused", cause=fusion_result)
 
     def apply(self, sdfg):
         subgraph = self.subgraph_view(sdfg)

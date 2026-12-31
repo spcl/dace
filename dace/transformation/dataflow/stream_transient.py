@@ -17,6 +17,7 @@ from dace.sdfg.state import SDFGState
 from dace.symbolic import symstr
 from dace.transformation import transformation
 from dace.transformation.helpers import nest_state_subgraph
+from dace.transformation.refusal import Refusal
 
 
 def calc_set_image_range(map_idx, map_set, array_range):
@@ -63,7 +64,7 @@ class StreamTransient(transformation.SingleStateTransformation):
             if isinstance(sdfg.arrays[memlet.data], data.Stream) and dest == outer_map_exit:
                 return True
 
-        return False
+        return Refusal("The inner map does not write to a stream through the outer map", map_exit, outer_map_exit)
 
     def apply(self, graph: SDFGState, sdfg: SDFG):
         tasklet = self.tasklet
@@ -154,7 +155,7 @@ class AccumulateTransient(transformation.SingleStateTransformation):
             if e.data.wcr is not None:
                 return True
 
-        return False
+        return Refusal("No memlet between the two map exits performs a reduction", map_exit, outer_map_exit)
 
     def apply(self, graph: SDFGState, sdfg: SDFG):
         map_exit = self.map_exit
