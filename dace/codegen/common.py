@@ -395,9 +395,7 @@ def gpu_dynamic_map_index_type(
             if isinstance(node, sd.nodes.NestedSDFG):
                 for nstate in node.sdfg.states():
                     visit(node.sdfg, nstate, nstate.nodes())
-            elif (
-                isinstance(node, sd.nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic
-            ):
+            elif isinstance(node, sd.nodes.MapEntry) and dtypes.is_dynamic_thread_block(node.map.schedule):
                 widen(gpu_map_index_types(sdfg, state, node))
                 outer = state.entry_node(node)
                 if outer is not None:
