@@ -340,6 +340,30 @@ def test_an_index_read_the_propagation_cannot_see_moves_at_most_its_subset():
     assert moved_elements(dace.Memlet(data="A", subset="0:N", volume=n * n)) == n * n
 
 
+# Reproducer (never remove): the named map stayed on the host and its data, behind a view, went to the device (fuzzing)
+@pytest.mark.parametrize("inside", [True, False])
+def test_a_host_map_without_a_kernel_finds_its_data_behind_a_view_on_the_host(inside):
+    sdfg = dace.SDFG(f"host_map_and_view_{int(inside)}")
+    for name in "AB":
+        sdfg.add_array(name, [256], dace.float64)
+    sdfg.add_view("v", [1] if inside else [256], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("on_the_host", {"i": "0:256"})
+    view, copy = state.add_access("v"), state.add_tasklet("copy", {"a"}, {"o"}, "o = a")
+    if inside:
+        state.add_memlet_path(state.add_read("A"), entry, view, dst_conn="views", memlet=dace.Memlet("A[i]"))
+        state.add_edge(view, None, copy, "a", dace.Memlet("v[0]"))
+    else:
+        sdfg.add_view("square", [16, 16], dace.float64)
+        square = state.add_access("square")
+        state.add_edge(state.add_read("A"), None, square, "views", dace.Memlet("A[0:256]"))
+        state.add_edge(square, None, view, "views", dace.Memlet("square[0:16, 0:16]"))
+        state.add_memlet_path(view, entry, copy, dst_conn="a", memlet=dace.Memlet("v[i]"))
+    state.add_memlet_path(copy, exit_node, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
+    sdfg.apply_gpu_transformations(simplify=False, host_maps=["on_the_host"])
+    assert all(desc.storage != dace.StorageType.GPU_Global for desc in sdfg.arrays.values())
+
+
 # Reproducer (never remove): NotImplementedError, "no state can be split around the callback" (fuzzing of offloading)
 @pytest.mark.parametrize("kernel_first", [True, False])
 def test_a_map_around_a_callback_is_split_from_a_kernel_on_the_same_array(kernel_first):

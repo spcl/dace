@@ -16,6 +16,7 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
 )
+from dace.sdfg.utils import get_all_view_nodes
 from dace.transformation.passes.offloading.entry_copies import EntryCopies
 from dace.transformation.passes.offloading.host_code import HostCode
 from dace.transformation.passes.offloading.host_maps import holds_fallback_loop
@@ -139,6 +140,10 @@ class Locations:
                     )
 
             if launcher:
+                # What the body reads or writes on the host through a view is host data too
+                views = [node for node in state.data_nodes() if node.data in cpu_set and is_view(node.data, sdfg)]
+                viewed = OrderedSet(node.data for view in views for node in get_all_view_nodes(state, view) or ())
+                cpu_set |= viewed & input_and_output
                 # Unclaimed by the body means device data, or every iteration pays for a copy of it. A callback claims
                 # its data also where the edge of its Python state keeps it out of the map's scope.
                 gpu_set |= input_and_output - cpu_set - callback_arrays(self.host_code, sdfg, state)
