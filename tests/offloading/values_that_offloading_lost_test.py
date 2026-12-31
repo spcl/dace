@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Values that a kernel or host code computed and that offloading dropped. All found by fuzzing the offloading."""
 
+import pytest
+
 import dace
 from dace import nodes
 from dace.dtypes import AllocationLifetime
@@ -170,6 +172,44 @@ def test_a_kernel_that_an_earlier_split_moved_is_still_found():
     assert ("n", "n_host") in copies(sdfg)
 
 
+def structure_read_by_a_map() -> dace.SDFG:
+    sdfg = dace.SDFG("structure_in_a_map")
+    sdfg.add_array("B", [256], dace.float64)
+    sdfg.add_datadesc("s", dace.data.Structure({"values": dace.float64[256]}, name="Values"))
+    sdfg.add_view("v", [256], dace.float64)
+    state = sdfg.add_state()
+    view = state.add_access("v")
+    state.add_edge(state.add_read("s"), None, view, "views", dace.Memlet("s.values[0:256]"))
+    state.add_mapped_tasklet(
+        "read",
+        {"i": "0:256"},
+        {"x": dace.Memlet("v[i]")},
+        "o = x",
+        {"o": dace.Memlet("B[i]")},
+        input_nodes={"v": view},
+        external_edges=True,
+    )
+    return sdfg
+
+
+# Reproducer (never remove): the kernel got ``&s->values[0]``, a pointer into host memory (in 1.2.1 too)
+def test_a_structure_of_the_host_in_a_kernel_is_refused():
+    with pytest.raises(NotImplementedError, match="'s', a structure in host memory"):
+        structure_read_by_a_map().apply_gpu_transformations(simplify=False)
+
+
+def test_a_structure_that_no_kernel_uses_is_no_reason_to_refuse():
+    sdfg = structure_read_by_a_map()
+    sdfg.add_state_after(sdfg.start_state).add_mapped_tasklet(
+        "kernel", {"i": "0:256"}, {}, "o = 1", {"o": dace.Memlet("B[i]")}, external_edges=True
+    )
+    (read,) = [
+        node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry) and "read" in node.label
+    ]
+    sdfg.apply_gpu_transformations(simplify=False, host_maps=[read])
+    assert sdfg.arrays["v"].storage != GPU
+
+
 if __name__ == "__main__":
     test_a_stream_popped_into_an_array_keeps_what_the_kernel_wrote()
     test_a_private_scalar_that_host_code_names_too_stays_private()
@@ -177,3 +217,5 @@ if __name__ == "__main__":
     test_a_table_in_memory_of_the_caller_is_no_constant()
     test_external_memory_gets_the_last_write_of_the_host()
     test_a_kernel_that_an_earlier_split_moved_is_still_found()
+    test_a_structure_of_the_host_in_a_kernel_is_refused()
+    test_a_structure_that_no_kernel_uses_is_no_reason_to_refuse()

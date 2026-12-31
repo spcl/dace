@@ -7,6 +7,7 @@ from ordered_set import OrderedSet
 from dace import data, dtypes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, nodes
+from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState, is_read, is_written
 from dace.transformation.passes.analysis.analysis import has_wcr_in_edge, writes_whole_array
 from dace.transformation.passes.offloading.host_code import HostCode
@@ -172,6 +173,26 @@ def kernel_local_len1_arrays(sdfg: SDFG) -> OrderedSet[str]:
                     ):
                         found.add(node.data)
     return found
+
+
+def refuse_structures_in_kernels(sdfg: SDFG) -> None:
+    """Raise if device code uses a member of a structure in host memory: only arrays are copied, so it would get a host
+    pointer."""
+    for state in (state for nested in sdfg.all_sdfgs_recursive() for state in nested.states()):
+        for node in state.data_nodes():
+            origin = sdutil.get_last_view_node(state, node) or node
+            if not isinstance(origin.desc(state.sdfg), (data.Structure, data.ContainerArray)):
+                continue
+            members = OrderedSet(edge.data.data for edge in state.all_edges(origin) if not edge.data.is_empty())
+            if any(state.sdfg.arrays[member].storage not in GPU_RESIDENT_STORAGES for member in members) and any(
+                isinstance(other, (nodes.MapEntry, nodes.MapExit, nodes.LibraryNode)) and has_GPU_schedule(other)
+                for other in state.neighbors(node)
+            ):
+                raise NotImplementedError(
+                    f"device code in state {state} uses {origin.data!r}, a structure in host memory, and the offloading "
+                    f"only copies arrays: copy the members {list(members)} into arrays before, or keep the map on the host "
+                    "with host_maps"
+                )
 
 
 def refuse_host_data_the_device_writes(sdfg: SDFG) -> None:

@@ -26,6 +26,7 @@ from dace.transformation.passes.offloading.device_data import (
     kernel_local_len1_arrays,
     overwritten_before_any_read,
     refuse_host_data_the_device_writes,
+    refuse_structures_in_kernels,
     scalars_staging_device_data,
 )
 from dace.transformation.passes.offloading.device_tables import (
@@ -111,6 +112,7 @@ class OffloadToAccelerator(ppl.Pass):
         if fission_kernels_over_maps(self._host_code.kernel_maps(sdfg)):
             self._host_code.cache_scopes(sdfg)
         self.assign_schedules(sdfg)
+        refuse_structures_in_kernels(sdfg)
         if lift_serial_loops_beside_kernels(self._host_code, sdfg):
             self._host_code.cache_scopes(sdfg)
         if isolate_callbacks(self._host_code, sdfg):
