@@ -50,6 +50,7 @@ from dace.memlet import Memlet
 from dace.optionals import required
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.analysis.injectivity import write_subset_is_injective
 from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.sdfg.replace import replace_in_codeblock
 from dace.sdfg.sdfg import InterstateEdge, forget_all_facts, memoize_facts
@@ -217,6 +218,13 @@ def step_of(counter: str, rhs: str) -> str | None:
     if fold is None or fold[0] is not ScanOp.SUM:
         return None
     return symbolic.symstr(fold[1])
+
+
+def subset_is_injective_point(subset: subsets.Subset, params: list[str]) -> bool:
+    """Whether ``subset`` is one element, a different one for every value of ``params``."""
+    if not isinstance(subset, subsets.Range) or any(symbolic.simplify(begin - end) != 0 for begin, end, _ in subset):
+        return False
+    return write_subset_is_injective(subsets.Range([(begin, begin, 1) for begin, _, _ in subset]), params)
 
 
 def writers(state: SDFGState, containers: set[str] | frozenset[str]) -> set[nodes.Node]:
@@ -4824,7 +4832,7 @@ class LiftScans(ppl.Pass):
                         guard_reads.setdefault(node.data, []).append(read)
         if not guard_reads:
             return True
-        loop_vars = [symbolic.pystr_to_symbolic(level.loop.loop_variable) for level in levels]
+        loop_vars = [level.loop.loop_variable for level in levels]
         for state in loop.states():
             for edge in state.edges():
                 if edge.data.is_empty() or edge.data.data is None:
@@ -4838,34 +4846,9 @@ class LiftScans(ppl.Pass):
                 # Reads of an array the body never writes hoist freely, at as many points as they like
                 if written is None or any(read != written for read in guard_reads[name]):
                     return False  # the body overwrites an element the guard read at another index
-                if not self.subset_is_injective_point(written, loop_vars):
+                if not subset_is_injective_point(written, loop_vars):
                     return False  # two iterations share the element -> the hoist changes the value read
         return True
-
-    def subset_is_injective_point(self, subset: subsets.Subset, loop_vars: list[symbolic.SymbolicType]) -> bool:
-        """A single point that is an injective affine image of the nest's iteration vector."""
-        if not isinstance(subset, subsets.Range):
-            return False
-        carried: list[symbolic.SymbolicType] = []
-        for begin, end, step in subset.ranges:
-            if symbolic.simplify(begin - end) != 0 or symbolic.simplify(step - 1) != 0:
-                return False
-            # local, not a rebind of loop_vars: this runs per range, and re-equalizing the outer list
-            # against a different begin each time could change which instance is kept.
-            begin, *here_vars = symbolic.equalize_symbols_across(begin, *loop_vars)
-            here = [var for var in here_vars if var in begin.free_symbols]
-            if not here:
-                continue
-            if len(here) != 1:
-                return False  # two iterators in one index -> not separably injective
-            lead = begin.coeff(here[0], 1)
-            if symbolic.simplify(begin - (lead * here[0] + begin.coeff(here[0], 0))) != 0:
-                return False  # non-affine in the loop variable
-            if not required(lead).is_Integer or lead == 0:
-                return False
-            carried.append(here[0])
-        # by name: carried holds equalized instances, loop_vars the originals
-        return all(sum(1 for var in carried if str(var) == str(outer)) == 1 for outer in loop_vars)
 
     def affine_cursor_probe(
         self, loop: LoopRegion, cursor: str, step: symbolic.SymbolicType, levels: tuple[NestLevel, ...]

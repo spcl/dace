@@ -38,7 +38,7 @@ def array_desc() -> dt.Array:
     return dt.Array(dtype=dace.float64, shape=(16, 16))
 
 
-@pytest.mark.parametrize("written", ["i, i", "2*i, i", "i, 2*i", "j, i", "i, j:j+4"])
+@pytest.mark.parametrize("written", ["i, i", "2*i, i", "i, 2*i", "j, i", "i, j:j+4", "i + IfExpr(j > 0, 1, 2)"])
 def test_a_write_with_one_lane_separated_dimension_is_injective(written):
     assert scatter_write_is_injective(subsets.Range.from_string(written), "i", array_desc()) is True
 
@@ -54,6 +54,8 @@ def test_a_write_with_one_lane_separated_dimension_is_injective(written):
         "5",
         "N*i",
         "i:i+4",
+        "i/2",
+        "i + IfExpr(i > 0, 1, 2)",
     ],
 )
 def test_a_write_the_lane_variable_cannot_separate_is_refused(written):

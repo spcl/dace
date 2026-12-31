@@ -21,11 +21,11 @@ def write_subset_is_injective(write_subset: subsets.Range, params: list[str], no
     -> conflict-free.
 
     Conservative. Every param needs a dedicated single-element dim ``c*p+d`` with ``c`` a nonzero
-    numeric constant and no other param in it: two iterations that differ in any param then differ in
+    integer and no other param in it: two iterations that differ in any param then differ in
     that dim. A loop-varying multi-element dim may overlap between iterations and refuses; a dim over
     several params (``i*N+j``) decides nothing on its own. A reduction (``c == 0``, or a param in no
     dim) is NOT injective; a symbolic stride ``c`` counts only when every factor of it is a nonzero
-    number or a name in ``nonzero`` (see :func:`guarded_nonzero_symbols`). Symbols match by name, so an
+    integer or a name in ``nonzero`` (see :func:`guarded_nonzero_symbols`). Symbols match by name, so an
     ``int64`` iterator and its untyped spelling are one parameter.
 
     :param write_subset: the written range.
@@ -50,11 +50,14 @@ def write_subset_is_injective(write_subset: subsets.Range, params: list[str], no
             if varying:
                 return False
             continue
-        # A select (``IfExpr`` over a comparison) in the index has no slope to read
-        if len(varying) != 1 or as_basic(begin).has(sympy.core.relational.Relational):
+        if len(varying) != 1:
             continue
-        slope = sympy.diff(begin, loop_syms[varying[0]])
-        if all((f.is_number and f != 0) or (f.is_Symbol and str(f) in nonzero) for f in sympy.Mul.make_args(slope)):
+        sym = loop_syms[varying[0]]
+        # A select (``IfExpr``) over a comparison of the parameter has no slope to read
+        if any(sym in test.free_symbols for test in as_basic(begin).atoms(sympy.core.relational.Relational)):
+            continue
+        slope = sympy.diff(begin, sym)
+        if all((f.is_Integer and f != 0) or (f.is_Symbol and str(f) in nonzero) for f in sympy.Mul.make_args(slope)):
             covered.add(varying[0])
     return covered == set(params)
 
