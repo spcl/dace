@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Lowers GPU maps that run in strides of the thread block or of the grid (``Map.gpu_grid_strided``)."""
+"""Lowers GPU maps that run in strides of the thread block or of the grid (``GPU_ThreadBlock(strided=True)`` and
+``GPU_Device(grid_strided=True)``)."""
 
 import copy
 import itertools
@@ -68,6 +69,15 @@ def _fresh_name(sdfg: SDFG, state: SDFGState, base: str) -> str:
     return name
 
 
+def is_strided(schedule: dtypes.ScheduleType) -> bool:
+    """Whether a map of the given schedule runs in strides of the thread block or of the grid."""
+    if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+        return schedule.strided
+    if schedule == dtypes.ScheduleType.GPU_Device:
+        return schedule.grid_strided
+    return False
+
+
 def _enclosing_kernel(state: SDFGState, entry: nodes.MapEntry) -> tuple[nodes.MapEntry, SDFGState] | None:
     """The map of the GPU kernel that runs ``entry``, across nested SDFGs."""
     node = entry
@@ -84,16 +94,17 @@ def _enclosing_kernel(state: SDFGState, entry: nodes.MapEntry) -> tuple[nodes.Ma
 
 
 def _block_size(kernel: nodes.MapEntry, kernel_state: SDFGState) -> list:
-    """The thread block of a kernel, (x, y, z): the kernel map's ``gpu_block_size``, or else the extent of its thread-
-    block maps that are not strided (the last parameter of a map is x), or else the configured default."""
-    if kernel.map.gpu_block_size is not None:
-        return list(kernel.map.gpu_block_size) + [1] * (3 - len(kernel.map.gpu_block_size))
+    """The thread block of a kernel, (x, y, z): the ``block_size`` of the kernel schedule, or else the extent of its
+    thread-block maps that are not strided (the last parameter of a map is x), or else the configured default."""
+    block_size = kernel.map.schedule.block_size
+    if block_size is not None:
+        return list(block_size) + [1] * (3 - len(block_size))
     block = None
     for node, _ in kernel_state.scope_subgraph(kernel).all_nodes_recursive():
         if (
             isinstance(node, nodes.MapEntry)
-            and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
-            and not node.map.gpu_grid_strided
+            and dtypes.is_static_thread_block(node.map.schedule)
+            and not node.map.schedule.strided
         ):
             sizes = list(node.map.range.size()[::-1]) + [1] * 3
             block = sizes[:3] if block is None else [sympy.Max(a, b) for a, b in zip(block, sizes)]
@@ -103,7 +114,7 @@ def _block_size(kernel: nodes.MapEntry, kernel_state: SDFGState) -> list:
         if symbolic.issymbolic(size):
             raise ValueError(
                 f'The thread block of kernel "{kernel.map.label}" depends on symbols ({block}): set its '
-                "gpu_block_size to stride thread-block maps by it"
+                "block_size (in the kernel schedule) to stride thread-block maps by it"
             )
     return [int(b) for b in block]
 
@@ -234,7 +245,7 @@ def _accumulate_per_thread(state: SDFGState, inner_entry: nodes.MapEntry, outer_
 
 @transformation.explicit_cf_compatible
 class LowerStridedGPUMaps(ppl.Pass):
-    """Lowers the GPU maps whose ``gpu_grid_strided`` property is set.
+    """Lowers the GPU maps that run in strides: ``GPU_ThreadBlock(strided=True)`` and ``GPU_Device(grid_strided=True)``.
 
     * A ``GPU_ThreadBlock`` map ``i in [b:e:s]`` becomes a thread-block map ``t in [0:B]`` (``B`` the thread block of
       the kernel, per dimension) around a sequential map ``i in [b + t * s : e : B * s]``: each thread loops over its
@@ -258,7 +269,7 @@ class LowerStridedGPUMaps(ppl.Pass):
         strided = [
             (node, state)
             for node, state in sdfg.all_nodes_recursive()
-            if isinstance(node, nodes.MapEntry) and node.map.gpu_grid_strided
+            if isinstance(node, nodes.MapEntry) and is_strided(node.map.schedule)
         ]
         # Device maps first: their thread blocks do not change, and thread-block maps then find their kernel
         for entry, state in strided:
@@ -275,8 +286,6 @@ class LowerStridedGPUMaps(ppl.Pass):
         for entry, state in strided:
             if entry.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
                 self._block_strided(state, entry, blocks[_enclosing_kernel(state, entry)[0]])
-            elif entry.map.schedule not in (dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.GPU_Persistent):
-                raise ValueError(f'Map "{entry.map.label}" is strided, but neither a thread-block nor a device map')
         return len(strided) or None
 
     @staticmethod
@@ -293,7 +302,6 @@ class LowerStridedGPUMaps(ppl.Pass):
             inner_range.append((begin + symbolic.pystr_to_symbolic(thread) * step, end, step * size))
         smap.range = subsets.Range(inner_range)
         smap.schedule = dtypes.ScheduleType.Sequential
-        smap.gpu_grid_strided = False
         outer = _wrap_in_map(state, entry, threads, outer_range, dtypes.ScheduleType.GPU_ThreadBlock)
         _accumulate_per_thread(state, entry, outer)
 
@@ -304,15 +312,13 @@ class LowerStridedGPUMaps(ppl.Pass):
             raise ValueError(f'Strided device map "{smap.label}" is not a kernel (it is nested in another scope)')
         if len(smap.params) > 1:
             raise ValueError(f'Strided device map "{smap.label}" must have one dimension (a persistent kernel)')
-        smap.gpu_grid_strided = False
+        smap.schedule = smap.schedule.replace(grid_strided=False)
+        # The kernel: launched by the enclosing map, which takes over its launch attributes, with a grid sized by
+        # occupancy (as many blocks as fit at once)
         outer = _wrap_in_map(
             state,
             entry,
             [_fresh_name(state.sdfg, state, "grid")],
             ["0:1"],
-            dtypes.ScheduleType.GPU_Persistent,
+            dtypes.ScheduleType.GPU_Persistent(**dtypes.kernel_attributes(smap.schedule), blocks_per_sm=None),
         )
-        # The kernel: launched by the enclosing map, which takes over its launch properties
-        outer.map.gpu_grid_strided = True  # Sized by occupancy
-        for prop in ("gpu_block_size", "gpu_launch_bounds", "gpu_min_warps_per_eu", "gpu_maxnreg"):
-            setattr(outer.map, prop, copy.deepcopy(getattr(smap, prop)))

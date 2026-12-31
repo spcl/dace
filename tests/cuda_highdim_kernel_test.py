@@ -94,7 +94,7 @@ def test_highdim_implicit_block():
     # Change map implicit block size
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry):
-            node.map.gpu_block_size = [8, 2, 4]
+            node.map.schedule = node.map.schedule.replace(block_size=[8, 2, 4])
 
     a = np.random.rand(32, 90, 80, 70)
     sdfg(a)
@@ -116,7 +116,7 @@ def test_highdim_implicit_block_threadsplit():
     # Change map implicit block size
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry):
-            node.map.gpu_block_size = [8, 2, 3]
+            node.map.schedule = node.map.schedule.replace(block_size=[8, 2, 3])
 
     a = np.random.rand(2, 2, 80, 70)
     sdfg(a)
@@ -132,7 +132,7 @@ def test_highdim_default_block_size():
 
     with dace.config.set_temporary("compiler", "cuda", "default_block_size", value="32, 8, 2"):
         with pytest.warns(UserWarning, match="has more dimensions"):
-            with pytest.warns(match="No `gpu_block_size` property"):
+            with pytest.warns(match="No block size specified"):
                 sdfg = tester.to_sdfg()
                 gpu_code = sdfg.generate_code()[1]
                 assert "dim3(32, 16, 1)" in gpu_code.code
@@ -164,7 +164,7 @@ def test_block_size_mismatch_error():
     sdfg = tester.to_sdfg()
     for n, _ in sdfg.all_nodes_recursive():
         if isinstance(n, dace.nodes.MapEntry) and n.schedule == dace.ScheduleType.GPU_Device:
-            n.gpu_block_size = [4, 2, 1]
+            n.schedule = n.schedule.replace(block_size=[4, 2, 1])
 
     with pytest.raises(ValueError):
         sdfg.generate_code()
@@ -180,7 +180,7 @@ def test_block_size_too_large():
     sdfg = tester.to_sdfg()
     for n, _ in sdfg.all_nodes_recursive():
         if isinstance(n, dace.nodes.MapEntry) and n.schedule == dace.ScheduleType.GPU_Device:
-            n.gpu_block_size = [64, 32, 1]
+            n.schedule = n.schedule.replace(block_size=[64, 32, 1])
 
     with pytest.raises(ValueError):
         sdfg.generate_code()
