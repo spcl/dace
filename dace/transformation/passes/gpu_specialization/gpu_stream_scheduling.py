@@ -33,7 +33,7 @@ from dace.sdfg.state import (
     ReturnBlock,
     is_written,
 )
-from dace.sdfg.utils import dfs_topological_sort
+from dace.sdfg.utils import dfs_topological_sort, reference_targets
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
@@ -52,6 +52,7 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     is_stream_wiring_applied,
     persisted_stream_assignments,
     weakly_connected_node_sets,
+    with_referenced,
 )
 from dace.transformation.passes.gpu_specialization.split_state_by_gpu_class import SplitStateByGPUClass
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
@@ -322,8 +323,8 @@ def arrays_accessed(blocks) -> OrderedSet:
         for state in block_states(block):
             if classify_state_top_level(state) == NodeKind.GPU:
                 read_set, write_set = state.read_and_write_sets()
-                out |= read_set
-                out |= write_set
+                out |= with_referenced(state.sdfg, read_set)
+                out |= with_referenced(state.sdfg, write_set)
     return out
 
 
@@ -401,8 +402,9 @@ def collect_gpu_written_arrays(sdfg: SDFG) -> OrderedSet:
     out: OrderedSet[str] = OrderedSet()
     for state in sdfg.states():
         if classify_state_top_level(state) in (NodeKind.GPU, NodeKind.MIXED):
-            out |= state.read_and_write_sets()[1]
-    return out
+            out |= with_referenced(sdfg, state.read_and_write_sets()[1])
+    # A read through a reference to one of these reads it, too
+    return out | [name for name in reference_targets(sdfg) if out & with_referenced(sdfg, [name])]
 
 
 def make_state_end_sync_state(parent_region, label_hint: str) -> SDFGState:
@@ -434,9 +436,10 @@ def sink_writes_host_visible_output(state) -> bool:
     for node in state.data_nodes():
         if not is_written(state, node):
             continue
-        desc = node.desc(state.parent)
-        if not desc.transient and desc.storage not in GPU_RESIDENT_STORAGES:
-            return True
+        for name in with_referenced(state.sdfg, [node.data]):
+            desc = state.sdfg.arrays[name]
+            if not desc.transient and desc.storage not in GPU_RESIDENT_STORAGES:
+                return True
     return False
 
 
@@ -654,8 +657,8 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
             for state in loop.states():
                 if classify_state_top_level(state) == NodeKind.GPU:
                     read_set, write_set = state.read_and_write_sets()
-                    gpu_accessed |= read_set
-                    gpu_accessed |= write_set
+                    gpu_accessed |= with_referenced(level, read_set)
+                    gpu_accessed |= with_referenced(level, write_set)
             host_reads, host_writes = block_host_reads_and_writes(loop, level)
             if not (
                 (host_reads & gpu_written)

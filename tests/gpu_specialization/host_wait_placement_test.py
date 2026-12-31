@@ -259,6 +259,37 @@ def test_a_host_map_range_the_gpu_wrote_waits() -> None:
     assert sync_state_between(sdfg, first, second)
 
 
+def set_reference(state: dace.SDFGState) -> None:
+    reference = state.add_access("R")
+    reference.add_in_connector("set")
+    state.add_edge(state.add_read("P"), None, reference, "set", dace.Memlet("P[0:64]"))
+
+
+# Reproducer (never remove): a kernel and a later access named one pinned array through a Reference, and nothing waited
+@pytest.mark.parametrize("case", ["host_reads_reference", "kernel_writes_reference", "kernel_writes_reference_at_exit"])
+def test_a_reference_names_what_a_kernel_wrote(case: str) -> None:
+    sdfg = dace.SDFG(case)
+    sdfg.add_array("P", [64], dace.float64, storage=PINNED)
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.add_reference("R", [64], dace.float64, storage=PINNED)
+    first = sdfg.add_state("first", is_start_block=True)
+    set_reference(first)
+    kernel = sdfg.add_state_after(first, "kernel_state")
+    written, read = ("P", "R") if case == "host_reads_reference" else ("R", "P")
+    add_kernel(kernel, written, 64)
+    if case != "kernel_writes_reference_at_exit":
+        after = sdfg.add_state_after(kernel, "after")
+        after.add_nedge(after.add_read(read), after.add_write("out"), dace.Memlet(f"{read}[1]"))
+
+    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
+        schedule(sdfg, AutoGPUStreamScheduler())
+
+    if case != "kernel_writes_reference_at_exit":
+        assert sync_state_between(sdfg, kernel, after)
+    else:
+        assert any(stream_syncs(state) for state in sdfg.states())
+
+
 # Reproducer (never remove): the scheduler looked for launches in a break and crashed (jfnk_bratu)
 def test_gpu_results_ahead_of_a_break_are_scheduled():
     sdfg = dace.SDFG("gpu_result_break")
@@ -527,6 +558,8 @@ if __name__ == "__main__":
     for jump in ("continue", "return"):
         test_a_jump_out_of_a_gpu_loop_waits(jump)
     test_a_host_map_range_the_gpu_wrote_waits()
+    for case in ("host_reads_reference", "kernel_writes_reference", "kernel_writes_reference_at_exit"):
+        test_a_reference_names_what_a_kernel_wrote(case)
     test_gpu_results_ahead_of_a_break_are_scheduled()
     test_launch_with_the_last_iterations_gpu_result_waits_every_iteration()
     for storage in [PINNED, dace.StorageType.CPU_Heap]:
