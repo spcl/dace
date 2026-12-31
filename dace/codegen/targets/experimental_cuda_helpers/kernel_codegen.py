@@ -413,7 +413,8 @@ def reset_shared_code(dataname: str, nodedesc: dt.Data, block_dims: list) -> str
         raise NotImplementedError(
             f'Zero-initializing shared memory container "{dataname}" requires a constant size (got {arrsize})'
         )
-    return "dace::ResetShared<{type}, {block_size}, {elements}, 1, false>::Reset({ptr});\n".format(
+    # In a loop, other threads may still read what the last iteration left
+    return "__syncthreads();\ndace::ResetShared<{type}, {block_size}, {elements}, 1, false>::Reset({ptr});\n".format(
         type=nodedesc.dtype.ctype, block_size=", ".join(c_topy(block_dims)), ptr=dataname, elements=sym2cpp(arrsize)
     )
 

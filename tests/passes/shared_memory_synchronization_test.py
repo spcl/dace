@@ -445,6 +445,63 @@ def test_mbarrier_initialization_is_not_synchronized():
     assert _sync_tasklets(sdfg) == 0
 
 
+def cleared_in_a_loop(reader: str) -> dace.SDFG:
+    """A kernel whose loop sums ``A`` into the zeroed shared array ``S``, then copies ``S`` to ``B``: its threads together
+    (``copy``), or each the last element alone (``tasklet``)."""
+    sdfg, body = dace.SDFG(f"cleared_in_a_loop_{reader}"), dace.SDFG("body")
+    for owner in (sdfg, body):
+        for name in "AB":
+            owner.add_array(name, [32], dace.int32, storage=dace.StorageType.GPU_Global)
+    body.add_transient("S", [32], dace.int32, storage=dace.StorageType.GPU_Shared)
+    loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+    body.add_node(loop, is_start_block=True)
+    state = loop.add_state(is_start_block=True)
+    total = state.add_access("S")
+    total.setzero = True
+    state.add_mapped_tasklet(
+        "sum",
+        {"t": "0:32"},
+        {"a": dace.Memlet("A[t]")},
+        "s = a",
+        {"s": dace.Memlet("S[t]", wcr="lambda x, y: x + y")},
+        schedule=dace.ScheduleType.GPU_ThreadBlock,
+        external_edges=True,
+        output_nodes={"S": total},
+    )
+    if reader == "copy":
+        state.add_nedge(total, state.add_write("B"), dace.Memlet("S[0:32]", other_subset="0:32"))
+    else:
+        last = state.add_tasklet("last", {"s"}, {"b"}, "b = s")
+        state.add_edge(total, None, last, "s", dace.Memlet("S[31]"))
+        state.add_edge(last, "b", state.add_write("B"), None, dace.Memlet("B[31]"))
+    outer = sdfg.add_state()
+    entry, exit_node = outer.add_map("kernel", {"block": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
+    call = outer.add_nested_sdfg(body, {"A"}, {"B"})
+    outer.add_memlet_path(outer.add_read("A"), entry, call, dst_conn="A", memlet=dace.Memlet("A[0:32]"))
+    outer.add_memlet_path(call, exit_node, outer.add_write("B"), src_conn="B", memlet=dace.Memlet("B[0:32]"))
+    return sdfg
+
+
+# Reproducer (never remove): the next iteration cleared shared memory that other threads still read (spcl/dace#2259,
+# 3d8f519134)
+@pytest.mark.parametrize("reader", ("copy", "tasklet"))
+def test_shared_memory_is_cleared_after_every_thread_has_read_it(reader):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        code = "".join(obj.clean_code for obj in cleared_in_a_loop(reader).generate_code() if obj.language == "cu")
+    assert "__syncthreads();" in code[code.index("for (int k") : code.index("::Reset(")]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("reader", ("copy", "tasklet"))
+def test_a_loop_over_cleared_shared_memory_computes(reader):
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A, B = cp.arange(32, dtype=cp.int32), cp.zeros(32, cp.int32)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="experimental"):
+        cleared_in_a_loop(reader)(A=A, B=B)
+    assert (B.get() == A.get()).all() if reader == "copy" else B.get()[31] == 31
+
+
 if __name__ == "__main__":
     test_writes_to_smem_inside_loopregion_detects_write()
     test_writes_to_smem_inside_loopregion_absent()
@@ -468,3 +525,6 @@ if __name__ == "__main__":
     test_plain_collaborative_write_is_synchronized()
     test_memory_engine_load_is_not_synchronized()
     test_mbarrier_initialization_is_not_synchronized()
+    for how in ("copy", "tasklet"):
+        test_shared_memory_is_cleared_after_every_thread_has_read_it(how)
+        test_a_loop_over_cleared_shared_memory_computes(how)
