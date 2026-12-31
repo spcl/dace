@@ -1,0 +1,352 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""
+Tests of the two safe changes that eliminate a copy: a transient that only holds a copy becomes a view, and a view is
+taken out by renaming its memlets.
+"""
+
+import numpy
+import pytest
+
+import dace
+from dace import SDFG, InterstateEdge, Memlet, SDFGState, data, serialize
+from dace.sdfg import nodes
+from dace.transformation import safe
+from dace.transformation.safe.containers import (
+    eliminate_container,
+    inline_view,
+    turn_copy_into_view,
+    turn_copy_into_view_of_its_destination,
+    turn_copy_into_view_of_its_source,
+)
+
+N = dace.symbol("N")
+
+
+def make_copy_in_program(name: str, region: str = "2:N + 2", shape: tuple = (N + 4,)) -> tuple[SDFG, SDFGState]:
+    """
+    Builds an SDFG that copies a region of ``A`` into the transient ``window`` and computes ``B`` from neighbouring
+    elements of the window.
+
+    :param name: The name of the SDFG.
+    :param region: The region of ``A`` that is copied.
+    :param shape: The shape of ``A``.
+    """
+    sdfg = SDFG(name)
+    sdfg.add_array("A", shape, dace.float64)
+    sdfg.add_array("B", [N - 1], dace.float64)
+    sdfg.add_transient("window", [N], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    window = state.add_access("window")
+    state.add_edge(state.add_read("A"), None, window, None, Memlet(f"A[{region}]"))
+    state.add_mapped_tasklet(
+        "combine",
+        {"i": "0:N - 1"},
+        {"left": Memlet("window[i]"), "right": Memlet("window[i + 1]")},
+        "result = left + 10 * right",
+        {"result": Memlet("B[i]")},
+        input_nodes={"window": window},
+        external_edges=True,
+    )
+    sdfg.validate()
+    return sdfg, state
+
+
+def run_copy_in(sdfg: SDFG, A: numpy.ndarray, size: int = 6) -> numpy.ndarray:
+    sdfg.validate()
+    B = numpy.zeros(size - 1)
+    sdfg(A=A.copy(), B=B, N=size)
+    return B
+
+
+def make_copy_out_program(name: str, region: str = "1:N + 1") -> tuple[SDFG, SDFGState]:
+    """
+    Builds an SDFG that computes the transient ``result`` from ``A`` and copies it into a region of ``B``, whose
+    other elements keep their values.
+    """
+    sdfg = SDFG(name)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [2 * N + 2], dace.float64)
+    sdfg.add_transient("result", [N], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    result = state.add_access("result")
+    state.add_mapped_tasklet(
+        "scale",
+        {"i": "0:N"},
+        {"value": Memlet("A[i]")},
+        "scaled = 3 * value + i",
+        {"scaled": Memlet("result[i]")},
+        output_nodes={"result": result},
+        external_edges=True,
+    )
+    state.add_edge(result, None, state.add_write("B"), None, Memlet(f"B[{region}]"))
+    sdfg.validate()
+    return sdfg, state
+
+
+def run_copy_out(sdfg: SDFG, size: int = 5) -> tuple[numpy.ndarray, numpy.ndarray]:
+    sdfg.validate()
+    A = numpy.random.default_rng(2).random(size)
+    B = numpy.full(2 * size + 2, -1.0)
+    sdfg(A=A, B=B, N=size)
+    return A, B
+
+
+@pytest.mark.parametrize("region", ["2:N + 2", "0:N", "1:2 * N:2"])
+def test_copy_of_a_source_becomes_a_view_and_is_inlined(region: str):
+    label = region.replace(":", "_").replace(" ", "").replace("+", "p").replace("*", "x")
+    sdfg, state = make_copy_in_program(f"copy_in_{label}", region, (2 * N + 4,))
+    A = numpy.random.default_rng(4).random(16)
+    reference = run_copy_in(sdfg, A)
+
+    assert turn_copy_into_view_of_its_source(sdfg, "window") is True
+    assert isinstance(sdfg.arrays["window"], data.ArrayView)
+    assert numpy.allclose(run_copy_in(sdfg, A), reference)
+
+    assert inline_view(sdfg, "window") is True
+    assert "window" not in sdfg.arrays
+    assert all(node.data != "window" for node in state.data_nodes())
+    assert len([node for node in state.data_nodes() if node.data == "A"]) == 1
+    assert numpy.allclose(run_copy_in(sdfg, A), reference)
+
+
+def test_asking_changes_nothing():
+    """Asking whether the changes apply makes them and undoes them, the new descriptor and connector included."""
+    for make_program, name in ((make_copy_in_program, "window"), (make_copy_out_program, "result")):
+        sdfg, _ = make_program(f"asking_{name}")
+        before = serialize.dumps(sdfg.to_json())
+        assert safe.can_be_applied(turn_copy_into_view, sdfg, name)
+        assert safe.can_be_applied(eliminate_container, sdfg, name)
+        assert not safe.can_be_applied(inline_view, sdfg, name)
+        assert type(sdfg.arrays[name]) is data.Array
+        assert serialize.dumps(sdfg.to_json()) == before
+
+
+def test_copy_of_a_row_is_eliminated():
+    """The region has a dimension with a single element, which the transient does not have."""
+    sdfg, state = make_copy_in_program("copy_in_row", "1, 0:N", (3, N))
+    A = numpy.random.default_rng(6).random((3, 6))
+    reference = run_copy_in(sdfg, A)
+    assert eliminate_container(sdfg, "window") is True
+    assert "window" not in sdfg.arrays
+    memlets = sorted(str(edge.data) for edge in state.edges() if isinstance(edge.dst, nodes.Tasklet))
+    assert memlets == ["A[1, i + 1]", "A[1, i]"]
+    assert numpy.allclose(run_copy_in(sdfg, A), reference)
+
+
+def test_copy_into_a_destination_becomes_a_view_and_is_inlined():
+    sdfg, state = make_copy_out_program("copy_out")
+    A, reference = run_copy_out(sdfg)
+    assert numpy.allclose(reference[1:6], 3 * A + numpy.arange(5))
+    assert numpy.all(reference[[0, 6, 7, 8, 9, 10, 11]] == -1)
+
+    assert turn_copy_into_view_of_its_destination(sdfg, "result") is True
+    assert isinstance(sdfg.arrays["result"], data.ArrayView)
+    assert numpy.allclose(run_copy_out(sdfg)[1], reference)
+
+    assert inline_view(sdfg, "result") is True
+    assert "result" not in sdfg.arrays
+    assert numpy.allclose(run_copy_out(sdfg)[1], reference)
+
+
+def test_copy_into_a_strided_destination_is_eliminated():
+    sdfg, _ = make_copy_out_program("copy_out_strided", "0:2 * N:2")
+    _, reference = run_copy_out(sdfg)
+    assert eliminate_container(sdfg, "result") is True
+    assert "result" not in sdfg.arrays
+    assert numpy.allclose(run_copy_out(sdfg)[1], reference)
+
+
+def test_source_written_after_the_copy_is_refused():
+    """``A`` is overwritten in the same state, in no order with the readers of the copy."""
+    sdfg, state = make_copy_in_program("copy_in_source_overwritten")
+    clear = state.add_tasklet("clear", {}, {"result"}, "result = 0")
+    state.add_edge(clear, "result", state.add_write("A"), None, Memlet("A[3]"))
+    sdfg.validate()
+    before = serialize.dumps(sdfg.to_json())
+    refusal = turn_copy_into_view(sdfg, "window")
+    assert "The other container may be written after the copy was made" in str(refusal)
+    assert not eliminate_container(sdfg, "window")
+    assert serialize.dumps(sdfg.to_json()) == before
+
+
+def test_destination_read_by_the_writers_is_refused():
+    """
+    The transient is computed from neighbouring elements of ``B`` and copied back into ``B``. Written directly into
+    ``B``, an element would be read after its neighbour was overwritten.
+    """
+    sdfg = SDFG("copy_out_destination_read")
+    sdfg.add_array("B", [N + 1], dace.float64)
+    sdfg.add_transient("result", [N], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    result = state.add_access("result")
+    state.add_mapped_tasklet(
+        "sum_neighbours",
+        {"i": "0:N"},
+        {"here": Memlet("B[i]"), "next": Memlet("B[i + 1]")},
+        "summed = here + next",
+        {"summed": Memlet("result[i]")},
+        output_nodes={"result": result},
+        external_edges=True,
+        schedule=dace.ScheduleType.Sequential,
+    )
+    state.add_edge(result, None, state.add_write("B"), None, Memlet("B[1:N + 1]"))
+    sdfg.validate()
+    before = serialize.dumps(sdfg.to_json())
+    refusal = turn_copy_into_view(sdfg, "result")
+    assert "The other container may be used before the copy was made" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+
+def test_container_used_elsewhere_is_refused():
+    sdfg, state = make_copy_in_program("copy_in_used_elsewhere")
+    after = sdfg.add_state("after")
+    sdfg.add_edge(state, after, InterstateEdge(condition="window[0] > 0"))
+    before = serialize.dumps(sdfg.to_json())
+    refusal = turn_copy_into_view(sdfg, "window")
+    assert "used by more than access nodes and memlets" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    sdfg, state = make_copy_in_program("copy_in_used_in_another_state")
+    sdfg.add_array("C", [N], dace.float64)
+    after = sdfg.add_state_after(state, "after")
+    after.add_edge(after.add_read("window"), None, after.add_write("C"), None, Memlet("window[0:N]"))
+    refusal = turn_copy_into_view(sdfg, "window")
+    assert "not used in exactly one state" in str(refusal)
+
+    sdfg, state = make_copy_in_program("copy_in_interface")
+    sdfg.arrays["window"].transient = False
+    assert "part of the interface" in str(turn_copy_into_view(sdfg, "window"))
+
+
+def test_other_names_for_the_source_are_refused():
+    """A view of ``A`` in the same state is another way to write ``A`` after the copy was made."""
+    sdfg, state = make_copy_in_program("copy_in_source_viewed")
+    sdfg.add_view("alias", [N + 4], dace.float64)
+    sdfg.add_array("first", [1], dace.float64)
+    alias = state.add_access("alias")
+    source = next(node for node in state.data_nodes() if node.data == "A")
+    state.add_edge(source, None, alias, "views", Memlet("A[0:N + 4]"))
+    alias.add_in_connector("views")
+    take = state.add_tasklet("take", {"value"}, {"result"}, "result = value")
+    state.add_edge(alias, None, take, "value", Memlet("alias[0]"))
+    state.add_edge(take, "result", state.add_write("first"), None, Memlet("first[0]"))
+    sdfg.validate()
+    before = serialize.dumps(sdfg.to_json())
+    refusal = turn_copy_into_view(sdfg, "window")
+    assert "The state uses a view of the container" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    sdfg, state = make_copy_in_program("copy_in_may_alias")
+    sdfg.arrays["A"].may_alias = True
+    assert "may share its memory" in str(turn_copy_into_view(sdfg, "window"))
+
+    sdfg, state = make_copy_in_program("copy_in_stream")
+    sdfg.add_stream("queue", dace.float64, transient=True)
+    assert "not a plain array or scalar" in str(turn_copy_into_view(sdfg, "queue"))
+
+
+def test_partly_written_container_is_refused():
+    """Only half of the transient is written; the copy would also have moved the other half."""
+    sdfg, state = make_copy_out_program("copy_out_partly_written")
+    for node in state.nodes():
+        if isinstance(node, nodes.MapEntry):
+            node.map.range = dace.subsets.Range([(0, N // 2 - 1, 1)])
+    for edge in state.edges():
+        if edge.data.data == "result" and isinstance(edge.src, nodes.MapExit):
+            edge.data.subset = dace.subsets.Range([(0, N // 2 - 1, 1)])
+    sdfg.validate()
+    refusal = turn_copy_into_view(sdfg, "result")
+    assert "No single edge is known to write the whole container" in str(refusal)
+
+
+def test_column_handed_to_a_nested_sdfg_is_not_made_a_view():
+    """
+    A nested SDFG gets the whole transient and expects its elements next to each other. In the column of ``A`` that
+    the transient is a copy of, they are a row apart.
+    """
+    inner = SDFG("inner")
+    inner.add_array("values", [N], dace.float64)
+    inner.add_array("total", [1], dace.float64)
+    inner_state = inner.add_state("sum", is_start_block=True)
+    inner_state.add_mapped_tasklet(
+        "sum",
+        {"i": "0:N"},
+        {"value": Memlet("values[i]")},
+        "result = value",
+        {"result": Memlet("total[0]", wcr="lambda old, new: old + new")},
+        external_edges=True,
+        schedule=dace.ScheduleType.Sequential,
+    )
+
+    sdfg = SDFG("copy_in_column")
+    sdfg.add_array("A", [N, 3], dace.float64)
+    sdfg.add_array("total", [1], dace.float64)
+    sdfg.add_transient("column", [N], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    column = state.add_access("column")
+    state.add_edge(state.add_read("A"), None, column, None, Memlet("A[0:N, 1]"))
+    nested = state.add_nested_sdfg(inner, {"values"}, {"total"}, {"N": "N"})
+    state.add_edge(column, None, nested, "values", Memlet("column[0:N]"))
+    state.add_edge(nested, "total", state.add_write("total"), None, Memlet("total[0]"))
+    sdfg.validate()
+
+    def run() -> float:
+        A = numpy.arange(12, dtype=numpy.float64).reshape(4, 3).copy()
+        total = numpy.zeros(1)
+        sdfg(A=A, total=total, N=4)
+        return total[0]
+
+    assert run() == 1 + 4 + 7 + 10
+    before = serialize.dumps(sdfg.to_json())
+    refusal = eliminate_container(sdfg, "column")
+    assert "lie differently in the region" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+    assert run() == 1 + 4 + 7 + 10
+
+
+def test_inline_view_of_the_frontend():
+    """A view that the Python frontend makes for a slice is taken out in the same way."""
+
+    @dace.program
+    def add_window(A: dace.float64[N + 4], B: dace.float64[N]):
+        window = A[2 : N + 2]
+        B[:] = window + 1
+
+    sdfg = add_window.to_sdfg(simplify=False)
+    views = [name for name, descriptor in sdfg.arrays.items() if isinstance(descriptor, data.ArrayView)]
+    assert views
+    A = numpy.random.default_rng(8).random(10)
+    reference = numpy.zeros(6)
+    sdfg(A=A.copy(), B=reference, N=6)
+    assert numpy.allclose(reference, A[2:8] + 1)
+
+    for name in views:
+        assert inline_view(sdfg, name) is True
+    assert not any(isinstance(descriptor, data.ArrayView) for descriptor in sdfg.arrays.values())
+    sdfg.validate()
+    result = numpy.zeros(6)
+    sdfg(A=A.copy(), B=result, N=6)
+    assert numpy.allclose(result, reference)
+
+
+def test_inline_view_refuses_other_containers():
+    sdfg, _ = make_copy_in_program("inline_view_refuses")
+    assert "not a view of an array" in str(inline_view(sdfg, "window"))
+    assert "no container of this name" in str(inline_view(sdfg, "missing"))
+
+
+if __name__ == "__main__":
+    for copied_region in ("2:N + 2", "0:N", "1:2 * N:2"):
+        test_copy_of_a_source_becomes_a_view_and_is_inlined(copied_region)
+    test_asking_changes_nothing()
+    test_copy_of_a_row_is_eliminated()
+    test_copy_into_a_destination_becomes_a_view_and_is_inlined()
+    test_copy_into_a_strided_destination_is_eliminated()
+    test_source_written_after_the_copy_is_refused()
+    test_destination_read_by_the_writers_is_refused()
+    test_container_used_elsewhere_is_refused()
+    test_other_names_for_the_source_are_refused()
+    test_partly_written_container_is_refused()
+    test_column_handed_to_a_nested_sdfg_is_not_made_a_view()
+    test_inline_view_of_the_frontend()
+    test_inline_view_refuses_other_containers()

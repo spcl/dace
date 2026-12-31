@@ -4,13 +4,40 @@ Safe changes to the containers of a program and to the access nodes that stand f
 
 * :func:`remove_unused_container` takes a transient out of an SDFG, if no place of the SDFG refers to it;
 * :func:`merge_read_access_nodes` and :func:`split_read_access_node` change how many access nodes stand for a
-  container that a state reads.
+  container that a state reads;
+* :func:`turn_copy_into_view` makes a transient that only holds a copy a view of the data it is a copy of;
+* :func:`inline_view` takes out a view: the memlets that named the view name the viewed region;
+* :func:`eliminate_container` is the two together, for a transient that only holds a copy.
+
+Eliminating a copy
+------------------
+
+The question is asked of the container, not of a pair of access nodes: is everything this transient ever holds
+equal to a region of another container, at every moment at which the transient is used? If so, the transient may be
+a view of that region, which moves no data. There are two ways in which this comes about, and one condition for
+each.
+
+* The transient is *filled by one copy* from a region of another container, and then only read
+  (:func:`turn_copy_into_view_of_its_source`). The condition: nothing writes the other container between the copy
+  and the readers.
+* The transient is written by the program and then *copied as a whole* into a region of another container, and used
+  for nothing else (:func:`turn_copy_into_view_of_its_destination`). The condition: nothing uses the other container
+  between the first of these writes and the copy.
+
+That is all the reasoning about what the program computes. Taking the view out again (:func:`inline_view`) is a
+translation of indices (:class:`Region`), which covers offsets, steps and dimensions with a single element, and
+needs no knowledge of what runs when.
 """
 
+import copy
 from collections.abc import Sequence
 
-from dace import SDFG, SDFGState
+import networkx
+import sympy
+
+from dace import SDFG, Memlet, SDFGState, data, dtypes, journal, subsets, symbolic
 from dace.sdfg import graph, nodes
+from dace.sdfg import utils as sdutil
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import occurrences
 from dace.transformation.safe.composition import transactional
@@ -108,3 +135,551 @@ def split_read_access_node(
         state.remove_edge(edge)
         state.add_edge(new_node, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
     return new_node
+
+
+def same_value(first: symbolic.SymbolicType, second: symbolic.SymbolicType) -> bool:
+    """
+    Tells whether two expressions are known to have the same value.
+
+    :param first: An expression.
+    :param second: Another expression.
+    :return: True if the difference of the two simplifies to zero. False does not say that they differ.
+    """
+    difference = symbolic.pystr_to_symbolic(first) - symbolic.pystr_to_symbolic(second)
+    return sympy.simplify(difference) == 0
+
+
+class Region:
+    """
+    A region of a container that holds the elements of another container: the element of the other container at an
+    index is the element of the region at that position.
+
+    :param container: The name of the container that the region is part of.
+    :param subset: The region.
+    :param dimensions: For every dimension of the region, the dimension of the other container that runs along it,
+                       or None for a dimension of the region with a single element.
+    """
+
+    def __init__(self, container: str, subset: subsets.Range, dimensions: list[int | None]) -> None:
+        self.container = container
+        self.subset = subset
+        self.dimensions = dimensions
+
+    def translate(self, subset: subsets.Subset) -> subsets.Range | Refusal:
+        """
+        Translates a subset of the other container into the subset of the region that holds the same elements.
+
+        :param subset: A subset of the other container.
+        :return: The subset of this region's container, or the reason for which it cannot be given.
+        """
+        if not isinstance(subset, subsets.Range) or any(tile_size != 1 for tile_size in subset.tile_sizes):
+            return Refusal("The subset is not a plain range", subset)
+        if len(subset.ranges) != sum(1 for dimension in self.dimensions if dimension is not None):
+            return Refusal("The subset does not have the dimensions of its container", subset)
+        translated = []
+        for (begin, _, step), dimension in zip(self.subset.ranges, self.dimensions):
+            if dimension is None:
+                translated.append((begin, begin, 1))
+            else:
+                inner_begin, inner_end, inner_step = subset.ranges[dimension]
+                translated.append((begin + step * inner_begin, begin + step * inner_end, step * inner_step))
+        return subsets.Range(translated)
+
+    def strides(self, descriptor: data.Data) -> list[symbolic.SymbolicType]:
+        """
+        Returns the distances in memory between neighbouring elements of the region, for every dimension of the
+        container whose elements the region holds.
+
+        :param descriptor: The descriptor of the container that the region is part of.
+        :return: The strides.
+        """
+        strides: dict[int, symbolic.SymbolicType] = {}
+        for position, dimension in enumerate(self.dimensions):
+            if dimension is not None:
+                strides[dimension] = descriptor.strides[position] * self.subset.ranges[position][2]
+        return [strides[dimension] for dimension in sorted(strides)]
+
+    def has_layout_of(self, replaced: data.Data, descriptor: data.Data) -> bool:
+        """
+        Tells whether the elements of the region lie in memory as the elements of the other container do, so that
+        code which gets a pointer to several elements finds them at the same distances.
+
+        :param replaced: The descriptor of the other container.
+        :param descriptor: The descriptor of the container that the region is part of.
+        :return: True if the distances are known to be the same.
+        """
+        return all(
+            same_value(descriptor.strides[position] * self.subset.ranges[position][2], replaced.strides[dimension])
+            for position, dimension in enumerate(self.dimensions)
+            if dimension is not None
+        )
+
+
+def region_for(replaced: data.Data, container: str, subset: subsets.Subset) -> Region | Refusal:
+    """
+    Matches the dimensions of a region with the dimensions of the container whose elements it holds.
+
+    :param replaced: The descriptor of the container whose elements the region holds.
+    :param container: The name of the container that the region is part of.
+    :param subset: The region.
+    :return: The region with its dimensions matched, or the reason for which the two do not match.
+    """
+    if not isinstance(subset, subsets.Range) or any(tile_size != 1 for tile_size in subset.tile_sizes):
+        return Refusal("The region is not a plain range", subset)
+    shape = list(replaced.shape)
+    dimensions: list[int | None] = []
+    matched = 0
+    for size in subset.size():
+        if matched < len(shape) and same_value(size, shape[matched]):
+            dimensions.append(matched)
+            matched += 1
+        elif same_value(size, 1):
+            dimensions.append(None)
+        else:
+            return Refusal("The region is not known to have the shape of the container", subset, shape)
+    if matched != len(shape):
+        return Refusal("The region is not known to have the shape of the container", subset, shape)
+    return Region(container, subset, dimensions)
+
+
+def only_access_node(sdfg: SDFG, name: str) -> tuple[SDFGState, nodes.AccessNode] | Refusal:
+    """
+    Finds the access node of a container that the SDFG uses through one access node and its memlets only.
+
+    :param sdfg: The SDFG.
+    :param name: The name of the container.
+    :return: The state and the access node, or the reason for which there is no such node.
+    """
+    states: dict[int, SDFGState] = {}
+    for occurrence in occurrences.uses(sdfg, name):
+        if not isinstance(occurrence.block, SDFGState) or (
+            not isinstance(occurrence.owner, nodes.AccessNode) and occurrence.slot != "data"
+        ):
+            return Refusal("The container is used by more than access nodes and memlets", name, occurrence)
+        states[id(occurrence.block)] = occurrence.block
+    if len(states) != 1:
+        return Refusal("The container is not used in exactly one state", name, len(states))
+    state = next(iter(states.values()))
+    access_nodes = [node for node in state.data_nodes() if node.data == name]
+    if len(access_nodes) != 1:
+        return Refusal("The container does not have exactly one access node", name, *access_nodes)
+    return state, access_nodes[0]
+
+
+def plain_array_refusal(sdfg: SDFG, name: str) -> Refusal | None:
+    """
+    Gives the reason for which a container is not one whose elements are simply laid out in memory of its own.
+
+    :param sdfg: The SDFG.
+    :param name: The name of the container.
+    :return: The reason, or None for an array or a scalar without an offset.
+    """
+    if name not in sdfg.arrays:
+        return Refusal("The SDFG has no container of this name", name)
+    descriptor = sdfg.arrays[name]
+    if type(descriptor) not in (data.Array, data.Scalar):
+        return Refusal("The container is not a plain array or scalar", name, type(descriptor).__name__)
+    if any(offset != 0 for offset in descriptor.offset):
+        return Refusal("The container has an index offset", name)
+    return None
+
+
+def may_share_memory(state: SDFGState, name: str) -> Refusal | None:
+    """
+    Gives the reason for which another name in a state may stand for the memory of a container.
+
+    :param state: The state.
+    :param name: The name of the container.
+    :return: The reason, or None if no view of the container and no reference is used in the state.
+    """
+    sdfg = state.sdfg
+    for node in state.data_nodes():
+        descriptor = sdfg.arrays[node.data.split(".")[0]]
+        if isinstance(descriptor, data.Reference):
+            return Refusal("The state uses a reference, which may point to the container", node, name)
+        if isinstance(descriptor, data.View):
+            viewed = sdutil.get_last_view_node(state, node)
+            if viewed is None or viewed.data.split(".")[0] == name:
+                return Refusal("The state uses a view of the container", node, name)
+    return None
+
+
+def redirect_memlets(state: SDFGState, name: str, region: Region) -> bool | Refusal:
+    """
+    Rewrites every memlet of a state that moves elements of a container, so that it moves the same elements of the
+    region that holds them.
+
+    :param state: The state.
+    :param name: The name of the container whose elements the region holds.
+    :param region: The region.
+    :return: True, or the reason for which a memlet cannot be rewritten.
+    :note: Changes the program also if it refuses; to be called by a safe change, which undoes it.
+    """
+    sdfg = state.sdfg
+    for edge in state.edges():
+        memlet = edge.data
+        if memlet.is_empty():
+            continue
+        memlet.try_initialize(sdfg, state, edge)
+        if memlet.data == name:
+            translated = region.translate(memlet.subset)
+            if not translated:
+                return Refusal("A memlet on the container cannot be translated", edge, cause=translated)
+            memlet.data = region.container
+            memlet.subset = translated
+        else:
+            touches = [
+                node for node in (edge.src, edge.dst) if isinstance(node, nodes.AccessNode) and node.data == name
+            ]
+            if not touches:
+                continue
+            if memlet.other_subset is None:
+                return Refusal("A memlet at the container does not say which of its elements it moves", edge)
+            translated = region.translate(memlet.other_subset)
+            if not translated:
+                return Refusal("A memlet at the container cannot be translated", edge, cause=translated)
+            memlet.other_subset = translated
+    return True
+
+
+def code_gets_several_elements(state: SDFGState, name: str) -> graph.MultiConnectorEdge | None:
+    """
+    Finds a memlet that hands several elements of a container to code, which then depends on how the elements lie
+    in memory.
+
+    :param state: The state.
+    :param name: The name of the container.
+    :return: An edge with such a memlet, or None.
+    """
+    for edge in state.edges():
+        if edge.data.data != name or edge.data.subset is None:
+            continue
+        if not isinstance(edge.src, nodes.CodeNode) and not isinstance(edge.dst, nodes.CodeNode):
+            continue
+        if edge.data.subset.num_elements() != 1:
+            return edge
+    return None
+
+
+def copy_partner(
+    sdfg: SDFG, state: SDFGState, node: nodes.AccessNode, copy_edge: graph.MultiConnectorEdge, partner: nodes.Node
+) -> Region | Refusal:
+    """
+    Checks that an edge moves a whole container from or to a region of another container, and returns the region.
+
+    :param sdfg: The SDFG.
+    :param state: The state that contains the edge.
+    :param node: The access node of the container that is moved as a whole.
+    :param copy_edge: The edge between the two access nodes.
+    :param partner: The node at the other end of the edge.
+    :return: The region of the other container, or the reason for which the edge is not such a copy.
+    """
+    name = node.data
+    descriptor = sdfg.arrays[name]
+    if not isinstance(partner, nodes.AccessNode):
+        return Refusal("The other end of the edge is not an access node", copy_edge)
+    if "." in partner.data or partner.data == name:
+        return Refusal("The other container is a member of a structure, or the container itself", partner)
+    refusal = plain_array_refusal(sdfg, partner.data)
+    if refusal is not None:
+        return refusal
+    other = sdfg.arrays[partner.data]
+    if other.dtype != descriptor.dtype or other.storage != descriptor.storage:
+        return Refusal("The two containers differ in the type of their elements or in where they are stored", name)
+    if other.may_alias or descriptor.may_alias:
+        return Refusal("One of the two containers may share its memory with another container", name, partner)
+    if state.entry_node(node) is not state.entry_node(partner):
+        return Refusal("The two access nodes are in different scopes", node, partner)
+    memlet = copy_edge.data
+    if memlet.wcr is not None or memlet.dynamic:
+        return Refusal("The edge combines values, or may move nothing", copy_edge)
+    if copy_edge.src is node:
+        own_subset = memlet.get_src_subset(copy_edge, state)
+        region_subset = memlet.get_dst_subset(copy_edge, state)
+    else:
+        own_subset = memlet.get_dst_subset(copy_edge, state)
+        region_subset = memlet.get_src_subset(copy_edge, state)
+    if region_subset is None:
+        return Refusal("The edge does not say which region of the other container it moves", copy_edge)
+    if own_subset is not None and own_subset != subsets.Range.from_array(descriptor):
+        return Refusal("The edge does not move the whole container", copy_edge, own_subset)
+    return region_for(descriptor, partner.data, region_subset)
+
+
+def copy_candidate(sdfg: SDFG, name: str) -> tuple[SDFGState, nodes.AccessNode] | Refusal:
+    """
+    Checks what both ways of turning a copy into a view need of the container itself.
+
+    :param sdfg: The SDFG.
+    :param name: The name of the container.
+    :return: The state and the only access node of the container, or the reason for which it cannot become a view.
+    """
+    refusal = plain_array_refusal(sdfg, name)
+    if refusal is not None:
+        return refusal
+    descriptor = sdfg.arrays[name]
+    if not descriptor.transient:
+        return Refusal("The container is part of the interface of the SDFG", name)
+    if descriptor.lifetime is dtypes.AllocationLifetime.Persistent:
+        return Refusal("The container keeps its memory between runs of the program", name)
+    if any(other.startswith(name + ".") for other in sdfg.arrays):
+        return Refusal("The container has members with descriptors of their own", name)
+    return only_access_node(sdfg, name)
+
+
+def make_view(sdfg: SDFG, state: SDFGState, name: str, region: Region) -> Refusal | None:
+    """
+    Replaces the descriptor of a container by a view that lies in memory as a region of another container does.
+
+    :param sdfg: The SDFG.
+    :param state: The only state that uses the container.
+    :param name: The name of the container.
+    :param region: The region of the other container that holds its elements.
+    :return: None, or the reason for which the container cannot lie in memory as the region does.
+    """
+    descriptor = sdfg.arrays[name]
+    other = sdfg.arrays[region.container]
+    if not region.has_layout_of(descriptor, other):
+        edge = code_gets_several_elements(state, name)
+        if edge is not None:
+            return Refusal("Code gets several elements of the container, which lie differently in the region", edge)
+    view = data.ArrayView(
+        dtype=descriptor.dtype,
+        shape=descriptor.shape,
+        storage=other.storage,
+        location=other.location,
+        strides=region.strides(other),
+        allow_conflicts=other.allow_conflicts,
+        may_alias=other.may_alias,
+        alignment=other.alignment,
+        debuginfo=descriptor.debuginfo,
+        total_size=descriptor.total_size,
+    )
+    view.transient = True
+    journal.touch(sdfg.arrays)
+    sdfg.arrays[name] = view
+    return None
+
+
+@transactional
+def turn_copy_into_view_of_its_source(sdfg: SDFG, name: str) -> bool | Refusal:
+    """
+    Makes a transient that is filled by one copy from a region of another container, and then only read, a view of
+    that region.
+
+    The readers of the view see what the copy saw only if the other container is not written between the copy and
+    the readers. Every other access node of the other container that is written in the state must therefore come
+    before the node that the copy reads from.
+
+    :param sdfg: The SDFG.
+    :param name: The name of the transient.
+    :return: True, or the reason for which the transient does not become a view this way.
+    """
+    located = copy_candidate(sdfg, name)
+    if not located:
+        return located
+    state, node = located
+    if state.in_degree(node) != 1:
+        return Refusal("The container is not filled by exactly one edge", node)
+    copy_edge = state.in_edges(node)[0]
+    region = copy_partner(sdfg, state, node, copy_edge, copy_edge.src)
+    if not region:
+        return Refusal("The container is not filled by a copy of a region", node, cause=region)
+    source = copy_edge.src
+    refusal = may_share_memory(state, source.data)
+    if refusal is not None:
+        return refusal
+    for other in state.data_nodes():
+        if other is source or other.data.split(".")[0] != source.data:
+            continue
+        if state.in_degree(other) > 0 and not networkx.has_path(state.nx, other, source):
+            return Refusal("The other container may be written after the copy was made", source.data, other)
+    if any(edge.dst is source for edge in state.out_edges(node)):
+        return Refusal("The container is copied back to the node it was copied from", node)
+
+    refusal = make_view(sdfg, state, name, region)
+    if refusal is not None:
+        return refusal
+    state.remove_edge(copy_edge)
+    node.add_in_connector("views")
+    state.add_edge(
+        source, copy_edge.src_conn, node, "views", Memlet(data=source.data, subset=copy.deepcopy(region.subset))
+    )
+    return True
+
+
+@transactional
+def turn_copy_into_view_of_its_destination(sdfg: SDFG, name: str) -> bool | Refusal:
+    """
+    Makes a transient that the program writes and then copies as a whole into a region of another container,
+    without using it for anything else, a view of that region.
+
+    Before, the region got its new elements all at once, when the copy ran; through the view it gets them as they
+    are written. This is the same only if nothing uses the other container in between: every other access node of
+    the other container in the state must come after the node that the copy writes to. The writers must also be
+    known to write the whole transient, because the copy replaced the whole region.
+
+    :param sdfg: The SDFG.
+    :param name: The name of the transient.
+    :return: True, or the reason for which the transient does not become a view this way.
+    """
+    located = copy_candidate(sdfg, name)
+    if not located:
+        return located
+    state, node = located
+    if state.out_degree(node) != 1:
+        return Refusal("The container is not read by exactly one edge", node)
+    copy_edge = state.out_edges(node)[0]
+    region = copy_partner(sdfg, state, node, copy_edge, copy_edge.dst)
+    if not region:
+        return Refusal("The container is not copied as a whole into a region", node, cause=region)
+    destination = copy_edge.dst
+    refusal = may_share_memory(state, destination.data)
+    if refusal is not None:
+        return refusal
+    for other in state.data_nodes():
+        if other is destination or other.data.split(".")[0] != destination.data:
+            continue
+        if not networkx.has_path(state.nx, destination, other):
+            return Refusal("The other container may be used before the copy was made", destination.data, other)
+    writers = state.in_edges(node)
+    if any(edge.src is destination for edge in writers):
+        return Refusal("The container is filled from the node it is copied to", node)
+    for edge in state.edges():
+        if edge.data.data == name and (edge.data.wcr is not None or edge.data.dynamic):
+            return Refusal("A memlet on the container combines values, or may move nothing", edge)
+    whole = subsets.Range.from_array(sdfg.arrays[name])
+    if not any(
+        edge.data.data == name and edge.data.subset is not None and edge.data.subset.covers(whole) for edge in writers
+    ):
+        return Refusal("No single edge is known to write the whole container", node)
+
+    refusal = make_view(sdfg, state, name, region)
+    if refusal is not None:
+        return refusal
+    state.remove_edge(copy_edge)
+    node.add_out_connector("views")
+    state.add_edge(
+        node,
+        "views",
+        destination,
+        copy_edge.dst_conn,
+        Memlet(data=destination.data, subset=copy.deepcopy(region.subset)),
+    )
+    return True
+
+
+@transactional
+def turn_copy_into_view(sdfg: SDFG, name: str) -> bool | Refusal:
+    """
+    Makes a transient that only holds a copy of a region of another container a view of that region, in whichever
+    of the two ways applies: :func:`turn_copy_into_view_of_its_source` or
+    :func:`turn_copy_into_view_of_its_destination`.
+
+    :param sdfg: The SDFG.
+    :param name: The name of the transient.
+    :return: True, or the reasons for which the transient does not become a view.
+    """
+    of_source = turn_copy_into_view_of_its_source(sdfg, name)
+    if of_source:
+        return True
+    of_destination = turn_copy_into_view_of_its_destination(sdfg, name)
+    if of_destination:
+        return True
+    return Refusal(
+        f"The container is not a copy that can be a view. As a copy of its source: {of_source}",
+        name,
+        cause=of_destination,
+    )
+
+
+@transactional
+def inline_view(sdfg: SDFG, name: str) -> bool | Refusal:
+    """
+    Takes out a view of a region of another container: every memlet that named the view names the elements of the
+    region instead, and the access node and the descriptor of the view are removed.
+
+    The view must be nothing but a name for the region: its elements are the elements of the region, in the same
+    order and at the same distances in memory. What the program computes does not enter.
+
+    :param sdfg: The SDFG.
+    :param name: The name of the view.
+    :return: True, or the reason for which the view stays.
+    """
+    if name not in sdfg.arrays:
+        return Refusal("The SDFG has no container of this name", name)
+    descriptor = sdfg.arrays[name]
+    if type(descriptor) is not data.ArrayView:
+        return Refusal("The container is not a view of an array", name, type(descriptor).__name__)
+    if any(offset != 0 for offset in descriptor.offset):
+        return Refusal("The view has an index offset", name)
+    located = only_access_node(sdfg, name)
+    if not located:
+        return located
+    state, node = located
+    view_edge = sdutil.get_view_edge(state, node)
+    if view_edge is None:
+        return Refusal("The view does not say which data it is a view of", node)
+    reads = view_edge.dst is node
+    viewed = view_edge.src if reads else view_edge.dst
+    if not isinstance(viewed, nodes.AccessNode) or "." in viewed.data or viewed.data == name:
+        return Refusal("The view is not directly connected to an access node of another container", view_edge)
+    other = sdfg.arrays[viewed.data]
+    if type(other) not in (data.Array, data.Scalar, data.ArrayView) or any(offset != 0 for offset in other.offset):
+        return Refusal("The viewed container is not a plain array, scalar or view", viewed)
+    if other.dtype != descriptor.dtype:
+        return Refusal("The view gives the elements another type", name)
+    memlet = view_edge.data
+    own_subset = memlet.get_dst_subset(view_edge, state) if reads else memlet.get_src_subset(view_edge, state)
+    region_subset = memlet.get_src_subset(view_edge, state) if reads else memlet.get_dst_subset(view_edge, state)
+    if region_subset is None:
+        return Refusal("The view does not say which region it is a view of", view_edge)
+    if own_subset is not None and own_subset != subsets.Range.from_array(descriptor):
+        return Refusal("The edge to the viewed data does not stand for the whole view", view_edge)
+    region = region_for(descriptor, viewed.data, region_subset)
+    if not region:
+        return Refusal("The view does not have the shape of the region it views", name, cause=region)
+    if not region.has_layout_of(descriptor, other):
+        return Refusal("The elements of the view do not lie in memory as the elements of the region do", name)
+    others_on_view_side = state.in_edges(node) if reads else state.out_edges(node)
+    if len(others_on_view_side) != 1:
+        return Refusal("The view has other edges on the side of the viewed data", node)
+    users = state.out_edges(node) if reads else state.in_edges(node)
+    if any((edge.dst if reads else edge.src) is viewed for edge in users):
+        return Refusal("The view is also connected to the viewed node in the other direction", node)
+
+    state.remove_edge(view_edge)
+    redirected = redirect_memlets(state, name, region)
+    if not redirected:
+        return redirected
+    for edge in users:
+        state.remove_edge(edge)
+        if reads:
+            state.add_edge(viewed, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
+        else:
+            state.add_edge(edge.src, edge.src_conn, viewed, edge.dst_conn, edge.data)
+    state.remove_node(node)
+    sdfg.remove_data(name, validate=False)
+    left = occurrences.uses(sdfg, name)
+    if left:
+        return Refusal("The view is still used after its memlets were redirected", name, *left)
+    return True
+
+
+@transactional
+def eliminate_container(sdfg: SDFG, name: str) -> bool | Refusal:
+    """
+    Eliminates a transient that only holds a copy of a region of another container: the transient becomes a view of
+    the region (:func:`turn_copy_into_view`), and the view is taken out (:func:`inline_view`).
+
+    :param sdfg: The SDFG.
+    :param name: The name of the transient.
+    :return: True, or the reason for which the transient is not eliminated.
+    """
+    viewed = turn_copy_into_view(sdfg, name)
+    if not viewed:
+        return Refusal("The container cannot become a view", name, cause=viewed)
+    inlined = inline_view(sdfg, name)
+    if not inlined:
+        return Refusal("The container became a view, which cannot be taken out", name, cause=inlined)
+    return True
