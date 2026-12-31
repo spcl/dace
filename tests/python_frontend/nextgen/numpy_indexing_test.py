@@ -1,4 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import warnings
+
 import numpy as np
 
 import dace
@@ -506,6 +508,27 @@ def test_negative_index_array_wraps_on_a_scatter():
     assert np.allclose(A, expected)
 
 
+def test_unsigned_index_array_is_not_checked():
+    """An index of an unsigned type is never negative: the tasklets do not test it, and no warning reports it."""
+
+    @dace.program
+    def unsigned_indices(A: dace.float64[20, 10], ind: dace.uint32[3], values: dace.float64[3]):
+        A[ind, 5] = values
+        return A[ind, 4]
+
+    unsigned = IND.astype(np.uint32)
+    with (
+        dace.config.set_temporary("frontend", "runtime_negative_indices", value=True),
+        warnings.catch_warnings(record=True) as caught,
+    ):
+        warnings.simplefilter("always")
+        tree = nextgen.parse_program(unsigned_indices)
+        codes = [node.node.code.as_string for node in tree.preorder_traversal() if isinstance(node, tn.TaskletNode)]
+        assert not any("<" in code for code in codes), codes
+        _check(unsigned_indices, A2[unsigned, 4], A=A2.copy(), ind=unsigned, values=np.zeros(3))
+    assert not [str(each.message) for each in caught if "negative" in str(each.message)]
+
+
 # --- A gather and a scatter in the same statement. The scatter's map iterates
 # the TARGET's index space, so the source read cannot be emitted inside it; the
 # read is gathered into a temporary first, which also gives NumPy's evaluation
@@ -636,6 +659,7 @@ if __name__ == "__main__":
     test_negative_index_array_wraps_when_enabled()
     test_negative_index_array_wrap_can_be_disabled()
     test_negative_index_array_wraps_on_a_scatter()
+    test_unsigned_index_array_is_not_checked()
     test_gather_and_scatter_in_one_statement()
     test_gather_and_scatter_with_overlapping_indices()
     test_gather_and_scatter_across_two_containers()

@@ -63,6 +63,7 @@ class AdvancedIndex:
                           indexes into, in the same order -- what a negative
                           index entry wraps against (see
                           :func:`index_expressions`).
+    :param index_is_unsigned: Whether each index array has an unsigned type, so that no entry is negative.
     """
 
     container: str
@@ -73,6 +74,7 @@ class AdvancedIndex:
     parameters: list[Any]
     index_memlets: tuple[Memlet, ...]
     index_extents: tuple[Any, ...] = ()
+    index_is_unsigned: tuple[bool, ...] = ()
 
 
 def index_arrays(expr: MemletExpr) -> dict[int, Any]:
@@ -169,6 +171,7 @@ def analyze(node: ast.Subscript, base: DataAccess, state: LoweringState) -> Adva
 
     index_memlets: list[Memlet] = []
     index_extents: list[Any] = []
+    index_is_unsigned: list[bool] = []
     sizes = expr.subset.size()
     for dimension, index in index_arrays(expr).items():
         if sizes[dimension] == 1:
@@ -179,6 +182,8 @@ def analyze(node: ast.Subscript, base: DataAccess, state: LoweringState) -> Adva
         index_shape = context.containers[index_container].shape
         index_memlets.append(Memlet(data=index_container, subset=_broadcast_subset(index_shape, parameters), volume=1))
         index_extents.append(sizes[dimension])
+        index_type = context.containers[index_container].dtype.as_numpy_dtype()
+        index_is_unsigned.append(numpy.issubdtype(index_type, numpy.unsignedinteger))
         map_ranges.pop(f"__i{dimension}", None)
         base_subset[dimension] = ndrange[dimension]
 
@@ -191,6 +196,7 @@ def analyze(node: ast.Subscript, base: DataAccess, state: LoweringState) -> Adva
         parameters=result_parameters,
         index_memlets=tuple(index_memlets),
         index_extents=tuple(index_extents),
+        index_is_unsigned=tuple(index_is_unsigned),
     )
 
 
@@ -199,14 +205,15 @@ def index_expressions(access: AdvancedIndex) -> list[str]:
     The index expression in a tasklet for each index connector.
 
     The elements of index arrays are only known at run time. If ``frontend.runtime_negative_indices`` is enabled, the
-    tasklet converts negative elements with a conditional expression, because ``%`` truncates in C++.
+    tasklet converts negative elements with a conditional expression, because ``%`` truncates in C++. Arrays of an
+    unsigned type have none.
     """
     connectors = [f"__inp{position}" for position in range(len(access.index_memlets))]
     if not Config.get_bool("frontend", "runtime_negative_indices"):
         return connectors
     return [
-        f"({connector} + {extent} if {connector} < 0 else {connector})"
-        for connector, extent in zip(connectors, access.index_extents)
+        connector if is_unsigned else f"({connector} + {extent} if {connector} < 0 else {connector})"
+        for connector, extent, is_unsigned in zip(connectors, access.index_extents, access.index_is_unsigned)
     ]
 
 
