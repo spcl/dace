@@ -13,6 +13,7 @@ its side, unless it is valid there or the block overwrites it whole. A write lea
 * A return and the end of the SDFG bring the arguments home, to the side the caller stores them on.
 """
 
+import ast
 import dataclasses
 import enum
 from collections.abc import Iterable
@@ -111,6 +112,13 @@ class Placement:
             for state, sides in wants.items()
         }
         self.placed: OrderedSet[str] = OrderedSet()
+        #: The containers behind each view of a state outside every kernel.
+        self.viewed: dict[str, OrderedSet[str]] = {}
+        for state in sdfg.states():
+            for node in state.data_nodes():
+                origin = sdutil.get_last_view_node(state, node) if isinstance(node.desc(sdfg), data.View) else None
+                if origin is not None and state.entry_node(node) is None:
+                    self.viewed.setdefault(node.data, OrderedSet()).add(origin.data)
         self.known_uses: dict[ControlFlowBlock, dict[str, Use]] = {}
         self.copies: list[Copy] = []
         uses = self.uses(sdfg)
@@ -238,10 +246,25 @@ class Placement:
         """The arrays that the interstate edges into ``block`` read, on the host."""
         edges = block.parent_graph.in_edges(block)
         names = OrderedSet(name for edge in edges for name in edge.data.used_arrays(self.sdfg.arrays))
-        return OrderedSet(name for name in names if is_array(name, self.sdfg))
+        code = [part for edge in edges for part in edge.data.condition.code]
+        code += [ast.parse(str(value)) for edge in edges for value in edge.data.assignments.values()]
+        return self.data_read(names, code)
 
     def header_reads(self, block: ControlFlowBlock) -> OrderedSet[str]:
-        return OrderedSet(name for name in header_reads(block) if is_array(name, self.sdfg))
+        return self.data_read(header_reads(block), [part for code in block.get_meta_codeblocks() for part in code.code])
+
+    def data_read(self, names: OrderedSet[str], code: list[ast.AST]) -> OrderedSet[str]:
+        """The arrays among ``names`` whose data the host code ``code`` reads, with the containers behind views. A test
+        against None reads the pointer of the caller, which a copy does not have."""
+        tested, used = none_tests(code), [n.id for part in code for n in ast.walk(part) if isinstance(n, ast.Name)]
+        only_tested = OrderedSet(name for name in tested if used.count(name) == tested.count(name))
+        both = [name for name in tested if name not in only_tested and self.home(name) is Side.DEVICE]
+        if both:
+            raise NotImplementedError(
+                f"{both} on the device is tested against None and read in one place: test it alone"
+            )
+        reads = OrderedSet(name for name in names - only_tested if is_array(name, self.sdfg))
+        return reads | OrderedSet(name for view in reads for name in self.viewed.get(view, ()))
 
     # The walk
 
@@ -392,7 +415,13 @@ class Placement:
 
     def host_names(self, names: OrderedSet[str]) -> dict[str, str]:
         """The twins that host code reads in place of those of ``names`` that live on the device."""
-        return self.twins(name for name in names if self.home(name) is Side.DEVICE)
+        away = [name for name in names if self.home(name) is Side.DEVICE]
+        if views := [name for name in away if isinstance(self.sdfg.arrays[name], data.View)]:
+            raise NotImplementedError(
+                f"control flow reads the views {views} of device data, which exist in their states only: copy the value "
+                "to a scalar"
+            )
+        return self.twins(away)
 
     def twins(self, names: Iterable[str]) -> dict[str, str]:
         """The copies of ``names`` away from home. Two of parts that overlap would not see each other's writes."""
@@ -475,6 +504,20 @@ def twin_name(name: str, side: str) -> str:
     if name.startswith("__return"):
         return f"buffer__return{name[len('__return') :]}_{side}"
     return f"{name}_{side}"
+
+
+def none_tests(code: list[ast.AST]) -> list[str]:
+    """The name in each comparison with None in ``code``."""
+    return [
+        node.left.id
+        for part in code
+        for node in ast.walk(part)
+        if isinstance(node, ast.Compare)
+        and isinstance(node.left, ast.Name)
+        and len(node.comparators) == 1
+        and isinstance(node.comparators[0], ast.Constant)
+        and node.comparators[0].value is None
+    ]
 
 
 def header_reads(block: ControlFlowBlock) -> OrderedSet[str]:
