@@ -836,9 +836,8 @@ def test_collapse():
         {"a": (array, "A[i, j]")},
         {"b": (array, "B[i, j]")},
         "b = a + 1",
-        dtypes.ScheduleType.CPU_Multicore,
+        dtypes.ScheduleType.CPU_Multicore(collapse=2),
     )
-    _map_entry(sdfg).map.collapse = 2
     _check(sdfg, ["i_j"], dict(A=np.random.rand(4, 5), B=np.zeros([4, 5]), M=4, N=5), ["B"])
     assert " collapse(" not in sdfg.generate_code()[0].clean_code
 
@@ -867,23 +866,26 @@ def test_gpu_block_size(params, block_size, merged, expected):
         inputs,
         {"y": (data.Array(dace.float64, [1]), dace.Memlet("B[0]", wcr="lambda x, y: x + y"))},
         f"y = {' + '.join(inputs)}",
-        dtypes.ScheduleType.GPU_Device,
+        dtypes.ScheduleType.GPU_Device(block_size=block_size),
     )
-    _map_entry(sdfg).map.gpu_block_size = block_size
     assert sdfg.apply_transformations(MapFlattening) == 1
     assert _map_entry(sdfg).map.params == ["_".join(group) for group in merged]
-    assert _map_entry(sdfg).map.gpu_block_size == expected
+    assert _map_entry(sdfg).map.schedule.block_size == tuple(expected)
 
 
-def _thread_block_sdfg(block_size=None):
+def _thread_block_sdfg(block_size=None, **thread_block_attributes):
     """A kernel over ``i, j`` with a thread-block map over ``k, l``."""
     array = data.Array(dace.float64, [4, 5, 8, 4], storage=dtypes.StorageType.GPU_Global)
     sdfg = dace.SDFG("flatten_thread_block")
     sdfg.add_datadesc("A", array)
     sdfg.add_datadesc("B", copy.deepcopy(array))
     state = sdfg.add_state()
-    kernel, kernel_exit = state.add_map("kernel", dict(i="0:4", j="0:5"), dtypes.ScheduleType.GPU_Device)
-    block, block_exit = state.add_map("block", dict(k="0:8", l="0:4"), dtypes.ScheduleType.GPU_ThreadBlock)
+    kernel, kernel_exit = state.add_map(
+        "kernel", dict(i="0:4", j="0:5"), dtypes.ScheduleType.GPU_Device(block_size=block_size)
+    )
+    block, block_exit = state.add_map(
+        "block", dict(k="0:8", l="0:4"), dtypes.ScheduleType.GPU_ThreadBlock(**thread_block_attributes)
+    )
     tasklet = state.add_tasklet("compute", {"a"}, {"b"}, "b = a + 1")
     state.add_memlet_path(
         state.add_read("A"), kernel, block, tasklet, dst_conn="a", memlet=dace.Memlet("A[i, j, k, l]")
@@ -891,7 +893,6 @@ def _thread_block_sdfg(block_size=None):
     state.add_memlet_path(
         tasklet, block_exit, kernel_exit, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i, j, k, l]")
     )
-    kernel.map.gpu_block_size = block_size
     return sdfg, state, kernel, block
 
 
@@ -902,7 +903,7 @@ def test_gpu_block_size_of_thread_block_maps():
         MapFlattening.apply_to(sdfg, map_entry=block)
     MapFlattening.apply_to(sdfg, map_entry=kernel)
     assert kernel.map.params == ["i_j"]
-    assert kernel.map.gpu_block_size == [4, 8, 1]
+    assert kernel.map.schedule.block_size == (4, 8, 1)
     sdfg.validate()
 
 
@@ -911,6 +912,14 @@ def test_gpu_thread_block_map():
     assert sdfg.apply_transformations_repeated(MapFlattening) == 2
     assert kernel.map.params == ["i_j"] and block.map.params == ["k_l"]
     sdfg.validate()
+
+
+@pytest.mark.parametrize("attribute", ("dynamic", "strided"))
+def test_gpu_thread_block_map_refused(attribute):
+    """The dimensions of a strided map stride by those of the thread block, and dynamic maps have only one."""
+    sdfg, state, kernel, block = _thread_block_sdfg(**{attribute: True})
+    assert sdfg.apply_transformations_repeated(MapFlattening) == 1
+    assert kernel.map.params == ["i_j"] and block.map.params == ["k", "l"]
 
 
 def _masked_sdfg(name, height, width, channels, storage=dtypes.StorageType.GPU_Global):
@@ -1191,6 +1200,8 @@ if __name__ == "__main__":
     test_gpu_block_size("ij", [32, 4, 1], ["ij"], [128, 1, 1])
     test_gpu_block_size_of_thread_block_maps()
     test_gpu_thread_block_map()
+    for attribute in ("dynamic", "strided"):
+        test_gpu_thread_block_map_refused(attribute)
     test_gpu_kernel_grid_limit(dtypes.ScheduleType.GPU_Device)
     test_gpu_kernel_grid_limit(dtypes.ScheduleType.Default)
     test_gpu_kernel_grid_limit_other_groups()

@@ -6,13 +6,11 @@ from typing import Any
 from dace import SDFG, Memlet, SDFGState, data, properties
 from dace.sdfg import nodes
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.helpers import modified_symbols_between
 from dace.transformation.passes import analysis as ap
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class ReferenceToView(ppl.Pass):
     """
     Replaces Reference data descriptors that are only set to one source with views.

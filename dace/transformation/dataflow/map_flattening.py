@@ -241,6 +241,10 @@ def _is_schedule_supported(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) 
         return False
     if entry.map.schedule not in dtypes.GPU_SCHEDULES:
         return True
+    if entry.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock and (
+        entry.map.schedule.dynamic or entry.map.schedule.strided
+    ):
+        return False  # The dimensions of a strided map refer to those of the thread block
     kernel = _enclosing_kernel(sdfg, state, entry)
     if kernel is None:
         return True
@@ -249,40 +253,32 @@ def _is_schedule_supported(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) 
     # The thread block is the maximum over the thread-block maps and the block size of the kernel in each dimension, so
     # the map is only free to change its shape if it alone defines the thread block
     kernel_state, kernel_entry = kernel
-    if _block_size(kernel_entry.map) is not None:
+    if kernel_entry.map.schedule.block_size is not None:
         return False
     scope_maps = gpu_helpers.gpu_scope_maps(kernel_state.scope_subgraph(kernel_entry))
     return all(m is entry.map or m is kernel_entry.map for m, _ in scope_maps)
 
 
-def _block_size(kernel: nodes.Map) -> list[int] | None:
-    return kernel.gpu_block_size
-
-
 def _restate_schedule(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, members: list[list[str]]):
     """
-    Restates the schedule properties that refer to individual map dimensions. Together with ``_block_size``, this is the
-    only place that uses them.
+    Restates the schedule attributes that refer to individual map dimensions.
 
     :param members: The original parameters that make up each of the new dimensions, before changing the map.
     """
-    # The number of parallel loops cannot exceed the number of loops
-    entry.map.collapse = min(entry.map.collapse, len(members))
-
-    block_size = _block_size(entry.map)
-    if block_size is None:
+    schedule = entry.map.schedule
+    if schedule == dtypes.ScheduleType.CPU_Multicore and schedule.collapse > len(members):
+        # The number of parallel loops cannot exceed the number of loops
+        entry.map.schedule = schedule.replace(collapse=len(members))
+    if schedule not in dtypes.GPU_KERNEL_SCHEDULES or schedule.block_size is None:
         return
-    inner_schedules = {m.schedule for m, _ in gpu_helpers.gpu_scope_maps(state.scope_subgraph(entry))}
-    if (
-        dtypes.ScheduleType.GPU_ThreadBlock in inner_schedules
-        and dtypes.ScheduleType.GPU_ThreadBlock_Dynamic not in inner_schedules
-    ):
+    scope_maps = gpu_helpers.gpu_scope_maps(state.scope_subgraph(entry))
+    if any(dtypes.is_static_thread_block(m.schedule) for m, _ in scope_maps):
         return  # The block size refers to the dimensions of the thread-block maps
 
     # Block sizes begin at the innermost dimension, and the third one covers all remaining dimensions. A merged dimension
     # has as many threads as the dimensions it consists of.
-    block_size = [*block_size, 1, 1, 1]
+    block_size = [*schedule.block_size, 1, 1, 1]
     block_size = [block_size[0], block_size[1], math.prod(block_size[2:])]
     threads = dict(zip(reversed(entry.map.params), block_size))
     merged = [math.prod(threads.get(p, 1) for p in params) for params in reversed(members)] + [1, 1, 1]
-    entry.map.gpu_block_size = [merged[0], merged[1], math.prod(merged[2:])]
+    entry.map.schedule = schedule.replace(block_size=(merged[0], merged[1], math.prod(merged[2:])))

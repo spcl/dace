@@ -1,8 +1,10 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import numpy as np
+import pytest
 
 import dace
+from dace.config import Config, set_temporary
 
 N = dace.symbol("N")
 
@@ -102,7 +104,54 @@ def test_float16_cpu_pow():
     np.testing.assert_allclose(out, [np.sqrt(2.0), 0.5])
 
 
+def _convert(name: str, source: np.ndarray, dtype: dace.typeclass) -> np.ndarray:
+    N = dace.symbol("N")
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("source", [N], dace.dtypes.dtype_to_typeclass(source.dtype.type))
+    sdfg.add_array("result", [N], dtype)
+    sdfg.add_state().add_mapped_tasklet(
+        "convert",
+        {"i": "0:N"},
+        {"x": dace.Memlet("source[i]")},
+        "y = x",
+        {"y": dace.Memlet("result[i]")},
+        external_edges=True,
+    )
+    result = np.zeros(len(source), dtype.type)
+    sdfg(source=source, result=result, N=len(source))
+    return result
+
+
+def _assert_same_bits(result: np.ndarray, expected: np.ndarray, bits: type):
+    is_nan = np.isnan(expected)
+    assert np.array_equal(np.isnan(result), is_nan)
+    assert np.array_equal(result[~is_nan].view(bits), expected[~is_nan].view(bits))
+
+
+@pytest.mark.parametrize("path", ["NO_NATIVE", "FORCE_NATIVE"])
+def test_float16_cpu_conversions_match_numpy(path):
+    """All values are converted to float, and all roundings from float, in software and with compiler support."""
+    # Fast math assumes that there are no infinities and NaNs
+    arguments = Config.get("compiler", "cpu", "args").replace("-ffast-math", "") + f" -DDACE_HALF_{path}"
+    with set_temporary("compiler", "cpu", "args", value=arguments):
+        halves = np.arange(2**16, dtype=np.uint16).view(np.float16).copy()
+        floats = halves.astype(np.float32)
+        _assert_same_bits(_convert(f"half_to_float_{path}", halves, dace.float32), floats, np.uint32)
+
+        # Every half value, the ties between neighbors, the closest floats around ties, and values out of range
+        finite = np.unique(floats[np.isfinite(floats)])
+        ties = ((finite[1:].astype(np.float64) + finite[:-1]) / 2).astype(np.float32)
+        above, below = np.nextafter(ties, np.float32(np.inf)), np.nextafter(ties, np.float32(-np.inf))
+        special = np.array([65519.996, 65520, 65536, 3e38, np.inf, np.nan, 2**-25, 2**-26, 1e-40], np.float32)
+        floats = np.concatenate([finite, ties, above, below, special, -special])
+        with np.errstate(over="ignore"):
+            expected = floats.astype(np.float16)
+        _assert_same_bits(_convert(f"float_to_half_{path}", floats, dace.float16), expected, np.uint16)
+
+
 if __name__ == "__main__":
     test_float16_cpu_roundtrip_matches_numpy()
     test_float16_cpu_random_roundtrip_matches_numpy()
     test_float16_cpu_pow()
+    test_float16_cpu_conversions_match_numpy("NO_NATIVE")
+    test_float16_cpu_conversions_match_numpy("FORCE_NATIVE")

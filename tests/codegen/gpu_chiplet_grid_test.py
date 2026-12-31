@@ -74,8 +74,8 @@ def _generate(program, chiplets=None, allow_distribution=None):
 
     :param chiplets: If not None, the value the ``compiler.cuda.chiplet_number`` configuration entry
                      is set to. Left at its default of 0, the number of chiplets is detected instead.
-    :param allow_distribution: If not None, the value the ``allow_chiplet_threadblock_distribution``
-                               property of every device map of the program is set to.
+    :param allow_distribution: If not None, the value the ``chiplet_distribution`` attribute
+                               of the schedule of every device map of the program is set to.
     """
     with dace.config.temporary_config():
         # Set explicitly, so that the test does not depend on the GPU of the machine it runs on
@@ -95,7 +95,7 @@ def _generate(program, chiplets=None, allow_distribution=None):
             if allow_distribution is not None:
                 for node, _ in sdfg.all_nodes_recursive():
                     if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-                        node.map.allow_chiplet_threadblock_distribution = allow_distribution
+                        node.map.schedule = node.map.schedule.replace(chiplet_distribution=allow_distribution)
             return sdfg.generate_code()[1].code
         finally:
             common.get_gpu_backend.cache_clear()
@@ -275,11 +275,11 @@ def test_chiplet_distribution_disabled_per_map_with_threadblock_map():
     assert "blockIdx.x % " not in code
 
 
-def test_allow_chiplet_threadblock_distribution_is_serialized():
+def test_chiplet_distribution_is_serialized():
     sdfg = two_dimensional.to_sdfg()
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-            node.map.allow_chiplet_threadblock_distribution = False
+            node.map.schedule = node.map.schedule.replace(chiplet_distribution=False)
 
     restored = dace.SDFG.from_json(sdfg.to_json())
 
@@ -289,7 +289,7 @@ def test_allow_chiplet_threadblock_distribution_is_serialized():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
     ]
     assert maps
-    assert all(m.allow_chiplet_threadblock_distribution is False for m in maps)
+    assert all(m.schedule.chiplet_distribution is False for m in maps)
 
 
 def test_invalid_chiplet_number():
@@ -306,5 +306,5 @@ if __name__ == "__main__":
     test_chiplet_distribution_disabled_per_map()
     test_chiplet_distribution_with_threadblock_map()
     test_chiplet_distribution_disabled_per_map_with_threadblock_map()
-    test_allow_chiplet_threadblock_distribution_is_serialized()
+    test_chiplet_distribution_is_serialized()
     test_invalid_chiplet_number()

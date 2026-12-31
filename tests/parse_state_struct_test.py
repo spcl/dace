@@ -82,7 +82,7 @@ def test_preallocate_transients_in_state_struct(cuda_helper):
     sdfg: dace.SDFG = persistent_transient.to_sdfg()
     sdfg.apply_gpu_transformations()
 
-    rng = np.random.default_rng(42)
+    rng = np.random.default_rng(0)
     A = rng.standard_normal((3, 3), dtype=np.float32)
     B = rng.standard_normal((3, 5), dtype=np.float32)
     compiledsdfg = sdfg.compile()
@@ -96,7 +96,7 @@ def test_preallocate_transients_in_state_struct(cuda_helper):
     result = np.zeros_like(B)
     compiledsdfg(A=A, __return=result)
 
-    # Sums of products may cancel out, so their rounding error is not relative to the result
+    # The order of the additions may differ, which has a large relative effect on results close to zero
     assert np.allclose(result, A @ B, atol=1e-5)
 
 

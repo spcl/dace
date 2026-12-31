@@ -8,11 +8,9 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_flattening import MapFlattening
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 @properties.make_properties
-@explicit_cf_compatible
 class FlattenMaps(ppl.Pass):
     """
     Applies :class:`~dace.transformation.dataflow.map_flattening.MapFlattening` to each map once.

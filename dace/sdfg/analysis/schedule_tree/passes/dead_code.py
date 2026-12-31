@@ -5,7 +5,7 @@ import ast
 
 from dace import data, dtypes, symbolic
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
-from dace.sdfg.analysis.schedule_tree.passes.common import condition_of, is_pure, names_read, names_written
+from dace.sdfg.analysis.schedule_tree.passes.common import condition_of, is_empty, is_pure, names_read, names_written
 
 
 def remove_unused_and_duplicate_labels(stree: tn.ScheduleTreeScope):
@@ -51,7 +51,7 @@ def remove_empty_scopes(stree: tn.ScheduleTreeScope):
 
     class RemoveEmptyScopes(tn.ScheduleNodeTransformer):
         def visit_scope(self, node: tn.ScheduleTreeScope):
-            if len(node.children) == 0:
+            if is_empty(node):
                 return None
 
             return self.generic_visit(node)
