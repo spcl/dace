@@ -27,7 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 def run_one(mod, name, classic, timeout, fallback=False):
     cmd = [sys.executable, os.path.join(HERE, 'harness.py'), mod, name] + (['classic'] if classic else [])
     env = dict(os.environ, PYTHONPATH=HERE + os.pathsep + os.environ.get('PYTHONPATH', ''), OMP_NUM_THREADS='2',
-               DACE_frontend_strict_fallback='0' if fallback else '1')
+               DACE_frontend_strict_fallback='0' if fallback else '1', DACE_frontend_runtime_slice_checks='1')
     try:
         cp = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:

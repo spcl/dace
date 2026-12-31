@@ -127,7 +127,7 @@ def test_incomplete_last_block():
         pytest.raises(IndexError, match=r'"[AB]\[i:i \+ k\]" is out of range: 8:12 in dimension 0 of size 10'),
     ):
         program(A, B, 10, 4)
-    assert not B.any()  # The program checks the last block before the loop
+    assert np.array_equal(B, [0, 2, 4, 6, 8, 10, 12, 14, 0, 0])  # The program ends when it reaches the last block
 
 
 def _loops(function, *args, checks=True) -> tuple[int, int]:
@@ -157,13 +157,6 @@ def _symbolic_blocks(A: dace.float64[4, N], B: dace.float64[4, N], k):
         B[:, i : i + k] = A[:, i : i + k]
 
 
-@pytest.mark.parametrize("function", (_constant_bounds, _stencil))
-def test_loop_to_map_with_hoisted_check(function):
-    arguments = np.arange(32.0).reshape(4, 8), np.zeros((4, 8)), 4
-    assert _loops(function, *arguments) == _loops(function, *arguments, checks=False) == (0, 1)
-    _compare(function, *arguments)
-
-
 def _sparse_product(A_row: dace.uint32[N + 1], A_col: dace.uint32[P], A_val: dace.float64[P], x: dace.float64[N]):
     y = np.empty(A_row.size - 1, A_val.dtype)
     for i in range(A_row.size - 1):
@@ -173,17 +166,43 @@ def _sparse_product(A_row: dace.uint32[N + 1], A_col: dace.uint32[P], A_val: dac
     return y
 
 
-def test_loop_to_map_with_bounds_from_data():
-    """The rows of a sparse matrix are computed in parallel: bounds that are read in each iteration are not checked."""
-    assert _loops(_sparse_product) == _loops(_sparse_product, checks=False) == (0, 1)
+def test_checks_are_disabled_by_default():
+    def program(A: dace.float64[N], n: dace.int64):
+        A[:n] += 1
+
+    with dace.config.set_temporary("frontend", "strict_fallback", value=True), warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        tree = dace.program(program).to_schedule_tree()
+    assert not any(isinstance(node, tn.RaiseNode) for node in tree.preorder_traversal())
+
+
+@pytest.mark.parametrize("function", (_constant_bounds, _stencil, _sparse_product))
+def test_loop_with_check_stays_a_loop(function):
+    """A loop that contains a check is not converted to a map. Without checks, it is."""
+    arguments = () if function is _sparse_product else (np.arange(32.0).reshape(4, 8).copy(), np.zeros((4, 8)), 4)
+    checks, applied = _loops(function, *arguments)
+    assert checks > 0 and applied == 0
+    assert _loops(function, *arguments, checks=False) == (0, 1)
+    if arguments:
+        _compare(function, *arguments)
+        _compare(function, *arguments, checks=False)
+
+
+@pytest.mark.parametrize("checks", (True, False))
+def test_bounds_from_data(checks):
+    """The bounds of each row of a sparse matrix are read in the loop."""
     rows, columns = np.array([0, 2, 3, 5], np.uint32), np.array([0, 2, 0, 1, 2], np.uint32)
-    _compare(_sparse_product, rows, columns, np.arange(1.0, 6.0), np.array([1.0, 2.0, 3.0]))
+    values, x = np.arange(1.0, 6.0), np.array([1.0, 2.0, 3.0])
+    _compare(_sparse_product, rows, columns, values, x, checks=checks)
+    if checks:
+        rows[2] = 9
+        with _options(), pytest.raises(IndexError, match="is out of range: 2:9 in dimension 0 of size 5"):
+            dace.program(_sparse_product)(rows, columns, values, x)
 
 
-def test_hoisted_check_raises():
+def test_checks_in_loops_raise():
     A, B = np.ones((4, 8)), np.zeros((4, 8))
     for function in (_constant_bounds, _symbolic_blocks):
-        assert _loops(function, A, B, 4)[0] == 0
         _compare(function, A, B, 4)
     with _options():
         with pytest.raises(IndexError, match=r'"[AB]\[i, :k\]" is out of range: 0:9 in dimension 1 of size 8'):
@@ -194,7 +213,7 @@ def test_hoisted_check_raises():
             dace.program(_stencil)(A[:, :1].copy(), B[:, :1].copy(), 1)
 
 
-def test_hoisted_check_of_loop_without_iterations():
+def test_loop_without_iterations():
     """Python does not evaluate a slice if the loop has no iterations."""
 
     def forwards(A: dace.float64[N], n: dace.int64, k: dace.int64):
@@ -207,7 +226,6 @@ def test_hoisted_check_of_loop_without_iterations():
         for i in range(n, 0, k):
             A[i : i + 2] += i
 
-    assert _loops(forwards, np.zeros(5), 0, 20)[0] == _loops(step, np.zeros(5), 3, -1)[0] == 0
     _compare(forwards, np.arange(5.0), 0, 20)
     _compare(step, np.arange(5.0), 3, -1)
     _compare(step, np.arange(5.0), 9, 1)
@@ -218,8 +236,8 @@ def test_hoisted_check_of_loop_without_iterations():
             dace.program(step)(np.arange(5.0), 4, -1)
 
 
-def test_no_checks_in_loops():
-    """A check that cannot run before a loop is not made, as it would prevent transformations such as ``LoopToMap``."""
+def test_checks_at_each_evaluation():
+    """A slice is checked where the program uses it: in branches, after exits, and with bounds that change."""
 
     def branch(A: dace.float64[N], n: dace.int64):
         for i in range(4):
@@ -231,12 +249,6 @@ def test_no_checks_in_loops():
             if i == n:
                 break
             A[i : i + 2] += 1
-
-    def later_exit(A: dace.float64[N], n: dace.int64):
-        for i in range(8):
-            A[i : i + 2] += 1
-            if i == n:
-                break
 
     def changing(A: dace.float64[N], n: dace.int64):
         for i in range(3):
@@ -258,31 +270,14 @@ def test_no_checks_in_loops():
             A[i : i + n] += 1
             i += 1
 
-    for function in (branch, early_exit, later_exit, changing, nonlinear, data, condition):
-        assert _loops(function, np.zeros(6), 2)[0] == 0
+    for function in (branch, early_exit, changing, nonlinear, data, condition):
+        assert _loops(function, np.zeros(6), 2)[0] > 0
         _compare(function, np.arange(6.0), 2)
-    _compare(branch, np.arange(6.0), 20)
-
-
-def test_hoisted_check_of_element():
-    """The element that is a bound is read before the loop, unless the loop changes it."""
-
-    def constant(A: dace.float64[N], ends: dace.int64[2]):
-        for i in range(4):
-            A[: ends[1]] += i
-
-    def changing(A: dace.float64[N], ends: dace.int64[2]):
-        for i in range(3):
-            A[: ends[1]] += i
-            ends[1] += 1
-
-    assert _checks(constant, np.zeros(6), np.array([1, 2])) == 1
-    assert _checks(changing, np.zeros(6), np.array([1, 2])) == 0  # Not known before the loop
-    assert _loops(constant, np.zeros(6), np.array([1, 2]))[0] == _loops(changing, np.zeros(6), np.array([1, 2]))[0] == 0
-    _compare(constant, np.arange(6.0), np.array([1, 5]))
-    _compare(changing, np.arange(6.0), np.array([1, 4]))
+    _compare(branch, np.arange(6.0), 20)  # The program does not reach the slice
+    A = np.zeros(6)
     with _options(), pytest.raises(IndexError, match="0:7 in dimension 0 of size 6"):
-        dace.program(constant)(np.arange(6.0), np.array([1, 7]))
+        dace.program(data)(A, 4)
+    assert np.array_equal(A, [3, 3, 3, 3, 2, 1])  # The first three iterations are complete
 
 
 def test_nested_loops_and_maps():
@@ -291,11 +286,10 @@ def test_nested_loops_and_maps():
             for j in dace.map[0:n]:
                 A[i : i + k, j : j + 1] += 1
 
-    assert _loops(program, np.zeros((6, 6)), 3, 2)[0] == 0
     with _options():
         A = np.zeros((6, 6))
         dace.program(program)(A, 5, 2)
-        with pytest.raises(IndexError, match="4:7 in dimension 0 of size 6, 0:1 in dimension 1 of size 6"):
+        with pytest.raises(IndexError, match="4:7 in dimension 0 of size 6"):
             dace.program(program)(A, 5, 3)
         with pytest.raises(IndexError, match="is out of range"):
             dace.program(program)(A, 7, 0)

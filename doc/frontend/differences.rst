@@ -204,18 +204,15 @@ What still differs from Python
 - An index that is outside of an array when the program runs does not raise an ``IndexError``.
 - The bounds of slices must be in the array. Python shortens ``a[n:m]`` if ``m`` is larger than the size of ``a``, and
   ``a[-3:]`` if ``a`` has two elements. In DaCe programs, this is an error: a ``DaceUsageError`` if the frontend can prove
-  it, such as for ``a[:20]`` of ten elements or ``a[:N + 1]`` of ``N`` elements, and an ``IndexError`` when the program runs
-  otherwise. For example, a loop over blocks (``for i in range(0, n, k): a[i:i + k] = 0``) raises an error if the last block
-  is not complete. Use ``a[i:min(i + k, n)]`` in this case. Slices without elements, and negative bounds that count from
-  the end, have the same meaning as in Python.
+  it, such as for ``a[:20]`` of ten elements or ``a[:N + 1]`` of ``N`` elements. Other slices outside of the array access
+  other memory when the program runs. For example, a loop over blocks (``for i in range(0, n, k): a[i:i + k] = 0``) writes
+  after the end of the array if the last block is not complete. Use ``a[i:min(i + k, n)]`` in this case. Slices without
+  elements, and negative bounds that count from the end, have the same meaning as in Python.
 
-  A program checks bounds before it uses the slice, unless they are known to be in the array. If the bounds do not depend on
-  a loop or are linear in its variable, the program checks them once before the loop, so that the exception may be raised
-  before earlier iterations. Loops and maps contain no checks, which would prevent transformations such as ``LoopToMap``:
-  a slice whose bounds cannot be checked before the loop, such as ``a[ptr[i]:ptr[i + 1]]`` with bounds that are read from
-  an array in each iteration, is not checked. To avoid checks, state the range (``assert 0 <= n`` and
-  ``assert n <= a.shape[0]``), or set the ``frontend.runtime_slice_checks`` configuration entry to ``False``. Slices
-  outside of the array that are not checked access other memory.
+  To find such errors, set the ``frontend.runtime_slice_checks`` configuration entry to ``True``. The program then checks
+  the bounds each time before it uses a slice, unless they are known to be in the array, and raises an ``IndexError``. The
+  checks cost time, and a loop that contains one is not converted to a map. To avoid a check, state the range
+  (``assert 0 <= n`` and ``assert n <= a.shape[0]``).
 - ``np.add.at(a, indices, b)`` and the same method of ``multiply``, ``minimum``, ``maximum``, ``bitwise_and``,
   ``bitwise_or``, ``bitwise_xor``, ``logical_and`` and ``logical_or`` update the array in any order, which can change
   rounding errors.

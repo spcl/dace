@@ -185,18 +185,16 @@ def test_dealias_memlet_composition(simplify):
     inline_control_flow_regions(sdfg)
     stree = as_schedule_tree(sdfg)
 
-    # The other tasklet raises the exception if the slice is not in the array (N < 5) and does not access any data
-    tasklets = [node for node in stree.preorder_traversal() if isinstance(node, tn.TaskletNode)]
-    (tasklet,) = [node for node in tasklets if node.in_memlets or node.out_memlets]
-    assert len(tasklets) == 2
-
     # Simplifying yields a different SDFG due to views, so testing is slightly different
-    views = [node for node in stree.preorder_traversal() if isinstance(node, tn.ViewNode)]
     if simplify:
-        assert not views
+        assert len(stree.children) == 1
+        tasklet = stree.children[0]
+        assert isinstance(tasklet, tn.TaskletNode)
         assert str(next(iter(tasklet.out_memlets.values()))) == "a[N - 3, 1]"
     else:
-        assert len(views) == 2
+        assert len(stree.children) == 3
+        stree_nodes = list(stree.preorder_traversal())[1:]
+        assert [type(n) for n in stree_nodes] == [tn.ViewNode, tn.ViewNode, tn.TaskletNode]
 
 
 def test_dealias_interstate_edge():

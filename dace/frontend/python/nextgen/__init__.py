@@ -40,7 +40,6 @@ from dace.frontend.python.nextgen.lowering.mechanisms.runtime_indices import (
     warn_about_powers,
     warn_about_runtime_indices,
 )
-from dace.frontend.python.nextgen.lowering.mechanisms.slice_bounds import hoist_checks
 from dace.frontend.python.nextgen.lowering.mechanisms.thread_local import serialize_thread_local_scopes
 from dace.frontend.python.nextgen.lowering.parallel_calls import parse_callees
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
@@ -222,7 +221,6 @@ def build_schedule_tree(
     state.emitter.raise_rejected_callbacks()
 
     remove_needless_checks(root, context.callback_callables)
-    hoist_checks(state)
     convert_return_values(root, context.untyped_returns)
     remove_unused_results(root)
     own_returned_arrays(root, state)

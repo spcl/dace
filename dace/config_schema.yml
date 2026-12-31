@@ -868,18 +868,17 @@ required:
             runtime_slice_checks:
                 type: bool
                 title: Runtime checks of slice bounds
-                default: true
+                default: false
                 description: >
-                    If enabled, a program raises an ``IndexError`` before it uses
-                    a slice whose bounds are outside of the array. Only bounds
-                    that may be out of range according to the surrounding loops
-                    and maps, conditions, and assertions are checked, before
-                    the surrounding loops. Slices whose bounds are only known
-                    in an iteration of a loop or map are not checked, so that the
-                    loop can run in parallel. Slices that are not checked access
-                    memory outside of the array. Slices that are always out of
-                    range are errors in both cases. Only applies to the new
-                    Python frontend.
+                    If enabled, a program raises an ``IndexError`` each time
+                    before it uses a slice whose bounds are outside of the
+                    array, as a mode to find errors. All bounds that may be out
+                    of range according to the surrounding loops and maps,
+                    conditions, and assertions are checked. A loop that
+                    contains a check is not converted to a map. If disabled,
+                    such slices access memory outside of the array. Slices that
+                    are always out of range are errors in both cases. Only
+                    applies to the new Python frontend.
 
             verbose_errors:
                 type: bool
