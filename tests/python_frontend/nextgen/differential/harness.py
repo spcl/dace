@@ -12,7 +12,8 @@ Options:
     before=f(i)        run before call i (e.g. change a global between calls)
     reset=f()          reset module state; run before the CPython pass and again before the DaCe pass
     state=f()          return extra observable state (globals, logs) to compare after all calls
-    requires='pkg'     skip the probe if this package is not installed
+    requires='pkg'     skip the probe if this package is not installed; a function instead of a name returns the
+                       reason for which the result of CPython cannot be compared, or None
     program=f()        build the callable to run on the DaCe side, instead of ``dace.program(probe)``. For programs
                        that CPython cannot run (explicit tasklets, legacy syntax, hand-written SDFGs): the probe
                        itself then states the expected behaviour in plain Python
@@ -175,8 +176,14 @@ def run_probe(name, nextgen=True):
     p = REGISTRY[name]
     res = {"name": name, "category": p.category, "note": p.note}
 
-    if p.requires and importlib.util.find_spec(p.requires) is None:
-        res.update(status="skipped", problems=["%s is not installed" % p.requires], callbacks=0)
+    if callable(p.requires):
+        reason = p.requires()
+    elif p.requires and importlib.util.find_spec(p.requires) is None:
+        reason = "%s is not installed" % p.requires
+    else:
+        reason = None
+    if reason is not None:
+        res.update(status="skipped", problems=[reason], callbacks=0)
         return res
 
     py_obs, py_state = _run(p, p.func)

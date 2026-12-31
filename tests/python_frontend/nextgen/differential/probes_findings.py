@@ -76,7 +76,18 @@ def overlap_through_name_alias_reviewer(A: dace.float64[6], B: dace.float64[6]):
         cur = A
 
 
-@probe("fd.aliasing", lambda: (np.array([1, 2, 3, 4, 0], dtype=np.int64),))
+def numpy_reads_overwritten_indices():
+    """
+    The reason for which a probe that uses its target as the index array cannot be compared, or None. NumPy 2.2, the
+    last version for Python 3.10, reads indices that the assignment has already overwritten. Later versions and DaCe
+    read the indices before the assignment.
+    """
+    A = np.array([1, 2, 3, 4, 0])
+    A[A] = 7
+    return None if A[4] == 7 else "NumPy %s reads indices that the assignment has overwritten" % np.__version__
+
+
+@probe("fd.aliasing", lambda: (np.array([1, 2, 3, 4, 0], dtype=np.int64),), requires=numpy_reads_overwritten_indices)
 def index_array_aliases_target_reviewer(A: dace.int64[5]):
     """lowering-mechanisms F3 (mechanisms/advanced_indexing.py:233-240): `A[A] = v` reads indices that it has already
     overwritten."""
@@ -168,7 +179,7 @@ def lowering_core_f8_if_array(A: dace.float64[3]):
 # ------------------------------------------------------------------------------------ lowering-mechanisms
 
 
-@probe("fd.aliasing", lambda: (np.array([1, 2, 3, 4, 0, 5], dtype=np.int64),))
+@probe("fd.aliasing", lambda: (np.array([1, 2, 3, 4, 0, 5], dtype=np.int64),), requires=numpy_reads_overwritten_indices)
 def lowering_mechanisms_f3_index_view_aliases_target(A: dace.int64[6]):
     """lowering-mechanisms F3 (mechanisms/advanced_indexing.py:233-240): as `A[A] = v`, with a view of the target as
     the index array."""
