@@ -127,8 +127,7 @@ def two_loops_sdfg(name: str, read: str, barrier: bool, split: bool = False) -> 
         sdfg.add_array(array, (size,), dace.float64)
     state = sdfg.add_state()
     entry, exit_ = state.add_map("team", {"t": "0:1"}, schedule=dace.ScheduleType.CPU_Persistent)
-    if schedule in dace.dtypes.CPU_SCHEDULES:
-        entry.map.schedule = schedule.replace(num_threads=NTHREADS)
+    entry.map.schedule = entry.map.schedule.replace(num_threads=NTHREADS)
     nsdfg = state.add_nested_sdfg(body, {"x": None, "A": None}, {"A": None, "B": None})
     for array in ("x", "A"):
         state.add_memlet_path(

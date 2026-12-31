@@ -381,7 +381,7 @@ class SelectGPUDeviceBlockSize(ppl.Pass):
                     block_size += [1] * (3 - len(block_size))
                 else:
                     block_size = pick_gpu_block_size(gpu_map, counts)
-            gpu_map.schedule = gpu_map.schedule.replace(block_size=tuple(block_size), picked_block=tuple(block_size))
+            gpu_map.schedule = gpu_map.schedule.replace(block_size=tuple(block_size), block_picked=True)
             assigned[gpu_map.label] = block_size
         return assigned or None
 
