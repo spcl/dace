@@ -12,6 +12,8 @@ Under construction. So far the package holds:
 """
 
 from dace.transformation.safe.composition import transactional as transactional
+from dace.transformation.safe.composition import RefusedError as RefusedError
+from dace.transformation.safe.composition import apply_or_raise as apply_or_raise
 from dace.transformation.safe.composition import can_be_applied as can_be_applied
 from dace.transformation.safe.transaction import RollbackError as RollbackError
 from dace.transformation.safe.transaction import Transaction as Transaction

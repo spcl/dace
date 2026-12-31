@@ -661,3 +661,37 @@ def tile_map(
             return Refusal("The maps over the tiles cannot be merged into one", tiles_entry, outer_entry, cause=merged)
         tiles_entry = merged
     return tiles_entry
+
+
+@transactional
+def remove_all_singleton_map_dimensions(state: SDFGState, map_entry: nodes.MapEntry) -> bool | Refusal:
+    """
+    Removes every dimension of a map that has a single point, and the map itself if no dimension is left.
+
+    A map that takes its ranges from data that enters it keeps its last dimension, because the map is what gives
+    these values their names.
+
+    :param state: The state that contains the map.
+    :param map_entry: The entry node of the map.
+    :return: True, or the reason for which nothing can be removed.
+    """
+    parameters = list(map_entry.map.params)
+    singletons = [
+        parameter for parameter, (begin, end, _) in zip(parameters, map_entry.map.range.ranges) if begin == end
+    ]
+    if not singletons:
+        return Refusal("No dimension of the map is known to have exactly one point", map_entry.map.range)
+    remove_map = len(singletons) == len(parameters) and not sdutil.has_dynamic_map_inputs(state, map_entry)
+    if len(singletons) == len(parameters):
+        singletons = singletons[:-1]
+    if singletons:
+        removed = remove_singleton_map_dimensions(state, map_entry, singletons)
+        if not removed:
+            return Refusal("A dimension with one point cannot be removed", map_entry, cause=removed)
+    elif not remove_map:
+        return Refusal("The only dimension of the map stays, because the map takes its range from data", map_entry)
+    if remove_map:
+        removed = remove_single_iteration_map(state, map_entry)
+        if not removed:
+            return Refusal("The map with one iteration cannot be removed", map_entry, cause=removed)
+    return True

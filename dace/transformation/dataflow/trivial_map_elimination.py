@@ -5,7 +5,7 @@ import dace
 from dace.properties import make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.transformation import transformation
+from dace.transformation import safe, transformation
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import maps as safe_maps
 
@@ -23,6 +23,8 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
     - GPU maps are ignored as they are syntactically needed.
     - If all map ranges are trivial and the map has dynamic map ranges,
         the map is not removed, and one map parameter is retained.
+
+    The change itself is :func:`~dace.transformation.safe.maps.remove_all_singleton_map_dimensions`.
     """
 
     map_entry = transformation.PatternNode(nodes.MapEntry)
@@ -45,39 +47,7 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
             return Refusal(
                 "The only dimension of the map cannot be removed because its range depends on dynamic inputs", map_entry
             )
-        return True
+        return safe.can_be_applied(safe_maps.remove_all_singleton_map_dimensions, graph, map_entry)
 
     def apply(self, graph, sdfg):
-        map_entry = self.map_entry
-
-        remaining_ranges = []
-        remaining_params = []
-        scope = graph.scope_subgraph(map_entry)
-        for map_param, ranges in zip(map_entry.map.params, map_entry.map.range.ranges):
-            map_from, map_to, _ = ranges
-            if map_from == map_to:
-                # Replace the map index variable with the value it obtained
-                scope.replace(map_param, map_from)
-            else:
-                remaining_ranges.append(ranges)
-                remaining_params.append(map_param)
-
-        map_entry.map.range = remaining_ranges
-        map_entry.map.params = remaining_params
-
-        if len(remaining_params) != 0:
-            # There are still some dimensions left, so no need to remove the map
-            pass
-
-        elif any(not e.dst_conn.startswith("IN_") for e in graph.in_edges(map_entry) if not e.data.is_empty()):
-            # The map has dynamic map ranges, thus we can not remove the map.
-            #  Instead we add one dimension back to keep the SDFG valid.
-            map_entry.map.params = [map_param]
-            map_entry.map.range = [ranges]
-
-        else:
-            # The map is empty and there are no dynamic map ranges.
-            self.remove_empty_map(graph, sdfg)
-
-    def remove_empty_map(self, graph, sdfg):
-        safe_maps.remove_scope_nodes(graph, self.map_entry)
+        safe.apply_or_raise(safe_maps.remove_all_singleton_map_dimensions, graph, self.map_entry)

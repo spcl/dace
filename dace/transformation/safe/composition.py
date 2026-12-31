@@ -93,6 +93,35 @@ def transactional(function: Function) -> Function:
     return wrapper
 
 
+class RefusedError(ValueError):
+    """
+    A safe change was asked for by a caller that cannot take a refusal, and did not apply.
+
+    :param refusal: The reason for which the change did not apply.
+    """
+
+    def __init__(self, refusal: Refusal) -> None:
+        super().__init__(str(refusal))
+        self.refusal = refusal
+
+
+def apply_or_raise(function: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """
+    Makes a safe change, and raises an exception if the change does not apply. For callers that have asked before
+    whether it applies, such as the ``apply`` method of a transformation.
+
+    :param function: A safe change.
+    :param args: Its arguments.
+    :param kwargs: Its keyword arguments.
+    :return: The result of the change.
+    :raises RefusedError: If the change returns a refusal.
+    """
+    result = function(*args, **kwargs)
+    if isinstance(result, Refusal):
+        raise RefusedError(result)
+    return result
+
+
 def can_be_applied(function: Callable[..., Any], *args: Any, **kwargs: Any) -> bool | Refusal:
     """
     Tells whether a safe change applies, without keeping the change: the change is made and then undone.
