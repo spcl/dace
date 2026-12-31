@@ -219,6 +219,8 @@ def test_libnode_expansion_propagates_stream_to_child_libnode():
     wire_gpu_stream(sdfg)
 
     assert GPU_STREAM_ARRAY in sdfg.arrays, "Stream array must be present after the pipeline runs"
+    # The MatMul itself must have been wired with a ``stream`` in-connector
+    # from a ``gpu_streams`` AccessNode.
     assert STREAM_CONNECTOR in matmul.in_connectors, (
         "MatMul (a GPU library node) should be wired with a ``stream`` connector "
         "by the stream pipeline before it is expanded"

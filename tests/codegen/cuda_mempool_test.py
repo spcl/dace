@@ -361,7 +361,7 @@ def test_pooled_array_of_a_single_state_in_a_loop(implementation, state_after_lo
     assert_allocated_and_released_around(sdfg, r"for \(k = 0", implementation)
 
 
-# Reproducer (never remove): a host loop around a nested SDFG freed its pooled array in every iteration
+# Reproducer (never remove): a host loop freed the pooled array of a nested SDFG in every iteration (#2259 review)
 # (#2259 review)
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_pooled_array_of_a_nested_sdfg_in_a_host_loop(implementation):
