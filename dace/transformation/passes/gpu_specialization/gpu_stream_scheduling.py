@@ -623,8 +623,8 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
 
     def end_iterations(self, level: SDFG, root: SDFG, sync_states: OrderedSet) -> OrderedSet:
         """A sync state at each loop exit-to-next-iteration point (body sinks and ``ContinueBlock``s) of ``level``
-        that leaves GPU work running, where the next iteration's host work (or the loop header/condition) reads or
-        overwrites what the kernels touch: no edge of the body leads there."""
+        that leaves GPU work running, where the next iteration's host work, kernel launches or loop
+        header/condition read or overwrite what the kernels touch: no edge of the body leads there."""
         gpu_written = self._gpu_written if level is root else collect_gpu_written_arrays(level)
         added: OrderedSet = OrderedSet()
         loops = [
@@ -645,7 +645,12 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                     gpu_accessed |= read_set
                     gpu_accessed |= write_set
             host_reads, host_writes = block_host_reads_and_writes(loop, level)
-            if not ((host_reads & gpu_written) or (host_writes & gpu_accessed) or (loop is level and frees)):
+            if not (
+                (host_reads & gpu_written)
+                or launches_read_gpu_written(loop, gpu_written)
+                or (host_writes & gpu_accessed)
+                or (loop is level and frees)
+            ):
                 continue
             for sink in [block for block in loop.nodes() if loop.out_degree(block) == 0]:
                 if sink in sync_states or sink in added or isinstance(sink, (BreakBlock, ContinueBlock, ReturnBlock)):

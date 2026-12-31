@@ -158,6 +158,31 @@ def test_branch_on_gpu_result_waits_every_iteration():
     assert waits_in(loop)
 
 
+# Reproducer (never remove): the launch of the next iteration read a scalar that the GPU was still writing (#2259 review)
+def test_launch_with_the_last_iterations_gpu_result_waits_every_iteration():
+    sdfg = dace.SDFG("gpu_loop_launch")
+    sdfg.add_array("G", [1], dace.float64, storage=GLOBAL)
+    sdfg.add_scalar("s", dace.float64, storage=PINNED)
+    loop = LoopRegion("loop", "k < 5", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    _, _, kernel_exit = body.add_mapped_tasklet(
+        "kernel",
+        {"i": "0:1"},
+        {"a": dace.Memlet("s[0]")},
+        "b = a + 1",
+        {"b": dace.Memlet("G[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    (written,) = body.successors(kernel_exit)
+    body.add_nedge(written, body.add_write("s"), dace.Memlet("G[0]"))
+
+    schedule(sdfg, AutoGPUStreamScheduler())
+
+    assert waits_in(loop)
+
+
 # Reproducer (never remove): a kernel was launched with a scalar that the copy of an earlier state was still writing
 @pytest.mark.parametrize("storage", [PINNED, dace.StorageType.CPU_Heap])
 def test_launch_with_the_gpu_result_of_an_earlier_state_waits(storage: dace.StorageType):
@@ -383,6 +408,7 @@ def test_pure_cpu_sdfg_does_not_allocate_zero_length_gpu_streams():
 
 
 if __name__ == "__main__":
+    test_launch_with_the_last_iterations_gpu_result_waits_every_iteration()
     for storage in [PINNED, dace.StorageType.CPU_Heap]:
         test_launch_with_the_gpu_result_of_an_earlier_state_waits(storage)
     test_branch_on_gpu_result_waits_every_iteration()
