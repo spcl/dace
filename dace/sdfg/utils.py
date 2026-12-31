@@ -566,19 +566,21 @@ def merge_maps(
 
     graph.add_nodes_from([merged_entry, merged_exit])
 
-    # Handle the case of dynamic map inputs in the inner map
+    # Handle the case of dynamic map inputs in the inner map: the merged map reads them where the outer map
+    # got the data from. Each input keeps its own memlet; the memlet that enters the outer map covers everything
+    # that passes through that connector, which can be more than this one value.
     inner_dynamic_map_inputs = dynamic_map_inputs(graph, inner_map_entry)
     for edge in inner_dynamic_map_inputs:
-        remove_conn = len(list(graph.out_edges_by_connector(edge.src, edge.src_conn))) == 1
-        conn_to_remove = edge.src_conn[4:]
-        if remove_conn:
-            merged_entry.remove_in_connector("IN_" + conn_to_remove)
-            merged_entry.remove_out_connector("OUT_" + conn_to_remove)
         merged_entry.add_in_connector(edge.dst_conn, inner_map_entry.in_connectors[edge.dst_conn])
-        outer_edge = next(graph.in_edges_by_connector(outer_map_entry, "IN_" + conn_to_remove))
-        graph.add_edge(outer_edge.src, outer_edge.src_conn, merged_entry, edge.dst_conn, outer_edge.data)
-        if remove_conn:
-            graph.remove_edge(outer_edge)
+        outer_edge = next(graph.in_edges_by_connector(outer_map_entry, "IN_" + edge.src_conn[4:]))
+        graph.add_edge(outer_edge.src, outer_edge.src_conn, merged_entry, edge.dst_conn, copy.deepcopy(edge.data))
+    # A connector of the outer map that only provided such inputs passes nothing on anymore
+    for conn in sorted({edge.src_conn[4:] for edge in inner_dynamic_map_inputs}):
+        passed_on = list(graph.out_edges_by_connector(outer_map_entry, "OUT_" + conn))
+        if all(any(edge is dynamic_edge for dynamic_edge in inner_dynamic_map_inputs) for edge in passed_on):
+            graph.remove_edge(next(graph.in_edges_by_connector(outer_map_entry, "IN_" + conn)))
+            merged_entry.remove_in_connector("IN_" + conn)
+            merged_entry.remove_out_connector("OUT_" + conn)
 
     # Redirect inner in edges.
     for edge in graph.out_edges(inner_map_entry):

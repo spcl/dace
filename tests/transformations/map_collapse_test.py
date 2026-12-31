@@ -1,5 +1,9 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+import numpy
+import pytest
+
 import dace
+from dace.sdfg import nodes
 from dace.sdfg.utils import consolidate_edges
 from dace.transformation.dataflow import MapCollapse
 
@@ -58,7 +62,56 @@ def test_mapcollapse_dep_edges():
     sdfg.validate()
 
 
+rows = dace.symbol("rows")
+columns = dace.symbol("columns")
+entries = dace.symbol("entries")
+
+
+@dace.program
+def weigh_rows(out: dace.float64[entries], offsets: dace.int32[rows + 1], weights: dace.float64[columns]):
+    for i in dace.map[0:rows:1]:
+        for j in dace.map[0:columns:1]:
+            for k in dace.map[offsets[i] : offsets[i + 1] : 1]:
+                out[k] = out[k] + weights[j] * (i + 1)
+
+
+@dace.program
+def weigh_row_tails(out: dace.float64[entries], offsets: dace.int32[rows + 1], weights: dace.float64[columns]):
+    for i in dace.map[0:rows:1]:
+        for j in dace.map[0:columns:1]:
+            for k in dace.map[offsets[i + 1] : entries : 1]:
+                out[k] = out[k] + weights[j] * (i + 1) + offsets[i]
+
+
+@pytest.mark.parametrize("program", [weigh_rows, weigh_row_tails])
+def test_mapcollapse_inner_range_from_array(program):
+    """
+    The range of the inner map is read from an array that passes through the outer map: twice through the same
+    connector, or once next to a read of the same array in the body. The merged map reads each value itself.
+    """
+
+    def run(sdfg: dace.SDFG) -> numpy.ndarray:
+        out = numpy.zeros(9)
+        offsets = numpy.array([0, 2, 2, 5, 9], dtype=numpy.int32)
+        weights = numpy.array([1.0, 10.0, 100.0])
+        sdfg(out=out, offsets=offsets, weights=weights, rows=4, columns=3, entries=9)
+        return out
+
+    reference = run(program.to_sdfg(simplify=True))
+
+    sdfg = program.to_sdfg(simplify=True)
+    sdfg.name = program.name + "_collapsed"
+    state = next(iter(sdfg.states()))
+    entry_of = {node.map.params[0]: node for node in state.nodes() if isinstance(node, nodes.MapEntry)}
+    merged_entry, _ = MapCollapse.apply_to(sdfg, outer_map_entry=entry_of["j"], inner_map_entry=entry_of["k"])
+    assert merged_entry.map.params == ["j", "k"]
+    sdfg.validate()
+    assert numpy.allclose(run(sdfg), reference)
+
+
 if __name__ == "__main__":
     test_mapcollapse_tree()
     test_mapcollapse_consolidated()
     test_mapcollapse_dep_edges()
+    test_mapcollapse_inner_range_from_array(weigh_rows)
+    test_mapcollapse_inner_range_from_array(weigh_row_tails)
