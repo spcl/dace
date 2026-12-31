@@ -1,7 +1,7 @@
 # Decisions of the maintainer, by topic
 
 This file states the rules as they stand on 2026-12-30. It is the compact form of `reports/RULINGS.md`, which keeps
-all 31 rulings in the order they were given, including the ones that later rulings replaced. The numbers in brackets
+all 32 rulings in the order they were given, including the ones that later rulings replaced. The numbers in brackets
 are the rulings each rule comes from. Where this file and a report or the fix plan disagree, this file wins.
 
 ## Scope and process
@@ -81,15 +81,13 @@ are the rulings each rule comes from. Where this file and a report or the fix pl
   `frontend.callbacks_may_keep_arrays: false`. `dace.readonly` means the function neither modifies nor keeps its
   arguments. [11, 15, 25]
 - Slices out of range are an error, also where Python clamps (`A[-3:]` on two elements included): `DaceUsageError`
-  when provable at compile time, otherwise a run-time `IndexError` from a check that runs once per evaluation of the
-  slice, behind `frontend.runtime_slice_checks` (default on). Checks that do not depend on the loop variable are
-  hoisted out of the loop; linear ones become a check of the first and last iteration. No clamping with `min`/`max`.
-  [23, 29; replaces 21]
-- A run-time slice check must not prevent `LoopToMap`. SpMV must stay parallelizable. No loop or map contains a
-  check: a slice whose check cannot be hoisted (bounds read from an array in each iteration, changed by the loop or
-  not linear in its variable, a slice in a branch or in a loop that can end early) is not checked and accesses other
-  memory if it is out of range, as on `main`. `LoopToMap` rightly refuses loops with a `return` or with side effects
-  and is not changed. [30a, 31]
+  when provable at compile time. Otherwise they access other memory, as on `main`: DaCe is an HPC framework, and codes
+  are assumed to be optimizable. No clamping with `min`/`max`. [23, 32; replaces 21 and 29]
+- `frontend.runtime_slice_checks` (default off) is a mode to find such errors: every slice that is not proven in range
+  is checked each time the program uses it, also in loops, maps and called functions, and raises `IndexError`. Checks
+  are not hoisted or removed. A loop with a check does not become a map: `LoopToMap` rightly refuses loops with a
+  `return` or with side effects and is not changed. With the default, SpMV is parallelizable. The probe suite runs
+  with the mode on. [30a, 31, 32]
 - An index array of an unsigned type is not tested for negative indices. [31]
 - `A[idx] op= v` with repeated indices follows NumPy (each index once). The accumulating form is `np.add.at(A, idx, v)`
   and eight other `ufunc.at` forms, lowered to the parallel scatter. [20]
@@ -114,9 +112,8 @@ are the rulings each rule comes from. Where this file and a report or the fix pl
 ## Accepted as they are
 
 - WP9's relaxation in `dace/sdfg/validation.py` (nested SDFGs may use only some return values). [8]
-- `tests/schedule_tree/nesting_test.py::test_dealias_memlet_composition` compares views and memlets, not node counts.
-  [30]
-- A hoisted slice check raises before the loop starts, so iterations before the failing one do not run. [30]
+- `tests/schedule_tree/nesting_test.py::test_dealias_memlet_composition` is as on `main` again, as there is no check by
+  default. [32; was 30]
 - In strict mode, a nested function that assigns an attribute of a captured object and is passed to an opaque function
   raises `DaceSyntaxError`. [30]
 - `for i in dace.map[0:N/2]` is a `DaceUsageError` (it generates C++ that does not compile on `main`). [30]
@@ -130,11 +127,10 @@ Nothing.
 - [30a, 31] SpMV and `LoopToMap`. The maintainer on 2026-12-30, about the two rules of `LoopToMap` that refuse the
   loop (a `return` in the loop, and side effects whose order must not change): "the first two reasons make sense
   actually. The solution is not to have that check in there to begin with." And: "Let's avoid any further feature
-  creep in this pr. We already achieve parity". Therefore the checks that hoisting leaves in a loop or map are
-  removed (`hoist_checks` in `slice_bounds.py`), instead of a change to `LoopToMap` or a second loop that checks all
-  iterations first. This holds for every loop, also `while` loops and loops that can end early, so that the rule has
-  no cases. Not covered: with `frontend.function_call_regions=False` a function is parsed on its own, and a check in
-  it stays if the function is called in a loop.
+  creep in this pr. We already achieve parity". First the checks that hoisting left in a loop or map were removed
+  (`48742f6800`). That had special cases (the rules of hoisting, functions that are parsed on their own), so ruling 32
+  replaced it: `hoist_checks` is deleted, and `frontend.runtime_slice_checks` is a mode that is off by default and
+  checks every slice where it is used if it is on.
 
 - [30b] With `frontend.function_call_regions=False`, a function with a callback and a `return` inside a loop gave wrong
   results. Fixed in the tree-to-SDFG converter (`59b962b7db`): a called SDFG stays nested if inlining it would lose a

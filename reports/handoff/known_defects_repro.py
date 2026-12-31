@@ -77,30 +77,3 @@ def run_solve() -> bool:
 
 
 report("3. np.linalg.solve(S, b) with a vector b:", run_solve)
-
-
-# 4. With function_call_regions=False, the slice check of a function that is called in a loop stays in the nested SDFG
-N = dace.symbol("N")
-
-
-@dace.program
-def checked_sum(A: dace.float64[N], n: dace.int64):
-    return A[:n].sum()
-
-
-def call_in_loop(A: dace.float64[N], B: dace.float64[4], ends: dace.int64[4]):
-    for i in range(4):
-        B[i] = checked_sum(A, ends[i])
-
-
-def run_call_in_loop() -> list[int]:
-    counts = []
-    for regions in (True, False):
-        with dace.config.set_temporary("frontend", "function_call_regions", value=regions):
-            sdfg = dace.program(call_in_loop).to_sdfg(simplify=False)
-        tasklets = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Tasklet)]
-        counts.append(sum(node.side_effects is True for node in tasklets))
-    return counts
-
-
-report("4. tasklets with side effects, function_call_regions True and False (expected: [0, 0]):", run_call_in_loop)

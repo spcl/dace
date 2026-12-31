@@ -1,5 +1,6 @@
-"""Remaining item 1: the run-time slice check must not prevent LoopToMap for SpMV.
-Run with PYTHONPATH=<repo>. Expected after the fix: the outer loop becomes a map with checks on, as with checks off."""
+"""The run-time slice checks and LoopToMap for SpMV. Run with PYTHONPATH=<repo>.
+Since ruling 32: without the checks, which is the default, the outer loop becomes a map. With frontend.runtime_slice_checks,
+a mode to find errors, the loop contains a check and stays a loop."""
 import warnings
 import numpy as np
 import dace

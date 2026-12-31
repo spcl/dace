@@ -124,3 +124,10 @@ file this pull request itself adds. WP12, and only WP12, may edit that one file;
     in there to begin with." `LoopToMap` is not changed. The fix of the test for negative indices on index arrays of
     an unsigned type is wanted. "Let's avoid any further feature creep in this pr. We already achieve parity". The
     fix of 30b in the converter was accepted ("ok").
+32. On the same day, replacing ruling 29 and the removal of checks of ruling 31: "I am concerned that there is some
+    special-casing involved in this hoist_checks and, e.g., function_call_regions. Maybe we should just have a strict
+    Python mode that has those checks everywhere." Confirmed: "I agree with runtime_slice_checks and to erase
+    hoist_checks. Ruling 29 is ok to be reversed now. Unfortunate but ultimately DaCe is an HPC framework so codes
+    are assumed to be optimizable". `frontend.runtime_slice_checks` is that mode: off by default; if on, every
+    unproven slice is checked where the program uses it, also in loops, maps and called functions. No hoisting. All
+    files are to be formatted according to the pre-commit settings.
