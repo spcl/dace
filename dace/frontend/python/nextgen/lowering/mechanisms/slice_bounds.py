@@ -6,7 +6,9 @@ program checks the bounds once before it uses the slice (``frontend.runtime_slic
 
 A check is a branch that leaves the program, which prevents transformations such as ``LoopToMap``. Checks are therefore
 moved out of loops and maps if the result is the same: the bounds do not depend on the iteration, or are linear in the loop
-variable, so that the first and last iterations have the lowest and highest bounds (see :func:`hoist_checks`).
+variable, so that the first and last iterations have the lowest and highest bounds (see :func:`hoist_checks`). No loop
+or map contains a check: a slice whose bounds are only known in an iteration, such as ``A[ptr[i]:ptr[i + 1]]``, is
+not checked.
 """
 
 import ast
@@ -184,7 +186,8 @@ def _formatted(value: Any) -> str:
 def hoist_checks(state: LoweringState) -> None:
     """
     Moves the checks of slices out of the loops and maps around them, if the program raises an exception in the same
-    cases. It may do so before earlier iterations, which then do not run.
+    cases. It may do so before earlier iterations, which then do not run. The checks that remain in a loop or map are
+    removed.
 
     :param state: The lowering state after the entire program was lowered.
     """
@@ -196,6 +199,19 @@ def hoist_checks(state: LoweringState) -> None:
             check = state.slice_checks.get(id(node))
             if check is not None:
                 _Hoisting(scope, check, state).run()
+    for check in list(state.slice_checks.values()):
+        if any(isinstance(scope, (tn.LoopScope, tn.DataflowScope)) for scope in _scopes_around(check.scope)):
+            _remove(check, state)
+
+
+def _remove(check: SliceCheck, state: LoweringState) -> None:
+    """Removes a check from the tree."""
+    siblings = check.scope.parent.children
+    del siblings[next(i for i, child in enumerate(siblings) if child is check.scope)]
+    del state.slice_checks[id(check.scope)]
+    for node in check.scope.children:
+        if isinstance(node, tn.RaiseNode):
+            state.emitter.root.callback_mapping.pop(node.outlined_function_name, None)
 
 
 class _Hoisting:
@@ -224,8 +240,7 @@ class _Hoisting:
         cases = self._cases_outside()
         if cases is None:
             return
-        self.scope.children.remove(self.check.scope)
-        del self.state.slice_checks[id(self.check.scope)]
+        _remove(self.check, self.state)
         added: list[tn.ScheduleTreeNode] = []
         for old, (name, value) in self.new_symbols.items():
             self.state.context.symbols[name] = symbolic.symbol(name, self.state.context.symbols[old].dtype)

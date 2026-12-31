@@ -874,7 +874,9 @@ required:
                     a slice whose bounds are outside of the array. Only bounds
                     that may be out of range according to the surrounding loops
                     and maps, conditions, and assertions are checked, before
-                    the surrounding loops if possible. If disabled, such slices access
+                    the surrounding loops. Slices whose bounds are only known
+                    in an iteration of a loop or map are not checked, so that the
+                    loop can run in parallel. Slices that are not checked access
                     memory outside of the array. Slices that are always out of
                     range are errors in both cases. Only applies to the new
                     Python frontend.

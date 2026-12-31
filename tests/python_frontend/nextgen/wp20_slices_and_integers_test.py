@@ -164,6 +164,22 @@ def test_loop_to_map_with_hoisted_check(function):
     _compare(function, *arguments)
 
 
+def _sparse_product(A_row: dace.uint32[N + 1], A_col: dace.uint32[P], A_val: dace.float64[P], x: dace.float64[N]):
+    y = np.empty(A_row.size - 1, A_val.dtype)
+    for i in range(A_row.size - 1):
+        cols = A_col[A_row[i] : A_row[i + 1]]
+        vals = A_val[A_row[i] : A_row[i + 1]]
+        y[i] = vals @ x[cols]
+    return y
+
+
+def test_loop_to_map_with_bounds_from_data():
+    """The rows of a sparse matrix are computed in parallel: bounds that are read in each iteration are not checked."""
+    assert _loops(_sparse_product) == _loops(_sparse_product, checks=False) == (0, 1)
+    rows, columns = np.array([0, 2, 3, 5], np.uint32), np.array([0, 2, 0, 1, 2], np.uint32)
+    _compare(_sparse_product, rows, columns, np.arange(1.0, 6.0), np.array([1.0, 2.0, 3.0]))
+
+
 def test_hoisted_check_raises():
     A, B = np.ones((4, 8)), np.zeros((4, 8))
     for function in (_constant_bounds, _symbolic_blocks):
@@ -202,7 +218,9 @@ def test_hoisted_check_of_loop_without_iterations():
             dace.program(step)(np.arange(5.0), 4, -1)
 
 
-def test_checks_that_stay_in_loops():
+def test_no_checks_in_loops():
+    """A check that cannot run before a loop is not made, as it would prevent transformations such as ``LoopToMap``."""
+
     def branch(A: dace.float64[N], n: dace.int64):
         for i in range(4):
             if A[i] > 100:
@@ -234,8 +252,14 @@ def test_checks_that_stay_in_loops():
         for i in range(4):
             A[: ends[i]] += 1
 
-    for function in (branch, early_exit, later_exit, changing, nonlinear, data):
-        assert _loops(function, np.zeros(6), 2)[0] > 0
+    def condition(A: dace.float64[N], n: dace.int64):
+        i = 0
+        while i < 3:
+            A[i : i + n] += 1
+            i += 1
+
+    for function in (branch, early_exit, later_exit, changing, nonlinear, data, condition):
+        assert _loops(function, np.zeros(6), 2)[0] == 0
         _compare(function, np.arange(6.0), 2)
     _compare(branch, np.arange(6.0), 20)
 
@@ -252,8 +276,9 @@ def test_hoisted_check_of_element():
             A[: ends[1]] += i
             ends[1] += 1
 
-    assert _loops(constant, np.zeros(6), np.array([1, 2]))[0] == 0
-    assert _loops(changing, np.zeros(6), np.array([1, 2]))[0] > 0
+    assert _checks(constant, np.zeros(6), np.array([1, 2])) == 1
+    assert _checks(changing, np.zeros(6), np.array([1, 2])) == 0  # Not known before the loop
+    assert _loops(constant, np.zeros(6), np.array([1, 2]))[0] == _loops(changing, np.zeros(6), np.array([1, 2]))[0] == 0
     _compare(constant, np.arange(6.0), np.array([1, 5]))
     _compare(changing, np.arange(6.0), np.array([1, 4]))
     with _options(), pytest.raises(IndexError, match="0:7 in dimension 0 of size 6"):

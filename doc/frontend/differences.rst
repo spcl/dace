@@ -211,10 +211,11 @@ What still differs from Python
 
   A program checks bounds before it uses the slice, unless they are known to be in the array. If the bounds do not depend on
   a loop or are linear in its variable, the program checks them once before the loop, so that the exception may be raised
-  before earlier iterations. All other checks, such as for bounds that are read from an array in each iteration, remain in
-  the loop and prevent transformations such as ``LoopToMap``. To avoid checks, state the range (``assert 0 <= n`` and
-  ``assert n <= a.shape[0]``), or set the ``frontend.runtime_slice_checks`` configuration entry to ``False``. Slices outside
-  of the array then access other memory.
+  before earlier iterations. Loops and maps contain no checks, which would prevent transformations such as ``LoopToMap``:
+  a slice whose bounds cannot be checked before the loop, such as ``a[ptr[i]:ptr[i + 1]]`` with bounds that are read from
+  an array in each iteration, is not checked. To avoid checks, state the range (``assert 0 <= n`` and
+  ``assert n <= a.shape[0]``), or set the ``frontend.runtime_slice_checks`` configuration entry to ``False``. Slices
+  outside of the array that are not checked access other memory.
 - ``np.add.at(a, indices, b)`` and the same method of ``multiply``, ``minimum``, ``maximum``, ``bitwise_and``,
   ``bitwise_or``, ``bitwise_xor``, ``logical_and`` and ``logical_or`` update the array in any order, which can change
   rounding errors.
