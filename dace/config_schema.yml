@@ -485,10 +485,10 @@ required:
                         type: int
                         title: Concurrent execution streams
                         description: >
-                            Maximum number of concurrent CUDA/HIP streams that
-                            the "old" GPU code generator generates (the "new" one
-                            uses one stream). Special values: -1 only uses the
-                            default stream, 0 uses infinite concurrent streams.
+                            Maximum number of concurrent CUDA/HIP streams of the
+                            "old" GPU code generator. The "new" one uses one stream.
+                            Special values: -1 only uses the default stream, 0 uses
+                            infinite concurrent streams.
                         default: 0
 
                     syncdebug:
@@ -550,9 +550,9 @@ required:
                         type: str
                         title: GPU code generator
                         description: >
-                            The GPU (CUDA/HIP) code generator: "old" is CUDACodeGen; "new" is
-                            NewGPUCodeGen, which emits the streams, copies and syncs that the
-                            GPU preparation passes make explicit in the SDFG.
+                            The GPU (CUDA/HIP) code generator, "new" or "old". "new" runs all
+                            GPU work on one stream. It prints the copies and waits that passes
+                            add to the SDFG.
                         enum: [old, new]
                         default: new
 

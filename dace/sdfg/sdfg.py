@@ -3288,7 +3288,7 @@ class SDFG(ControlFlowRegion):
             permissive=permissive,
             states=states,
         )
-        # Said here and not in ``can_be_applied``, which runs once per match
+        # Warn here, once. ``can_be_applied`` runs once per match.
         if not applied and (streams := GPUTransformSDFG.stream_arguments(self)):
             warnings.warn(
                 f'The SDFG "{self.name}" stays on the CPU: the queues of its stream arguments {streams} cannot be '

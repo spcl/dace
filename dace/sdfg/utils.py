@@ -2384,8 +2384,7 @@ def get_global_memlet_path_dst(sdfg: SDFG, state: SDFGState, edge: MultiConnecto
 
 def hands_on_unchanged(graph: SDFGState | StateSubgraphView, edge: MultiConnectorEdge[mm.Memlet]) -> bool:
     """
-    Whether the memlet path of ``edge`` leads through a scope from a container to the same container, e.g., from an access
-    node in a map through the map exit. The elements are already where they belong, so nothing is copied.
+    Returns whether ``edge`` moves no data: its memlet path leads through a scope back to the same container.
 
     :param graph: The state or subgraph containing the edge.
     :param edge: The edge to test.
@@ -2456,7 +2455,7 @@ def get_control_flow_block_dominators(
                 ):
                     region = next_dom.parent_graph
                     next_dom = idom[region]
-                # A region that starts the SDFG is the root: its first block becomes the root instead
+                # The region is the root of the tree. Make its first block the root.
                 if next_dom is region and not isinstance(region, (LoopRegion, ConditionalBlock)):
                     roots.add(k)
                     next_dom = k
@@ -2527,7 +2526,7 @@ def get_control_flow_block_dominators(
                 ):
                     region = next_pdom.parent_graph
                     next_pdom = ipostdom[region]
-                # A region that ends the SDFG is the root: its last block becomes the root instead
+                # The region is the root of the tree. Make its last block the root.
                 if next_pdom is region and not isinstance(region, (LoopRegion, ConditionalBlock)):
                     roots.add(k)
                     next_pdom = k

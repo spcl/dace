@@ -28,7 +28,7 @@
 #endif
 
 #ifdef __HIPCC__
-// hipCUB is a package of its own, needed only by programs with a ``CUDA (device)`` reduction
+// Only programs with a ``CUDA (device)`` reduction need the hipCUB package
 #if __has_include(<hipcub/hipcub.hpp>)
 #include <hipcub/hipcub.hpp>
 #endif

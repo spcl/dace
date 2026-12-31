@@ -93,11 +93,7 @@ class DaCeCodeGenerator:
         self.resolve_symbols_and_constants(sdfg)
 
     def resolve_symbols_and_constants(self, sdfg: SDFG) -> None:
-        """(Re)build the per-``cfg_id`` cache of the symbols and constants each SDFG in the hierarchy sees, and drop
-        the per-state symbol and struct-type caches.
-
-        A target that adds nested SDFGs while preprocessing rebuilds it, as their ``cfg_id``s are new.
-        """
+        """(Re)builds the per-``cfg_id`` symbol caches. Call it after adding nested SDFGs."""
         self._symbols_and_constants: dict[int, set[str]] = {}
         # The symbols visible in each state, shared by all nodes of the state (filled during code generation)
         self._symbol_resolver = SymbolResolver()

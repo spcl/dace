@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""New GPU code generator: emits kernels and their launches for SDFGs whose copies, stream and waits are explicit."""
+"""The new GPU code generator. It emits kernels and launches for SDFGs with explicit copies, GPU stream and waits."""
 
 from dataclasses import replace
 
@@ -33,28 +33,27 @@ from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline i
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import copy_site
 from dace.transformation.passes.gpu_specialization.insert_kernel_barriers import InsertKernelBarriers
 
-#: GPU schedules this code generator refuses
 UNSUPPORTED_GPU_SCHEDULES = [
     schedule
     for schedule in dtypes.GPU_SCHEDULES
     if schedule not in (*dtypes.GPU_KERNEL_SCHEDULES, dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_Warp)
 ]
 
-#: The one stream that runs all GPU work of a program
 GPU_STREAM_EXPR = common.gpu_stream_expr(0)
 
 
 @registry.autoregister_params(name="new_gpu")
 class NewGPUCodeGen(CUDACodeGen):
-    """Emits what the passes before it made explicit. Arrays, nested SDFGs, tasklets, thread-block maps and the runtime
-    code are those of :class:`CUDACodeGen`. Kernels, their launches, warp maps and copies are its own, and it places no
-    copy, stream or wait itself."""
+    """Prints an SDFG whose copies, GPU stream, waits and barriers are explicit. It adds no copy, stream or host wait.
+
+    Arrays, nested SDFGs, tasklets, thread-block maps and runtime code come from :class:`CUDACodeGen`.
+    """
 
     def allocation_stream_expr(self, node: nodes.AccessNode) -> str:
         return GPU_STREAM_EXPR
 
     def _emits_grid_barrier(self, state: SDFGState, scope_entry: nodes.EntryNode) -> bool:
-        return False  # The barriers are nodes
+        return False  # The barriers are nodes of the SDFG
 
     def preprocess(self, sdfg: SDFG):
         self.create_code_object(sdfg)
@@ -70,15 +69,14 @@ class NewGPUCodeGen(CUDACodeGen):
                     f"The new GPU code generator does not implement {schedule.name} maps ({node.map.label}) yet"
                 )
             if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
-                # InsertKernelBarriers knows where the threads must wait
+                # InsertKernelBarriers places the barriers, so the map forces none
                 node.map.schedule = schedule.replace(force_syncthreads=False)
-        # Streams popped on the device become work queues, which every use must agree on
+        # A stream popped on the device is a work queue. All uses must agree on that.
         mark_device_queues(sdfg)
         GPUCodegenPreprocessPipeline().apply_pass(sdfg, {})
         self.plan_shared_memory(sdfg)
 
-        # Library-node expansion adds new nested SDFGs with new cfg_ids; re-seed
-        # the framecode's symbol/constant cache so lookups succeed for them.
+        # Expansion added nested SDFGs with new cfg_ids
         self._frame.resolve_symbols_and_constants(sdfg)
 
         InsertKernelBarriers().apply_pass(sdfg, {})
@@ -91,10 +89,10 @@ class NewGPUCodeGen(CUDACodeGen):
         self.collect_kernel_arguments(sdfg)
         for kernel_sdfg, state, kernel in gpu_helpers.gpu_kernels(sdfg):
             arguments = self._arglists[kernel]
-            # A constant array is declared in the device code, so it is not an argument as well
+            # The device code declares constant arrays. Do not pass them as arguments too.
             for name in arguments.keys() & kernel_sdfg.constants.keys():
                 del arguments[name]
-            # The stream travels separately
+            # Range inputs are arguments too, but the GPU stream is not
             for edge in dace.sdfg.dynamic_map_inputs(state, kernel):
                 desc = kernel_sdfg.arrays[edge.data.data]
                 if desc.dtype != dtypes.gpuStream_t:
@@ -169,7 +167,7 @@ class NewGPUCodeGen(CUDACodeGen):
             )
 
     def _reset_shared(self, dataname, nodedesc, cfg, state_id, node, stream) -> None:
-        # In a loop, other threads may still read what the last iteration left
+        # In a loop, other threads may still read the buffer of the last iteration
         stream.write("__syncthreads();\n")
         super()._reset_shared(dataname, nodedesc, cfg, state_id, node, stream)
 
@@ -182,13 +180,13 @@ class NewGPUCodeGen(CUDACodeGen):
         kernel: "KernelSpec",
         callsite_stream: CodeIOStream,
     ) -> None:
-        """Writes a kernel: its parameters from the block index, and its body."""
+        """Writes a kernel: its signature, its map indices and its body."""
         function_stream = self._globalcode
         entry = kernel.kernel_map_entry
         maxnreg, launch_bounds = kernel_launch_qualifiers(entry, kernel.block_dims)
         signature = f"{kernel.kernel_name}({', '.join(kernel.kernel_parameters)})"
         callsite_stream.write(f"__global__ void {maxnreg} {launch_bounds} {signature} {{", cfg, state_id, entry)
-        # Device code cannot read a host ``constexpr`` array at file scope
+        # Device code cannot read a host ``constexpr`` array at file scope. Declare the constants here.
         self._frame.generate_constants(sdfg, callsite_stream)
         self.define_range_inputs(sdfg, cfg, state_id, entry, callsite_stream)
 
@@ -200,7 +198,7 @@ class NewGPUCodeGen(CUDACodeGen):
 
         self._frame.allocate_arrays_in_scope(sdfg, cfg, entry, function_stream, callsite_stream)
         conditions = []
-        if chiplets > 1:  # Leaves out the blocks that pad the grid
+        if chiplets > 1:  # Skip the blocks that pad the grid
             conditions.append(f"{entry.map.params[-1]} < {sym2cpp(entry.map.range[-1][1] + 1)}")
         self.generate_scope_body(sdfg, cfg, dfg_scope, state_id, conditions, function_stream, callsite_stream)
         callsite_stream.write("}", cfg, state_id, entry)
@@ -252,7 +250,7 @@ class NewGPUCodeGen(CUDACodeGen):
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
-        """Writes the content of a scope for the iterations that meet all ``conditions``, of which some may be empty."""
+        """Writes the content of a scope. Only iterations that meet all non-empty ``conditions`` run it."""
         entry = dfg_scope.source_nodes()[0]
         condition = " && ".join(filter(None, conditions))
         if condition:
@@ -282,8 +280,7 @@ class NewGPUCodeGen(CUDACodeGen):
         scope_entry: nodes.MapEntry,
         stream: CodeIOStream,
     ) -> None:
-        """Defines the range connectors of a kernel map from the scalars they read, which are parameters of the launcher
-        and the kernel. One named like its scalar needs no definition."""
+        """Defines the range connectors of a kernel map from the scalars that the launcher and the kernel receive."""
         self._dispatcher.defined_vars.enter_scope(scope_entry)
         for e in dace.sdfg.dynamic_map_inputs(cfg.state(state_id), scope_entry):
             if e.data.data != e.dst_conn and sdfg.arrays[e.data.data].dtype != dtypes.gpuStream_t:
@@ -349,8 +346,8 @@ class NewGPUCodeGen(CUDACodeGen):
                         sdfg, state, copy_site(state, src_node, dst_node), [dtypes.ScheduleType.GPU_ThreadBlock]
                     )
                 ):
-                    # Every thread of the block runs block-level code, so the reduction of a shared buffer is split
-                    # across the block. A register is one thread's, so its copy is a write of that thread.
+                    # Every thread of the block runs block-level code. Split the reduction of a shared buffer
+                    # across the threads.
                     code = self.block_accumulate_code(sdfg, state, edge, src_node, dst_node)
                     callsite_stream.write(code, cfg, state_id, [src_node, dst_node])
                     return
@@ -376,10 +373,9 @@ class NewGPUCodeGen(CUDACodeGen):
         src_node: nodes.AccessNode,
         dst_node: nodes.AccessNode,
     ) -> str:
-        """A block-level reduction copy through ``dace::SharedToGlobal1D``, without its barrier:
-        :class:`InsertKernelBarriers` places one if it is needed.
+        """Returns a block-level reduction copy without its barrier, which :class:`InsertKernelBarriers` places.
 
-        :raises NotImplementedError: The copy is not a static 1-D shared-to-global one.
+        :raises NotImplementedError: If the copy is not a static 1-D shared-to-global copy.
         """
         src, dst = src_node.desc(sdfg), dst_node.desc(sdfg)
         copy_shape, src_strides, dst_strides, src_expr, dst_expr = cpp.memlet_copy_to_absolute_strides(
@@ -399,11 +395,7 @@ class NewGPUCodeGen(CUDACodeGen):
         return shared_to_global_1d(dst.dtype, self._block_dims, copy_shape[0], True, accumulate, args)
 
     def state_dispatch_predicate(self, sdfg, state):
-        """Return True iff this codegen should drive code emission for ``state``.
-
-        A state is claimed when it holds a pooled allocation that still needs to be released,
-        or when code generation is already inside a device-side kernel.
-        """
+        """Whether this code generator emits ``state``: it has a pooled array to release, or it is device code."""
         return any(state is last for last, _ in self.pool_release.values()) or self._in_device_code
 
     def generate_state(
@@ -421,7 +413,7 @@ class NewGPUCodeGen(CUDACodeGen):
         self.finish_state(sdfg, cfg, state, function_stream, callsite_stream)
 
     def pool_free_statement(self, ptrname: str) -> str:
-        # The kernels of the state may still run, so the release goes to their stream
+        # Kernels of the state may still run, so free the array on their GPU stream
         return f"DACE_GPU_CHECK({self.backend}FreeAsync({ptrname}, {GPU_STREAM_EXPR}));\n"
 
     def generate_node(
@@ -438,7 +430,7 @@ class NewGPUCodeGen(CUDACodeGen):
             *dtypes.GPU_KERNEL_SCHEDULES,
             dtypes.ScheduleType.GPU_Warp,
         ):
-            return  # Closed with the scope of the map
+            return  # The scope of the map already closed it
         super().generate_node(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
 
 
@@ -463,8 +455,8 @@ class KernelSpec:
 
         kernel_const_data = sdutil.get_constant_data(kernel_map_entry, kernel_parent_state)
         kernel_const_symbols = sdutil.get_constant_symbols(kernel_map_entry, kernel_parent_state)
-        # A pointer argument is const only when it is read-only (in kernel_const_data); get_constant_symbols also
-        # returns the written data names used in subset expressions
+        # A pointer argument is const only if the kernel only reads it. get_constant_symbols also returns written data
+        # that subsets name.
         written_pointers = {
             name
             for name, data in arglist.items()
@@ -472,7 +464,7 @@ class KernelSpec:
         }
         self.kernel_constants: set[str] = (kernel_const_data | kernel_const_symbols) - written_pointers
 
-        # ptr() resolves persistent arrays into __state on the host, and into an argument in device code
+        # ptr() names a persistent array ``__state->x`` on the host, and an argument in device code
         host_names = [ptr(name, data, sdfg, codegen._frame) for name, data in arglist.items()]
         codegen._in_device_code = True
         self.device_names: dict[str, str] = {
@@ -486,9 +478,9 @@ class KernelSpec:
             if name in self.kernel_constants:
                 argument = replace(argument, read_only=True)
             elif isinstance(data, dt.Array):
-                # Another thread may write it. ``__restrict__`` would let the compiler read it before a barrier.
+                # No ``__restrict__``: other threads may write the array. The compiler could read too early.
                 argument = replace(argument, restrict=False)
-            # The name the kernel body uses. Only a structure member's is an expression (``s->x``)
+            # Declare the device name. A structure member has an expression (``s->x``) there, so declare its data name.
             parameters.append(argument.declare(name if "." in name else self.device_names[name]))
 
         codegen.collect_nested_arguments(dfg_scope)
@@ -504,13 +496,12 @@ class KernelSpec:
         )
         self.grid_dims, self.block_dims = dimensions.grid_size, dimensions.block_size
         if kernel_map_entry.map.schedule == dtypes.ScheduleType.GPU_Persistent:
-            self.grid_dims = [kernel_map_entry.map.range.size()[0], 1, 1]  # Its map ranges over the blocks
+            self.grid_dims = [kernel_map_entry.map.range.size()[0], 1, 1]  # The map ranges over the blocks
         #: Whether the blocks of the grid wait for each other. Then the device must hold all of them.
         self.synchronizes_grid: bool = any(
             isinstance(node, nodes.Tasklet) and CooperativeLaunch.full_class_path() in node.environments
             for node, _ in kernel_parent_state.scope_subgraph(kernel_map_entry).all_nodes_recursive()
         )
-        # Pads the grid if the blocks go to the chiplets in contiguous parts
         self.grid_dims = codegen.distribute_over_chiplets(
             kernel_map_entry,
             kernel_map_entry.map.schedule == dtypes.ScheduleType.GPU_Persistent,
@@ -524,9 +515,9 @@ class KernelSpec:
 
 
 def check_warp_map(sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, num_warps, num_threads, warp_size: int) -> None:
-    """Checks that the whole warps of the thread block run every iteration of a warp map.
+    """Checks that the warps of the thread block run every iteration of a warp map.
 
-    :raises ValueError: The map is outside a thread-block map, or this is not known to hold when the code is generated.
+    :raises ValueError: If the map is outside a thread-block map, or the warps are not provably enough.
     """
     label = node.map.label
     if not is_in_scope(sdfg, state, node, [dtypes.ScheduleType.GPU_ThreadBlock]):
@@ -545,7 +536,7 @@ def check_warp_map(sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, num_warps
 
 
 def strided_range_guard(var_name: str, start, stride) -> str:
-    """Condition selecting the iterations of ``start::stride`` among ``start, start + 1, ...``; empty if all."""
+    """Returns the condition that ``var_name`` is in ``start::stride``; empty if every non-negative value is."""
     terms = []
     if start != 0:
         terms.append(f"{var_name} >= {sym2cpp(start)}")

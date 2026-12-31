@@ -168,8 +168,7 @@ def _get_codegen_targets(sdfg: SDFG, frame: framecode.DaCeCodeGenerator):
 
 
 def unselected_cuda_target() -> str:
-    """The CUDA target not chosen in ``compiler.cuda.implementation``. Both share the GPU schedule types,
-    so instantiating both would register duplicate dispatchers."""
+    """Returns the unused CUDA target. Both use the same GPU schedules, so only one may register dispatchers."""
     cuda_impl = config.Config.get("compiler", "cuda", "implementation")
     if cuda_impl not in ("old", "new"):
         raise ValueError(f"Invalid compiler.cuda.implementation: {cuda_impl!r}. Please select one of 'old' or 'new'.")
@@ -177,7 +176,7 @@ def unselected_cuda_target() -> str:
 
 
 def expand_library_nodes(sdfg: SDFG) -> None:
-    """Expands the library nodes of ``sdfg``, except for the barriers in kernels that the new GPU code generator counts."""
+    """Expands the library nodes of ``sdfg``. The new GPU code generator keeps the barriers in kernels for later."""
     if unselected_cuda_target() == "cuda":
         expand_but_barriers(sdfg)
     else:
@@ -272,8 +271,7 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # them to decide pointer vs. value. Storage defaults above already hold.
         infer_types.infer_connector_types(sdfg)
 
-    # Maps that stride over the thread block or the grid become loops in thread-block maps or in persistent kernels,
-    # which LowerPersistentGPUMaps sizes
+    # Strided maps become loops in thread-block maps or persistent kernels
     LowerStridedGPUMaps().apply_pass(sdfg, {})
 
     # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this
@@ -291,12 +289,12 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
-    # GPU device maps nested in a kernel, also those of expanded library nodes, become guarded parts of it
+    # Lower GPU_Device maps nested in kernels. Expansion can add such maps, so this runs after expansion.
     nested = LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
-    # Persistent kernels get their occupancy-sized grid and grid-stride loops
+    # Size the grid of persistent kernels and add their grid-stride loops
     persistent = LowerPersistentGPUMaps().apply_pass(sdfg, {})
     if nested is not None or persistent is not None:
-        expand_library_nodes(sdfg)  # The nodes that size persistent kernels
+        expand_library_nodes(sdfg)  # Expands the nodes that size persistent kernels
         infer_types.infer_connector_types(sdfg)
         infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
