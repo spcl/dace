@@ -921,11 +921,9 @@ def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode 
         # A map counts by its leaf memlets: a propagated memlet only bounds the stores.
         cover: list[subsets.Range] = []
         for edge in edges:
-            if isinstance(edge.src, nodes.MapExit):
-                boxes = exact_writes(state, edge.src, name)
-                cover += boxes or []
-            elif isinstance(edge.src, nodes.Tasklet):
-                cover += exact_writes(state, edge.src, name) or []
+            # Only what goes to this node: one map may write ``written`` and this node.
+            if isinstance(edge.src, (nodes.MapExit, nodes.Tasklet)):
+                cover += exact_writes(state, edge.src, name, edge) or []
             elif isinstance(edge.src, nodes.AccessNode) and not from_a_view(state, edge):
                 subset = edge.data.get_dst_subset(edge, state)
                 if isinstance(subset, subsets.Range):
@@ -938,15 +936,19 @@ def overwriter(state: SDFGState, written: nodes.AccessNode) -> nodes.AccessNode 
     return None
 
 
-def exact_writes(state: SDFGState, writer: nodes.Node, name: str) -> list[subsets.Range] | None:
+def exact_writes(
+    state: SDFGState, writer: nodes.Node, name: str, out_edge: MultiConnectorEdge[Memlet] | None = None
+) -> list[subsets.Range] | None:
     """The elements of ``name`` ``writer`` (a tasklet, or the exit of a one-level map of tasklets) writes for sure,
-    as boxes, or ``None`` when its memlets do not say exactly."""
+    as boxes, or ``None`` when its memlets do not say exactly. With ``out_edge``, only what leaves ``writer`` there."""
     if isinstance(writer, nodes.Tasklet):
-        leaves = [edge for edge in state.out_edges(writer) if edge.data.data == name]
+        leaves = [edge for edge in state.out_edges(writer) if edge.data.data == name and out_edge in (None, edge)]
         params: dict[str, Any] = {}
     else:
         entry = state.entry_node(writer)
         leaves = [edge for edge in state.in_edges(writer) if edge.data.data == name]
+        if out_edge is not None:
+            leaves = [edge for edge in leaves if edge.dst_conn[len("IN_") :] == out_edge.src_conn[len("OUT_") :]]
         if any(not isinstance(edge.src, nodes.Tasklet) for edge in leaves):
             return None
         params = {p: r for p, r in zip(entry.map.params, entry.map.range) if r[2] == 1}
