@@ -8,7 +8,9 @@ Under construction. So far the package holds:
   undone together;
 * :mod:`~dace.transformation.safe.composition`, the way in which safe changes are written and composed;
 * :mod:`~dace.transformation.safe.occurrences`, which finds where a name is used;
-* :mod:`~dace.transformation.safe.maps`, the safe changes to the iteration spaces of maps.
+* :mod:`~dace.transformation.safe.maps`, the safe changes to the iteration spaces of maps;
+* :mod:`~dace.transformation.safe.containers`, the safe changes to containers and their access nodes;
+* :mod:`~dace.transformation.safe.names`, the safe changes to names.
 """
 
 from dace.transformation.safe.composition import transactional as transactional
