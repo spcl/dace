@@ -1651,9 +1651,6 @@ class CPUCodeGen(TargetCodeGenerator):
                     if is_scalar:
                         # We can pre-read the value
                         pass
-                    # constexpr arrays
-                    elif memlet.data in self._frame.symbols_and_constants(sdfg):
-                        memlet_type = VariableType(conntype, read_only=True)
                     elif (
                         var_type == DefinedType.Scalar
                         and isinstance(conntype, dtypes.pointer)
@@ -1669,6 +1666,9 @@ class CPUCodeGen(TargetCodeGenerator):
                         # (``MPI_Bcast`` expects ``MPI_Comm``, not ``MPI_Comm *``).
                         memlet_type = VariableType(dtypes.pointer(defined_dtype), read_only)
                         expr = f"&{expr}"
+                    # constexpr arrays
+                    elif memlet.data in self._frame.symbols_and_constants(sdfg):
+                        memlet_type = VariableType(conntype, read_only=True)
                     else:
                         # Pointer reference
                         restrict = self.is_restrict(sdfg, ptr, desc, is_global=True)
