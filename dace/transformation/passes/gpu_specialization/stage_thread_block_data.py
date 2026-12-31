@@ -470,7 +470,7 @@ class StageLoadsThroughSharedMemory(transformation.SingleStateTransformation):
         names = self.staged_arrays(state, sdfg)
         entry = self.map_entry
         if self.block_size and thread_block_map(state, entry) is None:
-            entry.map.schedule = entry.map.schedule.replace(block_size=tuple(self.block_size), block_picked=False)
+            entry.map.schedule = entry.map.schedule.replace(block_size=tuple(self.block_size))
         stager = StageThreadBlockData(shared_memory_bytes=self.shared_memory_bytes)
         kernel, block = stager.ensure_thread_block_map(state, entry)
         return stager.stage_reads(state, kernel, block, [self.shared_memory_bytes], names)

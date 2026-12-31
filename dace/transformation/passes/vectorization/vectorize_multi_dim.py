@@ -1198,7 +1198,7 @@ class VectorizeMultiDim(ppl.Pipeline):
                     for entry, entry_state in get_parent_maps(parent, node):
                         if entry.map.schedule == dace.ScheduleType.GPU_Device:
                             # The tile maps size the block, not the size the offload chose.
-                            entry.map.schedule = entry.map.schedule.replace(block_size=None, block_picked=False)
+                            entry.map.schedule = entry.map.schedule.replace(block_size=None)
                             node.lane_bounds = _block_tile_lane_bounds(
                                 node, parent, entry, entry_state, resolver, masked_kernels
                             )

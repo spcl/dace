@@ -22,6 +22,7 @@ import numpy as np
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation.helpers import get_parent_map
 from dace.transformation.passes.canonicalize.pipeline import canonicalize
 
 N = dace.symbol("N")
@@ -70,8 +71,8 @@ def test_the_lifted_species_loop_computes_the_same_sums_on_many_threads():
     sdfg = canonical_sdfg()
     # Pinned on the maps themselves: the environment's thread count must not decide whether a race can show
     for node, parent in sdfg.all_nodes_recursive():
-        if isinstance(node, nodes.MapEntry):
-            node.map.schedule = node.map.schedule.replace(num_threads=8)
+        if isinstance(node, nodes.MapEntry) and get_parent_map(parent, node) is None:
+            node.map.schedule = dace.ScheduleType.CPU_Multicore(num_threads=8)
     n = 20000
     zq = np.random.default_rng(0).uniform(-1.0, 1.0, (5, n))
     expected = zq.copy()

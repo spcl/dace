@@ -138,7 +138,7 @@ class GPUGridStridedTiling(transformation.SingleStateTransformation):
             [tile_o_dim_new],
             subsets.Range([tile_o_range_new]),
             # The new device map is the kernel now: it takes the launch attributes, its thread-block map sizes the block
-            schedule=o_entry.map.schedule.replace(block_size=None, block_picked=False),
+            schedule=o_entry.map.schedule.replace(block_size=None),
         )
         tile_i_map = nodes.Map(
             i_entry.map.label,

@@ -475,7 +475,7 @@ class FuseScopes(ppl.Pass):
         entries = expansion.apply(state, sdfg)
         outer, inner = entries[0], entries[-1]
         if schedule in dtypes.GPU_KERNEL_SCHEDULES:
-            outer.map.schedule = schedule.replace(block_size=None, block_picked=False)
+            outer.map.schedule = schedule.replace(block_size=None)
         for middle in entries[1 : len(axes)]:
             outer, outer_exit = sdutil.merge_maps(state, outer, state.exit_node(outer), middle, state.exit_node(middle))
         first, second = (producer, outer) if split_consumer else (outer, consumer)

@@ -217,7 +217,7 @@ class AutoSpecializeKernels(ppl.Pass):
             else:
                 refusal = vectorize(state, kernel, width, key)
                 # Timed on CUDA only: on HIP the block stays as picked
-                picked = kernel.map.schedule.block_picked
+                picked = kernel.map.schedule.picked_block is not None
                 if refusal is None and picked and get_gpu_backend() == "cuda":
                     block = widened_block(kernel.map, width, WORD_BYTES)
                     kernel.map.schedule = kernel.map.schedule.replace(block_size=tuple(block))

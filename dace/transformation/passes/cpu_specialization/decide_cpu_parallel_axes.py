@@ -785,6 +785,7 @@ def share_out_indexing_axes(state: SDFGState, entry: nodes.MapEntry, indexing: s
         inner.map.schedule = dtypes.ScheduleType.CPU_Multicore
         return entry
     split_off_reduced_axes(state, entry, indexing, distinct)
+    entry.map.schedule = dtypes.ScheduleType.CPU_Multicore
     entry.map.schedule = entry.map.schedule.replace(collapse=len(indexing))
     return entry
 
@@ -990,7 +991,9 @@ def stripe_axes(
         # below, and MapCollapse joins only equal schedules
         entry.map.schedule = stripes.map.schedule
         stripes, _ = MapCollapse.apply_to(sdfg, outer_map_entry=stripes, inner_map_entry=entry, save=False)
-    stripes.map.schedule = schedule
+    stripes.map.schedule = (
+        schedule if schedule == dtypes.ScheduleType.CPU_Multicore else dtypes.ScheduleType.CPU_Multicore
+    )
     stripes.map.schedule = stripes.map.schedule.replace(collapse=len(shared) + 1)
     inner.map.schedule = dtypes.ScheduleType.Sequential
     return stripes, inner

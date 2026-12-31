@@ -108,8 +108,8 @@ class GPUKernelAttributes:
     #: Thread-block size ``(x, y, z)``. If None, the size of the thread-block maps of the kernel, or else the
     #: ``compiler.cuda.default_block_size`` configuration entry.
     block_size: tuple[int, ...] | None = None
-    #: Whether DaCe chose ``block_size``: a later stage may then adapt it. A size the caller gives stays.
-    block_picked: bool = False
+    #: The ``block_size`` DaCe chose, which a later stage may adapt; None once another size replaces it, which stays.
+    picked_block: tuple[int, ...] | None = None
     #: Launch bounds of the kernel: -1 disables the statement, 0 enables it if the block size is not symbolic, and any
     #: other value (including tuples) sets it explicitly.
     launch_bounds: str = "0"
@@ -122,6 +122,9 @@ class GPUKernelAttributes:
         # A frozen dataclass sets its fields through ``object.__setattr__``. JSON stores a tuple as a list.
         if self.block_size is not None:
             object.__setattr__(self, "block_size", tuple(int(size) for size in self.block_size))
+        if self.picked_block is not None:
+            picked = tuple(int(size) for size in self.picked_block)
+            object.__setattr__(self, "picked_block", picked if picked == self.block_size else None)
         object.__setattr__(self, "launch_bounds", str(self.launch_bounds))
 
 

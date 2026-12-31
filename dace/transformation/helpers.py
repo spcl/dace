@@ -1854,6 +1854,11 @@ def collapsed_dimensions(map: nodes.Map) -> int:
     return map.schedule.collapse if map.schedule == dtypes.ScheduleType.CPU_Multicore else 1
 
 
+def fixed_thread_count(map: nodes.Map) -> int:
+    """The number of OpenMP threads the map fixes; 0 for the default, or for a map that opens no team."""
+    return map.schedule.num_threads if map.schedule in dtypes.CPU_SCHEDULES else 0
+
+
 def share_out_past_leading_small_axes(
     state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver | None = None
 ) -> nodes.MapEntry | None:

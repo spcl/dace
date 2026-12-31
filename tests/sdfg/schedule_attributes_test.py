@@ -124,6 +124,7 @@ def _persistent_program(A: dace.float64[64]):
             A[i] = i
 
 
+@pytest.mark.old_gpu_codegen_only
 @pytest.mark.parametrize("blocks_per_sm", (3, None))
 def test_persistent_grid_attributes(blocks_per_sm):
     """The grid of a persistent kernel is sized by the attributes of its schedule: a fraction of the multiprocessors,

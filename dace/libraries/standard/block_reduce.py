@@ -544,7 +544,7 @@ def release_kernel_block_size(node: nodes.Node, state: SDFGState) -> None:
     """Clear the declared block size of the kernels around ``node``, which a block collective's lane map now sets."""
     for entry in enclosing_maps(node, state):
         if entry.map.schedule == dtypes.ScheduleType.GPU_Device:
-            entry.map.schedule = entry.map.schedule.replace(block_size=None, block_picked=False)
+            entry.map.schedule = entry.map.schedule.replace(block_size=None)
 
 
 def spread_over_lanes(sdfg: SDFG, label: str) -> SDFG:

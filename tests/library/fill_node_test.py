@@ -192,11 +192,11 @@ def test_fill_pure_gpu_kernel_gets_a_domain_matched_block(backend):
 
 
 def test_fill_pure_host_map_gets_no_block():
-    """A host fill's map is no kernel, so the expansion leaves its block unset."""
+    """A host fill's map is no kernel, so the expansion gives it no kernel schedule and no block."""
     sdfg = make_fill_sdfg("pure", (1000,), "0:1000", gpu=False, name="fill_block_host", value=2.0)
     sdfg.expand_library_nodes()
     maps = [node.map for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
-    assert len(maps) == 1 and maps[0].schedule.block_size is None
+    assert len(maps) == 1 and maps[0].schedule not in dace.dtypes.GPU_KERNEL_SCHEDULES
 
 
 def test_fill_cuda_frame_includes_no_cuda_runtime():

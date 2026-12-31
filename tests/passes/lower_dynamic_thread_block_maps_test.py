@@ -52,11 +52,7 @@ def queue_code(sdfg: dace.SDFG, backend: str, **config: str) -> str:
         dace.config.Config.set("compiler", "cuda", "backend", value=backend)
         for key, value in config.items():
             dace.config.Config.set("compiler", "cuda", key, value=value)
-        common.get_gpu_backend.cache_clear()
-        try:
-            return "\n".join(c.code for c in sdfg.generate_code())
-        finally:
-            common.get_gpu_backend.cache_clear()
+        return "\n".join(c.code for c in sdfg.generate_code())
 
 
 def test_the_kernel_gets_a_thread_block_map_and_the_dynamic_map_a_queue():

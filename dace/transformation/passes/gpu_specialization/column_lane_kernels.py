@@ -645,7 +645,7 @@ def apply_lanes(state: SDFGState, kernel: nodes.MapEntry, region: Region, plan: 
     else:
         for sdfg in users:
             bind_lane_symbol(sdfg, top)
-    kernel.map.schedule = kernel.map.schedule.replace(block_size=None, block_picked=False)
+    kernel.map.schedule = kernel.map.schedule.replace(block_size=None)
 
 
 def drop_index(index: list, dim: int) -> list:

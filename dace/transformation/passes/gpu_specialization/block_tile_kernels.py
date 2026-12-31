@@ -913,5 +913,5 @@ class BlockTileKernels(ppl.Pass):
             if isinstance(lane_map, nodes.MapEntry) and dtypes.is_static_thread_block(lane_map.map.schedule):
                 lane_map.specialization_hint = BLOCK_TILE_HINT
         # The lane map sizes the block now; a declared block size beside it is a conflict.
-        kernel.map.schedule = kernel.map.schedule.replace(block_size=None, block_picked=False)
+        kernel.map.schedule = kernel.map.schedule.replace(block_size=None)
         return True
