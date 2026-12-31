@@ -406,7 +406,10 @@ class CUDACodeGen(TargetCodeGenerator):
             pooled = {
                 aname
                 for aname, arr in sdfg.arrays.items()
-                if isinstance(arr, (dt.Array, dt.Scalar, dt.Structure)) and arr.pool is True and arr.transient
+                if isinstance(arr, (dt.Array, dt.Scalar, dt.Structure))
+                and arr.storage == dtypes.StorageType.GPU_Global
+                and arr.storage.pool
+                and arr.transient
             }
             if not pooled:
                 continue
@@ -894,7 +897,7 @@ void __dace_gpu_set_all_streams({sdfg_state_name} *__state, gpuStream_t stream)
                 result_decl.write(f"{VariableType(ctypedef).declare(dataname)};\n")
             self._dispatcher.defined_vars.add(dataname, DefinedType.Pointer, ctypedef)
 
-            if nodedesc.pool:
+            if nodedesc.storage.pool:
                 cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
                 result_alloc.write(
                     f"DACE_GPU_CHECK({self.backend}MallocAsync((void**)&{dataname}, {arrsize_malloc}, {cudastream}));\n"
@@ -1156,7 +1159,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
             return
 
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
-            if nodedesc.pool:
+            if nodedesc.storage.pool:
                 if (sdfg, dataname) not in self.pool_release:  # If pooled, will be freed somewhere else
                     cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
                     callsite_stream.write(
@@ -2112,7 +2115,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         # condition or assignments of a transition, may read what other threads wrote, also in global memory (e.g., one
         # thread updates a counter after all threads wrote their part, or all threads read a flag one thread set)
         if self._toplevel_schedule == dtypes.ScheduleType.GPU_Device and any(
-            isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            isinstance(node, nodes.MapEntry) and dtypes.is_static_thread_block(node.map.schedule)
             for node in state.nodes()
         ):
             callsite_stream.write("__syncthreads();", cfg, state.block_id)
@@ -2148,7 +2151,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         for node, graph in dfg_scope.all_nodes_recursive():
             if isinstance(node, nodes.MapEntry):
                 smap = node.map
-                if smap.schedule == dtypes.ScheduleType.GPU_ThreadBlock and has_dynamic_map_inputs(graph, node):
+                if dtypes.is_static_thread_block(smap.schedule) and has_dynamic_map_inputs(graph, node):
                     warnings.warn(
                         "Thread-block map cannot be used with "
                         f'dynamic ranges, switching map "{smap.label}" to '
@@ -2344,24 +2347,25 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         node = dfg_scope.source_nodes()[0]
 
         # Set maxnreg and launch bounds
-        assert node.gpu_maxnreg is not None and node.gpu_maxnreg >= 0
-        if node.gpu_maxnreg == 0:
+        kernel_schedule = node.map.schedule
+        assert kernel_schedule.maxnreg is not None and kernel_schedule.maxnreg >= 0
+        if kernel_schedule.maxnreg == 0:
             maxnreg_str = ""
             gpu_min_warps_per_eu = ""
-            if node.gpu_min_warps_per_eu is not None and node.gpu_min_warps_per_eu > 0:
-                gpu_min_warps_per_eu = f",{node.gpu_min_warps_per_eu}"
+            if kernel_schedule.min_warps_per_eu is not None and kernel_schedule.min_warps_per_eu > 0:
+                gpu_min_warps_per_eu = f",{kernel_schedule.min_warps_per_eu}"
             # Set kernel launch bounds
-            if node.gpu_launch_bounds == "-1":
+            if kernel_schedule.launch_bounds == "-1":
                 launch_bounds = ""
-            elif node.gpu_launch_bounds == "0":
+            elif kernel_schedule.launch_bounds == "0":
                 if any(symbolic.issymbolic(b) for b in block_dims):
                     launch_bounds = ""
                 else:
                     launch_bounds = f"__launch_bounds__({_topy(prod(block_dims))}{gpu_min_warps_per_eu})"
             else:
-                launch_bounds = f"__launch_bounds__({node.gpu_launch_bounds}{gpu_min_warps_per_eu})"
+                launch_bounds = f"__launch_bounds__({kernel_schedule.launch_bounds}{gpu_min_warps_per_eu})"
         else:
-            maxnreg_str = f"__maxnreg__({node.gpu_maxnreg})"
+            maxnreg_str = f"__maxnreg__({kernel_schedule.maxnreg})"
             launch_bounds = ""
 
         # Write kernel prototype
@@ -2407,8 +2411,9 @@ void __dace_runkernel_{fname}({fargs})
         dynsmem_size = getattr(scope_entry, "_cuda_dynamic_shared_memory", 0)
         static_smem_size = getattr(scope_entry, "_cuda_static_shared_memory", 0)
 
-        if is_persistent and scope_entry.map.gpu_grid_strided:
-            # A grid-strided map (see ``LowerStridedGPUMaps``): as many blocks as fit on the device at once
+        persistent_schedule = scope_entry.map.schedule
+        if is_persistent and persistent_schedule.blocks_per_sm is None:
+            # As many blocks as fit on the device at once (e.g., a grid-strided map, see ``LowerStridedGPUMaps``)
             self._localcode.write(
                 f"""
 int dace_number_SMs, dace_blocks_per_SM;
@@ -2420,9 +2425,7 @@ DACE_GPU_CHECK({self.backend}DeviceGetAttribute(&dace_number_SMs, {
 DACE_GPU_CHECK({self.backend}OccupancyMaxActiveBlocksPerMultiprocessor(&dace_blocks_per_SM, {kernel_name}, {
                     _topy(functools.reduce(sympy.Mul, block_dims, 1))
                 }, {_topy(dynsmem_size)}));
-int dace_number_blocks = ((int) ceil({
-                    Config.get("compiler", "cuda", "persistent_map_SM_fraction")
-                } * dace_number_SMs)) *
+int dace_number_blocks = ((int) ceil({persistent_schedule.sm_fraction} * dace_number_SMs)) *
                          (dace_blocks_per_SM > 0 ? dace_blocks_per_SM : 1);
 """
             )
@@ -2436,8 +2439,8 @@ int dace_number_SMs;
 DACE_GPU_CHECK({backend}DeviceGetAttribute(&dace_number_SMs, {sm_count}, 0));
 int dace_number_blocks = ((int) ceil({fraction} * dace_number_SMs)) * {occupancy};
                 """.format(
-                    fraction=Config.get("compiler", "cuda", "persistent_map_SM_fraction"),
-                    occupancy=Config.get("compiler", "cuda", "persistent_map_occupancy"),
+                    fraction=persistent_schedule.sm_fraction,
+                    occupancy=persistent_schedule.blocks_per_sm,
                     backend=self.backend,
                     sm_count=(
                         "hipDeviceAttributeMultiprocessorCount"
@@ -2637,7 +2640,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         it within itself, leaving the second and third grid dimensions untouched. It therefore applies to
         kernels of any dimensionality, and only steps aside for kernels whose block indices are not
         generated by ``generate_kernel_scope`` alone. Kernels whose map has the
-        ``allow_chiplet_threadblock_distribution`` property set to False are left alone as well.
+        ``chiplet_distribution`` attribute set to False (in their ``GPU_Device`` schedule) are left alone as well.
 
         The number of chiplets comes from the ``compiler.cuda.chiplet_number`` configuration entry, whose
         default of 0 means that it is detected automatically (see ``detected_chiplet_count``).
@@ -2656,7 +2659,8 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 
         # A kernel that opts out of the distribution is left alone without any diagnostics, and without
         # querying the GPU for the number of its chiplets
-        if not kernelmap_entry.map.allow_chiplet_threadblock_distribution:
+        kernel_schedule = kernelmap_entry.map.schedule
+        if kernel_schedule == dtypes.ScheduleType.GPU_Device and not kernel_schedule.chiplet_distribution:
             return 1
 
         if chiplets == 0:
@@ -2723,9 +2727,10 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         if dims.default_block_size:
             def_bsize = Config.get("compiler", "cuda", "default_block_size")
             warnings.warn(
-                f'No `gpu_block_size` property specified on map "{kernelmap_entry.map.label}". '
+                f'No block size specified in the schedule of map "{kernelmap_entry.map.label}". '
                 f"Falling back to the configuration entry `compiler.cuda.default_block_size`: {def_bsize}. "
-                "You can either specify the block size to use with the gpu_block_size property, "
+                "You can either specify the block size to use in the schedule (e.g., "
+                "``ScheduleType.GPU_Device(block_size=(64, 1, 1))``), "
                 "or by adding nested `GPU_ThreadBlock` maps, which map work to individual threads. "
                 "For more information, see https://spcldace.readthedocs.io/en/latest/optimization/gpu.html"
             )
@@ -2734,31 +2739,31 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
             warnings.warn(
                 f"Default block size has more dimensions ({block_ndim}) than kernel dimensions "
                 f'({grid_ndim}) in map "{kernelmap_entry.map.label}". Linearizing block '
-                f"size to {block_size}. Consider setting the ``gpu_block_size`` property."
+                f"size to {block_size}. Consider setting the ``block_size`` attribute of the kernel schedule."
             )
 
         if len(dims.detected_block_sizes) > 1:
-            # Raise an error if user has manually explicitly  defined both, the gpu_block_size and explicitly
+            # Raise an error if user has manually explicitly  defined both, the block size and explicitly
             # threadBlock maps with conflicting block sizes.
             # NOTE: Conflicting block sizes from the 'AddThreadBlockMap' transformation are allowed.
-            # For example, if the user sets `gpu_block_size = [13, 5, 12]` on a 2D GPU_Device map
+            # For example, if the user sets `block_size=(13, 5, 12)` on a 2D GPU_Device map
             # without an inner thread-block map, the transformation inserts one with inferred
             # size [13, 5, 1] (missing dimension padded with 1). Since the maximum matches the
             # user-defined size, this is valid.
-            preset_block_size = kernelmap_entry.map.gpu_block_size
+            preset_block_size = kernelmap_entry.map.schedule.block_size
             conflicting_block_sizes = (
                 preset_block_size is not None and not kernelmap_entry in self._kernels_with_inserted_tb_maps
             )
 
             if conflicting_block_sizes:
                 raise ValueError(
-                    "Both the `gpu_block_size` property and internal thread-block "
+                    "Both the `block_size` attribute of the kernel schedule and internal thread-block "
                     "maps were defined with conflicting sizes for kernel "
                     f'"{kernelmap_entry.map.label}" (sizes detected: {dims.detected_block_sizes}). '
-                    "Use `gpu_block_size` only if you do not need access to individual "
+                    "Use `block_size` only if you do not need access to individual "
                     "thread-block threads, or explicit block-level synchronization (e.g., "
                     "`__syncthreads`). Otherwise, use internal maps with the `GPU_Threadblock` or "
-                    "`GPU_ThreadBlock_Dynamic` schedules. For more information, see "
+                    "`GPU_ThreadBlock(dynamic=True)` schedules. For more information, see "
                     "https://spcldace.readthedocs.io/en/latest/optimization/gpu.html"
                 )
 
@@ -3284,7 +3289,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 callsite_stream.write("{", cfg, state_id, scope_entry)
 
         # Generate all index arguments for block
-        if scope_map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+        if dtypes.is_static_thread_block(scope_map.schedule):
             if self._scope_has_collaborative_copy:
                 # Emit post-copy synchronization
                 callsite_stream.write("__syncthreads();", cfg, state_id, scope_entry)
@@ -3378,7 +3383,7 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         # synchronize the thread-block / grid
         if self._emits_grid_barrier(dfg, scope_entry):
             # Thread-block synchronization
-            if scope_entry.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            if dtypes.is_static_thread_block(scope_entry.map.schedule):
                 callsite_stream.write("__syncthreads();", cfg, state_id, scope_entry)
             # Grid synchronization (kernel fusion)
             elif (
@@ -3509,7 +3514,12 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
         function_stream: CodeIOStream,
         callsite_stream: CodeIOStream,
     ) -> None:
-        if isinstance(node, nodes.MapExit) and node.map.gpu_force_syncthreads:
+        schedule = node.map.schedule
+        if (
+            isinstance(node, nodes.MapExit)
+            and schedule == dtypes.ScheduleType.GPU_ThreadBlock
+            and schedule.force_syncthreads
+        ):
             callsite_stream.write("__syncthreads();", cfg, state_id)
 
         if node.map.schedule == dtypes.ScheduleType.GPU_Device:

@@ -57,9 +57,9 @@ def test_launch_bounds_explicit_simple():
             mapentry = n
             break
 
-    mapentry.map.gpu_launch_bounds = "-1"
+    mapentry.map.schedule = mapentry.map.schedule.replace(launch_bounds="-1")
     assert "__launch_bounds__" not in sdfg.generate_code()[1].code
-    mapentry.map.gpu_launch_bounds = "5, 1"
+    mapentry.map.schedule = mapentry.map.schedule.replace(launch_bounds="5, 1")
     assert "__launch_bounds__(5, 1)" in sdfg.generate_code()[1].code
 
 
@@ -79,9 +79,9 @@ def test_launch_bounds_explicit():
             mapentry = n
             break
 
-    mapentry.map.gpu_launch_bounds = "-1"
+    mapentry.map.schedule = mapentry.map.schedule.replace(launch_bounds="-1")
     assert "__launch_bounds__" not in sdfg.generate_code()[1].code
-    mapentry.map.gpu_launch_bounds = "5, 1"
+    mapentry.map.schedule = mapentry.map.schedule.replace(launch_bounds="5, 1")
     assert "__launch_bounds__(5, 1)" in sdfg.generate_code()[1].code
 
 

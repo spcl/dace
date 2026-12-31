@@ -33,22 +33,9 @@ def gpu_kernels(sdfg: SDFG) -> list[tuple[SDFG, SDFGState, nodes.MapEntry]]:
     return result
 
 
-def dynamic_map_block_dims() -> tuple[int, ...]:
-    """
-    Returns the thread-block dimensions of dynamic thread-block maps (``compiler.cuda.dynamic_map_block_size``).
-
-    :return: The thread-block size in each dimension.
-    :raises NotImplementedError: If the configuration entry is ``max``.
-    """
-    value = config.Config.get("compiler", "cuda", "dynamic_map_block_size")
-    if value == "max":
-        raise NotImplementedError("max dynamic block size unimplemented")
-    return tuple(int(x) for x in value.split(","))
-
-
 def gpu_scope_maps(subgraph: SDFGState | StateSubgraphView) -> list[tuple[nodes.Map, dict[sympy.Symbol, sympy.Basic]]]:
     """
-    Returns the ``GPU_Device``, ``GPU_ThreadBlock`` and ``GPU_ThreadBlock_Dynamic`` maps of a (kernel scope)
+    Returns the ``GPU_Device`` and (static or dynamic) ``GPU_ThreadBlock`` maps of a (kernel scope)
     subgraph, including those in nested SDFGs.
 
     :param subgraph: The subgraph to search, e.g., the scope subgraph of a kernel map.
@@ -67,7 +54,6 @@ def gpu_scope_maps(subgraph: SDFGState | StateSubgraphView) -> list[tuple[nodes.
         elif isinstance(node, nodes.MapEntry) and node.schedule in (
             dtypes.ScheduleType.GPU_Device,
             dtypes.ScheduleType.GPU_ThreadBlock,
-            dtypes.ScheduleType.GPU_ThreadBlock_Dynamic,
         ):
             res.append((node.map, {symbolic.symbol(k): symbolic.symbol(k) for k in node.map.range.free_symbols}))
     return res
@@ -79,18 +65,18 @@ class KernelDimensions:
 
     grid_size: list[symbolic.SymbolicType]  #: Three grid dimensions (before persistent-grid and chiplet changes).
     block_size: list[symbolic.SymbolicType]  #: Three thread-block dimensions.
-    has_tbmap: bool  #: Whether the kernel contains ``GPU_ThreadBlock`` maps.
-    has_dtbmap: bool  #: Whether the kernel contains ``GPU_ThreadBlock_Dynamic`` maps.
+    has_tbmap: bool  #: Whether the kernel contains (static) ``GPU_ThreadBlock`` maps.
+    has_dtbmap: bool  #: Whether the kernel contains dynamic ``GPU_ThreadBlock`` maps.
     #: Grid dimensions contributed by nested ``GPU_Device`` maps (appended after the kernel map's own dimensions).
     extra_grid_dims: list[symbolic.SymbolicType]
     #: Per nested ``GPU_Device`` map, the offset of its range within the extra grid dimensions.
     extra_dim_offsets: dict[nodes.Map, list[symbolic.SymbolicType]]
-    #: The block sizes of ``gpu_block_size`` and of the thread-block maps, if they differ.
+    #: The block sizes of the kernel schedule's ``block_size`` and of the thread-block maps, if they differ.
     detected_block_sizes: list[list[symbolic.SymbolicType]]
     #: Whether the block size fell back to ``compiler.cuda.default_block_size``.
     default_block_size: bool
-    #: ``(block dimensions, grid dimensions)`` if the default block size had more dimensions than the grid and
-    #: was linearized, otherwise ``None``.
+    #: ``(block dimensions, supported dimensions)`` if the default block size had more dimensions than the grid (or
+    #: than the one dimension that dynamic thread-block maps support) and was linearized, otherwise ``None``.
     linearized_default_ndims: tuple[int, int] | None
 
 
@@ -156,15 +142,13 @@ def kernel_dimensions(kernel_entry: nodes.MapEntry, subgraph: SDFGState | StateS
     # Extend to 3 dimensions if necessary
     grid_size = grid_size + [1] * (3 - len(grid_size))
 
-    has_dtbmap = any(tbmap.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic for tbmap, _ in sub_maps)
-    tb_maps_sym_map = [
-        (tbmap, sym_map) for tbmap, sym_map in sub_maps if tbmap.schedule == dtypes.ScheduleType.GPU_ThreadBlock
-    ]
+    has_dtbmap = any(dtypes.is_dynamic_thread_block(tbmap.schedule) for tbmap, _ in sub_maps)
+    tb_maps_sym_map = [(tbmap, sym_map) for tbmap, sym_map in sub_maps if dtypes.is_static_thread_block(tbmap.schedule)]
 
-    # Map thread-block size override (copied: the map's property is not modified)
+    # Thread-block size given in the kernel schedule (copied as a list, to complete and linearize below)
     block_size = None
-    if kernel_map.gpu_block_size is not None:
-        block_size = list(kernel_map.gpu_block_size)
+    if kernel_map.schedule.block_size is not None:
+        block_size = list(kernel_map.schedule.block_size)
         # Complement to three dimensions
         block_size += [1] * (3 - len(block_size))
         # Linearize (flatten) rest of dimensions to third
@@ -176,24 +160,22 @@ def kernel_dimensions(kernel_entry: nodes.MapEntry, subgraph: SDFGState | StateS
     linearized_default_ndims = None
     detected_block_sizes = []
     if len(tb_maps_sym_map) == 0:
-        # No thread-block maps
+        # No static thread-block maps
         if block_size is None:
-            if has_dtbmap:
-                block_size = list(dynamic_map_block_dims())
-            else:
-                default_block_size = True
-                value = config.Config.get("compiler", "cuda", "default_block_size")
-                if value == "max":
-                    raise NotImplementedError("max dynamic block size unimplemented")
-                block_size = [int(b) for b in value.split(",")]
+            default_block_size = True
+            value = config.Config.get("compiler", "cuda", "default_block_size")
+            if value == "max":
+                raise NotImplementedError("max dynamic block size unimplemented")
+            block_size = [int(b) for b in value.split(",")]
 
-                block_ndim = max(1, sum(1 if b != 1 else 0 for b in block_size))
-                grid_ndim = max(1, sum(1 if g != 1 else 0 for g in grid_size))
-                if block_ndim > grid_ndim:
-                    linearized_remainder = math.prod(block_size[grid_ndim:])
-                    block_size = block_size[:grid_ndim] + [1] * (3 - grid_ndim)
-                    block_size[grid_ndim - 1] *= linearized_remainder
-                    linearized_default_ndims = (block_ndim, grid_ndim)
+            block_ndim = max(1, sum(1 if b != 1 else 0 for b in block_size))
+            # Dynamic thread-block maps only support one-dimensional blocks
+            supported_ndim = 1 if has_dtbmap else max(1, sum(1 if g != 1 else 0 for g in grid_size))
+            if block_ndim > supported_ndim:
+                linearized_remainder = math.prod(block_size[supported_ndim:])
+                block_size = block_size[:supported_ndim] + [1] * (3 - supported_ndim)
+                block_size[supported_ndim - 1] *= linearized_remainder
+                linearized_default_ndims = (block_ndim, supported_ndim)
 
         assert len(block_size) >= 1 and len(block_size) <= 3
 
