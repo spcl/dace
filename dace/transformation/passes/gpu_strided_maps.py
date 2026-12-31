@@ -14,7 +14,7 @@ from dace.config import Config
 from dace.frontend import operations
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, dealias, graph
-from dace.transformation import gpu_helpers, transformation
+from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 
 
@@ -263,14 +263,15 @@ class LowerStridedGPUMaps(ppl.Pass):
         blocks = {}
         for entry, state in strided:
             if entry.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
-                kernel = gpu_helpers.enclosing_kernel(state, entry)
+                kernel = helpers.get_parent_map(state, entry, dtypes.GPU_KERNEL_SCHEDULES)
                 if kernel is None:
                     raise ValueError(f'Thread-block map "{entry.map.label}" is not in a GPU kernel')
                 if kernel[0] not in blocks:  # Before any of the kernel's maps is lowered
                     blocks[kernel[0]] = _block_size(*kernel)
         for entry, state in strided:
             if entry.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
-                self._block_strided(state, entry, blocks[gpu_helpers.enclosing_kernel(state, entry)[0]])
+                kernel, _ = helpers.get_parent_map(state, entry, dtypes.GPU_KERNEL_SCHEDULES)
+                self._block_strided(state, entry, blocks[kernel])
         return len(strided) or None
 
     @staticmethod

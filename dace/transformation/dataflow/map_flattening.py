@@ -12,7 +12,7 @@ from dace.sdfg import SDFG, SDFGState, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
-from dace.transformation import gpu_helpers, transformation
+from dace.transformation import gpu_helpers, helpers, transformation
 from dace.transformation.passes.analysis import map_flattening_plan as planner
 from dace.utils import find_new_name
 
@@ -230,7 +230,7 @@ def _is_schedule_supported(state: SDFGState, entry: nodes.MapEntry) -> bool:
         return False
     if schedule not in dtypes.GPU_SCHEDULES:
         return True
-    kernel = gpu_helpers.enclosing_kernel(state, entry)
+    kernel = helpers.get_parent_map(state, entry, dtypes.GPU_KERNEL_SCHEDULES)
     if kernel is None:
         return True
     if schedule == dtypes.ScheduleType.GPU_Device:
