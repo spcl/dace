@@ -209,30 +209,6 @@ def add_sync_after(region: ControlFlowRegion, block: ControlFlowBlock, scope: Sy
     return sync
 
 
-def reset_streams(state: SDFGState) -> None:
-    """Empties the streams of ``state`` ahead of it, if they live no longer than the kernel: the host allocates them
-    once. A state that takes elements it has not pushed needs those of the states before it."""
-    streams = OrderedSet(
-        node.data
-        for node in state.data_nodes()
-        if isinstance(node.desc(state), data.Stream) and node.desc(state).lifetime.is_automatic
-    )
-    streams -= OrderedSet(node.data for node in state.data_nodes() if state.in_degree(node) == 0)
-    if not streams:
-        return
-    region = state.parent_graph
-    before = region.add_state_before(
-        state, f"reset_streams_of_{state.label}", is_start_block=region.start_block is state
-    )
-    for name in streams:
-        tasklet = before.add_tasklet(f"reset_{name}", {}, {"__stream": None}, "__stream.reset();", dtypes.Language.CPP)
-        before.add_edge(
-            tasklet, "__stream", before.add_write(name), None, dace.Memlet(data=name, subset="0", dynamic=True)
-        )
-    # A block that comes late would empty the stream after others have pushed
-    add_sync_after(region, before, SyncScope.GRID)
-
-
 def inner_accesses(state: SDFGState, entry: nodes.MapEntry) -> dict[str, list[Access]]:
     """The innermost accesses of the map ``entry`` to each container it reads or writes."""
     params = OrderedSet(entry.map.params)
@@ -371,6 +347,45 @@ def can_repeat_the_rest(state: SDFGState, kernel: nodes.MapEntry, inner_maps: li
         all(symbolic.provably_le(begin, end, facts) for begin, end, _ in range_outside(map_state, entry, outer))
         for map_state, entry in inner_maps
     )
+
+
+def allocated_in(state: SDFGState, scope: nodes.EntryNode, name: str) -> bool:
+    """Whether the container ``name`` of the SDFG of ``state`` is allocated anew in each ``scope``."""
+    desc = state.sdfg.arrays[name]
+    if not (desc.transient and desc.lifetime.is_automatic) or name in state.sdfg.shared_transients():
+        return False
+    inside = OrderedSet(state.all_nodes_between(scope, state.exit_node(scope)))
+    return all(node in inside for node in state.data_nodes() if node.data == name)
+
+
+def reset_streams(sdfg: SDFG, id_state: SDFGState | None, state: SDFGState, kernel: nodes.MapEntry) -> None:
+    """Empties, once at the start of ``sdfg``, the streams that live no longer than the persistent ``kernel``: the host
+    allocates them once. ``sdfg`` is the kernel body if it has an ``id_state``, else an SDFG nested in it, which empties
+    only its own streams."""
+    streams = []
+    for name in OrderedSet(node.data for block in sdfg.states() for node in block.data_nodes()):
+        if not isinstance(sdfg.arrays[name], data.Stream):
+            continue
+        holder, held = owner(sdfg, name, state.sdfg)
+        if holder is state.sdfg:
+            short_lived = id_state is not None and allocated_in(state, kernel, held)
+        else:
+            short_lived = holder is sdfg and holder.arrays[held].lifetime.is_automatic
+        if short_lived:
+            streams.append(name)
+    if not streams:
+        return
+    if id_state is None:
+        before = sdfg.add_state_before(sdfg.start_block, "reset_streams", is_start_block=True)
+    else:
+        before = sdfg.add_state_after(id_state, "reset_streams")
+    for name in streams:
+        tasklet = before.add_tasklet(f"reset_{name}", {}, {"__stream": None}, "__stream.reset();", dtypes.Language.CPP)
+        before.add_edge(
+            tasklet, "__stream", before.add_write(name), None, dace.Memlet(data=name, subset="0", dynamic=True)
+        )
+    # A block that comes late would empty the stream after others have pushed
+    add_sync_after(sdfg, before, SyncScope.GRID)
 
 
 def split_off(state: SDFGState, first: nodes.Node) -> None:
@@ -665,7 +680,7 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         if has_map([n for s in body.states() for n in s.nodes()], (dtypes.ScheduleType.GPU_Device,)):
             raise NotImplementedError(f"The persistent kernel {kernel.map.label} has device maps nested in others")
 
-        self.synchronize(body, id_state, ids)
+        self.synchronize(body, id_state, ids, state, kernel)
         share_among_threads(state.sdfg, [e.data.data for e in state.out_edges(kernel_exit) if not e.data.is_empty()])
         for inner in list(body.all_sdfgs_recursive()):
             share_among_threads(inner, [n.data for s in inner.states() for n in s.data_nodes() if is_written(s, n)])
@@ -762,7 +777,14 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             propagation.propagate_memlets_state(body, region_state)
         return lowered
 
-    def synchronize(self, sdfg: SDFG, id_state: SDFGState | None, ids: dict[str, str]) -> None:
+    def synchronize(
+        self,
+        sdfg: SDFG,
+        id_state: SDFGState | None,
+        ids: dict[str, str],
+        kernel_state: SDFGState,
+        kernel: nodes.MapEntry,
+    ) -> None:
         """Runs the map-free parts of the states of ``sdfg`` where codegen would and puts a grid barrier after every
         state, also in the NestedSDFGs that hold maps."""
         first_block = f"{ids['blk']} == 0"
@@ -770,8 +792,6 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         for state in [s for s in sdfg.states() if s is not id_state]:
             separate_mapped_code(state)
         states = [s for s in sdfg.states() if s is not id_state]
-        for state in states:
-            reset_streams(state)
         for state in states:
             region = state.parent_graph
             # The block of ``region`` the barrier follows
@@ -782,7 +802,7 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
                     for node in component_nodes:
                         if isinstance(node, nodes.NestedSDFG) and state.entry_node(node) is None:
                             bind_grid_position(node, ids)
-                            self.synchronize(node.sdfg, None, ids)
+                            self.synchronize(node.sdfg, None, ids, kernel_state, kernel)
                     continue
                 scope = write_scope(sdfg, state, component_nodes)
                 together = copies_with_the_block(state, component_nodes)
@@ -796,6 +816,7 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
                     last = guard
                     break
             add_sync_after(region, last, SyncScope.GRID)
+        reset_streams(sdfg, id_state, kernel_state, kernel)
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, object]) -> int | None:
         """Lower every nested ``GPU_Device`` map; returns how many, or ``None`` if there were none.

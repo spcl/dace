@@ -11,7 +11,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
 
 GLOBAL, SHARED = dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared
@@ -501,6 +501,91 @@ def test_a_nested_sdfg_below_a_sequential_map_computes() -> None:
     np.testing.assert_array_equal(A.get(), np.arange(4)[:, None] * 100 + np.arange(100))
 
 
+def add_push(state: dace.SDFGState, value: str) -> None:
+    add_map(state, Schedule.GPU_ThreadBlock, THREADS, f"o = {value}", {"v": "A[j]"}, "Q[0]")
+
+
+def add_pop(state: dace.SDFGState) -> None:
+    drained = dace.Memlet("Q[0]", other_subset=f"0:{THREADS}", dynamic=True)
+    state.add_nedge(state.add_read("Q"), state.add_write("C"), drained)
+
+
+def push_twice_then_pop(body: dace.SDFG) -> None:
+    body.add_stream("Q", dace.int32, buffer_size=2**16, storage=GLOBAL, transient=True)
+    first = body.add_state("first", is_start_block=True)
+    add_push(first, "v")
+    second = body.add_state_after(first, "second")
+    add_push(second, "v + 1")
+    add_pop(body.add_state_after(second, "pop"))
+
+
+def push_in_a_loop_then_pop(body: dace.SDFG) -> None:
+    body.add_stream("Q", dace.int32, buffer_size=2**16, storage=GLOBAL, transient=True)
+    loop = LoopRegion("loop", "t < 3", "t", "t = 0", "t = t + 1")
+    body.add_node(loop, is_start_block=True)
+    add_push(loop.add_state("push", is_start_block=True), "v + t")
+    pop = body.add_state("pop")
+    body.add_edge(loop, pop, dace.InterstateEdge())
+    add_pop(pop)
+
+
+def push_to_a_filled_stream() -> dace.SDFG:
+    """A device kernel fills a stream of the program with ``A``, a persistent kernel pushes ``A + 1`` and pops."""
+    sdfg, body = dace.SDFG("filled_stream"), dace.SDFG("body")
+    for owner in (sdfg, body):
+        owner.add_array("A", [THREADS], dace.int32, storage=GLOBAL)
+        owner.add_array("C", [THREADS], dace.int32, storage=GLOBAL)
+    sdfg.add_stream(
+        "Q", dace.int32, buffer_size=2**16, storage=GLOBAL, transient=True, lifetime=dtypes.AllocationLifetime.SDFG
+    )
+    body.add_stream("Q", dace.int32, buffer_size=2**16, storage=GLOBAL)
+    push = body.add_state("push", is_start_block=True)
+    add_push(push, "v + 1")
+    add_pop(body.add_state_after(push, "pop"))
+    fill = sdfg.add_state("fill", is_start_block=True)
+    add_map(fill, Schedule.GPU_Device, THREADS, "o = v", {"v": "A[j]"}, "Q[0]")
+    state = sdfg.add_state_after(fill, "kernel")
+    entry, exit_node = state.add_map("kernel", {"block": "0:8"}, schedule=Schedule.GPU_Persistent)
+    call = state.add_nested_sdfg(body, {"A": None}, {"Q": None, "C": None})
+    state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="A", memlet=dace.Memlet(f"A[0:{THREADS}]"))
+    queue = dace.Memlet("Q[0]", dynamic=True)
+    state.add_memlet_path(call, exit_node, state.add_write("Q"), src_conn="Q", memlet=queue)
+    state.add_memlet_path(call, exit_node, state.add_write("C"), src_conn="C", memlet=dace.Memlet(f"C[0:{THREADS}]"))
+    return sdfg
+
+
+def stream_kernel(build) -> dace.SDFG:
+    return build() if build is push_to_a_filled_stream else persistent_kernel(build.__name__, build)
+
+
+STREAMS = ((push_twice_then_pop, 1), (push_in_a_loop_then_pop, 1), (push_to_a_filled_stream, 0))
+
+
+# Reproducer (never remove): a stream was emptied ahead of each state that pushes, and lost what was pushed before
+@pytest.mark.old_gpu_codegen_only
+@pytest.mark.parametrize("build, resets", STREAMS)
+def test_a_stream_is_emptied_at_most_once(build, resets: int) -> None:
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+        code = next(obj.clean_code for obj in stream_kernel(build).generate_code() if obj.language == "cu")
+    assert code.count(".reset();") == resets
+    # Ahead of the loop, not in each of its iterations
+    assert "for (int t" not in code or code.index(".reset();") < code.index("for (int t")
+
+
+@pytest.mark.gpu
+@pytest.mark.old_gpu_codegen_only
+@pytest.mark.parametrize("build, resets", STREAMS)
+def test_the_first_pushed_elements_of_a_stream_are_popped_first(build, resets: int) -> None:
+    import cupy as cp  # Only GPU tests use CuPy
+
+    arrays = {"A": cp.ones(THREADS, cp.int32), "C": cp.zeros(THREADS, cp.int32)}
+    if build is not push_to_a_filled_stream:
+        arrays["count"] = cp.zeros(1, cp.int32)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+        stream_kernel(build)(**arrays)
+    np.testing.assert_array_equal(arrays["C"].get(), 1)
+
+
 if __name__ == "__main__":
     for build in (store_the_sum, branch_on_the_sum, update_beside_a_map, store_beside_a_map):
         test_code_beside_nested_device_maps_computes(build)
@@ -528,3 +613,6 @@ if __name__ == "__main__":
     test_code_beside_a_device_map_below_a_sequential_map_is_refused(nested_sdfg_in_a_sequential_map, True)
     test_a_nested_sdfg_with_only_a_device_map_below_a_sequential_map_is_lowered()
     test_a_nested_sdfg_below_a_sequential_map_computes()
+    for build, resets in STREAMS:
+        test_a_stream_is_emptied_at_most_once(build, resets)
+        test_the_first_pushed_elements_of_a_stream_are_popped_first(build, resets)
