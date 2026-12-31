@@ -228,10 +228,13 @@ def test_ordering_edges_around_an_absorbed_map_are_preserved():
     assert any(e.data.is_empty() for e in state.edges_between(guarded, after))
 
 
-def test_a_kernel_whose_parts_are_ordered_without_data_is_not_split():
+def test_the_kernels_of_a_split_keep_the_order_of_their_parts():
     sdfg = kernel_with_ordered_neighbors(global_neighbors=True)
-    with pytest.warns(UserWarning, match="cannot be split"):
-        assert LowerNestedGPUDeviceMaps().apply_pass(sdfg, {}) is None
+    lower(sdfg)
+    (state,) = sdfg.states()
+    kernels = {n.label: state.entry_node(n) for n in state.nodes() if isinstance(n, dace.nodes.CodeNode)}
+    before, body, after = (kernels[label] for label in ("before", "if_of_nested_inner", "after"))
+    assert state.edges_between(state.exit_node(before), body) and state.edges_between(state.exit_node(body), after)
 
 
 def build_inner_kernel_with_range(
@@ -782,6 +785,40 @@ def test_a_store_of_a_sum_is_not_in_the_kernel_of_the_sum():
     assert len(gpu_kernels(sdfg)) > 1
 
 
+def overwrite_after_a_read(body: dace.SDFG) -> None:
+    """A map reads ``S[i]``, and a tasklet ordered behind it without data overwrites it."""
+    state = body.add_state()
+    _, over_j = device_map(state, "j", 16, "S[i]", "B[i, j]")
+    tasklet = state.add_tasklet("overwrite", {}, {"s"}, "s = 100")
+    state.add_nedge(over_j, tasklet, dace.Memlet())
+    state.add_edge(tasklet, "s", state.add_write("S"), None, dace.Memlet("S[i]"))
+
+
+def overwrite_after_a_write(body: dace.SDFG) -> None:
+    """Two loops write ``B[i, :]``, ordered without data behind the first write. A map sums ``A[i, :]`` afterwards."""
+    state = body.add_state()
+    first, _ = device_map(state, "j", 16, "A[i, j]", "B[i, j]")
+    second, _ = device_map(state, "j", 16, "A[i, j]", "B[i, j]", code="b = a + 2")
+    for entry in (first, second):
+        entry.map.schedule = dace.ScheduleType.Sequential
+    written = state.out_edges(state.exit_node(first))[0].dst
+    state.add_nedge(written, second, dace.Memlet())
+    device_map(body.add_state_after(state), "j", 16, "A[i, j]", "S[i]", code="b = a", wcr="lambda x, y: x + y")
+
+
+# Reproducer (never remove): fission took an edge without data for a scalar or gave it a subset (#2259 review 8, C1, C2)
+@pytest.mark.parametrize("build", (overwrite_after_a_read, overwrite_after_a_write))
+def test_a_kernel_with_an_edge_without_data_is_split(build):
+    sdfg = kernel_around(build.__name__, build)
+    lower(sdfg)
+    A, B, S = np.arange(128.0).reshape(8, 16).copy(), np.zeros((8, 16)), np.arange(8.0)
+    run_on_cpu(sdfg, A=A, B=B, S=S)
+    if build is overwrite_after_a_read:
+        assert np.array_equal(B, np.repeat(np.arange(8.0) + 1, 16).reshape(8, 16)) and (S == 100).all()
+    else:
+        assert np.array_equal(B, A + 2) and np.array_equal(S, np.arange(8.0) + A.sum(axis=1))
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_the_sum_of_a_nested_map_is_stored(implementation):
@@ -901,6 +938,8 @@ if __name__ == "__main__":
     for generator in ("old", "new"):
         test_the_sum_of_a_nested_map_is_stored(generator)
     test_maps_do_not_share_a_kernel_that_reads_their_sum_in_private_memory()
+    for builder in (overwrite_after_a_read, overwrite_after_a_write):
+        test_a_kernel_with_an_edge_without_data_is_split(builder)
     for build in DEPENDENT:
         test_maps_that_depend_on_other_iterations_do_not_share_a_kernel(build)
     for scalar in (False, True):
@@ -920,7 +959,7 @@ if __name__ == "__main__":
     for in_nested_sdfg in [False, True]:
         test_gpu_maps_nested_three_deep_become_one_kernel_computing_each_iteration_once(in_nested_sdfg)
     test_ordering_edges_around_an_absorbed_map_are_preserved()
-    test_a_kernel_whose_parts_are_ordered_without_data_is_not_split()
+    test_the_kernels_of_a_split_keep_the_order_of_their_parts()
     for inner_range, symbol_mapping, expected in [
         ("5:10", None, ("5", "9")),
         ("0:M", {"__k": "__k", "M": "N", "N": "M"}, ("0", "N - 1")),
