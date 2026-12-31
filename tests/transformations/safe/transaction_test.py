@@ -11,9 +11,10 @@ from typing import Any
 import pytest
 
 import dace
-from dace import SDFG, InterstateEdge, Memlet, SDFGState, journal, serialize, subsets
+from dace import SDFG, InterstateEdge, Memlet, SDFGState, journal, serialize, subsets, symbolic
 from dace.properties import CodeBlock
 from dace.sdfg import nodes
+from dace.sdfg.replace import replace_datadesc_names
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.safe import RollbackError, Transaction
 
@@ -453,6 +454,92 @@ def test_rollback_of_inner_transaction(seed: int):
     sdfg.validate()
 
 
+def names_in_program(sdfg: SDFG) -> list[str]:
+    """Returns the names of the containers, symbols and map parameters of an SDFG and its nested SDFGs."""
+    names: set[str] = set()
+    for nested in sdfg.all_sdfgs_recursive():
+        names |= nested.arrays.keys() | nested.symbols.keys()
+        for state in nested.states():
+            for node in state.nodes():
+                if isinstance(node, nodes.MapEntry):
+                    names |= set(node.map.params)
+    return sorted(name for name in names if "." not in name)
+
+
+def rename_everywhere(sdfg: SDFG, name: str) -> None:
+    sdfg.replace(name, name + "_renamed")
+
+
+def replace_by_expression(sdfg: SDFG, name: str) -> None:
+    sdfg.replace_dict({name: f"({name}_other + 1)"})
+
+
+def swap_with_symbol(sdfg: SDFG, name: str) -> None:
+    symbolic.safe_replace({name: "N", "N": name}, sdfg.replace_dict)
+
+
+def rename_in_every_state(sdfg: SDFG, name: str) -> None:
+    for state in all_states(sdfg):
+        state.replace(name, name + "_renamed")
+
+
+def rename_descriptor(sdfg: SDFG, name: str) -> None:
+    replace_datadesc_names(sdfg, {name: name + "_renamed"})
+
+
+def rename_in_control_flow(sdfg: SDFG, name: str) -> None:
+    for nested in sdfg.all_sdfgs_recursive():
+        for region in nested.all_control_flow_regions():
+            region.replace_meta_accesses({name: name + "_renamed"})
+
+
+REPLACEMENTS: list[Callable[[SDFG, str], None]] = [
+    rename_everywhere,
+    replace_by_expression,
+    swap_with_symbol,
+    rename_in_every_state,
+    rename_descriptor,
+    rename_in_control_flow,
+]
+
+
+@pytest.mark.parametrize("replacement", REPLACEMENTS, ids=lambda replacement: replacement.__name__)
+def test_rollback_of_replacement(replacement: Callable[[SDFG, str], None]):
+    """
+    The functions that replace names rewrite ranges, code and dictionaries in place. They are applied to every name
+    of the program; a replacement that makes no sense for a name may fail, and is rolled back all the same.
+    """
+    applied = 0
+    for name in names_in_program(make_program()):
+        sdfg = make_program()
+        before = fingerprint(sdfg)
+        with Transaction(sdfg) as transaction:
+            try:
+                replacement(sdfg, name)
+                applied += 1
+            except (TypeError, ValueError, KeyError, SyntaxError):
+                pass
+            transaction.rollback()
+        assert fingerprint(sdfg) == before, name
+    assert applied > 0
+
+
+def test_transaction_lists_what_a_replacement_reached():
+    sdfg = make_program()
+    loop = next(block for block in sdfg.nodes() if isinstance(block, LoopRegion))
+    interstate_edge = next(edge.data for edge in sdfg.edges() if edge.data.assignments)
+    with Transaction(sdfg) as transaction:
+        sdfg.replace("N", "size")
+        reached = transaction.touched()
+        transaction.rollback()
+        assert transaction.touched() == []
+    # The symbol is declared by the SDFG, read by the loop condition and assigned on an interstate edge
+    for element in (sdfg.symbols, loop.loop_condition, interstate_edge, interstate_edge.assignments):
+        assert any(element is reached_element for reached_element in reached)
+    # No state of this program mentions the symbol
+    assert not any(isinstance(reached_element, (SDFGState, nodes.Node, Memlet)) for reached_element in reached)
+
+
 def test_exception_rolls_back():
     sdfg = make_program()
     before = fingerprint(sdfg)
@@ -504,6 +591,9 @@ if __name__ == "__main__":
         test_rollback_of_random_changes(seed_value)
     for seed_value in range(20):
         test_rollback_of_inner_transaction(seed_value)
+    for replacement_function in REPLACEMENTS:
+        test_rollback_of_replacement(replacement_function)
+    test_transaction_lists_what_a_replacement_reached()
     test_exception_rolls_back()
     test_changes_are_kept_without_rollback()
     test_unreported_change_is_detected()

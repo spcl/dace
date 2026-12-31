@@ -127,6 +127,15 @@ class Journal:
         """
         return id(element) in self.recorded
 
+    def touched(self) -> list[Any]:
+        """
+        Lists the objects whose state this journal recorded, in the order of their first report. These are the
+        objects that may have changed since the journal was opened, apart from the collections of nodes and edges.
+
+        :return: The reported objects.
+        """
+        return [entry[1] for entry in self.log if entry[0] == STATE]
+
     def rollback(self) -> None:
         """
         Undoes every reported change, the latest first, and empties the log.

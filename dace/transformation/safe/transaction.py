@@ -85,6 +85,17 @@ class Transaction:
         for element in elements:
             self.journal.touch(element)
 
+    def touched(self) -> list[Any]:
+        """
+        Lists the objects that were reported as changed since the transaction began (or since its last rollback), in
+        the order of their first report. Functions that replace names report every node, memlet, descriptor, block
+        and interstate edge in which they replace something, so this is also the record of what a replacement
+        reached.
+
+        :return: The reported objects.
+        """
+        return self.journal.touched()
+
     def rollback(self) -> None:
         """
         Returns the SDFG to the state it had when the transaction began. The transaction stays open.

@@ -1123,6 +1123,8 @@ class CodeBlock:
 
     @as_string.setter
     def as_string(self, code):
+        if journal.open_journals:
+            journal.touch(self)
         if self.language == dace.dtypes.Language.Python:
             self.code = ast.parse(code).body
         else:

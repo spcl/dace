@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Optional
 import sympy as sp
 
 import dace
-from dace import data, dtypes, properties, symbolic
+from dace import data, dtypes, journal, properties, symbolic
 from dace.codegen import cppunparse
 from dace.frontend.python.astutils import ASTFindReplace
 from dace.memlet import Memlet
@@ -210,6 +210,8 @@ def replace_in_codeblock(
     node: Any | None = None,
     sdfg: Optional["dace.SDFG"] = None,
 ):
+    if journal.open_journals:
+        journal.touch(codeblock)
     code = codeblock.code
     if isinstance(code, str) and code:
         lang = codeblock.language
@@ -240,6 +242,9 @@ def replace_in_codeblock(
             )
 
     elif codeblock.code is not None:
+        if journal.open_journals:
+            # The statements are rewritten in place, and the journal holds them by reference
+            codeblock.code = deepcopy(codeblock.code)
         afr = ASTFindReplace(repl)
         for stmt in codeblock.code:
             afr.visit(stmt)
@@ -331,6 +336,8 @@ def replace_properties_dict(
             replace_in_codeblock(propval, reduced_repl, node, sdfg)
         elif isinstance(propclass, properties.DictProperty) and pname == "symbol_mapping":
             # Symbol mappings for nested SDFGs
+            if journal.open_journals:
+                journal.touch(propval)
             for symname, sym_mapping in propval.items():
                 # A string round trip re-mints every symbol in the value with the default dtype and no assumptions.
                 if not isinstance(sym_mapping, sp.Basic):
@@ -350,6 +357,8 @@ def replace_properties(
 
 def replace_datadesc_names(sdfg: "dace.SDFG", repl: dict[str, str]):
     """Reduced form of replace which only replaces data descriptor names."""
+    if journal.open_journals:
+        journal.touch(sdfg.arrays, sdfg.constants_prop)
     # Replace in descriptor repository
     for aname, aval in list(sdfg.arrays.items()):
         if aname in repl:
