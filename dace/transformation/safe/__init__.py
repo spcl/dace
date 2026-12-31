@@ -10,7 +10,8 @@ Under construction. So far the package holds:
 * :mod:`~dace.transformation.safe.occurrences`, which finds where a name is used;
 * :mod:`~dace.transformation.safe.maps`, the safe changes to the iteration spaces of maps;
 * :mod:`~dace.transformation.safe.containers`, the safe changes to containers and their access nodes;
-* :mod:`~dace.transformation.safe.names`, the safe changes to names.
+* :mod:`~dace.transformation.safe.names`, the safe changes to names;
+* :mod:`~dace.transformation.safe.states`, the safe changes to states.
 """
 
 from dace.transformation.safe.composition import transactional as transactional
