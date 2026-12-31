@@ -24,8 +24,7 @@ def test_memory_pool():
 
     sdfg = tester.to_sdfg()
     for arr in sdfg.arrays.values():
-        arr.storage = dace.StorageType.GPU_Global
-        arr.pool = True
+        arr.storage = dace.StorageType.GPU_Global(pool=True)
     for me, _ in sdfg.all_nodes_recursive():
         if isinstance(me, dace.nodes.MapEntry):
             me.schedule = dace.ScheduleType.GPU_Device
@@ -62,8 +61,7 @@ def test_memory_pool_state():
 
     sdfg = tester.to_sdfg()
     for arr in sdfg.arrays.values():
-        arr.storage = dace.StorageType.GPU_Global
-        arr.pool = True
+        arr.storage = dace.StorageType.GPU_Global(pool=True)
     for me, _ in sdfg.all_nodes_recursive():
         if isinstance(me, dace.nodes.MapEntry):
             me.schedule = dace.ScheduleType.GPU_Device
@@ -101,8 +99,7 @@ def test_memory_pool_tasklet():
 
     sdfg = tester.to_sdfg()
     for arr in sdfg.arrays.values():
-        arr.storage = dace.StorageType.GPU_Global
-        arr.pool = True
+        arr.storage = dace.StorageType.GPU_Global(pool=True)
     for me, _ in sdfg.all_nodes_recursive():
         if isinstance(me, dace.nodes.MapEntry):
             me.schedule = dace.ScheduleType.GPU_Device
@@ -143,8 +140,7 @@ def test_memory_pool_multistate():
     sdfg = tester.to_sdfg(simplify=False)
     for aname, arr in sdfg.arrays.items():
         if aname == "pooled":
-            arr.storage = dace.StorageType.GPU_Global
-            arr.pool = True
+            arr.storage = dace.StorageType.GPU_Global(pool=True)
     for me, _ in sdfg.all_nodes_recursive():
         if isinstance(me, dace.nodes.MapEntry):
             me.schedule = dace.ScheduleType.GPU_Device
@@ -173,7 +169,7 @@ def test_memory_pool_if_states(cnd):
 
     A, A_desc = sdfg.add_array("A", shape=[N], dtype=dace.float64, storage=dace.dtypes.StorageType.GPU_Global)
     tmp, tmp_desc = sdfg.add_temp_transient_like(A_desc)
-    tmp_desc.pool = True
+    tmp_desc.storage = dace.StorageType.GPU_Global(pool=True)
 
     entry_state = sdfg.add_state("entry", is_start_block=True)
     exit_state = sdfg.add_state("exit")
@@ -227,7 +223,7 @@ def pooled_through_two_states(lifetime: dace.AllocationLifetime) -> dace.SDFG:
     sdfg = dace.SDFG(f"pool_release_{lifetime.name.lower()}")
     sdfg.add_array("A", [N], dace.float64, storage=dace.StorageType.GPU_Global)
     _, tmp_desc = sdfg.add_transient("tmp", [N], dace.float64, storage=dace.StorageType.GPU_Global, lifetime=lifetime)
-    tmp_desc.pool = True
+    tmp_desc.storage = dace.StorageType.GPU_Global(pool=True)
     stages = (
         ("fill", "A[i]", "tmp[i]", "_o = _i"),
         ("drain", "tmp[i]", "A[i]", "_o = _i + 1.0"),
@@ -309,10 +305,13 @@ def add_pooled_kernels(state: dace.SDFGState) -> None:
 
 
 def add_program_long_pooled_array(sdfg: dace.SDFG) -> None:
-    _, desc = sdfg.add_transient(
-        "pooled", [20], dace.float64, storage=dace.StorageType.GPU_Global, lifetime=dace.AllocationLifetime.Global
+    sdfg.add_transient(
+        "pooled",
+        [20],
+        dace.float64,
+        storage=dace.StorageType.GPU_Global(pool=True),
+        lifetime=dace.AllocationLifetime.Global,
     )
-    desc.pool = True
 
 
 # Reproducer (never remove): a pooled array used by a single state in a loop was freed in every iteration (#2259 review)

@@ -22,7 +22,7 @@ def test_a_kernel_reads_through_a_view():
     # An unset block size warns, and warnings are errors
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device:
-            node.map.gpu_block_size = [128, 1, 1]
+            node.map.schedule = dace.ScheduleType.GPU_Device(block_size=(128, 1, 1))
 
     grid = np.arange(20, dtype=np.int32).reshape(4, 5).copy()
     idx = np.array([7, 0, 19], dtype=np.int32)

@@ -14,7 +14,7 @@ def test_a_tasklet_of_one_block_runs_once_in_a_2d_grid():
     sdfg.add_array("A", [1], dace.int32, storage=dtypes.StorageType.GPU_Global)
     state = sdfg.add_state()
     entry, exit_node = state.add_map("blocks", {"y": "0:4", "x": "0:4"}, schedule=dtypes.ScheduleType.GPU_Device)
-    entry.map.gpu_block_size = [32, 1, 1]
+    entry.map.schedule = dace.ScheduleType.GPU_Device(block_size=(32, 1, 1))
     block, block_exit = state.add_map("threads", {"t": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
     tasklet = state.add_tasklet("count", {}, {"o"}, "o = 1", location={"gpu_block": 0, "gpu_thread": 0})
     state.add_nedge(entry, block, dace.Memlet())
