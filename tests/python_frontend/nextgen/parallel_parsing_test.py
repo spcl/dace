@@ -622,6 +622,10 @@ def test_small_programs_do_not_use_workers(monkeypatch):
 def test_processes_are_only_used_if_selected():
     if parse_workers.available_worker_kind() is WorkerKind.THREAD:
         return
+    threads = (each for each in threading.enumerate() if each is not threading.current_thread())
+    if any(not parse_workers.is_progress_thread(each) for each in threads):
+        # The condition of ``needs_processes`` when the test runs. See ``test_other_threads_prevent_processes``
+        pytest.skip("A thread of an earlier test is still alive, so that this process cannot be copied")
     assert parse_workers.available_worker_kind() is WorkerKind.PROCESS
     with dace.config.set_temporary("frontend", "parse_workers", value="auto"):
         assert parse_workers.available_worker_kind() is None
