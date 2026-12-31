@@ -1,0 +1,150 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Values that a kernel or host code computed and that offloading dropped. All found by fuzzing the offloading."""
+
+import dace
+from dace import nodes
+from dace.dtypes import AllocationLifetime
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.transformation.passes.constant_tables import literal_fills
+
+GPU = dace.StorageType.GPU_Global
+
+
+def copies(sdfg: dace.SDFG) -> set[tuple[str, str]]:
+    return {
+        (edge.src.data, edge.dst.data)
+        for state in sdfg.states()
+        for edge in state.edges()
+        if isinstance(edge.src, nodes.AccessNode) and isinstance(edge.dst, nodes.AccessNode)
+    }
+
+
+# Reproducer (never remove): one popped element counted as a full overwrite of A[0:N] (regression after 1.2.1)
+def test_a_stream_popped_into_an_array_keeps_what_the_kernel_wrote():
+    sdfg = dace.SDFG("stream_pop")
+    for name in "AB":
+        sdfg.add_array(name, [256], dace.float64)
+    sdfg.add_stream("S", dace.float64, transient=True, buffer_size=16)
+    kernel = sdfg.add_state(is_start_block=True)
+    kernel.add_mapped_tasklet(
+        "copy", {"i": "0:256"}, {"b": dace.Memlet("B[i]")}, "o = b", {"o": dace.Memlet("A[i]")}, external_edges=True
+    )
+    host = sdfg.add_state_after(kernel)
+    push, stream = host.add_tasklet("push", {}, {"o"}, "o = 5"), host.add_access("S")
+    host.add_edge(push, "o", stream, None, dace.Memlet("S[0]"))
+    host.add_nedge(stream, host.add_write("A"), dace.Memlet("A[0:256]"))
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert ("A_gpu", "A") in copies(sdfg)
+
+
+# Reproducer (never remove): all threads wrote one ``q`` in device memory (in 1.2.1 too)
+def test_a_private_scalar_that_host_code_names_too_stays_private():
+    sdfg = dace.SDFG("private_and_reused")
+    for name in "ABC":
+        sdfg.add_array(name, [256], dace.float64)
+    sdfg.add_scalar("q", dace.float64, transient=True)
+    state = sdfg.add_state(is_start_block=True)
+    entry, exit_node = state.add_map("kernel", {"i": "0:256"})
+    add, double = (
+        state.add_tasklet("add", {"x"}, {"o"}, "o = x + 1"),
+        state.add_tasklet("double", {"x"}, {"o"}, "o = 2 * x"),
+    )
+    private = state.add_access("q")
+    state.add_memlet_path(state.add_read("A"), entry, add, dst_conn="x", memlet=dace.Memlet("A[i]"))
+    state.add_edge(add, "o", private, None, dace.Memlet("q[0]"))
+    state.add_edge(private, None, double, "x", dace.Memlet("q[0]"))
+    state.add_memlet_path(double, exit_node, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
+    loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop)
+    sdfg.add_edge(state, loop, dace.InterstateEdge())
+    host = loop.add_state(is_start_block=True)
+    read, write = host.add_tasklet("read", {"x"}, {"o"}, "o = x"), host.add_tasklet("write", {"x"}, {"o"}, "o = x")
+    shared = host.add_access("q")
+    host.add_edge(host.add_read("C"), None, read, "x", dace.Memlet("C[0]"))
+    host.add_edge(read, "o", shared, None, dace.Memlet("q[0]"))
+    host.add_edge(shared, None, write, "x", dace.Memlet("q[0]"))
+    host.add_edge(write, "o", host.add_write("C"), None, dace.Memlet("C[1]"))
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert sdfg.arrays[private.data].storage != GPU
+
+
+# Reproducer (never remove): the kernel added to a device copy that nothing filled (in 1.2.1 too)
+def test_a_kernel_that_adds_to_a_scalar_argument_starts_from_its_value():
+    sdfg = dace.SDFG("scalar_argument")
+    sdfg.add_symbol("c", dace.int64)
+    for name in "AB":
+        sdfg.add_array(name, [256], dace.float64)
+    sdfg.add_scalar("s", dace.float64)
+    before, branch = sdfg.add_state(is_start_block=True), ConditionalBlock("branch")
+    sdfg.add_node(branch)
+    sdfg.add_edge(before, branch, dace.InterstateEdge())
+    host_arm, kernel_arm = ControlFlowRegion("host_arm", sdfg=sdfg), ControlFlowRegion("kernel_arm", sdfg=sdfg)
+    branch.add_branch(CodeBlock("c > 0"), host_arm)
+    branch.add_branch(None, kernel_arm)
+    host = host_arm.add_state(is_start_block=True)
+    host.add_edge(host.add_tasklet("two", {}, {"o"}, "o = 2"), "o", host.add_write("s"), None, dace.Memlet("s[0]"))
+    kernel_arm.add_state(is_start_block=True).add_mapped_tasklet(
+        "sum",
+        {"i": "0:256"},
+        {"a": dace.Memlet("A[i]")},
+        "o = a",
+        {"o": dace.Memlet("s[0]", wcr="lambda x, y: x + y")},
+        external_edges=True,
+    )
+    after = sdfg.add_state()
+    sdfg.add_edge(branch, after, dace.InterstateEdge())
+    after.add_nedge(after.add_read("s"), after.add_write("B"), dace.Memlet("s[0]"))
+    sdfg.apply_gpu_transformations(simplify=False)
+    made = copies(sdfg)
+    (added_to,) = {
+        node.data
+        for state in kernel_arm.all_control_flow_blocks()
+        if isinstance(state, dace.SDFGState)
+        for node in state.data_nodes()
+        if any(edge.data.wcr is not None for edge in state.in_edges(node))
+    }
+    # Every container on the way from the argument to the sum is filled
+    reached, grown = {"s"}, True
+    while grown:
+        new = {target for source, target in made if source in reached} - reached
+        reached, grown = reached | new, bool(new)
+    assert added_to in reached
+
+
+def external_table(kernel: bool) -> dace.SDFG:
+    sdfg = dace.SDFG(f"external_{int(kernel)}")
+    sdfg.add_array("A", [256], dace.float64)
+    sdfg.add_transient("T", [2], dace.float64, lifetime=AllocationLifetime.External)
+    if kernel:
+        sdfg.add_state(is_start_block=True).add_mapped_tasklet(
+            "fill", {"i": "0:2"}, {"a": dace.Memlet("A[i]")}, "o = a", {"o": dace.Memlet("T[i]")}, external_edges=True
+        )
+    state = sdfg.add_state(is_start_block=not kernel) if not kernel else sdfg.add_state_after(sdfg.start_block)
+    table = state.add_write("T")
+    for index in range(1 if kernel else 2):
+        store = state.add_tasklet(f"store_{index}", {}, {"o"}, f"o = {index}.5")
+        state.add_edge(store, "o", table, None, dace.Memlet(f"T[{index}]"))
+    return sdfg
+
+
+# Reproducer (never remove): the caller's memory was never written (in 1.2.1 too)
+def test_a_table_in_memory_of_the_caller_is_no_constant():
+    assert not literal_fills(external_table(kernel=False))
+
+
+# Reproducer (never remove): the last write of the host stayed in the copy (in 1.2.1 too)
+def test_external_memory_gets_the_last_write_of_the_host():
+    sdfg = external_table(kernel=True)
+    sdfg.apply_gpu_transformations(simplify=False)
+    (last,) = sdfg.sink_nodes()
+    assert "T" in {node.data for node in last.data_nodes() if last.in_degree(node)}
+
+
+if __name__ == "__main__":
+    test_a_stream_popped_into_an_array_keeps_what_the_kernel_wrote()
+    test_a_private_scalar_that_host_code_names_too_stays_private()
+    test_a_kernel_that_adds_to_a_scalar_argument_starts_from_its_value()
+    test_a_table_in_memory_of_the_caller_is_no_constant()
+    test_external_memory_gets_the_last_write_of_the_host()

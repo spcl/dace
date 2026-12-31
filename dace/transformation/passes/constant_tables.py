@@ -357,7 +357,8 @@ def literal_fills(sdfg: SDFG) -> dict[str, Fill]:
     for state in sdfg.states():
         for node in state.data_nodes():
             desc = sdfg.arrays[node.data]
-            if type(desc) is not data.Array or not desc.transient:
+            # The caller owns External memory and may read it
+            if type(desc) is not data.Array or not desc.transient or desc.lifetime.outlives_call:
                 continue
             if any(symbolic.issymbolic(extent) for extent in (*desc.shape, desc.total_size)):
                 continue

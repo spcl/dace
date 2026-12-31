@@ -128,7 +128,7 @@ class Placement:
             desc = sdfg.arrays[name]
             if isinstance(desc, data.View):
                 continue
-            keeps_value = name in sdfg.constants_prop or desc.lifetime is dtypes.AllocationLifetime.Persistent
+            keeps_value = name in sdfg.constants_prop or desc.lifetime.outlives_call
             if desc.transient and keeps_value and name in uses and uses[name].first is not None:
                 self.place(name, uses[name].first)
             if not desc.transient or name in self.placed:
@@ -339,6 +339,14 @@ class Placement:
         for node in accesses:
             if node.data in found and is_written(state, node):
                 where[node.data] = (found[node.data],)
+            elif (
+                node.data not in found
+                and data_in_edges(state, node)
+                and not isinstance(node.desc(self.sdfg), data.View)
+            ):
+                # Filled from a scalar, which is on no side: the value goes where the container is used first
+                self.place(node.data, self.uses(self.sdfg)[node.data].first or Side.HOST)
+                where[node.data] = (self.home(node.data),)
         for name in found:
             self.place(name, found[name])
         rename_in_state(state, self.twins(name for name, side in found.items() if side is not self.home(name)))

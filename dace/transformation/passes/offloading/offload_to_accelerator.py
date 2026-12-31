@@ -59,6 +59,7 @@ from dace.transformation.passes.offloading.prepare_kernels import (
 )
 from dace.transformation.passes.offloading.size1_wrappers import make_size1_map_wrappers
 from dace.transformation.passes.offloading.split_kernels import fission_kernels_over_maps
+from dace.transformation.passes.privatize_transients import privatize_interior_transients
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
 
@@ -123,6 +124,13 @@ class OffloadToAccelerator(ppl.Pass):
         if split_off_host_scalar_tasklets(self._host_code, sdfg):
             self.fuse_adjacent_maps(sdfg)
             self._host_code.cache_scopes(sdfg)
+
+        # A temporary that each iteration fills before it reads it gets a name of its own per kernel: under a shared
+        # name it would be one buffer in device memory, which all threads write.
+        for state, entry in self._host_code.kernel_maps(sdfg):
+            if entry.map.range.num_elements() != 1:
+                privatize_interior_transients(state.sdfg, state, entry)
+        self._host_code.cache_scopes(sdfg)
 
         # Read before copy placement: staging renames the accesses this inspects.
         self._no_copy_in_needed = overwritten_before_any_read(sdfg)
