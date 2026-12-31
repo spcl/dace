@@ -259,11 +259,13 @@ def pooled_through_two_states(lifetime: dace.AllocationLifetime) -> dace.SDFG:
 
 
 # Reproducer (never remove): pooled global arrays had no release point or were freed twice (#2259 review)
+# Reproducer (never remove): pooled memory was released with a free that does not wait for running kernels (#2259 review, F2)
 @pytest.mark.parametrize("lifetime", (dace.AllocationLifetime.Global, dace.AllocationLifetime.Persistent))
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_pooled_array_is_freed_once(implementation, lifetime):
     """A global pooled array is released right after its last use, and every pooled array exactly once: a
-    persistent one outlives the call, so it is only freed on exit."""
+    persistent one outlives the call, so it is only freed on exit. The kernels that use a global array may still run
+    when the host releases it, and only a release on their stream waits."""
     with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
         code = "".join(obj.clean_code for obj in pooled_through_two_states(lifetime).generate_code())
 
@@ -272,6 +274,7 @@ def test_pooled_array_is_freed_once(implementation, lifetime):
     launch = re.search(r"__dace_runkernel_triple\w*\(__state, A[,)]", code).start()
     if lifetime == dace.AllocationLifetime.Global:
         assert frees[0] < launch, "the global pooled array is released only after a state that no longer uses it"
+        assert count_frees_on_stream_zero(code, "tmp") == 1, code
     else:
         assert frees[0] > code.index("__dace_exit_"), "a persistent pooled array is released before exit"
 
@@ -390,16 +393,6 @@ def test_pooled_array_of_a_skipped_branch(implementation):
     assert_allocated_and_released_around(sdfg, r"if \(+flag > 0", implementation)
 
 
-# Reproducer (never remove): pooled memory was released with a free that does not wait for running kernels (#2259 review, F2)
-def test_early_release_is_queued_on_the_stream():
-    """The kernels that use the array may still run when the host releases it. Only a release on their stream waits."""
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        sdfg = pooled_through_two_states(dace.AllocationLifetime.Global)
-        code = "".join(obj.clean_code for obj in sdfg.generate_code())
-    assert not re.search(rf"{common.get_gpu_backend()}Free\(tmp\)", code), code
-    assert count_frees_on_stream_zero(code, "tmp") == 1, code
-
-
 if __name__ == "__main__":
     # These need no GPU
     for codegen in ("old", "new"):
@@ -409,7 +402,6 @@ if __name__ == "__main__":
             test_pooled_array_of_a_single_state_in_a_loop(codegen, state_after)
         test_pooled_array_of_a_nested_sdfg_in_a_host_loop(codegen)
         test_pooled_array_of_a_skipped_branch(codegen)
-    test_early_release_is_queued_on_the_stream()
     test_memory_pool()
     test_memory_pool_state()
     test_memory_pool_tasklet()

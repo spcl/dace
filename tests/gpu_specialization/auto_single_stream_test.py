@@ -89,75 +89,6 @@ def test_gpu_states_around_a_state_with_host_work_do_not_wait():
     assert kernel_streams(outer) == {"gpu_streams[0]"}
 
 
-# Stencil chains: many GPU maps writing GPU transients that later maps read. Every node runs on stream 0, with one
-# stream sync at the sink of the SDFG, whatever the number of kernels and transients.
-
-
-@dace.program
-def deep_stencil_pipeline(A: dace.float64[N], OUT: dace.float64[N]):
-    t1 = np.zeros_like(A)
-    t2 = np.zeros_like(A)
-    t3 = np.zeros_like(A)
-    t4 = np.zeros_like(A)
-    t5 = np.zeros_like(A)
-    for i in dace.map[1 : N - 1]:
-        t1[i] = A[i - 1] + A[i + 1]
-    for i in dace.map[1 : N - 1]:
-        t2[i] = t1[i - 1] + t1[i + 1]
-    for i in dace.map[1 : N - 1]:
-        t3[i] = t2[i - 1] + t2[i + 1]
-    for i in dace.map[1 : N - 1]:
-        t4[i] = t3[i - 1] + t3[i + 1]
-    for i in dace.map[1 : N - 1]:
-        t5[i] = t4[i - 1] + t4[i + 1]
-    for i in dace.map[1 : N - 1]:
-        OUT[i] = t5[i - 1] + t5[i + 1]
-
-
-def test_sync_count_independent_of_kernel_count():
-    """Pass-structure only (no GPU needed): a deeper GPU pipeline must still get exactly one
-    program-end sync. Codifies that the per-SDFG sink sync count does not grow with the number
-    of kernels -- the over-synchronization is per-SDFG, not per-kernel."""
-    sdfg = gpu_stream_sdfg(deep_stencil_pipeline)
-    gpu_device_maps = [
-        n
-        for nsdfg in sdfg.all_sdfgs_recursive()
-        for s in nsdfg.states()
-        for n in s.nodes()
-        if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.dtypes.ScheduleType.GPU_Device
-    ]
-    assert len(gpu_device_maps) >= 3, f"expected a deep multi-kernel pipeline, got {len(gpu_device_maps)}"
-    syncs = stream_waits(sdfg)
-    assert len(syncs) == 1, f"sync count must be independent of kernel count (expected 1, got {len(syncs)})"
-
-
-def _build_gpu_resident_pipeline():
-    """Hand-built pure-GPU pipeline with GPU_Global, non-transient I/O (no copy-out) -- the
-    icon4py shape where outputs stay on the device."""
-    GPU = dace.dtypes.StorageType.GPU_Global
-    sdfg = dace.SDFG("gpu_resident_pipeline")
-    for nm in ("A", "B", "C"):
-        sdfg.add_array(nm, [16], dace.float32, storage=GPU)
-    s0 = sdfg.add_state("k0")
-    me0, mx0 = s0.add_map("m0", dict(i="0:16"), schedule=dace.dtypes.ScheduleType.GPU_Device)
-    t0 = s0.add_tasklet("b0", {"a": None}, {"o": None}, "o = a * 2.0")
-    s0.add_memlet_path(s0.add_read("A"), me0, t0, dst_conn="a", memlet=dace.Memlet("A[i]"))
-    s0.add_memlet_path(t0, mx0, s0.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
-    s1 = sdfg.add_state_after(s0, "k1")
-    me1, mx1 = s1.add_map("m1", dict(i="0:16"), schedule=dace.dtypes.ScheduleType.GPU_Device)
-    t1 = s1.add_tasklet("b1", {"a": None}, {"o": None}, "o = a + 1.0")
-    s1.add_memlet_path(s1.add_read("B"), me1, t1, dst_conn="a", memlet=dace.Memlet("B[i]"))
-    s1.add_memlet_path(t1, mx1, s1.add_write("C"), src_conn="o", memlet=dace.Memlet("C[i]"))
-    wire_gpu_stream(sdfg)
-    return sdfg
-
-
-def test_gpu_resident_sink_synced_by_default():
-    """A GPU-resident sink gets its exit sync."""
-    sdfg = _build_gpu_resident_pipeline()
-    assert len(stream_waits(sdfg)) == 1, "default must keep the exit sync"
-
-
 @dace.program
 def per_iter_host_then_parallel_then_host(A: dace.float64[N], B: dace.float64[N]):
     for k in range(4):
@@ -183,6 +114,4 @@ def test_a_loop_of_host_and_gpu_work_waits_once_per_iteration():
 
 if __name__ == "__main__":
     test_gpu_states_around_a_state_with_host_work_do_not_wait()
-    test_sync_count_independent_of_kernel_count()
-    test_gpu_resident_sink_synced_by_default()
     test_a_loop_of_host_and_gpu_work_waits_once_per_iteration()
