@@ -69,5 +69,10 @@ class BlockShare(TaskletProperty):
 
 
 @dace.library.environment
+class QueueTask(TaskletProperty):
+    """Of a tasklet that counts the open tasks of a queue or ends one, while other threads push and pop."""
+
+
+@dace.library.environment
 class QueueReset(TaskletProperty):
     """Of a tasklet that empties the queue it writes to, which any thread may have pushed to before."""

@@ -12,10 +12,11 @@ from dace.sdfg.state import StateSubgraphView
 from dace.sdfg.utils import concurrent_subgraphs
 from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import declares
+from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import Level, declares
 from dace.transformation.passes.gpu_strided_maps import _wrap_in_map
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols, guard_block
 from dace.transformation.passes.lower_persistent_gpu_maps import is_shared_out, is_spread_over_threads
+from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel, fits_registers
 
 #: The symbol that holds the block of the grid, in the body of a persistent kernel and below
 BLOCK = "__dace_blk"
@@ -44,27 +45,101 @@ def written_containers(state: SDFGState, node: nodes.CodeNode) -> set[str]:
     return {edge.data.data for edge in state.out_edges(node) if not edge.data.is_empty()}
 
 
+def is_used_outside(state: SDFGState, component: OrderedSet, name: str) -> bool:
+    """Whether anything but ``component`` uses the memory ``name``."""
+    return (
+        not state.sdfg.arrays[name].transient
+        or name in state.sdfg.shared_transients()
+        or any(node.data == name and node not in component for node in state.data_nodes())
+    )
+
+
+def who_needs(state: SDFGState, name: str) -> Level | None:
+    """Which threads need a write to ``name``: each one, one of each block, or one of the grid."""
+    desc = state.sdfg.arrays[name]
+    if desc.storage == dtypes.StorageType.Register:
+        return Level.THREAD
+    if desc.storage == dtypes.StorageType.GPU_Shared:
+        return Level.BLOCK
+    if desc.storage not in (dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned):
+        return None
+    if not desc.transient or isinstance(desc, (data.View, data.Reference, data.Stream)):
+        return Level.GRID
+    # MoveArrayOutOfKernel gives each thread a small array of the kernel, and each block a part of a large one
+    is_updated = any(
+        edge.data.wcr is not None and edge.data.data == name for s in state.sdfg.states() for edge in s.edges()
+    )
+    is_small = not is_updated and fits_registers(desc, MoveArrayOutOfKernel().register_limit)
+    return Level.THREAD if is_small else Level.BLOCK
+
+
+def updates_global_memory(part: StateSubgraphView, state: SDFGState) -> bool:
+    """Whether ``part`` adds to global memory, or changes what it reads there: it may then not run twice."""
+    for edge, parent in part.all_edges_recursive():
+        if isinstance(edge.data, Memlet) and edge.data.wcr is not None:
+            desc = (state if parent is part else parent).sdfg.arrays[edge.data.data]
+            if desc.storage == dtypes.StorageType.GPU_Global and not desc.transient:
+                return True
+    if any(isinstance(node, nodes.NestedSDFG) for node in part.nodes()):
+        return False  # The connectors of one name do not tell whether it changes an element
+    read, written = part.read_and_write_sets()
+    return any(
+        state.sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global and not state.sdfg.arrays[name].transient
+        for name in read & written
+    )
+
+
 def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bool:
     """Runs ``component`` in one thread, or in the threads of one block if each does a part, if what it writes needs
-    that; returns whether it does."""
-    storages = {state.sdfg.arrays[name].storage for name in written}
-    if dtypes.StorageType.Register in storages:
-        return False  # Every thread needs the value
-    inside = [
-        n for n, _ in StateSubgraphView(state, list(component)).all_nodes_recursive() if isinstance(n, nodes.Tasklet)
-    ]
+    that; returns whether it does.
+
+    :raises NotImplementedError: Several threads need a value of ``component``, which updates global memory.
+    """
+    part = StateSubgraphView(state, list(component))
+    inside = [node for node, _ in part.all_nodes_recursive() if isinstance(node, nodes.Tasklet)]
     if any(declares(tasklet, BlockBarrier, BlockCollective, QueueReset) for tasklet in inside):
         return False  # The threads of a block run it together
-    one_thread = not any(declares(tasklet, BlockShare) for tasklet in inside)
-    if dtypes.StorageType.GPU_Shared in storages:
-        if not one_thread:
-            return False
-        restrict_threads(state, component, one_thread, one_block=False)
-    elif storages & {dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned}:
-        restrict_threads(state, component, one_thread, one_block=True)
-    else:
+    results = [name for name in written if is_used_outside(state, component, name)]
+    needed = OrderedSet(who_needs(state, name) for name in results or written) - {None}
+    if not needed:
         return False
+    if len(needed) > 1 and Level.GRID in needed and updates_global_memory(part, state):
+        raise NotImplementedError(
+            f"State {state.label} of a persistent kernel updates global memory once and computes a value that several "
+            f"threads need, both in the part that writes {sorted(written)}. Put the two into states of their own"
+        )
+    level = min(needed)
+    one_thread = not any(declares(tasklet, BlockShare) for tasklet in inside)
+    if level == Level.THREAD or (level == Level.BLOCK and not one_thread):
+        return False
+    restrict_threads(state, component, one_thread, one_block=level == Level.GRID)
     return True
+
+
+def give_updates_a_tasklet(state: SDFGState, component: OrderedSet) -> list[nodes.Tasklet]:
+    """Puts a tasklet on each edge outside of maps that updates one element from another, so that it can be guarded.
+
+    :raises NotImplementedError: Such an edge updates several elements.
+    """
+    tasklets = []
+    for source in [n for n in component if isinstance(n, nodes.AccessNode) and state.entry_node(n) is None]:
+        for edge in state.out_edges(source):
+            if not isinstance(edge.dst, nodes.AccessNode) or edge.data.wcr is None:
+                continue
+            taken, given = edge.data.get_src_subset(edge, state), edge.data.get_dst_subset(edge, state)
+            if given.num_elements() != 1:
+                raise NotImplementedError(
+                    f"State {state.label} of a persistent kernel updates {edge.dst.data} from {source.data} beside a map. "
+                    "Put the update into a state of its own"
+                )
+            tasklet = state.add_tasklet(f"update_{edge.dst.data}", {"i"}, {"o"}, "o = i")
+            state.add_edge(source, edge.src_conn, tasklet, "i", Memlet(data=source.data, subset=taken))
+            state.add_edge(
+                tasklet, "o", edge.dst, edge.dst_conn, Memlet(data=edge.dst.data, subset=given, wcr=edge.data.wcr)
+            )
+            state.remove_edge(edge)
+            tasklets.append(tasklet)
+    return tasklets
 
 
 def reset_streams(state: SDFGState) -> int:
@@ -140,7 +215,8 @@ class RunSerialWorkOnce(ppl.Pass):
                             changed += self.run_once(call.sdfg)
                         elif state.entry_node(call) is None:
                             changed += guard_part(state, OrderedSet([call]), written_containers(state, call))
-                    for tasklet in [node for node in component if isinstance(node, nodes.Tasklet)]:
+                    updates = give_updates_a_tasklet(state, component)
+                    for tasklet in [*(node for node in component if isinstance(node, nodes.Tasklet)), *updates]:
                         if state.entry_node(tasklet) is None:
                             changed += guard_part(state, OrderedSet([tasklet]), written_containers(state, tasklet))
                     continue

@@ -10,7 +10,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import SDFG, SDFGState, data, dtypes, subsets, symbolic
-from dace.libraries.standard.environments.cuda import BlockBarrier, BlockCollective, QueueReset
+from dace.libraries.standard.environments.cuda import BlockBarrier, BlockCollective, QueueReset, QueueTask
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.scope import scope_contains_scope
@@ -32,6 +32,9 @@ from dace.transformation.passes.gpu_specialization.helpers.program_walk import (
 )
 
 READ, WRITE = "read", "write"
+#: What threads do to a queue. A pop may find it empty while others still push. Who counts what it pops or tends the
+#: tasks of the queue comes back until it is empty.
+PUSH, POP, TEND = "push to a queue", "pop from a queue", "tend a queue"
 
 
 class Level(IntEnum):
@@ -89,7 +92,9 @@ def barrier_between(first: Access, second: Access) -> Level:
     """The barrier ``second`` needs after ``first``; ``THREAD`` if none."""
     if first.container != second.container and UNKNOWN not in (first.container, second.container):
         return Level.THREAD
-    if first.kind == second.kind != WRITE:
+    if first.kind == second.kind != WRITE or (
+        WRITE not in (first.kind, second.kind) and TEND in (first.kind, second.kind)
+    ):
         return Level.THREAD
     needed = max(first.reach, second.reach)
     if needed == Level.BLOCK:
@@ -437,7 +442,9 @@ class KernelAccesses:
         ):
             return OrderedSet()
         if isinstance(desc, data.Stream):
-            kind = "queue operation"  # Atomic: a queue orders its elements itself
+            counts = isinstance(node, nodes.AccessNode) and data.Stream.NUM_POPPED_CONNECTOR in node.out_connectors
+            tends = counts or (isinstance(node, nodes.Tasklet) and declares(node, QueueTask))
+            kind = TEND if tends else POP if kind == READ else PUSH
         around = self.maps[(state, state.entry_node(node))]
         block, warp = (around.get(s) for s in (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_Warp))
         apart = frozenset()

@@ -139,6 +139,27 @@ def test_a_map_waits_before_it_overwrites_what_every_thread_loads():
     assert synchronize(kernel("load_then_overwrite", build)) == [SyncScope.BLOCK]
 
 
+# Reproducer (never remove): threads popped from a queue before others had pushed (#2259 review 7)
+@pytest.mark.parametrize("schedule, scope", ((Schedule.GPU_Device, "BLOCK"), (Schedule.GPU_Persistent, "GRID")))
+@pytest.mark.parametrize("pops_in_a_map", (False, True))
+def test_a_pop_waits_for_the_pushes_before_it(pops_in_a_map, schedule, scope):
+    def build(inner):
+        inner.add_stream("Q", dace.int32, buffer_size=64, storage=GLOBAL, transient=True)
+        push = inner.add_state("push", is_start_block=True)
+        block_map(push, "A[t]", "Q[0]")
+        pop = inner.add_state_after(push, "pop")
+        if pops_in_a_map:
+            block_map(pop, "Q[0]", "C[t]")
+        else:
+            drained = dace.Memlet("Q[0]", other_subset=f"0:{THREADS}", dynamic=True)
+            pop.add_nedge(pop.add_read("Q"), pop.add_write("C"), drained)
+
+    sdfg = kernel(f"queue_{pops_in_a_map}_{scope}", build, schedule=schedule)
+    assert InsertKernelBarriers().apply_pass(sdfg, {}) == 1
+    (barrier,) = (node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Sync))
+    assert barrier.scope.name == scope
+
+
 def test_copies_without_a_use_need_no_barrier():
     def build(inner):
         state = inner.add_state()
@@ -566,6 +587,9 @@ def test_blocks_do_not_agree_on_their_shared_memory():
 
 
 if __name__ == "__main__":
+    for in_a_map in (False, True):
+        test_a_pop_waits_for_the_pushes_before_it(in_a_map, Schedule.GPU_Device, "BLOCK")
+        test_a_pop_waits_for_the_pushes_before_it(in_a_map, Schedule.GPU_Persistent, "GRID")
     test_blocks_do_not_agree_on_their_shared_memory()
     test_one_barrier_after_several_copies_to_shared_memory()
     test_a_map_waits_for_the_global_memory_the_map_before_it_writes()
