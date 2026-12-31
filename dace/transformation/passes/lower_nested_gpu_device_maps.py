@@ -326,11 +326,20 @@ def is_private(container: tuple[SDFG, str], outer: SDFG) -> bool:
     return sdfg is not outer and sdfg.arrays[name].storage == dtypes.StorageType.Register
 
 
+def range_outside(map_state: SDFGState, entry: nodes.MapEntry, outer: SDFG) -> subsets.Range:
+    """The range of ``entry`` in the symbols of ``outer``."""
+    rng = copy.deepcopy(entry.map.range)
+    for sdfg in nested_sdfg_chain(map_state.sdfg, outer):
+        symbolic.safe_replace(sdfg.parent_nsdfg_node.symbol_mapping, rng.replace)
+    return rng
+
+
 def can_repeat_the_rest(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> bool:
     """Whether each iteration of the merged kernel, which runs one iteration of ``inner_maps``, may also run the code
     beside them. That code may not access what the maps write, of which each iteration has a part. What it writes in
-    memory that threads share must be plain stores that nothing else in the kernel accesses. What a View or Reference
-    accesses is unknown. A parameter that only some of the maps have would repeat the others."""
+    memory that threads share must be plain stores that nothing else in the kernel accesses, and the maps must provably
+    run, or the stores are lost. What a View or Reference accesses is unknown. A parameter that only some of the maps
+    have would repeat the others."""
     if len({frozenset(entry.map.params) for _, entry in inner_maps}) > 1:
         return False
     outer = state.sdfg
@@ -350,10 +359,17 @@ def can_repeat_the_rest(state: SDFGState, kernel: nodes.MapEntry, inner_maps: li
         isinstance(sdfg.arrays[name], data.View | data.Reference) for sdfg, name in [*beside, *read, *written]
     ):
         return False
-    return not any(
-        container in written
-        or (not is_private(container, outer) and kinds != {READ} and (kinds != {STORE} or container in read))
-        for container, kinds in beside.items()
+    shared = {c: kinds for c, kinds in beside.items() if not is_private(c, outer)}
+    if any(c in written for c in beside) or any(
+        kinds != {READ} and (kinds != {STORE} or c in read) for c, kinds in shared.items()
+    ):
+        return False
+    if not any(STORE in kinds for kinds in shared.values()):
+        return True
+    facts = outer.facts()
+    return any(
+        all(symbolic.provably_le(begin, end, facts) for begin, end, _ in range_outside(map_state, entry, outer))
+        for map_state, entry in inner_maps
     )
 
 
@@ -516,9 +532,7 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         host_symbols = OrderedSet(state.symbols_defined_at_state()).union(state.sdfg.constants)
         hoisted = []
         for map_state, inner_map in inner_maps:
-            rng = copy.deepcopy(inner_map.map.range)
-            for sdfg in nested_sdfg_chain(map_state.sdfg, state.sdfg):
-                symbolic.safe_replace(sdfg.parent_nsdfg_node.symbol_mapping, rng.replace)
+            rng = range_outside(map_state, inner_map, state.sdfg)
             unavailable = sorted(str(s) for s in rng.free_symbols if str(s) not in host_symbols)
             if unavailable:
                 raise NotImplementedError(

@@ -370,6 +370,38 @@ def test_a_read_through_a_view_beside_a_map_computes() -> None:
     np.testing.assert_array_equal(B.get(), 1)
 
 
+def store_beside_a_map_that_may_be_empty() -> dace.SDFG:
+    """Sets ``S[i] = 7`` whatever the size ``M`` of the map is."""
+
+    def build(body: dace.SDFG) -> None:
+        body.add_symbol("M", dace.int32)
+        copy = body.add_state("copy", is_start_block=True)
+        add_map(copy, Schedule.GPU_Device, "M", "o = 1", {}, "B[i, j]")
+        add_store(body.add_state_after(copy), "o = 7", None, "S[i]")
+
+    sdfg = device_kernel(build)
+    sdfg.add_symbol("M", dace.int32)
+    next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG)).symbol_mapping["M"] = "M"
+    return sdfg
+
+
+# Reproducer (never remove): with M = 0 the merged kernel launched nothing and the store was lost
+def test_a_store_beside_a_map_that_may_be_empty_gets_its_own_kernel() -> None:
+    sdfg = store_beside_a_map_that_may_be_empty()
+    NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
+    assert number_of_kernels(sdfg) == 2
+
+
+@pytest.mark.gpu
+def test_a_store_beside_an_empty_map_is_written() -> None:
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A, B, S = cp.zeros((ROWS, SIZE), cp.int32), cp.zeros((ROWS, SIZE), cp.int32), cp.zeros(ROWS, cp.int32)
+    store_beside_a_map_that_may_be_empty()(A=A, B=B, S=S, M=0)
+    np.testing.assert_array_equal(S.get(), np.full(ROWS, 7))
+    np.testing.assert_array_equal(B.get(), 0)
+
+
 if __name__ == "__main__":
     for build in (store_the_sum, branch_on_the_sum, update_beside_a_map, store_beside_a_map):
         test_code_beside_nested_device_maps_computes(build)
@@ -390,3 +422,5 @@ if __name__ == "__main__":
         test_a_kernel_is_split_at_a_pop_or_a_view_beside_its_map(build)
     test_a_copy_of_a_sum_out_of_a_kernel_is_not_merged()
     test_a_read_through_a_view_beside_a_map_computes()
+    test_a_store_beside_a_map_that_may_be_empty_gets_its_own_kernel()
+    test_a_store_beside_an_empty_map_is_written()
