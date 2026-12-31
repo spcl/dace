@@ -152,7 +152,16 @@ def test_a_strided_map_ends_at_its_last_iteration(map_range, expected):
     assert out.subset == subsets.Range.from_string(expected)
 
 
+# Reproducer (never remove): the partial last tile of 0:156:32 reached 160, and validation refused the memory engine copy
+def test_a_partial_last_tile_ends_at_the_bound():
+    memlet = dace.Memlet(data="A", subset="i:i+32")
+    array = dace.data.Array(dace.float64, [156])
+    out = propagate_subset([memlet], array, ["i"], subsets.Range.from_string("0:156:32"), symbolic.Facts.none())
+    assert out.subset == subsets.Range.from_string("0:156")
+
+
 if __name__ == "__main__":
+    test_a_partial_last_tile_ends_at_the_bound()
     test_a_strided_map_ends_at_its_last_iteration("0:4*N:4", "0:4*N")
     test_a_strided_map_ends_at_its_last_iteration("2:4*N + 2:4", "2:4*N + 2")
     test_a_strided_map_ends_at_its_last_iteration("0:4*N + 1:4", "0:4*N + 4")

@@ -987,13 +987,17 @@ def ascending_range(start, stop, step):
     return stop + (0 if step == -1 else (start - stop) % -step), start, -step
 
 
-def at_last_iteration(rng: subsets.Subset) -> subsets.Subset:
+def at_last_iteration(rng: subsets.Subset, params: list[str], subset: subsets.Subset) -> subsets.Subset:
     """``rng`` with each dimension ended at the last index it reaches, where the bound tells it: 0:4*N:4 ends at 4*N - 4.
-    The image of an index with an offset would otherwise reach past the last iteration."""
+    The image of an index with an offset would otherwise reach past the last iteration. A param that moves a window in
+    ``subset`` keeps its bound: the last of the tiles i:i+32 over 0:156:32 is a partial one, which ends at 156."""
     if not isinstance(rng, subsets.Range) or all(step == 1 for _, _, step in rng):
         return rng
+    windows = [str(symbol) for dim in subset.ndrange() if dim[0] != dim[1] for symbol in symbolic.symbols_in(dim)]
     result = copy.deepcopy(rng)
     for dim, (start, stop, step) in enumerate(rng):
+        if params[dim] in windows:
+            continue
         if isinstance(start, symbolic.SymExpr) or isinstance(stop, symbolic.SymExpr) or not step.is_Integer or step < 2:
             continue
         # The symbols of a range are integers, so a multiple of the step stays one for all their values
@@ -1723,8 +1727,6 @@ def propagate_subset(
                     src instead, depending on propagation direction.
     :return: Memlet with propagated subset and volume.
     """
-    rng = at_last_iteration(rng)
-
     # Argument handling. Defined variables are only ever membership-tested, so keep them as bare names:
     # symbol identity includes the dtype, which a name reparsed out of its scope cannot know.
     if defined_variables is None:
@@ -1769,10 +1771,11 @@ def propagate_subset(
         # A symbol undefined outside the scope is opaque there: no pattern may express the image in it, so such a
         # subset takes the conservative fallback below (#2293).
         opaque = bool(undefined_names) and not undefined_names.isdisjoint(map(str, subset.free_symbols))
+        reached = at_last_iteration(rng, params, subset)
         for pclass in () if opaque else MemletPattern.extensions():
             pattern = pclass()
-            if pattern.can_be_applied([subset], variable_context, rng, [md], facts):
-                tmp_subset = pattern.propagate(arr, [subset], rng, facts)
+            if pattern.can_be_applied([subset], variable_context, reached, [md], facts):
+                tmp_subset = pattern.propagate(arr, [subset], reached, facts)
                 break
         else:
             # No patterns found. Propagate the entire array whenever symbols are used.
