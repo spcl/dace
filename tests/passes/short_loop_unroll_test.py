@@ -216,7 +216,7 @@ def test_unrolled_copies_own_their_map_private_transients() -> None:
     for name, desc in sdfg.arrays.items():
         if "_wcr_priv" not in name:
             continue
-        assert desc.storage is not dace.StorageType.GPU_Global, f"{name} is thread-private yet in global memory"
+        assert desc.storage != dace.StorageType.GPU_Global, f"{name} is thread-private yet in global memory"
 
 
 def loop_carried_sdfg() -> dace.SDFG:

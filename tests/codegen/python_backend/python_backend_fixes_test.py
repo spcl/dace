@@ -112,8 +112,8 @@ def test_a_global_scalar_only_kernels_access_becomes_a_register_unless_it_accumu
 
     demote_kernel_scalars(sdfg)
 
-    assert sdfg.arrays["shared"].storage is dace.StorageType.Register
-    assert sdfg.arrays["total"].storage is dace.StorageType.GPU_Global
+    assert sdfg.arrays["shared"].storage == dace.StorageType.Register
+    assert sdfg.arrays["total"].storage == dace.StorageType.GPU_Global
 
 
 def test_a_select_over_a_tile_condition_widens_its_scalar_result():

@@ -226,7 +226,7 @@ def test_a_thread_only_gpu_map_is_not_selected_as_a_cuda_tile_kernel():
     entries = [
         (node, state)
         for node, state in sdfg.all_nodes_recursive()
-        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule is dace.ScheduleType.GPU_Device
+        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
     ]
 
     assert entries

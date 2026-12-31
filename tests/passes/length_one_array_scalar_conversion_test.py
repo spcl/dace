@@ -717,8 +717,8 @@ def test_staged_scalar_of_a_host_written_device_array_stays_on_the_host():
     ConvertLengthOneArraysToScalars(preserve_abi=True).apply_pass(sdfg, {})
 
     assert isinstance(sdfg.arrays["scal_crc"], dd.Scalar)
-    assert sdfg.arrays["scal_crc"].storage is not dace.StorageType.GPU_Global
-    assert sdfg.arrays["crc"].storage is dace.StorageType.GPU_Global
+    assert sdfg.arrays["scal_crc"].storage != dace.StorageType.GPU_Global
+    assert sdfg.arrays["crc"].storage == dace.StorageType.GPU_Global
     sdfg.validate()
 
 
@@ -734,7 +734,7 @@ def test_staged_scalar_of_a_kernel_written_array_keeps_device_storage():
 
     ConvertLengthOneArraysToScalars(preserve_abi=True).apply_pass(sdfg, {})
 
-    assert sdfg.arrays["scal_res"].storage is dace.StorageType.GPU_Global
+    assert sdfg.arrays["scal_res"].storage == dace.StorageType.GPU_Global
 
 
 def test_a_rewritten_symbol_mapping_stays_symbolic():

@@ -157,7 +157,7 @@ def test_gpu_slot_wcr_gets_a_device_scalar():
     sdfg.validate()
     priv = [v for k, v in sdfg.arrays.items() if k.startswith("_priv_")]
     assert [type(v) for v in priv] == [data.Scalar]
-    assert priv[0].storage is dace.StorageType.GPU_Global
+    assert priv[0].storage == dace.StorageType.GPU_Global
 
 
 @pytest.mark.parametrize("prog", [min_rmw_slot, sum_into_slot, dot_into_slot, prod_into_slot])

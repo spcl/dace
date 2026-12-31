@@ -234,7 +234,8 @@ def test_pointer_argument_keeps_a_decimal_literal():
     # argument carry the index. experimental_readable inlines it and indexes through A_idx.
     with config.set_temporary("compiler", "cpu", "implementation", value="legacy"):
         code = codegen.generate_code(sdfg)[0].clean_code
-    assert "&A[(0.5 * j)]" in code
+    # An index with a floating number is cast: a C++ subscript is an integer
+    assert "&A[(int64_t)((0.5 * j))]" in code
     assert "0->5" not in code
 
     # The rewrite must leave the literal alone on the default path too, wherever it lands.

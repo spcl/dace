@@ -384,7 +384,7 @@ def is_host_value(desc: data.Data) -> bool:
 
 def is_register(desc: data.Data) -> bool:
     # A non-transient register is the connector of a nested SDFG that a kernel register binds (``nested``)
-    return desc.storage in KERNEL_STORAGES and (desc.transient or desc.storage is dtypes.StorageType.Register)
+    return desc.storage in KERNEL_STORAGES and (desc.transient or desc.storage == dtypes.StorageType.Register)
 
 
 def element_subsets(subset: subsets.Range) -> Iterator[subsets.Range]:

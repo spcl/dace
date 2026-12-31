@@ -19,7 +19,7 @@ def reversed_rows_sdfg(name: str, storage: dace.StorageType = dace.StorageType.D
     sdfg = dace.SDFG(name)
     sdfg.add_array("x", [N, M], dace.float64, storage=storage)
     sdfg.add_array("y", [N, M], dace.float64, storage=storage)
-    schedule = dace.ScheduleType.GPU_Device if storage is dace.StorageType.GPU_Global else dace.ScheduleType.Default
+    schedule = dace.ScheduleType.GPU_Device if storage == dace.StorageType.GPU_Global else dace.ScheduleType.Default
     sdfg.add_state().add_mapped_tasklet(
         "flip",
         {"i": "0:N", "j": "0:M"},

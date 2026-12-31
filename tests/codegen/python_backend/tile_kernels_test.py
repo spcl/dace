@@ -786,7 +786,7 @@ def global_output_binop(sdfg: dace.SDFG) -> TileBinop:
         node
         for node, state in sdfg.all_nodes_recursive()
         if isinstance(node, TileBinop)
-        and any(state.sdfg.arrays[e.data.data].storage is dace.StorageType.GPU_Global for e in state.out_edges(node))
+        and any(state.sdfg.arrays[e.data.data].storage == dace.StorageType.GPU_Global for e in state.out_edges(node))
     ]
     assert len(found) == 1
     return found[0]

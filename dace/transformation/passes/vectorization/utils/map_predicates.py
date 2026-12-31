@@ -533,7 +533,7 @@ def map_body_copies_a_slice(state: SDFGState, map_entry: dace.nodes.MapEntry) ->
             if not all(isinstance(end, dace.nodes.AccessNode) for end in ends):
                 continue
             # A register tile's load or store is the tile passes' own staging, not the program's copy
-            if any(end.desc(graph.sdfg).storage is dace.dtypes.StorageType.Register for end in ends):
+            if any(end.desc(graph.sdfg).storage == dace.dtypes.StorageType.Register for end in ends):
                 continue
             # A widened copy moves a lane-driven window on one side (``A[i:i+8] -> stage[0:8]``); a program's slice
             # copy has no lane-driven side

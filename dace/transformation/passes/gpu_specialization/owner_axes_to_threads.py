@@ -269,7 +269,7 @@ def reduce_across_block(state: SDFGState, kernel: nodes.MapEntry) -> bool:
         acc = edge.src
         if not (
             isinstance(acc, nodes.AccessNode)
-            and sdfg.arrays[acc.data].storage is dtypes.StorageType.Register
+            and sdfg.arrays[acc.data].storage == dtypes.StorageType.Register
             and any(e.src is inner_exit for e in state.in_edges(acc))
         ):
             return False

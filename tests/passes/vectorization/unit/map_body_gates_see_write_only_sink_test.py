@@ -126,7 +126,7 @@ def test_scratch_scalar_fixture_has_the_write_only_shape_the_gates_tripped_on() 
     assert (len(state.in_edges(sink)), len(state.out_edges(sink))) == (1, 0)
     assert tuple(str(s) for s in desc.shape) == ("1",)
     assert desc.transient is True
-    assert desc.storage is dace.dtypes.StorageType.Register
+    assert desc.storage == dace.dtypes.StorageType.Register
     assert desc.lifetime.is_automatic
     assert sink in map_body_nodes(state, map_entry)
 

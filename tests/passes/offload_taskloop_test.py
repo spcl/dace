@@ -1064,7 +1064,7 @@ def test_a_row_body_summing_a_span_it_reads_from_data_is_the_kernel():
     """The sum over one row's span is a thread's work, so the row map launches no calls: it is the kernel."""
     sdfg = rows_over_a_libnode_body("0:k")[0]
     offloaded(sdfg)
-    assert map_schedule(sdfg, "rows") is dtypes.ScheduleType.GPU_Device
+    assert map_schedule(sdfg, "rows") == dtypes.ScheduleType.GPU_Device
     sdfg.validate()
 
 

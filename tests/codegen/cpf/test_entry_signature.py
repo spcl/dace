@@ -162,7 +162,7 @@ def test_the_device_entry_takes_the_order_and_a_device_workspace():
     signature = with_workspace("dst", "N", "factor", "src")
     result = render_gpu(cpf_sig_scale, "cpf_sig_hip", signature=signature)
     assert entry_names(result.code, "cpf_sig_hip") == tuple(signature.order)
-    assert result.sdfg.arrays["workspace"].storage is dace.StorageType.GPU_Global
+    assert result.sdfg.arrays["workspace"].storage == dace.StorageType.GPU_Global
     assert "uint8_t * __restrict__ workspace" in entry_parameters(result.code, "cpf_sig_hip")
 
 

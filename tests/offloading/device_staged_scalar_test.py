@@ -54,7 +54,7 @@ def offloaded() -> dace.SDFG:
 # Reproducer: ICON VT copied p_diag_max_vcfl_dyn to a host scalar asynchronously, then launched with it by value
 def test_a_device_staged_scalar_is_not_copied_back_to_the_host():
     sdfg = offloaded()
-    assert sdfg.arrays["old"].storage is dtypes.StorageType.GPU_Global
+    assert sdfg.arrays["old"].storage == dtypes.StorageType.GPU_Global
     code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
     assert not re.findall(r"cudaMemcpy\w*\([^;]*DeviceToHost", code)
 
@@ -161,7 +161,7 @@ def test_an_element_that_only_a_size1_kernel_reads_stays_on_the_device():
         state.add_edge(readers[k], "w", state.add_write("a"), None, dace.Memlet(f"a[{k}]"))
     OffloadToAccelerator().apply_pass(sdfg, {})
     sdfg.validate()
-    assert sdfg.arrays["x"].storage is dtypes.StorageType.GPU_Global
+    assert sdfg.arrays["x"].storage == dtypes.StorageType.GPU_Global
 
 
 @dace.program
@@ -203,7 +203,7 @@ def test_a_result_that_a_device_call_leaves_on_the_host_stays_there():
         if isinstance(edge.src, nodes.AccessNode)
         and isinstance(edge.dst, nodes.AccessNode)
         and not edge.data.is_empty()
-        and len({level.arrays[end.data].storage is dtypes.StorageType.GPU_Global for end in (edge.src, edge.dst)}) == 2
+        and len({level.arrays[end.data].storage == dtypes.StorageType.GPU_Global for end in (edge.src, edge.dst)}) == 2
     ]
     assert not copies
 

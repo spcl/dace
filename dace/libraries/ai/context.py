@@ -450,7 +450,7 @@ def collect_capabilities(
 
     # A GPU stream is in scope for host code that operates on memory the device can reach
     touches_gpu_memory = any(
-        storage is not dtypes.StorageType.Register and dtypes.can_access(dtypes.ScheduleType.GPU_Device, storage)
+        storage != dtypes.StorageType.Register and dtypes.can_access(dtypes.ScheduleType.GPU_Device, storage)
         for storage in storages.values()
     )
 

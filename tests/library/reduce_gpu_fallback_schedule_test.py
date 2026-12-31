@@ -200,8 +200,8 @@ def test_few_outputs_split_the_reduced_axis_over_blocks(axis: int):
     maps = map_labels(sdfg)
     assert "reduce_output" not in maps, "a known size that splits keeps no one-thread-per-output path"
     grid, lanes = maps["reduce_split_grid"], maps["reduce_lanes"]
-    assert grid.schedule is dtypes.ScheduleType.GPU_Device
-    assert lanes.schedule is dtypes.ScheduleType.GPU_ThreadBlock
+    assert grid.schedule == dtypes.ScheduleType.GPU_Device
+    assert lanes.schedule == dtypes.ScheduleType.GPU_ThreadBlock
     assert lanes.range.num_elements() == BLOCK_COLLECTIVE_THREADS
     assert grid.range.num_elements() >= 8192, "every output needs at least one block"
     sdfg.validate()

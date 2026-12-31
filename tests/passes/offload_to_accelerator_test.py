@@ -1446,9 +1446,9 @@ def test_apply_gpu_storage_leaves_every_scalar_on_the_host():
 
     auto_optimize.apply_gpu_storage(sdfg)
 
-    assert sdfg.arrays["written"].storage is not dace.StorageType.GPU_Global
-    assert sdfg.arrays["read_only"].storage is not dace.StorageType.GPU_Global
-    assert sdfg.arrays["A"].storage is dace.StorageType.GPU_Global
+    assert sdfg.arrays["written"].storage != dace.StorageType.GPU_Global
+    assert sdfg.arrays["read_only"].storage != dace.StorageType.GPU_Global
+    assert sdfg.arrays["A"].storage == dace.StorageType.GPU_Global
 
 
 def copy_blocks_for(sdfg: dace.SDFG, name: str):
@@ -1604,8 +1604,8 @@ def test_apply_gpu_storage_moves_an_array_an_interstate_edge_reads_and_the_offlo
 
     auto_optimize.apply_gpu_storage(sdfg)
 
-    assert sdfg.arrays["bounds"].storage is dace.StorageType.GPU_Global
-    assert sdfg.arrays["data"].storage is dace.StorageType.GPU_Global
+    assert sdfg.arrays["bounds"].storage == dace.StorageType.GPU_Global
+    assert sdfg.arrays["data"].storage == dace.StorageType.GPU_Global
 
     sdfg.apply_gpu_transformations()
 
@@ -1620,7 +1620,7 @@ def test_apply_gpu_storage_moves_an_array_an_interstate_edge_reads_and_the_offlo
     staged = sorted(name for name in read if name.startswith("bounds"))
     assert staged, f"the condition reads nothing that came from bounds: {sorted(read)}"
     for name in staged:
-        assert sdfg.arrays[name].storage is not dace.StorageType.GPU_Global
+        assert sdfg.arrays[name].storage != dace.StorageType.GPU_Global
     sdfg.validate()
 
 

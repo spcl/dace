@@ -47,9 +47,10 @@ from dace.libraries.standard.block_reduce import (
     add_block_lane_map,
 )
 from dace.libraries.standard.environments.cuda import CUDA
-from dace.libraries.standard.helper import free_parameters
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES, free_parameters
 from dace.libraries.standard.nodes.sync import Sync
 from dace.libraries.standard.pure_components import counted_loop
+from dace.sdfg import infer_types
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 from dace.sdfg.symbol_scopes import declare_parent_symbols
 from dace.symbolic import equal, equal_valued, pystr_to_symbolic, symstr
@@ -367,11 +368,17 @@ class ExpandGemmPure(ExpandTransformation):
         rows, cols, inner = iterators(["__i0", "__i1", "__i2"], [dims_m, dims_n, dims_k])
         init_rows, init_cols = iterators(["_o0", "_o1"], [dims_m, dims_n])
 
+        # The rows are shared out whole: one dimension of them alone may be short. Only a schedule can say so, and the
+        # maps get one after the expansion: outside every map and with host operands it is the parallel loop
+        host = all(
+            array.storage not in GPU_RESIDENT_STORAGES for array in (outer_array_a, outer_array_b, outer_array_c)
+        )
+        schedule = dtypes.ScheduleType.Default
+        if len(rows) > 1 and host and infer_types.enclosing_schedules(parent_state, node) == [None]:
+            schedule = dtypes.ScheduleType.CPU_Multicore(collapse=len(rows))
+
         def add_map(where: dace.SDFGState, *args, **kwargs) -> dace.sdfg.nodes.MapEntry:
-            _, entry, _ = where.add_mapped_tasklet(*args, external_edges=True, **kwargs)
-            # The rows are shared out whole: one dimension of them alone may be short
-            if entry.map.schedule == dtypes.ScheduleType.CPU_Multicore:
-                entry.map.schedule = entry.map.schedule.replace(collapse=len(rows))
+            _, entry, _ = where.add_mapped_tasklet(*args, external_edges=True, schedule=schedule, **kwargs)
             return entry
 
         mul_out = "_c"
