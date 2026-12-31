@@ -1315,9 +1315,11 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 }
             )
             # If the resolved and unresolved names do not have the same length.
-            #  Then different views point to the same location, which we forbid
+            #  Then different views point to the same location, which we forbid:
+            #  the checks below compare names, and would not see that the two are
+            #  the same data.
             if len(unresolved_set) != len(resolved_sets[-1]):
-                return False
+                return True
         real_read_map_1, real_write_map_1, real_read_map_2, real_write_map_2 = resolved_sets
 
         # We do not allow that the first and second Map each write to the same data.
