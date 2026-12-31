@@ -335,21 +335,21 @@ def flat_thread_id(block_dims) -> str:
     return result
 
 
-def flat_block_id(block_dims) -> str:
+def flat_block_id(grid_dims) -> str:
     result = "blockIdx.x"
-    if block_dims[1] != 1:
+    if grid_dims[1] != 1:
         result += " + gridDim.x * blockIdx.y"
-    if block_dims[2] != 1:
+    if grid_dims[2] != 1:
         result += " + gridDim.x * gridDim.y * blockIdx.z"
     return result
 
 
-def location_index_exprs(block_dims) -> list[tuple[str, str]]:
+def location_index_exprs(grid_dims, block_dims) -> list[tuple[str, str]]:
     """The ``Tasklet.location`` keys a GPU tasklet honors, with the flat index each one selects on."""
     return [
         ("gpu_thread", flat_thread_id(block_dims)),
         ("gpu_warp", f"(({flat_thread_id(block_dims)}) / warpSize)"),
-        ("gpu_block", flat_block_id(block_dims)),
+        ("gpu_block", flat_block_id(grid_dims)),
     ]
 
 

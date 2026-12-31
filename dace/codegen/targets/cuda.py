@@ -3621,9 +3621,9 @@ gpuError_t __err = {backend}{launch}((void*){kname}, gpu_launch_dim3({gdims}), g
 
     def _get_block_id(self) -> str:
         result = "blockIdx.x"
-        if self._block_dims[1] != 1:
+        if self._grid_dims[1] != 1:
             result += " + gridDim.x * blockIdx.y"
-        if self._block_dims[2] != 1:
+        if self._grid_dims[2] != 1:
             result += " + gridDim.x * gridDim.y * blockIdx.z"
         return result
 

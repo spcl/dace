@@ -964,7 +964,8 @@ class ExperimentalCUDACodeGen(TargetCodeGenerator):
             sdfg, cfg, dfg, state_id, function_stream, callsite_stream, brackets_on_enter=False
         ) as scope_manager:
             # ``location`` guards run the tasklet on a specific slice of threads/warps/blocks.
-            for name, index_expr in location_index_exprs(self.current_kernel_spec.block_dims):
+            spec = self.current_kernel_spec
+            for name, index_expr in location_index_exprs(spec.grid_dims, spec.block_dims):
                 if name in tasklet.location:
                     scope_manager.open(condition=location_condition(name, index_expr, tasklet.location[name]))
 
