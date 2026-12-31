@@ -16,7 +16,7 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import StateSubgraphView
-from dace.transformation import gpu_helpers, helpers, transformation
+from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import declares
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols
@@ -56,7 +56,6 @@ def is_shared_out(graph: SDFG | StateSubgraphView) -> bool:
     )
 
 
-@transformation.explicit_cf_compatible
 class LowerPersistentGPUMaps(ppl.Pass):
     """Sizes every ``GPU_Persistent`` kernel by occupancy and rewrites its ``GPU_Device`` maps into grid-stride loops.
 

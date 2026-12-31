@@ -23,7 +23,7 @@ from dace.sdfg.state import (
     StateSubgraphView,
     SymbolResolver,
 )
-from dace.transformation import helpers, transformation
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
@@ -188,7 +188,6 @@ def bound_check(map_entry: nodes.MapEntry) -> str:
     return " and ".join(terms)
 
 
-@transformation.explicit_cf_compatible
 class LowerNestedGPUDeviceMaps(ppl.Pass):
     """Lowers ``GPU_Device`` maps nested in a ``GPU_Device`` kernel, directly or behind NestedSDFGs, into one kernel.
 
