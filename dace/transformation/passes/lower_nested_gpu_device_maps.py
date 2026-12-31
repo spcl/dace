@@ -422,6 +422,22 @@ def separate_mapped_code(state: SDFGState) -> None:
             return
 
 
+def only_code_in_sequential_maps(state: SDFGState, node: nodes.Node, in_sequential: bool) -> bool:
+    """Whether ``node`` is in no scope, or in a chain of sequential maps that hold nothing else. ``in_sequential``: the
+    SDFG of ``state`` is itself below a sequential map, so it may hold nothing but that chain."""
+    while (parent := state.entry_node(node)) is not None:
+        if not isinstance(parent, nodes.MapEntry) or parent.map.schedule != dtypes.ScheduleType.Sequential:
+            return False
+        if OrderedSet(state.scope_children()[parent]) != OrderedSet((node, state.exit_node(parent))):
+            return False
+        node = parent
+    if not in_sequential:
+        return True
+    code = [n for n in state.scope_children()[None] if isinstance(n, nodes.EntryNode | nodes.CodeNode)]
+    copies = any(isinstance(e.src, nodes.AccessNode) and isinstance(e.dst, nodes.AccessNode) for e in state.edges())
+    return state.sdfg.nodes() == [state] and code == [node] and not copies
+
+
 def bound_check(map_entry: nodes.MapEntry) -> str:
     """Condition selecting the iterations of ``map_entry``'s range; maps never have a negative step."""
     terms = []
@@ -703,9 +719,15 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             node.map.schedule = dtypes.ScheduleType.Sequential
         return bool(tblock) and not dynamic
 
-    def stride_device_maps(self, body: SDFG, id_state: SDFGState | None, ids: dict[str, str]) -> int:
+    def stride_device_maps(
+        self, body: SDFG, id_state: SDFGState | None, ids: dict[str, str], in_sequential: bool = False
+    ) -> int:
         """Turns the device maps of ``body``, also those below sequential maps and NestedSDFGs, which every thread runs,
-        into sequential grid-stride loops; returns how many."""
+        into sequential grid-stride loops; returns how many. No barrier or guard is emitted below a sequential map, so
+        a device map there must be the only code.
+
+        :raises NotImplementedError: A device map below a sequential map has other code beside it.
+        """
         blk, nblk, tid, nthr = (symbolic.pystr_to_symbolic(ids[k]) for k in ("blk", "nblk", "tid", "nthr"))
         lowered = 0
         for region_state in [s for s in body.states() if s is not id_state]:
@@ -714,11 +736,18 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
                 for node in region_state.nodes()
                 if not is_in_scope(body, region_state, node, [dtypes.ScheduleType.GPU_Device])
             ]
-            for call in [n for n in outermost if isinstance(n, nodes.NestedSDFG)]:
-                if has_map([call], (dtypes.ScheduleType.GPU_Device,)):
-                    bind_grid_position(call, ids)
-                    lowered += self.stride_device_maps(call.sdfg, None, ids)
-            for entry in [n for n in outermost if is_gpu_device_map(n)]:
+            holders = [n for n in outermost if has_map([n], (dtypes.ScheduleType.GPU_Device,))]
+            for node in holders:
+                if not only_code_in_sequential_maps(region_state, node, in_sequential):
+                    raise NotImplementedError(
+                        f"A persistent kernel has device maps nested in others: {node} is not the only code below a "
+                        "sequential map"
+                    )
+            for call in [n for n in holders if isinstance(n, nodes.NestedSDFG)]:
+                bind_grid_position(call, ids)
+                below = in_sequential or region_state.entry_node(call) is not None
+                lowered += self.stride_device_maps(call.sdfg, None, ids, below)
+            for entry in [n for n in holders if is_gpu_device_map(n)]:
                 if len(entry.map.params) != 1:
                     raise NotImplementedError(f"The device map {entry.map.label} of a persistent kernel is not 1D")
                 begin, end, step = entry.map.range[0]

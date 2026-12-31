@@ -402,6 +402,105 @@ def test_a_store_beside_an_empty_map_is_written() -> None:
     np.testing.assert_array_equal(B.get(), 0)
 
 
+def code_beside_in_a_sequential_map(kind: str) -> dace.SDFG:
+    """A persistent kernel whose sequential map holds more than one device map: ``dependent`` maps or an ``update``."""
+    sdfg = dace.SDFG(f"{kind}_in_sequential")
+    for array in "ABT":
+        sdfg.add_array(array, [4, 100], dace.int32, storage=GLOBAL)
+    sdfg.add_array("count", [4], dace.int32, storage=GLOBAL)
+    state = sdfg.add_state()
+    outer, outer_exit = state.add_map("kernel", {"ignore": "0:1"}, schedule=Schedule.GPU_Persistent)
+    loop, loop_exit = state.add_map("loop", {"k": "0:4"}, schedule=Schedule.Sequential)
+    first, first_exit = state.add_map("first", {"i": "0:100"}, schedule=Schedule.GPU_Device)
+    copy = state.add_tasklet("copy", {"a": None}, {"o": None}, "o = a")
+    state.add_memlet_path(state.add_read("A"), outer, loop, first, copy, dst_conn="a", memlet=dace.Memlet("A[k, i]"))
+    written = dace.Memlet("T[k, i]")
+    if kind == "update":
+        path = (copy, first_exit, loop_exit, outer_exit, state.add_write("T"))
+        state.add_memlet_path(*path, src_conn="o", memlet=written)
+        count = state.add_tasklet("count", {}, {"o": None}, "o = 1")
+        state.add_nedge(loop, count, dace.Memlet())
+        path = (count, loop_exit, outer_exit, state.add_write("count"))
+        state.add_memlet_path(*path, src_conn="o", memlet=dace.Memlet("count[k]", wcr=SUM))
+    else:
+        between = state.add_access("T")
+        state.add_memlet_path(copy, first_exit, between, src_conn="o", memlet=written)
+        second, second_exit = state.add_map("second", {"i2": "0:100"}, schedule=Schedule.GPU_Device)
+        reverse = state.add_tasklet("reverse", {"a": None}, {"o": None}, "o = a")
+        state.add_memlet_path(between, second, reverse, dst_conn="a", memlet=dace.Memlet("T[k, 99 - i2]"))
+        path = (reverse, second_exit, loop_exit, outer_exit, state.add_write("B"))
+        state.add_memlet_path(*path, src_conn="o", memlet=dace.Memlet("B[k, i2]"))
+    return sdfg
+
+
+def nested_sdfg_in_a_sequential_map(update: bool) -> dace.SDFG:
+    """Sets ``A[k, i] = 100 * k + i`` in a device map of a nested SDFG below a sequential map, which also adds to
+    ``count[k]`` with ``update``."""
+    sdfg, body = dace.SDFG("nested_in_sequential"), dace.SDFG("body")
+    body.add_array("A", [4, 100], dace.int32, storage=GLOBAL)
+    body.add_symbol("k", dace.int32)
+    state = body.add_state()
+    state.add_mapped_tasklet(
+        "number",
+        {"i": "0:100"},
+        {},
+        "o = 100 * k + i",
+        {"o": dace.Memlet("A[k, i]")},
+        schedule=Schedule.GPU_Device,
+        external_edges=True,
+    )
+    outputs = ["A"]
+    if update:
+        body.add_array("count", [4], dace.int32, storage=GLOBAL)
+        add_store(state, "o = 1", None, "count[k]", SUM)
+        outputs.append("count")
+    for name in outputs:
+        sdfg.add_datadesc(name, body.arrays[name].clone())
+    top = sdfg.add_state()
+    outer, outer_exit = top.add_map("kernel", {"ignore": "0:1"}, schedule=Schedule.GPU_Persistent)
+    loop, loop_exit = top.add_map("loop", {"k": "0:4"}, schedule=Schedule.Sequential)
+    call = top.add_nested_sdfg(body, {}, dict.fromkeys(outputs), {"k": "k"})
+    top.add_memlet_path(outer, loop, call, memlet=dace.Memlet())
+    for name in outputs:
+        whole = "A[0:4, 0:100]" if name == "A" else "count[0:4]"
+        path = (call, loop_exit, outer_exit, top.add_write(name))
+        top.add_memlet_path(*path, src_conn=name, memlet=dace.Memlet(whole))
+    return sdfg
+
+
+# Reproducer (never remove): no barrier between dependent maps below a sequential map, and every thread ran the update
+@pytest.mark.parametrize(
+    "build, argument",
+    (
+        (code_beside_in_a_sequential_map, "dependent"),
+        (code_beside_in_a_sequential_map, "update"),
+        (nested_sdfg_in_a_sequential_map, True),
+    ),
+)
+def test_code_beside_a_device_map_below_a_sequential_map_is_refused(build, argument) -> None:
+    sdfg = build(argument)
+    sdfg.validate()
+    with pytest.raises(NotImplementedError, match="device maps nested in others"):
+        NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
+
+
+def test_a_nested_sdfg_with_only_a_device_map_below_a_sequential_map_is_lowered() -> None:
+    sdfg = nested_sdfg_in_a_sequential_map(False)
+    assert NestedGPUDeviceMapLowering().apply_pass(sdfg, {}) == 1
+    assert number_of_kernels(sdfg) == 0
+
+
+@pytest.mark.gpu
+@pytest.mark.old_gpu_codegen_only
+def test_a_nested_sdfg_below_a_sequential_map_computes() -> None:
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A = cp.zeros((4, 100), cp.int32)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+        nested_sdfg_in_a_sequential_map(False)(A=A)
+    np.testing.assert_array_equal(A.get(), np.arange(4)[:, None] * 100 + np.arange(100))
+
+
 if __name__ == "__main__":
     for build in (store_the_sum, branch_on_the_sum, update_beside_a_map, store_beside_a_map):
         test_code_beside_nested_device_maps_computes(build)
@@ -424,3 +523,8 @@ if __name__ == "__main__":
     test_a_read_through_a_view_beside_a_map_computes()
     test_a_store_beside_a_map_that_may_be_empty_gets_its_own_kernel()
     test_a_store_beside_an_empty_map_is_written()
+    test_code_beside_a_device_map_below_a_sequential_map_is_refused(code_beside_in_a_sequential_map, "dependent")
+    test_code_beside_a_device_map_below_a_sequential_map_is_refused(code_beside_in_a_sequential_map, "update")
+    test_code_beside_a_device_map_below_a_sequential_map_is_refused(nested_sdfg_in_a_sequential_map, True)
+    test_a_nested_sdfg_with_only_a_device_map_below_a_sequential_map_is_lowered()
+    test_a_nested_sdfg_below_a_sequential_map_computes()
