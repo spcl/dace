@@ -62,6 +62,15 @@ def constant_as_stored(desc: data.Array, value: Any) -> np.ndarray:
     return stored
 
 
+def prints_as_literals(values: np.ndarray) -> bool:
+    """Whether ``str`` prints every element of ``values`` as a C++ literal."""
+    if values.dtype.kind == "f":
+        return bool(np.isfinite(values).all())
+    if values.dtype.kind == "i":  # C++ has no literal for the smallest 64-bit integer
+        return not bool((values == np.iinfo(np.int64).min).any())
+    return values.dtype.kind == "u"
+
+
 class DaCeCodeGenerator:
     """DaCe code generator class that writes the generated code for SDFG
     state machines, and uses a dispatcher to generate code for
@@ -192,8 +201,9 @@ class DaCeCodeGenerator:
             if isinstance(csttype, data.Array):
                 stored = constant_as_stored(csttype, cstval)
                 const_str = "constexpr " + csttype.dtype.ctype + " " + cstname + "[" + str(stored.size) + "] = {"
-                # sym2cpp, not str: a numpy bool prints as Python 'True', and an infinity as 'inf'
-                const_str += ", ".join(sym2cpp(value) for value in stored.flat) + "};\n"
+                # sym2cpp where str prints no C++ literal (a bool, an infinity); it is slow, and tables can be large
+                literal = str if prints_as_literals(stored) else sym2cpp
+                const_str += ", ".join(literal(value) for value in stored.flat) + "};\n"
                 callsite_stream.write(const_str, sdfg)
             else:
                 callsite_stream.write(f"constexpr {csttype.dtype.ctype} {cstname} = {sym2cpp(cstval)};\n", sdfg)

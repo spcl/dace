@@ -58,11 +58,12 @@ def nodes_kept_on_host(
         for node in state.scope_children()[None]:
             if not isinstance(node, (nodes.CodeNode, nodes.MapEntry)):
                 continue
-            used = locations.used_by_node(state, node)
-            edges = state.all_edges(node)
             if isinstance(node, nodes.MapEntry):
                 used = locations.used_by_kernel(state, node)
                 edges = [*state.in_edges(node), *state.out_edges(state.exit_node(node))]
+            else:
+                used = locations.used_by_node(state, node)
+                edges = state.all_edges(node)
             used |= OrderedSet(edge.data.data for edge in edges if not edge.data.is_empty())
             if used & names or helpers.holds(
                 node,

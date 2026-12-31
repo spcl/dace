@@ -64,6 +64,11 @@ def test_the_offloaded_kernel_validates_and_emits(program: dace.frontend.python.
     with cuda_backend():
         sdfg = auto_optimize(program.to_sdfg(), dace.dtypes.DeviceType.GPU)
         sdfg.validate()
+        assert any(
+            isinstance(node, (dace.nodes.MapEntry, dace.nodes.LibraryNode))
+            and node.schedule in dace.dtypes.GPU_SCHEDULES
+            for node, _ in sdfg.all_nodes_recursive()
+        ), f"{program.name} has no kernel"
         assert sdfg.generate_code(), f"{program.name} generated nothing"
 
 

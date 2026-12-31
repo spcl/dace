@@ -30,7 +30,8 @@ Two options keep work on the host. ``host_maps`` takes the GUIDs of maps, and ``
 maps inside a map of ``host_maps`` become kernels, unless you name them too. Some maps only launch kernels, so they
 always become loops on the host:
 
-    * a map with fewer than 128 iterations around a larger map (``PrepareForOffloading.small_map_size``);
+    * a map with fewer than 128 iterations around a map with 128 or more, or with a symbolic number, unless you give one
+      of them a GPU schedule (``PrepareForOffloading.small_map_size``);
     * a map around a callback, or around a library call that only the host can issue.
 
 **Threads**: Each Map scope that has a ``GPU_Device`` schedule will create a GPU kernel call. The number of blocks,

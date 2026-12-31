@@ -21,6 +21,7 @@ from dace.transformation.passes.offloading.host_code import (
     wrap_host_tasklets,
 )
 from dace.transformation.passes.offloading.launching_maps import launching_maps_to_loops
+from dace.transformation.passes.offloading.private_data import separate_private_data
 from dace.transformation.passes.offloading.single_element import (
     device_scalars_to_arrays,
     read_elements_in_kernels,
@@ -43,7 +44,9 @@ class PrepareForOffloading(ppl.Pass):
         desc="Names of data that stays on the host, and with it all code that accesses it.",
     )
     small_map_size = properties.Property(
-        dtype=int, default=128, desc="A map with fewer iterations is too small for a kernel if a larger map is in it."
+        dtype=int,
+        default=128,
+        desc="A map with fewer iterations becomes a loop if a map in it has this many or a symbolic number.",
     )
 
     def __init__(
@@ -72,17 +75,18 @@ class PrepareForOffloading(ppl.Pass):
             raise ValueError(f"host_maps takes the GUIDs of maps, and no map has {unknown}")
         if unknown := [name for name in self.host_data if name not in sdfg.arrays]:
             raise ValueError(f"host_data names {unknown}, which {sdfg.label} does not have")
+        if consumes := [node.label for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.ConsumeEntry)]:
+            raise NotImplementedError(f"offloading does not support the consume scopes {consumes}")
         host_maps = OrderedSet(self.host_maps)
 
         if launching_maps_to_loops(sdfg, host_maps, self.small_map_size):
             ControlFlowRaising().apply_pass(sdfg, {})  # inlining lowers the returns of a body
         refuse_unsupported_control_flow(sdfg)
-        FoldConstantTables().apply_pass(sdfg, {})
+        folded = FoldConstantTables().apply_pass(sdfg, {}) or {}
+        host_data = OrderedSet(folded.get(name, name) for name in self.host_data)
         accumulating_copies_to_code(sdfg)
 
-        host_nodes = nodes_kept_on_host(
-            sdfg, host_maps, OrderedSet(self.host_data), helpers.callback_symbol_names(sdfg)
-        )
+        host_nodes = nodes_kept_on_host(sdfg, host_maps, host_data, helpers.callback_symbol_names(sdfg))
         schedule_kernels(sdfg, host_nodes)
         isolate_host_nodes(sdfg, host_nodes)
         wrapped = wrap_host_tasklets(sdfg)
@@ -96,6 +100,7 @@ class PrepareForOffloading(ppl.Pass):
                 validate=False,
             )
             ppl.Pipeline([fusion]).apply_pass(sdfg, {})
+        separate_private_data(sdfg)
         device_scalars_to_arrays(sdfg)
         kernels = [
             node

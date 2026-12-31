@@ -318,6 +318,9 @@ if __name__ == "__main__":
     # Transform the code to run on the GPU, while ensuring that the warp map
     # in the example runs within a single thread-block.
     sdfg.apply_gpu_transformations()
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.Sequential:
+            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock
 
     sdfg(A=A, B=B, C=C, N=1024)
 

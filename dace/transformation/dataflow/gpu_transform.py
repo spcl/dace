@@ -88,6 +88,7 @@ class GPUTransformMap(transformation.SingleStateTransformation):
             for _, inner in helpers.get_internal_scopes(graph, map_entry, immediate=True):
                 if isinstance(inner, nodes.MapEntry) and inner.map.schedule == dtypes.ScheduleType.Default:
                     inner.map.schedule = dtypes.ScheduleType.GPU_ThreadBlock
+            map_entry.map.schedule = dtypes.ScheduleType.GPU_Device  # the matched map is the kernel, however small
             nsdfg_node = helpers.nest_state_subgraph(sdfg, graph, graph.scope_subgraph(map_entry))
         else:
             cnode = self.reduce

@@ -160,7 +160,7 @@ def test_write_through_view(write):
 
 
 def test_copy_view_to_output():
-    """A copy through a view that no kernel uses stays on the host."""
+    """A kernel that reads a copy of a view gets the viewed array; the copy is no view of it, and stays on the host."""
     sdfg = dace.SDFG("copy_view_to_output")
     sdfg.add_array("A", [8], dace.float64)
     sdfg.add_array("B", [2, 2], dace.float64)
@@ -169,8 +169,17 @@ def test_copy_view_to_output():
     view = state.add_access("V")
     state.add_edge(state.add_read("A"), None, view, "views", dace.Memlet("A[0:4]"))
     state.add_nedge(view, state.add_write("B"), dace.Memlet("V[0:2, 0:2] -> [0:2, 0:2]"))
+    sdfg.add_array("C", [256], dace.float64)
+    sdfg.add_state_after(state).add_mapped_tasklet(
+        "kernel",
+        {"i": "0:256"},
+        {"a": dace.Memlet("A[i % 8]")},
+        "c = a",
+        {"c": dace.Memlet("C[i]")},
+        external_edges=True,
+    )
     sdfg.apply_gpu_transformations(simplify=False)
-    assert _copied_to_gpu(sdfg) == set()
+    assert _copied_to_gpu(sdfg) == {"A"}
 
 
 @pytest.mark.gpu

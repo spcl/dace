@@ -230,6 +230,32 @@ def test_an_array_of_symbolic_size_is_no_constant_table():
     assert FoldConstantTables().apply_pass(sdfg, {}) is None
 
 
+# Reproducer (never remove): a kernel got a host pointer to the folded table through this view (review of spcl/dace#2553)
+def test_a_table_viewed_outside_a_map_is_not_folded():
+    sdfg = dace.SDFG("viewed_table")
+    sdfg.add_array("A", [2], dace.float64)
+    sdfg.add_transient("T", [2], dace.float64)
+    sdfg.add_view("V", [2], dace.float64)
+    fill = sdfg.add_state(is_start_block=True)
+    table = fill.add_access("T")
+    for index, value in enumerate((0.5, 1.5)):
+        store = fill.add_tasklet(f"store_{index}", {}, {"o"}, f"o = {value}")
+        fill.add_edge(store, "o", table, None, dace.Memlet(f"T[{index}]"))
+    use = sdfg.add_state_after(fill)
+    view = use.add_access("V")
+    use.add_edge(use.add_read("T"), None, view, "views", dace.Memlet("T[0:2]"))
+    use.add_mapped_tasklet(
+        "read",
+        {"i": "0:2"},
+        {"v": dace.Memlet("V[i]")},
+        "o = v",
+        {"o": dace.Memlet("A[i]")},
+        input_nodes={"V": view},
+        external_edges=True,
+    )
+    assert FoldConstantTables().apply_pass(sdfg, {}) is None
+
+
 if __name__ == "__main__":
     for case in VALUES:
         test_a_table_filled_once_with_literals_becomes_a_constant_of_the_same_bits(*case)
@@ -237,3 +263,4 @@ if __name__ == "__main__":
     for case in REFUSED:
         test_a_table_that_may_hold_other_values_is_left_alone(*case)
     test_an_array_of_symbolic_size_is_no_constant_table()
+    test_a_table_viewed_outside_a_map_is_not_folded()

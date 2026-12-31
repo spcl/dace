@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Facts about containers and nodes shared by the offloading phases."""
 
+import ast
 from collections.abc import Callable, Iterable
 
 import sympy
@@ -67,15 +68,38 @@ def is_device_wide_libnode(node: nodes.Node) -> bool:
 
 
 def interstate_reads(sdfg: SDFG, edges: Iterable[Edge]) -> OrderedSet[str]:
-    """The containers of ``sdfg`` that ``edges`` read; interstate edges are host code."""
-    return OrderedSet(name for edge in edges for name in edge.data.used_arrays(sdfg.arrays))
+    """The containers of ``sdfg`` whose data ``edges`` read; interstate edges are host code."""
+    reads: OrderedSet[str] = OrderedSet()
+    for edge in edges:
+        code = [*edge.data.condition.code, *(ast.parse(value) for value in edge.data.assignments.values())]
+        reads |= OrderedSet(edge.data.used_arrays(sdfg.arrays)) - only_tested_for_none(code)
+    return reads
 
 
 def header_reads(sdfg: SDFG, block: ControlFlowBlock) -> OrderedSet[str]:
-    """The containers a loop's or a conditional's header reads on the host."""
+    """The containers whose data a loop's or a conditional's header reads on the host."""
     if not isinstance(block, (ConditionalBlock, LoopRegion)):
         return OrderedSet()
-    return OrderedSet(memlet.data for memlet in block.get_meta_read_memlets() if memlet.data in sdfg.arrays)
+    reads = OrderedSet(memlet.data for memlet in block.get_meta_read_memlets() if memlet.data in sdfg.arrays)
+    return reads - only_tested_for_none([part for code in block.get_meta_codeblocks() for part in code.code])
+
+
+def only_tested_for_none(code: Iterable[ast.AST]) -> OrderedSet[str]:
+    """The names that ``code`` compares with None and uses nowhere else: that reads a pointer, and no data."""
+    tested: list[str] = []
+    used: list[str] = []
+    for node in (node for part in code for node in ast.walk(part)):
+        if isinstance(node, ast.Name):
+            used.append(node.id)
+        elif (
+            isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Name)
+            and len(node.comparators) == 1
+            and isinstance(node.comparators[0], ast.Constant)
+            and node.comparators[0].value is None
+        ):
+            tested.append(node.left.id)
+    return OrderedSet(name for name in tested if used.count(name) == tested.count(name))
 
 
 def is_array_stored_on_GPU(sdfg: SDFG, array_name: str) -> bool:
@@ -100,7 +124,7 @@ def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
                 break
             if isinstance(write.src, (nodes.NestedSDFG, nodes.LibraryNode)):
                 break  # its memlet is what it may write, and it may keep old values
-            if isinstance(write.src, nodes.Tasklet) and not writes_without_gaps(state, write, node):
+            if isinstance(write.src, (nodes.Tasklet, nodes.AccessNode)) and not writes_without_gaps(state, write, node):
                 break
             volume, size = write.data.volume, write.data.get_dst_subset(write, state).num_elements()
             if volume / size != sympy.floor(volume / size):

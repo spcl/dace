@@ -8,7 +8,7 @@ from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, data, dtypes, subsets
-from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 
@@ -37,6 +37,8 @@ class Twins:
             desc = self.sdfg.arrays[name].clone()
             desc.storage = dtypes.StorageType.GPU_Global if on_gpu else dtypes.StorageType.Default
             desc.transient = True
+            if desc.lifetime == dtypes.AllocationLifetime.External:  # the caller provides memory for the original only
+                desc.lifetime = dtypes.AllocationLifetime.SDFG
             self.names[name] = self.sdfg.add_datadesc(f"{'gpu' if on_gpu else 'host'}_{name}", desc, find_new_name=True)
         return self.names[name]
 
@@ -115,14 +117,12 @@ def place_views_and_streams(sdfg: SDFG) -> None:
             desc = sdfg.arrays[node.data]
             if isinstance(desc, data.Stream) and desc.transient:
                 ends = [end for edge in state.all_edges(node) for end in (edge.src, edge.dst)]
-                if any(
-                    isinstance(n, (nodes.MapEntry, nodes.MapExit)) and n.schedule in dtypes.GPU_SCHEDULES for n in ends
-                ):
+                if any(helpers.is_kernel(end) for end in ends):
                     desc.storage = dtypes.StorageType.GPU_Global
             if not isinstance(desc, data.View):
                 continue
             parent = scopes[node]
-            if isinstance(parent, nodes.MapEntry) and parent.schedule in dtypes.GPU_SCHEDULES:
+            if parent is not None and helpers.is_kernel(parent):
                 desc.storage = dtypes.StorageType.Register
                 continue
             origin = sdutil.get_last_view_node(state, node)

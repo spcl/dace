@@ -21,6 +21,7 @@ from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import data, dtypes
+from dace.libraries.standard.helper import CPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.state import (
     BreakBlock,
@@ -156,10 +157,11 @@ class Placement:
         meeting: Where = dict(exits[0][1]) if exhaustive else dict(where)
         meeting |= {name: on_gpu for name, on_gpu in where.items() if self.sdfg.arrays[name].optional}
         for _, end, _ in exits:
-            for name, on_gpu in end.items():
+            for name, on_gpu in self.homes(end).items():
                 meeting.setdefault(name, on_gpu)
+        # A path without a location left the container at home, where a state of plain copies may have filled it.
         for arm, end, last in exits:
-            self.restore(end, meeting, arm, last, before=False)
+            self.restore({**self.homes(meeting), **end}, meeting, arm, last, before=False)
         return meeting
 
     def first_uses(self, region: ControlFlowRegion, entry: Where) -> None:
@@ -227,7 +229,10 @@ class Placement:
         desc = self.sdfg.arrays[name]
         if not desc.transient or name in self.fixed_storage:
             return
-        desc.storage = dtypes.StorageType.GPU_Global if on_gpu else dtypes.StorageType.Default
+        if on_gpu:
+            desc.storage = dtypes.StorageType.GPU_Global
+        elif desc.storage not in CPU_RESIDENT_STORAGES:
+            desc.storage = dtypes.StorageType.Default
         self.fixed_storage.add(name)
 
     def edge_reads(self, region: ControlFlowRegion, block: ControlFlowBlock) -> OrderedSet[str]:

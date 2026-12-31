@@ -165,10 +165,8 @@ def may_be_written_through_a_pointer(sdfg: SDFG, name: str) -> bool:
                         reader.sdfg, connector
                     ):
                         return True
-                    if (
-                        isinstance(reader, nodes.AccessNode)
-                        and isinstance(reader.desc(sdfg), data.View)
-                        and may_be_written_through_a_pointer(sdfg, reader.data)
-                    ):
-                        return True
+                    if isinstance(reader, nodes.AccessNode) and isinstance(reader.desc(sdfg), data.View):
+                        # A view outside every map is a pointer to host memory, which a kernel may get
+                        if state.entry_node(reader) is None or may_be_written_through_a_pointer(sdfg, reader.data):
+                            return True
     return False

@@ -9,6 +9,7 @@ import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import data, dtypes, properties
 from dace.sdfg import SDFG
 from dace.sdfg import utils as sdutil
+from dace.sdfg.propagation import propagate_memlets_sdfg
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading.locations import Locations
 from dace.transformation.passes.offloading.placement import Placement
@@ -42,10 +43,13 @@ class OffloadToGPU(ppl.Pass):
         for name in sdfg.constants:
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
+        propagate_memlets_sdfg(sdfg)  # a memlet wider than the writes would hide that a copy-in is needed
         locations = Locations(sdfg)
         wants = {state: locations.of_state(state) for state in sdfg.states()}
-        refuse_references(sdfg, OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu))
+        on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
+        refuse_references(sdfg, on_device)
         refuse_structures(sdfg)
+        refuse_views_in_control_flow(sdfg, on_device)
         Placement(sdfg, wants).apply()
         stage_kernel_ranges_on_host(sdfg)
         return (
@@ -72,6 +76,23 @@ def refuse_references(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
             ):
                 raise NotImplementedError(
                     f"kernels cannot access the reference {node.data!r} or what it is set to: use the container instead"
+                )
+
+
+def refuse_views_in_control_flow(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
+    """Raise if control flow reads a view of a container that device code accesses: a view exists in its state only."""
+    reads: OrderedSet[str] = OrderedSet()
+    for region in sdfg.all_control_flow_regions():
+        reads |= helpers.interstate_reads(sdfg, region.edges()) | helpers.header_reads(sdfg, region)
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            if (
+                node.data in reads
+                and isinstance(node.desc(sdfg), data.View)
+                and helpers.with_views(state, OrderedSet([node.data])) & on_device
+            ):
+                raise NotImplementedError(
+                    f"control flow outside the states cannot read the view {node.data!r}: copy the value to a scalar"
                 )
 
 

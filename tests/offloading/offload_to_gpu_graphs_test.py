@@ -609,6 +609,14 @@ def early_return_sdfg(return_after_arm: bool) -> dace.SDFG:
 RETURN_AFTER_ARM = [True, False]
 
 
+@pytest.mark.parametrize("return_after_arm", RETURN_AFTER_ARM)
+def test_an_early_return_generates_code(return_after_arm: bool) -> None:
+    sdfg = early_return_sdfg(return_after_arm)
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
+    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
+        assert any("goto" in obj.clean_code or "return" in obj.clean_code for obj in sdfg.generate_code())
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize(
     "return_after_arm", RETURN_AFTER_ARM, ids=["return_after_a_device_arm", "return_on_the_branch"]
@@ -685,4 +693,5 @@ if __name__ == "__main__":
         for arms_meet in ARMS_MEET:
             test_a_device_branch_returns_the_result_of_the_arm_it_took(arms_meet)
         for return_after_arm in RETURN_AFTER_ARM:
+            test_an_early_return_generates_code(return_after_arm)
             test_an_early_return_hands_back_the_device_result(return_after_arm)
