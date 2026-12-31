@@ -755,16 +755,48 @@ def test_a_kernel_whose_control_flow_reads_a_transient_is_not_split():
         assert LowerNestedGPUDeviceMaps().apply_pass(kernel_around("control", build), {}) is None
 
 
+def sum_row(body: dace.SDFG) -> dace.SDFGState:
+    """The sum of row ``i`` of ``A`` in the register ``total``, computed by a device map in the returned state."""
+    body.add_scalar("total", dace.float64, storage=dace.StorageType.Register, transient=True)
+    clear = body.add_state(is_start_block=True)
+    zero = clear.add_tasklet("clear", {}, {"o"}, "o = 0")
+    clear.add_edge(zero, "o", clear.add_write("total"), None, dace.Memlet("total[0]"))
+    add = body.add_state_after(clear)
+    device_map(add, "j", 16, "A[i, j]", "total[0]", code="b = a", wcr="lambda x, y: x + y")
+    return add
+
+
+def store_row_sums(name: str) -> dace.SDFG:
+    def build(body):
+        store = body.add_state_after(sum_row(body))
+        tasklet = store.add_tasklet("store", {"v"}, {"o"}, "o = v")
+        store.add_edge(store.add_read("total"), None, tasklet, "v", dace.Memlet("total[0]"))
+        store.add_edge(tasklet, "o", store.add_write("S"), None, dace.Memlet("S[i]"))
+
+    return kernel_around(name, build)
+
+
+def test_a_store_of_a_sum_is_not_in_the_kernel_of_the_sum():
+    sdfg = store_row_sums("store_sum")
+    lower(sdfg)
+    assert len(gpu_kernels(sdfg)) > 1
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_the_sum_of_a_nested_map_is_stored(implementation):
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A, S = cp.arange(128.0).reshape(8, 16), cp.zeros(8)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        store_row_sums(f"store_sum_{implementation}")(A=A, B=cp.zeros((8, 16)), S=S)
+    assert np.array_equal(S.get(), np.arange(128.0).reshape(8, 16).sum(axis=1))
+
+
 # Reproducer (never remove): the maps shared a kernel, whose threads then compared their own element with 1, not the sum (#2259 review 7)
 def test_maps_do_not_share_a_kernel_that_reads_their_sum_in_private_memory():
     def build(body):
-        body.add_scalar("total", dace.float64, storage=dace.StorageType.Register, transient=True)
-        clear = body.add_state(is_start_block=True)
-        clear.add_edge(
-            clear.add_tasklet("clear", {}, {"o"}, "o = 0"), "o", clear.add_write("total"), None, dace.Memlet("total[0]")
-        )
-        add = body.add_state_after(clear)
-        device_map(add, "j", 16, "A[i, j]", "total[0]", code="b = a", wcr="lambda x, y: x + y")
+        add = sum_row(body)
         branch = ConditionalBlock("branch")
         body.add_node(branch)
         body.add_edge(add, branch, dace.InterstateEdge())
@@ -865,6 +897,9 @@ def test_a_range_with_a_host_map_parameter_runs(implementation):
 
 
 if __name__ == "__main__":
+    test_a_store_of_a_sum_is_not_in_the_kernel_of_the_sum()
+    for generator in ("old", "new"):
+        test_the_sum_of_a_nested_map_is_stored(generator)
     test_maps_do_not_share_a_kernel_that_reads_their_sum_in_private_memory()
     for build in DEPENDENT:
         test_maps_that_depend_on_other_iterations_do_not_share_a_kernel(build)
