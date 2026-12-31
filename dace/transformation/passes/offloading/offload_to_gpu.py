@@ -43,9 +43,11 @@ class OffloadToGPU(ppl.Pass):
             if name in sdfg.arrays:
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
         wants = Locations(sdfg).of_states()
-        refuse_references(sdfg, OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu))
+        on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
+        refuse_references(sdfg, on_device)
         refuse_structures(sdfg)
         refuse_none_tests_beside_reads(sdfg)
+        refuse_views_in_control_flow(sdfg, on_device)
         Placement(sdfg, wants).apply()
         stage_kernel_ranges_on_host(sdfg)
         return (
@@ -89,6 +91,23 @@ def refuse_none_tests_beside_reads(sdfg: SDFG) -> None:
                 f"{region} tests {both}, which is on the device, against None on an interstate edge or together with a "
                 "read of the data: use a condition that only tests"
             )
+
+
+def refuse_views_in_control_flow(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
+    """Raise if a condition or an interstate edge reads a view of data that a kernel uses."""
+    reads: OrderedSet[str] = OrderedSet()
+    for region in sdfg.all_control_flow_regions():
+        reads |= helpers.interstate_reads(sdfg, region.edges()) | helpers.header_reads(sdfg, region)
+    for state in sdfg.states():
+        for node in state.data_nodes():
+            if (
+                node.data in reads
+                and isinstance(node.desc(sdfg), data.View)
+                and helpers.with_views(state, OrderedSet([node.data])) & on_device
+            ):
+                raise NotImplementedError(
+                    f"control flow reads the view {node.data!r} of data that a kernel uses: copy the value to a scalar"
+                )
 
 
 def refuse_structures(sdfg: SDFG) -> None:

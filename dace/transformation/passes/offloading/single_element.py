@@ -3,7 +3,6 @@
 
 from copy import deepcopy
 
-import networkx as nx
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
@@ -62,8 +61,7 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
     """Moves a copy of one element into the map that alone reads it: ``A -> s -> Map`` becomes ``A -> Map -> s``.
 
     Not for a dynamic input of the map or for an edge that only orders. If the state writes ``A`` again, the kernel
-    may read the new value (:func:`reads_before_writes`). If anything else reads ``s``, it would miss the copy when the
-    map has no iteration."""
+    would read the new value. If anything else reads ``s``, it would miss the copy when the map has no iteration."""
     single_use = FindSingleUseData().apply_pass(sdfg, {})[sdfg]
     for state in sdfg.states():
         for access in list(state.data_nodes()):
@@ -79,7 +77,10 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
                 or not isinstance(read.dst, nodes.MapEntry)
                 or not (read.dst_conn or "").startswith("IN_")
                 or isinstance(access.desc(sdfg), data.View)
-                or not reads_before_writes(state, copy.src, read.dst)
+                or any(
+                    node.data == copy.src.data and node is not copy.src and node.has_writes(state)
+                    for node in state.data_nodes()
+                )
             ):
                 continue
             entry, out_conn = read.dst, "OUT_" + read.dst_conn[len("IN_") :]
@@ -92,16 +93,3 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
             state.add_edge(entry, out_conn, access, None, deepcopy(element))
             for edge in readers:
                 state.add_edge(access, None, edge.dst, edge.dst_conn, edge.data)
-
-
-def reads_before_writes(state: SDFGState, source: nodes.AccessNode, entry: nodes.MapEntry) -> bool:
-    """The map of ``entry`` reads the value that ``source`` holds: the state writes the container nowhere else, or
-    the map runs one tasklet once and every other write comes after it."""
-    writes = [
-        node
-        for node in state.data_nodes()
-        if node.data == source.data and node is not source and node.has_writes(state)
-    ]
-    body = state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes()
-    once = entry.map.range.num_elements() == 1 and len(body) == 1
-    return not writes or (once and all(nx.has_path(state.nx, entry, write) for write in writes))

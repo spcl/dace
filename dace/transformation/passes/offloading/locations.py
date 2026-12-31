@@ -35,9 +35,6 @@ class Locations:
                 side.update(self.used_by_node(state, node))
             elif not isinstance(node, (nodes.MapExit, nodes.AccessNode)):
                 raise NotImplementedError(f"cannot offload {node} in state {state}: a {type(node).__name__}")
-        for entry in state.scope_children()[None]:
-            if isinstance(entry, nodes.MapEntry):
-                wants.cpu.update(self.read_for_range(state, entry) - wants.gpu)
         if wants.gpu & wants.cpu:
             raise RuntimeError(
                 f"state {state} uses {list(wants.gpu & wants.cpu)} on the host and in a kernel: "
@@ -60,20 +57,7 @@ class Locations:
         used |= get_data_used_by_access_nodes(self.sdfg, state, state.exit_node(entry), downstream=True)
         for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).data_nodes():
             used |= get_data_used_by_access_nodes(self.sdfg, state, node, downstream=True)
-        return used - self.read_for_range(state, entry)
-
-    def read_for_range(self, state: SDFGState, entry: nodes.MapEntry) -> OrderedSet[str]:
-        """The arrays that ``state`` reads for the range of ``entry`` alone, which the host evaluates."""
-        return OrderedSet(
-            edge.data.data
-            for edge in sdutil.dynamic_map_inputs(state, entry)
-            if helpers.is_array(edge.data.data, self.sdfg)
-            and [node for node in state.data_nodes() if node.data == edge.data.data] == [edge.src]
-            and state.in_degree(edge.src) == 0
-            and all(
-                read.dst is entry and not (read.dst_conn or "").startswith("IN_") for read in state.out_edges(edge.src)
-            )
-        )
+        return used
 
     def of_states(self) -> dict[SDFGState, Wants]:
         """The wants of every state. A copy in a loop runs on the device if one end is wanted there and no host code

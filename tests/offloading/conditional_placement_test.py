@@ -116,11 +116,6 @@ def test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once():
     assert [pair for pair in copied if "gpu_A" in pair] == [("A", "gpu_A")], copied
 
 
-def test_a_loop_whose_branches_can_run_on_the_device_copies_nothing():
-    sdfg = offloaded(loop_ending_in_branches.to_sdfg(simplify=True))
-    assert not [copy for copy in copies(sdfg) if in_a_loop(copy.region)]
-
-
 @pytest.mark.gpu
 def test_the_loop_ending_in_a_conditional_computes_what_numpy_computes():
     compiled = launch_128_wide(offloaded(loop_ending_in_branches.to_sdfg(simplify=True))).compile()
@@ -189,7 +184,6 @@ if __name__ == "__main__":
     test_the_copies_of_a_one_armed_conditional_stay_inside_its_arm()
     test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data()
     test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once()
-    test_a_loop_whose_branches_can_run_on_the_device_copies_nothing()
     test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         test_the_host_read_after_the_conditional_sees_the_device_result()

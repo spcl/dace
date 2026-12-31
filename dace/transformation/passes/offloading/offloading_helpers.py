@@ -17,9 +17,6 @@ from dace.transformation.passes.move_array_out_of_kernel import Scope, find_kern
 #: Connectors the Python frontend wires to ``__pystate`` around a callback, to block reordering.
 PYSTATE_CONNECTORS = frozenset({"__istate", "__ostate"})
 
-#: Expansions of a library node that call a host library, or run on the host's threads.
-HOST_IMPLEMENTATIONS = frozenset({"HPTT", "MKL", "OpenBLAS", "OpenMP", "PBLAS", "TTGT"})
-
 
 def callback_symbol_names(sdfg: SDFG) -> OrderedSet[str]:
     """Names of the ``dace.callback`` symbols declared in ``sdfg`` or any SDFG nested in it."""

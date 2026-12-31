@@ -1,4 +1,4 @@
-# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
 """Helper function to compute GPU schedule for reduction node "GPUAuto" expansion."""
 
 import dataclasses
@@ -272,16 +272,14 @@ def get_reduction_schedule(
     else:
         # we are reducing a non-contiguous dimension
 
-        # Each lane of a warp computes one output value, and the warps of the block share the reduced axis. The
-        # expansion places the tiles of the output one warp size apart.
         schedule.grid = shape[: axes[0]]  # add all leading dimensions into the grid
-        grid_dim = symbolic.int_ceil(shape[contiguous_dimension], warp_size)
+        grid_dim = symbolic.int_ceil(shape[contiguous_dimension], 32)  # each block computes 32 output values
         schedule.grid.append(grid_dim)
 
-        schedule.block = [512 // warp_size, warp_size]
+        schedule.block = [16, 32]  # we use 16 threads per output value (could be any value in {1, ... , 32})
 
-        schedule.shared_mem_size = warp_size  # one shared memory location per output value
-        schedule.sequential = [shape[axes[0]]]  # the schedule.block[0] threads sum up the whole axis
+        schedule.shared_mem_size = 32  # each block uses 32 shared memory locations
+        schedule.sequential = [shape[axes[0]]]  # the 16 threads sum up the whole axis
 
         if use_mini_warps and (shape[contiguous_dimension] <= 16) == True:
             # we turn on mini_warps

@@ -8,7 +8,7 @@ from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, data, dtypes, subsets
-from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 
@@ -29,16 +29,6 @@ class Twins:
     def __init__(self, sdfg: SDFG) -> None:
         self.sdfg = sdfg
         self.names: dict[str, str] = {}
-        #: The views that control flow outside the states reads, and the containers behind each.
-        self.viewed_by_control_flow: dict[str, OrderedSet[str]] = {}
-        reads: OrderedSet[str] = OrderedSet()
-        for region in sdfg.all_control_flow_regions():
-            reads |= helpers.interstate_reads(sdfg, region.edges()) | helpers.header_reads(sdfg, region)
-        for state in sdfg.states():
-            for node in state.data_nodes():
-                origin = sdutil.get_last_view_node(state, node)
-                if node.data in reads and origin is not None and origin is not node:
-                    self.viewed_by_control_flow.setdefault(node.data, OrderedSet()).add(origin.data)
 
     def of(self, name: str) -> str:
         """The copy of ``name`` on the side it does not live on."""
@@ -64,13 +54,7 @@ class Twins:
         away = OrderedSet(
             name for name in names if name in where and helpers.is_array_stored_on_GPU(self.sdfg, name) != where[name]
         )
-        away = helpers.with_views(state, away)
-        if refused := away & self.viewed_by_control_flow.keys():
-            raise NotImplementedError(
-                f"control flow reads the view {refused[0]!r} of device data, which its state alone can access: "
-                "copy the value to a scalar"
-            )
-        rename = {name: self.of(name) for name in away}
+        rename = {name: self.of(name) for name in helpers.with_views(state, away)}
         for access in state.data_nodes():
             access.data = rename.get(access.data, access.data)
         for edge in state.edges():
@@ -120,36 +104,20 @@ class Twins:
 
 
 def place_views_and_streams(sdfg: SDFG) -> None:
-    """Stores a view where the container it aliases lives, or in a register directly in the scope of a kernel, and a
-    transient stream that a kernel uses on the device. A view of containers on both sides becomes two."""
-    placed: dict[str, dtypes.StorageType] = {}
-    stream_in_kernels: dict[str, bool] = {}
+    """Stores a view where its container lives, or in a register if it is directly in the scope of a kernel. Stores a
+    transient stream on the device if a kernel uses it."""
     for state in sdfg.states():
         scopes = state.scope_dict()
         for node in state.data_nodes():
             desc = sdfg.arrays[node.data]
             if isinstance(desc, data.Stream) and desc.transient:
-                for end in [end for edge in state.all_edges(node) for end in (edge.src, edge.dst)]:
-                    if isinstance(end, nodes.AccessNode):
-                        continue
-                    if stream_in_kernels.setdefault(node.data, helpers.is_kernel(end)) != helpers.is_kernel(end):
-                        raise NotImplementedError(
-                            f"kernels and host code both use the stream {node.data!r}: use an array"
-                        )
-                if stream_in_kernels.get(node.data):
+                if any(helpers.is_kernel(end) for edge in state.all_edges(node) for end in (edge.src, edge.dst)):
                     desc.storage = dtypes.StorageType.GPU_Global
             if not isinstance(desc, data.View):
                 continue
             parent = scopes[node]
             origin = sdutil.get_last_view_node(state, node)
             if parent is not None and helpers.is_kernel(parent):
-                storage = dtypes.StorageType.Register
+                desc.storage = dtypes.StorageType.Register
             elif origin is not None:
-                storage = sdfg.arrays[origin.data].storage
-            else:
-                continue
-            if placed.setdefault(node.data, storage) != storage:
-                name = sdfg.add_datadesc(node.data, desc.clone(), find_new_name=True)
-                state.replace(node.data, name)
-                placed[name] = storage
-            sdfg.arrays[node.data].storage = storage
+                desc.storage = sdfg.arrays[origin.data].storage

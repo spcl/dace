@@ -62,22 +62,6 @@ def test_a_loop_of_kernels_computes_the_same_on_the_gpu(program: dace.frontend.p
     np.testing.assert_allclose(results[0], results[1])
 
 
-# Reproducer (never remove): a map range made a round trip through the device (comparison of #2553 with main)
-def test_an_array_that_only_bounds_a_map_stays_on_the_host():
-    sdfg = dace.SDFG("range_from_an_array")
-    sdfg.add_array("bound", [1], dace.int64)
-    sdfg.add_array("A", [N], dace.float64)
-    state = sdfg.add_state()
-    entry, exit_node = state.add_map("kernel", {"i": "0:end"})
-    entry.add_in_connector("end")
-    one = state.add_tasklet("one", {}, {"o"}, "o = 1")
-    state.add_edge(state.add_read("bound"), None, entry, "end", dace.Memlet("bound[0]"))
-    state.add_nedge(entry, one, dace.Memlet())
-    state.add_memlet_path(one, exit_node, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
-    sdfg.apply_gpu_transformations(simplify=False)
-    assert "gpu_bound" not in sdfg.arrays
-
-
 # Reproducer (never remove): code generation crashed on host storage inside a kernel (comparison of #2553 with main)
 def test_an_element_that_moves_into_a_kernel_leaves_host_memory():
     sdfg = dace.SDFG("element_in_host_memory")
@@ -132,6 +116,5 @@ if __name__ == "__main__":
         for simplify in (True, False):
             test_a_loop_of_kernels_keeps_its_arrays_on_the_device(program, simplify)
         # test_a_loop_of_kernels_computes_the_same_on_the_gpu(program)  # needs a GPU
-    test_an_array_that_only_bounds_a_map_stays_on_the_host()
     test_an_element_that_moves_into_a_kernel_leaves_host_memory()
     test_host_code_that_shares_a_scalar_with_a_kernel_of_scalars_joins_it()

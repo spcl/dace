@@ -48,8 +48,7 @@ def accumulating_copies_to_code(sdfg: SDFG) -> None:
 
 
 def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: OrderedSet[str]) -> OrderedSet[nodes.Node]:
-    """The nodes outside every map of ``sdfg`` that no kernel may hold: callbacks, calls to host libraries, the
-    maps of ``host_maps``, what accesses ``host_data``."""
+    """The nodes outside every map of ``sdfg`` that no kernel may hold: callbacks, the maps of ``host_maps``, what accesses ``host_data``."""
     locations = Locations(sdfg)
     callbacks = helpers.callback_symbol_names(sdfg)
     kept: OrderedSet[nodes.Node] = OrderedSet()
@@ -67,7 +66,6 @@ def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: Ordere
             used |= OrderedSet(edge.data.data for edge in edges if not edge.data.is_empty())
             if (
                 used & names
-                or (isinstance(node, nodes.LibraryNode) and node.implementation in helpers.HOST_IMPLEMENTATIONS)
                 or helpers.is_callback_tasklet(node, callbacks)
                 or (isinstance(node, nodes.MapEntry) and node.guid in host_maps)
             ):

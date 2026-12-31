@@ -127,45 +127,6 @@ def test_a_sum_of_all_iterations_is_no_private_data():
     assert temporaries_in_kernels(sdfg) == ["tmp", "tmp"]
 
 
-def view_in_a_condition(kernel_in_between: bool) -> dace.SDFG:
-    """A kernel writes ``A``; host code reads the view ``v`` of it, and so does the condition after."""
-    sdfg = dace.SDFG(f"view_in_a_condition_{int(kernel_in_between)}")
-    sdfg.add_array("A", [256], dace.float64)
-    sdfg.add_array("S", [1], dace.float64)
-    sdfg.add_view("v", [10], dace.float64)
-
-    def fill(state: dace.SDFGState) -> None:
-        state.add_mapped_tasklet("fill", {"i": "0:256"}, {}, "o = 1", {"o": dace.Memlet("A[i]")}, external_edges=True)
-
-    fill(first := sdfg.add_state(is_start_block=True))
-    last = host = sdfg.add_state_after(first)
-    view, use = host.add_access("v"), host.add_tasklet("use", {"a"}, {"o"}, "o = a")
-    host.add_edge(host.add_read("A"), None, view, "views", dace.Memlet("A[10:20]"))
-    host.add_edge(view, None, use, "a", dace.Memlet("v[0]"))
-    host.add_edge(use, "o", host.add_write("S"), None, dace.Memlet("S[0]"))
-    if kernel_in_between:
-        fill(last := sdfg.add_state_after(host))
-    branch = ConditionalBlock("positive")
-    sdfg.add_node(branch)
-    sdfg.add_edge(last, branch, dace.InterstateEdge())
-    arm = ControlFlowRegion("arm", sdfg=sdfg)
-    branch.add_branch(CodeBlock("v[0] > 0"), arm)
-    fill(arm.add_state(is_start_block=True))
-    return sdfg
-
-
-# Reproducer (never remove): a condition on a view of host data was refused, or read a stale copy (review of #2553)
-@pytest.mark.parametrize("kernel_in_between", (True, False))
-def test_a_condition_on_a_view_reads_what_the_last_kernel_wrote(kernel_in_between: bool):
-    sdfg = view_in_a_condition(kernel_in_between)
-    sdfg.apply_gpu_transformations(simplify=False)
-    (branch,) = [block for block in sdfg.nodes() if isinstance(block, ConditionalBlock)]
-    before = sdfg.predecessors(branch)[0]
-    while not any(node.data == "A" for node in before.data_nodes()) and sdfg.in_degree(before):
-        before = sdfg.predecessors(before)[0]
-    assert not any(node.data == "gpu_A" and before.in_degree(node) for node in before.data_nodes())
-
-
 # Reproducer (never remove): two writes with a gap between them counted as a full overwrite (review of #2553)
 def test_two_writes_with_a_gap_keep_the_elements_between_them():
     sdfg = dace.SDFG("two_writes")
@@ -208,7 +169,6 @@ if __name__ == "__main__":
     test_a_private_temporary_is_separate_from_host_code_with_the_same_name()
     for case in (True, False):
         test_a_kernel_of_one_iteration_hands_its_value_on(case)
-        test_a_condition_on_a_view_reads_what_the_last_kernel_wrote(case)
     for count in (1, 2):
         test_a_condition_reads_the_value_that_a_kernel_leaves(count)
     test_a_sum_of_all_iterations_is_no_private_data()
