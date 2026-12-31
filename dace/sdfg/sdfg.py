@@ -3807,6 +3807,7 @@ class SDFG(ControlFlowRegion):
         """
         # Avoiding import loops
         from dace.transformation import pass_pipeline as ppl
+        from dace.transformation.auto.library_nodes import replace_host_libraries_on_device
         from dace.transformation.passes.offloading.offload_to_accelerator import (
             OffloadToAccelerator,
             fold_constant_tables,
@@ -3818,6 +3819,7 @@ class SDFG(ControlFlowRegion):
         # The pipeline runs ControlFlowRaising first, which the offloading depends on.
         results = ppl.Pipeline([OffloadToAccelerator(host_maps=host_maps)]).apply_pass(self, {}) or {}
         placed = results.get(OffloadToAccelerator.__name__)
+        replace_host_libraries_on_device(self)
         # ``simplify`` is this method's contract: the offloading leaves the copy states it inserted
         # unfused, so a caller that asked for a simplified graph has to get one.
         if simplify:

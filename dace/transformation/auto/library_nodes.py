@@ -5,8 +5,9 @@
 from collections.abc import Callable
 from typing import Any
 
-from dace import SDFG, dtypes, properties
+from dace import SDFG, dtypes, library, properties
 from dace.codegen import common
+from dace.config import Config
 from dace.libraries.blas.environments import intel_mkl as mkl
 from dace.libraries.blas.environments import openblas
 from dace.libraries.fft import environments as fft_environments
@@ -17,6 +18,39 @@ from dace.sdfg.scope import is_devicelevel_gpu_kernel
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.canonicalize.libnode_parallelism import apply_cpu_library_parallelism
+
+#: Implementations that call a library on the host, or loop there.
+HOST_LIBRARIES = frozenset({"CPU", "FFTW3", "HPTT", "LIBXSMM", "MKL", "OpenBLAS", "OpenMP", "PBLAS", "TBLIS"})
+
+
+def calls_host_library(node: nodes.LibraryNode) -> bool:
+    """Whether ``node`` expands to host code: with the implementation it has, else with its default, as
+    :meth:`~dace.sdfg.nodes.LibraryNode.expand` resolves it."""
+    implementation = node.implementation or type(node).default_implementation
+    if implementation is None:
+        name = type(node)._dace_library_name
+        implementation = library._DACE_REGISTERED_LIBRARIES[name].default_implementation
+        if implementation is None and name in Config.get("library"):
+            implementation = Config.get("library", name, "default_implementation")
+    return implementation in HOST_LIBRARIES
+
+
+def replace_host_libraries_on_device(sdfg: SDFG) -> None:
+    """Gives each library node that is scheduled on the device and would call a host library, which cannot read device
+    memory, a device implementation. Raises if there is none."""
+
+    def misplaced(node: nodes.LibraryNode, state: SDFGState) -> bool:
+        return node.schedule in dtypes.GPU_SCHEDULES and calls_host_library(node)
+
+    if not any(isinstance(n, nodes.LibraryNode) and misplaced(n, s) for n, s in sdfg.all_nodes_recursive()):
+        return
+    SetFastImplementations(dtypes.DeviceType.GPU).set_implementations(sdfg, misplaced)
+    left = [n.label for n, s in sdfg.all_nodes_recursive() if isinstance(n, nodes.LibraryNode) and misplaced(n, s)]
+    if left:
+        raise NotImplementedError(
+            f"the library calls {left} have no implementation for the GPU backend: give them one, or "
+            "move the call out of the offloaded program"
+        )
 
 
 def find_fast_library(device: dtypes.DeviceType) -> list[str]:
