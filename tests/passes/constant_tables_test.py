@@ -649,6 +649,19 @@ def test_a_table_with_a_symbolic_extent_and_a_constant_size_stays_a_container():
     assert not fold_literal_fills(sdfg)
 
 
+# Reproducer (never remove): OverflowError, a negative literal in an unsigned table (spcl/dace #2553)
+def test_a_negative_literal_in_an_unsigned_table_wraps_around():
+    sdfg = dace.SDFG("unsigned_table")
+    sdfg.add_transient("table", [2], dace.uint64)
+    state = sdfg.add_state()
+    table = state.add_write("table")
+    for index, value in enumerate((-1, 3)):
+        literal = state.add_tasklet(f"literal_{index}", {}, {"o"}, f"o = {value}")
+        state.add_edge(literal, "o", table, None, dace.Memlet(f"table[{index}]"))
+    assert fold_literal_fills(sdfg) == ["table"]
+    assert sdfg.constants["table"].tolist() == [2**64 - 1, 3]
+
+
 if __name__ == "__main__":
     test_a_literal_table_becomes_a_constant_and_computes_the_same(False)
     test_a_literal_table_becomes_a_constant_and_computes_the_same(True)
@@ -690,3 +703,4 @@ if __name__ == "__main__":
     test_an_affine_table_is_its_line()
     test_arithmetic_on_a_read_element_of_an_int64_table_stays_int64()
     test_a_table_with_a_symbolic_extent_and_a_constant_size_stays_a_container()
+    test_a_negative_literal_in_an_unsigned_table_wraps_around()

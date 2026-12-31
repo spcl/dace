@@ -95,7 +95,7 @@ def fold_literal_fills(sdfg: SDFG) -> list[str]:
         desc = sdfg.arrays[name]
         values = np.zeros(int(desc.total_size), dtype=desc.dtype.type)
         for index, value in writes.values():
-            values[index] = value
+            values[index] = np.asarray(value).astype(desc.dtype.type)  # -1 in an unsigned table wraps, as in C
         shape = tuple(int(extent) for extent in desc.shape)
         sdfg.add_constant(name, values.reshape(shape) if len(shape) > 1 else values, desc)
         for tasklet in writes:
