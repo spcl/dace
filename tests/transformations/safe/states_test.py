@@ -85,19 +85,96 @@ def test_merge_states_with_a_container_that_both_only_read():
     check_result(sdfg)
 
 
-def test_merge_states_refuses_second_writer():
+def test_merge_states_keeps_a_read_before_a_later_write():
     sdfg, states = make_program("merge_states_second_writer")
     # ``increment`` reads ``tmp``; with ``triple`` merged into it, the state after it is ``accumulate``
     assert merge_states(states[1], states[2]) is True
     before = serialize.dumps(sdfg.to_json())
-    # ``accumulate`` updates ``tmp`` in place: its write has to come after the read of ``increment``
+    # ``accumulate`` updates ``tmp`` in place. Nothing in one state would make this write wait for the read of
+    # ``increment``, whose result goes elsewhere.
     refusal = merge_states(states[1], states[3])
-    assert "The second state writes a container that the first state uses" in str(refusal)
-    # ``accumulate`` has a read and a write access node of ``tmp``
-    refusal = merge_states(states[3], states[4])
-    assert "several access nodes" in str(refusal)
+    assert "A use of a container in the first state is not ordered before a write of the second" in str(refusal)
     assert serialize.dumps(sdfg.to_json()) == before
+    # ``accumulate`` has a read and a write access node of ``tmp``; ``copy`` reads from the one that comes last
+    assert merge_states(states[3], states[4]) is True
+    assert len([node for node in states[3].data_nodes() if node.data == "tmp"]) == 2
     check_result(sdfg)
+
+
+def make_update_program(name: str) -> tuple[SDFG, list[SDFGState]]:
+    """
+    Builds an SDFG with three states in a row: ``tmp = A + B`` (reads ``A``), ``A = 2 * tmp`` (writes ``A`` from the
+    value that the first state computed), and ``B = A + B`` (reads what the second state wrote, updates ``B``).
+    """
+    sdfg = SDFG(name)
+    for container in ("A", "B"):
+        sdfg.add_array(container, [N], dace.float64)
+    sdfg.add_transient("tmp", [N], dace.float64)
+    states = [sdfg.add_state(label) for label in ("add", "store", "update")]
+    for state, target in ((states[0], "tmp"), (states[2], "B")):
+        state.add_mapped_tasklet(
+            f"add_into_{target}",
+            {"i": "0:N"},
+            {"left": Memlet("A[i]"), "right": Memlet("B[i]")},
+            "result = left + right",
+            {"result": Memlet(f"{target}[i]")},
+            external_edges=True,
+        )
+    add_elementwise(states[1], "store", "tmp", "A", "2 * value")
+    for source, destination in zip(states, states[1:]):
+        sdfg.add_edge(source, destination, InterstateEdge())
+    sdfg.validate()
+    return sdfg, states
+
+
+def check_update_result(sdfg: SDFG) -> None:
+    """Validates the SDFG of :func:`make_update_program`, runs it and compares the outputs with the reference."""
+    sdfg.validate()
+    generator = numpy.random.default_rng(29)
+    A, B = generator.random(8), generator.random(8)
+    expected_A = 2 * (A + B)
+    expected_B = expected_A + B
+    sdfg(A=A, B=B, N=8)
+    assert numpy.allclose(A, expected_A)
+    assert numpy.allclose(B, expected_B)
+
+
+def test_merge_states_orders_a_write_after_the_read_it_depends_on():
+    """
+    The second state overwrites what the first state read. The value it writes is computed from that read, so the
+    path through ``tmp`` keeps the order. The third state then reads from the access node that was written, and
+    updates ``B``, which the merged state read before.
+    """
+    sdfg, states = make_update_program("merge_states_update")
+    check_update_result(sdfg)
+    assert merge_states(states[0], states[1]) is True
+    check_update_result(sdfg)
+    assert merge_states(states[0], states[2]) is True
+    assert sdfg.number_of_nodes() == 1
+    check_update_result(sdfg)
+
+
+def test_merge_states_refuses_a_write_that_nothing_orders():
+    """
+    The first state copies ``B`` into ``C``; the second overwrites ``B`` with something that does not depend on the
+    copy. In one state, the two could run in either order.
+    """
+    sdfg = SDFG("merge_states_unordered_write")
+    for container in ("A", "B", "C"):
+        sdfg.add_array(container, [N], dace.float64)
+    states = [sdfg.add_state(label) for label in ("keep", "overwrite")]
+    add_elementwise(states[0], "keep", "B", "C", "value")
+    add_elementwise(states[1], "overwrite", "A", "B", "value + 1")
+    sdfg.add_edge(states[0], states[1], InterstateEdge())
+    sdfg.validate()
+    before = serialize.dumps(sdfg.to_json())
+    refusal = merge_states(states[0], states[1])
+    assert "A use of a container in the first state is not ordered before a write of the second" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    sdfg.arrays["B"].may_alias = True
+    add_elementwise(states[1], "unrelated", "A", "A", "value")
+    assert "may share its memory" in str(merge_states(states[0], states[1]))
 
 
 def test_merge_states_refuses_other_control_flow():
@@ -165,7 +242,9 @@ def test_merge_states_moves_nested_sdfgs():
 if __name__ == "__main__":
     test_merge_states_joins_writer_and_reader()
     test_merge_states_with_a_container_that_both_only_read()
-    test_merge_states_refuses_second_writer()
+    test_merge_states_keeps_a_read_before_a_later_write()
+    test_merge_states_orders_a_write_after_the_read_it_depends_on()
+    test_merge_states_refuses_a_write_that_nothing_orders()
     test_merge_states_refuses_other_control_flow()
     test_merge_states_refuses_side_effects_in_both_states()
     test_merge_states_moves_nested_sdfgs()
