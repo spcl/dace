@@ -2,6 +2,7 @@
 """Unit tests for the GPU to-device transformation."""
 
 import re
+import warnings
 
 import numpy as np
 import pytest
@@ -309,6 +310,16 @@ def test_a_stream_argument_stays_on_the_host():
     assert filter_into(stream_is_argument=True).apply_transformations(GPUTransformSDFG) == 0
 
 
+# Reproducer (never remove): a program with a stream argument stayed on the CPU without a word (#2259 review 8, G4)
+def test_a_stream_argument_is_reported():
+    sdfg = filter_into(stream_is_argument=True)
+    sdfg.add_state_after(sdfg.start_state)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sdfg.apply_gpu_transformations()
+    assert [str(w.message).count("stream arguments ['S']") for w in caught] == [1], [str(w.message) for w in caught]
+
+
 # Reproducer (never remove): the new generator refused a queue that lies over an array (#2259, sample explicit/filter.py)
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_a_stream_into_an_array_is_not_copied(implementation: str):
@@ -336,5 +347,6 @@ if __name__ == "__main__":
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()
     test_a_free_tasklet_keeps_its_ordering_edges()
     test_a_stream_argument_stays_on_the_host()
+    test_a_stream_argument_is_reported()
     for implementation in ("old", "new"):
         test_a_stream_into_an_array_is_not_copied(implementation)

@@ -203,16 +203,22 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
         # Matches anything
         return [sd.SDFG("_")]
 
+    @staticmethod
+    def stream_arguments(sdfg: sd.SDFG) -> list[str]:
+        """The stream arguments of ``sdfg`` in host memory, with which this transformation does not apply."""
+        return [
+            name
+            for name, desc in sdfg.arrays.items()
+            if isinstance(desc, data.Stream) and not desc.transient and desc.storage != dtypes.StorageType.GPU_Global
+        ]
+
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         for node, _ in sdfg.all_nodes_recursive():
             # Consume scopes are currently unsupported
             if isinstance(node, (nodes.ConsumeEntry, nodes.ConsumeExit)):
                 return False
         # The queue of a stream argument cannot be copied to the device and back like an array
-        if any(
-            isinstance(desc, data.Stream) and not desc.transient and desc.storage != dtypes.StorageType.GPU_Global
-            for desc in sdfg.arrays.values()
-        ):
+        if self.stream_arguments(sdfg):
             return False
 
         for state in sdfg.states():
