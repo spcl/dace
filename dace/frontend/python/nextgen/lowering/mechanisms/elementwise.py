@@ -12,6 +12,7 @@ from typing import Any
 import numpy
 
 from dace import data, dtypes, subsets, symbolic
+from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.common import InvalidProgram
 from dace.frontend.python.iterators import BINARY_OPERATORS
@@ -102,8 +103,9 @@ def _check_operands_of_operator(value: ast.BinOp, statement: ast.stmt, state: Lo
     Emits a check for operands that are an error in Python or NumPy and have an undefined result in C++: a zero divisor
     of a Python number.
 
-    There is no check if the operands are known to be valid, nor in each iteration of a map. The size of an array is
-    assumed to be large enough for the program (as in ``1 / (N - 1)``).
+    A divisor that is not a constant is only checked if ``frontend.strict_python`` is enabled, since a loop that contains
+    a check is not converted to a map. There is no check if the operands are known to be valid, nor in each iteration of
+    a map. The size of an array is assumed to be large enough for the program (as in ``1 / (N - 1)``).
     """
     if state.emitter.in_dataflow_scope:
         return
@@ -126,6 +128,8 @@ def _check_operands_of_operator(value: ast.BinOp, statement: ast.stmt, state: Lo
         if is_size or not all(isinstance(each, (int, float, complex)) for each in operand_values):
             return
         if operand.kind == "constant" and operand.value != 0:
+            return
+        if operand.kind != "constant" and not Config.get_bool("frontend", "strict_python"):
             return
         if operand.kind == "symbolic" and (is_nonnegative(f"{code} - 1") or is_nonnegative(f"-{code} - 1")):
             return

@@ -166,8 +166,9 @@ def _run(p, call):
 def run_probe(name, nextgen=True):
     # Without strict mode, a program that cannot be compiled runs in CPython, which would hide the failure
     os.environ.setdefault("DACE_frontend_strict_fallback", "1")
-    # Slices out of range would access other memory, so that the result of a probe would differ between runs
-    os.environ.setdefault("DACE_frontend_runtime_slice_checks", "1")
+    # Slices out of range would access other memory, so that the result of a probe would differ between runs, and
+    # probes expect the exceptions of Python for divisions by zero
+    os.environ.setdefault("DACE_frontend_strict_python", "1")
     import dace
 
     dace.Config.set("frontend", "use_nextgen", value=nextgen)

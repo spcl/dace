@@ -22,7 +22,7 @@ P = dace.symbol("P")
 def _options(checks=True, nextgen=True):
     with (
         dace.config.set_temporary("frontend", "strict_fallback", value=True),
-        dace.config.set_temporary("frontend", "runtime_slice_checks", value=checks),
+        dace.config.set_temporary("frontend", "strict_python", value=checks),
         dace.config.set_temporary("frontend", "use_nextgen", value=nextgen),
         warnings.catch_warnings(),
     ):

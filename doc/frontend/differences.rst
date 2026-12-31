@@ -209,10 +209,14 @@ What still differs from Python
   after the end of the array if the last block is not complete. Use ``a[i:min(i + k, n)]`` in this case. Slices without
   elements, and negative bounds that count from the end, have the same meaning as in Python.
 
-  To find such errors, set the ``frontend.runtime_slice_checks`` configuration entry to ``True``. The program then checks
+  To find such errors, set the ``frontend.strict_python`` configuration entry to ``True``. The program then checks
   the bounds each time before it uses a slice, unless they are known to be in the array, and raises an ``IndexError``. The
   checks cost time, and a loop that contains one is not converted to a map. To avoid a check, state the range
   (``assert 0 <= n`` and ``assert n <= a.shape[0]``).
+- A division of Python numbers by zero (``/``, ``//`` and ``%``) does not raise a ``ZeroDivisionError``, unless the divisor
+  is the constant zero: a floating-point division gives infinity or NaN, as for NumPy scalars and arrays, and the result of
+  an integer division is undefined. With ``frontend.strict_python``, the program checks each divisor that is not known to
+  be nonzero, and raises the exception. As for slices, a loop that contains such a check is not converted to a map.
 - ``np.add.at(a, indices, b)`` and the same method of ``multiply``, ``minimum``, ``maximum``, ``bitwise_and``,
   ``bitwise_or``, ``bitwise_xor``, ``logical_and`` and ``logical_or`` update the array in any order, which can change
   rounding errors.

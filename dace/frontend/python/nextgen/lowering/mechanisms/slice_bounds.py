@@ -2,7 +2,7 @@
 """
 Finds slices that are not in the dimension they refer to. In Python, such a slice ends with the array, but DaCe programs
 would access memory outside of it. This is an error when the program is parsed if it can be proven. Otherwise, the
-program checks the bounds each time before it uses the slice if ``frontend.runtime_slice_checks`` is enabled, and does
+program checks the bounds each time before it uses the slice if ``frontend.strict_python`` is enabled, and does
 not check them if it is not.
 
 A check is a branch that leaves the program. Transformations such as ``LoopToMap`` do not apply to a loop that contains
@@ -32,7 +32,7 @@ _Range = tuple[Any, Any, int, Any]
 def check_slices(access: MemletExpr, node: ast.Subscript, descriptor: data.Data, state: LoweringState) -> None:
     """
     Checks the bounds of the slices in a subscript: when the program is parsed if the result is known, and otherwise when
-    it runs, if ``frontend.runtime_slice_checks`` is enabled.
+    it runs, if ``frontend.strict_python`` is enabled.
 
     :param access: The result of :meth:`.AccessInference.parse_access` for the subscript.
     :param node: The subscript.
@@ -47,7 +47,7 @@ def check_slices(access: MemletExpr, node: ast.Subscript, descriptor: data.Data,
         violations.update(dict.fromkeys(_violations(_in_repository(bound, state), size, in_range)))
         state.context.assume_in_range(bound, size)
         axes[axis] = None
-    if not violations or not Config.get_bool("frontend", "runtime_slice_checks"):
+    if not violations or not Config.get_bool("frontend", "strict_python"):
         return
     ranges = []
     for axis in axes:

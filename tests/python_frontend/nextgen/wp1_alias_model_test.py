@@ -616,7 +616,7 @@ def test_program(function, arguments, callbacks):
         assert _equal(expected, compiled(*given))
         assert all(map(_equal, expected_arguments, given))
         # Checks of slices raise exceptions, which SDFGs represent like callbacks
-        with dace.config.set_temporary("frontend", "runtime_slice_checks", value=False):
+        with dace.config.set_temporary("frontend", "strict_python", value=False):
             sdfg = compiled.to_sdfg(*[create() for create in arguments], simplify=False)
     assert sum(isinstance(each, dtypes.callback) for each in sdfg.symbols.values()) == callbacks
 

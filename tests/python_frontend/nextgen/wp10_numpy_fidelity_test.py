@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.transformation.interstate import LoopToMap
 
 N, M = dace.symbol("N"), dace.symbol("M")
 
@@ -345,8 +346,46 @@ def test_division(operands):
     def modulo(a, b):
         return a % b
 
-    for each in (divide, floor, modulo):
-        compare(each, *operands)
+    with dace.config.set_temporary("frontend", "strict_python", value=True):
+        for each in (divide, floor, modulo):
+            compare(each, *operands)
+
+
+def test_division_by_zero_is_not_checked_by_default():
+    """Without ``frontend.strict_python``, only a constant zero divisor raises an exception."""
+
+    @dace.program
+    def divide(a, b):
+        return a / b
+
+    @dace.program
+    def constant(a):
+        return a / 0
+
+    assert np.isinf(divide(5.0, 0.0))
+    assert divide(5.0, 2.0) == 2.5
+    with pytest.raises(ZeroDivisionError):
+        constant(5.0)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_loop_with_division_becomes_a_map(strict):
+    """The check of a divisor is a branch that leaves the program, so that the loop stays a loop in the strict mode."""
+
+    @dace.program
+    def program(A: dace.float64[20], B: dace.float64[20], s, t):
+        for i in range(A.shape[0]):
+            A[i] = B[i] * (t / s)
+
+    A, B = np.zeros(20), np.arange(20.0)
+    with dace.config.set_temporary("frontend", "strict_python", value=strict):
+        sdfg = program.to_sdfg(A, B, 4.0, 2.0, simplify=True)
+        assert sdfg.apply_transformations_repeated(LoopToMap) == (0 if strict else 1)
+        sdfg(A=A, B=B, s=4.0, t=2.0)
+        assert np.allclose(A, B * 0.5)
+        if strict:
+            with pytest.raises(ZeroDivisionError):
+                sdfg(A=A, B=B, s=0.0, t=2.0)
 
 
 def test_division_of_numpy_integers_by_zero():
@@ -365,7 +404,8 @@ def test_division_in_inlined_program():
         return divide(a, b) + 1
 
     compare(program, 1.0, 2.0)
-    compare(program, 1.0, 0.0)
+    with dace.config.set_temporary("frontend", "strict_python", value=True):
+        compare(program, 1.0, 0.0)
 
 
 def test_boolean_arithmetic():
@@ -402,10 +442,11 @@ def test_type_of_argument_is_not_cached():
     def program(a, b):
         return a / b
 
-    with np.errstate(all="ignore"):
-        assert np.isinf(program(np.float64(1), np.float64(0)))
-    with pytest.raises(ZeroDivisionError):
-        program(1.0, 0.0)
+    with dace.config.set_temporary("frontend", "strict_python", value=True):
+        with np.errstate(all="ignore"):
+            assert np.isinf(program(np.float64(1), np.float64(0)))
+        with pytest.raises(ZeroDivisionError):
+            program(1.0, 0.0)
 
 
 def test_integers_out_of_bounds():

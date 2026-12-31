@@ -865,20 +865,28 @@ required:
                     only indices that are always negative count from the end.
                     Only applies to the new Python frontend.
 
-            runtime_slice_checks:
+            strict_python:
                 type: bool
-                title: Runtime checks of slice bounds
+                title: Strict Python mode
                 default: false
                 description: >
-                    If enabled, a program raises an ``IndexError`` each time
-                    before it uses a slice whose bounds are outside of the
-                    array, as a mode to find errors. All bounds that may be out
-                    of range according to the surrounding loops and maps,
-                    conditions, and assertions are checked. A loop that
-                    contains a check is not converted to a map. If disabled,
-                    such slices access memory outside of the array. Slices that
-                    are always out of range are errors in both cases. Only
-                    applies to the new Python frontend.
+                    A mode to find errors, in which a program raises the
+                    exceptions of Python for values that are only known when it
+                    runs. If enabled, the program (1) raises an ``IndexError``
+                    each time before it uses a slice whose bounds are outside
+                    of the array, for all bounds that may be out of range
+                    according to the surrounding loops and maps, conditions,
+                    and assertions; and (2) raises a ``ZeroDivisionError``
+                    before it divides a Python number by zero (``/``, ``//``
+                    and ``%``), unless the divisor is known to be nonzero. A
+                    loop that contains such a check is not converted to a map,
+                    so that programs can run slower. If disabled (default),
+                    there are no such checks: a slice out of range accesses
+                    memory outside of the array, a floating-point division by
+                    zero gives infinity or NaN as in NumPy, and an integer
+                    division by zero is undefined. Slices that are always out of
+                    range are errors, and a division by a constant zero raises,
+                    in both cases. Only applies to the new Python frontend.
 
             verbose_errors:
                 type: bool

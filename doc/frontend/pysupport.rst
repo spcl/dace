@@ -163,9 +163,10 @@ Supported
 Supported. Notable differences compared to the expected Python result:
 
 - The modulo operator follows Python's (floored) semantics; it is emitted as ``PyMod`` (see :ref:`division-modulo`)
-- A division by zero raises a ``ZeroDivisionError`` if both operands are Python numbers. NumPy scalars and arrays have the
-  result of NumPy. There is no check in a ``dace.map``, and sizes of arrays (``1 / (N - 1)``) are assumed to be large
-  enough.
+- A division of Python numbers by the constant zero raises a ``ZeroDivisionError``. Other divisors are only checked if
+  the ``frontend.strict_python`` configuration entry is enabled (see :ref:`frontend-differences`). NumPy scalars
+  and arrays have the result of NumPy. There is no check in a ``dace.map``, and sizes of arrays (``1 / (N - 1)``) are
+  assumed to be large enough.
 
 6.8 Shifting operations
 ^^^^^^^^^^^^^^^^^^^^^^^
