@@ -1859,6 +1859,11 @@ def fixed_thread_count(map: nodes.Map) -> int:
     return map.schedule.num_threads if map.schedule in dtypes.CPU_SCHEDULES else 0
 
 
+def fixed_block_size(map: nodes.Map) -> tuple[int, ...] | None:
+    """The thread-block size the map fixes; ``None`` if it fixes none, or for a map that is no kernel (yet)."""
+    return map.schedule.block_size if map.schedule in dtypes.GPU_KERNEL_SCHEDULES else None
+
+
 def share_out_past_leading_small_axes(
     state: SDFGState, map_entry: nodes.MapEntry, resolver: SymbolResolver | None = None
 ) -> nodes.MapEntry | None:

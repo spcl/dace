@@ -44,7 +44,7 @@ from dace.sdfg import nodes
 from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_collapse import MapCollapse
-from dace.transformation.helpers import extract_map_dims, permute_map, redirect_edge, small_map_axes
+from dace.transformation.helpers import extract_map_dims, fixed_block_size, permute_map, redirect_edge, small_map_axes
 from dace.transformation.passes.analysis.owner_axes import owned_by_iteration
 from dace.transformation.passes.gpu_specialization.order_kernel_axes import depends_on_order
 from dace.transformation.passes.minimize_access_strides import access_begins, min_stride_order
@@ -398,7 +398,7 @@ def order_collapsed_axes(state: SDFGState, kernel: nodes.MapEntry) -> None:
     """Put the grid axes of a collapsed ``kernel`` in stride order: the collapse prepends the outer axis, which may
     walk a smaller stride than the ones it now precedes (``for jk: for (jb, jc): a[jb, jk, jc]``). The last axis
     stays. A block with rows of threads was chosen for its axes, so it keeps the order."""
-    block = kernel.map.schedule.block_size
+    block = fixed_block_size(kernel.map)
     if block is not None and any(int(threads) > 1 for threads in block[1:]):
         return
     params = list(kernel.map.params)

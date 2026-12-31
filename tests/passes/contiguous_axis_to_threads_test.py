@@ -16,7 +16,10 @@ import pytest
 import dace
 from dace import dtypes
 from dace.sdfg import nodes
-from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import ContiguousAxisToThreads
+from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads import (
+    ContiguousAxisToThreads,
+    order_collapsed_axes,
+)
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import gpu_specialize_offloaded
 from dace.transformation.passes.gpu_specialization.sequentialize_nested_device_scopes import (
     SequentializeNestedDeviceScopes,
@@ -282,6 +285,16 @@ def test_the_collapsed_axes_are_in_stride_order():
     assert entry.map.params == ["b", "k", "l"], entry.map.params
 
 
+# Reproducer (never remove): ahead of the offload a map has no block size, and asking for it raised (kmeans, qe_regterg)
+def test_the_axes_of_a_map_without_a_kernel_schedule_are_ordered():
+    sdfg = level_over_block_cell_nest()
+    (state,) = sdfg.states()
+    entry = next(n for n in state.nodes() if isinstance(n, nodes.MapEntry) and n.map.label == "inner")
+    assert entry.map.schedule == dtypes.ScheduleType.Default
+    order_collapsed_axes(state, entry)
+    assert entry.map.params == ["b", "l"]
+
+
 def reference(builder, inputs):
     a = inputs.get("a")
     return {
@@ -308,6 +321,7 @@ def test_the_collapsed_kernel_computes_what_the_nest_computed(builder):
 
 if __name__ == "__main__":
     test_the_collapsed_axes_are_in_stride_order()
+    test_the_axes_of_a_map_without_a_kernel_schedule_are_ordered()
     import sys
 
     sys.exit(pytest.main([__file__, "-q"]))
