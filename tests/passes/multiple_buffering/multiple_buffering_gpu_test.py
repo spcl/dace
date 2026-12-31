@@ -96,7 +96,7 @@ def test_shared_tiles_code_structure():
     assert (
         main.index("__syncthreads()")
         < main.index("BlockCollective3D")
-        < main.index(f"buf[(j + ({TILE} * ((t / {TILE}) % 3)))]")
+        < main.index(f"buf[buf_idx(((t / {TILE}) % 3), j)]")
     )
     # Plain copies stay synchronous
     assert "mbarrier" not in code

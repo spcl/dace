@@ -22,8 +22,18 @@ from dace.transformation.passes.memlet_access_policy_lowering import LowerMemlet
 N = dace.symbol("N")
 
 
+def plain_accesses(code: str) -> str:
+    """``code`` with ``A[A_idx(i)]`` as ``A[i]`` for the flat pointers, whose index helper returns its argument."""
+
+    def plain(match: re.Match) -> str:
+        index = match[1]
+        return f"[{index}]" if index.isidentifier() or index.startswith("(") else f"[({index})]"
+
+    return re.sub(r"\[__dace_flat_\w+_idx\(((?:[^()]|\([^()]*\))*)\)\]", plain, code)
+
+
 def _code(sdfg: dace.SDFG) -> str:
-    return "\n".join(c.clean_code for c in sdfg.generate_code())
+    return plain_accesses("\n".join(c.clean_code for c in sdfg.generate_code()))
 
 
 def _policy_memlets(sdfg: dace.SDFG):
@@ -537,7 +547,7 @@ def test_gpu_kernel_loop_gets_cursors_in_kernel_code(backend):
         low = LowerMemletAccessPolicies().apply_pass(sdfg, {})
         assert low["cursors"] >= 1
         sdfg.validate()
-        gpu_code = [c.clean_code for c in sdfg.generate_code() if c.title == "CUDA"][0]
+        gpu_code = plain_accesses([c.clean_code for c in sdfg.generate_code() if c.title == "CUDA"][0])
         assert "__global__" in gpu_code
         header = _for_header(gpu_code)
         loop = [l for l in _loops(sdfg) if _cursors(l)][0]
