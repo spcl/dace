@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import dace
 from dace import dtypes, library, nodes
+from dace.libraries.standard.environments.cuda import BlockShare
 from dace.libraries.standard.nodes.copy.common import (
     INPUT_CONNECTOR_NAME,
     OUTPUT_CONNECTOR_NAME,
@@ -33,7 +34,7 @@ class ExpandSharedMemoryCollective(ExpandTransformation):
     the thread-block-level operation. Shared <-> Register goes through ``MappedTasklet`` instead
     (auto selector routes it there)."""
 
-    environments = []
+    environments = [BlockShare]
 
     @staticmethod
     def expansion(node, parent_state, parent_sdfg):

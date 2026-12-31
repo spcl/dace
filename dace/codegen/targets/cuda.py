@@ -33,6 +33,7 @@ from dace.codegen.targets.cpp import (
 from dace.codegen.targets.experimental_cpu import hands_on_unchanged
 from dace.config import Config
 from dace.frontend import operations
+from dace.libraries.standard.environments.cuda import BlockShare
 from dace.libraries.standard.nodes.sync import SyncScope, has_grid_sync, sync_code
 from dace.sdfg import (
     SDFG,
@@ -2162,7 +2163,16 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                     if any(sdfg.arrays[n.data].storage == dtypes.StorageType.Register for n in written_nodes):
                         write_scope = "thread"
 
-                    if write_scope == "grid":
+                    # Each thread of the block does a part of such work
+                    shared = any(
+                        isinstance(n, nodes.Tasklet) and BlockShare.full_class_path() in n.environments
+                        for n, _ in c.all_nodes_recursive()
+                    )
+                    if shared and write_scope == "grid":
+                        callsite_stream.write("if (blockIdx.x == 0) {  // sub-graph begin", cfg, state.block_id)
+                    elif shared:
+                        callsite_stream.write("{  // subgraph begin", cfg, state.block_id)
+                    elif write_scope == "grid":
                         callsite_stream.write(
                             "if (blockIdx.x == 0 && threadIdx.x == 0) {  // sub-graph begin", cfg, state.block_id
                         )

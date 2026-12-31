@@ -32,3 +32,24 @@ class CUDA:
     init_code = ""
     finalize_code = ""
     dependencies = []
+
+
+@dace.library.environment
+class BlockShare:
+    """Needs nothing, and only says of its tasklets that every thread of the block must run them, as each does a part
+    (e.g., copies a part of the elements)."""
+
+    cmake_minimum_version = None
+    cmake_packages = []
+    cmake_variables = {}
+    cmake_includes = []
+    cmake_libraries = []
+    cmake_compile_flags = []
+    cmake_link_flags = []
+    cmake_files = []
+
+    headers = []
+    state_fields = []
+    init_code = ""
+    finalize_code = ""
+    dependencies = []

@@ -11,6 +11,7 @@ from ordered_set import OrderedSet
 
 import dace
 from dace import SDFG, data, dtypes, properties, subsets, symbolic
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.sync import Sync, SyncScope, has_grid_sync
 from dace.optionals import required
 from dace.sdfg import nodes, propagation
@@ -105,6 +106,31 @@ def write_scope(sdfg: SDFG, state: SDFGState, component: list[nodes.Node]) -> st
     if storages & {dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned}:
         return "grid"
     return "thread"
+
+
+def copies_with_the_block(state: SDFGState, component: list[nodes.Node]) -> bool:
+    """Whether all threads of a block must run ``component``: a copy from or to shared memory is divided among them.
+
+    :raises NotImplementedError: Another part of it must run once."""
+    copies: list[bool] = []
+    for node, parent in StateSubgraphView(state, component).all_nodes_recursive():
+        if isinstance(node, (nodes.Tasklet, nodes.LibraryNode)):
+            ends = [edge.data.data for edge in parent.all_edges(node) if not edge.data.is_empty()]
+        elif isinstance(node, nodes.AccessNode):
+            # Copies that are no library nodes yet
+            into = [e.dst for e in parent.out_edges(node) if isinstance(e.dst, nodes.AccessNode)]
+            ends = [end.data for end in (node, *into)] if into else []
+        else:
+            continue
+        shared = any(parent.sdfg.arrays[name].storage == dtypes.StorageType.GPU_Shared for name in ends)
+        if ends:
+            copies.append(shared and isinstance(node, (CopyLibraryNode, nodes.AccessNode)))
+    if any(copies) and not all(copies):
+        raise NotImplementedError(
+            f"State {state.label} of a persistent kernel holds a copy of shared memory, which every thread of the block "
+            "runs, and code that one thread runs. Put them into states of their own."
+        )
+    return any(copies)
 
 
 def share_among_threads(sdfg: SDFG, written: list[str]) -> None:
@@ -523,7 +549,8 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
     def synchronize(self, sdfg: SDFG, id_state: SDFGState | None, ids: dict[str, str]) -> None:
         """Runs the map-free parts of the states of ``sdfg`` where codegen would and puts a grid barrier after every
         state, also in the NestedSDFGs that hold maps."""
-        conditions = {"grid": f"{ids['blk']} == 0 and {ids['tid']} == 0", "block": f"{ids['tid']} == 0"}
+        first_block = f"{ids['blk']} == 0"
+        conditions = {"grid": f"{first_block} and {ids['tid']} == 0", "block": f"{ids['tid']} == 0"}
         for state in [s for s in sdfg.states() if s is not id_state]:
             separate_mapped_code(state)
         for state in [s for s in sdfg.states() if s is not id_state]:
@@ -542,12 +569,13 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
                             self.synchronize(node.sdfg, None, ids)
                     continue
                 scope = write_scope(sdfg, state, component_nodes)
-                if scope == "thread":
+                together = copies_with_the_block(state, component_nodes)
+                if scope == "thread" or (together and scope == "block"):
                     continue
                 # Guarded ahead of the rest of the state, which it does not depend on
                 whole = len(component_nodes) == state.number_of_nodes()
                 part = state if whole else helpers.state_fission(SubgraphView(state, component_nodes))
-                guard = guard_block(region, part, conditions[scope])
+                guard = guard_block(region, part, first_block if together else conditions[scope])
                 if whole:
                     last = guard
                     break
