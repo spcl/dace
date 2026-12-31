@@ -8,7 +8,7 @@ from dace import dtypes, symbolic
 from dace.sdfg import SDFG, nodes
 from dace.transformation.dataflow import MapExpansion, MapToForLoop
 from dace.transformation.helpers import get_internal_scopes
-from dace.transformation.passes.fusion_inline import InlineSDFGs
+from dace.transformation.passes.offloading.viewed_arguments import inline_nested_sdfgs
 
 
 def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_size: int) -> int:
@@ -31,7 +31,7 @@ def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_si
             if named:
                 host_maps.update(entry.guid for entry in inner)
         MapToForLoop.apply_to(sdfg, map_entry=found)
-        InlineSDFGs().apply_pass(sdfg, {})
+        inline_nested_sdfgs(sdfg)
         loops += 1
     return loops
 

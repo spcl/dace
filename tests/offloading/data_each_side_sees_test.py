@@ -110,7 +110,7 @@ def test_the_path_without_a_kernel_fills_what_the_host_reads_next():
         before = {pair for s in sdfg.nodes() if isinstance(s, dace.SDFGState) for pair in state_copies(s)}
         assert ("T", "host_T") in before or (
             branch.branches[-1][0] is None
-            and all(any(("T", "host_T") in state_copies(s) for s in arm.all_states()) for arm in arms)
+            and all(any(("T", "host_T") in state_copies(s) for s in arm.states()) for arm in arms)
         )
 
 

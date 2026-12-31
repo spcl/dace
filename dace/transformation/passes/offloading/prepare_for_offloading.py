@@ -26,6 +26,7 @@ from dace.transformation.passes.offloading.single_element import (
     device_scalars_to_arrays,
     read_elements_in_kernels,
 )
+from dace.transformation.passes.offloading.viewed_arguments import inline_nested_sdfgs
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
 
@@ -79,7 +80,8 @@ class PrepareForOffloading(ppl.Pass):
             raise NotImplementedError(f"offloading does not support the consume scopes {consumes}")
         host_maps = OrderedSet(self.host_maps)
 
-        if launching_maps_to_loops(sdfg, host_maps, self.small_map_size):
+        inlined = inline_nested_sdfgs(sdfg)
+        if launching_maps_to_loops(sdfg, host_maps, self.small_map_size) or inlined:
             ControlFlowRaising().apply_pass(sdfg, {})  # inlining lowers the returns of a body
         refuse_unsupported_control_flow(sdfg)
         folded = FoldConstantTables().apply_pass(sdfg, {}) or {}
@@ -120,7 +122,7 @@ def refuse_unsupported_control_flow(sdfg: SDFG) -> None:
         if isinstance(node, nodes.NestedSDFG)
     ]
     if nested:
-        raise NotImplementedError(f"offloading requires that InlineSDFGs inlines the nested SDFGs {nested}")
+        raise NotImplementedError(f"offloading requires that InlineSDFGs can inline the nested SDFGs {nested}")
     offending = [block.label for block in unstructured_control_flow(sdfg)]
     if offending:
         raise NotImplementedError(
