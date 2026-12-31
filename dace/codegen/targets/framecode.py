@@ -120,6 +120,18 @@ def constant_as_stored(desc: data.Array, value: Any) -> np.ndarray:
     return stored
 
 
+def array_literals(values: np.ndarray) -> list[str]:
+    """The elements of ``values`` as C++ literals. Plain numbers skip the symbolic printer, which takes 20 to 60 us each."""
+    if values.dtype.kind in "iu":
+        # A wider integer needs a suffix
+        plain = values.size == 0 or -(2**31) < int(values.min()) and int(values.max()) < 2**31
+    else:
+        plain = values.dtype in (np.float32, np.float64) and np.isfinite(values).all()
+    if plain:
+        return [repr(value) for value in values.ravel().tolist()]
+    return [sym2cpp(value) for value in values.flat]
+
+
 class DaCeCodeGenerator:
     """DaCe code generator class that writes the generated code for SDFG
     state machines, and uses a dispatcher to generate code for
@@ -287,7 +299,7 @@ class DaCeCodeGenerator:
                 stored = constant_as_stored(csttype, cstval)
                 const_str = "constexpr " + csttype.dtype.ctype + " " + cstname + "[" + str(stored.size) + "] = {"
                 # Each element as a C++ literal (bool and complex included), at its own width
-                const_str += ", ".join(sym2cpp(stored.flat[i]) for i in range(stored.size))
+                const_str += ", ".join(array_literals(stored))
                 const_str += "};\n"
                 callsite_stream.write(const_str, sdfg)
             elif csttype.dtype in LOW_PRECISION_CONSTANT_TYPES:
