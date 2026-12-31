@@ -83,7 +83,9 @@ class DaCeCodeGenerator:
         # The local constants that hold the pointers to persistent data in the program function while its states are
         # generated (see ``cpp.ptr``)
         self.function_pointers: dict[tuple[SDFG, str], str] = {}
-        self.fsyms: dict[tuple[int, bool], set[str]] = {}
+        # Free symbols by object identity. Each entry holds its object, as the identity of an object that was freed
+        # (e.g., a temporary subgraph view) may be given to another one.
+        self.fsyms: dict[tuple[int, bool], tuple[Any, set[str]]] = {}
         fsyms = self.free_symbols(sdfg)
         self.arglist = sdfg.arglist(scalars_only=False, free_symbols=fsyms)
 
@@ -137,7 +139,7 @@ class DaCeCodeGenerator:
     def free_symbols(self, obj: Any, keep_defined_in_mapping: bool = False):
         k = (id(obj), keep_defined_in_mapping)
         if k in self.fsyms:
-            return self.fsyms[k]
+            return self.fsyms[k][1]
         if keep_defined_in_mapping:
             # The symbols a nested SDFG's header and call pass; interstate edges do not take the flag
             result = obj.used_symbols(all_symbols=False, keep_defined_in_mapping=True)
@@ -145,7 +147,7 @@ class DaCeCodeGenerator:
             result = obj.used_symbols(all_symbols=False)
         else:
             result = obj.free_symbols
-        self.fsyms[k] = result
+        self.fsyms[k] = (obj, result)
         return result
 
     def symbols_defined_at(self, state: SDFGState, node: nodes.Node) -> dict[str, dtypes.typeclass]:
