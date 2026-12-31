@@ -17,6 +17,7 @@ import dace
 from dace import SDFG, SDFGState, data, dtypes, properties
 from dace.config import Config
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.sync import GPU_STREAM, Sync, SyncScope
 from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR as SYNC_STREAM_CONNECTOR
 from dace.memlet import Memlet
@@ -435,13 +436,15 @@ def sink_writes_host_visible_output(state) -> bool:
 
 
 def host_value_of_launch(edge, state: SDFGState) -> str | None:
-    """The host data on ``edge`` if a GPU kernel, or a nested SDFG that may launch one, takes it from an earlier state.
-    The host reads it when it launches the kernel, so the order of the GPU stream does not cover that read. What the
-    state of the launch writes itself, the generator waits for."""
+    """The host data on ``edge`` if a GPU kernel, a library call, or a nested SDFG that may launch one takes it from an
+    earlier state. The host reads it at the launch or call (a coefficient of a BLAS call), so the order of the GPU stream
+    does not cover that read. A copy reads its source on the stream. What the state of the launch writes itself, the
+    generator waits for."""
     if edge.data.is_empty() or both_within_gpu_kernel(state, edge.src, edge.dst):
         return None
     launches = isinstance(edge.dst, nodes.EntryNode) and edge.dst.schedule in dtypes.GPU_KERNEL_SCHEDULES
-    if not launches and not isinstance(edge.dst, nodes.NestedSDFG):
+    calls = isinstance(edge.dst, nodes.LibraryNode) and not isinstance(edge.dst, CopyLibraryNode)
+    if not launches and not calls and not isinstance(edge.dst, nodes.NestedSDFG):
         return None
     if isinstance(edge.src, nodes.AccessNode) and state.in_degree(edge.src) > 0:
         return None

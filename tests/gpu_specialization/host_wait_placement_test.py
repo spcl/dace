@@ -5,6 +5,7 @@ import networkx as nx
 import pytest
 
 import dace
+from dace.libraries.blas import Gemm
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
@@ -206,6 +207,30 @@ def test_launch_with_the_gpu_result_of_an_earlier_state_waits(storage: dace.Stor
     schedule(sdfg, AutoGPUStreamScheduler())
 
     assert sync_state_between(sdfg, copy, launch)
+
+
+# Reproducer (never remove): cuBLAS was called with a coefficient that the copy of an earlier state was still writing
+@pytest.mark.parametrize("storage", [PINNED, dace.StorageType.CPU_Heap])
+def test_a_library_call_with_the_gpu_result_of_an_earlier_state_waits(storage: dace.StorageType):
+    sdfg = dace.SDFG(f"gemm_after_copy_{storage.name}")
+    sdfg.add_array("G", [1], dace.float64, storage=GLOBAL)
+    for name in "ABC":
+        sdfg.add_array(name, [8, 8], dace.float64, storage=GLOBAL)
+    sdfg.add_scalar("alpha", dace.float64, storage=storage, transient=True)
+    copy = sdfg.add_state("copy", is_start_block=True)
+    copy.add_nedge(copy.add_read("G"), copy.add_write("alpha"), dace.Memlet("G[0]"))
+    call = sdfg.add_state_after(copy, "call")
+    gemm = Gemm("gemm", beta=0.0)
+    gemm.add_in_connector("_alpha")
+    call.add_node(gemm)
+    for name, connector in (("A", "_a"), ("B", "_b")):
+        call.add_edge(call.add_read(name), None, gemm, connector, dace.Memlet(f"{name}[0:8, 0:8]"))
+    call.add_edge(call.add_read("alpha"), None, gemm, "_alpha", dace.Memlet("alpha[0]"))
+    call.add_edge(gemm, "_c", call.add_write("C"), None, dace.Memlet("C[0:8, 0:8]"))
+
+    schedule(sdfg, AutoGPUStreamScheduler())
+
+    assert sync_state_between(sdfg, copy, call)
 
 
 def test_two_nested_sdfgs_in_one_sequential_map_share_the_stream_edge():
