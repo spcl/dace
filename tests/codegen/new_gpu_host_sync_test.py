@@ -9,14 +9,7 @@ import re
 
 import dace
 from dace import dtypes
-
-
-def generated_code(sdfg: dace.SDFG) -> str:
-    """The host frame file, where copies, synchronizations and launches are emitted, so positions compare."""
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        frame = [code for code in sdfg.generate_code() if code.title == "Frame"]
-    assert len(frame) == 1, "expected exactly one frame code object"
-    return frame[0].clean_code
+from tests.utils import generated
 
 
 def add_kernel(state: dace.SDFGState, label: str, scalar, dst: str) -> None:
@@ -75,7 +68,7 @@ def position(code: str, pattern: str) -> int:
 
 
 def test_the_first_of_two_launches_waits_for_a_copy_of_their_state():
-    code = generated_code(scalar_readback_sdfg("d2h_lazy"))
+    code = generated(scalar_readback_sdfg("d2h_lazy"), "new")[0]
     copy, first, second = (
         position(code, pattern) for pattern in (r"MemcpyAsync\([^;]*DeviceToHost", launch_call("k0"), launch_call("k1"))
     )
@@ -85,7 +78,7 @@ def test_the_first_of_two_launches_waits_for_a_copy_of_their_state():
 
 def test_a_host_to_device_copy_is_not_synchronized_before_the_kernel():
     """The kernel is issued on the copy's stream, which orders it without blocking the host."""
-    code = generated_code(host_upload_sdfg("h2d_no_sync"))
+    code = generated(host_upload_sdfg("h2d_no_sync"), "new")[0]
     copy = position(code, r"MemcpyAsync\([^;]*HostToDevice")
     launch = position(code, launch_call("k"))
     assert "StreamSynchronize" not in code[copy:launch], (
@@ -103,7 +96,7 @@ def test_a_launch_waits_for_a_copy_of_the_state_before_it():
     readback.add_nedge(readback.add_read("gA"), readback.add_access("s"), dace.Memlet("gA[0] -> [0]"))
     launch = sdfg.add_state_after(readback, "launch")
     add_kernel(launch, "k0", launch.add_read("s"), "gB0")
-    code = generated_code(sdfg)
+    code = generated(sdfg, "new")[0]  # The host code, so that positions compare
     copy = position(code, r"MemcpyAsync\([^;]*DeviceToHost")
     assert copy < position(code, r"StreamSynchronize") < position(code, launch_call("k0")), code
 

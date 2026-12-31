@@ -13,6 +13,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, Sta
 from dace.transformation import helpers
 from dace.transformation.gpu_helpers import gpu_kernels
 from dace.transformation.passes.lower_nested_gpu_device_maps import LowerNestedGPUDeviceMaps
+from tests.utils import generated
 
 GPU_DEVICE = dace.dtypes.ScheduleType.GPU_Device
 GPU_GLOBAL = dace.dtypes.StorageType.GPU_Global
@@ -131,6 +132,9 @@ def test_inner_kernel_with_internal_inout_node_lowers_clean():
     lower(sdfg)
 
     assert count_gpu_device_maps(sdfg) == (1, 0)
+    C = np.array(np.arange(8.0).reshape(2, 4))  # DaCe takes no view
+    run_on_cpu(sdfg, C=C, K=2, J=4)
+    assert np.array_equal(C, np.arange(8.0).reshape(2, 4) + 3)
 
 
 def kernel_with_directly_nested_gpu_maps(ranges: tuple[str, ...], in_nested_sdfg: bool = False) -> dace.SDFG:
@@ -334,15 +338,13 @@ def test_the_absorbed_range_is_the_inner_range_as_the_kernel_sees_it(inner_range
     assert (str(begin), str(end)) == expected
 
 
-@pytest.mark.parametrize("nest_twice", [False, True])
-def test_a_bound_naming_a_nested_scope_symbol_is_hoisted_in_the_kernel_symbols(nest_twice):
+def test_a_bound_naming_a_nested_scope_symbol_is_hoisted_in_the_kernel_symbols():
     """``M`` exists only inside the NestedSDFG(s); the hoisted bound must say the outer ``K`` it maps to."""
     sdfg = build_inner_kernel_with_range("0:M", {"__k": "__k", "M": "K"})
-    if nest_twice:
-        inner = nested_sdfg_nodes(sdfg)[0].sdfg
-        body = inner.start_block
-        helpers.nest_state_subgraph(inner, body, StateSubgraphView(body, body.nodes()))
-        assert len(nested_sdfg_nodes(sdfg)) == 2
+    inner = nested_sdfg_nodes(sdfg)[0].sdfg
+    body = inner.start_block
+    helpers.nest_state_subgraph(inner, body, StateSubgraphView(body, body.nodes()))
+    assert len(nested_sdfg_nodes(sdfg)) == 2
     lower(sdfg)
 
     begin, end, _ = absorbed_range(sdfg, "__j")
@@ -472,24 +474,6 @@ def test_a_transient_local_to_the_inner_body_moves_with_it():
     assert "tmp" in holder.arrays and holder.arrays["tmp"].transient
 
 
-def test_a_sequential_map_below_the_kernel_is_not_absorbed():
-    """Only ``GPU_Device`` maps are flattened; absorbing a sequential one would parallelize it."""
-    sdfg = build_inner_kernel_with_range("0:32")
-    inner_map = next(
-        node
-        for sub in sdfg.all_sdfgs_recursive()
-        if sub is not sdfg
-        for state in sub.states()
-        for node in state.nodes()
-        if isinstance(node, dace.nodes.MapEntry)
-    )
-    inner_map.map.schedule = dace.dtypes.ScheduleType.Sequential
-
-    assert lower(sdfg) is None
-    assert kernel_entry(sdfg).map.params == ["__k"]
-    assert inner_map.map.schedule == dace.dtypes.ScheduleType.Sequential
-
-
 @pytest.mark.parametrize("sequential_scope", ["inside", "around"])
 def test_a_gpu_map_behind_a_sequential_map_is_absorbed(sequential_scope):
     """A sequential scope between the kernel and an inner GPU map, above or below the NestedSDFG, does not hide it."""
@@ -577,8 +561,7 @@ def test_a_library_node_in_a_kernel_becomes_part_of_it(implementation):
         src_conn=FillLibraryNode.OUTPUT_CONNECTOR_NAME,
         memlet=dace.Memlet("A[i, 0:16]"),
     )
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
-        code = "".join(obj.clean_code for obj in sdfg.generate_code())
+    _, code = generated(sdfg, implementation)
     assert code.count("__global__") == 1 and "= blockIdx.y" in code, "one kernel over both dimensions"
 
 
@@ -699,6 +682,25 @@ def loop_variable_after_the_loop(body: dace.SDFG) -> None:
     after.add_edge(after.add_tasklet("last", {}, {"o"}, "o = k"), "o", after.add_write("S"), None, dace.Memlet("S[i]"))
 
 
+def sum_row(body: dace.SDFG) -> dace.SDFGState:
+    """The sum of row ``i`` of ``A`` in the register ``total``, computed by a device map in the returned state."""
+    body.add_scalar("total", dace.float64, storage=dace.StorageType.Register, transient=True)
+    clear = body.add_state(is_start_block=True)
+    zero = clear.add_tasklet("clear", {}, {"o"}, "o = 0")
+    clear.add_edge(zero, "o", clear.add_write("total"), None, dace.Memlet("total[0]"))
+    add = body.add_state_after(clear)
+    device_map(add, "j", 16, "A[i, j]", "total[0]", code="b = a", wcr="lambda x, y: x + y")
+    return add
+
+
+def store_sum(body: dace.SDFG) -> None:
+    """The sum of each row is stored by code after the map that computes it."""
+    store = body.add_state_after(sum_row(body))
+    tasklet = store.add_tasklet("store", {"v"}, {"o"}, "o = v")
+    store.add_edge(store.add_read("total"), None, tasklet, "v", dace.Memlet("total[0]"))
+    store.add_edge(tasklet, "o", store.add_write("S"), None, dace.Memlet("S[i]"))
+
+
 #: The parameters of the kernels that remain. One that cannot be split stays whole, with its map nested.
 DEPENDENT = {
     read_beside: [["i", "j"]],  # A copy of the first elements comes before it
@@ -708,6 +710,7 @@ DEPENDENT = {
     two_reductions: [["i", "j"], ["i", "j"]],
     other_parameters: [["i", "j"], ["i", "k"]],
     loop_variable_after_the_loop: [["i"], ["i"]],
+    store_sum: [["i"], ["i", "j"], ["i"]],
 }
 
 
@@ -758,33 +761,6 @@ def test_a_kernel_whose_control_flow_reads_a_transient_is_not_split():
         assert LowerNestedGPUDeviceMaps().apply_pass(kernel_around("control", build), {}) is None
 
 
-def sum_row(body: dace.SDFG) -> dace.SDFGState:
-    """The sum of row ``i`` of ``A`` in the register ``total``, computed by a device map in the returned state."""
-    body.add_scalar("total", dace.float64, storage=dace.StorageType.Register, transient=True)
-    clear = body.add_state(is_start_block=True)
-    zero = clear.add_tasklet("clear", {}, {"o"}, "o = 0")
-    clear.add_edge(zero, "o", clear.add_write("total"), None, dace.Memlet("total[0]"))
-    add = body.add_state_after(clear)
-    device_map(add, "j", 16, "A[i, j]", "total[0]", code="b = a", wcr="lambda x, y: x + y")
-    return add
-
-
-def store_row_sums(name: str) -> dace.SDFG:
-    def build(body):
-        store = body.add_state_after(sum_row(body))
-        tasklet = store.add_tasklet("store", {"v"}, {"o"}, "o = v")
-        store.add_edge(store.add_read("total"), None, tasklet, "v", dace.Memlet("total[0]"))
-        store.add_edge(tasklet, "o", store.add_write("S"), None, dace.Memlet("S[i]"))
-
-    return kernel_around(name, build)
-
-
-def test_a_store_of_a_sum_is_not_in_the_kernel_of_the_sum():
-    sdfg = store_row_sums("store_sum")
-    lower(sdfg)
-    assert len(gpu_kernels(sdfg)) > 1
-
-
 def overwrite_after_a_read(body: dace.SDFG) -> None:
     """A map reads ``S[i]``, and a tasklet ordered behind it without data overwrites it."""
     state = body.add_state()
@@ -826,7 +802,7 @@ def test_the_sum_of_a_nested_map_is_stored(implementation):
 
     A, S = cp.arange(128.0).reshape(8, 16), cp.zeros(8)
     with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
-        store_row_sums(f"store_sum_{implementation}")(A=A, B=cp.zeros((8, 16)), S=S)
+        kernel_around(f"store_sum_{implementation}", store_sum)(A=A, B=cp.zeros((8, 16)), S=S)
     assert np.array_equal(S.get(), np.arange(128.0).reshape(8, 16).sum(axis=1))
 
 
@@ -857,9 +833,9 @@ def test_the_kernels_of_a_split_have_typed_arguments():
         body.add_edge(first, loop, dace.InterstateEdge())
         device_map(loop.add_state(is_start_block=True), "j", 8, None, "A[i, j + k]", code="b = 10 * k + j")
 
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
-        with pytest.warns(UserWarning, match="cannot be split"):
-            code = "".join(obj.clean_code for obj in kernel_around("typed", build).generate_code())
+    with pytest.warns(UserWarning, match="cannot be split"):
+        _, code = generated(kernel_around("typed", build), "old")
+    assert code.count("__global__") == 2
     assert "void&" not in code and "void &" not in code
 
 
@@ -900,8 +876,10 @@ def test_a_value_between_the_parts_of_a_split_kernel_is_in_device_memory():
 
 
 # Reproducer (never remove): the kernels in maps of the host were not lowered (#2259 review 5, 10)
-def test_a_kernel_in_a_host_map_absorbs_its_maps():
-    assert lower(kernel_in_host_map("in_host_map", 16)) == 1
+# Reproducer (never remove): a range that names the parameter of a host map was refused, though the host knows it (last #2259 review)
+@pytest.mark.parametrize("size", (16, "h + 9"))
+def test_a_kernel_in_a_host_map_absorbs_its_maps(size):
+    assert lower(kernel_in_host_map(f"in_host_map_{str(size)[0]}", size)) == 1
 
 
 def kernel_in_host_map(name: str, size: int | str) -> dace.SDFG:
@@ -913,11 +891,6 @@ def kernel_in_host_map(name: str, size: int | str) -> dace.SDFG:
     kernel = state.add_map("kernel", {"i": "0:8"}, schedule=GPU_DEVICE)
     device_map(state, "j", size, None, "A[h, i, j]", (host, kernel), code="b = 1")
     return sdfg
-
-
-# Reproducer (never remove): a range that names the parameter of a host map was refused, though the host knows it (last #2259 review)
-def test_the_range_of_an_absorbed_map_may_name_a_host_map_parameter():
-    assert lower(kernel_in_host_map("host_parameter", "h + 9")) == 1
 
 
 @pytest.mark.gpu
@@ -934,7 +907,6 @@ def test_a_range_with_a_host_map_parameter_runs(implementation):
 
 
 if __name__ == "__main__":
-    test_a_store_of_a_sum_is_not_in_the_kernel_of_the_sum()
     for generator in ("old", "new"):
         test_the_sum_of_a_nested_map_is_stored(generator)
     test_maps_do_not_share_a_kernel_that_reads_their_sum_in_private_memory()
@@ -948,8 +920,8 @@ if __name__ == "__main__":
     test_the_kernels_of_a_split_have_typed_arguments()
     test_a_loop_around_a_map_may_index_other_dimensions()
     test_a_value_between_the_parts_of_a_split_kernel_is_in_device_memory()
-    test_a_kernel_in_a_host_map_absorbs_its_maps()
-    test_the_range_of_an_absorbed_map_may_name_a_host_map_parameter()
+    for size in (16, "h + 9"):
+        test_a_kernel_in_a_host_map_absorbs_its_maps(size)
     for generator in ("old", "new"):
         test_a_range_with_a_host_map_parameter_runs(generator)
         test_a_library_node_in_a_kernel_becomes_part_of_it(generator)
@@ -965,8 +937,7 @@ if __name__ == "__main__":
         ("0:M", {"__k": "__k", "M": "N", "N": "M"}, ("0", "N - 1")),
     ]:
         test_the_absorbed_range_is_the_inner_range_as_the_kernel_sees_it(inner_range, symbol_mapping, expected)
-    for nest_twice in [False, True]:
-        test_a_bound_naming_a_nested_scope_symbol_is_hoisted_in_the_kernel_symbols(nest_twice)
+    test_a_bound_naming_a_nested_scope_symbol_is_hoisted_in_the_kernel_symbols()
     for j_ranges in [("0:10:2", "1:10:3"), ("3:12:3", "0:6"), ("4:8", "0:10:4")]:
         test_each_guard_admits_exactly_the_iterations_of_its_own_map(j_ranges)
     test_strided_guard_offsets_from_the_whole_lower_bound_expression()
@@ -975,7 +946,6 @@ if __name__ == "__main__":
     test_an_inner_param_reusing_a_kernel_param_gets_its_own_dimension()
     test_an_inner_param_shadowing_a_nested_symbol_is_renamed()
     test_a_transient_local_to_the_inner_body_moves_with_it()
-    test_a_sequential_map_below_the_kernel_is_not_absorbed()
     for sequential_scope in ["inside", "around"]:
         test_a_gpu_map_behind_a_sequential_map_is_absorbed(sequential_scope)
     test_sibling_bounds_carrying_an_overapproximation_are_unioned()

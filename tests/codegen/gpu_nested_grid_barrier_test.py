@@ -115,6 +115,7 @@ if __name__ == "__main__":
     test_maps_sharing_their_iterations_become_one_kernel(True)
     test_maps_depending_across_iterations_become_consecutive_kernels(False)
     test_maps_depending_across_iterations_become_consecutive_kernels(True)
-    test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier(False)
-    test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier(True)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
+        test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier(False)
+        test_maps_that_cannot_be_split_stay_in_one_kernel_with_a_grid_barrier(True)
     test_the_new_generator_refuses_maps_that_cannot_be_split()

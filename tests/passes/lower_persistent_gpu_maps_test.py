@@ -12,6 +12,7 @@ from dace.libraries.standard.nodes.compute_persistent_kernel_range import sizing
 from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.transformation.passes.lower_persistent_gpu_maps import LowerPersistentGPUMaps
+from tests.utils import generated
 
 GPU_DEVICE = dace.dtypes.ScheduleType.GPU_Device
 GPU_GLOBAL = dace.dtypes.StorageType.GPU_Global
@@ -224,8 +225,7 @@ def fill_in_persistent_kernel(shared_size: str | None = None) -> dace.SDFG:
 # Reproducer (never remove): the device map that a library node becomes in a kernel was not lowered (#2259 review 5, 2)
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_a_library_node_in_a_persistent_kernel_strides_over_the_grid(implementation):
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
-        code = next(obj.clean_code for obj in fill_in_persistent_kernel().generate_code() if obj.language == "cu")
+    _, code = generated(fill_in_persistent_kernel(), implementation)
     assert re.search(r"for \(\w+ \w+ = .*__dace_blk.*__dace_tid.*\+= \(?__dace_nblk \* __dace_nthr", code)
     assert "blockIdx.x == 0" not in code and "__dace_blk == 0" not in code, "one thread would run the loop of the grid"
 
@@ -233,8 +233,7 @@ def test_a_library_node_in_a_persistent_kernel_strides_over_the_grid(implementat
 # Reproducer (never remove): the function that sizes a kernel used a symbol that it did not know (#2259 review 5, 1)
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_a_persistent_kernel_with_shared_memory_of_a_symbolic_size_is_sized(implementation):
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
-        code = "".join(obj.clean_code for obj in fill_in_persistent_kernel("N").generate_code())
+    code = "".join(generated(fill_in_persistent_kernel("N"), implementation))
     start = code.rindex("int __dace_persistent_blocks_kernel(")
     assert not re.search(r"\bN\b", code[start : code.index("\n}", start)])
     assert re.search(r"resident_blocks = __dace_persistent_blocks_kernel\(__state, .*\bN\b.*\);", code)
@@ -372,7 +371,8 @@ def test_the_thread_index_is_linear_over_a_multidimensional_block():
 
 
 def test_a_persistent_kernel_is_sized_on_the_host_before_its_state():
-    """A ComputePersistentKernelRange before the kernel's state sets the symbol the kernel ranges its blocks over."""
+    """A ComputePersistentKernelRange before the kernel's state sets the symbol the kernel ranges its blocks over, the
+    share of the occupancy of the device. Codegen launches the blocks of that range and defines the query that sizes it."""
     sdfg = persistent_kernel(tiled=False, name="host_sizing")
     kernel_state = sdfg.start_state
     lower(sdfg)
@@ -383,11 +383,6 @@ def test_a_persistent_kernel_is_sized_on_the_host_before_its_state():
     assert sizing.kernel_handle == "kernel"
     assert edge.data.assignments == {"__dace_blocks_kernel": "__dace_blocks_kernel_value"}
 
-
-def test_the_persistent_grid_is_the_occupancy_share_of_the_device():
-    """Codegen launches the blocks of the kernel's range and defines the occupancy query the host sizing calls."""
-    sdfg = persistent_kernel(tiled=False, name="occupancy_share")
-    lower(sdfg)
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
     assert "int __dace_persistent_blocks_kernel(" in code
     assert "OccupancyMaxActiveBlocksPerMultiprocessor(&dace_blocks_per_SM, kernel_" in code
@@ -442,5 +437,4 @@ if __name__ == "__main__":
     test_the_sizing_node_must_name_an_existing_kernel()
     test_the_thread_index_is_linear_over_a_multidimensional_block()
     test_a_persistent_kernel_is_sized_on_the_host_before_its_state()
-    test_the_persistent_grid_is_the_occupancy_share_of_the_device()
     test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol()

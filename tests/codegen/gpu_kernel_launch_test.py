@@ -9,19 +9,12 @@ import pytest
 import dace
 from dace import dtypes
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
-from tests.utils import wire_gpu_stream
+from tests.utils import generated, wire_gpu_stream
 
 GLOBAL = dtypes.StorageType.GPU_Global
 IMPLEMENTATIONS = ("old", "new")
 N = dace.symbol("N", dace.int64)
 K = dace.symbol("K", dace.int64)
-
-
-def generated(sdfg: dace.SDFG, implementation: str) -> tuple[str, str]:
-    """The host and the device code of ``sdfg``."""
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
-        code = sdfg.generate_code()
-    return tuple("\n".join(obj.clean_code for obj in code if obj.title == title) for title in ("Frame", "CUDA"))
 
 
 def count_up_to_element(name: str, bounds_storage: dtypes.StorageType, connector: str) -> dace.SDFG:

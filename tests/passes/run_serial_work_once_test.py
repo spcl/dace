@@ -8,6 +8,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.transformation.passes.gpu_specialization.run_serial_work_once import RunSerialWorkOnce
+from tests.utils import generated
 
 GLOBAL = dtypes.StorageType.GPU_Global
 SHARED = dtypes.StorageType.GPU_Shared
@@ -98,9 +99,7 @@ def test_a_nested_sequential_map_runs_once(implementation: str, guard: str):
         state.add_edge(state.add_read("A"), None, call, "A", dace.Memlet(f"A[0:{THREADS}]"))
         state.add_edge(call, "A", state.add_write("A"), None, dace.Memlet(f"A[0:{THREADS}]"))
 
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
-        objects = persistent_kernel("nested_sequential_map", build).generate_code()
-    assert guard in next(obj.clean_code for obj in objects if obj.language == "cu")
+    assert guard in generated(persistent_kernel("nested_sequential_map", build), implementation)[1]
 
 
 # Reproducer (never remove): a serial part fixed the block size of a kernel whose maps have several (#2259 review 5, 9)
@@ -151,9 +150,7 @@ def reverse_through_shared_memory(body: dace.SDFG) -> None:
 # Reproducer (never remove): one thread ran a copy with a barrier in it, which the others then missed (#2259 review 5, 5).
 # Then one thread ran a copy of which each thread does a part (merge of #2870)
 def test_a_copy_to_shared_memory_in_a_persistent_kernel_runs_in_all_threads():
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        objects = persistent_kernel("copy_in", reverse_through_shared_memory).generate_code()
-    code = next(obj.clean_code for obj in objects if obj.language == "cu")
+    _, code = generated(persistent_kernel("copy_in", reverse_through_shared_memory), "new")
     assert "GlobalToShared1D<" in code and "__dace_once" not in code and "__syncthreads" not in code
     # The other blocks still read ``A``, so the barrier behind the copy is one of the grid
     assert "this_grid().sync();" in code
@@ -182,9 +179,7 @@ def test_a_copy_of_shared_memory_in_a_persistent_kernel_is_complete(build, imple
 # Reproducer (never remove): the copy out of shared memory left the threads of all but one element out (merge of #2870)
 @pytest.mark.parametrize("implementation, guard", (("old", "if (blockIdx.x == 0) {"), ("new", "__dace_blk == 0")))
 def test_a_copy_out_of_shared_memory_runs_in_all_threads_of_one_block(implementation, guard):
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
-        objects = persistent_kernel("copy_out", fill_through_shared_memory).generate_code()
-    code = next(obj.clean_code for obj in objects if obj.language == "cu")
+    _, code = generated(persistent_kernel("copy_out", fill_through_shared_memory), implementation)
     assert "SharedToGlobal1D<" in code and "__dace_once" not in code and guard in code
 
 
@@ -197,13 +192,13 @@ def test_serial_code_behind_a_shared_copy_runs_once_or_is_refused():
         state.add_edge(shared, None, tasklet, "i", dace.Memlet("S[0]"))
         state.add_edge(tasklet, "o", state.add_write("count"), None, dace.Memlet("count[0]"))
 
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
-        with pytest.raises(NotImplementedError, match="states of their own"):
-            persistent_kernel("mixed", build).generate_code()
+    with pytest.raises(NotImplementedError, match="states of their own"):
+        generated(persistent_kernel("mixed", build), "old")
+    _, code = generated(persistent_kernel("mixed", build), "new")
+    assert code.count("int __dace_once =") == 1 and "GlobalToShared1D<" in code
     sdfg = persistent_kernel("mixed", build)
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        code = next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
-    assert code.count("int __dace_once =") == 1 and code.index("GlobalToShared1D<") >= 0
+    assert RunSerialWorkOnce().apply_pass(sdfg, {}) == 1
+    assert runs_once(sdfg, "first")
 
 
 def update_through(storage: dtypes.StorageType, size: int = 1, read_again: bool = False) -> Callable[[dace.SDFG], None]:

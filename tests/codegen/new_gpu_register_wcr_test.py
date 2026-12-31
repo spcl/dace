@@ -1,8 +1,12 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A WCR copy out of a per-thread register is a thread-level write; only a shared buffer is reduced block-wide."""
 
+import numpy as np
+import pytest
+
 import dace
 from dace import dtypes
+from tests.utils import generated
 
 
 def register_wcr_sdfg() -> dace.SDFG:
@@ -26,16 +30,15 @@ def register_wcr_sdfg() -> dace.SDFG:
 
 def test_a_register_wcr_source_is_a_thread_level_write():
     sdfg = register_wcr_sdfg()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        device = next(code for code in sdfg.generate_code() if code.title == "CUDA").clean_code
+    _, device = generated(sdfg, "new")
     kernel = device[device.index("__global__") :]
     assert "SharedToGlobal1D" not in kernel
     assert "Accum" not in kernel
     assert "reduce_atomic(" in kernel
 
 
-# Reproducer (never remove): a thread-level reduction ran as a block-level one because its target lies outside the thread-block map (#2259 review, F10)
-def test_a_reduction_that_leaves_a_thread_block_map_is_a_thread_level_write():
+def thread_wcr_sdfg() -> dace.SDFG:
+    """``S += 2 * A[i, t]``, reduced out of a thread-block map through the shared array ``buffer``."""
     sdfg = dace.SDFG("new_gpu_shared_wcr_in_threads")
     sdfg.add_array("A", [64, 32], dace.float64, storage=dtypes.StorageType.GPU_Global)
     sdfg.add_array("S", [1], dace.float64, storage=dtypes.StorageType.GPU_Global)
@@ -55,12 +58,32 @@ def test_a_reduction_that_leaves_a_thread_block_map_is_a_thread_level_write():
         memlet=dace.Memlet("S[0]", wcr="lambda x, y: x + y", other_subset="t"),
     )
     sdfg.validate()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        device = next(code for code in sdfg.generate_code() if code.title == "CUDA").clean_code
+    return sdfg
+
+
+# Reproducer (never remove): a thread-level reduction ran as a block-level one because its target lies outside the thread-block map (#2259 review, F10)
+def test_a_reduction_that_leaves_a_thread_block_map_is_a_thread_level_write():
+    sdfg = thread_wcr_sdfg()
+    _, device = generated(sdfg, "new")
     assert "SharedToGlobal1D" not in device, device
     assert "reduce_atomic(" in device, device
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("build", (register_wcr_sdfg, thread_wcr_sdfg))
+def test_a_thread_level_reduction_adds_every_element(build):
+    import cupy as cp  # Only GPU tests use CuPy
+
+    sdfg = build()
+    shape = tuple(int(size) for size in sdfg.arrays["A"].shape)
+    A, S = cp.arange(np.prod(shape), dtype=cp.float64).reshape(shape), cp.zeros(1)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        sdfg(A=A, S=S)
+    assert S.get()[0] == 2 * A.sum().get()
 
 
 if __name__ == "__main__":
     test_a_register_wcr_source_is_a_thread_level_write()
     test_a_reduction_that_leaves_a_thread_block_map_is_a_thread_level_write()
+    for builder in (register_wcr_sdfg, thread_wcr_sdfg):
+        test_a_thread_level_reduction_adds_every_element(builder)

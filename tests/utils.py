@@ -17,6 +17,13 @@ from dace.transformation.passes.gpu_specialization.read_range_elements_on_host i
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 
 
+def generated(sdfg: dace.SDFG, implementation: str) -> tuple[str, str]:
+    """The host and the device code that the GPU code generator ``implementation`` emits for ``sdfg``."""
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = sdfg.generate_code()
+    return tuple("\n".join(obj.clean_code for obj in code if obj.title == title) for title in ("Frame", "CUDA"))
+
+
 def get_data_file(url, directory_name=None) -> str:
     """Get a data file from ``url``, cache it locally and return the local file path to it.
 

@@ -36,7 +36,7 @@ def test_infer_block_size_conflict_with_larger_threadblock_map():
     size, so a monotonically larger thread-block size ([64,1,1] vs the declared [32,1,1]) was
     silently accepted and the user's block size overridden."""
     sdfg, _state, _dev = kernel_with_nested_threadblock([32, 1, 1], tb_extent=64)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="conflicts with its thread-block maps"):
         AddThreadBlockMaps().apply_pass(sdfg, {})
 
 

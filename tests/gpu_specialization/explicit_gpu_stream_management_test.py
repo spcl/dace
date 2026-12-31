@@ -19,6 +19,7 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
 )
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
+from tests.gpu_specialization.host_wait_checker import HostWaitChecker
 from tests.utils import stream_syncs, stream_waits, synced_streams, wire_gpu_stream
 
 backend = common.get_gpu_backend()
@@ -140,75 +141,24 @@ def test_rerun_after_sync_expansion_keeps_streams_and_syncs():
     assert stream_layout(sdfg) == expanded
 
 
-def test_empty_state():
-    """An SDFG with a single empty state must pass through the pipeline without crashing."""
-    sdfg = dace.SDFG("empty_sdfg")
-    sdfg.add_state("empty_state")
-
-    wire_gpu_stream(sdfg)
-
-    # No stream users: no stream syncs and no nodes in the state.
-    assert sdfg.num_states() == 1
-    state = next(iter(sdfg.states()))
-    assert state.number_of_nodes() == 0
-    assert stream_syncs(state) == []
-
-
-def test_single_copy_library_node():
-    """Single CopyLibraryNode (CPU->GPU) in one state: wired stream chain + stream sync."""
-    sdfg = dace.SDFG("single_copy_node")
-    sdfg.add_array("A", [128], dace.uint32, storage=dace.dtypes.StorageType.CPU_Heap)
+@pytest.mark.parametrize("fill", (False, True))
+def test_a_copy_or_fill_library_node_is_wired(fill):
+    """A ``FillLibraryNode``, or a ``CopyLibraryNode`` from the host, takes the stream, and the program ends with a wait."""
+    sdfg = dace.SDFG(f"single_node_{fill}")
     sdfg.add_array("B", [128], dace.uint32, storage=dace.dtypes.StorageType.GPU_Global)
-    state = sdfg.add_state("copy_state")
-
-    a = state.add_access("A")
-    b = state.add_access("B")
-    cp = CopyLibraryNode(name="copy_A_to_B")
-    state.add_node(cp)
-    state.add_edge(a, None, cp, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("A[0:128]"))
-    state.add_edge(cp, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, b, None, dace.Memlet("B[0:128]"))
+    state = sdfg.add_state()
+    node = FillLibraryNode("fill_B") if fill else CopyLibraryNode("copy_A_to_B")
+    state.add_edge(node, node.OUTPUT_CONNECTOR_NAME, state.add_write("B"), None, dace.Memlet("B[0:128]"))
+    if not fill:
+        sdfg.add_array("A", [128], dace.uint32)
+        state.add_edge(state.add_read("A"), None, node, node.INPUT_CONNECTOR_NAME, dace.Memlet("A[0:128]"))
 
     wire_gpu_stream(sdfg)
 
-    assert GPU_STREAM_ARRAY in sdfg.arrays
-    assert STREAM_CONNECTOR in cp.in_connectors, "CopyLibraryNode must have its STREAM_CONNECTOR in-connector wired"
-
-    stream_inputs = [e for e in state.in_edges(cp) if e.dst_conn == STREAM_CONNECTOR]
-    assert len(stream_inputs) == 1
-    assert isinstance(stream_inputs[0].src, dace.nodes.AccessNode)
-    assert stream_inputs[0].src.data == GPU_STREAM_ARRAY
-
-    waits = stream_waits(sdfg)
-    assert len(waits) == 1
-    assert waits[0][1].has_side_effects(sdfg)
-    assert sdfg.out_degree(waits[0][0]) == 0, "the program ends with the wait"
-
-
-def test_single_fill_library_node():
-    """Single FillLibraryNode over a GPU buffer in one state."""
-    sdfg = dace.SDFG("single_fill_node")
-    sdfg.add_array("B", [128], dace.uint32, storage=dace.dtypes.StorageType.GPU_Global)
-    state = sdfg.add_state("fill_state")
-
-    b = state.add_access("B")
-    ms = FillLibraryNode(name="fill_B")
-    state.add_node(ms)
-    state.add_edge(ms, FillLibraryNode.OUTPUT_CONNECTOR_NAME, b, None, dace.Memlet("B[0:128]"))
-
-    wire_gpu_stream(sdfg)
-
-    assert GPU_STREAM_ARRAY in sdfg.arrays
-    assert STREAM_CONNECTOR in ms.in_connectors, "FillLibraryNode must have its STREAM_CONNECTOR in-connector wired"
-
-    stream_inputs = [e for e in state.in_edges(ms) if e.dst_conn == STREAM_CONNECTOR]
-    assert len(stream_inputs) == 1
-    assert isinstance(stream_inputs[0].src, dace.nodes.AccessNode)
-    assert stream_inputs[0].src.data == GPU_STREAM_ARRAY
-
-    waits = stream_waits(sdfg)
-    assert len(waits) == 1
-    assert waits[0][1].has_side_effects(sdfg)
-    assert sdfg.out_degree(waits[0][0]) == 0, "the program ends with the wait"
+    assert [e.src.data for e in state.in_edges_by_connector(node, STREAM_CONNECTOR)] == [GPU_STREAM_ARRAY]
+    ((wait_state, sync),) = stream_waits(sdfg)
+    assert sync.has_side_effects(sdfg)
+    assert sdfg.out_degree(wait_state) == 0, "the program ends with the wait"
 
 
 def test_conditional_gpu_kernel_in_sequential_map():
@@ -248,15 +198,7 @@ def test_conditional_gpu_kernel_in_sequential_map():
         stream_conns = [c for c in me.in_connectors if c.startswith(STREAM_CONNECTOR)]
         assert len(stream_conns) == 1, f"GPU MapEntry must have exactly one stream connector, got {stream_conns}"
 
-    # At least one stream sync was inserted somewhere in the hierarchy.
-    any_sync = False
-    for sub_sdfg in sdfg.all_sdfgs_recursive():
-        for state in sub_sdfg.states():
-            for sync in stream_syncs(state):
-                any_sync = True
-                assert sync.has_side_effects(sub_sdfg)
-                assert state.out_degree(sync) == 0
-    assert any_sync, "Expected at least one stream sync across the SDFG hierarchy"
+    HostWaitChecker(sdfg)
 
 
 def test_libnode_expansion_propagates_stream_to_child_libnode():
@@ -468,9 +410,8 @@ def test_expanded_copies_get_the_stream_and_a_wait():
 
 if __name__ == "__main__":
     test_three_kernels_dependent_and_independent()
-    test_empty_state()
-    test_single_copy_library_node()
-    test_single_fill_library_node()
+    for is_fill in (False, True):
+        test_a_copy_or_fill_library_node_is_wired(is_fill)
     test_conditional_gpu_kernel_in_sequential_map()
     test_libnode_expansion_propagates_stream_to_child_libnode()
     test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes()

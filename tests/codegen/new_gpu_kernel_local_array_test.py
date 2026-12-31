@@ -7,6 +7,7 @@ import pytest
 
 import dace
 from dace import dtypes
+from tests.utils import generated
 
 N = dace.symbol("N")
 M = dace.symbol("M")
@@ -41,12 +42,10 @@ def kernel_local_array_sdfg() -> dace.SDFG:
 
 def test_a_kernel_local_array_is_not_copied_onto_itself():
     sdfg = kernel_local_array_sdfg()
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        objects = sdfg.generate_code()
-    kernels = [code.clean_code for code in objects if "__global__" in code.clean_code]
-    assert len(kernels) == 1, "expected exactly one kernel"
+    _, device = generated(sdfg, "new")
+    assert device.count("__global__") == 1, "expected exactly one kernel"
 
-    assert "Copy" not in kernels[0], "the lifted array is copied onto itself inside the kernel"
+    assert "Copy" not in device, "the lifted array is copied onto itself inside the kernel"
 
 
 @pytest.mark.gpu
