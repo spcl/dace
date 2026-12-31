@@ -280,6 +280,9 @@ def _equivalent(
     elif isinstance(x, tn.CopyNode):
         if x.target != renames.get(y.target, y.target) or _memlet_key(x.memlet, {}) != _memlet_key(y.memlet, renames):
             return False
+    elif isinstance(x, tn.AllocNode):
+        if x.target != renames.get(y.target, y.target):
+            return False
     elif isinstance(x, tn.AssignNode):
         if x.name != y.name or x.value.as_string != _code_key(y.value, renames):
             return False
@@ -316,7 +319,7 @@ def _local_renames(a: tn.MapScope, b: tn.MapScope, index: AccessIndex) -> dict[s
         result = []
         for node in scope.preorder_traversal():
             result.extend(memlet.data for memlet in node.own_input_memlets + node.own_output_memlets)
-            if isinstance(node, tn.CopyNode):
+            if isinstance(node, (tn.AllocNode, tn.CopyNode)):
                 result.append(node.target)
         return result
 

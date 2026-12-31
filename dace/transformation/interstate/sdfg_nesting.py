@@ -10,7 +10,7 @@ from functools import reduce
 
 import networkx as nx
 
-from dace import Memlet, data, dtypes, memlet, symbolic
+from dace import Memlet, data, memlet, symbolic
 from dace.properties import Property, make_properties
 from dace.sdfg import SDFG, SDFGState, dealias, nodes, propagation, utils
 from dace.sdfg import utils as sdutil
@@ -36,7 +36,6 @@ def _is_view_of(state: SDFGState, node: nodes.Node, viewed: nodes.AccessNode) ->
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class InlineSDFG(transformation.SingleStateTransformation):
     """
     Inlines a single-state nested SDFG into a top-level SDFG.
@@ -991,7 +990,6 @@ def _rename_copy_memlet(edge: MultiConnectorEdge, state: SDFGState, new_data: st
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class InlineTransients(transformation.SingleStateTransformation):
     """
     Inlines all transient arrays that are not used anywhere else into a nested SDFG.
@@ -1018,12 +1016,8 @@ class InlineTransients(transformation.SingleStateTransformation):
             # Needs to be transient
             if not desc.transient:
                 continue
-            # Needs to be allocated in "Scope" or "Persistent" lifetime
-            if desc.lifetime not in (
-                dtypes.AllocationLifetime.Scope,
-                dtypes.AllocationLifetime.Persistent,
-                dtypes.AllocationLifetime.External,
-            ):
+            # Needs to be allocated in "Automatic" or "Persistent" lifetime
+            if not (desc.lifetime.is_automatic or desc.lifetime.outlives_call):
                 continue
             # If same transient is connected with multiple connectors, bail
             # for now
@@ -1109,7 +1103,6 @@ class InlineTransients(transformation.SingleStateTransformation):
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class RefineNestedAccess(transformation.SingleStateTransformation):
     """
     THIS TRANSFORMATION IS DEPRECATED AND WILL BE REMOVED IN A FUTURE VERSION.
@@ -1157,7 +1150,6 @@ class RefineNestedAccess(transformation.SingleStateTransformation):
 
 
 @make_properties
-@transformation.explicit_cf_compatible
 class NestSDFG(transformation.MultiStateTransformation):
     """Implements SDFG Nesting, taking an SDFG as an input and creating a
     nested SDFG node from it."""

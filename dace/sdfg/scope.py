@@ -289,19 +289,16 @@ def devicelevel_block_size(
     :return: A tuple of sizes or None if the node is not in device-level
              code.
     """
-
+    kernel_schedule = None
     while sdfg is not None:
         sdict = state.scope_dict()
         scope = sdict[node]
         while scope is not None:
-            if dtypes.is_dynamic_thread_block(scope.schedule):
-                # Dynamic thread-block map, use its configured value
-                return scope.schedule.dynamic_block_size
-            elif scope.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+            if dtypes.is_static_thread_block(scope.schedule):
                 return tuple(scope.map.range.size())
-            elif scope.schedule == dtypes.ScheduleType.GPU_Device:
-                # No thread-block map, use config default
-                return tuple(int(s) for s in Config.get("compiler", "cuda", "default_block_size").split(","))
+            elif scope.schedule in dtypes.GPU_KERNEL_SCHEDULES:
+                # Kernel maps may be nested (e.g., in a persistent kernel): the outermost one is launched
+                kernel_schedule = scope.schedule
 
             scope = sdict[scope]
         # Traverse up nested SDFGs (which may be in states of control flow regions, e.g., branches)
@@ -310,4 +307,37 @@ def devicelevel_block_size(
         else:
             parent = None
         sdfg = parent
-    return None
+
+    if kernel_schedule is None:
+        return None
+    # No static thread-block map, use the size given in the kernel schedule or the config default
+    if kernel_schedule.block_size is not None:
+        return kernel_schedule.block_size + (1,) * (3 - len(kernel_schedule.block_size))
+    return tuple(int(s) for s in Config.get("compiler", "cuda", "default_block_size").split(","))
+
+
+def nesting_level(levels_up: int, num_levels: int) -> int:
+    """Converts the level of an allocation lifetime, which may be negative, to the closest one of the existing levels."""
+    return min(levels_up, num_levels - 1) if levels_up >= 0 else max(num_levels + levels_up, 0)
+
+
+def allocating_scope_level(entries: list[nd.EntryNode], desc: "dace.data.Data") -> int:
+    """
+    Finds the dataflow scope that allocates a data container that is only used in one state.
+
+    :param entries: The entry nodes of the scopes around all uses, starting with the innermost.
+    :param desc: The descriptor of the data container.
+    :return: The index of the scope in ``entries``, or the length of ``entries`` if no scope allocates the container.
+    """
+    if desc.lifetime.is_automatic:
+        level = 0
+    elif desc.lifetime.is_scope:
+        level = nesting_level(desc.lifetime.levels_up, len(entries) + 1)
+    else:
+        level = len(entries)
+    if desc.storage in (dtypes.StorageType.Register, dtypes.StorageType.GPU_Shared):
+        # A GPU kernel cannot access registers and shared memory from outside of the kernel
+        kernels = [index for index, entry in enumerate(entries) if entry.schedule in dtypes.GPU_KERNEL_SCHEDULES]
+        if kernels:
+            level = min(level, kernels[-1])
+    return level

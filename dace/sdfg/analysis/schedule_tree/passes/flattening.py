@@ -119,7 +119,7 @@ def flatten_contiguous_nests(stree: tn.ScheduleTreeScope, min_outer_trip_count: 
                 strides=strides,
                 offset=[0] * len(shape),
                 total_size=desc.total_size,
-                lifetime=dtypes.AllocationLifetime.Scope,
+                lifetime=dtypes.AllocationLifetime.Automatic,
             )
             views[key] = utils.find_new_name(f"{name}_flat", containers)
             containers[views[key]] = view

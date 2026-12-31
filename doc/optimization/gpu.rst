@@ -303,9 +303,11 @@ function in the `Matrix Multiplication optimization example <https://github.com/
     * **Advanced GPU Map schedules**: DaCe provides dynamic thread-block maps (``ScheduleType.GPU_ThreadBlock(dynamic=True)``)
       and :class:`~dace.dtypes.ScheduleType.GPU_Persistent`. The former is useful for grids that have a varying number
       of work per thread-block (for example, in graph traversal and sparse computation), as it generates a dynamically
-      load-balanced thread-block schedule; its ``dynamic_block_size`` and ``fine_grained`` attributes set the thread-block
-      size of a kernel without a static thread-block map, and how the work of a warp is balanced. The latter is useful for *persistent kernels*, where the same thread-blocks
-      are kept alive and synchronized on the grid level without ending the kernel. The grid of a persistent kernel is
-      sized by the ``sm_fraction`` and ``blocks_per_sm`` attributes of its schedule (e.g.,
+      load-balanced thread-block schedule; its ``dynamic_fine_grained`` attribute sets how the work of a warp is balanced.
+      As the range of a dynamic map does not determine the thread-block size, the ``block_size`` attribute of the kernel
+      schedule does (e.g., ``ScheduleType.GPU_Device(block_size=(128, 1, 1))``), or the
+      :envvar:`compiler.cuda.default_block_size` if it is not given. The latter is useful for *persistent kernels*, where
+      the same thread-blocks are kept alive and synchronized on the grid level without ending the kernel. The grid of a
+      persistent kernel is sized by the ``sm_fraction`` and ``blocks_per_sm`` attributes of its schedule (e.g.,
       ``ScheduleType.GPU_Persistent(blocks_per_sm=4)``). You can set those schedules on the maps based on the workload
       characteristics.

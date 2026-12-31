@@ -23,7 +23,6 @@ from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.sdfg import InterstateEdge
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
-from dace.transformation.transformation import explicit_cf_compatible
 
 
 def _is_signed_integer(dtype: dtypes.typeclass) -> bool:
@@ -136,7 +135,7 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
             continue
         if desc.total_size != 1:
             continue
-        if desc.lifetime in (dtypes.AllocationLifetime.Persistent, dtypes.AllocationLifetime.External):
+        if desc.lifetime.outlives_call:
             continue
         candidates.add(aname)
 
@@ -716,7 +715,6 @@ def translate_cpp_tasklet_to_python(code: str):
 
 @dataclass(unsafe_hash=True)
 @props.make_properties
-@explicit_cf_compatible
 class ScalarToSymbolPromotion(passes.Pass):
     CATEGORY: str = "Simplification"
 
@@ -732,6 +730,10 @@ class ScalarToSymbolPromotion(passes.Pass):
 
     def modifies(self) -> passes.Modifies:
         return passes.Modifies.Descriptors | passes.Modifies.Symbols | passes.Modifies.Nodes | passes.Modifies.Edges
+
+    def should_reapply(self, modified: passes.Modifies) -> bool:
+        # Promotion depends on descriptors, dataflow, and all inter-state edges
+        return modified != passes.Modifies.Nothing
 
     def apply_pass(self, sdfg: SDFG, _: dict[Any, Any]) -> set[str]:
         """
