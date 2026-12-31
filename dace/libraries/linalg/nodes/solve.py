@@ -37,7 +37,7 @@ def _make_sdfg_getrs(node: "Solve", parent_state, parent_sdfg, implementation):
     ain_arr = sdfg.add_array("_ain", ain_shape, dtype=ain_dtype, strides=ain_strides)
     ainout_arr = sdfg.add_array("_ainout", [n, n], dtype=ain_dtype, transient=True, storage=storage)
     bin_arr = sdfg.add_array("_bin", bin_shape, dtype=bin_dtype, strides=bin_strides)
-    binout_shape = [n, rhs]
+    binout_shape = [n, rhs] if len(out_shape) > 1 else [n]  # One right-hand side is a vector, as for Getrs
     if implementation == "cuSolverDn":
         binout_shape = [rhs, n]
     binout_arr = sdfg.add_array("_binout", binout_shape, dtype=out_dtype, transient=True, storage=storage)
