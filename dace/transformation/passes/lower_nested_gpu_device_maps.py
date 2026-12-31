@@ -24,6 +24,7 @@ from dace.sdfg.state import (
     ConditionalBlock,
     ControlFlowBlock,
     ControlFlowRegion,
+    LoopRegion,
     SDFGState,
     StateSubgraphView,
     is_written,
@@ -92,6 +93,20 @@ def nested_sdfg_chain(inner: SDFG, outer: SDFG) -> list[SDFG]:
         chain.append(inner)
         inner = inner.parent_sdfg
     return chain
+
+
+def bound_names(sdfg: SDFG, skipped: OrderedSet[nodes.EntryNode]) -> OrderedSet[str]:
+    """Names that maps other than ``skipped``, loops and interstate edges of ``sdfg`` itself bind."""
+    names = OrderedSet(
+        param
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, nodes.MapEntry) and node not in skipped
+        for param in node.map.params
+    )
+    names.update(r.loop_variable for r in sdfg.all_control_flow_regions() if isinstance(r, LoopRegion))
+    names.update(name for edge in sdfg.all_interstate_edges() for name in edge.data.assignments)
+    return names
 
 
 def has_map(nodes_: typing.Iterable[nodes.Node], schedules: tuple[dtypes.ScheduleType, ...]) -> bool:
@@ -614,11 +629,15 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         return hoisted
 
     def fresh_param_names(self, state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> dict[str, str]:
-        """New names for inner params clashing with a kernel param or a symbol on the way down; siblings share."""
+        """New names for inner params clashing with a kernel param, or with a symbol or a binding on the way down,
+        where an absorbed param becomes a symbol; siblings share."""
         scope_sdfgs = OrderedSet(sdfg for s, _ in inner_maps for sdfg in nested_sdfg_chain(s.sdfg, state.sdfg))
         scope_sdfgs.add(state.sdfg)
         inner_params = OrderedSet(p for _, m in inner_maps for p in m.map.params)
         clashing = OrderedSet(kernel.map.params).union(*(sdfg.symbols for sdfg in scope_sdfgs))
+        absorbed = OrderedSet(entry for _, entry in inner_maps)
+        for sdfg in scope_sdfgs - {state.sdfg}:
+            clashing |= bound_names(sdfg, absorbed)
         taken = clashing.union(inner_params, *(sdfg.arrays for sdfg in scope_sdfgs))
         fresh: dict[str, str] = {}
         for param in inner_params & clashing:
