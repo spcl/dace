@@ -1392,6 +1392,20 @@ def test_unstructured_loop_warns():
         sdfg.generate_code()
 
 
+# Reproducer (never remove): a tasklet that pushed to a persistent stream named it without the state struct (#2259 review 8, G1)
+def test_a_tasklet_names_a_persistent_stream_in_the_state_struct():
+    sdfg = dace.SDFG("persistent_stream_push")
+    sdfg.add_array("out", [8], dace.float64)
+    sdfg.add_stream("S", dace.float64, buffer_size=8, transient=True, lifetime=AllocationLifetime.Persistent)
+    state = sdfg.add_state()
+    push = state.add_tasklet("push", {}, {"s"}, "s.push(1.0);", language=dace.Language.CPP)
+    queue = state.add_access("S")
+    state.add_edge(push, "s", queue, None, dace.Memlet("S[0]", dynamic=True))
+    state.add_nedge(queue, state.add_write("out"), dace.Memlet("out[0:8]"))
+    code = sdfg.generate_code()[0].clean_code
+    assert re.search(r"auto &s = __state->__\d+_S;", code), code
+
+
 if __name__ == "__main__":
     for is_structured in (False, True):
         for states in (1, 2):
@@ -1460,3 +1474,4 @@ if __name__ == "__main__":
     test_python_branch_in_loop_transient()
     test_python_branch_sized_transient_after_if_else()
     test_python_loop_counted_branch_transient()
+    test_a_tasklet_names_a_persistent_stream_in_the_state_struct()
