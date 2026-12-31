@@ -8,9 +8,10 @@ import dace
 from dace import dtypes
 from dace.sdfg import nodes
 from dace.transformation.auto.auto_optimize import auto_optimize
+from dace.transformation.dataflow import MapFlattening
 from dace.transformation.passes import FlattenMaps
 
-M, N = (dace.symbol(name) for name in "MN")
+M, N = (dace.symbol(name, positive=True) for name in "MN")
 
 
 def _map_params(sdfg: dace.SDFG) -> list[list[str]]:
@@ -80,20 +81,26 @@ def test_flatten_nested_maps():
     assert np.array_equal(B, A + 1)
 
 
-def test_flatten_maps_in_nested_sdfg():
-    """Maps in nested SDFGs are flattened as well."""
+def test_nested_sdfg_with_renamed_symbols():
+    """A nested SDFG in the map uses other names for the map parameters, which flattening alone does not support."""
     nested = dace.SDFG("nested")
-    nested.add_array("A", [4, 6], dace.float64)
-    nested.add_array("B", [4, 6], dace.float64)
-    _scale_state(nested, "scale", "A", "B")
-    sdfg = dace.SDFG("flatten_maps_in_nested_sdfg")
-    sdfg.add_array("A", [4, 6], dace.float64)
-    sdfg.add_array("B", [4, 6], dace.float64)
+    sdfg = dace.SDFG("flatten_maps_renamed_symbols")
+    for name in "AB":
+        nested.add_array(name, [4, 6], dace.float64)
+        sdfg.add_array(name, [4, 6], dace.float64)
+    for name in ("row", "column"):
+        nested.add_symbol(name, dace.int64)
+    body = nested.add_state()
+    tasklet = body.add_tasklet("compute", {"a"}, {"b"}, "b = a * 2")
+    body.add_edge(body.add_read("A"), None, tasklet, "a", dace.Memlet("A[row, column]"))
+    body.add_edge(tasklet, "b", body.add_write("B"), None, dace.Memlet("B[row, column]"))
     state = sdfg.add_state()
-    node = state.add_nested_sdfg(nested, {"A"}, {"B"})
-    state.add_edge(state.add_read("A"), None, node, "A", dace.Memlet("A[0:4, 0:6]"))
-    state.add_edge(node, "B", state.add_write("B"), None, dace.Memlet("B[0:4, 0:6]"))
+    entry, exit_node = state.add_map("outer", {"i": "0:4", "j": "0:6"})
+    node = state.add_nested_sdfg(nested, {"A"}, {"B"}, {"row": "i", "column": "j"})
+    state.add_memlet_path(state.add_read("A"), entry, node, dst_conn="A", memlet=dace.Memlet("A[0:4, 0:6]"))
+    state.add_memlet_path(node, exit_node, state.add_write("B"), src_conn="B", memlet=dace.Memlet("B[0:4, 0:6]"))
 
+    assert sdfg.apply_transformations(MapFlattening) == 0
     assert FlattenMaps().apply_pass(sdfg, {}) == 1
     sdfg.validate()
     assert _map_params(sdfg) == [["i_j"]]
@@ -129,6 +136,6 @@ def test_flatten_maps_in_auto_optimize(device):
 if __name__ == "__main__":
     test_flatten_maps_in_all_states()
     test_flatten_nested_maps()
-    test_flatten_maps_in_nested_sdfg()
+    test_nested_sdfg_with_renamed_symbols()
     test_flatten_maps_in_auto_optimize(dtypes.DeviceType.CPU)
     test_flatten_maps_in_auto_optimize(dtypes.DeviceType.GPU)

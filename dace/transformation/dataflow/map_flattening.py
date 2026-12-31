@@ -1,14 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes that implement the map-flattening transformation."""
 
+import copy
 import math
-
-import sympy
+from collections.abc import Callable
 
 from dace import data, dtypes, subsets, symbolic
 from dace.memlet import Memlet
 from dace.properties import Property, make_properties
-from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import SDFG, SDFGState, dealias, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
@@ -29,20 +29,20 @@ _SUPPORTED_SCHEDULES = (
 @make_properties
 class MapFlattening(transformation.SingleStateTransformation):
     """
-    Merges sets of map dimensions that traverse memory contiguously into one dimension each.
+    Merges neighboring map dimensions that traverse memory contiguously into one dimension.
 
-    For example, a map over ``i, j, k`` in ``0:M, 0:N, 0:K`` that computes ``B[i, j, k] = A[i, j, k] + c[k]`` becomes a
-    map over ``i_j, k`` in ``0:M*N, 0:K`` that computes ``flat_B[i_j, k] = flat_A[i_j, k] + c[k]``, where
-    ``flat_A`` and ``flat_B`` are views of the original containers around the map. Fewer dimensions mean less loop logic and index
-    computation, longer contiguous loops to vectorize, and fewer occupied grid and block dimensions on GPUs.
+    For example, a map over ``i, j, k`` in ``0:M, 0:N, 0:K`` that computes ``B[i, j, k] = A[i, j, k] * c[k]`` becomes a
+    map over ``i_j, k`` in ``0:M*N, 0:K`` that computes ``flat_B[i_j, k] = flat_A[i_j, k] * c[k]``, where ``flat_A`` and
+    ``flat_B`` are views of the original containers. Fewer dimensions mean less loop logic and index computation, longer
+    contiguous loops to vectorize, and fewer occupied grid and block dimensions on GPUs. See
+    :mod:`~dace.transformation.passes.analysis.map_flattening_plan` for the complete example and the conditions.
 
-    A map may have several such sets, which are all merged at once. All accesses in the scope have to agree on a set:
-    each of them either traverses it contiguously (considering strides, for symbolic sizes as well), or does not depend
-    on it. Containers that are not indexed by more than one merged dimension, such as scalars, need no view. The order of
-    the map dimensions may change if that makes the accesses contiguous, e.g., for Fortran-ordered arrays, but only if
-    the entire map becomes one dimension and the schedule permits reordering.
-    See :mod:`~dace.transformation.passes.analysis.map_flattening_plan` for the exact conditions.
+    The order of the iterations remains the same, except if the entire map can become one dimension in the opposite order
+    (e.g., for Fortran-ordered arrays).
 
+    :note: Nested SDFGs in the map have to use the symbol names of their parent, i.e., map parameters must not be renamed
+           by their symbol mapping. The :class:`~dace.transformation.passes.flatten_maps.FlattenMaps` pass ensures this
+           with :func:`~dace.sdfg.dealias.integrate_nested_sdfg`.
     :note: Views always cover the entire container and begin at its first element; the offset of every access remains in
            its memlet. A tasklet that uses a connector as a pointer (e.g., to call a runtime library) thus receives the
            same address as before, and dimensions that are not merged keep their strides. The transformation does not
@@ -55,7 +55,7 @@ class MapFlattening(transformation.SingleStateTransformation):
         dtype=bool,
         default=False,
         category="Applicability",
-        desc="Merge dimensions even if only some of the accesses traverse them contiguously, and recover the original "
+        desc="Merge dimensions even if only some of the containers are traversed contiguously, and recover the original "
         "indices with integer divisions for the others.",
     )
 
@@ -69,9 +69,9 @@ class MapFlattening(transformation.SingleStateTransformation):
         return True
 
     def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
-        if self.map_entry.map.get_param_num() < 2 or not _is_schedule_supported(sdfg, graph, self.map_entry):
+        if self.map_entry.map.get_param_num() < 2 or not _is_schedule_supported(graph, self.map_entry):
             return False
-        return planner.plan_map_flattening(sdfg, graph, self.map_entry, self.allow_index_recovery).applicable
+        return bool(planner.plan_map_flattening(sdfg, graph, self.map_entry, self.allow_index_recovery).groups)
 
     def apply(self, graph: SDFGState, sdfg: SDFG) -> nodes.MapEntry:
         """
@@ -83,54 +83,49 @@ class MapFlattening(transformation.SingleStateTransformation):
         """
         entry = self.map_entry
         plan = planner.plan_map_flattening(sdfg, graph, entry, self.allow_index_recovery)
+        scope = graph.scope_subgraph(entry)
 
-        # Name the new dimensions
-        taken = sdfg.arrays.keys() | sdfg.symbols.keys() | sdfg.constants_prop.keys() | plan.tasklet_names
-        taken.update(str(s) for s in sdfg.free_symbols)
-        for node in graph.nodes():
-            if isinstance(node, nodes.MapEntry):
-                taken |= set(node.map.params) | node.in_connectors.keys()
-            elif isinstance(node, nodes.CodeNode):
-                taken |= node.in_connectors.keys() | node.out_connectors.keys()
-        flat_names = []
+        # Create the new dimensions
+        symbol_types = graph.symbols_defined_at(entry)
+        param_types = entry.new_symbols(sdfg, graph, symbol_types)
+        taken = dealias.names_in_subtree(scope) | symbol_types.keys() | sdfg.arrays.keys() | sdfg.constants_prop.keys()
+        flat_params = []
         for group in plan.groups:
-            flat_names.append(find_new_name("_".join(group.params), taken))
-            taken.add(flat_names[-1])
-        param_types = entry.new_symbols(sdfg, graph, graph.symbols_defined_at(entry))
-        flat_params = [
-            symbolic.symbol(name, dtypes.result_type_of(*(param_types[p] for p in group.params)))
-            for name, group in zip(flat_names, plan.groups)
-        ]
+            name = find_new_name("_".join(group.params), taken)
+            taken.add(name)
+            symbol_types[name] = dtypes.result_type_of(*(param_types[p] for p in group.params))
+            flat_params.append(symbolic.symbol(name, symbol_types[name]))
 
         # Restate the accesses, and place views between the map and the containers that need them
         for name, container in plan.containers.items():
-            desc = sdfg.arrays[name]
+            if container.recovers_indices:
+                continue
+            desc = flat_desc = container.desc
             view = None
-            if container.needs_view:
-                desc = data.View.view(planner.flattened_descriptor(desc, container.merged))
-                # The name begins differently, because names that begin with ``__return`` are reserved for return values
-                view = find_new_name(f"flat_{name.replace('.', '_')}", taken)
-                sdfg.add_datadesc(view, desc)
-                taken.add(view)
-                for edge in _boundary_edges(graph, entry, name):
-                    _add_view_node(graph, edge, name, view, container.merged, desc)
-            active = [(g, p) for g, p in zip(plan.groups, flat_params) if g not in container.recovering]
-            for access in container.accesses:
-                subset = planner.flattened_subset(
-                    access, container.merged, [g for g, _ in active], [p for _, p in active], desc.shape
-                )
-                access.set_subset(subset, view or name)
-            if container.needs_view:
-                for frame, connector in container.connectors:
-                    arrays = frame.node.sdfg.arrays
-                    arrays[connector] = planner.flattened_descriptor(arrays[connector], container.merged, frame)
+            if container.merged:
+                flat_desc = desc.create_flat_view(container.merged)
+                # Two leading underscores are reserved in C++, so variables in tasklets do not hide the view
+                view = sdfg.add_datadesc(f"__flat_{name}", flat_desc, find_new_name=True)
+            boundary = _boundary_edges(graph, entry, name)
+            mover = _flattening_mover(container.merged, plan.groups, flat_params)
+            used_symbols = {str(symbol) for symbol in flat_desc.used_symbols(all_symbols=True)}
+            for group, flat_param in zip(plan.groups, flat_params):
+                used_symbols |= {flat_param.name}.union(*map(planner.names_in, (*group.begins, *group.steps)))
+            dealias.restate_accesses(scope, name, desc, flat_desc, mover, used_symbols, symbol_types, new_name=view)
+            if view is not None:
+                for edge in boundary:
+                    _add_view_node(graph, edge, name, view, container.merged)
 
         if plan.recovered:
             _recover_indices(sdfg, graph, entry, plan.groups, flat_params)
-        _flatten_map(sdfg, graph, entry, plan.groups, flat_names)
-        merged_params = {p for group in plan.groups for p in group.params}
-        for frame in reversed(plan.frames):
-            frame.remove_symbols(merged_params, plan.recovered)
+        _flatten_map(graph, entry, plan.groups, [p.name for p in flat_params])
+
+        # Nested SDFGs do not receive the original parameters anymore
+        for param in {p for group in plan.groups for p in group.params} - plan.recovered:
+            for node in plan.nested:
+                if param in node.sdfg.symbols:
+                    node.sdfg.remove_symbol(param)
+                node.symbol_mapping.pop(param, None)
         return entry
 
 
@@ -143,26 +138,40 @@ def _boundary_edges(state: SDFGState, entry: nodes.MapEntry, name: str) -> list[
     ]
 
 
-def _add_view_node(
-    state: SDFGState,
-    edge: MultiConnectorEdge[Memlet],
-    name: str,
-    view: str,
-    merged: list[planner.MergedDimensions],
-    view_desc,
-):
+def _flattening_mover(
+    merged: list[set[int]], groups: list[planner.DimensionGroup], flat_params: list[symbolic.symbol]
+) -> Callable[[str, data.Array, data.Array], Callable[[Memlet], Memlet]]:
+    """Creates the function that defines how the memlets of a container change (see ``dealias.restate_container``)."""
+    params = {p for group in groups for p in group.params}
+
+    def mover(name: str, desc: data.Array, flat_desc: data.Array) -> Callable[[Memlet], Memlet]:
+        def move(memlet: Memlet) -> Memlet:
+            result = copy.deepcopy(memlet)
+            result.data = name
+            result.subset = planner.flattened_subset(memlet.subset, desc, flat_desc, merged, groups, flat_params)
+            if planner.names_in(memlet.volume) & params:
+                result.volume = result.subset.num_elements()
+            return result
+
+        return move
+
+    return mover
+
+
+def _add_view_node(state: SDFGState, edge: MultiConnectorEdge[Memlet], name: str, view: str, merged: list[set[int]]):
     """Splits an edge between a map and a container (or an outer map) with a view of the entire container."""
-    is_read = isinstance(edge.dst, nodes.MapEntry)
+    desc, view_desc = state.sdfg.arrays[name], state.sdfg.arrays[view]
     memlet = edge.data
     # What the map as a whole accesses, in the dimensions of the view
-    access = planner.MemletAccess(edge, memlet.data != name, planner.SymbolFrame(), is_leaf=False)
-    subset = subsets.Range.from_array(view_desc)
-    if isinstance(access.subset, subsets.Range):
-        subset = planner.flattened_subset(access, merged, [], [], view_desc.shape)
-    whole = Memlet.from_array(name, state.sdfg.arrays[name])
+    subset = memlet.subset if memlet.data == name else memlet.other_subset
+    if isinstance(subset, subsets.Range):
+        subset = planner.flattened_subset(subset, desc, view_desc, merged, [], [])
+    else:
+        subset = subsets.Range.from_array(view_desc)
+    whole = Memlet.from_array(name, desc)
     inner = Memlet(data=view, subset=subset, volume=memlet.volume, dynamic=memlet.dynamic, wcr=memlet.wcr)
     node = state.add_access(view)
-    if is_read:
+    if isinstance(edge.dst, nodes.MapEntry):
         node.add_in_connector("views")
         state.add_edge(edge.src, edge.src_conn, node, "views", whole)
         state.add_edge(node, None, edge.dst, edge.dst_conn, inner)
@@ -183,11 +192,7 @@ def _recover_indices(
     """Replaces the remaining uses of merged map parameters in a scope with their values."""
     values = {}
     for group, flat_param in zip(groups, flat_params):
-        for k, (param, multiplier) in enumerate(zip(group.params, group.multipliers())):
-            index = flat_param if multiplier == 1 else symbolic.int_floor(flat_param, multiplier)
-            if k > 0:
-                index = sympy.Mod(index, group.sizes[k])
-            values[param] = group.begins[k] + group.steps[k] * index
+        values |= group.recovered_indices(flat_param)
     code = {param: symbolic.symstr(value) for param, value in values.items()}
     symbols = {symbolic.symbol(param): value for param, value in values.items()}
     for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes():
@@ -196,9 +201,7 @@ def _recover_indices(
         edge.data.replace(values)
 
 
-def _flatten_map(
-    sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, groups: list[planner.DimensionGroup], names: list[str]
-):
+def _flatten_map(state: SDFGState, entry: nodes.MapEntry, groups: list[planner.DimensionGroup], names: list[str]):
     """Replaces groups of map dimensions with one dimension each, at the position of the innermost of the group."""
     params = list(entry.map.params)
     group_of = {p: k for k, group in enumerate(groups) for p in group.params}
@@ -215,51 +218,33 @@ def _flatten_map(
             members.append(group.params)
             new_params.append(names[group_of[param]])
             new_ranges.append((0, group.size - 1, 1))
-    _restate_schedule(sdfg, state, entry, members)
+    _restate_schedule(state, entry, members)
     entry.map.params = new_params
     entry.map.range = subsets.Range(new_ranges)
 
 
-# ---------------------------------------------------------------------------------------------------------------------
-# Schedules
-# ---------------------------------------------------------------------------------------------------------------------
-def _enclosing_kernel(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> tuple[SDFGState, nodes.MapEntry] | None:
-    """The GPU kernel map around a map (possibly in a parent SDFG) and its state, or ``None``."""
-    node = entry
-    while state is not None:
-        node = state.entry_node(node)
-        if node is None:
-            node, state = state.sdfg.parent_nsdfg_node, state.sdfg.parent
-        elif isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_KERNEL_SCHEDULES:
-            return state, node
-    return None
-
-
-def _is_schedule_supported(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry) -> bool:
+def _is_schedule_supported(state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Whether the schedule of a map allows changing its dimensions."""
-    if entry.map.schedule not in _SUPPORTED_SCHEDULES:
+    schedule = entry.map.schedule
+    if schedule not in _SUPPORTED_SCHEDULES:
         return False
-    if entry.map.schedule not in dtypes.GPU_SCHEDULES:
+    if schedule not in dtypes.GPU_SCHEDULES:
         return True
-    if entry.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock and (
-        entry.map.schedule.dynamic or entry.map.schedule.strided
-    ):
-        return False  # The dimensions of a strided map refer to those of the thread block
-    kernel = _enclosing_kernel(sdfg, state, entry)
+    kernel = gpu_helpers.enclosing_kernel(state, entry)
     if kernel is None:
         return True
-    if entry.map.schedule == dtypes.ScheduleType.GPU_Device:
+    if schedule == dtypes.ScheduleType.GPU_Device:
         return False  # Device maps nested in a kernel share grid dimensions
     # The thread block is the maximum over the thread-block maps and the block size of the kernel in each dimension, so
-    # the map is only free to change its shape if it alone defines the thread block
-    kernel_state, kernel_entry = kernel
-    if kernel_entry.map.schedule.block_size is not None:
+    # the map is only free to change its shape if it alone defines the thread block. The dimensions of a strided map
+    # refer to those of the thread block.
+    if schedule.dynamic or schedule.strided or kernel[0].map.schedule.block_size is not None:
         return False
-    scope_maps = gpu_helpers.gpu_scope_maps(kernel_state.scope_subgraph(kernel_entry))
-    return all(m is entry.map or m is kernel_entry.map for m, _ in scope_maps)
+    scope_maps = gpu_helpers.gpu_scope_maps(kernel[1].scope_subgraph(kernel[0]))
+    return all(m is entry.map or m is kernel[0].map for m, _ in scope_maps)
 
 
-def _restate_schedule(sdfg: SDFG, state: SDFGState, entry: nodes.MapEntry, members: list[list[str]]):
+def _restate_schedule(state: SDFGState, entry: nodes.MapEntry, members: list[list[str]]):
     """
     Restates the schedule attributes that refer to individual map dimensions.
 

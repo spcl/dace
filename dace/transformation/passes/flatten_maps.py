@@ -4,8 +4,9 @@
 from typing import Any
 
 from dace import SDFG, properties
-from dace.sdfg import nodes
+from dace.sdfg import dealias, nodes
 from dace.sdfg import utils as sdutil
+from dace.sdfg.state import SymbolResolver
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_flattening import MapFlattening
 
@@ -17,12 +18,23 @@ class FlattenMaps(ppl.Pass):
 
     Outer maps are visited before the maps in their scope: a view inside of a scope moves entire dimensions of its
     container, which would keep the dimensions of the outer map from being merged.
+
+    The pass first integrates nested SDFGs into their parents (see :func:`~dace.sdfg.dealias.integrate_nested_sdfg`), so
+    that containers and symbols have the same meaning in the entire scope of a map.
     """
 
-    CATEGORY: str = "Optimization Preparation"
+    CATEGORY: str = "Optimization"
 
     def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Scopes | ppl.Modifies.Descriptors | ppl.Modifies.AccessNodes | ppl.Modifies.Memlets
+        return (
+            ppl.Modifies.Scopes
+            | ppl.Modifies.Descriptors
+            | ppl.Modifies.Symbols
+            | ppl.Modifies.AccessNodes
+            | ppl.Modifies.NestedSDFGs
+            | ppl.Modifies.InterstateEdges
+            | ppl.Modifies.Memlets
+        )
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Descriptors | ppl.Modifies.Memlets))
@@ -34,6 +46,10 @@ class FlattenMaps(ppl.Pass):
         :param sdfg: The SDFG to modify.
         :return: The number of flattened maps, or None if there were none.
         """
+        symbols = SymbolResolver()
+        for nsdfg in sdfg.all_sdfgs_recursive():
+            dealias.integrate_nested_sdfgs_within(nsdfg, symbols)
+
         flattened = 0
         for nsdfg in list(sdfg.all_sdfgs_recursive()):
             for state in nsdfg.states():

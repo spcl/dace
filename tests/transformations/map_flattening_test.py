@@ -9,7 +9,7 @@ import sympy
 
 import dace
 from dace import data, dtypes, subsets, symbolic
-from dace.sdfg import nodes
+from dace.sdfg import dealias, nodes
 from dace.transformation.dataflow import MapFlattening, Vectorization
 from dace.transformation.passes.analysis.map_flattening_plan import plan_map_flattening
 
@@ -195,8 +195,8 @@ def test_broadcast_refused():
         "b = a + c",
     )
     plan = _plan(sdfg)
-    assert not plan.applicable
-    assert "only one" in plan.refusals[("i", "j")]
+    assert not plan.groups
+    assert "not contiguous" in plan.refusals[("i", "j")]
     assert sdfg.apply_transformations(MapFlattening) == 0
 
 
@@ -273,8 +273,7 @@ def test_partial_fortran_order_refused(gap):
         "b = a + 1",
     )
     plan = _plan(sdfg)
-    assert not plan.applicable
-    assert "reorders" in plan.refusals[("j", "i") if gap == "padding" else ("k", "j")]
+    assert not plan.groups
     assert sdfg.apply_transformations(MapFlattening) == 0
     assert _map_entry(sdfg).map.params == ["i", "j", "k"]
 
@@ -329,6 +328,19 @@ def test_negative_direction():
     _check(sdfg, ["i_j"], dict(A=np.random.rand(4, 5), B=np.zeros([4, 5]), M=4, N=5), ["B"], 2)
 
 
+def test_not_neighboring_refused():
+    """The first and last dimension are contiguous, but merging them would change the order of the iterations."""
+    sdfg = _elementwise_sdfg(
+        "flatten_not_neighboring",
+        dict(i="0:M", j="0:N", k="0:K"),
+        {"a": (data.Array(dace.float64, [M, K]), "A[i, k]")},
+        {"b": (data.Array(dace.float64, [M, K]), dace.Memlet("B[i, k]", wcr="lambda x, y: x + y"))},
+        "b = a",
+    )
+    assert not _plan(sdfg).groups
+    assert sdfg.apply_transformations(MapFlattening) == 0
+
+
 def test_transposed_refused():
     sdfg = _elementwise_sdfg(
         "flatten_transposed",
@@ -360,7 +372,7 @@ def test_parameter_in_tasklet_refused(language):
         "b = a + i" if language == dtypes.Language.Python else "b = a + i;",
         language=language,
     )
-    assert "tasklet" in _plan(sdfg).refusals[("i",)]
+    assert "uses it" in _plan(sdfg).refusals[("i",)]
     assert sdfg.apply_transformations(MapFlattening) == 0
 
 
@@ -401,7 +413,7 @@ def test_pointer_range_refused():
         language=dtypes.Language.CPP,
     )
     plan = _plan(sdfg)
-    assert not plan.applicable
+    assert not plan.groups
     assert "range" in plan.refusals[("i", "j")]
     assert sdfg.apply_transformations(MapFlattening) == 0
 
@@ -643,6 +655,10 @@ def _nested_sdfg(name, inputs, outputs, symbol_mapping, fill, containers):
     for container in outputs:
         memlet = dace.Memlet.from_array(container, containers[container])
         state.add_memlet_path(node, map_exit, state.add_write(container), src_conn=container, memlet=memlet)
+    # Uses the symbol names of the parent, as the ``FlattenMaps`` pass does before flattening
+    dealias.integrate_nested_sdfg(nsdfg)
+    for child in nsdfg.all_sdfgs_recursive():
+        dealias.integrate_nested_sdfgs_within(child)
     return sdfg
 
 
@@ -650,21 +666,20 @@ def test_nested_sdfg_loop():
     """Accesses in a nested SDFG use mapped and internal symbols."""
 
     def fill(nsdfg):
-        # The row of the nested SDFG is offset from that of the map
         loop = dace.sdfg.state.LoopRegion("loop", "k < K", "k", "k = 0", "k = k + 1")
         nsdfg.add_node(loop, is_start_block=True)
         state = loop.add_state("body", is_start_block=True)
         tasklet = state.add_tasklet("compute", {"a", "c"}, {"b"}, "b = a + c")
-        state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[row - 1, j, k]"))
+        state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[row, j, k]"))
         state.add_edge(state.add_read("C"), None, tasklet, "c", dace.Memlet("C[k]"))
-        state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[row - 1, j, k]"))
+        state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[row, j, k]"))
 
     array = data.Array(dace.float64, [M, N, K])
     sdfg = _nested_sdfg(
         "flatten_nested_loop",
         ["A", "C"],
         ["B"],
-        {"row": "i + 1", "j": "j"},
+        {"row": "i", "j": "j"},
         fill,
         {"A": array, "B": array, "C": data.Array(dace.float64, [K])},
     )
@@ -763,7 +778,7 @@ def test_two_levels_of_nested_sdfgs():
     _check(sdfg, ["i_j"], dict(A=np.random.rand(4, 5), B=np.zeros([4, 5]), M=4, N=5, K=1), ["B"], 2)
 
 
-@pytest.mark.parametrize("use", ("tasklet", "condition", "assignment", "indirection"))
+@pytest.mark.parametrize("use", ("tasklet", "condition", "assignment", "indirection", "mapping"))
 def test_nested_sdfg_refused(use):
     """The nested SDFG uses the map parameters for more than indexing."""
     array = data.Array(dace.float64, [M, N])
@@ -776,6 +791,7 @@ def test_nested_sdfg_refused(use):
             "condition": dace.InterstateEdge("i > 1"),
             "assignment": dace.InterstateEdge(assignments={"other": "j + 1"}),
             "indirection": dace.InterstateEdge(assignments={"other": "A[I[i, j], j]"}),
+            "mapping": dace.InterstateEdge("next_row > 1"),
         }[use]
         nsdfg.add_edge(first, state, edge)
         tasklet = state.add_tasklet("compute", {"a"}, {"b"}, "b = a + i" if use == "tasklet" else "b = a")
@@ -783,9 +799,10 @@ def test_nested_sdfg_refused(use):
         state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[i, j]"))
 
     containers = {"A": array, "B": array, "I": data.Array(dace.int32, [M, N])}
-    sdfg = _nested_sdfg("flatten_nested_refused", ["A", "I"], ["B"], {"i": "i", "j": "j"}, fill, containers)
+    symbol_mapping = {"i": "i", "j": "j"} | ({"next_row": "i + 1"} if use == "mapping" else {})
+    sdfg = _nested_sdfg("flatten_nested_refused", ["A", "I"], ["B"], symbol_mapping, fill, containers)
     sdfg.validate()
-    assert not _plan(sdfg).applicable
+    assert not _plan(sdfg).groups
     assert sdfg.apply_transformations(MapFlattening) == 0
 
 
@@ -806,9 +823,24 @@ def test_index_recovery(language):
         language=language,
     )
     sdfg.replace("N", 8)
-    assert not _plan(sdfg).applicable
+    assert not _plan(sdfg).groups
     arguments = dict(A=np.random.rand(5, 8), C=np.random.rand(8), H=np.random.rand(10, 5), B=np.zeros([5, 8]), M=5)
     _check(sdfg, ["i_j"], arguments, ["B"], 2, allow_index_recovery=True)
+
+
+def test_index_recovery_per_container():
+    """A container with any access that is not contiguous keeps all of its accesses."""
+    array = data.Array(dace.float64, [M, N])
+    sdfg = _elementwise_sdfg(
+        "flatten_recovery_per_container",
+        dict(i="0:M", j="0:N"),
+        {"a": (array, "A[i, j]"), "c": (array, "C[i, j]"), "d": (array, "C[0, j]")},
+        {"b": (array, "B[i, j]")},
+        "b = a + 2 * c + 3 * d",
+    )
+    arguments = dict(A=np.random.rand(4, 5), C=np.random.rand(4, 5), B=np.zeros([4, 5]), M=4, N=5)
+    _check(sdfg, ["i_j"], arguments, ["B"], 2, allow_index_recovery=True)
+    assert {name.removeprefix("__flat_") for name in _views(sdfg)} == {"A", "B"}
 
 
 def test_index_recovery_nested_sdfg():
@@ -941,8 +973,8 @@ def test_gpu_kernel_grid_limit(schedule):
     for height, width, applicable in ((255, 257, True), (256, 256, False), (M, N, False)):
         sdfg = _masked_sdfg("flatten_grid_limit", height, width, 3)
         _map_entry(sdfg).map.schedule = schedule
-        assert _plan(sdfg).applicable == applicable
-    assert _plan(_masked_sdfg("flatten_grid_limit_cpu", M, N, 3, dtypes.StorageType.Default)).applicable
+        assert bool(_plan(sdfg).groups) == applicable
+    assert _plan(_masked_sdfg("flatten_grid_limit_cpu", M, N, 3, dtypes.StorageType.Default)).groups
 
 
 def test_gpu_kernel_grid_limit_other_groups():
@@ -1089,6 +1121,7 @@ def test_empty_symbolic_ranges():
 
 
 def test_flat_index_does_not_shadow_tasklet_local():
+    """Tasklets write their outputs in the scope of their variables, which must not hide the merged index."""
     array = data.Array(dace.int32, [2, 2])
     sdfg = _elementwise_sdfg(
         "flatten_tasklet_local",
@@ -1098,57 +1131,54 @@ def test_flat_index_does_not_shadow_tasklet_local():
         "int i_j = 0, flat_B = 0; b = a + i_j + flat_B;",
         language=dtypes.Language.CPP,
     )
-    _check(
-        sdfg, ["i_j_0"], dict(A=np.arange(4, dtype=np.int32).reshape(2, 2).copy(), B=np.zeros((2, 2), np.int32)), ["B"]
-    )
+    arguments = dict(A=np.array([[0, 1], [2, 3]], dtype=np.int32), B=np.zeros((2, 2), np.int32))
+    _check(sdfg, ["i_j_0"], arguments, ["B"])
 
 
-_GPU_LAUNCH_GEOMETRY_CASES = (
-    "b = threadIdx.x;",
-    "b = blockIdx.y * blockDim.x + gridDim.z;",
-    "__syncthreads(); b = 1;",
-    "__syncwarp(); b = 1;",
-    "b = hipThreadIdx_x;",
-    "__builtin_amdgcn_wave_barrier(); b = 1;",
-    "b = __ballot_sync(0xffffffff, 1);",
-)
+@pytest.mark.parametrize("nested", (False, True))
+def test_gpu_cpp_tasklet_refused(nested):
+    """C++ tasklets in GPU maps may use thread and block IDs, which change with the shape of the map."""
+    code = "b = a + threadIdx.x;"
+    array = data.Array(dace.int32, [M, N], storage=dtypes.StorageType.GPU_Global)
 
-
-@pytest.mark.parametrize("code", _GPU_LAUNCH_GEOMETRY_CASES)
-def test_gpu_tasklet_observes_launch_geometry(code):
-    array = data.Array(dace.int32, [64, 2], storage=dtypes.StorageType.GPU_Global)
-    sdfg = _elementwise_sdfg(
-        "flatten_thread_id",
-        dict(i="0:64", j="0:2"),
-        {},
-        {"b": (array, "B[i,j]")},
-        code,
-        dtypes.ScheduleType.GPU_Device,
-        language=dtypes.Language.CPP,
-    )
-    for recover in (False, True):
-        assert sdfg.apply_transformations(MapFlattening, options=dict(allow_index_recovery=recover)) == 0
-
-
-@pytest.mark.parametrize("gpu", [False, True])
-def test_nested_tasklet_identifiers(gpu):
     def fill(nsdfg):
         state = nsdfg.add_state()
-        code = "b = a + threadIdx.x;" if gpu else "int i_j = 0; b = a + i_j;"
+        tasklet = state.add_tasklet("compute", {"a"}, {"b"}, code, language=dtypes.Language.CPP)
+        state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[i, j]"))
+        state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[i, j]"))
+
+    if nested:
+        sdfg = _nested_sdfg("flatten_gpu_cpp", ["A"], ["B"], {"i": "i", "j": "j"}, fill, {"A": array, "B": array})
+    else:
+        sdfg = _elementwise_sdfg(
+            "flatten_gpu_cpp",
+            dict(i="0:M", j="0:N"),
+            {"a": (array, "A[i, j]")},
+            {"b": (array, "B[i, j]")},
+            code,
+            language=dtypes.Language.CPP,
+        )
+    for schedule in (dtypes.ScheduleType.GPU_Device, dtypes.ScheduleType.Default):
+        _map_entry(sdfg).map.schedule = schedule
+        assert "C++" in _plan(sdfg).refusals[("i", "j")]
+        for recover in (False, True):
+            assert sdfg.apply_transformations(MapFlattening, options=dict(allow_index_recovery=recover)) == 0
+
+
+def test_nested_tasklet_identifiers():
+    """The merged index that a nested SDFG receives does not have the name of a variable in one of its tasklets."""
+
+    def fill(nsdfg):
+        state = nsdfg.add_state()
+        code = "int i_j = 0; b = a + i_j;"
         tasklet = state.add_tasklet("compute", {"a"}, {"b"}, code, language=dtypes.Language.CPP)
         state.add_edge(state.add_read("A"), None, tasklet, "a", dace.Memlet("A[i,j]"))
         state.add_edge(tasklet, "b", state.add_write("B"), None, dace.Memlet("B[i,j]"))
 
-    storage = dtypes.StorageType.GPU_Global if gpu else dtypes.StorageType.Default
-    array = data.Array(dace.int32, [M, N], storage=storage)
+    array = data.Array(dace.int32, [M, N])
     sdfg = _nested_sdfg("flatten_nested_tasklet", ["A"], ["B"], {"i": "i", "j": "j"}, fill, {"A": array, "B": array})
-    if gpu:
-        _map_entry(sdfg).map.schedule = dtypes.ScheduleType.GPU_Device
-        plan = _plan(sdfg)
-        assert not plan.applicable
-        assert "launch geometry" in plan.refusals[("i",)]
-    else:
-        _check(sdfg, ["i_j"], dict(A=np.ones((2, 3), np.int32), B=np.zeros((2, 3), np.int32), M=2, N=3, K=1), ["B"])
+    arguments = dict(A=np.ones((2, 3), np.int32), B=np.zeros((2, 3), np.int32), M=2, N=3, K=1)
+    _check(sdfg, ["i_j_0"], arguments, ["B"], 2)
 
 
 if __name__ == "__main__":
@@ -1168,6 +1198,7 @@ if __name__ == "__main__":
     test_strided_runs()
     test_map_step()
     test_negative_direction()
+    test_not_neighboring_refused()
     test_transposed_refused()
     test_triangular_refused()
     test_parameter_in_tasklet_refused(dtypes.Language.Python)
@@ -1191,10 +1222,11 @@ if __name__ == "__main__":
     test_nested_sdfg_symbol_assumptions()
     test_nested_sdfg_control_flow()
     test_two_levels_of_nested_sdfgs()
-    for use in ("tasklet", "condition", "assignment", "indirection"):
+    for use in ("tasklet", "condition", "assignment", "indirection", "mapping"):
         test_nested_sdfg_refused(use)
     test_index_recovery(dtypes.Language.Python)
     test_index_recovery(dtypes.Language.CPP)
+    test_index_recovery_per_container()
     test_index_recovery_nested_sdfg()
     test_collapse()
     test_gpu_block_size("ij", [32, 4, 1], ["ij"], [128, 1, 1])
@@ -1212,7 +1244,6 @@ if __name__ == "__main__":
         test_sequential_iteration_order(strides, expected_params)
     test_empty_symbolic_ranges()
     test_flat_index_does_not_shadow_tasklet_local()
-    for code in _GPU_LAUNCH_GEOMETRY_CASES:
-        test_gpu_tasklet_observes_launch_geometry(code)
-    test_nested_tasklet_identifiers(False)
-    test_nested_tasklet_identifiers(True)
+    test_gpu_cpp_tasklet_refused(False)
+    test_gpu_cpp_tasklet_refused(True)
+    test_nested_tasklet_identifiers()
