@@ -9,12 +9,13 @@ arguments.
 
 import ast
 import copy
+import ctypes.util
 from collections import ChainMap
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from dace import data
+from dace import data, dtypes
 from dace.frontend.python import astutils, nested_call
 from dace.frontend.python.common import InvalidProgram
 from dace.memlet import Memlet
@@ -22,6 +23,7 @@ from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import frontend_nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.sdfg import SDFG
+from dace.transformation.auto import library_nodes
 
 
 class MissingLibraryError(Exception):
@@ -172,7 +174,8 @@ def _add_callback_graphs(call: tn.ReplacementCallNode, result: ReplacementResult
 
 def _check_library_nodes(sdfg: SDFG, results: list[data.Data]) -> None:
     """
-    Checks the operands of library nodes, and that this machine has the libraries they need, such as LAPACK.
+    Checks the operands of library nodes, and that this machine has the libraries they need, such as LAPACK: those of
+    the implementation that is selected, or of the implementation for GPUs.
 
     :param results: The descriptors of the results of the function.
     :raises Exception: If a node cannot be compiled.
@@ -182,11 +185,35 @@ def _check_library_nodes(sdfg: SDFG, results: list[data.Data]) -> None:
             continue
         node.validate(parent.sdfg, parent)
         name = node.selected_implementation()
-        for environment in getattr(node.implementations.get(name), "environments", ()):
-            is_installed = getattr(environment, "is_installed", None)
-            if is_installed is not None and not is_installed():
-                message = f"{environment.__name__}, which {type(node).__name__} nodes use, is not installed"
-                raise MissingLibraryError(message, copy.deepcopy(results[0]) if len(results) == 1 else None)
+        missing = [each for each in _environments(node, name) if _is_installed(each) is False]
+        if not missing:
+            continue
+        # The graph can still be moved to a GPU. The node is kept if the implementation for it can be compiled
+        others = (_environments(node, other) for other in library_nodes.find_fast_library(dtypes.DeviceType.GPU))
+        if any(environments and all(map(_is_found, environments)) for environments in others):
+            continue
+        message = f"{missing[0].__name__}, which {type(node).__name__} nodes use, is not installed"
+        raise MissingLibraryError(message, copy.deepcopy(results[0]) if len(results) == 1 else None)
+
+
+def _environments(node: nodes.LibraryNode, implementation: str) -> list[Any]:
+    """The environments that an implementation of a library node needs."""
+    return list(getattr(node.implementations.get(implementation), "environments", ()))
+
+
+def _is_installed(environment: Any) -> bool | None:
+    """Whether this machine has the library of an environment, or None if the environment does not report it."""
+    is_installed = getattr(environment, "is_installed", None)
+    return None if is_installed is None else is_installed()
+
+
+def _is_found(environment: Any) -> bool:
+    """Whether an environment reports that it is installed, or does not report it and all of its libraries are found."""
+    is_installed = _is_installed(environment)
+    if is_installed is not None:
+        return is_installed
+    libraries = environment.cmake_libraries
+    return bool(libraries) and all(ctypes.util.find_library(name) is not None for name in libraries)
 
 
 def _run(

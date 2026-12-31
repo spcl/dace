@@ -6,12 +6,18 @@ which ``tree_to_sdfg`` expands through the classic replacement implementation
 (reusing it instead of reimplementing each call as tree emission).
 """
 
+import os
+from unittest import mock
+
 import numpy as np
 import pytest
 
 import dace
 from dace.frontend.python import nextgen
 from dace.frontend.python.common import InvalidProgram
+from dace.libraries.blas.environments.intel_mkl import IntelMKL
+from dace.libraries.blas.environments.openblas import OpenBLAS
+from dace.libraries.lapack.environments.cusolverdn import cuSolverDn
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.transformation.dataflow import MapFusionVertical
 
@@ -531,6 +537,33 @@ def test_symbols_have_the_declared_type():
     assert sdfg.apply_transformations_repeated(MapFusionVertical) == len(maps) - 1
 
 
+def _cholesky_runs_in_python(has_device_library: bool) -> bool:
+    """Whether a factorization is a callback on a machine without LAPACK, with or without the library for GPUs."""
+
+    @dace.program
+    def program(A: dace.float64[4, 4]):
+        return np.linalg.cholesky(A)
+
+    missing = staticmethod(lambda: False)
+    with (
+        mock.patch.object(OpenBLAS, "is_installed", missing),
+        mock.patch.object(IntelMKL, "is_installed", missing),
+        mock.patch.object(cuSolverDn, "is_installed", staticmethod(lambda: has_device_library), create=True),
+        mock.patch.dict(os.environ, {"DACE_frontend_strict_fallback": "0"}),
+    ):
+        tree = nextgen.parse_program(program)
+    return bool(_nodes_of_type(tree, tn.PythonCallbackNode))
+
+
+def test_function_of_missing_library_runs_in_python():
+    assert _cholesky_runs_in_python(has_device_library=False)
+
+
+def test_function_of_missing_library_is_kept_for_device():
+    """The graph can still be moved to a GPU, whose implementation of the node can be compiled."""
+    assert not _cholesky_runs_in_python(has_device_library=True)
+
+
 if __name__ == "__main__":
     test_reshape_that_copies_is_not_a_callback(_reshape_transposed)
     test_reshape_that_copies_is_not_a_callback(_reshape_columns)
@@ -563,3 +596,5 @@ if __name__ == "__main__":
     test_replacement_in_map_execution()
     test_reduce_in_map_execution()
     test_reduce_with_output_argument_in_map_execution()
+    test_function_of_missing_library_runs_in_python()
+    test_function_of_missing_library_is_kept_for_device()
