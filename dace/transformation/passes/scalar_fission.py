@@ -427,8 +427,13 @@ class SubsetAccesses(Accesses):
         return [w for w in found if w is not None]
 
     def reads(self, state: SDFGState, node: nd.AccessNode) -> list:
-        found = (edge_subset(state, e, node) for e in state.out_edges(node) if not e.data.is_empty())
-        return [r for r in found if r is not None]
+        return self.boxes(state, node, state.out_edges(node))
+
+    def boxes(self, state: SDFGState, node: nd.AccessNode, edges) -> list:
+        """What ``edges`` may read of ``node``: all of it where a memlet names only the other side of a copy."""
+        whole = subsets.Range.from_array(state.sdfg.arrays[node.data])
+        found = [edge_subset(state, e, node) for e in edges if not e.data.is_empty()]
+        return [whole if box is None else box for box in found]
 
     def read_by(self, names: set[str]) -> list:
         return [self.named] if self.name in names else []
@@ -478,9 +483,7 @@ class DefiniteWrites(SubsetAccesses):
     def reads(self, state: SDFGState, node: nd.AccessNode) -> list:
         if not has_wcr_write(state, node):
             return super().reads(state, node)
-        return super().reads(state, node) + [
-            edge_subset(state, e, node) for e in state.in_edges(node) if not e.data.is_empty()
-        ]
+        return super().reads(state, node) + self.boxes(state, node, state.in_edges(node))
 
 
 def common_row(states: list[SDFGState]) -> tuple[ControlFlowRegion, dict[ControlFlowBlock, list[SDFGState]]]:
