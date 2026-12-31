@@ -9,6 +9,7 @@ import dace
 from dace import symbolic
 from dace.sdfg.graph import NodeNotFoundError, SubgraphView
 from dace.sdfg.nodes import MapEntry, NestedSDFG, Tasklet
+from dace.sdfg.state import LoopRegion
 from dace.transformation.dataflow import tiling
 from dace.transformation.helpers import nest_sdfg_subgraph, nest_state_subgraph
 
@@ -422,7 +423,36 @@ def test_nesting_a_map_body_drops_a_node_whose_edges_all_cross_the_boundary():
     assert np.array_equal(A, np.arange(8, dtype=np.float64))
 
 
+# Reproducer (never remove): the outlined loop returned a symbol that only it uses, because an array of another nested SDFG
+# has a symbol of that name in its shape. The symbol was then free in the program (ICON solve_nh, HoistParallelRegion)
+def test_a_symbol_of_another_nested_sdfg_is_not_a_use_of_the_symbol_of_that_name():
+    sdfg = dace.SDFG("same_name")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_symbol("end", dace.int64)
+    loop = LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    fill = loop.add_state("fill")
+    loop.add_edge(loop.add_state("first", is_start_block=True), fill, dace.InterstateEdge(assignments={"end": "i + 2"}))
+    fill.add_mapped_tasklet("fill", {"j": "0:end"}, {}, "o = 1", {"o": dace.Memlet("A[j]")}, external_edges=True)
+
+    inner = dace.SDFG("inner")
+    inner.add_symbol("end", dace.int64)
+    inner.add_array("A", [20], dace.float64)
+    inner.add_transient("own", ["end"], dace.float64)
+    inner_state = inner.add_state()
+    inner_state.add_nedge(inner_state.add_read("own"), inner_state.add_write("A"), dace.Memlet("own[0] -> [0]"))
+    after = sdfg.add_state_after(loop)
+    call = after.add_nested_sdfg(inner, {}, {"A": None}, symbol_mapping={"end": 3})
+    after.add_edge(call, "A", after.add_write("A"), None, dace.Memlet("A[0:20]"))
+
+    nest_sdfg_subgraph(sdfg, SubgraphView(sdfg, [loop]), start=loop)
+
+    assert "end" not in sdfg.free_symbols
+    sdfg.validate()
+
+
 if __name__ == "__main__":
+    test_a_symbol_of_another_nested_sdfg_is_not_a_use_of_the_symbol_of_that_name()
     test_simple_program()
     test_simple_sdfg()
     test_index_propagation_in_tiled_sdfg()

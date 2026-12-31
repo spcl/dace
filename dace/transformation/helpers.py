@@ -42,23 +42,10 @@ def names_in(code: str | ast.AST) -> OrderedSet[str]:
     return OrderedSet(n.id for n in ast.walk(tree) if isinstance(n, ast.Name))
 
 
-def staying_descriptor_symbols(sdfg: SDFG, states: list[SDFGState], moved: Collection[str]) -> OrderedSet[str]:
-    """Symbols mentioned by descriptors outside ``states`` (excluding moved and inside descriptors)."""
-    inner = {
-        id(nested)
-        for state in states
-        for node in state.nodes()
-        if isinstance(node, nodes.NestedSDFG)
-        for nested in node.sdfg.all_sdfgs_recursive()
-    }
-    found: OrderedSet[str] = OrderedSet()
-    for nested in sdfg.all_sdfgs_recursive():
-        if id(nested) in inner:
-            continue
-        for name, desc in nested.arrays.items():
-            if nested is not sdfg or name not in moved:
-                found.update(str(s) for s in desc.free_symbols)
-    return found
+def staying_descriptor_symbols(sdfg: SDFG, moved: Collection[str]) -> OrderedSet[str]:
+    """Symbols that descriptors of ``sdfg`` mention, without the ``moved`` ones. A nested SDFG has symbols of its own: what
+    it takes from ``sdfg`` is in its symbol mapping, a use of the state that holds it."""
+    return OrderedSet(str(s) for name, desc in sdfg.arrays.items() if name not in moved for s in desc.free_symbols)
 
 
 def map_to_loops(sdfg: SDFG, entry: nodes.MapEntry) -> None:
@@ -194,8 +181,8 @@ def nest_sdfg_subgraph(
         write_set = OrderedSet(sorted(n for n in write_set if n not in unique_set or not sdfg.arrays[n].transient))
 
         # Index defined symbols once; moved descriptors are evaluated in the nest.
-        use_sites, all_descriptor_symbols = loop_analysis.symbol_use_sites(sdfg)
-        descriptor_symbols = staying_descriptor_symbols(sdfg, states, unique_set)
+        use_sites = loop_analysis.symbol_use_sites(sdfg)[0]
+        descriptor_symbols = staying_descriptor_symbols(sdfg, unique_set)
         inside_sites: set[int] = {id(b) for b in all_blocks}
         inside_sites.update(id(e) for e in is_edges)
         # Read before anything assigns them, so the value comes from this SDFG's caller.
