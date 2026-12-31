@@ -527,8 +527,10 @@ class Memlet:
 
         if len(repl_to_intermediate) > 0:
             if self.volume is not None and symbolic.issymbolic(self.volume):
-                self.volume = self.volume.subs(repl_to_intermediate)
-                self.volume = self.volume.subs(repl_to_final)
+                # An expression in which nothing is replaced comes back as the same object
+                new_volume = self.volume.subs(repl_to_intermediate).subs(repl_to_final)
+                if new_volume is not self.volume:
+                    self.volume = new_volume
             if self.subset is not None:
                 self.subset.replace(repl_to_intermediate)
                 self.subset.replace(repl_to_final)

@@ -229,7 +229,8 @@ class Property(Generic[T]):
         return getattr(obj, name)
 
     def __set__(self, obj, val: T):
-        if journal.open_journals:
+        # A property of another object reports when its setter assigns to that object
+        if journal.open_journals and not self._indirected:
             journal.touch(obj)
         # If custom setter is specified, use it
         if self.setter:

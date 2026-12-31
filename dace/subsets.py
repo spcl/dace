@@ -864,7 +864,7 @@ class Range(Subset):
 
     def __setitem__(self, key, value):
         if journal.open_journals:
-            journal.touch(self, self.ranges, self.tile_sizes)
+            journal.touch(self.ranges)
 
         # ``__init__`` coerces every bound; this path did not, so ``r[i] = (0, n - 1, 1)``
         # quietly put Python ints into a container whose contract says symbolic.
@@ -872,6 +872,8 @@ class Range(Subset):
             if isinstance(v, (tuple, list)):
                 v = symbolic_range_tuple(v)
                 if len(v) == 4:
+                    if journal.open_journals:
+                        journal.touch(self.tile_sizes)
                     self.tile_sizes[idx] = v[3]
                 return v[:3]
             # Single-index write (e.g. the frontend replacing one dimension by an
@@ -1034,16 +1036,23 @@ class Range(Subset):
         return Range.ndslice_to_string_list(self.ranges, self.tile_sizes)
 
     def replace(self, repl_dict):
-        if journal.open_journals:
-            journal.touch(self, self.ranges, self.tile_sizes)
         keys_by_name = symbolic.keys_by_free_name(repl_dict)
         for i, ((rb, re, rs), ts) in enumerate(zip(self.ranges, self.tile_sizes)):
-            self.ranges[i] = (
+            new_range = (
                 symbolic.subs_reachable(rb, repl_dict, keys_by_name),
                 symbolic.subs_reachable(re, repl_dict, keys_by_name),
                 symbolic.subs_reachable(rs, repl_dict, keys_by_name),
             )
-            self.tile_sizes[i] = symbolic.subs_reachable(ts, repl_dict, keys_by_name)
+            new_tile_size = symbolic.subs_reachable(ts, repl_dict, keys_by_name)
+            if journal.open_journals:
+                # An expression in which nothing is replaced comes back as the same object
+                unchanged = new_range[0] is rb and new_range[1] is re and new_range[2] is rs and new_tile_size is ts
+                if not unchanged:
+                    journal.touch(self.ranges)
+                    if new_tile_size is not ts:
+                        journal.touch(self.tile_sizes)
+            self.ranges[i] = new_range
+            self.tile_sizes[i] = new_tile_size
 
     def intersects(self, other: "Range"):
         type_error = False

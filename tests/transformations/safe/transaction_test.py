@@ -524,6 +524,59 @@ def test_rollback_of_replacement(replacement: Callable[[SDFG, str], None]):
     assert applied > 0
 
 
+def records_without_change(transaction: Transaction) -> list[Any]:
+    """
+    Returns the objects that a transaction recorded without a reason: their attributes and items are what they were,
+    and none of the values they hold was itself recorded and changed (as a memlet holds the subset that was rewritten).
+    """
+    first_states = {id(entry[1]): entry for entry in transaction.journal.log if entry[0] == journal.STATE}
+
+    def changed(element: Any, visiting: frozenset[int] = frozenset()) -> bool:
+        _, _, attributes, items = first_states[id(element)]
+        if attributes is not None:
+            current = vars(element)
+            if attributes.keys() != current.keys() or any(current[name] is not attributes[name] for name in current):
+                return True
+            held = list(current.values())
+            # A subset keeps its ranges in a list of its own, and reports that list
+            held.extend(
+                part for value in current.values() if isinstance(value, subsets.Subset) for part in vars(value).values()
+            )
+            for value in held:
+                if id(value) in first_states and id(value) not in visiting and changed(value, visiting | {id(element)}):
+                    return True
+        if isinstance(element, dict):
+            return list(element.items()) != list(items.items())
+        if isinstance(element, (list, set)):
+            return element != items
+        return False
+
+    return [entry[1] for entry in first_states.values() if not changed(entry[1])]
+
+
+@pytest.mark.parametrize("replacement", [rename_everywhere, replace_by_expression, rename_in_every_state])
+def test_replacement_records_only_what_it_changes(replacement: Callable[[SDFG, str], None]):
+    """
+    What a replacement adds to the journal, and what a rollback has to put back, is in proportion to what the
+    replacement changes, and not to the size of the SDFG it searches.
+    """
+    applied = 0
+    for name in names_in_program(make_program()) + ["a_name_that_occurs_nowhere"]:
+        sdfg = make_program()
+        with Transaction(sdfg) as transaction:
+            try:
+                replacement(sdfg, name)
+            except (TypeError, ValueError, KeyError, SyntaxError):
+                transaction.rollback()
+                continue
+            applied += 1
+            assert records_without_change(transaction) == [], name
+            if name == "a_name_that_occurs_nowhere":
+                assert transaction.journal.log == []
+            transaction.rollback()
+    assert applied > 2
+
+
 def test_transaction_lists_what_a_replacement_reached():
     sdfg = make_program()
     loop = next(block for block in sdfg.nodes() if isinstance(block, LoopRegion))
@@ -533,11 +586,13 @@ def test_transaction_lists_what_a_replacement_reached():
         reached = transaction.touched()
         transaction.rollback()
         assert transaction.touched() == []
-    # The symbol is declared by the SDFG, read by the loop condition and assigned on an interstate edge
-    for element in (sdfg.symbols, loop.loop_condition, interstate_edge, interstate_edge.assignments):
+    # The symbol is declared by the SDFG, read by the loop condition and by an assignment on an interstate edge
+    for element in (sdfg.symbols, loop.loop_condition, interstate_edge.assignments):
         assert any(element is reached_element for reached_element in reached)
-    # No state of this program mentions the symbol
-    assert not any(isinstance(reached_element, (SDFGState, nodes.Node, Memlet)) for reached_element in reached)
+    # Only what changes is listed: the condition of that edge and the states of this program do not mention the symbol
+    assert not any(
+        isinstance(reached_element, (InterstateEdge, SDFGState, nodes.Node, Memlet)) for reached_element in reached
+    )
 
 
 def test_exception_rolls_back():
@@ -593,6 +648,8 @@ if __name__ == "__main__":
         test_rollback_of_inner_transaction(seed_value)
     for replacement_function in REPLACEMENTS:
         test_rollback_of_replacement(replacement_function)
+    for replacement_function in (rename_everywhere, replace_by_expression, rename_in_every_state):
+        test_replacement_records_only_what_it_changes(replacement_function)
     test_transaction_lists_what_a_replacement_reached()
     test_exception_rolls_back()
     test_changes_are_kept_without_rollback()

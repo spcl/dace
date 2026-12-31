@@ -152,8 +152,6 @@ def _nested_arrays_from_json(obj, context=None):
 
 
 def _replace_dict_keys(d, old, new):
-    if journal.open_journals:
-        journal.touch(d)
     # Keys are names, but a replacement may be given as a symbolic expression
     old = str(old)
     new = str(new)
@@ -163,22 +161,24 @@ def _replace_dict_keys(d, old, new):
     if old in d:
         if new in d:
             warnings.warn(f'"{new}" already exists in SDFG')
+        if journal.open_journals:
+            journal.touch(d)
         d[new] = d[old]
         del d[old]
 
 
 def _remove_dict_keys(d, old):
-    if journal.open_journals:
-        journal.touch(d)
     if old in d:
+        if journal.open_journals:
+            journal.touch(d)
         del d[old]
 
 
 def _replace_dict_values(d, old, new):
-    if journal.open_journals:
-        journal.touch(d)
     for k, v in d.items():
         if v == old:
+            if journal.open_journals:
+                journal.touch(d)
             d[k] = new
 
 
@@ -482,8 +482,6 @@ class InterstateEdge:
         :param repl: Replacement dictionary.
         :param replace_keys: If False, skips replacing assignment keys.
         """
-        if journal.open_journals:
-            journal.touch(self, self.assignments, self.condition)
         if not repl:
             return
 
@@ -498,10 +496,14 @@ class InterstateEdge:
             replacer = astutils.ASTFindReplace(repl)
             vast = replacer.visit(ast.parse(v))
             if replacer.replace_count > 0:
+                if journal.open_journals:
+                    journal.touch(self.assignments)
                 self.assignments[k] = astutils.unparse(vast)
         replacer = astutils.ASTFindReplace(repl)
         condition = replacer.visit(ast.parse(self.condition.as_string))
         if replacer.replace_count > 0:
+            if journal.open_journals:
+                journal.touch(self)
             self.condition.as_string = astutils.unparse(condition)
             self._uncond = None
             self._cond_sympy = None
