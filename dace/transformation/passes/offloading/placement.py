@@ -40,7 +40,12 @@ from dace.sdfg.state import (
 from dace.transformation.helpers import gpu_map_has_explicit_threadblocks
 from dace.transformation.passes.analysis.analysis import data_in_edges, writes_whole_array
 from dace.transformation.passes.offloading.host_maps import holds_fallback_loop
-from dace.transformation.passes.offloading.offloading_helpers import is_array, is_array_stored_on_GPU, outermost_kernel
+from dace.transformation.passes.offloading.offloading_helpers import (
+    control_flow_reads,
+    is_array,
+    is_array_stored_on_GPU,
+    outermost_kernel,
+)
 
 
 class Side(enum.Enum):
@@ -425,6 +430,8 @@ def keep_scope_locals(sdfg: SDFG, on_device: AbstractSet[str]) -> OrderedSet[str
             if kernel not in with_thread_blocks:
                 with_thread_blocks[kernel] = gpu_map_has_explicit_threadblocks(state, kernel)
             touched_by.setdefault(node.data, OrderedSet()).add(kernel)
+    for name in control_flow_reads(sdfg):
+        touched_by.setdefault(name, OrderedSet()).add(None)
     found: OrderedSet[str] = OrderedSet()
     for name, desc in sdfg.arrays.items():
         kernels = touched_by.get(name, OrderedSet([None]))

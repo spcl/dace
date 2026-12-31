@@ -11,6 +11,7 @@ from dace.sdfg.state import SDFGState, is_read, is_written
 from dace.transformation.passes.analysis.analysis import has_wcr_in_edge, writes_whole_array
 from dace.transformation.passes.offloading.host_code import HostCode
 from dace.transformation.passes.offloading.offloading_helpers import (
+    control_flow_reads,
     enclosing_kernel,
     get_data_used_by_access_nodes,
     has_GPU_schedule,
@@ -134,6 +135,8 @@ def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
             accumulations += [
                 (node.data, state.memlet_path(edge)[-1].dst) for edge in state.out_edges(node) if edge.data.wcr
             ]
+    for name in control_flow_reads(sdfg):
+        kernels_per_data.setdefault(name, OrderedSet()).add(None)
     written = through_the_exit | OrderedSet(name for name in written_inside if len(kernels_per_data[name]) > 1)
     # No transfer accumulates (:func:`lift_accumulating_copies`), nor does anything accumulating its data.
     return written | OrderedSet(
