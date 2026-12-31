@@ -2902,10 +2902,14 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
                 dfg_scope.source_nodes()[0],
             )
 
-        # do not generate an index if the kernel map is persistent
         chiplet_count = self._kernel_chiplet_count
         chiplet_chunk = self._kernel_chiplet_chunk
-        if node.map.schedule != dtypes.ScheduleType.GPU_Persistent:
+        if node.map.schedule == dtypes.ScheduleType.GPU_Persistent:
+            # The map ranges over the blocks of the grid
+            (block,) = kernel_map.params
+            kernel_stream.write(f"{index_types[block].ctype} {block} = blockIdx.x;", cfg, state_id, node)
+            self._dispatcher.defined_vars.add(block, DefinedType.Scalar, index_types[block])
+        else:
             # First three dimensions are evaluated directly
             for i in range(min(len(krange), 3)):
                 varname = kernel_map.params[-i - 1]

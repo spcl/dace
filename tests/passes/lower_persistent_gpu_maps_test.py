@@ -349,6 +349,7 @@ def test_the_persistent_grid_is_the_occupancy_share_of_the_device():
     assert "OccupancyMaxActiveBlocksPerMultiprocessor(&dace_blocks_per_SM, kernel_" in code
     assert "resident_blocks = __dace_persistent_blocks_kernel(__state, 0);" in code
     assert "dim3(__dace_blocks_kernel, 1, 1)" in code
+    assert "int ignore = blockIdx.x;" in code, "the body needs the block it runs in"
     assert "dace_number_blocks" not in code
     # An interstate edge defines the block count, yet the launcher takes it as an argument
     signature = re.search(r"void __dace_runkernel_kernel\w*\(([^)]*)\)", code).group(1)
