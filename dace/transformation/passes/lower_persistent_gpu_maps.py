@@ -6,27 +6,33 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import dtypes, nodes, subsets, symbolic
+from dace.libraries.standard.environments.cuda import BlockShare
 from dace.libraries.standard.nodes.compute_persistent_kernel_range import (
     RESIDENT_BLOCKS_CONNECTOR,
     ComputePersistentKernelRange,
+    is_sizing_code,
 )
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, InterstateEdge, SDFGState, propagation
 from dace.sdfg import utils as sdutil
+from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import StateSubgraphView
-from dace.transformation import helpers, transformation
+from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import declares
+from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols
 from dace.transformation.passes.lower_nested_gpu_device_maps import has_map, is_gpu_device_map
 from dace.utils import find_new_name
 
-#: A thread's position in the one-dimensional grid of a persistent kernel, its block linearized, by the key of the
-#: symbol that holds each.
-GRID_POSITION = {
-    "blk": "blockIdx.x",
-    "nblk": "gridDim.x",
+#: A thread's position in its block, linearized, by the key of the symbol that holds each. The position of the block in
+#: the grid is the parameter of the kernel map.
+THREAD_POSITION = {
     "tid": "threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)",
     "nthr": "blockDim.x * blockDim.y * blockDim.z",
 }
+
+#: The symbol that holds the number of blocks, in the body of a persistent kernel and below
+BLOCKS = "__dace_nblk"
 
 
 def is_persistent_map(node: nodes.Node) -> bool:
@@ -34,7 +40,23 @@ def is_persistent_map(node: nodes.Node) -> bool:
     return isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_Persistent
 
 
-@transformation.explicit_cf_compatible
+def is_spread_over_threads(graph: SDFG | StateSubgraphView) -> bool:
+    """Whether a map in ``graph``, also through NestedSDFGs, gives each thread of a persistent kernel its own iterations.
+    Each thread that reaches any other sequential map runs all of it."""
+    return any(
+        isinstance(node, nodes.MapEntry)
+        and (node.map.schedule != dtypes.ScheduleType.Sequential or BLOCKS in node.map.range.free_symbols)
+        for node, _ in graph.all_nodes_recursive()
+    )
+
+
+def is_shared_out(graph: SDFG | StateSubgraphView) -> bool:
+    """Whether a tasklet in ``graph``, also through NestedSDFGs, needs all threads of the block, as each does a part."""
+    return any(
+        isinstance(node, nodes.Tasklet) and declares(node, BlockShare) for node, _ in graph.all_nodes_recursive()
+    )
+
+
 class LowerPersistentGPUMaps(ppl.Pass):
     """Sizes every ``GPU_Persistent`` kernel by occupancy and rewrites its ``GPU_Device`` maps into grid-stride loops.
 
@@ -42,9 +64,9 @@ class LowerPersistentGPUMaps(ppl.Pass):
     ``map (GPU_Persistent) { map i in [b:e:s] (GPU_Device) { body(i) } }`` becomes::
 
         blocks = ComputePersistentKernelRange(kernel)         # host, a state before the kernel
-        map in [0:blocks] (GPU_Persistent):                   # one iteration per block
-            nested SDFG:
-                blk, nblk, tid, nthr = blockIdx.x, gridDim.x, threadIdx.x, blockDim.x
+        map blk in [0:blocks] (GPU_Persistent):               # one iteration per block
+            nested SDFG (nblk = blocks):
+                tid, nthr = thread in the block, threads per block
                 map i in [b + (blk * nthr + tid) * s : e : nblk * nthr * s] (Sequential):
                     body(i)
 
@@ -70,13 +92,7 @@ class LowerPersistentGPUMaps(ppl.Pass):
         return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes))
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
-        kernels = [
-            (state, node)
-            for nsdfg in sdfg.all_sdfgs_recursive()
-            for state in nsdfg.states()
-            for node in state.scope_children()[None]
-            if is_persistent_map(node)
-        ]
+        kernels = [(state, kernel) for _, state, kernel in gpu_helpers.gpu_kernels(sdfg) if is_persistent_map(kernel)]
         # Names are fresh in the whole tree, so they are unique and the same on every run of the same SDFG
         taken = OrderedSet(name for nsdfg in sdfg.all_sdfgs_recursive() for name in (*nsdfg.symbols, *nsdfg.arrays))
         labels = OrderedSet()
@@ -85,20 +101,22 @@ class LowerPersistentGPUMaps(ppl.Pass):
             # The label is the kernel's handle, which names its host sizing function
             kernel.map.label = find_new_name(kernel.map.label, labels)
             labels.add(kernel.map.label)
-            if sizing_node(state, kernel) is None:
+            if not is_sized(state, kernel):
                 size_persistent_map(state, kernel, taken)
                 lowered += 1
             lowered += lower_persistent_map(state, kernel)
         return lowered or None
 
 
-def sizing_node(state: SDFGState, kernel: nodes.MapEntry) -> ComputePersistentKernelRange | None:
-    """The node that sizes ``kernel`` in the state right before ``state``, if any."""
-    for edge in state.parent_graph.in_edges(state):
-        for node in edge.src.nodes() if isinstance(edge.src, SDFGState) else []:
-            if isinstance(node, ComputePersistentKernelRange) and node.kernel_handle == kernel.map.label:
-                return node
-    return None
+def is_sized(state: SDFGState, kernel: nodes.MapEntry) -> bool:
+    """Whether the state right before ``state`` sizes ``kernel``, by a node or by what it expands to."""
+    return any(
+        (isinstance(node, ComputePersistentKernelRange) and node.kernel_handle == kernel.map.label)
+        or (isinstance(node, nodes.Tasklet) and is_sizing_code(node.code.as_string, kernel.map.label))
+        for edge in state.parent_graph.in_edges(state)
+        if isinstance(edge.src, SDFGState)
+        for node in edge.src.nodes()
+    )
 
 
 def size_persistent_map(state: SDFGState, kernel: nodes.MapEntry, taken: OrderedSet[str]) -> None:
@@ -115,12 +133,9 @@ def size_persistent_map(state: SDFGState, kernel: nodes.MapEntry, taken: Ordered
     taken.update((blocks, value))
     sdfg.add_scalar(value, dtypes.int32, transient=True)
     sdfg.add_symbol(blocks, dtypes.int32)
-    sizing_state = state.parent_graph.add_state_before(state, f"{kernel.map.label}_size")
+    sizing_state = state.parent_graph.add_state_before(state, f"{kernel.map.label}_size", assignments={blocks: value})
     sizing = ComputePersistentKernelRange(f"{kernel.map.label}_size", kernel_handle=kernel.map.label)
     sizing_state.add_edge(sizing, RESIDENT_BLOCKS_CONNECTOR, sizing_state.add_write(value), None, Memlet(f"{value}[0]"))
-    for edge in state.parent_graph.in_edges(state):
-        if edge.src is sizing_state:
-            edge.data.assignments[blocks] = value
     kernel.map.range = subsets.Range([(0, symbolic.pystr_to_symbolic(blocks) - 1, 1)])
 
 
@@ -133,46 +148,51 @@ def lower_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> int:
     :raises NotImplementedError: A device map is not one-dimensional or is nested in another.
     """
     inside = list(state.all_nodes_between(kernel, state.exit_node(kernel)))
-    if not has_map(inside, (dtypes.ScheduleType.GPU_Device,)):
+    if not has_map(StateSubgraphView(state, inside), (dtypes.ScheduleType.GPU_Device,)):
         return 0
     if len(inside) == 1 and isinstance(inside[0], nodes.NestedSDFG):
-        body = inside[0].sdfg
+        call = inside[0]
     else:
-        body = helpers.nest_state_subgraph(
+        call = helpers.nest_state_subgraph(
             state.sdfg, state, StateSubgraphView(state, inside), name=f"{kernel.map.label}_body"
-        ).sdfg
+        )
+    body = call.sdfg
 
-    id_state, ids = add_grid_position(body)
+    id_state, ids = add_grid_position(call, kernel.map)
     lowered = stride_device_maps(body, id_state, ids)
-    if has_map([n for s in body.states() for n in s.nodes()], (dtypes.ScheduleType.GPU_Device,)):
+    if has_map(body, (dtypes.ScheduleType.GPU_Device,)):
         raise NotImplementedError(f"The persistent kernel {kernel.map.label} has device maps nested in others")
     return lowered
 
 
-def add_grid_position(body: SDFG) -> tuple[SDFGState, dict[str, str]]:
-    """A start state of ``body`` that reads the thread's grid position once; returns it and the symbols holding the
-    block, the number of blocks, the thread and the number of threads of a block, by the keys of
-    :data:`GRID_POSITION`."""
+def add_grid_position(call: nodes.NestedSDFG, kernel: nodes.Map) -> tuple[SDFGState, dict[str, str]]:
+    """Passes the block and the number of blocks of ``kernel`` to its body, and adds a start state that reads the
+    :data:`THREAD_POSITION` once; returns that state and the symbols, by the keys ``blk``, ``nblk``, ``tid`` and
+    ``nthr``."""
+    body = call.sdfg
     taken = OrderedSet(body.symbols) | OrderedSet(body.arrays) | OrderedSet(body.free_symbols)
     ids: dict[str, str] = {}
-    for key in GRID_POSITION:
+    for key in ("blk", "nblk", *THREAD_POSITION):
         ids[key] = find_new_name(f"__dace_{key}", taken)
         taken.add(ids[key])
+        # 64 bits, so that grid-stride products such as ``(blk * nthr + tid) * step`` cannot overflow
+        body.add_symbol(ids[key], dtypes.int64)
+    call.symbol_mapping[ids["blk"]] = symbolic.pystr_to_symbolic(kernel.params[0])
+    call.symbol_mapping[ids["nblk"]] = kernel.range.size()[0]
     start = body.start_block
     id_state = body.add_state("persistent_ids", is_start_block=True)
-    body.add_edge(id_state, start, InterstateEdge(assignments={ids[k]: f"{ids[k]}_value" for k in ids}))
+    assignments = {ids[key]: f"{ids[key]}_value" for key in THREAD_POSITION}
+    body.add_edge(id_state, start, InterstateEdge(assignments=assignments))
     tasklet = id_state.add_tasklet(
         "persistent_ids",
         {},
-        {f"__{k}": None for k in ids},
-        "\n".join(f"__{k} = {GRID_POSITION[k]};" for k in ids),
+        {f"__{key}": None for key in THREAD_POSITION},
+        "\n".join(f"__{key} = {position};" for key, position in THREAD_POSITION.items()),
         language=dtypes.Language.CPP,
     )
-    for key, name in ids.items():
-        # 64 bits, so that grid-stride products such as ``(blk * nthr + tid) * step`` cannot overflow
+    for key, name in ((key, ids[key]) for key in THREAD_POSITION):
         body.add_scalar(f"{name}_value", dtypes.int64, storage=dtypes.StorageType.Register, transient=True)
         id_state.add_edge(tasklet, f"__{key}", id_state.add_write(f"{name}_value"), None, Memlet(f"{name}_value[0]"))
-        body.add_symbol(name, dtypes.int64)
     return id_state, ids
 
 
@@ -198,12 +218,22 @@ def run_dynamic_thread_block_maps_per_thread(state: SDFGState, entry: nodes.MapE
     return bool(tblock) and not tblock[0][1]
 
 
-def stride_device_maps(body: SDFG, id_state: SDFGState, ids: dict[str, str]) -> int:
-    """Turns the device maps of ``body`` into sequential grid-stride loops; returns how many."""
+def stride_device_maps(body: SDFG, id_state: SDFGState | None, ids: dict[str, str]) -> int:
+    """Turns the device maps of ``body``, and of its nested SDFGs, into sequential grid-stride loops; returns how many."""
     blk, nblk, tid, nthr = (symbolic.pystr_to_symbolic(ids[k]) for k in ("blk", "nblk", "tid", "nthr"))
     lowered = 0
     for inner_state in [s for s in body.states() if s is not id_state]:
-        for entry in [n for n in inner_state.scope_children()[None] if is_gpu_device_map(n)]:
+        # Also those in sequential maps, which every thread runs
+        outermost = [
+            node
+            for node in inner_state.nodes()
+            if not is_in_scope(body, inner_state, node, [dtypes.ScheduleType.GPU_Device])
+        ]
+        for call in [n for n in outermost if isinstance(n, nodes.NestedSDFG)]:
+            if has_map(call.sdfg, (dtypes.ScheduleType.GPU_Device,)):
+                forward_symbols(inner_state, call, list(ids.values()))
+                lowered += stride_device_maps(call.sdfg, None, ids)
+        for entry in [n for n in outermost if is_gpu_device_map(n)]:
             if len(entry.map.params) != 1:
                 raise NotImplementedError(f"The device map {entry.map.label} of a persistent kernel is not 1D")
             begin, end, step = entry.map.range[0]

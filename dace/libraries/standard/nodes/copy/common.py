@@ -132,6 +132,11 @@ def cuda2d_pitch_params(
     return None
 
 
+def _copy_codegen_label(node: "CopyLibraryNode") -> str:
+    """A copy of an array member can have a label like ``copy_S.f_to_B``. Generated C++ names cannot contain dots."""
+    return node.label.replace(".", "_")
+
+
 def _make_expansion_sdfg(
     node: "CopyLibraryNode", parent_state: dace.SDFGState, allow_cross_storage: bool = False
 ) -> CopyExpansion:
@@ -149,13 +154,11 @@ def _make_expansion_sdfg(
     in_shape_collapsed, in_strides_collapsed = collapse_shape_and_strides(in_subset, inp.strides)
     out_shape_collapsed, out_strides_collapsed = collapse_shape_and_strides(out_subset, out.strides)
 
-    # The label is built from data names, and a struct member carries a '.' -- the SDFG name reaches
-    # C++ as an identifier (``dace/sdfg/sdfg.py`` sanitizes data names the same way).
-    label = node.label.replace(".", "_")
+    label = _copy_codegen_label(node)
     sdfg = dace.SDFG(f"{label}_sdfg")
     sdfg.add_array(inp_name, in_shape_collapsed, inp.dtype, inp.storage, strides=in_strides_collapsed)
     sdfg.add_array(out_name, out_shape_collapsed, out.dtype, out.storage, strides=out_strides_collapsed)
-    # Match the ambient stream connector if the experimental GPU codegen wired one in.
+    # Match the ambient stream connector if the new GPU codegen wired one in.
     if CURRENT_STREAM_NAME in node.in_connectors:
         sdfg.add_scalar(CURRENT_STREAM_NAME, dtypes.gpuStream_t, transient=False)
 
@@ -355,7 +358,8 @@ def _make_memcpy_tasklet(node: "CopyLibraryNode", parent_state: dace.SDFGState, 
     if cuda:
         backend = get_gpu_backend()
         code = (
-            f"{backend}MemcpyAsync({out_conn}, {in_conn}, {nbytes}, {_memcpy_kind(inp, out)}, {CURRENT_STREAM_NAME});"
+            f"DACE_GPU_CHECK({backend}MemcpyAsync({out_conn}, {in_conn}, {nbytes}, {_memcpy_kind(inp, out)}, "
+            f"{CURRENT_STREAM_NAME}));"
         )
     else:
         code = (
@@ -378,7 +382,7 @@ def _build_shmem_collective_copy_code(
     in_subset: dace.subsets.Range,
     out: data.Data,
     out_subset: dace.subsets.Range,
-) -> str:
+) -> tuple[str, bool]:
     """Build the C++ code for ``ExpandSharedMemoryCollective``.
 
     A static 1-D transfer inside a kernel uses DaCe's block-collective runtime helpers
@@ -394,7 +398,7 @@ def _build_shmem_collective_copy_code(
     :param in_subset: source memlet subset.
     :param out: destination descriptor (provides ``strides``).
     :param out_subset: destination memlet subset.
-    :returns: the tasklet body.
+    :returns: the tasklet body, and whether each thread of the block copies only a part of the elements.
     """
     copy_shape, src_strides = collapse_shape_and_strides(in_subset, inp.strides)
     _, dst_strides = collapse_shape_and_strides(out_subset, out.strides)
@@ -410,15 +414,16 @@ def _build_shmem_collective_copy_code(
     ):
         bdims = ", ".join(sym2cpp(b) for b in block_dims)
         args = f"{inp.dtype.ctype}, {bdims}, {sym2cpp(copy_shape[0])}"
+        is_async = "false" if node.sync else "true"
         if out.storage == dtypes.StorageType.GPU_Shared:
             return (
-                f"dace::GlobalToShared1D<{args}, {sym2cpp(dst_strides[0])}, false>"
+                f"dace::GlobalToShared1D<{args}, {sym2cpp(dst_strides[0])}, {is_async}>"
                 f"({in_conn}, {sym2cpp(src_strides[0])}, {out_conn});"
-            )
+            ), True
         return (
-            f"dace::SharedToGlobal1D<{args}, false>::Copy"
+            f"dace::SharedToGlobal1D<{args}, {is_async}>::Copy"
             f"({in_conn}, {sym2cpp(src_strides[0])}, {out_conn}, {sym2cpp(dst_strides[0])});"
-        )
+        ), True
 
     shape_strs = [sym2cpp(s) for s in copy_shape]
     src_stride_strs = [sym2cpp(s) for s in src_strides]
@@ -458,4 +463,4 @@ def _build_shmem_collective_copy_code(
         if node.sync and (inp.storage == dtypes.StorageType.GPU_Shared or out.storage == dtypes.StorageType.GPU_Shared)
         else ""
     )
-    return f"{sync_barrier}{copy_tmpl}::{shape_tmpl}::Copy({', '.join(all_args)});\n{sync_barrier}"
+    return f"{sync_barrier}{copy_tmpl}::{shape_tmpl}::Copy({', '.join(all_args)});\n{sync_barrier}", False

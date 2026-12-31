@@ -1,0 +1,540 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""What the parts of a GPU kernel read and write in memory that threads have in common, and which threads do so."""
+
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from enum import IntEnum
+from typing import Any
+
+from ordered_set import OrderedSet
+
+from dace import SDFG, SDFGState, data, dtypes, subsets, symbolic
+from dace.libraries.standard.environments.cuda import BlockBarrier, BlockCollective, QueueReset, QueueTask
+from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
+from dace.sdfg.scope import scope_contains_scope
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    BreakBlock,
+    ConditionalBlock,
+    ContinueBlock,
+    ControlFlowBlock,
+    LoopRegion,
+    ReturnBlock,
+)
+from dace.transformation.passes.gpu_specialization.helpers.program_walk import (
+    UNKNOWN,
+    Containers,
+    access_node_edges,
+    children,
+    control_names,
+)
+
+READ, WRITE = "read", "write"
+#: What threads do to a queue. A pop may find it empty while others still push. Who counts what it pops or tends the
+#: tasks of the queue comes back until it is empty.
+PUSH, POP, TEND = "push to a queue", "pop from a queue", "tend a queue"
+
+
+class Level(IntEnum):
+    """Which threads agree on a value, meet in an element, or wait for each other in a barrier."""
+
+    THREAD = 0
+    WARP = 1
+    BLOCK = 2
+    GRID = 3
+
+
+#: The threads among which the parameters of a map differ. The parameters of other maps are the same for all.
+PARAMETER_LEVELS = {
+    dtypes.ScheduleType.GPU_Device: Level.BLOCK,
+    dtypes.ScheduleType.GPU_Persistent: Level.BLOCK,
+    dtypes.ScheduleType.GPU_ThreadBlock: Level.THREAD,
+    dtypes.ScheduleType.GPU_Warp: Level.WARP,
+}
+
+
+def declares(node: nodes.CodeNode, *environments: type) -> bool:
+    """Whether ``node`` has one of the ``environments`` that tell what a tasklet does beyond its memlets."""
+    return any(environment.full_class_path() in node.environments for environment in environments)
+
+
+@dataclass(frozen=True)
+class Spread:
+    """How a map spreads its iterations: its range, and the dimensions with more than one iteration."""
+
+    ranges: tuple[str, ...]
+    dimensions: frozenset[int]
+
+
+@dataclass(frozen=True)
+class Access:
+    container: Any
+    #: ``READ``, ``WRITE``, or the operation of an atomic update
+    kind: str
+    #: The part of the kernel that does it, for messages
+    where: str
+    #: The widest group of threads that can meet in one element
+    reach: Level
+    #: The thread-block and the warp map around it, if they are known to put the same iteration on the same thread or warp
+    threads: Spread | None = None
+    warps: Spread | None = None
+    #: The indices that differ for each iteration of these maps: (schedule, map dimension, array, array dimension, index)
+    apart: frozenset = frozenset()
+    #: Whether a whole warp or block does it together, also inside a thread-block map
+    collective: bool = False
+    #: The widest barrier since then
+    synced: Level = Level.THREAD
+
+
+def barrier_between(first: Access, second: Access) -> Level:
+    """The barrier ``second`` needs after ``first``; ``THREAD`` if none."""
+    if first.container != second.container and UNKNOWN not in (first.container, second.container):
+        return Level.THREAD
+    if first.kind == second.kind != WRITE or (
+        WRITE not in (first.kind, second.kind) and TEND in (first.kind, second.kind)
+    ):
+        return Level.THREAD
+    needed = max(first.reach, second.reach)
+    if needed == Level.BLOCK:
+        if stay_apart(first, second, dtypes.ScheduleType.GPU_ThreadBlock, first.threads, second.threads):
+            needed = Level.THREAD
+        elif stay_apart(first, second, dtypes.ScheduleType.GPU_Warp, first.warps, second.warps):
+            needed = Level.WARP
+    return needed if needed > first.synced else Level.THREAD
+
+
+def stay_apart(
+    first: Access, second: Access, schedule: dtypes.ScheduleType, spread: Spread | None, other: Spread | None
+) -> bool:
+    """Whether only the same thread (or warp) meets in an element: both maps put the same iteration on it, and the same
+    index tells the elements of their iterations apart."""
+    if spread is None or spread != other:
+        return False
+    return spread.dimensions <= {dim for kind, dim, *_ in first.apart & second.apart if kind == schedule}
+
+
+@dataclass(frozen=True)
+class Fact:
+    """``target`` has the lowest level of ``sources`` and ``limit``, and changes in the kernel if one of them does."""
+
+    target: Any
+    sources: tuple
+    limit: Level = Level.GRID
+    changes: bool = False
+    #: Whether ``target`` gets its value once in an iteration of the kernel, whatever happens to ``sources`` later
+    once: bool = False
+
+
+def changing_targets(facts: Iterable[Fact]) -> OrderedSet:
+    """What changes, or takes its value from what changes."""
+    facts = list(facts)
+    changing = OrderedSet(fact.target for fact in facts if fact.changes)
+    before = None
+    while before != len(changing):
+        before = len(changing)
+        changing |= OrderedSet(fact.target for fact in facts if any(source in changing for source in fact.sources))
+    return changing
+
+
+class KernelAccesses:
+    """The accesses of one kernel. A name is the pair of its SDFG and itself, for a container that of its owner."""
+
+    def __init__(self, state: SDFGState, kernel: nodes.MapEntry, containers: Containers, with_private: bool = False):
+        self.container = containers
+        #: Whether memory of one thread counts as well
+        self.with_private = with_private
+        inside = state.scope_subgraph(kernel, include_entry=False).all_nodes_recursive()
+        #: Whether the blocks run the same code and share its iterations. Those of one device map are independent.
+        self.blocks_share_work = kernel.map.schedule == dtypes.ScheduleType.GPU_Persistent or any(
+            isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_KERNEL_SCHEDULES for node, _ in inside
+        )
+        self.widest = Level.GRID if self.blocks_share_work else Level.BLOCK
+        self.facts: list[Fact] = []
+        #: The dimension of a thread-block or warp map that a name stands for
+        self.axes: dict[Any, tuple[dtypes.ScheduleType, int]] = {}
+        #: The innermost thread-block and warp map around each scope
+        self.maps: dict[tuple[SDFGState, nodes.EntryNode | None], dict[dtypes.ScheduleType, nodes.MapEntry]] = {}
+        self.known: dict[Any, OrderedSet] = {}
+        #: Whether the code that the constructor looks at may run several times in an iteration of the kernel
+        self.repeats = False
+        self.learn_map(state, kernel, (), {})
+        self.levels, self.changing = self.solve()
+        #: The names with several values in one iteration of the kernel
+        self.varying = changing_targets(fact for fact in self.facts if not fact.once)
+
+    # Which threads agree on a value
+
+    def name(self, sdfg: SDFG, name: str, state: SDFGState | None = None) -> Any:
+        return self.container(sdfg, name, state) if name.split(".")[0] in sdfg.arrays else (sdfg, name)
+
+    def names(self, sdfg: SDFG, names: Iterable[str], state: SDFGState | None = None) -> tuple:
+        return tuple(self.name(sdfg, str(name), state) for name in names)
+
+    def is_common(self, container: Any) -> bool:
+        if container is UNKNOWN:
+            return True
+        owner, name = container
+        return name in owner.arrays and owner.arrays[name].storage in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
+
+    @staticmethod
+    def is_queue(container: Any) -> bool:
+        return container is not UNKNOWN and isinstance(container[0].arrays[container[1]], data.Stream)
+
+    def level(self, names: Iterable[Any]) -> Level:
+        """The widest group of threads that agree on all of ``names``."""
+        return min((self.levels.get(name, Level.GRID) for name in names), default=Level.GRID)
+
+    def solve(self) -> tuple[dict[Any, Level], OrderedSet]:
+        common = OrderedSet(s for fact in self.facts for s in (fact.target, *fact.sources) if self.is_common(s))
+        levels = {fact.target: Level.GRID for fact in self.facts}
+        for container in common:
+            # All threads that read one element of it get the same value, but each pops its own from a queue
+            levels[container] = Level.THREAD if self.is_queue(container) else self.reach(container)
+        before = None
+        while before != levels:
+            before = dict(levels)
+            for fact in self.facts:
+                if fact.target not in common:
+                    sources = [levels.get(source, Level.GRID) for source in fact.sources]
+                    levels[fact.target] = min([levels[fact.target], fact.limit, *sources])
+        return levels, changing_targets(self.facts) | common
+
+    def learn_scope(self, state: SDFGState, scope: nodes.EntryNode | None, controls: tuple, maps: dict) -> None:
+        self.maps[(state, scope)] = maps
+        for node in children(state, scope):
+            if isinstance(node, nodes.EntryNode):
+                self.learn_map(state, node, controls, maps)
+            elif isinstance(node, nodes.NestedSDFG):
+                for symbol, value in node.symbol_mapping.items():
+                    # A mapping may hold strings, in which ``symlist`` finds no symbols
+                    sources = self.names(state.sdfg, symbolic.symlist(symbolic.pystr_to_symbolic(value)), state)
+                    self.facts.append(Fact((node.sdfg, symbol), sources, once=not self.repeats))
+                    if (state.sdfg, str(value)) in self.axes:
+                        self.axes[(node.sdfg, symbol)] = self.axes[(state.sdfg, str(value))]
+                self.learn_region(node.sdfg, controls, maps)
+            elif isinstance(node, nodes.CodeNode):
+                same_code = isinstance(node, nodes.Tasklet) and node.language == dtypes.Language.Python
+                used = self.names(state.sdfg, node.free_symbols, state)
+                for edge in state.in_edges(node):
+                    used += self.names(state.sdfg, used_names(edge), state)
+                limit = Level.GRID if same_code and not node.location else Level.THREAD
+                if self.is_block_collective(state, node):
+                    used, limit = (), Level.BLOCK
+                for edge in state.out_edges(node):
+                    if not edge.data.is_empty():
+                        offsets = self.names(state.sdfg, edge.data.free_symbols, state)
+                        target = self.container(state.sdfg, edge.data.data, state)
+                        self.facts.append(Fact(target, used + offsets + controls, limit, changes=True))
+            elif isinstance(node, nodes.AccessNode):
+                for edge, source, target in direct_copies(state, node):
+                    is_collective = self.is_block_collective(state, source)
+                    values = [] if is_collective else [source.data]
+                    sources = self.names(state.sdfg, [*values, *edge.data.free_symbols], state)
+                    limit = Level.BLOCK if is_collective else Level.GRID
+                    target = self.container(state.sdfg, target.data, state)
+                    self.facts.append(Fact(target, sources + controls, limit, changes=True))
+
+    def learn_map(self, state: SDFGState, entry: nodes.EntryNode, controls: tuple, maps: dict) -> None:
+        inputs = OrderedSet()
+        for edge in sdutil.dynamic_map_inputs(state, entry):
+            inputs.add((state.sdfg, edge.dst_conn))
+            source = self.names(state.sdfg, used_names(edge), state)
+            self.facts.append(Fact((state.sdfg, edge.dst_conn), source, changes=True))
+        parameters, repeats = (), True
+        if isinstance(entry, nodes.MapEntry):
+            schedule = entry.map.schedule
+            ranges = tuple(inputs) + self.names(state.sdfg, entry.map.range.free_symbols, state)
+            limit = PARAMETER_LEVELS.get(schedule, Level.GRID)
+            is_kernel = not self.maps
+            spreads = schedule in (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_Warp)
+            repeats = not (is_kernel or spreads)
+            for dim, parameter in enumerate(entry.map.params):
+                parameters += ((state.sdfg, parameter),)
+                self.facts.append(Fact((state.sdfg, parameter), ranges, limit, changes=repeats))
+                if spreads:
+                    self.axes[(state.sdfg, parameter)] = (schedule, dim)
+            if spreads:
+                # The threads of a thread-block map inside another are not told apart by the inner one
+                maps = maps | {schedule: None if schedule in maps else entry}
+            if is_kernel:
+                parameters = ()  # Every thread of the grid runs its body
+        with self.repeated(repeats):
+            self.learn_scope(state, entry, controls + parameters, maps)
+
+    @contextmanager
+    def repeated(self, repeats: bool) -> Iterator[None]:
+        before = self.repeats
+        self.repeats = before or repeats
+        yield
+        self.repeats = before
+
+    def learn_region(self, region: AbstractControlFlowRegion, controls: tuple, maps: dict) -> None:
+        with self.repeated(isinstance(region, LoopRegion) or region.has_cycles()):
+            self.learn_blocks(region, controls, maps)
+
+    def is_assigned_once(self, sdfg: SDFG, symbol: str) -> bool:
+        assignments = sum(symbol in edge.data.assignments for edge in sdfg.all_interstate_edges())
+        passed = sdfg.parent_nsdfg_node is not None and symbol in sdfg.parent_nsdfg_node.symbol_mapping
+        return not self.repeats and assignments == 1 and not passed
+
+    def learn_blocks(self, region: AbstractControlFlowRegion, controls: tuple, maps: dict) -> None:
+        sdfg = region.sdfg
+        if not isinstance(region, ConditionalBlock):
+            for edge in region.edges():
+                controls += self.names(sdfg, edge.data.condition.get_free_symbols())
+            for edge in region.edges():
+                for symbol, value in edge.data.assignments.items():
+                    sources = self.names(sdfg, symbolic.free_symbols_and_functions(value) | symbolic.arrays(value))
+                    once = self.is_assigned_once(sdfg, symbol)
+                    self.facts.append(Fact((sdfg, symbol), sources + controls, changes=True, once=once))
+        for block in region.nodes():
+            if isinstance(block, SDFGState):
+                self.learn_scope(block, None, controls, maps)
+            elif isinstance(block, AbstractControlFlowRegion):
+                decides = self.names(sdfg, control_names(block) | names_of_jumps(block))
+                if isinstance(block, LoopRegion) and block.loop_variable:
+                    self.facts.append(Fact((sdfg, block.loop_variable), decides, changes=True))
+                self.learn_region(block, controls + decides, maps)
+
+    def block_level(self, block: ControlFlowBlock) -> Level:
+        """Which threads decide alike in the conditions of ``block``."""
+        return self.level(self.names(block.sdfg, control_names(block) | names_of_jumps(block)))
+
+    def region_level(self, region: AbstractControlFlowRegion) -> Level:
+        """Which threads take the same edges of ``region``."""
+        if isinstance(region, ConditionalBlock):
+            return Level.GRID
+        names = OrderedSet(str(name) for edge in region.edges() for name in edge.data.condition.get_free_symbols())
+        return self.level(self.names(region.sdfg, names | names_of_jumps(region)))
+
+    def map_level(self, state: SDFGState, entry: nodes.EntryNode) -> Level:
+        """Which threads run the same iterations of a map."""
+        if not isinstance(entry, nodes.MapEntry):
+            return Level.THREAD
+        return self.level((state.sdfg, parameter) for parameter in entry.map.params)
+
+    # Who accesses what
+
+    def reads(self, sdfg: SDFG, names: Iterable[str], where: str, state: SDFGState | None = None) -> OrderedSet:
+        """The accesses of threads that evaluate an expression with ``names``."""
+        found = OrderedSet()
+        for name in names:
+            if str(name).split(".")[0] in sdfg.arrays:
+                container = self.container(sdfg, str(name), state)
+                if self.with_private or self.is_common(container):
+                    found.add(Access(container, READ, where, self.reach(container)))
+        return found
+
+    def reach(self, container: Any) -> Level:
+        if container is UNKNOWN:
+            return self.widest
+        owner, name = container
+        return Level.BLOCK if owner.arrays[name].storage == dtypes.StorageType.GPU_Shared else self.widest
+
+    def in_region(self, region: AbstractControlFlowRegion) -> OrderedSet:
+        """Everything that threads access in ``region``."""
+        found = self.reads(region.sdfg, control_names(region), region.label)
+        if not isinstance(region, ConditionalBlock):
+            for edge in region.edges():
+                found |= self.reads(region.sdfg, edge.data.read_symbols(), f"the end of {edge.src.label}")
+        for block in region.nodes():
+            if isinstance(block, SDFGState):
+                for node in children(block, None):
+                    found |= self.of(block, node)
+            elif isinstance(block, AbstractControlFlowRegion):
+                found |= self.in_region(block)
+        return found
+
+    def of(self, state: SDFGState, node: nodes.Node) -> OrderedSet:
+        """Everything that threads access in ``node``, and in its scope or nested SDFG."""
+        if node not in self.known:
+            self.known[node] = self.find(state, node)
+        return self.known[node]
+
+    def to_enter(self, state: SDFGState, node: nodes.Node) -> OrderedSet:
+        """What threads read to start a scope or nested SDFG: its range, or the offsets of its arguments."""
+        found = OrderedSet()
+        edges = sdutil.dynamic_map_inputs(state, node) if isinstance(node, nodes.EntryNode) else state.all_edges(node)
+        for edge in edges:
+            names = used_names(edge) if isinstance(node, nodes.EntryNode) else edge.data.free_symbols
+            found |= self.reads(state.sdfg, names, node.label, state)
+        return found
+
+    def zeroed(self, state: SDFGState, node: nodes.Node) -> OrderedSet:
+        """The shared memory that the start of a scope or nested SDFG sets to zero, with a barrier behind it."""
+        if isinstance(node, nodes.NestedSDFG):
+            accessed = [(n, s) for s in node.sdfg.states() for n in s.data_nodes()]
+        else:
+            accessed = [(n, state) for n in children(state, node) if isinstance(n, nodes.AccessNode)]
+        return OrderedSet(
+            Access((s.sdfg, n.data), WRITE, node.label, Level.BLOCK)
+            for n, s in accessed
+            if n.setzero and n.desc(s).transient and n.desc(s).storage == dtypes.StorageType.GPU_Shared
+        )
+
+    def find(self, state: SDFGState, node: nodes.Node) -> OrderedSet:
+        if isinstance(node, nodes.NestedSDFG):
+            return self.to_enter(state, node) | self.zeroed(state, node) | self.in_region(node.sdfg)
+        if isinstance(node, nodes.EntryNode):
+            found = self.to_enter(state, node) | self.zeroed(state, node)
+            for child in children(state, node):
+                found |= self.of(state, child)
+            return found
+        found = OrderedSet()
+        if isinstance(node, nodes.AccessNode):
+            for edge, source, target in direct_copies(state, node):
+                kind = self.write_kind(state, edge)
+                found |= self.reads(state.sdfg, edge.data.free_symbols, node.data, state)
+                found |= self.access(state, node, source.data, READ) | self.access(state, node, target.data, kind)
+            return found
+        resets = declares(node, QueueReset)
+        for edge in state.all_edges(node):
+            if edge.data.is_empty():
+                continue
+            found |= self.reads(state.sdfg, edge.data.free_symbols, node.label, state)
+            kind = READ if edge.dst is node else self.write_kind(state, edge)
+            for access in self.access(state, node, edge.data.data, kind, edge.data.subset):
+                kind = WRITE if resets else access.kind
+                found.add(replace(access, kind=kind))
+        if declares(node, BlockBarrier):  # With shared memory of its own
+            found.add(
+                Access((state.sdfg, f"scratch memory of {node.guid}"), WRITE, node.label, Level.BLOCK, collective=True)
+            )
+        return found
+
+    def is_block_collective(self, state: SDFGState, node: nodes.Node) -> bool:
+        """Whether a tasklet declares it, or ``node`` is a queue that the block pops into its shared memory."""
+        if isinstance(node, nodes.CodeNode):
+            return declares(node, BlockCollective)
+        return (
+            isinstance(node, nodes.AccessNode)
+            and isinstance(node.desc(state), data.Stream)
+            and any(
+                target.desc(state).storage == dtypes.StorageType.GPU_Shared
+                for _, source, target in access_node_edges(state, node)
+                if source is node and not isinstance(target.desc(state), data.Stream)
+            )
+        )
+
+    def has_barrier(self, state: SDFGState, node: nodes.Node) -> bool:
+        """Whether a tasklet in ``node`` contains a barrier of the block."""
+        inside = [node]
+        if isinstance(node, nodes.EntryNode):
+            inside = [n for n, _ in state.scope_subgraph(node).all_nodes_recursive()]
+        return any(isinstance(n, nodes.CodeNode) and declares(n, BlockBarrier) for n in inside)
+
+    @staticmethod
+    def write_kind(state: SDFGState, edge: Any) -> str:
+        from dace.codegen.targets.cpp import is_write_conflicted  # The code generators import this module
+
+        return f"update {edge.data.wcr}" if edge.data.wcr and is_write_conflicted(state, edge) else WRITE
+
+    def access(
+        self, state: SDFGState, node: nodes.Node, name: str, kind: str, subset: subsets.Subset | None = None
+    ) -> OrderedSet:
+        """The access of ``node`` to ``subset`` of ``name``, or to unknown elements; empty for private memory."""
+        container = self.container(state.sdfg, name, state)
+        desc = state.sdfg.arrays[name]
+        if not (self.with_private or self.is_common(container)) or (
+            container is UNKNOWN and desc.storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
+        ):
+            return OrderedSet()
+        if isinstance(desc, data.Stream):
+            counts = isinstance(node, nodes.AccessNode) and data.Stream.NUM_POPPED_CONNECTOR in node.out_connectors
+            tends = counts or (isinstance(node, nodes.Tasklet) and declares(node, QueueTask))
+            kind = TEND if tends else POP if kind == READ else PUSH
+        around = self.maps[(state, state.entry_node(node))]
+        block, warp = (around.get(s) for s in (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_Warp))
+        apart = frozenset()
+        if isinstance(subset, subsets.Range) and self.is_fixed(state.sdfg, name):
+            apart = frozenset(self.indices_apart(state.sdfg, name, subset))
+        where = node.label if block is None else f"{block.label} ({node.label})"
+        return OrderedSet(
+            [
+                Access(
+                    container,
+                    kind,
+                    where,
+                    self.reach(container),
+                    threads=self.spread(block),
+                    warps=self.spread(warp),
+                    apart=apart,
+                    collective=warp is not None,
+                )
+            ]
+        )
+
+    def spread(self, entry: nodes.MapEntry | None) -> Spread | None:
+        # Beyond three dimensions, threads share iterations
+        if entry is None or len(entry.map.params) > 3 or self.map_ranges_change(entry):
+            return None
+        sizes = entry.map.range.size()
+        ranges = tuple(str(r) for r in entry.map.range)
+        return Spread(ranges, frozenset(dim for dim, size in enumerate(sizes) if (size == 1) != True))
+
+    def map_ranges_change(self, entry: nodes.MapEntry) -> bool:
+        owner = next(state.sdfg for state, scope in self.maps if scope is entry)
+        return any((owner, str(s)) in self.changing for s in entry.map.range.free_symbols)
+
+    def is_fixed(self, sdfg: SDFG, name: str) -> bool:
+        """Whether ``name`` means the same memory for all threads and during the whole kernel."""
+        while not isinstance(sdfg.arrays[name], data.View):
+            call = sdfg.parent_nsdfg_node
+            if (
+                sdfg.arrays[name].transient
+                or call is None
+                or (sdfg.parent, sdfg.parent.entry_node(call)) not in self.maps
+            ):
+                return True
+            edges = list(sdfg.parent.edges_by_connector(call, name))
+            symbols = [(sdfg.parent_sdfg, str(s)) for e in edges for s in e.data.free_symbols]
+            if not edges or any(s in self.changing or s in self.axes for s in symbols):
+                return False
+            sdfg, name = sdfg.parent_sdfg, edges[0].data.data
+        return False
+
+    def indices_apart(self, sdfg: SDFG, name: str, subset: subsets.Range) -> Iterable[tuple]:
+        """The dimensions of ``subset`` with a single index that differs for each iteration of a map around it."""
+        for dim, (begin, end, _) in enumerate(subset.ranges):
+            symbols = {(sdfg, str(symbol)): symbol for symbol in symbolic.symlist(begin).values()}
+            moving = [key for key in symbols if key in self.axes]
+            if begin != end or len(moving) != 1 or any(key in self.changing for key in symbols):
+                continue
+            (key,) = moving
+            step = begin.diff(symbols[key])
+            if step.is_number and step != 0:
+                # The rest of the index and the step say all of it, whatever the parameter is called
+                yield (*self.axes[key], (sdfg, name), dim, str((begin.subs(symbols[key], 0), step)))
+
+
+def names_of_jumps(region: AbstractControlFlowRegion) -> OrderedSet:
+    """The names in the conditions that decide whether a thread leaves a loop or an SDFG early."""
+    jumps = (ReturnBlock,) if isinstance(region, SDFG) else (BreakBlock, ContinueBlock, ReturnBlock)
+    if not isinstance(region, (SDFG, LoopRegion)):
+        return OrderedSet()
+    names = OrderedSet()
+    for block in region.all_control_flow_blocks():
+        if isinstance(block, ConditionalBlock) and any(isinstance(b, jumps) for b in block.all_control_flow_blocks()):
+            names |= control_names(block)
+    return names
+
+
+def used_names(edge: Any) -> OrderedSet:
+    """The container of a memlet and the names in its subset."""
+    return OrderedSet() if edge.data.is_empty() else OrderedSet([edge.data.data, *map(str, edge.data.free_symbols)])
+
+
+def copy_site(state: SDFGState, source: nodes.AccessNode, target: nodes.AccessNode) -> nodes.AccessNode:
+    """The end whose scope runs a copy between access nodes: the target if it lies in a scope below the source."""
+    scopes = state.scope_dict()
+    is_staged_in = scopes[source] is not scopes[target] and scope_contains_scope(scopes, source, target)
+    return target if is_staged_in else source
+
+
+def direct_copies(state: SDFGState, node: nodes.AccessNode) -> Iterable[tuple[Any, nodes.AccessNode, nodes.AccessNode]]:
+    """The :func:`access_node_edges` that run where ``node`` is, not at their other end."""
+    for edge, source, target in access_node_edges(state, node):
+        if node is copy_site(state, source, target):
+            yield edge, source, target

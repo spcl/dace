@@ -4,27 +4,46 @@
 import copy
 import typing
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from ordered_set import OrderedSet
 
 import dace
-from dace import SDFG, dtypes, subsets, symbolic
+from dace import SDFG, data, dtypes, subsets, symbolic
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
-from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver
-from dace.transformation import helpers, transformation
+from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    ConditionalBlock,
+    ControlFlowBlock,
+    SDFGState,
+    StateSubgraphView,
+    SymbolResolver,
+)
+from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
+from dace.transformation.dataflow.trivial_map_elimination import TrivialMapElimination
+from dace.transformation.gpu_helpers import gpu_kernels
+from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import READ, Access, KernelAccesses
+from dace.transformation.passes.gpu_specialization.helpers.program_walk import (
+    UNKNOWN,
+    Containers,
+    children,
+    control_names,
+)
 from dace.transformation.passes.lower_dynamic_thread_block_maps import guard_block
+from dace.transformation.passes.scalar_promotion import written_by_gpu_map_exit
 
 InnerMap = tuple[SDFGState, nodes.MapEntry]
 
 
-class Access(typing.NamedTuple):
-    """One innermost access of a map to a container; ``owned``: whether the subset names every param of the map."""
+class InnerAccess(typing.NamedTuple):
+    """One innermost access of a map to a container. ``owned``: whether its element tells the iteration of the map, also if
+    code around the map repeats it with other symbols."""
 
     subset: subsets.Subset
     write: bool
@@ -58,50 +77,89 @@ def nested_sdfg_chain(inner: SDFG, outer: SDFG) -> list[SDFG]:
     return chain
 
 
-def has_map(nodes_: typing.Iterable[nodes.Node], schedules: tuple[dtypes.ScheduleType, ...]) -> bool:
-    """Whether a map of one of ``schedules`` is among ``nodes_``, also through NestedSDFGs."""
-    for node in nodes_:
-        if isinstance(node, nodes.MapEntry) and node.map.schedule in schedules:
-            return True
-        if isinstance(node, nodes.NestedSDFG) and any(
-            has_map(state.nodes(), schedules) for state in node.sdfg.states()
-        ):
-            return True
-    return False
+def has_map(graph: SDFG | SDFGState | StateSubgraphView, schedules: Iterable[dtypes.ScheduleType]) -> bool:
+    """Whether a map of one of ``schedules`` is in ``graph``, also through NestedSDFGs."""
+    return any(isinstance(n, nodes.MapEntry) and n.map.schedule in schedules for n, _ in graph.all_nodes_recursive())
 
 
-def inner_accesses(state: SDFGState, entry: nodes.MapEntry) -> dict[str, list[Access]]:
-    """The innermost accesses of the map ``entry`` to each container it reads or writes."""
+def inner_accesses(state: SDFGState, entry: nodes.MapEntry, varying: OrderedSet) -> dict[str, list[InnerAccess]]:
+    """The innermost accesses of the map ``entry`` to each container it reads or writes. The symbols in ``varying``, by
+    SDFG and name, take several values in an iteration of the kernel."""
     params = OrderedSet(entry.map.params)
-    accesses: dict[str, list[Access]] = {}
+    accesses: dict[str, list[InnerAccess]] = {}
     for outer, write in [(e, False) for e in state.in_edges(entry)] + [
         (e, True) for e in state.out_edges(state.exit_node(entry))
     ]:
         if outer.data.is_empty():
             continue
         for leaf in state.memlet_tree(outer).leaves():
-            owned = params <= OrderedSet(str(s) for s in leaf.data.subset.free_symbols)
-            accesses.setdefault(outer.data.data, []).append(Access(leaf.data.subset, write, leaf.data.wcr, owned))
+            dims = [
+                OrderedSet(str(symbol) for bound in dim for symbol in symbolic.symlist(bound).values())
+                for dim in leaf.data.subset.ndrange()
+            ]
+            deciding = OrderedSet(name for names in dims if names & params for name in names)
+            owned = params <= deciding and not any((state.sdfg, name) in varying for name in deciding - params)
+            accesses.setdefault(outer.data.data, []).append(InnerAccess(leaf.data.subset, write, leaf.data.wcr, owned))
     return accesses
 
 
-def same_iteration(inner_maps: list[InnerMap]) -> bool:
-    """Whether each iteration of the merged kernel touches only its own elements of what the maps write: every access
-    of a written container, by any of the maps or within one, has one subset that names all the params of its map, or
-    every access of it only accumulates. Maps in different SDFGs that share a container cannot be compared."""
-    by_container: dict[str, list[tuple[SDFG, Access]]] = {}
+def accesses_beside(
+    accesses: KernelAccesses, state: SDFGState, scope: nodes.EntryNode | None, inner_maps: OrderedSet[nodes.MapEntry]
+) -> OrderedSet[Access]:
+    """What the code in ``scope`` outside of ``inner_maps``, control flow included, accesses."""
+    found = OrderedSet()
+    for node in children(state, scope):
+        if node in inner_maps:
+            continue
+        if isinstance(node, nodes.EntryNode):
+            found |= accesses.to_enter(state, node) | accesses_beside(accesses, state, node, inner_maps)
+        elif isinstance(node, nodes.NestedSDFG):
+            found |= accesses.to_enter(state, node)
+            for region in node.sdfg.all_control_flow_regions():
+                found |= accesses.reads(node.sdfg, control_names(region), region.label)
+                for edge in region.edges() if not isinstance(region, ConditionalBlock) else []:
+                    found |= accesses.reads(node.sdfg, edge.data.read_symbols(), region.label)
+            for nested in node.sdfg.states():
+                found |= accesses_beside(accesses, nested, None, inner_maps)
+        else:
+            found |= accesses.of(state, node)
+    return found
+
+
+def can_share_kernel(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> bool:
+    """Whether ``kernel`` may absorb ``inner_maps``, so that each of its iterations runs one iteration of them, and the code
+    beside them, on its own. That code may then not write memory that threads share, or access what the maps write. The
+    accesses of the maps to a container that one of them writes must have one subset, which tells the iteration, or all
+    accumulate with the same operation. A parameter that only some of the maps have would repeat the others."""
+    if len({frozenset(entry.map.params) for _, entry in inner_maps}) > 1:
+        return False
+    accesses = KernelAccesses(state, kernel, Containers(), with_private=True)
+    beside = accesses_beside(accesses, state, kernel, OrderedSet(entry for _, entry in inner_maps))
+    if any(access.kind != READ and accesses.is_common(access.container) for access in beside):
+        return False
+    inside = OrderedSet(access for map_state, entry in inner_maps for access in accesses.of(map_state, entry))
+    written = OrderedSet(access.container for access in inside if access.kind != READ)
+    if any(access.container in written for access in beside):
+        return False
+    written = OrderedSet(container for container in written if accesses.is_common(container))
+    if written and (UNKNOWN in written or any(access.container is UNKNOWN for access in beside)):
+        return False
+    by_container: dict[Any, list[tuple[tuple[SDFG, str], InnerAccess]]] = {}
     for map_state, entry in inner_maps:
-        for name, accesses in inner_accesses(map_state, entry).items():
-            by_container.setdefault(name, []).extend((map_state.sdfg, a) for a in accesses)
+        for name, found in inner_accesses(map_state, entry, accesses.varying).items():
+            container = accesses.container(map_state.sdfg, name, map_state)
+            by_container.setdefault(container, []).extend(((map_state.sdfg, name), access) for access in found)
+    if written and UNKNOWN in by_container:
+        return False
     for found in by_container.values():
-        accesses = [a for _, a in found]
-        if not any(a.write for a in accesses):
+        names, inner = zip(*found, strict=True)
+        if not any(access.write for access in inner):
             continue
-        if any(sdfg is not found[0][0] for sdfg, _ in found):
-            return False
-        if all(a.write and a.wcr is not None for a in accesses):
+        if any(name != names[0] for name in names):
+            return False  # Subsets under different names cannot be compared
+        if all(access.write and access.wcr is not None and access.wcr == inner[0].wcr for access in inner):
             continue
-        if any(a.subset != accesses[0].subset or a.wcr is not None or not a.owned for a in accesses):
+        if any(a.subset != inner[0].subset or a.wcr is not None or not a.owned for a in inner):
             return False
     return True
 
@@ -133,7 +191,6 @@ def bound_check(map_entry: nodes.MapEntry) -> str:
     return " and ".join(terms)
 
 
-@transformation.explicit_cf_compatible
 class LowerNestedGPUDeviceMaps(ppl.Pass):
     """Lowers ``GPU_Device`` maps nested in a ``GPU_Device`` kernel, directly or behind NestedSDFGs, into one kernel.
 
@@ -146,9 +203,10 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
 
     The kernel absorbs the parameters of the maps below it; siblings sharing a parameter get the bounding box of
     their ranges, and each guard keeps the iterations its body owns. Bounds must be evaluable where the kernel is
-    launched. Siblings that touch the same elements in different iterations cannot share a kernel: the kernel is split
-    into one kernel per sibling, or, if it cannot be split, they stay nested and code generation synchronizes the grid
-    between them. ``GPU_Device`` maps in a ``GPU_Persistent`` kernel are :class:`LowerPersistentGPUMaps`' work.
+    launched. Siblings that touch the same elements in different iterations cannot share a kernel, nor can other code
+    of the kernel that writes shared or global memory: the kernel is split into one kernel per part, or, if it cannot be
+    split, they stay nested, which only the old code generator supports. ``GPU_Device`` maps in a ``GPU_Persistent``
+    kernel are :class:`LowerPersistentGPUMaps`' work.
     """
 
     CATEGORY: str = "Code Generation"
@@ -167,14 +225,18 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
         return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes))
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
-        """Lower every nested ``GPU_Device`` map; returns how many, or ``None`` if there were none.
+        """Lower every nested ``GPU_Device`` map; returns how many maps were absorbed and kernels split, or ``None``.
 
         :raises NotImplementedError: A bound cannot be evaluated at the kernel launch.
         """
         lowered = 0
-        for nsdfg in list(sdfg.all_sdfgs_recursive()):
-            for state in nsdfg.states():
-                lowered += lower_state(state)
+        done: OrderedSet[nodes.MapEntry] = OrderedSet()
+        isolated: OrderedSet[ControlFlowBlock] = OrderedSet()
+        # A split leaves new kernels
+        while kernels := [(state, k) for _, state, k in gpu_kernels(sdfg) if is_gpu_device_map(k) and k not in done]:
+            for state, kernel in kernels:
+                done.add(kernel)
+                lowered += lower_kernel(state, kernel, isolated)
         return lowered or None
 
 
@@ -182,8 +244,6 @@ def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry, defined: dict[st
     """Replace a map scope with a bound-checked nested SDFG holding its body; ``defined``: the symbols the map
     sees, resolved before any map of its kernel was moved."""
     map_exit = typing.cast(nodes.MapExit, state.exit_node(map_entry))
-    before = [edge for edge in state.in_edges(map_entry) if edge.data.is_empty()]
-    after = [edge for edge in state.out_edges(map_exit) if edge.data.is_empty()]
     nsdfg_node = helpers.nest_state_subgraph(
         state.sdfg,
         state,
@@ -199,39 +259,20 @@ def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry, defined: dict[st
             inner.add_symbol(sym, defined[sym])
         nsdfg_node.symbol_mapping.setdefault(sym, sym)
 
-    dissolve_map_scope(state, map_entry, map_exit)
-    # The old scope's ordering edges also constrain the guarded body that replaces it.
-    for edge in before:
-        if not any(e.data.is_empty() for e in state.edges_between(edge.src, nsdfg_node)):
-            state.add_edge(edge.src, edge.src_conn, nsdfg_node, None, dace.Memlet())
-    for edge in after:
-        if not any(e.data.is_empty() for e in state.edges_between(nsdfg_node, edge.dst)):
-            state.add_edge(nsdfg_node, None, edge.dst, edge.dst_conn, dace.Memlet())
-
-
-def dissolve_map_scope(state: SDFGState, map_entry: nodes.MapEntry, map_exit: nodes.MapExit) -> None:
-    """Remove a map scope, reconnecting its contents to the scope's outer neighbors."""
-    enclosing = state.entry_node(map_entry)
-    for edge in state.out_edges(map_entry):
-        if edge.data.is_empty():
-            # An ordering edge has no memlet path.
-            if enclosing is not None:
-                state.add_edge(enclosing, None, edge.dst, None, dace.Memlet())
-            continue
-        path = state.memlet_path(edge)
-        outer = path[path.index(edge) - 1]
-        state.add_edge(outer.src, outer.src_conn, edge.dst, edge.dst_conn, edge.data)
-    for edge in state.in_edges(map_exit):
-        path = state.memlet_path(edge)
-        index = path.index(edge)
-        if len(path) > index + 1:
-            state.add_edge(edge.src, edge.src_conn, path[index + 1].dst, path[index + 1].dst_conn, edge.data)
-    state.remove_nodes_from([map_entry, map_exit])
+    elimination = TrivialMapElimination()
+    elimination.setup_match(
+        state.sdfg,
+        state.parent_graph.cfg_id,
+        state.block_id,
+        {TrivialMapElimination.map_entry: state.node_id(map_entry)},
+        0,
+    )
+    elimination.remove_empty_map(state, state.sdfg)
 
 
 def hoisted_ranges(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> list[subsets.Range]:
     """Each inner map's range in the kernel SDFG's symbols; refuses a bound the host cannot evaluate."""
-    host_symbols = OrderedSet(state.symbols_defined_at_state()).union(state.sdfg.constants.keys())
+    host_symbols = OrderedSet(state.symbols_defined_at(kernel)).union(state.sdfg.constants.keys())
     hoisted = []
     for map_state, inner_map in inner_maps:
         rng = copy.deepcopy(inner_map.map.range)
@@ -273,22 +314,72 @@ def rename_params(inner_maps: list[InnerMap], fresh: dict[str, str]) -> None:
         inner_map.map.range = outer_range
 
 
-def split(state: SDFGState, kernel: nodes.MapEntry) -> None:
+def check_fission(body: SDFG, isolated: OrderedSet[ControlFlowBlock]) -> None:
+    """Checks that fission can separate the parts of ``body``, the nested SDFG in a kernel, beyond what fission checks.
+    ``isolated`` collects the loops and branches with device maps, which one split puts into a kernel of their own.
+
+    :raises ValueError: It cannot.
+    """
+    regions = [
+        block
+        for block in body.nodes()
+        if isinstance(block, AbstractControlFlowRegion) and has_map(block, (dtypes.ScheduleType.GPU_Device,))
+    ]
+    if len(regions) == body.number_of_nodes() or any(region in isolated for region in regions):
+        raise ValueError("Fission does not look into loops and branches")
+    isolated.update(regions)
+    control = OrderedSet(name for region in body.all_control_flow_regions() for name in control_names(region))
+    control.update(name for edge in body.all_interstate_edges() for name in edge.data.free_symbols)
+    if any(name in body.arrays and body.arrays[name].transient for name in control):
+        raise ValueError("Fission gives a transient an element per iteration, but not where control flow reads it")
+
+
+def split(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[ControlFlowBlock]) -> bool:
     """Splits ``kernel`` into one kernel per part, or leaves it whole with a warning if the parts depend on each
-    other across iterations."""
-    children = [n for n in state.scope_children()[kernel] if n is not state.exit_node(kernel)]
+    other across iterations; returns whether it was split. ``isolated``: see :func:`check_fission`."""
+    parts = children(state, kernel)
     matched = {"map_entry": kernel}
-    if len(children) == 1 and isinstance(children[0], nodes.NestedSDFG):
+    if len(parts) == 1 and isinstance(parts[0], nodes.NestedSDFG):
         # Fission splits a nested SDFG at its states
-        matched["nested_sdfg"] = children[0]
-        separate_device_maps(children[0].sdfg)
+        matched["nested_sdfg"] = parts[0]
+        whole = copy.deepcopy(parts[0].sdfg)
+        separate_device_maps(parts[0].sdfg)
+    # Fission cannot order its parts by an edge without data
+    scopes = [(state, kernel)] if len(matched) == 1 else [(part, None) for part in parts[0].sdfg.states()]
+    ordered = any(
+        edge.data.is_empty() and isinstance(edge.dst, (nodes.CodeNode, nodes.EntryNode))
+        for part, scope in scopes
+        for node in part.scope_children()[scope]
+        if isinstance(node, (nodes.CodeNode, nodes.ExitNode)) and node is not state.exit_node(kernel)
+        for edge in part.out_edges(node)
+    )
     try:
+        if ordered:
+            raise ValueError("The parts are ordered by edges without data")
+        if len(matched) == 2:
+            check_fission(parts[0].sdfg, isolated)
         MapFission.apply_to(state.sdfg, expr_index=len(matched) - 1, verify=True, **matched)
     except ValueError:
         warnings.warn(
             f"The device maps nested in {kernel.map.label} depend on each other across iterations and the "
-            "kernel cannot be split; they stay nested, and code generation synchronizes the grid between them"
+            "kernel cannot be split; they stay nested"
         )
+        if len(matched) == 2:  # Code generation orders the maps of one state
+            parts[0].sdfg = whole
+            whole.parent_nsdfg_node, whole.parent, whole.parent_sdfg = parts[0], state, state.sdfg
+            state.sdfg.reset_cfg_list()
+        return False
+    # What the new kernels hand on is no longer in a kernel. A scalar that they only read travels as an argument.
+    for node, parent in state.all_nodes_recursive():
+        if (
+            isinstance(node, nodes.AccessNode)
+            and node.desc(parent).storage in (dtypes.StorageType.Register, dtypes.StorageType.GPU_Shared)
+            and not is_devicelevel_gpu(parent.sdfg, parent, node)
+        ):
+            read = any(is_gpu_device_map(e.dst) for e in parent.out_edges(node))
+            if (read and isinstance(node.desc(parent), data.Array)) or written_by_gpu_map_exit(parent.sdfg, node.data):
+                node.desc(parent).storage = dtypes.StorageType.GPU_Global
+    return True
 
 
 def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> int:
@@ -331,24 +422,11 @@ def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap])
     return len(inner_maps)
 
 
-def lower_state(state: SDFGState) -> int:
-    """Lowers the kernels of ``state``, including the ones a split leaves; returns how many maps were absorbed."""
-    lowered = 0
-    done: OrderedSet[nodes.MapEntry] = OrderedSet()
-    while True:
-        pending = [n for n in state.scope_children()[None] if is_gpu_device_map(n) and n not in done]
-        if not pending:
-            return lowered
-        done.add(pending[0])
-        lowered += lower_kernel(state, pending[0])
-
-
-def lower_kernel(state: SDFGState, kernel: nodes.MapEntry) -> int:
+def lower_kernel(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[ControlFlowBlock]) -> int:
     """Absorbs the device maps below ``kernel`` one layer at a time; a layer that cannot share it splits it."""
     lowered = 0
     while inner_maps := list(gpu_maps_below(state, kernel)):
-        if not same_iteration(inner_maps):
-            split(state, kernel)
-            return lowered
+        if not can_share_kernel(state, kernel, inner_maps):
+            return lowered + split(state, kernel, isolated)
         lowered += absorb(state, kernel, inner_maps)
     return lowered

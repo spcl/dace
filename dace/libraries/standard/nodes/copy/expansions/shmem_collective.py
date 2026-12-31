@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import dace
 from dace import dtypes, library, nodes
+from dace.libraries.standard.environments.cuda import BlockShare
 from dace.libraries.standard.nodes.copy.common import (
     INPUT_CONNECTOR_NAME,
     OUTPUT_CONNECTOR_NAME,
@@ -54,10 +55,14 @@ class ExpandSharedMemoryCollective(ExpandTransformation):
                 "and must not be nested inside a GPU_ThreadBlock map."
             )
 
-        return nodes.Tasklet(
+        code, is_shared_out = _build_shmem_collective_copy_code(node, parent_state, inp, in_subset, out, out_subset)
+        tasklet = nodes.Tasklet(
             node.name,
             inputs={INPUT_CONNECTOR_NAME: dace.dtypes.pointer(inp.dtype)},
             outputs={OUTPUT_CONNECTOR_NAME: dace.dtypes.pointer(out.dtype)},
-            code=_build_shmem_collective_copy_code(node, parent_state, inp, in_subset, out, out_subset),
+            code=code,
             language=dace.Language.CPP,
         )
+        if is_shared_out:
+            tasklet.environments = {BlockShare.full_class_path()}
+        return tasklet

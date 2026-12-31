@@ -51,7 +51,19 @@ class StorageType(ExtensibleAttributeEnum):
     CPU_Pinned = auto()  #: Host memory that can be DMA-accessed from accelerators
     CPU_Heap = auto()  #: Host memory allocated on heap
     CPU_ThreadLocal = auto()  #: Thread-local host memory
-    GPU_Global = auto()  #: GPU global memory
+
+    @dataclass(frozen=True)
+    class GPU_Global:
+        """
+        GPU global memory.
+
+        ``StorageType.GPU_Global`` is a template that compares equal to every instance, so it can be used as before;
+        instantiate it to choose how the memory is allocated, e.g., ``StorageType.GPU_Global(pool=True)``.
+        """
+
+        #: Allocate transient data asynchronously from the memory pool of the device, and release it to the pool as soon
+        #: as it is no longer used, instead of keeping it allocated for its whole lifetime.
+        pool: bool = False
 
     @dataclass(frozen=True)
     class GPU_Shared:
@@ -81,6 +93,31 @@ class OMPScheduleType(Enum):
     Guided = auto()  #: Guided schedule
 
 
+@dataclass(frozen=True)
+class GPUKernelAttributes:
+    """
+    The attributes of a GPU kernel launch, which every kernel schedule (``GPU_Device`` and ``GPU_Persistent``) has.
+    Use :func:`kernel_attributes` to carry them from one kernel schedule to another.
+    """
+
+    #: Thread-block size ``(x, y, z)``. If None, the size of the thread-block maps of the kernel, or else the
+    #: ``compiler.cuda.default_block_size`` configuration entry.
+    block_size: tuple[int, ...] | None = None
+    #: Launch bounds of the kernel: -1 disables the statement, 0 enables it if the block size is not symbolic, and any
+    #: other value (including tuples) sets it explicitly.
+    launch_bounds: str = "0"
+    #: Minimum number of warps per execution unit, given in the launch bounds (0 to omit).
+    min_warps_per_eu: int = 0
+    #: Maximum number of registers per thread (0 for no limit). Replaces the launch bounds if set.
+    maxnreg: int = 0
+
+    def __post_init__(self):
+        # A frozen dataclass sets its fields through ``object.__setattr__``. JSON stores a tuple as a list.
+        if self.block_size is not None:
+            object.__setattr__(self, "block_size", tuple(int(size) for size in self.block_size))
+        object.__setattr__(self, "launch_bounds", str(self.launch_bounds))
+
+
 @undefined_safe_enum
 class ScheduleType(ExtensibleAttributeEnum):
     """Available map schedule types in the SDFG."""
@@ -88,14 +125,103 @@ class ScheduleType(ExtensibleAttributeEnum):
     Default = auto()  #: Scope-default parallel schedule
     Sequential = auto()  #: Sequential code (single-thread)
     MPI = auto()  #: MPI processes
-    CPU_Multicore = auto()  #: OpenMP parallel for loop
-    CPU_Persistent = auto()  #: OpenMP parallel region
+
+    @dataclass(frozen=True)
+    class CPU_Multicore:
+        """
+        OpenMP parallel for loop.
+
+        ``ScheduleType.CPU_Multicore`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the loop, e.g., ``ScheduleType.CPU_Multicore(num_threads=4)``. Inside a
+        ``CPU_Persistent`` region, the loop is shared among the threads of that region, and only ``collapse`` applies.
+        """
+
+        #: Number of OpenMP threads executing the map, or 0 for the OpenMP default.
+        num_threads: int = 0
+        #: OpenMP schedule of the iterations (``static``, ``dynamic`` or ``guided``).
+        schedule: OMPScheduleType = OMPScheduleType.Default
+        #: OpenMP schedule chunk size, or 0 for the OpenMP default.
+        chunk_size: int = 0
+        #: Number of (outermost) map dimensions to collapse into the parallel range.
+        collapse: int = 1
+
+    @dataclass(frozen=True)
+    class CPU_Persistent:
+        """
+        OpenMP parallel region.
+
+        ``ScheduleType.CPU_Persistent`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the region, e.g., ``ScheduleType.CPU_Persistent(num_threads=4)``.
+        """
+
+        #: Number of OpenMP threads executing the region, or 0 for the OpenMP default.
+        num_threads: int = 0
+
     SVE_Map = auto()  #: Arm SVE
 
-    GPU_Device = auto()  #: Kernel
-    GPU_ThreadBlock = auto()  #: Thread-block code
-    GPU_ThreadBlock_Dynamic = auto()  #: Allows rescheduling work within a block
-    GPU_Persistent = auto()
+    @dataclass(frozen=True)
+    class GPU_Device(GPUKernelAttributes):
+        """
+        GPU kernel, whose grid spans the iterations of the map.
+
+        ``ScheduleType.GPU_Device`` is a template that compares equal to every instance, so it can be used as before;
+        instantiate it to configure the kernel, e.g., ``ScheduleType.GPU_Device(block_size=(128, 1, 1))``.
+        """
+
+        #: Run the map in strides of the grid: as many thread blocks as fit on the device at once loop over the
+        #: iterations, so that the range is independent of the grid size (it may be larger, or depend on data). Lowered
+        #: before code generation into a ``GPU_Persistent`` map (see ``LowerStridedGPUMaps``).
+        grid_strided: bool = False
+        #: Allow the thread blocks of this kernel to be distributed over the chiplets of the GPU (see the
+        #: ``compiler.cuda.chiplet_number`` configuration entry).
+        chiplet_distribution: bool = True
+
+    @dataclass(frozen=True)
+    class GPU_ThreadBlock:
+        """
+        Thread-block code.
+
+        ``ScheduleType.GPU_ThreadBlock`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the map, e.g., ``ScheduleType.GPU_ThreadBlock(strided=True)``. Since the
+        template also equals a dynamic map, use :func:`is_static_thread_block` and :func:`is_dynamic_thread_block` to
+        tell the two apart.
+        """
+
+        #: Run the map in strides of the thread block: each thread loops over the iterations ``thread, thread + block
+        #: size, ...``, so that the range is independent of the block size (it may be larger, or depend on data).
+        #: Lowered before code generation (see ``LowerStridedGPUMaps``).
+        strided: bool = False
+        #: Schedule the iterations dynamically, load-balanced among the threads of the block (e.g., for a varying amount
+        #: of work per iteration, as in graph traversal and sparse computation). One-dimensional maps only.
+        dynamic: bool = False
+        #: Redistribute the combined work of the threads of a warp equally across the warp (fine-grained), rather than
+        #: each warp working only on its own iterations (which may be imbalanced). Dynamic maps only.
+        dynamic_fine_grained: bool = True
+        #: Synchronize the threads of the block (``__syncthreads()``) after the map.
+        force_syncthreads: bool = False
+
+        def __post_init__(self):
+            if self.strided and self.dynamic:
+                raise ValueError("A thread-block map cannot be both strided and dynamic")
+
+    @dataclass(frozen=True)
+    class GPU_Persistent(GPUKernelAttributes):
+        """
+        Persistent GPU kernel, whose grid is sized by the device rather than by the map, and which may synchronize it.
+
+        ``ScheduleType.GPU_Persistent`` is a template that compares equal to every instance, so it can be used as
+        before; instantiate it to configure the kernel, e.g., ``ScheduleType.GPU_Persistent(blocks_per_sm=4)``.
+        """
+
+        #: Fraction of the multiprocessors (SMs) of the device that the grid uses, ``0 < sm_fraction <= 1``. Rounded
+        #: up to a whole number of multiprocessors.
+        sm_fraction: float = 1.0
+        #: Thread blocks per multiprocessor used. If None, as many as fit at once (by the occupancy of the kernel). It
+        #: is up to the user to check that a given number of thread blocks fits, which a grid barrier requires.
+        blocks_per_sm: int | None = 2
+        #: The kernel of one ``GPU_Device(grid_strided=True)`` map (set by ``LowerStridedGPUMaps``). It runs only that
+        #: map, so its blocks do not wait for each other.
+        grid_strided: bool = False
 
     Snitch = auto()
     Snitch_Multicore = auto()
@@ -106,18 +232,50 @@ class ScheduleType(ExtensibleAttributeEnum):
     GPU_Warp = auto()
 
 
+ScheduleType.deprecate_member(
+    "GPU_ThreadBlock_Dynamic",
+    lambda: ScheduleType.GPU_ThreadBlock(dynamic=True),
+    "ScheduleType.GPU_ThreadBlock(dynamic=True)",
+)
+
 GPU_KERNEL_SCHEDULES = [
     ScheduleType.GPU_Device,
     ScheduleType.GPU_Persistent,
 ]
 
+
+def kernel_attributes(schedule: ScheduleType) -> dict[str, Any]:
+    """
+    The kernel launch attributes (:class:`GPUKernelAttributes`) of a GPU kernel schedule, by name, to carry them over
+    to another kernel schedule, e.g., ``ScheduleType.GPU_Persistent(**kernel_attributes(device_schedule))``.
+
+    :param schedule: A kernel schedule (one of ``GPU_KERNEL_SCHEDULES``).
+    :return: A new dictionary of the attributes that every kernel schedule has.
+    :raises ValueError: If ``schedule`` is not a GPU kernel schedule.
+    """
+    if schedule not in GPU_KERNEL_SCHEDULES:
+        raise ValueError(f"{schedule} is not a GPU kernel schedule")
+    names = GPUKernelAttributes.__dataclass_fields__.keys()
+    return {name: value for name, value in schedule.attributes().items() if name in names}
+
+
 # Coarsest first
 GPU_THREAD_SCHEDULES = [
     ScheduleType.GPU_ThreadBlockCluster,
     ScheduleType.GPU_ThreadBlock,
-    ScheduleType.GPU_ThreadBlock_Dynamic,
     ScheduleType.GPU_Warp,
 ]
+
+
+def is_dynamic_thread_block(schedule: ScheduleType | None) -> bool:
+    """Whether ``schedule`` is a dynamically scheduled thread-block map (``GPU_ThreadBlock(dynamic=True)``)."""
+    return schedule == ScheduleType.GPU_ThreadBlock and schedule.dynamic
+
+
+def is_static_thread_block(schedule: ScheduleType | None) -> bool:
+    """Whether ``schedule`` is a thread-block map that is not dynamically scheduled, whose iterations map to threads."""
+    return schedule == ScheduleType.GPU_ThreadBlock and not schedule.dynamic
+
 
 GPU_SCHEDULES_WITHOUT_CODEGEN = [
     ScheduleType.GPU_Chiplet,
@@ -170,15 +328,88 @@ class ReductionType(Enum):
     Div = auto()  #: Division (only supported in OpenMP)
 
 
-class AllocationLifetime(Enum):
-    """Options for allocation span (when to allocate/deallocate) of data."""
+class AllocationLifetime(ExtensibleAttributeEnum):
+    """
+    Options for the time span in which transient data is allocated.
 
-    Scope = auto()  #: Allocated/Deallocated on innermost scope start/end
-    State = auto()  #: Allocated throughout the containing state
-    SDFG = auto()  #: Allocated throughout the innermost SDFG (possibly nested)
+    ``Scope`` and ``Region`` choose one of the nested scopes or regions around all uses of a data container. They count
+    from the innermost one (0, 1, ...) or, as indices of Python lists do, from the outermost one (-1, -2, ...). Counting
+    from the outside keeps the meaning if a transformation adds scopes or regions around the uses, and counting from the
+    inside if it adds them further out.
+
+    The lifetime is a request: data is allocated in the closest scope or region in which it can be allocated, i.e., that
+    exists, supports the storage type, and does not change the size of the data. Code generation warns if this is not the
+    requested one. The contents are lost with every allocation, so the user must ensure that no iteration or execution needs contents of
+    a previous one.
+    """
+
+    #: Data that is used in one dataflow scope is allocated in every iteration of the scope (as ``Scope(levels_up=0)``).
+    #: Other data is allocated as rarely as possible, such that loops can carry its contents.
+    Automatic = auto()
+
+    @dataclass(frozen=True)
+    class Scope:
+        """
+        Allocated in every iteration of a dataflow scope (e.g., map or consume) around all uses in a state.
+        ``Scope(levels_up=-1)`` allocates in every execution of the state. Without ``levels_up``, data descriptors use
+        ``Automatic``. Data that is used in several states is allocated as with ``Automatic``.
+        """
+
+        levels_up: int  #: The dataflow scope, from the innermost scope (0) to the state (-1)
+
+    @dataclass(frozen=True)
+    class Region:
+        """
+        Allocated in every execution of a control flow region (e.g., loop body, branch, named region, or function call)
+        around all uses. ``Region(levels_up=-1)`` allocates once in every execution of the SDFG. If the size of the data
+        changes within the region, it is allocated in the closest region around the uses in which it does not.
+        """
+
+        levels_up: int  #: The region, from the innermost region (0) to the SDFG (-1)
+
+    State = Scope(levels_up=-1)  #: Alias of ``Scope(levels_up=-1)``
+    SDFG = Region(levels_up=-1)  #: Alias of ``Region(levels_up=-1)``
     Global = auto()  #: Allocated throughout the entire program (outer SDFG)
     Persistent = auto()  #: Allocated throughout multiple invocations (init/exit)
     External = auto()  #: Allocated and managed outside the generated code
+
+    # Use the following properties instead of comparisons, as several members can have the same meaning
+
+    @property
+    def is_automatic(self) -> bool:
+        """Whether code generation chooses where to allocate. ``Scope`` without a level is the same as ``Automatic``."""
+        return self is AllocationLifetime.Automatic or self is AllocationLifetime.Scope
+
+    @property
+    def is_scope(self) -> bool:
+        """Whether the lifetime chooses a dataflow scope or the state, i.e., is ``Scope(levels_up=...)``."""
+        return self == AllocationLifetime.Scope and not self.is_template
+
+    @property
+    def is_region(self) -> bool:
+        """Whether the lifetime chooses a control flow region or the SDFG, i.e., is ``Region(levels_up=...)``."""
+        return self == AllocationLifetime.Region and not self.is_template
+
+    @property
+    def levels_up(self) -> int:
+        """
+        The level of a lifetime for which ``is_scope`` or ``is_region`` is True.
+
+        :raises AttributeError: If the lifetime has no level.
+        """
+        if not self.is_scope and not self.is_region:
+            raise AttributeError(f"The lifetime {self} has no level")
+        return self.value.levels_up
+
+    @property
+    def outlives_sdfg(self) -> bool:
+        """Whether data exists before and after the SDFG that contains it runs (``Global``, ``Persistent``, ``External``)."""
+        return self is AllocationLifetime.Global or self.outlives_call
+
+    @property
+    def outlives_call(self) -> bool:
+        """Whether data keeps its contents between calls of the compiled program (``Persistent``, ``External``)."""
+        return self is AllocationLifetime.Persistent or self is AllocationLifetime.External
 
 
 @undefined_safe_enum
@@ -235,7 +466,6 @@ SCOPEDEFAULT_STORAGE = {
     ScheduleType.GPU_Chiplet: StorageType.GPU_Global,
     ScheduleType.GPU_ThreadBlockCluster: StorageType.GPU_Shared,
     ScheduleType.GPU_ThreadBlock: StorageType.Register,
-    ScheduleType.GPU_ThreadBlock_Dynamic: StorageType.Register,
     ScheduleType.GPU_Warp: StorageType.Register,
     ScheduleType.SVE_Map: StorageType.CPU_Heap,
     ScheduleType.Snitch: StorageType.Snitch_TCDM,
@@ -252,7 +482,6 @@ SCOPEDEFAULT_SCHEDULE = {
     ScheduleType.GPU_Persistent: ScheduleType.GPU_Device,
     ScheduleType.GPU_Device: ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_ThreadBlock: ScheduleType.Sequential,
-    ScheduleType.GPU_ThreadBlock_Dynamic: ScheduleType.Sequential,
     ScheduleType.GPU_Chiplet: ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_ThreadBlockCluster: ScheduleType.GPU_ThreadBlock,
     ScheduleType.GPU_Warp: ScheduleType.Sequential,
@@ -362,6 +591,19 @@ _DEFAULT_DATA_TYPES = {
     "python": {int: numpy.int64, float: numpy.float64, complex: numpy.complex128},
     "c": {int: numpy.int32, float: numpy.float32, complex: numpy.complex64},
 }
+
+
+def prepend_to_declarator(prefix: str, declarator: str) -> str:
+    """
+    Adds a type or an operator in front of a C declarator, which is a name that may already have operators
+    (e.g., ``* x``).
+
+    :param prefix: The code to add.
+    :param declarator: The declarator, or an empty string to name a type without declaring a variable.
+    :return: The code of both parts, with a space between them only if it is necessary.
+    """
+    separator = " " if declarator and not declarator.startswith(("*", "&", " ")) else ""
+    return prefix + separator + declarator
 
 
 class typeclass:
@@ -481,8 +723,16 @@ class typeclass:
     def veclen(self):
         return 1
 
-    def as_arg(self, name):
-        return self.ctype + " " + name
+    def as_arg(self, name: str) -> str:
+        """
+        Returns the C declaration of a variable of this type. In C, the name is not always at the end of a declaration
+        (e.g., ``double (*name)(int)``), so the C type must not be used as a prefix of a name.
+
+        :param name: The name of the variable, which may have operators in front (e.g., ``* const* name``). An empty
+                     string returns the C type.
+        :return: The declaration, without an initial value.
+        """
+        return prepend_to_declarator(self.ctype, name)
 
 
 def max_value(dtype: typeclass):
@@ -639,6 +889,9 @@ class opaque(typeclass):
 
         return opaque(typeclass)
 
+    def to_string(self) -> str:
+        return self.ctype
+
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
         return self
@@ -657,9 +910,13 @@ class pointer(typeclass):
         self._typeclass = wrapped_typeclass
         self.type = wrapped_typeclass.type
         self.bytes = ctypes.sizeof(ctypes.c_void_p)
-        self.ctype = wrapped_typeclass.ctype + "*"
-        self.ctype_unaligned = wrapped_typeclass.ctype_unaligned + "*"
+        self.ctype = self.as_arg("")
+        self.ctype_unaligned = self.ctype
         self.dtype = self
+
+    def as_arg(self, name: str) -> str:
+        # The base type decides where the name is: a pointer to a function pointer is ``double (**name)(int)``
+        return self._typeclass.as_arg(prepend_to_declarator("*", name))
 
     def to_json(self):
         return {"type": "pointer", "dtype": self._typeclass.to_json()}
@@ -718,6 +975,9 @@ class vector(typeclass):
     @property
     def ctype_unaligned(self):
         return self.ctype
+
+    def to_string(self) -> str:
+        return f"vector({self.vtype.to_string()}, {self.veclen})"
 
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
@@ -838,6 +1098,9 @@ class struct(typeclass):
                 self._data[k] = v
                 self.bytes += v.bytes
 
+    def to_string(self) -> str:
+        return self.name
+
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
         self_as_json = json.dumps(self.to_json(), sort_keys=True, separators=(",", ":"))
@@ -873,7 +1136,7 @@ class struct(typeclass):
 {typ}
 }};""".format(
             name=self.name,
-            typ="\n".join([f"    {t.ctype} {tname};" for tname, t in self._data.items()]),
+            typ="\n".join([f"    {t.as_arg(tname)};" for tname, t in self._data.items()]),
         )
 
 
@@ -964,7 +1227,17 @@ class callback(typeclass):
             self.input_types.append(arg)
         self.bytes = int64.bytes
         self.type = self
-        self.ctype = self
+
+    def to_string(self) -> str:
+        return "callback"
+
+    @property
+    def ctype(self) -> str:
+        return self.as_arg("")
+
+    @property
+    def ctype_unaligned(self) -> str:
+        return self.ctype
 
     def as_ctypes(self):
         """Returns the ctypes version of the typeclass."""
@@ -1017,7 +1290,7 @@ class callback(typeclass):
     def as_numpy_dtype(self):
         return numpy.dtype(self.as_ctypes())
 
-    def as_arg(self, name):
+    def as_arg(self, name: str) -> str:
         from dace import data
 
         input_type_cstring = []
@@ -1677,7 +1950,7 @@ def can_allocate(storage: StorageType, schedule: ScheduleType):
         ]
 
     # GPU-global memory
-    if storage is StorageType.GPU_Global:
+    if storage == StorageType.GPU_Global:
         return schedule in [
             ScheduleType.CPU_Multicore,
             ScheduleType.CPU_Persistent,
@@ -1690,7 +1963,6 @@ def can_allocate(storage: StorageType, schedule: ScheduleType):
         return schedule in GPU_KERNEL_SCHEDULES + [
             ScheduleType.GPU_ThreadBlockCluster,
             ScheduleType.GPU_ThreadBlock,
-            ScheduleType.GPU_ThreadBlock_Dynamic,
         ]
 
     # The rest (Registers) can be allocated everywhere

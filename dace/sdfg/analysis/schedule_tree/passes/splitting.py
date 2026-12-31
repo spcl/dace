@@ -280,6 +280,9 @@ def _equivalent(
     elif isinstance(x, tn.CopyNode):
         if x.target != renames.get(y.target, y.target) or _memlet_key(x.memlet, {}) != _memlet_key(y.memlet, renames):
             return False
+    elif isinstance(x, tn.AllocNode):
+        if x.target != renames.get(y.target, y.target):
+            return False
     elif isinstance(x, tn.AssignNode):
         if x.name != y.name or x.value.as_string != _code_key(y.value, renames):
             return False
@@ -296,7 +299,7 @@ def _equivalent(
             return False
     elif isinstance(x, tn.MapScope):
         mx, my = x.node.map, y.node.map
-        if mx.params != my.params or str(mx.range) != str(my.range) or mx.schedule != my.schedule:
+        if mx.params != my.params or str(mx.range) != str(my.range) or mx.schedule.name != my.schedule.name:
             return False
     elif not isinstance(x, (tn.ElseScope, tn.BreakNode, tn.ContinueNode)):
         return False
@@ -316,7 +319,7 @@ def _local_renames(a: tn.MapScope, b: tn.MapScope, index: AccessIndex) -> dict[s
         result = []
         for node in scope.preorder_traversal():
             result.extend(memlet.data for memlet in node.own_input_memlets + node.own_output_memlets)
-            if isinstance(node, tn.CopyNode):
+            if isinstance(node, (tn.AllocNode, tn.CopyNode)):
                 result.append(node.target)
         return result
 
@@ -383,7 +386,7 @@ def _concatenate(
         return tn.ForScope(loop=header, children=a.children)
     if isinstance(a, tn.MapScope) and isinstance(b, tn.MapScope):
         ma, mb = a.node.map, b.node.map
-        if ma.params != mb.params or ma.schedule != mb.schedule or len(ma.range) != len(mb.range):
+        if ma.params != mb.params or ma.schedule.name != mb.schedule.name or len(ma.range) != len(mb.range):
             return None
         differing = [d for d in range(len(ma.range)) if str(ma.range[d]) != str(mb.range[d])]
         if len(differing) != 1:

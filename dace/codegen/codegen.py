@@ -224,7 +224,14 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         FixedPointPipeline([ControlFlowRaising()]).apply_pass(sdfg, {})
 
     # Consume scopes become maps over their processing elements, so they follow map code generation on
-    # every target. Before type inference (the lowering adds tasklets) and before explicit copies.
+    # every target. Before type inference (the lowering adds tasklets) and before explicit copies. A consume
+    # scheduled by default gets its schedule first, so that a CPU one is lowered with the OpenMP attributes of a PE
+    # per thread; the lowered scope is then left to the inference below like any other.
+    if any(
+        isinstance(node, dace.nodes.ConsumeEntry) and node.schedule == dtypes.ScheduleType.Default
+        for node, _ in sdfg.all_nodes_recursive()
+    ):
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
     LowerConsumeScopes().apply_pass(sdfg, {})
 
     # Before generating the code, run type inference on the SDFG connectors
@@ -250,12 +257,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # Maps that stride over the thread block or the grid become loops in thread-block maps or in persistent kernels,
     # which LowerPersistentGPUMaps sizes
     LowerStridedGPUMaps().apply_pass(sdfg, {})
-    # GPU device maps nested in a kernel become guarded parts of it
-    LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
-    # Persistent kernels get their occupancy-sized grid and grid-stride loops; after the nested lowering, which leaves
-    # them alone, and before library expansion, which expands their sizing nodes
-    LowerPersistentGPUMaps().apply_pass(sdfg, {})
-
     # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this
     # code-generation copy of the SDFG. This is a no-op unless a memlet carries a non-default policy. It must
     # follow InsertExplicitCopies (which moves the policy of a lifted copy onto the library node's operand
@@ -270,6 +271,15 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     # After expansion, run another pass of connector/type inference
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
+
+    # GPU device maps nested in a kernel, also those of expanded library nodes, become guarded parts of it
+    nested = LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
+    # Persistent kernels get their occupancy-sized grid and grid-stride loops
+    persistent = LowerPersistentGPUMaps().apply_pass(sdfg, {})
+    if nested is not None or persistent is not None:
+        sdfg.expand_library_nodes()  # The nodes that size persistent kernels
+        infer_types.infer_connector_types(sdfg)
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
     # Right before codegen, not in simplify: until here SymPy's power laws can still fold ``Pow``
     # (``R**i * R**(K-i-1) -> R**(K-1)``), which the opaque ``ipow`` would freeze.

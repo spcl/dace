@@ -14,8 +14,10 @@ nnz = dace.symbol("nnz")
 def run_scheduled(sdfg: dace.SDFG, fine_grained: bool, **arguments) -> None:
     """Runs ``sdfg`` under a name of its own with the fine-grained or coarse schedule of its dynamic maps."""
     sdfg.name = f"{sdfg.name}_{'fine_grained' if fine_grained else 'coarse'}"
-    with dace.config.set_temporary("compiler", "cuda", "dynamic_map_fine_grained", value=fine_grained):
-        sdfg(**arguments)
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry) and dace.dtypes.is_dynamic_thread_block(node.map.schedule):
+            node.map.schedule = node.map.schedule.replace(dynamic_fine_grained=fine_grained)
+    sdfg(**arguments)
 
 
 @dace.program
@@ -47,7 +49,7 @@ def test_dynamic_map(fine_grained: bool):
 
     for node in sdfg.all_nodes_recursive():
         if isinstance(node[0], dace.sdfg.nodes.MapEntry) and node[0].schedule == dace.dtypes.ScheduleType.Sequential:
-            node[0].schedule = dace.dtypes.ScheduleType.GPU_ThreadBlock_Dynamic
+            node[0].schedule = dace.dtypes.ScheduleType.GPU_ThreadBlock(dynamic=True)
 
     # Fill input data
     # each row has up (including) 256 elements
@@ -141,7 +143,7 @@ def test_dynamic_maps(fine_grained: bool):
 
     for node in sdfg.all_nodes_recursive():
         if isinstance(node[0], dace.sdfg.nodes.MapEntry) and node[0].schedule == dace.dtypes.ScheduleType.Sequential:
-            node[0].schedule = dace.dtypes.ScheduleType.GPU_ThreadBlock_Dynamic
+            node[0].schedule = dace.dtypes.ScheduleType.GPU_ThreadBlock(dynamic=True)
 
     # Fill input data
     # each row has up (including) 256 elements
@@ -229,7 +231,7 @@ def test_nested_dynamic_map(fine_grained: bool):
 
     sdfg.apply_gpu_transformations()
     ime.map.schedule = dace.ScheduleType.GPU_Device
-    kme.map.schedule = dace.ScheduleType.GPU_ThreadBlock_Dynamic
+    kme.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True)
 
     dtype = np.float32
     rng = np.random.default_rng(42)
@@ -313,7 +315,7 @@ def test_dynamic_map_with_step(fine_grained: bool):
 
     sdfg.apply_gpu_transformations()
     ime.map.schedule = dace.ScheduleType.GPU_Device
-    tile_jme.map.schedule = dace.ScheduleType.GPU_ThreadBlock_Dynamic
+    tile_jme.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True)
 
     dtype = np.float32
     rng = np.random.default_rng(42)
@@ -348,6 +350,39 @@ def test_dynamic_map_with_step(fine_grained: bool):
 
 
 @pytest.mark.gpu
+def test_dynamic_maps_of_different_granularity():
+    """A fine-grained and a coarse dynamic map take turns on the scheduling state of their kernel."""
+
+    @dace.program
+    def mixed_granularity(offsets: dace.int32[H + 1], values: dace.int64[nnz], b: dace.int64[H], c: dace.int64[H]):
+        for i in dace.map[0:H]:
+            for j in dace.map[offsets[i] : offsets[i + 1]]:
+                b[i] += values[j]
+            for j in dace.map[offsets[i] : offsets[i + 1]]:
+                c[i] += 2 * values[j]
+
+    sdfg = mixed_granularity.to_sdfg(simplify=True)
+    sdfg.apply_gpu_transformations()
+    inner = [
+        n
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.ScheduleType.Sequential
+    ]
+    for node, fine_grained in zip(inner, (True, False), strict=True):
+        node.map.schedule = dace.ScheduleType.GPU_ThreadBlock(dynamic=True, dynamic_fine_grained=fine_grained)
+
+    rng = np.random.default_rng(42)
+    height = 1000
+    offsets = np.concatenate([[0], np.cumsum(rng.integers(0, 257, size=height))]).astype(np.int32)
+    values = rng.integers(-1000, 1000, size=offsets[-1], dtype=np.int64)
+    b, c = np.zeros(height, dtype=np.int64), np.zeros(height, dtype=np.int64)
+    sdfg(offsets=offsets, values=values, b=b, c=c, H=height, nnz=values.size)
+    expected = np.array([values[start:end].sum() for start, end in zip(offsets[:-1], offsets[1:])])
+    assert np.array_equal(b, expected)
+    assert np.array_equal(c, 2 * expected)
+
+
+@pytest.mark.gpu
 def test_dynamic_multidim_map():
 
     @dace.program
@@ -355,7 +390,7 @@ def test_dynamic_multidim_map():
         A = dace.ndarray([H, W, nnz], dtype=dace.float32, storage=dace.StorageType.GPU_Global)
         A[:] = a
         for i, j in dace.map[0:H, 0:W] @ dace.ScheduleType.GPU_Device:
-            for k in dace.map[0:nnz] @ dace.ScheduleType.GPU_ThreadBlock_Dynamic:
+            for k in dace.map[0:nnz] @ dace.ScheduleType.GPU_ThreadBlock(dynamic=True):
                 A[i, j, k] = i * 110 + j * 11 + k
         a[:] = A
 
@@ -373,7 +408,7 @@ def test_dynamic_nested_map():
 
     @dace.program
     def nested1(A: dace.float32[W], i: dace.int32):
-        for j in dace.map[0:W] @ dace.ScheduleType.GPU_ThreadBlock_Dynamic:
+        for j in dace.map[0:W] @ dace.ScheduleType.GPU_ThreadBlock(dynamic=True):
             nested2(A, i, j)
 
     @dace.program
@@ -405,7 +440,7 @@ def test_dynamic_default_schedule():
         for i in dace.map[0:N] @ dace.ScheduleType.GPU_Device:
             smem = np.empty((10,), dtype=np.float32) @ dace.StorageType.GPU_Shared
             smem[:] = 1
-            for j in dace.map[0:10] @ dace.ScheduleType.GPU_ThreadBlock_Dynamic:
+            for j in dace.map[0:10] @ dace.ScheduleType.GPU_ThreadBlock(dynamic=True):
                 A[i, j] = i * 65 + smem[j]
         a[:] = A
 
@@ -423,6 +458,7 @@ if __name__ == "__main__":
     test_nested_dynamic_map(False)
     test_dynamic_map_with_step(True)
     test_dynamic_map_with_step(False)
+    test_dynamic_maps_of_different_granularity()
     test_dynamic_multidim_map()
     # test_dynamic_nested_map()
     test_dynamic_default_schedule()

@@ -13,7 +13,7 @@ from ordered_set import OrderedSet
 from dace import data, dtypes, subsets, symbolic, typeclass
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg import SDFG, InterstateEdge, SDFGState, graph, nodes, utils
+from dace.sdfg import SDFG, InterstateEdge, SDFGState, dealias, graph, nodes, utils
 from dace.sdfg.graph import Edge, MultiConnectorEdge, SubgraphView
 from dace.sdfg.scope import ScopeSubgraphView, ScopeTree
 from dace.sdfg.state import (
@@ -391,7 +391,7 @@ def nest_state_subgraph(
     # Input/output data that are not source/sink nodes are added to the graph
     # as non-transients
     for name in input_arrays | output_arrays.keys():
-        datadesc = copy.deepcopy(sdfg.arrays[name])
+        datadesc = copy.deepcopy(dealias._as_container(sdfg.arrays[name]))
         datadesc.transient = False
         nsdfg.add_datadesc(name, datadesc)
 
@@ -405,7 +405,7 @@ def nest_state_subgraph(
             continue
         name = edge.data.data
         if name not in nested_names:
-            datadesc = copy.deepcopy(sdfg.arrays[edge.data.data])
+            datadesc = copy.deepcopy(dealias._as_container(sdfg.arrays[edge.data.data]))
             datadesc.transient = False
             nested_names[name] = nsdfg.add_datadesc(name, datadesc, find_new_name=True)
         new_name = nested_names[name]
@@ -415,7 +415,7 @@ def nest_state_subgraph(
             continue
         name = edge.data.data
         if name not in nested_names:
-            datadesc = copy.deepcopy(sdfg.arrays[edge.data.data])
+            datadesc = copy.deepcopy(dealias._as_container(sdfg.arrays[edge.data.data]))
             datadesc.transient = False
             nested_names[name] = nsdfg.add_datadesc(name, datadesc, find_new_name=True)
         new_name = nested_names[name]
@@ -489,11 +489,8 @@ def nest_state_subgraph(
     # Reconnect memlets to nested SDFG
     reconnected_in = set()
     reconnected_out = set()
-    empty_input = None
-    empty_output = None
     for edge in inputs:
         if edge.data.data is None:
-            empty_input = edge
             continue
 
         name = input_names[edge]
@@ -505,7 +502,6 @@ def nest_state_subgraph(
 
     for edge in outputs:
         if edge.data.data is None:
-            empty_output = edge
             continue
 
         name = output_names[edge]
@@ -530,11 +526,13 @@ def nest_state_subgraph(
             state.add_nedge(node, exit, Memlet())
         state.add_edge(nested_sdfg, name, node, None, Memlet(data=name, wcr=wcr))
 
-    # Graph was not reconnected, but needs to be
-    if state.in_degree(nested_sdfg) == 0 and empty_input is not None:
-        state.add_edge(empty_input.src, empty_input.src_conn, nested_sdfg, None, empty_input.data)
-    if state.out_degree(nested_sdfg) == 0 and empty_output is not None:
-        state.add_edge(nested_sdfg, None, empty_output.dst, empty_output.dst_conn, empty_output.data)
+    # Edges without data order the subgraph, unless one with data does so already
+    for edge in inputs:
+        if edge.data.data is None and not state.edges_between(edge.src, nested_sdfg):
+            state.add_edge(edge.src, edge.src_conn, nested_sdfg, None, edge.data)
+    for edge in outputs:
+        if edge.data.data is None and not state.edges_between(nested_sdfg, edge.dst):
+            state.add_edge(nested_sdfg, None, edge.dst, edge.dst_conn, edge.data)
 
     # Remove subgraph nodes from graph
     state.remove_nodes_from(subgraph.nodes())
@@ -1076,11 +1074,7 @@ def replicate_scope(sdfg: SDFG, state: SDFGState, scope: ScopeSubgraphView) -> S
         elif node == exit_node:
             new_exit = node_copy
 
-        if (
-            isinstance(node, nodes.AccessNode)
-            and node.desc(sdfg).lifetime == dtypes.AllocationLifetime.Scope
-            and node.desc(sdfg).transient
-        ):
+        if isinstance(node, nodes.AccessNode) and node.desc(sdfg).lifetime.is_automatic and node.desc(sdfg).transient:
             to_find_new_names.add(node_copy)
         state.add_node(node_copy)
         new_nodes.append(node_copy)
@@ -1410,8 +1404,9 @@ def scope_tree_recursive(state: SDFGState, entry: nodes.EntryNode | None = None)
                     treenode.children.append(ntree)
 
         for child in treenode.children:
-            if hasattr(child, "state") and child.state != state:
-                traverse(child.state, child)
+            if child.entry is not None:  # A scope of this state, in which there may be nested SDFGs too
+                child.state = state
+            traverse(child.state, child)
 
     traverse(state, stree)
     return stree
@@ -1455,7 +1450,7 @@ def gpu_map_has_explicit_threadblocks(state: SDFGState, entry: nodes.EntryNode) 
     rstree = scope_tree_recursive(state, entry)
     internal_maps = get_internal_scopes(state, entry, recursive_scope_tree=rstree)
     if any(
-        m.schedule in (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
+        m.schedule == dtypes.ScheduleType.GPU_ThreadBlock  # Static or dynamic
         for _, m in internal_maps
     ):
         return True
@@ -1472,7 +1467,7 @@ def gpu_map_has_explicit_dyn_threadblocks(state: SDFGState, entry: nodes.EntryNo
     Returns True if GPU_Device map has explicit thread-block maps nested within.
     """
     internal_maps = get_internal_scopes(state, entry)
-    if any(m.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic for _, m in internal_maps):
+    if any(dtypes.is_dynamic_thread_block(m.schedule) for _, m in internal_maps):
         return True
 
     return False

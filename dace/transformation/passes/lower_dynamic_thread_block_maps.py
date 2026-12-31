@@ -7,7 +7,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 import dace
-from dace import SDFG, config, dtypes, symbolic
+from dace import SDFG, dtypes, symbolic
 from dace.codegen import common
 from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.memlet import Memlet
@@ -34,9 +34,14 @@ QUEUE_STATE = f"{PREFIX}_state"
 
 
 #: The registers of a thread in a lowered map, by role
-NAMES = {key: f"{PREFIX}_{key}" for key in ("lo", "hi", "cursor", "src", "first", "count", "stride", "more")}
+NAMES = {
+    key: f"{PREFIX}_{key}"
+    for key in ("lo", "hi", "cursor", "src", "first", "count", "stride", "more", "items_begin", "items_end")
+}
 #: The symbols through which interstate edges and the batches read the registers
-SYMBOLS = {key: f"{PREFIX}_{key}_sym" for key in ("more", "first", "count", "stride")}
+SYMBOLS = {key: f"{PREFIX}_{key}_sym" for key in ("more", "first", "count", "stride", "items_begin", "items_end")}
+#: The position of a thread in the item list of its warp
+ITEM = f"{PREFIX}_item"
 #: The kernel parameter of the thread that owns a batch
 OWNER = f"{PREFIX}_owner"
 #: What a batch reads, by the register that holds it
@@ -52,6 +57,12 @@ def register(key: str) -> Memlet:
     return Memlet(f"{NAMES[key]}[0]")
 
 
+def lists_items(schedule: dtypes.ScheduleType) -> bool:
+    """Whether the warps list the remaining items of a dynamic map in shared memory: if it is fine-grained, on CUDA."""
+    # HIP's 64-wide warps find the owner of an item by shuffles: their lists would not fit in shared memory
+    return schedule.dynamic_fine_grained and common.get_gpu_backend() != "hip"
+
+
 def queue_state_elements(listed: bool, block_size: int) -> int:
     """The indices in the shared state of the queue (``dace::DynamicMap::shared_type``): the range of a block round
     and, where the warps list their items, two lists of ``warp size`` squared indices per warp."""
@@ -62,7 +73,7 @@ def queue_state_elements(listed: bool, block_size: int) -> int:
 
 
 def is_dynamic_map(node: nodes.Node) -> bool:
-    return isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic
+    return isinstance(node, nodes.MapEntry) and dtypes.is_dynamic_thread_block(node.map.schedule)
 
 
 def holds_dynamic_map(node: nodes.Node) -> bool:
@@ -121,12 +132,12 @@ def forward_symbols(state: SDFGState, node: nodes.NestedSDFG, names: list[str]) 
 
 @transformation.explicit_cf_compatible
 class LowerDynamicThreadBlockMaps(ppl.Pass):
-    """Lowers ``GPU_ThreadBlock_Dynamic`` maps into thread-block maps that share their iterations through a work queue.
+    """Lowers dynamic ``GPU_ThreadBlock`` maps into thread-block maps that share their iterations through a work queue.
 
-    ``map i (GPU_Device) { map j in [lo(i):hi(i)] (GPU_ThreadBlock_Dynamic) { body(i, j) } }`` becomes::
+    ``map i (GPU_Device) { map j in [lo(i):hi(i)] (GPU_ThreadBlock(dynamic=True)) { body(i, j) } }`` becomes::
 
         map i (GPU_Device):
-            map t (GPU_ThreadBlock):                          # compiler.cuda.dynamic_map_block_size threads
+            map t (GPU_ThreadBlock):                          # a thread block of the kernel
                 nested SDFG:
                     cursor = DynamicMap::open(lo(i), hi(i))   # an empty range out of bounds
                     block, warp and thread rounds:            # Sync between the steps of the queue
@@ -135,12 +146,13 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
                             body(owner, j)
 
     The kernel that contains dynamic maps gets an explicit ``GPU_ThreadBlock`` map of
-    ``compiler.cuda.dynamic_map_block_size`` threads, one per iteration of the kernel's last parameter, so that every
-    thread of a block reaches the queue; what the thread runs outside of a dynamic map is guarded by the bound of its
+    its ``block_size`` (or else ``compiler.cuda.default_block_size``) threads, one per iteration of the kernel's last
+    parameter, so that every thread of a block reaches the queue; what the thread runs outside of a dynamic map is guarded by the bound of its
     iteration. Each dynamic map becomes a nested SDFG in which every thread opens its range of iterations
     (``dace::DynamicMap::begin``, an empty range out of bounds) and then runs the batches the queue hands it in block,
     warp and thread rounds, each through a sequential copy of the map, with the parameter of the thread that owns the
-    batch. The barriers between the steps of the queue are :class:`~dace.libraries.standard.nodes.sync.Sync` nodes.
+    batch. Where the warps list their remaining items (fine-grained on CUDA), the thread rounds are a counted loop over
+    the list, which the compiler can unroll. The barriers between the steps of the queue are :class:`~dace.libraries.standard.nodes.sync.Sync` nodes.
     The queue's state is one ``GPU_Shared`` array per kernel, which its dynamic maps share one after the other, the
     per-thread cursor an opaque register. In a ``GPU_Persistent`` kernel, the ``GPU_Device`` maps nested in it that
     contain dynamic maps are lowered as kernels.
@@ -169,6 +181,7 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
 
     def lower_kernel(self, sdfg: SDFG, state: SDFGState, kernel: nodes.MapEntry) -> int:
         """Gives the kernel a thread-block map and lowers its dynamic maps; returns how many."""
+        block_size = self.block_size(state, kernel)
         if kernel.map.schedule == dtypes.ScheduleType.GPU_Persistent:
             # Each block runs the nested device maps in a grid-stride loop of its own, which a thread-block map spreads
             # over its threads like the blocks of a kernel
@@ -179,7 +192,7 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
             ]
             lowered = 0
             for device in devices:
-                lowered += self.lower_device_map(sdfg, state, device)
+                lowered += self.lower_device_map(sdfg, state, device, block_size)
             if scope_has_dynamic_map(state, kernel):
                 raise NotImplementedError(
                     f"Dynamic thread-block maps in {kernel.map.label} are not nested in one of its device maps"
@@ -187,34 +200,48 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
             return lowered
         if kernel.map.schedule != dtypes.ScheduleType.GPU_Device:
             raise NotImplementedError(f"Dynamic thread-block maps in {kernel.map.schedule} kernels are unsupported")
-        return self.lower_device_map(sdfg, state, kernel)
+        return self.lower_device_map(sdfg, state, kernel, block_size)
 
-    def lower_device_map(self, sdfg: SDFG, state: SDFGState, kernel: nodes.MapEntry) -> int:
-        """Gives the device map ``kernel`` a thread-block map and lowers its dynamic maps; returns how many."""
+    @staticmethod
+    def block_size(state: SDFGState, kernel: nodes.MapEntry) -> int:
+        """The number of threads in the one-dimensional thread block of ``kernel``, a multiple of the warp size."""
+        dims = gpu_helpers.kernel_dimensions(kernel, state.scope_subgraph(kernel))
+        if any(dim != 1 for dim in dims.block_size[1:]):
+            raise NotImplementedError("Dynamic thread-block maps only support one-dimensional thread blocks")
+        if symbolic.issymbolic(dims.block_size[0]):
+            raise NotImplementedError(f"The thread-block size of {kernel.map.label} is not constant")
+        block_size, warp_size = int(dims.block_size[0]), common.gpu_warp_size()
+        if block_size % warp_size == 0:
+            return block_size
+        if not dims.default_block_size:
+            raise ValueError(
+                f"The thread-block size of {kernel.map.label} ({block_size}), which has dynamic thread-block maps, is "
+                f"not a multiple of the warp size ({warp_size})"
+            )
+        # The configured default may be smaller than the warps of the backend
+        return int(symbolic.int_ceil(block_size, warp_size)) * warp_size
+
+    def lower_device_map(self, sdfg: SDFG, state: SDFGState, kernel: nodes.MapEntry, block_size: int) -> int:
+        """Gives the device map ``kernel`` a thread-block map of ``block_size`` threads and lowers its dynamic maps;
+        returns how many."""
         if not scope_has_dynamic_map(state, kernel):
             return 0
-        block_dims = gpu_helpers.dynamic_map_block_dims()
-        if any(dim != 1 for dim in block_dims[1:]):
-            raise NotImplementedError("Dynamic thread-block maps only support one-dimensional thread blocks")
-        block_size = block_dims[0]
         kernel_exit = state.exit_node(kernel)
         body = list(state.all_nodes_between(kernel, kernel_exit))
-        if any(isinstance(n, nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock for n in body):
-            raise NotImplementedError("GPU_ThreadBlock and GPU_ThreadBlock_Dynamic maps cannot share a kernel")
+        if any(isinstance(n, nodes.MapEntry) and dtypes.is_static_thread_block(n.map.schedule) for n in body):
+            raise NotImplementedError("Static and dynamic GPU_ThreadBlock maps cannot share a kernel")
 
         index_type = common.gpu_dynamic_map_index_type(sdfg, state, kernel)
-        fine_grained = config.Config.get_bool("compiler", "cuda", "dynamic_map_fine_grained")
-        # HIP's 64-wide warps find the owner of an item by shuffles: their lists would not fit in shared memory
-        listed = fine_grained and common.get_gpu_backend() != "hip"
-        queue = (
-            f"dace::DynamicMap<{'true' if fine_grained else 'false'}, {block_size}, {common.gpu_warp_size()}, "
-            f"{index_type.ctype}>"
+        # The state is sized for all dynamic maps of the kernel, which may differ in how they balance their work
+        listed = any(
+            dtypes.is_dynamic_thread_block(scope_map.schedule) and lists_items(scope_map.schedule)
+            for scope_map, _ in gpu_helpers.gpu_scope_maps(state.scope_subgraph(kernel))
         )
 
         # One thread per iteration of the last parameter, in blocks of ``block_size``: the thread-block map covers the
         # whole block, also past the end of the range, so that every thread of the block reaches the queue
         end = kernel.map.range[-1][1]
-        kernel.map.gpu_block_size = [block_size, 1, 1]
+        kernel.map.schedule = kernel.map.schedule.replace(block_size=(block_size, 1, 1))
         AddThreadBlockMap.apply_to(sdfg, verify=False, map_entry=kernel)
         thread_block = kernel
         param = thread_block.map.params[-1]
@@ -241,7 +268,7 @@ class LowerDynamicThreadBlockMaps(ppl.Pass):
             transient=True,
             may_alias=True,
         )
-        lowering = KernelLowering(guard, param, queue, listed, index_type)
+        lowering = KernelLowering(guard, param, block_size, index_type)
         forward_symbols(state, threads, lowering.guard_names)
         lowering.lower_region(threads.sdfg)
         propagation.propagate_memlets_state(sdfg, state)
@@ -263,10 +290,10 @@ class QueueProgram:
     def queue_state(self) -> Memlet:
         return Memlet.from_array(QUEUE_STATE, self.sdfg.arrays[QUEUE_STATE])
 
-    def chain(self, block: ControlFlowBlock) -> ControlFlowBlock:
-        """Runs ``block``, a block of the SDFG, after the last one of the chain."""
+    def chain(self, block: ControlFlowBlock, assignments: dict[str, str] | None = None) -> ControlFlowBlock:
+        """Runs ``block``, a block of the SDFG, after the last one of the chain and the symbol ``assignments``."""
         if self.last is not None:
-            self.sdfg.add_edge(self.last, block, dace.InterstateEdge())
+            self.sdfg.add_edge(self.last, block, dace.InterstateEdge(assignments=assignments))
         self.last = block
         return block
 
@@ -311,22 +338,32 @@ class QueueProgram:
 class KernelLowering:
     """Lowers the dynamic maps below the thread-block map of one kernel."""
 
-    __slots__ = ("guard", "guard_names", "param", "queue", "shared", "listed", "index_type", "lowered")
+    __slots__ = ("guard", "guard_names", "param", "block_size", "queue", "shared", "listed", "index_type", "lowered")
 
-    def __init__(self, guard: str, param: str, queue: str, listed: bool, index_type: dtypes.typeclass) -> None:
+    def __init__(self, guard: str, param: str, block_size: int, index_type: dtypes.typeclass) -> None:
         #: The condition selecting the threads of in-bounds iterations, over ``param`` and symbols of the kernel
         self.guard = guard
         self.guard_names = sorted(str(s) for s in symbolic.pystr_to_symbolic(guard).free_symbols)
         #: The kernel parameter that identifies the iteration of a thread
         self.param = param
-        #: The ``dace::DynamicMap`` instantiation
-        self.queue = queue
+        self.block_size = block_size
+        #: The ``dace::DynamicMap`` instantiation of the dynamic map being lowered
+        self.queue = ""
         #: The queue's state as a tasklet of the queue sees it
-        self.shared = f"*reinterpret_cast<{queue}::shared_type *>(__state)"
-        #: Whether the warps list their remaining items in the shared state (fine-grained on CUDA)
-        self.listed = listed
+        self.shared = ""
+        #: Whether the warps list the remaining items of the map in the shared state (see ``lists_items``)
+        self.listed = False
         self.index_type = index_type
         self.lowered = 0
+
+    def select_queue(self, schedule: dtypes.ScheduleType) -> None:
+        """Lowers with the queue that balances the work as the ``schedule`` of a dynamic map asks for."""
+        self.queue = (
+            f"dace::DynamicMap<{'true' if schedule.dynamic_fine_grained else 'false'}, {self.block_size}, "
+            f"{common.gpu_warp_size()}, {self.index_type.ctype}>"
+        )
+        self.shared = f"*reinterpret_cast<{self.queue}::shared_type *>(__state)"
+        self.listed = lists_items(schedule)
 
     def lower_region(self, region: ControlFlowRegion) -> None:
         """Guards the blocks of ``region`` that hold no dynamic map and lowers the dynamic maps of the others."""
@@ -421,6 +458,7 @@ class KernelLowering:
         exit_ = state.exit_node(entry)
         if len(entry.map.params) != 1:
             raise NotImplementedError(f"The dynamic map {entry.map.label} is not one-dimensional")
+        self.select_queue(entry.map.schedule)
         begin, end, step = entry.map.range[0]
         defined = state.symbols_defined_at(entry)
         dynamic_inputs = sdutil.dynamic_map_inputs(state, entry)
@@ -453,7 +491,7 @@ class KernelLowering:
         self.move_scope(state, entry, exit_, program.batch)
         program.batch.replace(self.param, OWNER)
         self.add_block_rounds(program)
-        self.add_warp_and_thread_rounds(program)
+        self.add_warp_and_thread_rounds(program, entry)
         # The copies of the map hold copies of its nested SDFGs
         sdutil.set_nested_sdfg_parent_references(lowered)
 
@@ -483,7 +521,8 @@ class KernelLowering:
             lowered.add_datadesc(name, copy.deepcopy(sdfg.arrays[name]))
 
         register = dtypes.StorageType.Register
-        for key in ("lo", "hi", "src", "first", "count", "stride"):
+        listing = ("items_begin", "items_end") if self.listed else ()
+        for key in ("lo", "hi", "src", "first", "count", "stride", *listing):
             lowered.add_scalar(NAMES[key], self.index_type, storage=register, transient=True)
         lowered.add_scalar(NAMES["more"], dtypes.bool_, storage=register, transient=True)
         lowered.add_scalar(
@@ -573,17 +612,19 @@ class KernelLowering:
             # The lists of the warps overlap the range of the block rounds
             program.chain(add_sync(lowered, "block_rounds_sync", SyncScope.BLOCK))
 
-    def add_warp_and_thread_rounds(self, program: QueueProgram) -> None:
+    def add_warp_and_thread_rounds(self, program: QueueProgram, entry: nodes.MapEntry) -> None:
         """Warp rounds, then the remaining iterations, in thread rounds."""
         rounds = (
             ("warp", f"__more = {self.queue}::warp_round({self.shared}, __cursor, __src, __first, __count, __stride);"),
             (
                 "thread",
-                f"__more = {self.queue}::thread_round({self.shared}, __cursor, __src, __first, __count);\n"
-                "__stride = 1;",
+                f"__more = {self.queue}::thread_round(__cursor, __src, __first, __count);\n__stride = 1;",
             ),
         )
         for phase, call in rounds:
+            if self.listed and phase == "thread":
+                self.add_item_loop(program, entry)
+                continue
             loop = program.add_loop(f"{phase}_rounds")
             round_state = program.step(
                 loop,
@@ -604,6 +645,41 @@ class KernelLowering:
         # kernel resets the state, which the lists overlap
         program.chain(add_sync(program.sdfg, "thread_rounds_sync", SyncScope.BLOCK))
 
+    def add_item_loop(self, program: QueueProgram, entry: nodes.MapEntry) -> None:
+        """The thread rounds over listed items: a counted loop over the list, which the GPU compiler can unroll."""
+        items = program.step(
+            program.sdfg,
+            "thread_items",
+            f"{self.queue}::thread_items(__cursor_in, __items_begin, __items_end);",
+            ("items_begin", "items_end"),
+        )
+        program.chain(items)
+        loop = LoopRegion(
+            f"{program.label}_thread_rounds",
+            condition_expr=f"{ITEM} < {SYMBOLS['items_end']}",
+            loop_var=ITEM,
+            initialize_expr=f"{ITEM} = {SYMBOLS['items_begin']}",
+            update_expr=f"{ITEM} = {ITEM} + {common.gpu_warp_size()}",
+            sdfg=program.sdfg,
+        )
+        program.sdfg.add_node(loop)
+        program.chain(loop, {SYMBOLS[key]: NAMES[key] for key in ("items_begin", "items_end")})
+        item = program.step(
+            loop,
+            "thread_item",
+            f"{self.queue}::thread_item({self.shared}, {ITEM}, __src, __first);",
+            ("src", "first"),
+            is_start_block=True,
+        )
+        # An item is one iteration
+        iteration = entry.map.range[0][0]
+        entry.map.range = [(iteration, iteration, 1)]
+        program.batch.label = "thread_batch"
+        loop.add_node(program.batch)
+        propagation.propagate_memlets_state(program.sdfg, program.batch)
+        assignments = {SYMBOLS["first"]: NAMES["first"], OWNER: NAMES["src"]}
+        loop.add_edge(item, program.batch, dace.InterstateEdge(assignments=assignments))
+
     def replace_scope(
         self, state: SDFGState, lowered: SDFG, defined: dict[str, dtypes.typeclass], inputs: list, outputs: list
     ) -> nodes.NestedSDFG:
@@ -617,6 +693,9 @@ class KernelLowering:
                 symbol_mapping[name] = name
         for name in (OWNER, SYMBOLS["first"], SYMBOLS["count"], SYMBOLS["stride"]):
             lowered.add_symbol(name, self.index_type)
+        if self.listed:
+            for name in (ITEM, SYMBOLS["items_begin"], SYMBOLS["items_end"]):
+                lowered.add_symbol(name, self.index_type)
         lowered.add_symbol(SYMBOLS["more"], dtypes.bool_)
         sources = {}
         for edge in inputs:

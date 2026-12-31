@@ -75,7 +75,7 @@ class MapCollapse(transformation.SingleStateTransformation):
                 return False
 
         if not permissive:
-            if inner_map_entry.map.schedule != outer_map_entry.map.schedule:
+            if inner_map_entry.map.schedule.name != outer_map_entry.map.schedule.name:
                 return False
 
         return True

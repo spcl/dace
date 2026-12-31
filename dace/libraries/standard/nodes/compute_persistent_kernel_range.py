@@ -17,16 +17,22 @@ def persistent_blocks_name(handle: str) -> str:
     return f"__dace_persistent_blocks_{handle}"
 
 
-def sizing_code(handle: str) -> str:
-    """The C++ body of the native expansion sizing the kernel labeled ``handle``."""
-    return f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(handle)}(__state);"
+def sizing_code(handle: str, dynamic_shared_bytes: str = "0") -> str:
+    """The C++ code that sizes the kernel labeled ``handle``, whose blocks use ``dynamic_shared_bytes`` of dynamic shared
+    memory. The code generator, which plans the shared memory, sets them."""
+    return f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(handle)}(__state, {dynamic_shared_bytes});"
+
+
+def is_sizing_code(code: str, handle: str) -> bool:
+    """Whether ``code`` is :func:`sizing_code` of the kernel labeled ``handle``, for any amount of shared memory."""
+    return code.startswith(f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(handle)}(")
 
 
 @library.node
 class ComputePersistentKernelRange(nodes.LibraryNode):
     """Writes to :data:`RESIDENT_BLOCKS_CONNECTOR` how many blocks of the cooperative kernel whose map is labeled
-    ``kernel_handle`` are resident on the device at once, within the configured share
-    (``persistent_map_SM_fraction`` and ``persistent_map_occupancy``). The kernel's map range takes this count, so
+    ``kernel_handle`` are resident on the device at once, within the share its
+    schedule asks for (``sm_fraction`` and ``blocks_per_sm``). The kernel's map range takes this count, so
     all its blocks are resident and its grid barriers are legal.
     """
 
