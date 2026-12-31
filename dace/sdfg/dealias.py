@@ -1128,27 +1128,19 @@ def fold_symbol_mapping(sdfg: SDFG, symbols: SymbolResolver | None = None) -> di
     if remove_symbol_aliases(sdfg, folded):
         # Internal names that clashed were renamed, possibly along with entries of the mapping
         folded = foldable()
-    # A symbol's type and assumptions are part of its identity, so the inner symbols become the parent's
-    # with both properties intact
     if symbols is None:
         symbols = SymbolResolver()
     parent_types = symbols.defined_at(sdfg.parent, parent_node)
-    replacements = {}
-    for inner, outer in folded.items():
-        outer_expr = parent_node.symbol_mapping[inner]
-        if outer in parent_types and not isinstance(parent_types[outer], dtypes.callback):
-            replacements[outer] = symbolic.symbol(outer, parent_types[outer], **outer_expr.assumptions0)
-        else:  # Callbacks (and symbols of unknown type) are passed along unchanged
-            replacements[outer] = outer_expr
-    typed = {inner: replacements[outer] for inner, outer in folded.items()}
-    symbolic.safe_replace(typed, lambda m: sdfg.replace_dict(m))
+    replacements = {outer: parent_node.symbol_mapping[inner] for inner, outer in folded.items()}
+    symbolic.safe_replace(folded, lambda m: sdfg.replace_dict(m))
 
     for inner in folded:
         del parent_node.symbol_mapping[inner]
     for outer, replacement in replacements.items():
         parent_node.symbol_mapping[outer] = replacement
         if outer in parent_types and outer in sdfg.symbols:
-            sdfg.symbols[outer] = parent_types[outer]
+            sdfg.set_symbol_type(outer, parent_types[outer])
+    parent_node.declare_mapped_symbols(parent_types)
 
     # The nested SDFGs below are connected to containers whose descriptors were just restated
     integrate_nested_sdfgs_within(sdfg)
@@ -1349,6 +1341,11 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
             parent_desc = copy.deepcopy(parent_desc)
         parent_desc.transient = False
 
+        # The parent data descriptor is written in the symbols of the parent
+        for sym_name in sorted(map(str, parent_desc.free_symbols)):
+            if symbol_types.get(sym_name) is not None and not sdfg.is_name_used(sym_name):
+                sdfg.add_symbol(sym_name, symbol_types[sym_name])
+
         # Add the parent data descriptor to the nested SDFG. ``find_new_name`` would only avoid
         # this SDFG's own containers, symbols and constants, so a fallback name could still land
         # on a map parameter or on a name a descendant already uses.
@@ -1459,18 +1456,11 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
     # Only the ones the nested SDFG reads: a mapping entry is a read, so mapping a symbol the parent assigns further
     # down would make it free in the parent.
     needed = {str(s) for s in sdfg.free_symbols}
-    for sym_name, sym_type in symbol_types.items():
-        # Skip parent symbols that are shadowed by unrelated internal data containers or constants
-        if sym_name not in needed or sym_name in sdfg.arrays or sym_name in sdfg.constants_prop:
-            continue
-        if sym_name not in sdfg.symbols:
-            # Add the symbol to the SDFG and the parent node's symbol mapping
-            sdfg.add_symbol(sym_name, sym_type)
-        # A symbol the mapping already binds carries a meaning of its own -- the parent may have
-        # renamed the symbol this one stands for, for instance -- so only the ones with no entry
-        # yet are bound to the parent's symbol of the same name.
-        if sym_name not in parent_node.symbol_mapping:
+    for sym_name in symbol_types:
+        # An entry of the mapping may give the name another value, so it stays
+        if sym_name in needed and sym_name not in parent_node.symbol_mapping:
             parent_node.symbol_mapping[sym_name] = symbolic.pystr_to_symbolic(sym_name)
+    parent_node.declare_mapped_symbols(symbol_types)
 
     # Containers read only by meta code never receive a ``views`` edge above, so redirect those
     # accesses to the parent container they alias.

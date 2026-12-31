@@ -18,7 +18,7 @@ from dace.libraries.standard.environments.cuda import CUDA
 from dace.properties import LambdaProperty, ListProperty, Property
 from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, propagation, scope
 from dace.sdfg import utils as sdutil
-from dace.symbolic import issymbolic, symstr
+from dace.symbolic import issymbolic, symlist, symstr
 from dace.transformation import transformation as pm
 
 
@@ -159,7 +159,8 @@ class ExpandReducePure(pm.ExpandTransformation):
 
         from dace.transformation import dataflow
 
-        nsdfg.apply_transformations_repeated(dataflow.MapCollapse)
+        # Its sizes get their types when the nested SDFG enters the state
+        nsdfg.apply_transformations_repeated(dataflow.MapCollapse, validate=False)
 
         return nsdfg
 
@@ -287,7 +288,8 @@ class ExpandReducePureSequentialDim(pm.ExpandTransformation):
 
         from dace.transformation import dataflow
 
-        nsdfg.apply_transformations_repeated(dataflow.MapCollapse)
+        # Its sizes get their types when the nested SDFG enters the state
+        nsdfg.apply_transformations_repeated(dataflow.MapCollapse, validate=False)
 
         return nsdfg
 
@@ -524,8 +526,9 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
             str(s) not in sdfg.free_symbols.union(sdfg.constants.keys()) for s in overapprox_memlet.subset.free_symbols
         ):
             propagation.propagate_states(sdfg)
+            facts = state.facts_at(node)
             for p, r in state.ranges.items():
-                overapprox_memlet = propagation.propagate_subset([overapprox_memlet], input_data, [p], r)
+                overapprox_memlet = propagation.propagate_subset([overapprox_memlet], input_data, [p], r, facts)
         overapprox_shape = overapprox_memlet.subset.bounding_box_size()
         overapprox_items = " * ".join(symstr(s) for s in overapprox_shape)
 
@@ -1345,21 +1348,18 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
             nested_sdfg.add_scalar("s_mem", nsdfg.arrays["_in"].dtype, dtypes.StorageType.GPU_Shared)
             if schedule.multi_axes:
-                nested_sdfg.add_array(
-                    "_in",
-                    [schedule.sequential[0]],
-                    nsdfg.arrays["_in"].dtype,
-                    dtypes.StorageType.GPU_Global,
-                    strides=[schedule.changed_in_strides[schedule.changed_axes[0]]],
-                )
+                stride = schedule.changed_in_strides[schedule.changed_axes[0]]
             else:
-                nested_sdfg.add_array(
-                    "_in",
-                    [schedule.sequential[0]],
-                    nsdfg.arrays["_in"].dtype,
-                    dtypes.StorageType.GPU_Global,
-                    strides=[schedule.in_strides[schedule.axes[0]]],
-                )
+                stride = schedule.in_strides[schedule.axes[0]]
+            for name in sorted(symlist([schedule.sequential[0], stride]).keys() & nsdfg.symbols.keys()):
+                nested_sdfg.add_symbol(name, nsdfg.symbols[name])
+            nested_sdfg.add_array(
+                "_in",
+                [schedule.sequential[0]],
+                nsdfg.arrays["_in"].dtype,
+                dtypes.StorageType.GPU_Global,
+                strides=[stride],
+            )
 
             # thread local accumulator in nested sdfg
             nested_sdfg.add_scalar("acc", nsdfg.arrays["_in"].dtype, dtypes.StorageType.Register, True)
@@ -1478,7 +1478,8 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
 
         from dace.transformation import dataflow
 
-        nsdfg.apply_transformations_repeated(dataflow.MapCollapse)
+        # Its sizes get their types when the nested SDFG enters the state
+        nsdfg.apply_transformations_repeated(dataflow.MapCollapse, validate=False)
 
         return nsdfg
 

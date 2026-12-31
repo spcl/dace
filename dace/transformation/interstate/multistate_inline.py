@@ -11,6 +11,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import rename_clashing_tasklet_connectors, replace_datadesc_names, replace_properties_dict
 from dace.sdfg.state import LoopRegion, ReturnBlock
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.transformation import helpers, transformation
 
 
@@ -251,7 +252,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         transients: dict[str, str] = {}
 
         # All transients become transients of the parent (if data already
-        # exists, find new name)
+        # exists, find new name). Their shapes may name symbols the inlined scopes bind, which are not declared.
+        bound = scope_bound_names(nsdfg)
         # New data names avoid the connector names of the code nodes of the parent and the nested SDFG
         taken = set(sdfg.arrays) | set(outer_symbols) | set(sdfg.constants)
         for block in itertools.chain(sdfg.states(), nsdfg.states()):
@@ -267,7 +269,7 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
                         if new_name in taken:
                             new_name = f"{nsdfg.label}_{node.data}"
 
-                        name = sdfg.add_datadesc(new_name, datadesc, find_new_name=True)
+                        name = sdfg.add_datadesc(new_name, datadesc, find_new_name=True, bound_names=bound)
                         transients[node.data] = name
 
         # All constants (and associated transients) become constants of the parent

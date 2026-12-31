@@ -17,6 +17,7 @@ def make_sdfg(dtype):
     sdfg = dace.SDFG("mpi_scatter")
     state = sdfg.add_state("dataflow")
 
+    sdfg.add_symbol(p)
     sdfg.add_array("inbuf", [n * p], dtype, transient=False)
     sdfg.add_array("outbuf", [n], dtype, transient=False)
     sdfg.add_array("root", [1], dace.dtypes.int32, transient=False)

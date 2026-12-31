@@ -23,9 +23,7 @@ def _derive_matching_dst_subset(src_subset: subsets.Range, dst_desc: data.Data) 
     :returns: the destination :class:`~dace.subsets.Range`.
     """
     dst_range = subsets.Range.from_array(dst_desc)
-    # Equalize first: two instances of the same symbol name make equal() answer None on identical counts.
-    src_count, dst_count = symbolic.equalize_symbols(src_subset.num_elements(), dst_range.num_elements())
-    if symbolic.equal(src_count, dst_count) is not False:
+    if symbolic.equal(src_subset.num_elements(), dst_range.num_elements()) is not False:
         return dst_range
     return src_subset
 
@@ -35,13 +33,15 @@ def competing_writes(state: SDFGState, target: nodes.Node, edge, name: str, subs
 
     An overlap ``subsets.intersects`` cannot decide counts as one.
     """
+    facts = state.facts_at(target)
     return [
         other
         for other in state.in_edges(target)
         if other is not edge
         and not other.data.is_empty()
         and other.data.data == name
-        and subsets.intersects(other.data.get_dst_subset(other, state) or other.data.subset, subset) is not False
+        and subsets.intersects(other.data.get_dst_subset(other, state) or other.data.subset, subset, facts)
+        is not symbolic.Truth.FALSE
     ]
 
 

@@ -72,6 +72,8 @@ def _get_sdfg(condition: str):
     aB = s1.add_access("B")
     s1.add_edge(aA, None, aB, None, dace.memlet.Memlet.from_array("A", A))
 
+    for name in sdfg.free_symbols:
+        sdfg.add_symbol(name, dace.int64)
     return sdfg
 
 
@@ -157,6 +159,8 @@ def _get_nested_sdfg(condition1: str, condition2: str):
     aB = s1.add_access("B")
     s1.add_edge(aA, None, aB, None, dace.memlet.Memlet.from_array("A", A))
 
+    for name in sdfg.free_symbols:
+        sdfg.add_symbol(name, dace.int64)
     return sdfg
 
 
@@ -360,7 +364,8 @@ _RANGE_CONTRADICTION = ["i == 0", "i == 1", "i == 10", "i == 100", "i < 2", "i <
 _RANGE_TAUTOLOGY = ["not (i == 0)", "i != 0", "i < 10", "i <= 9", "i > 1", "i >= 2", "i != 100"]
 
 # Guards genuinely data-dependent over ``i in [2, 9]`` -- must NOT be folded.
-_RANGE_RUNTIME = ["i == 5", "i < 4", "i > 6", "i == 9"]
+# Reproducer: the last guard holds for ``i = 5`` only because the program truncates the division.
+_RANGE_RUNTIME = ["i == 5", "i < 4", "i > 6", "i == 9", "(2 * i + 1) / 2 == 5", "i / 2 * 2 == i"]
 
 
 @pytest.mark.parametrize("cond", _RANGE_CONTRADICTION)
@@ -411,13 +416,13 @@ def test_iteration_range_symbolic_upper_bound():
     ``i == 0`` a contradiction and ``not(i == 1)`` a tautology, regardless of ``N``."""
     N = dace.symbol("N")
     contra = _get_loop_with_conditional("i == 0", cond="i < N")
-    contra.add_symbol("N", N.dtype)
+    contra.add_symbol("N", N.declaration.dtype)
     LiftTrivialIf().apply_pass(contra, {})
     contra.validate()
     assert _num_conditionals(contra) == 0
 
     tauto = _get_loop_with_conditional("not (i == 1)", cond="i < N")
-    tauto.add_symbol("N", N.dtype)
+    tauto.add_symbol("N", N.declaration.dtype)
     LiftTrivialIf().apply_pass(tauto, {})
     tauto.validate()
     assert _num_conditionals(tauto) == 0
@@ -498,6 +503,24 @@ def test_should_reapply_only_on_block_count_change():
     assert not p.should_reapply(ppl.Modifies.Symbols | ppl.Modifies.Memlets)
 
 
+def test_a_condition_the_parser_rejects_stays_a_branch():
+    """A Python condition need not be a symbolic expression: ``np.abs(x) > 1`` is simply not decided."""
+    sdfg = dace.SDFG("unparsable_condition")
+    sdfg.add_symbol("x", dace.float64)
+    sdfg.add_array("A", [1], dace.float64)
+    entry = sdfg.add_state("entry", is_start_block=True)
+    guard = ConditionalBlock("guard", sdfg=sdfg, parent=sdfg)
+    sdfg.add_node(guard)
+    sdfg.add_edge(entry, guard, dace.InterstateEdge())
+    branch = ControlFlowRegion("branch", sdfg=sdfg, parent=guard)
+    state = branch.add_state("write", is_start_block=True)
+    tasklet = state.add_tasklet("fill", {}, {"o"}, "o = 1")
+    state.add_edge(tasklet, "o", state.add_write("A"), None, dace.Memlet("A[0]"))
+    guard.add_branch(CodeBlock("np.abs(x) > 1"), branch)
+    assert LiftTrivialIf().apply_pass(sdfg, {}) is None
+    assert guard in sdfg.nodes()
+
+
 if __name__ == "__main__":
     for c in _ALWAYS_TRUE:
         test_single_condition(c)
@@ -518,3 +541,4 @@ if __name__ == "__main__":
     test_trivial_if_with_nested_sdfg_reparents_correctly()
     test_trivial_cond_check_is_cached()
     test_should_reapply_only_on_block_count_change()
+    test_a_condition_the_parser_rejects_stays_a_branch()

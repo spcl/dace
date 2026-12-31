@@ -546,16 +546,22 @@ class MapFission(transformation.SingleStateTransformation):
                     continue
                 if symname not in nsdfg_node.symbol_mapping.keys():
                     nsdfg_node.symbol_mapping[symname] = sym
-                    nsdfg_node.sdfg.symbols[symname] = graph.symbols_defined_at(nsdfg_node)[symname]
+                    dtype = graph.symbols_defined_at(nsdfg_node)[symname]
+                    if symname in nsdfg_node.sdfg.symbols:
+                        nsdfg_node.sdfg.set_symbol_type(symname, dtype)
+                    else:
+                        nsdfg_node.sdfg.add_symbol(symname, dtype)
 
             # Remove map symbols from nested mapping
             for name in outer_map.params:
                 if str(name) in nsdfg_node.symbol_mapping:
                     del nsdfg_node.symbol_mapping[str(name)]
                 if str(name) in nsdfg_node.sdfg.symbols:
-                    del nsdfg_node.sdfg.symbols[str(name)]
+                    nsdfg_node.sdfg.remove_symbol(str(name))
 
         for state, subgraph in subgraphs:
+            # Facts where edges are propagated: inside the map, or inside the nested SDFG
+            facts = graph.facts_at(map_exit) if self.expr_index == 0 else state.facts_at()
             components = MapFission._components(subgraph)
             # A border container may also feed a component, so it need not be a source or sink of the subgraph
             top_access = [n for n in subgraph.scope_children()[None] if isinstance(n, nodes.AccessNode)]
@@ -864,7 +870,7 @@ class MapFission(transformation.SingleStateTransformation):
                                     # Propagate only the subset of `node.data`; the other side of a copy is kept
                                     other_subset = e.data.other_subset
                                     e.data.other_subset = None
-                                    e.data = propagate_subset([e.data], desc, outer_map.params, outer_map.range)
+                                    e.data = propagate_subset([e.data], desc, outer_map.params, outer_map.range, facts)
                                     e.data.other_subset = other_subset
 
                         # Only after offsetting memlets we can modify the
@@ -895,7 +901,7 @@ class MapFission(transformation.SingleStateTransformation):
                                     and set(outer_map.params) & set(map(str, e.data.subset.free_symbols))
                                 ):
                                     e.data.subset = propagate_subset(
-                                        [e.data], parent.arrays[e.data.data], outer_map.params, outer_map.range
+                                        [e.data], parent.arrays[e.data.data], outer_map.params, outer_map.range, facts
                                     ).subset
                             else:
                                 map_ranges = [(idx, idx, 1) for idx in squeezed_idx]

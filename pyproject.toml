@@ -60,6 +60,7 @@ dependencies = [
     "networkx>=2.5",
     "astunparse",
     "sympy>=1.9",
+    "z3-solver>=5.5",
     "pyyaml",
     "ply",
     "dill",

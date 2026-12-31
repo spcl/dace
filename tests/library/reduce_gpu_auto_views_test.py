@@ -6,6 +6,8 @@ Expanding a library node needs neither a GPU nor a compiler, so these run anywhe
 
 from collections.abc import Iterator
 
+import pytest
+
 import dace
 from dace import data, dtypes
 from dace.libraries.standard.nodes import Reduce
@@ -93,7 +95,28 @@ def test_reduce_reshaped_input_keeps_offset_at_the_new_rank():
         assert len(desc.offset) == len(desc.shape) == len(desc.strides)
 
 
+# Reproducer (never remove): the nested SDFG of the expansion gave int64 sizes and the maps over them the default type
+# (npbench correlation, covariance and resnet on GPU, #2673)
+@pytest.mark.parametrize("shape", [["N", "M"], ["N", "M", "K"]])
+def test_reduce_of_leading_axes_types_its_sizes_as_the_parent(shape: list[str]):
+    sdfg = dace.SDFG(f"gpu_auto_reduce_sizes_{len(shape)}")
+    symbols = [dace.symbol(name, dace.int64) for name in shape]
+    sdfg.add_array("A", symbols, dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("B", symbols[1:], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    reduce_node = state.add_reduce("lambda a, b: a + b", [0], 0)
+    reduce_node.implementation = "GPUAuto"
+    state.add_nedge(state.add_read("A"), reduce_node, sdfg.make_array_memlet("A"))
+    state.add_nedge(reduce_node, state.add_write("B"), sdfg.make_array_memlet("B"))
+    sdfg.expand_library_nodes()
+    sdfg.validate()
+    nested = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg]
+    assert {s.symbols[name] for s in nested for name in {*shape, "_g"} & s.symbols.keys()} == {dace.int64}
+
+
 if __name__ == "__main__":
+    test_reduce_of_leading_axes_types_its_sizes_as_the_parent(["N", "M"])
+    test_reduce_of_leading_axes_types_its_sizes_as_the_parent(["N", "M", "K"])
     test_reduce_reading_a_view_gets_a_plain_array_inside()
     test_reduce_reads_storage_through_the_view()
     test_reduce_reshaped_input_keeps_offset_at_the_new_rank()

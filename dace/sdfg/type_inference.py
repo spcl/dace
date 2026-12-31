@@ -86,8 +86,6 @@ def infer_types(code, symbols=None):
     elif isinstance(code, symbol):
         if code.name in symbols:
             inferred_symbols[code.name] = symbols[code.name]
-        else:
-            inferred_symbols[code.name] = code.dtype
     elif isinstance(code, sympy.Basic) or isinstance(code, SymExpr):
         _dispatch(ast.parse(symstr(code)), symbols, inferred_symbols)
     elif isinstance(code, list):
@@ -114,9 +112,7 @@ def infer_expr_type(code, symbols=None):
     if isinstance(code, (str, float, int, complex)):
         parsed_ast = ast.parse(str(code))
     elif isinstance(code, symbol):
-        if code.name in symbols:
-            return symbols[code.name]
-        return code.dtype
+        return symbols.get(code.name)
     elif isinstance(code, symbolic.TypedConstant):
         return code.dtype
     elif isinstance(code, ast.expr):
@@ -165,14 +161,16 @@ def _range_bound_type(bound, symbols) -> dtypes.typeclass:
     # default type if it fits, otherwise 64-bit signed (``sym2cpp`` prints it with ``LL``). This
     # keeps the inclusive end ``N - 1`` a range stores for ``0:N`` as wide as ``N``, and a large
     # literal from turning the iterate unsigned.
+    # SymPy stores ``N / 32`` with the literal ``1/32``, which is as wide as its two integers.
     if isinstance(expr, sympy.Basic):
-        literal_types = {a: _literal_type(int(a)) for a in expr.atoms(sympy.Integer)}
+        literal_types = {a: _literal_type(max(a.p, a.q, key=abs)) for a in expr.atoms(sympy.Rational)}
         if None not in literal_types.values():
             if isinstance(expr, sympy.Integer):
                 return literal_types[expr]
             if literal_types:
                 return infer_expr_type(
-                    expr.xreplace({a: symbolic.TypedConstant(a, t) for a, t in literal_types.items()}), symbols
+                    expr.xreplace({a: symbolic.TypedConstant(sympy.Integer(a.p), t) for a, t in literal_types.items()}),
+                    symbols,
                 )
     return infer_expr_type(bound, symbols)
 
@@ -201,7 +199,8 @@ def infer_iteration_symbol_type(*bounds, symbols=None) -> dtypes.typeclass:
     :param symbols: Already-declared symbols, as a mapping from name to dtype.
     :return: The dtype to declare the iteration symbol with.
     """
-    inferred = [_range_bound_type(b, symbols or {}) for b in bounds if b is not None]
+    # A bound over an undeclared name has the default type
+    inferred = [_range_bound_type(b, symbols or {}) or symbolic.DEFAULT_SYMBOL_TYPE for b in bounds if b is not None]
     if not inferred:
         return symbolic.DEFAULT_SYMBOL_TYPE
     return dtypes.result_type_of(inferred[0], *inferred)
@@ -427,7 +426,7 @@ def _Name(t, symbols, inferred_symbols):
             if isinstance(inferred_type, np.dtype):
                 inferred_type = dtypes.typeclass(inferred_type.type)
             elif isinstance(inferred_type, symbolic.symbol):
-                inferred_type = inferred_type.dtype
+                inferred_type = inferred_type.declaration.dtype
             elif isinstance(inferred_type, data.Data):
                 inferred_type = inferred_type.dtype
             if subscripted and isinstance(inferred_type, dtypes.pointer):

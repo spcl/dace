@@ -59,6 +59,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
 
         # Prepend the condition computation
         cond_sym = graph.sdfg.add_symbol(f"{self.cond_block.label}_cond", dtypes.bool, find_new_name=True)
+        # TODO: Fails if the condition is inside a loop: the state belongs in ``graph``, not in the SDFG
         graph.sdfg.add_state_before(self.cond_block, assignments={cond_sym: branch_cond.as_string})
         cond_syms = [cond_sym]
         branch_cond = CodeBlock(cond_sym)
@@ -83,6 +84,8 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
                 for edge in state.in_edges(map_exit):
                     if edge.data.data is not None:
                         outputs.add(edge.data.data)
+
+                facts = state.facts_at(state.exit_node(node))
 
                 # Create the nested SDFG and add all symbols
                 sym_mapping = {s: s for s in list(state.sdfg.symbols.keys()) + node.map.params}
@@ -113,7 +116,7 @@ class ConditionMapInterchange(transformation.MultiStateTransformation):
                     if name is None or boundary_edge.data.subset is None:
                         continue
                     if name in windows:
-                        windows[name] = sbs.union(windows[name], boundary_edge.data.subset)
+                        windows[name] = sbs.union(windows[name], boundary_edge.data.subset, facts)
                     else:
                         windows[name] = copy.deepcopy(boundary_edge.data.subset)
 

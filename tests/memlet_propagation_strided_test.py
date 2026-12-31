@@ -4,7 +4,7 @@
 import pytest
 
 import dace
-from dace import subsets
+from dace import subsets, symbolic
 from dace.sdfg.propagation import propagate_subset
 
 
@@ -18,7 +18,8 @@ def elements(subset: subsets.Range) -> set[int]:
 def propagated(access: str, map_range: str, size: int | str = 200) -> subsets.Range:
     array = dace.data.Array(dace.float64, [dace.symbol(size) if isinstance(size, str) else size])
     memlet = dace.Memlet(data="A", subset=access)
-    return propagate_subset([memlet], array, ["i"], subsets.Range.from_string(map_range)).subset
+    facts = symbolic.Facts((), frozenset({"M", "N"}))
+    return propagate_subset([memlet], array, ["i"], subsets.Range.from_string(map_range), facts).subset
 
 
 def accessed(access: str, map_range: str) -> set[int]:

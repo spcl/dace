@@ -36,6 +36,8 @@ from dace.sdfg.state import (
     SDFGState,
     UnstructuredControlFlow,
 )
+from dace.sdfg.symbol_repo import integer_names
+from dace.sdfg.symbol_scopes import scope_bound_names
 from dace.transformation.passes.analysis import StateReachability
 
 NODE_TO_SCOPE_TYPE = {
@@ -811,22 +813,27 @@ def _prepare_sdfg_for_conversion(sdfg: SDFG, *, toplevel: bool) -> None:
 def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot) -> None:
     """
     Creates a single descriptor repository from an SDFG and all nested SDFGs. This includes
-    data containers, symbols, constants, etc.
+    data containers, symbols, constants, facts, etc. Only the facts of the top-level SDFG hold everywhere in the tree.
 
     :param sdfg: The top-level SDFG to create the repository from.
     :param stree: The tree root in which to make the unified descriptor repository.
     """
+    relations = sdfg.facts().relations
     stree.containers = sdfg.arrays
-    stree.symbols = sdfg.symbols
+    stree.symbols = dict(sdfg.symbols)
+    stree.symbol_repo = sdfg.symbol_repo
     stree.constants = sdfg.constants_prop
     stree.callback_mapping = dict(sdfg.callback_mapping)
     stree.arg_names = list(sdfg.arg_names)
 
     # Since the SDFG is assumed to be de-aliased and contain unique names, we union the contents of
     # the nested SDFGs' descriptor repositories
-    for nsdfg in sdfg.all_sdfgs_recursive():
+    sdfgs = list(sdfg.all_sdfgs_recursive())
+    # Names that loops and maps bind are no symbols of the tree
+    scoped = set().union(*(scope_bound_names(nsdfg) for nsdfg in sdfgs))
+    for nsdfg in sdfgs:
         transients = {k: v for k, v in nsdfg.arrays.items() if v.transient}
-        symbols = {k: v for k, v in nsdfg.symbols.items() if k not in stree.symbols}
+        symbols = {k: v for k, v in nsdfg.symbols.items() if k not in stree.symbols and k not in scoped}
         constants = {k: v for k, v in nsdfg.constants_prop.items() if k not in stree.constants}
         stree.containers.update(transients)
         stree.symbols.update(symbols)
@@ -845,6 +852,7 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
                     merged[target] = CodeBlock(block.as_string, block.language)
                 elif block.as_string.strip() and block.as_string not in merged[target].as_string:
                     merged[target] = CodeBlock(merged[target].as_string + "\n" + block.as_string, block.language)
+    stree.facts = symbolic.Facts(relations, integer_names(stree.symbols))
 
 
 def _nested_schedule_tree(sdfg: SDFG, allocations: dict[int, list[str]]) -> tn.ScheduleTreeScope:

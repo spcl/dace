@@ -384,9 +384,22 @@ def nest_state_subgraph(
     # Create the nested SDFG
     nsdfg = SDFG(name or "nested_" + state.label)
 
-    # Transients are added to the nested graph as-is
+    # Declares scope symbols in the nested SDFG with their types, before descriptors
+    symbols_at_top = state.symbols_defined_at(top_scopenode)
+    if isinstance(top_scopenode, nodes.EntryNode):
+        symbols_at_top.update(top_scopenode.new_symbols(sdfg, state, symbols_at_top))
+    for v in symbols_at_top.keys() | sdfg.symbols.keys():
+        if v in nsdfg.symbols:
+            continue
+        if v in sdfg.symbols:
+            nsdfg.add_symbol(v, sdfg.symbols[v].dtype)
+        elif v in symbols_at_top:
+            nsdfg.add_symbol(v, symbols_at_top[v].dtype)
+
+    # Transients are added to the nested graph as-is. Their shapes may name symbols that the moved scopes bind
+    bound = {name for n in snodes if isinstance(n, nodes.EntryNode) for name in n.bound_names()}
     for name in subgraph_transients:
-        nsdfg.add_datadesc(name, sdfg.arrays[name])
+        nsdfg.add_datadesc(name, sdfg.arrays[name], bound_names=bound)
 
     # Input/output data that are not source/sink nodes are added to the graph
     # as non-transients
@@ -421,18 +434,6 @@ def nest_state_subgraph(
         new_name = nested_names[name]
         output_names[edge] = new_name
     ###################
-
-    # Add scope symbols to the nested SDFG with their original data types
-    symbols_at_top = state.symbols_defined_at(top_scopenode)
-    if isinstance(top_scopenode, nodes.EntryNode):
-        symbols_at_top.update(top_scopenode.new_symbols(sdfg, state, symbols_at_top))
-    for v in symbols_at_top.keys() | sdfg.symbols.keys():
-        if v in nsdfg.symbols:
-            continue
-        if v in sdfg.symbols:
-            nsdfg.add_symbol(v, sdfg.symbols[v].dtype)
-        elif v in symbols_at_top:
-            nsdfg.add_symbol(v, symbols_at_top[v].dtype)
 
     # Add constants to nested SDFG
     for cstname, cstval in sdfg.constants.items():
@@ -1168,7 +1169,12 @@ def is_symbol_unused(sdfg: SDFG, sym: str) -> bool:
     return True
 
 
-def are_subsets_contiguous(subset_a: subsets.Subset, subset_b: subsets.Subset, dim: int = None) -> bool:
+def are_subsets_contiguous(
+    subset_a: subsets.Subset,
+    subset_b: subsets.Subset,
+    dim: int = None,
+    facts: symbolic.Facts = symbolic.Facts.none(),
+) -> bool:
 
     if dim is not None:
         # A version that only checks for contiguity in certain
@@ -1192,7 +1198,7 @@ def are_subsets_contiguous(subset_a: subsets.Subset, subset_b: subsets.Subset, d
         return ab == True or a_overlap_b == True or ba == True or b_overlap_a == True
 
     # General case
-    bbunion = subsets.bounding_box_union(subset_a, subset_b)
+    bbunion = subsets.bounding_box_union(subset_a, subset_b, facts)
     try:
         if bbunion.num_elements() == (subset_a.num_elements() + subset_b.num_elements()):
             return True
@@ -1202,7 +1208,9 @@ def are_subsets_contiguous(subset_a: subsets.Subset, subset_b: subsets.Subset, d
     return False
 
 
-def find_contiguous_subsets(subset_list: list[subsets.Subset], dim: int = None) -> set[subsets.Subset]:
+def find_contiguous_subsets(
+    subset_list: list[subsets.Subset], dim: int = None, facts: symbolic.Facts = symbolic.Facts.none()
+) -> set[subsets.Subset]:
     """
     Finds the set of largest contiguous subsets in a list of subsets.
 
@@ -1216,16 +1224,16 @@ def find_contiguous_subsets(subset_list: list[subsets.Subset], dim: int = None) 
         for sa, sb in itertools.product(subset_set, subset_set):
             if sa is sb:
                 continue
-            if sa.covers(sb):
+            if sa.covers(sb, facts):
                 subset_set.remove(sb)
                 break
-            elif sb.covers(sa):
+            elif sb.covers(sa, facts):
                 subset_set.remove(sa)
                 break
-            elif are_subsets_contiguous(sa, sb, dim):
+            elif are_subsets_contiguous(sa, sb, dim, facts):
                 subset_set.remove(sa)
                 subset_set.remove(sb)
-                subset_set.add(subsets.bounding_box_union(sa, sb))
+                subset_set.add(subsets.bounding_box_union(sa, sb, facts))
                 break
         else:  # No modification performed
             break
@@ -1620,6 +1628,7 @@ def make_map_internal_write_external(
         return
 
     # Compute the union of the destination subsets of the edges that write to `access.`
+    facts = state.facts_at(access)
     in_union = None
     map_dependency = False
     for e in state.in_edges(access):
@@ -1629,7 +1638,7 @@ def make_map_internal_write_external(
         if in_union is None:
             in_union = subset
         else:
-            in_union = in_union.union(subset)
+            in_union = subsets.union(in_union, subset, facts)
 
     # If none of the input subsets depend on the map parameters, then abort, since the array is thread-local.
     if not map_dependency:
@@ -1642,7 +1651,7 @@ def make_map_internal_write_external(
     else:
         for e in state.out_edges(access):
             subset = e.data.get_src_subset(e, state)
-            if not in_union.covers(subset):
+            if not in_union.covers(subset, facts):
                 covers_out = False
                 break
 
@@ -1975,7 +1984,7 @@ def _change_sdfg_type(sdfg: SDFG, from_type: typeclass, to_type: typeclass, swap
     # Swap symbols
     for sym_name, sym_type in sdfg.symbols.items():
         if sym_type == from_type:
-            sdfg.symbols[sym_name] = to_type
+            sdfg.set_symbol_type(sym_name, to_type)
             swaps_count += 1
 
     # Swap array types

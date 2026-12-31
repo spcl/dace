@@ -694,7 +694,7 @@ class KernelLowering:
         for name in (OWNER, SYMBOLS["first"], SYMBOLS["count"], SYMBOLS["stride"]):
             lowered.add_symbol(name, self.index_type)
         if self.listed:
-            for name in (ITEM, SYMBOLS["items_begin"], SYMBOLS["items_end"]):
+            for name in (SYMBOLS["items_begin"], SYMBOLS["items_end"]):
                 lowered.add_symbol(name, self.index_type)
         lowered.add_symbol(SYMBOLS["more"], dtypes.bool_)
         sources = {}

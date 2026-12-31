@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Contains classes that implement the BufferTiling transformation."""
 
 from dace.properties import ShapeProperty, make_properties
@@ -59,7 +59,7 @@ class BufferTiling(transformation.SingleStateTransformation):
             # Check that the data consumed is provided.
             provided = graph.in_edges(buf)[0].data.subset
             consumed = graph.out_edges(buf)[0].data.subset
-            if not provided.covers(consumed):
+            if not provided.covers(consumed, graph.facts_at(buf)):
                 return False
 
             # Check that buffers occur only once in this state.

@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.libraries.blas.blas_helpers import connect_scale
+from dace.libraries.blas.blas_helpers import connect_scale, connector_sdfg
 from dace.libraries.blas.nodes import Axpy, Gemv, Ger, Scal, Symm, Symv, Syrk
 
 IMPLEMENTATIONS = ["pure", pytest.param("OpenBLAS", marks=pytest.mark.lapack)]
@@ -178,6 +178,20 @@ def test_a_wired_scale_survives_a_json_round_trip():
     np.testing.assert_allclose(res, ALPHA * x)
 
 
+# Reproducer: the nested SDFG of a BLAS node declares the parent's int64 extent with the same dtype
+@pytest.mark.parametrize("spelled", ["object", "string"])
+def test_the_connector_sdfg_keeps_the_extent_dtype(spelled: str):
+    sdfg = dace.SDFG(f"connector_sdfg_extent_{spelled}")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("x", [dace.symbol("N", dace.int64)] if spelled == "object" else ["N"], dace.float64)
+    state = sdfg.add_state()
+    node = Scal("scal", a=2.0)
+    state.add_node(node)
+    state.add_edge(state.add_read("x"), None, node, "_x", dace.Memlet("x[0:N]"))
+    state.add_edge(node, "_res", state.add_write("x"), None, dace.Memlet("x[0:N]"))
+    assert connector_sdfg(node, state, sdfg).symbols["N"] == dace.int64
+
+
 if __name__ == "__main__":
     for implementation in ("pure", "OpenBLAS"):
         for name in CASES:
@@ -189,3 +203,5 @@ if __name__ == "__main__":
     test_simplify_keeps_a_wired_symbol()
     test_replace_reaches_a_wired_symbol()
     test_a_wired_scale_survives_a_json_round_trip()
+    test_the_connector_sdfg_keeps_the_extent_dtype("object")
+    test_the_connector_sdfg_keeps_the_extent_dtype("string")

@@ -147,7 +147,9 @@ class ReverseCopy(BackwardImplementation):
             schedule = dtypes.ScheduleType.Sequential
         elif on_gpu:
             schedule = dtypes.ScheduleType.GPU_Device
-        elif is_in_parallel_scope(forward_node, context.forward_state) or not is_parallel_cpu_transfer_size(total):
+        elif is_in_parallel_scope(forward_node, context.forward_state) or not is_parallel_cpu_transfer_size(
+            total, context.forward_state.facts_at(forward_node)
+        ):
             schedule = dtypes.ScheduleType.Sequential
         else:
             schedule = dtypes.ScheduleType.Default

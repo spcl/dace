@@ -1,15 +1,13 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Eliminates loop overwriting data containers"""
 
 import copy
-
-import sympy
 
 from dace import nodes, symbolic
 from dace import sdfg as sd
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import InterstateEdge
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, SDFGState, SymbolResolver
 from dace.subsets import intersects
 from dace.transformation import helpers, transformation
 from dace.transformation.passes.analysis import loop_analysis
@@ -54,11 +52,13 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
         start = loop_analysis.get_init_assignment(self.loop)
         end = loop_analysis.get_loop_end(self.loop)
         stride = loop_analysis.get_loop_stride(self.loop)
-        if start is None or end is None or stride is None:
+        if start is None or end is None or stride is None or loop_analysis.header_has_true_division(self.loop):
+            return False
+        if None in [symbolic.provable_expression(bound) for bound in (start, end, stride)]:
             return False
         # Keeping the last iteration runs the body once, so the loop must provably run at least once.
-        runs = (end - start) * stride >= 0
-        if not (runs is True or runs is sympy.true):
+        resolver = SymbolResolver()
+        if not symbolic.provably_nonnegative((end - start) * stride, resolver.facts_at(graph)):
             return False
 
         # Check if any continue, break, or return statements are present in the loop.
@@ -126,7 +126,10 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
                     if e.data.dynamic or e.data.wcr is not None:
                         return False
                     write_subsets.add(e.data.get_dst_subset(e, state))
-                if any(not intersects(rs, ws) for rs in read_subsets for ws in write_subsets):
+                facts = resolver.facts_at(state, dn)
+                if any(
+                    intersects(rs, ws, facts) is not symbolic.Truth.TRUE for rs in read_subsets for ws in write_subsets
+                ):
                     return False
 
         # Every write needs to be independent of the loop index.
@@ -163,7 +166,11 @@ class LoopOverwriteElimination(transformation.MultiStateTransformation):
                     src_subset = copy.deepcopy(e.data.get_src_subset(e, state))
                     src_subset.replace({self.loop.loop_variable: end})
                     # None of write_subsets should lie within the new subset
-                    if any(intersects(ws_ss, src_subset) for ws_ss in write_subsets[dn.data]):
+                    facts = resolver.facts_at(self.loop)
+                    if any(
+                        intersects(ws_ss, src_subset, facts) is not symbolic.Truth.FALSE
+                        for ws_ss in write_subsets[dn.data]
+                    ):
                         return False
 
         # No conditional edge may depend on the loop variable.

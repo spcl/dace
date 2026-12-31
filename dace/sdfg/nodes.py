@@ -9,7 +9,7 @@ import dataclasses
 import itertools
 import pydoc
 import warnings
-from collections.abc import KeysView
+from collections.abc import KeysView, Mapping
 from copy import deepcopy as dcpy
 from typing import Any, Optional, Union
 
@@ -40,7 +40,8 @@ from dace.properties import (
 )
 from dace.sdfg import graph
 from dace.sdfg import tasklet_validation as tval
-from dace.sdfg.type_inference import infer_iteration_symbol_type, infer_types
+from dace.sdfg.symbol_repo import holds_integer, is_integer_type, is_narrower
+from dace.sdfg.type_inference import infer_expr_type, infer_iteration_symbol_type, infer_types
 from dace.symbolic import issymbolic, pystr_to_symbolic
 
 #: Reserved implementation of every library node, including ones defined outside DaCe: a tasklet
@@ -1001,6 +1002,11 @@ class NestedSDFG(CodeNode):
             undeclared_symbols = sorted(s for s in symbols if s not in self.sdfg.symbols)
             if undeclared_symbols:
                 raise ValueError(f"Symbols {undeclared_symbols} are mapped into the nested SDFG but not declared in it")
+            from dace.sdfg.state import SymbolResolver  # Avoid import loop
+
+            resolver = context.get("symbol_resolver") or SymbolResolver()
+            self.validate_mapped_types(state, resolver)
+            self.validate_premises(state, resolver)
 
             # The shapes of connector descriptors are not "used" by the nested SDFG, but they are given by the mapping
             symbols |= connector_symbols
@@ -1012,6 +1018,81 @@ class NestedSDFG(CodeNode):
             # Recursively validate nested SDFG
             self.sdfg.validate(references, **context)
 
+    def declare_mapped_symbols(self, outer_types: Mapping[str, dtypes.typeclass]) -> None:
+        """Declares the mapped symbols that the nested SDFG does not declare, with the types of their values.
+
+        :param outer_types: The types of the names visible at this node.
+        """
+        for name, value in self.symbol_mapping.items():
+            if name not in self.sdfg.symbols:
+                self.sdfg.add_symbol(name, infer_expr_type(value, outer_types) or dace.symbolic.DEFAULT_SYMBOL_TYPE)
+
+    def validate_mapped_types(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
+        """Raises ``ValueError`` if the nested SDFG declares a symbol with a type that does not hold its value."""
+        containers = {name: desc.dtype for name, desc in state.sdfg.arrays.items()}
+        outer_types = {**containers, **symbols.defined_at(state, self), **_constant_types(state.sdfg)}
+        for name, value in self.symbol_mapping.items():
+            declared, number = self.sdfg.symbols.get(name), pystr_to_symbolic(value)
+            if number.has(dace.symbolic.int_floor, dace.symbolic.CMod):
+                floating = sorted(str(s) for s in number.free_symbols if outer_types.get(str(s)) in dtypes.FLOAT_TYPES)
+                if floating:
+                    raise ValueError(
+                        f'The value "{value}" of "{name}" in {self.label} divides the floating-point symbols {floating} '
+                        f"as integers. Compute it in a tasklet, or use integer symbols."
+                    )
+            if number.is_number and (not number.is_Integer or holds_integer(declared, int(number))):
+                continue
+            needed = infer_iteration_symbol_type(value, symbols=outer_types)
+            # An integer type of the same size may not hold a number either: ``-1`` in an unsigned type
+            if is_narrower(declared, needed) or (number.is_Integer and is_integer_type(declared)):
+                raise ValueError(
+                    f'Symbol "{name}" of {self.label} has the type {declared}, but its value "{value}" needs {needed}. '
+                    f"Declare it as {needed} in the nested SDFG."
+                )
+
+    def provable_value(self, name: str, value: Any) -> sp.Expr | None:
+        """The value of a mapped symbol as an expression to reason about, or None if the program may compute another
+        number."""
+        number = pystr_to_symbolic(value)
+        if number.is_Float and self.sdfg.symbols.get(name) in dtypes.FLOAT_TYPES:
+            return number
+        return dace.symbolic.provable_expression(value)
+
+    def validate_premises(self, state: "dace.sdfg.SDFGState", symbols: "dace.sdfg.state.SymbolResolver") -> None:
+        """Raises ``ValueError`` if a premise of the nested SDFG is not provable here. Accepts any premise where no execution
+        reaches the node."""
+        premises = self.sdfg.symbol_repo.declared_relations()
+        checked = [r for r in premises if dace.symbolic.relation_names(r) <= self.symbol_mapping.keys()]
+        if not checked:
+            return
+        facts = symbols.facts_at(state, self)
+        if not facts.reachable:
+            return
+        for relation in checked:
+            values = {name: self.symbol_mapping[name] for name in sorted(dace.symbolic.relation_names(relation))}
+            mapped = {name: self.provable_value(name, value) for name, value in values.items()}
+            for name, value in values.items():
+                if mapped[name] is None:
+                    raise ValueError(
+                        f'{self.label} needs {dace.symbolic.relation_text(relation)}, but the value "{value}" of '
+                        f'"{name}" proves nothing: only integer arithmetic without "/" does. Write an integer division '
+                        f'as "//", or assign the value to a symbol and declare the premise on that symbol.'
+                    )
+            outer = relation.replaced(mapped)
+            if dace.symbolic.holds(outer, facts):
+                continue
+            text = dace.symbolic.relation_text(outer)
+            examples = [
+                f'dace.symbol("{name}", {predicate.name.lower()}=True)'
+                for name in dace.symbolic.relation_names(outer)
+                for predicate in dace.symbolic.Predicate
+                if dace.symbolic.predicate_relation(predicate, dace.symbolic.symbol(name)) == outer
+            ]
+            examples.append(f'sdfg.add_symbol_relation("{text}")')
+            raise ValueError(
+                f"{self.label} needs {text}. Declare it on the caller, for example {' or '.join(examples)}."
+            )
+
 
 # ------------------------------------------------------------------------------
 
@@ -1022,6 +1103,10 @@ class EntryNode(Node):
 
     def validate(self, sdfg, state):
         self.map.validate(sdfg, state, self)
+
+    def bound_names(self) -> set[str]:
+        """The iterators and dynamic inputs of this scope."""
+        return {*self.map.params, *(connector for connector in self.in_connectors if not connector.startswith("IN_"))}
 
     add_scope_connectors = Node._add_scope_connectors
 
@@ -1040,6 +1125,14 @@ class ExitNode(Node):
 
 
 # ------------------------------------------------------------------------------
+
+
+def dynamic_input_type(
+    entry: "EntryNode", sdfg: "dace.sdfg.SDFG", edge: "graph.MultiConnectorEdge"
+) -> dtypes.typeclass:
+    """The connector or source-data type of a dynamic scope input."""
+    connector = entry.in_connectors[edge.dst_conn]
+    return connector if connector is not None and connector.type is not None else sdfg.arrays[edge.data.data].dtype
 
 
 @dace.serialize.serializable
@@ -1102,21 +1195,16 @@ class MapEntry(EntryNode):
 
     def new_symbols(self, sdfg, state, symbols) -> dict[str, dtypes.typeclass]:
         result = {}
-        # Dynamic map ranges first: a bound may name one, and the connector type is the declared
-        # answer for it. Inferring the parameter without them falls back to the dtype the bound's
-        # symbol instance happens to carry, and that is not a stable property -- symbol identity is
-        # by name, so an expression rebuilt from a string (any ``replace_dict`` substitution) mints
-        # its names untyped, while deserialization rebuilds them from the declared table. The same
-        # map would then report two different parameter types across a save/load round trip.
+        # Types the dynamic inputs first: the map bounds may read them
         dyn_inputs = {c for c in self.in_connectors if not c.startswith("IN_")}
         for e in state.in_edges(self):
             if e.dst_conn in dyn_inputs:
-                result[e.dst_conn] = self.in_connectors[e.dst_conn] or sdfg.arrays[e.data.data].dtype
+                result[e.dst_conn] = dynamic_input_type(self, sdfg, e)
 
         # Add map params
         known = {**symbols, **_constant_types(sdfg), **result}
         for p, rng in zip(self._map.params, self._map.range):
-            result[p] = infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
+            known[p] = result[p] = infer_iteration_symbol_type(rng[0], rng[1], symbols=known)
 
         return result
 
@@ -1522,7 +1610,7 @@ class ConsumeEntry(EntryNode):
         # Try to get connector type from connector
         for e in state.in_edges(self):
             if e.dst_conn in dyn_inputs:
-                result[e.dst_conn] = self.in_connectors[e.dst_conn] or sdfg.arrays[e.data.data].dtype
+                result[e.dst_conn] = dynamic_input_type(self, sdfg, e)
 
         return result
 

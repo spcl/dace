@@ -249,6 +249,52 @@ def validate_control_flow_region(
     _no_writes_to_scalars_or_arrays_on_interstate_edges(sdfg)
 
 
+def _validate_symbol_repo(sdfg: "dace.sdfg.SDFG") -> None:
+    """Raises ``InvalidSDFGError`` if a scope binds a symbol of the SDFG, or if premises use unknown names or contradict
+    each other."""
+    from dace.sdfg.symbol_scopes import binding_elements, opens_scope  # Avoid import loop
+
+    known = set(sdfg.symbols)
+    for element in binding_elements(sdfg):
+        names = element.bound_names()
+        known |= names
+        both = sorted(names & sdfg.symbols.keys()) if opens_scope(element) else []
+        if both:
+            raise InvalidSDFGError(
+                f'{element} binds "{both[0]}", which is also a symbol of the SDFG. Rename one of them. If the shape of '
+                f"a data container declared the symbol, pass bound_names to add_datadesc.",
+                sdfg,
+                None,
+            )
+    relations = sdfg.symbol_repo.declared_relations()
+    unknown = {name for relation in relations for name in symbolic.relation_names(relation)} - known
+    if unknown:
+        raise InvalidSDFGError(f"The premises use the undeclared names {sorted(unknown)}", sdfg, None)
+    try:
+        sdfg.facts()
+    except (ValueError, TypeError) as error:
+        raise InvalidSDFGError(str(error), sdfg, None) from error
+
+
+def _validate_declared_symbols(sdfg: "dace.sdfg.SDFG") -> None:
+    """Raises ``InvalidSDFGError`` if a data descriptor uses a symbol that nothing declares. The generated code defines
+    names that start with ``__dace``."""
+    users = {
+        str(free): name
+        for name, desc in sdfg.arrays.items()
+        for free in desc.free_symbols
+        if not isinstance(free, symbolic.UndefinedSymbol)
+    }
+    users = {symbol: name for symbol, name in users.items() if not symbol.startswith("__dace")}
+    undeclared = users.keys() - sdfg.symbols.keys()
+    for symbol in sorted(undeclared & sdfg.free_symbols if undeclared else ()):
+        raise InvalidSDFGError(
+            f'Data descriptor "{users[symbol]}" uses the undeclared symbol "{symbol}". Declare it with add_symbol.',
+            sdfg,
+            None,
+        )
+
+
 def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context: bool):
     """Verifies the correctness of an SDFG by applying multiple tests.
 
@@ -265,9 +311,11 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
     # Avoid import loop
     from dace import data as dt
     from dace.sdfg.scope import is_devicelevel_gpu
-    from dace.sdfg.state import ConditionalBlock
+    from dace.sdfg.state import ConditionalBlock, SymbolResolver
 
     references = references or set()
+    # Shared by all nested SDFGs, whose facts build on those of their parents
+    context.setdefault("symbol_resolver", SymbolResolver())
 
     # Reference check
     if id(sdfg) in references:
@@ -302,6 +350,9 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
                     None,
                 )
             seen_names.update(obj_names)
+
+        _validate_symbol_repo(sdfg)
+        _validate_declared_symbols(sdfg)
 
         # Ensure that there is a mentioning of constants in either the array or symbol.
         for const_name, (const_type, _) in sdfg.constants_prop.items():
@@ -428,12 +479,9 @@ def validate_sdfg(sdfg: "dace.sdfg.SDFG", references: set[int] = None, **context
 
         initialized_transients = {"__pystate"}
         initialized_transients.update(sdfg.constants_prop.keys())
-        symbols = copy.deepcopy(sdfg.symbols)
+        symbols = dict(sdfg.symbols)
         symbols.update(sdfg.arrays)
         symbols.update({k: v for k, (v, _) in sdfg.constants_prop.items()})
-        for desc in sdfg.arrays.values():
-            for sym in desc.free_symbols:
-                symbols[str(sym)] = sym.dtype
 
         if len(sdfg.nodes()) == 0:
             raise InvalidSDFGError("SDFGs are required to contain at least one state.", sdfg, None)
@@ -1235,6 +1283,7 @@ def validate_state(
                 raise error
 
     if Config.get_bool("experimental.check_race_conditions"):
+        facts = state.facts_at()
         node_labels = []
         write_accesses = defaultdict(list)
         read_accesses = defaultdict(list)
@@ -1258,14 +1307,14 @@ def validate_state(
                     )
                     no_wcr = writes[i]["wcr"] is None and writes[j]["wcr"] is None
                     if same_or_unreachable_nodes and no_wcr:
-                        subsets_intersect = subsets.intersects(writes[i]["subset"], writes[j]["subset"])
-                        if subsets_intersect:
+                        if subsets.intersects(writes[i]["subset"], writes[j]["subset"], facts) is symbolic.Truth.TRUE:
                             warnings.warn(f'Memlet range overlap while writing to "{node}" in state "{state.label}"')
             # Check read-write data races.
             for write in writes:
                 for read in reads:
-                    if not nx.has_path(state.nx, read["node"], write["node"]) and subsets.intersects(
-                        write["subset"], read["subset"]
+                    if (
+                        not nx.has_path(state.nx, read["node"], write["node"])
+                        and subsets.intersects(write["subset"], read["subset"], facts) is symbolic.Truth.TRUE
                     ):
                         warnings.warn(f'Memlet range overlap while writing to "{node}" in state "{state.label}"')
 

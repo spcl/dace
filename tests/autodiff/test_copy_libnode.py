@@ -282,6 +282,7 @@ def test_copy_libnode_strided_reshape_no_atomics():
     """Non-contiguous rank-mismatched copy stays affine on the WCR write (no atomics even under OpenMP)."""
     M = dace.symbol("M")
     sdfg = dace.SDFG("copy_libnode_strided_reshape")
+    sdfg.add_symbol("M", dace.int64)
     sdfg.add_array("x", [2 * M, 3], dace.float64)
     sdfg.add_array("w", [3 * M], dace.float64)
     sdfg.add_array("y", [3 * M], dace.float64, transient=True)

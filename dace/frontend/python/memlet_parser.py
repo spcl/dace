@@ -1,10 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from dace import data, dtypes, subsets
+from dace import data, dtypes, subsets, symbolic
 from dace.frontend.python import astutils
 from dace.frontend.python.astutils import rname
 from dace.frontend.python.common import DaceSyntaxError
@@ -82,7 +83,19 @@ def _parse_dim_atom(das, atom):
     return result
 
 
-def _fill_missing_slices(das, ast_ndslice, array, indices):
+def is_negative(value: Any, facts: Callable[[], symbolic.Facts]) -> bool:
+    """Whether a value, such as a subscript, is negative.
+
+    :param value: The value. Only a symbolic one needs the facts.
+    :param facts: Returns the facts at the access.
+    :return: True if the value is a negative number or the facts prove it negative.
+    """
+    if not symbolic.issymbolic(value):
+        return bool(value < 0)
+    return symbolic.holds(symbolic.predicate_relation(symbolic.Predicate.NEGATIVE, value), facts())
+
+
+def _fill_missing_slices(das, ast_ndslice, array, indices, facts):
     # Filling ndslice with default values from array dimensions
     # if ranges not specified (e.g., of the form "A[:]")
     ndslice = [None] * len(array.shape)
@@ -108,12 +121,12 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
             rs = _parse_dim_atom(das, dim[2] or 1)
             # NOTE: try/except for cases where rb/re are not symbols/numbers
             try:
-                if (rb < 0) == True:
+                if is_negative(rb, facts):
                     rb += array.shape[indices[idx]]
             except (TypeError, ValueError):
                 pass
             try:
-                if (re < 0) == True:
+                if is_negative(re, facts):
                     re += array.shape[indices[idx]]
             except (TypeError, ValueError):
                 pass
@@ -202,7 +215,7 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
             new_idx += 1
         else:
             r = pyexpr_to_symbolic(das, dim)
-            if (r < 0) == True:
+            if is_negative(r, facts):
                 r += array.shape[indices[idx]]
             ndslice[idx] = r
             idx += 1
@@ -219,7 +232,11 @@ def _fill_missing_slices(das, ast_ndslice, array, indices):
 
 
 def parse_memlet_subset(
-    array: data.Data, node: ast.Name | ast.Subscript, das: dict[str, Any], parsed_slice: Any = None
+    array: data.Data,
+    node: ast.Name | ast.Subscript,
+    das: dict[str, Any],
+    parsed_slice: Any = None,
+    facts: Callable[[], symbolic.Facts] = symbolic.Facts.none,
 ) -> tuple[subsets.Range, list[int], dict[int, str], list[int]]:
     """
     Parses an AST subset and returns access range, as well as new dimensions to
@@ -229,6 +246,7 @@ def parse_memlet_subset(
                   e.g., negative indices or empty shapes).
     :param node: AST node representing whole array or subset thereof.
     :param das: Dictionary of defined arrays and symbols mapped to their values.
+    :param facts: Facts visible at the access, used for symbolic negative-index reasoning.
     :return: A 4-tuple of (subset, list of new axis indices, index-to-array-dimension correspondence,
              list of subset dimensions that came from a slice/full range and must not be squeezed,
              empty when that provenance was not tracked).
@@ -255,7 +273,7 @@ def parse_memlet_subset(
             narray.shape = [s for i, s in enumerate(array.shape) if i in offsets]
 
             # Loop over the N dimensions
-            ndslice, offsets, new_extra_dims, arrdims = _fill_missing_slices(das, ast_ndslice, narray, offsets)
+            ndslice, offsets, new_extra_dims, arrdims = _fill_missing_slices(das, ast_ndslice, narray, offsets, facts)
             if new_extra_dims and idx != (len(ast_ndslices) - 1):
                 raise NotImplementedError("New axes only implemented for last slice")
             if arrdims and len(ast_ndslices) != 1:
@@ -314,7 +332,7 @@ def ParseMemlet(
             write_conflict_resolution = node.value.args[1]
 
     try:
-        subset, new_axes, arrdims, slice_dims = parse_memlet_subset(array, node, das, parsed_slice)
+        subset, new_axes, arrdims, slice_dims = parse_memlet_subset(array, node, das, parsed_slice, visitor.facts)
     except IndexError:
         raise DaceSyntaxError(
             visitor,

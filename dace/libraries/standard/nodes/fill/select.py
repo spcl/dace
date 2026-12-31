@@ -26,6 +26,7 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
     :returns: One of ``'pure'``, ``'CUDA'``, ``'CPU'``, or ``'tasklet'``.
     """
     _out_name, out, out_subset = node.validate(parent_state.sdfg, parent_state)
+    facts = parent_state.facts_at(node)
     value_info = node.value_descriptor(parent_state)
     is_dynamic = value_info is not None
 
@@ -52,7 +53,8 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
         # Contiguous CPU/Default/Register destination with a dynamic <=32-bit value.
         allowed = CPU_RESIDENT_STORAGES | {dace.dtypes.StorageType.Default}
         if out.storage in allowed and not (
-            is_parallel_cpu_transfer_size(out_subset.num_elements()) and not is_in_parallel_scope(node, parent_state)
+            is_parallel_cpu_transfer_size(out_subset.num_elements(), facts)
+            and not is_in_parallel_scope(node, parent_state)
         ):
             return "CPU"
         return "pure"
@@ -69,7 +71,7 @@ def select_fill_implementation(node: "FillLibraryNode", parent_state: dace.SDFGS
     allowed = CPU_RESIDENT_STORAGES | {dace.dtypes.StorageType.Default}
     if (
         out.storage in allowed
-        and is_parallel_cpu_transfer_size(out_subset.num_elements())
+        and is_parallel_cpu_transfer_size(out_subset.num_elements(), facts)
         and not is_in_parallel_scope(node, parent_state)
     ):
         return "pure"

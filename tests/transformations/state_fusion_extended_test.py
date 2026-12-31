@@ -1471,6 +1471,24 @@ def test_extended_fusion_orders_a_rewrite_whose_source_feeds_other_outputs():
     assert np.array_equal(a, x) and np.array_equal(c, x)
 
 
+# Reproducer (never remove): the first state's ``i == 0`` proved a map over ``i`` apart from its write (#2673)
+def test_facts_of_the_first_state_do_not_hold_for_a_map_that_hides_the_name():
+    sdfg = SDFG("hidden_name")
+    sdfg.add_array("A", [10], dtypes.float64)
+    start, first, second = sdfg.add_state(is_start_block=True), sdfg.add_state(), sdfg.add_state()
+    sdfg.add_edge(start, first, InterstateEdge(assignments={"i": "0"}))
+    sdfg.add_edge(first, second, InterstateEdge())
+    first.add_edge(first.add_tasklet("set", {}, {"o"}, "o = 5"), "o", first.add_write("A"), None, Memlet("A[1]"))
+    entry, exit_ = second.add_map("accumulate", {"i": "0:10"})
+    tasklet, write = second.add_tasklet("one", {}, {"o"}, "o = 1"), second.add_write("A")
+    second.add_nedge(entry, tasklet, Memlet())
+    second.add_edge(tasklet, "o", write, None, Memlet("A[i]", wcr="lambda x, y: x + y"))
+    second.add_nedge(write, exit_, Memlet())
+    sdfg.validate()
+
+    assert not StateFusionExtended.can_be_applied_to(sdfg, first_state=first, second_state=second)
+
+
 if __name__ == "__main__":
     test_extended_fusion()
     test_ordering_is_proven_by_any_candidate_not_just_the_first()
@@ -1504,3 +1522,4 @@ if __name__ == "__main__":
     test_extended_fusion_a_read_behind_an_ordering_edge_is_a_read()
     test_extended_fusion_orders_a_fanned_out_read_before_an_in_place_write()
     test_extended_fusion_orders_a_rewrite_whose_source_feeds_other_outputs()
+    test_facts_of_the_first_state_do_not_hold_for_a_map_that_hides_the_name()

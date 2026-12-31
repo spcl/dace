@@ -154,6 +154,7 @@ def test_memlet_overlap_symbolic_ranges():
     sdfg = dace.SDFG("memlet_overlap_symbolic_ranges")
     state = sdfg.add_state()
     N = dace.symbol("N", dtype=dace.int32)
+    sdfg.add_symbol(N)
     sdfg.add_array("A", (2 * N,), dace.int32)
     A = state.add_access("A")
     sdfg.add_array("B", (2 * N,), dace.int32)

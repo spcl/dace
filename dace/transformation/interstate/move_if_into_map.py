@@ -277,14 +277,15 @@ def outside_guard(match: GuardMatch) -> tuple[set[str], set[str]]:
 def declare_guard_names(match: GuardMatch, nsdfg: NestedSDFG) -> None:
     """Declares the guard's data and symbols in ``nsdfg``; the guard's own transients and symbols stay private."""
     inner, enclosing = nsdfg.sdfg, match.enclosing
+    # Symbols first: a shape would declare them with the default type
+    for name in match.symbols | match.assigned:
+        if name not in inner.symbols:
+            inner.add_symbol(name, enclosing.symbols[name])
     for name in match.reads | match.locals:
         if name not in inner.arrays:
             desc = copy.deepcopy(enclosing.arrays[name])
             desc.transient = name in match.locals
             inner.add_datadesc(name, desc)
-    for name in match.symbols | match.assigned:
-        if name not in inner.symbols:
-            inner.add_symbol(name, enclosing.symbols[name])
     for name in match.symbols:
         nsdfg.symbol_mapping.setdefault(name, name)
     for name in match.assigned:

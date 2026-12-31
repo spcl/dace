@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import collections
-import copy
 import pathlib
 import re
 import warnings
@@ -634,7 +633,7 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
             states_generated.add(state)  # For sanity check
             return stream.getvalue()
 
-        callsite_stream.write(cflow.control_flow_region_to_code(sdfg, dispatch_state, self, sdfg.symbols), sdfg)
+        callsite_stream.write(cflow.control_flow_region_to_code(sdfg, dispatch_state, self, dict(sdfg.symbols)), sdfg)
 
         opbar.done()
 
@@ -1248,26 +1247,16 @@ DACE_EXPORTED void __dace_set_external_memory_{storage.name}({mangle_dace_state_
                 self.dispatcher.defined_vars.add(cname, disp.DefinedType.Scalar, ctype.dtype, read_only=True)
 
         # Allocate inter-state variables
-        global_symbols = copy.deepcopy(sdfg.symbols)
+        global_symbols = dict(sdfg.symbols)
         global_symbols.update({aname: arr.dtype for aname, arr in sdfg.arrays.items()})
         interstate_symbols = {}
         for cfr in sdfg.all_control_flow_regions():
-            if isinstance(cfr, LoopRegion) and cfr.loop_variable is not None and cfr.init_statement is not None:
-                if not cfr.loop_variable in interstate_symbols:
-                    if cfr.loop_variable in global_symbols:
-                        interstate_symbols[cfr.loop_variable] = global_symbols[cfr.loop_variable]
-                    else:
-                        l_end = loop_analysis.get_loop_end(cfr)
-                        l_start = loop_analysis.get_init_assignment(cfr)
-                        l_step = loop_analysis.get_loop_stride(cfr)
-                        sym_type = dtypes.result_type_of(
-                            infer_expr_type(l_start, global_symbols),
-                            infer_expr_type(l_step, global_symbols),
-                            infer_expr_type(l_end, global_symbols),
-                        )
-                        interstate_symbols[cfr.loop_variable] = sym_type
-                if not cfr.loop_variable in global_symbols:
-                    global_symbols[cfr.loop_variable] = interstate_symbols[cfr.loop_variable]
+            if isinstance(cfr, LoopRegion) and cfr.loop_variable and cfr.init_statement is not None:
+                # All loops with this iterator share one C++ variable
+                iterator = cfr.loop_variable
+                own = cfr.new_symbols(global_symbols).get(iterator, global_symbols.get(iterator))
+                widest = dtypes.result_type_of(own, interstate_symbols.get(iterator, own))
+                interstate_symbols[iterator] = global_symbols[iterator] = widest
                 # Further loop-carried symbols defined by the init statement (e.g. address cursors)
                 for name, rhs in loop_analysis.get_assignments(cfr.init_statement).items():
                     if name == cfr.loop_variable or name in interstate_symbols:

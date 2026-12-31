@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
 from typing import TYPE_CHECKING
 
@@ -540,11 +540,7 @@ def _get_assign_tasklet(
                 memlet_access_iterators.append(str(element[0]))
             else:
                 # This is a range tuple we need to add an iterator for
-                # Create a random new free symbol
-                free_symbol = forward_state.sdfg.find_new_symbol("si")
-
-                # Add the new symbol here so that find_new_symbol doesn't return it again
-                forward_state.sdfg.add_symbol(free_symbol, dtypes.int64)
+                free_symbol = forward_state.sdfg.find_new_symbol(f"si_{len(param_dict)}")
                 memlet_access_iterators.append(free_symbol)
                 param_dict.update({free_symbol: element})
 

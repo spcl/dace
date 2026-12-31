@@ -19,10 +19,23 @@ from dace.libraries.linalg import Cholesky, Inv, Solve, Transpose
 from dace.libraries.standard import Reduce
 from dace.sdfg import InterstateEdge, graph, propagation
 from dace.sdfg import nodes as nd
-from dace.sdfg.performance_evaluation.assumptions import parse_assumptions
 from dace.sdfg.performance_evaluation.helpers import get_static_symbols, get_uuid, has_unstructured_control_flow
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowRegion, LoopRegion
-from dace.symbolic import free_symbols_and_functions, int_floor, pystr_to_symbolic, simplify, symbol
+from dace.symbolic import (
+    Facts,
+    Predicate,
+    Relation,
+    Truth,
+    as_relation,
+    ask,
+    comparison_relation,
+    free_symbols_and_functions,
+    int_floor,
+    predicate_relation,
+    pystr_to_symbolic,
+    simplify,
+    symbol,
+)
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.symbol_ssa import StrictSymbolSSA
@@ -46,6 +59,43 @@ def get_array_size_symbols(sdfg):
             if isinstance(s, sp.Symbol):
                 symbols.add(s)
     return symbols
+
+
+def known_facts(sdfg: SDFG, assumptions: Sequence[Relation] = ()) -> Facts:
+    """The facts of an SDFG with the assumptions of the user and the signs of the quantities the analysis leaves open.
+
+    :param sdfg: The SDFG.
+    :param assumptions: Relations between the symbols of this SDFG.
+    :return: The facts.
+    """
+    library_nodes = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nd.LibraryNode)]
+    positive = [
+        *sorted(get_array_size_symbols(sdfg), key=str),
+        *(symbol(f"{node.name}_{quantity}") for node in library_nodes for quantity in ("work", "depth")),
+    ]
+    nonnegative = [
+        symbol(f"num_execs_{nested.cfg_id}_{nested.node_id(loop)}")
+        for nested in sdfg.all_sdfgs_recursive()
+        for loop in nested.nodes()
+        if isinstance(loop, LoopRegion)
+    ]
+    integers = {quantity.name for quantity in (*positive, *nonnegative)}
+    signs = [predicate_relation(Predicate.POSITIVE, quantity) for quantity in positive]
+    signs += [predicate_relation(Predicate.NONNEGATIVE, quantity) for quantity in nonnegative]
+    own = sdfg.facts()
+    return Facts((*own.relations, *signs, *assumptions), own.integers | integers)
+
+
+def simplify_conditions(expr: sp.Basic, facts: Facts) -> sp.Basic:
+    """``expr`` simplified under the facts, with every comparison in it that they decide replaced by its truth value."""
+    expr = simplify(expr, facts)
+    # An equality may also compare truth values
+    comparisons = [c for c in expr.atoms(sp.Rel) if isinstance(c.lhs, sp.Expr) and isinstance(c.rhs, sp.Expr)]
+    answers = {condition: ask(comparison_relation(condition), facts) for condition in comparisons}
+    decided = {
+        condition: sp.S(truth is Truth.TRUE) for condition, truth in answers.items() if truth is not Truth.UNKNOWN
+    }
+    return simplify(expr.xreplace(decided), facts) if decided else expr
 
 
 def symeval(val, symbols):
@@ -668,15 +718,9 @@ def update_value_map(old, new):
             old.pop(k)
 
 
-def do_initial_subs(w, d, eq, subs1):
-    """
-    Calls subs three times for the given (w)ork and (d)epth values.
-    """
-    result = (
-        simplify(pystr_to_symbolic(w).subs(eq[0]).subs(eq[1]).subs(subs1)),
-        simplify(pystr_to_symbolic(d).subs(eq[0]).subs(eq[1]).subs(subs1)),
-    )
-    return result
+def simplify_work_depth(work: sp.Expr, depth: sp.Expr, facts: Facts) -> tuple[sp.Expr, sp.Expr]:
+    """Simplifies a work and a depth under the facts."""
+    return simplify_conditions(pystr_to_symbolic(work), facts), simplify_conditions(pystr_to_symbolic(depth), facts)
 
 
 def control_flow_region_work_depth(
@@ -684,8 +728,7 @@ def control_flow_region_work_depth(
     w_d_map: dict[str, tuple[sp.Expr | list[tuple[sp.Expr, sp.Expr]], sp.Expr | list[tuple[sp.Expr, sp.Expr]]]],
     analyze_tasklet: Callable[[nd.Tasklet, SDFGState], tuple[sp.Expr, sp.Expr]],
     symbols: dict[str, str],
-    equality_subs: tuple[dict[str, sp.Symbol], dict[str, sp.Expr]],
-    subs1: dict[str, sp.Expr],
+    facts: Facts,
     detailed_analysis: bool = False,
     data_symbols: set[str] | None = None,
 ) -> tuple[sp.Expr | list[tuple[sp.Expr, sp.Expr]], sp.Expr | list[tuple[sp.Expr, sp.Expr]]]:
@@ -702,8 +745,7 @@ def control_flow_region_work_depth(
     :param detailed_analysis: If True, detailed analysis gets used. For each branch, we keep track of its condition
     and work depth values for both branches. If False, the worst-case branch is taken. Discouraged to use on bigger SDFGs,
     as computation time sky-rockets, since expression can became HUGE (depending on number of branches etc.).
-    :param equality_subs: Substitution dict taking care of the equality assumptions.
-    :param subs1: First substitution dict for greater/lesser assumptions.
+    :param facts: What is known about the symbols.
     :param data_symbols: The compute symbols of the owning SDFG (see :func:`compute_symbols`); computed once and
                          reused across the recursion. Interstate-edge arithmetic only counts as work for these.
     :return: A tuple containing the work and depth of the SDFG.
@@ -720,11 +762,9 @@ def control_flow_region_work_depth(
             # rename variable to make code more readable
             state = region
             state_work, state_depth = state_work_depth(
-                state, w_d_map, analyze_tasklet, symbols, equality_subs, subs1, detailed_analysis
+                state, w_d_map, analyze_tasklet, symbols, facts, detailed_analysis
             )
-            # Substitutions for state_work and state_depth already performed, but state.executions needs to be subs'd now.
-            state_work = simplify(state_work.subs(equality_subs[0]).subs(equality_subs[1]).subs(subs1))
-            state_depth = simplify(state_depth.subs(equality_subs[0]).subs(equality_subs[1]).subs(subs1))
+            state_work, state_depth = simplify_work_depth(state_work, state_depth, facts)
 
             region_works[state], region_depths[state] = state_work, state_depth
             w_d_map[get_uuid(state)] = (region_works[state], region_depths[state])
@@ -748,51 +788,28 @@ def control_flow_region_work_depth(
                 )
                 fallback = True
                 executions = loop.start_block.executions
-                executions = executions.subs(equality_subs[0]).subs(equality_subs[1]).subs(subs1)
 
             # Recursively get the work and depth of the loop body
             loop_work, loop_depth = control_flow_region_work_depth(
-                loop, w_d_map, analyze_tasklet, symbols, equality_subs, subs1, detailed_analysis, data_symbols
+                loop, w_d_map, analyze_tasklet, symbols, facts, detailed_analysis, data_symbols
             )
 
             if not fallback:
                 # If static loop bounds are available, we can write the work and depth of the loop as a summation over the loop variable from the lower to the upper bound.
 
-                # to ensure that the summation works properly, we need to make sure that the symbol that is used as loop varaible
-                # is the same as the ones used in the inner expression
-                for var in loop_work.free_symbols:
-                    if var.name == loop_var.name:
-                        loop_var = var
-
-                # TEMPORARY FIX: with library nodes it can happen that we get two symbols (with the same name)
-                for var in loop_work.free_symbols:
-                    if var.name == loop_var.name and not var == loop_var:
-                        loop_work = loop_work.subs({var: loop_var})
-                        loop_depth = loop_depth.subs({var: loop_var})
-
                 # Accumulate the per-iteration work and depth over the loop range (shared with the
                 # map handler), so iteration-dependent work is summed rather than multiplied.
-                loop_work = accumulate_over_range(
-                    loop_work, loop_var, lower_bound, upper_bound, step, equality_subs, subs1
-                )
-                loop_depth = accumulate_over_range(
-                    loop_depth, loop_var, lower_bound, upper_bound, step, equality_subs, subs1
-                )
-
-                # Do equality subs
-                loop_work = simplify(loop_work.subs(equality_subs[0]).subs(equality_subs[1]).subs(subs1))
-                loop_depth = simplify(loop_depth.subs(equality_subs[0]).subs(equality_subs[1]).subs(subs1))
+                loop_work = accumulate_over_range(loop_work, loop_var, lower_bound, upper_bound, step, facts)
+                loop_depth = accumulate_over_range(loop_depth, loop_var, lower_bound, upper_bound, step, facts)
+                loop_work, loop_depth = simplify_work_depth(loop_work, loop_depth, facts)
             else:
-                loop_work = simplify(loop_work.subs(equality_subs[0]).subs(equality_subs[1]).subs(subs1))
-                loop_depth = simplify(loop_depth.subs(equality_subs[0]).subs(equality_subs[1]).subs(subs1))
+                loop_work, loop_depth = simplify_work_depth(loop_work, loop_depth, facts)
 
                 if executions != 0:
                     loop_work = loop_work * executions
                     loop_depth = loop_depth * executions
                 else:
-                    exec_symbol = symbol(
-                        f"num_execs_{region.sdfg.cfg_id}_{region.sdfg.node_id(region)}", nonnegative=True
-                    )
+                    exec_symbol = symbol(f"num_execs_{region.sdfg.cfg_id}_{region.sdfg.node_id(region)}")
                     loop_work = loop_work * exec_symbol
                     loop_depth = loop_depth * exec_symbol
 
@@ -808,7 +825,7 @@ def control_flow_region_work_depth(
                     pystr_to_symbolic(condition.as_string) if condition is not None else pystr_to_symbolic(True)
                 )
                 branch_works[branch], branch_depths[branch] = control_flow_region_work_depth(
-                    branch, w_d_map, analyze_tasklet, symbols, equality_subs, subs1, detailed_analysis, data_symbols
+                    branch, w_d_map, analyze_tasklet, symbols, facts, detailed_analysis, data_symbols
                 )
 
             if analyze_tasklet == get_tasklet_avg_par:
@@ -830,7 +847,7 @@ def control_flow_region_work_depth(
                     d_b = branch_depths[b]
                     ap_best = avg_par_expr_val(best_work, best_depth)
                     ap_b = avg_par_expr_val(w_b, d_b)
-                    is_worse = simplify(ap_b < ap_best)  # lower ratio = worse parallelism
+                    is_worse = simplify_conditions(ap_b < ap_best, facts)  # lower ratio = worse parallelism
                     best_work = sp.Piecewise((w_b, is_worse), (best_work, True))
                     best_depth = sp.Piecewise((d_b, is_worse), (best_depth, True))
 
@@ -848,10 +865,9 @@ def control_flow_region_work_depth(
 
         else:
             function_work, function_depth = control_flow_region_work_depth(
-                region, w_d_map, analyze_tasklet, symbols, equality_subs, subs1, detailed_analysis, data_symbols
+                region, w_d_map, analyze_tasklet, symbols, facts, detailed_analysis, data_symbols
             )
-            function_work = simplify(function_work.subs(equality_subs[0]).subs(equality_subs[1]).subs(subs1))
-            function_depth = simplify(function_depth.subs(equality_subs[0]).subs(equality_subs[1]).subs(subs1))
+            function_work, function_depth = simplify_work_depth(function_work, function_depth, facts)
 
             region_works[region], region_depths[region] = function_work, function_depth
             w_d_map[get_uuid(region)] = (region_works[region], region_depths[region])
@@ -910,8 +926,8 @@ def control_flow_region_work_depth(
             region_value_map[region] = value_map
 
         value_map = {pystr_to_symbolic(k): pystr_to_symbolic(v) for k, v in region_value_map[region].items()}
-        n_depth = simplify((depth + region_depths[region]).subs(value_map))
-        n_work = simplify((work + region_works[region]).subs(value_map))
+        n_depth = simplify((depth + region_depths[region]).subs(value_map), facts)
+        n_work = simplify((work + region_works[region]).subs(value_map), facts)
 
         # If we are analysing average parallelism, we don't search "heaviest" and "deepest" paths separately, but we want one
         # single path with the least average parallelsim (of all paths with more than 0 work).
@@ -931,10 +947,10 @@ def control_flow_region_work_depth(
                         new_avg_par = (cse[0] + n_work) / (cse[1] + n_depth)
                         # we take either old work/depth or new work/depth (or both if we cannot determine which one is greater)
                         depth_map[region] = cse[1] + sp.Piecewise(
-                            (n_depth, simplify(new_avg_par < old_avg_par)), (depth_map[region], True)
+                            (n_depth, simplify_conditions(new_avg_par < old_avg_par, facts)), (depth_map[region], True)
                         )
                         work_map[region] = cse[0] + sp.Piecewise(
-                            (n_work, simplify(new_avg_par < old_avg_par)), (work_map[region], True)
+                            (n_work, simplify_conditions(new_avg_par < old_avg_par, facts)), (work_map[region], True)
                         )
             else:
                 depth_map[region] = n_depth
@@ -976,24 +992,12 @@ def control_flow_region_work_depth(
                     # same for value_map
                     new_value_map = dict(region_value_map[region])
                     new_value_map.update(
-                        {
-                            pystr_to_symbolic(k): pystr_to_symbolic(v)
-                            .subs(equality_subs[0])
-                            .subs(equality_subs[1])
-                            .subs(subs1)
-                            for k, v in oedge.data.assignments.items()
-                        }
+                        {pystr_to_symbolic(k): pystr_to_symbolic(v) for k, v in oedge.data.assignments.items()}
                     )
                     traversal_q.append((oedge.dst, 0, 0, oedge, new_cond_stack, new_cse_stack, new_value_map))
                 else:
                     value_map.update(
-                        {
-                            pystr_to_symbolic(k): pystr_to_symbolic(v)
-                            .subs(equality_subs[0])
-                            .subs(equality_subs[1])
-                            .subs(subs1)
-                            for k, v in oedge.data.assignments.items()
-                        }
+                        {pystr_to_symbolic(k): pystr_to_symbolic(v) for k, v in oedge.data.assignments.items()}
                     )
                     traversal_q.append(
                         (
@@ -1015,7 +1019,7 @@ def control_flow_region_work_depth(
         # This happens if the loops were not properly detected and broken.
         raise RuntimeError("Analysis failed! The dummy exit state was never reached")
 
-    cfr_result = (max_work.simplify(), max_depth.simplify())
+    cfr_result = (simplify(max_work, facts), simplify(max_depth, facts))
     w_d_map[get_uuid(cfr)] = cfr_result
 
     for k, (v_w, v_d) in w_d_map.items():
@@ -1064,13 +1068,7 @@ def compute_symbols(sdfg: SDFG) -> set[str]:
 
 
 def accumulate_over_range(
-    expr: sp.Expr,
-    var: sp.Symbol,
-    lower: sp.Expr,
-    upper: sp.Expr,
-    step: sp.Expr,
-    equality_subs: tuple[dict[str, sp.Symbol], dict[str, sp.Expr]],
-    subs1: dict[str, sp.Expr],
+    expr: sp.Expr, var: sp.Symbol, lower: sp.Expr, upper: sp.Expr, step: sp.Expr, facts: Facts
 ) -> sp.Expr:
     """
     Accumulate ``expr`` over one map/loop dimension ``var`` ranging over ``lower:upper:step`` (with
@@ -1078,28 +1076,21 @@ def accumulate_over_range(
 
     The summation is written as ``Sum(expr[var -> step*var + lower], (var, 0, (upper-lower)//step))``,
     which both sums iteration-dependent work (e.g. the inner bound of a triangular nest) and reduces
-    to a multiplication when ``expr`` does not depend on ``var``. The iteration symbol is first
-    aligned with the assumption-substituted symbol that appears in ``expr`` (via ``subs1``).
+    to a multiplication when ``expr`` does not depend on ``var``.
 
     :param expr: The per-iteration work or depth expression.
     :param var: The iteration variable.
     :param lower: Inclusive lower bound of the iteration range.
     :param upper: Inclusive upper bound of the iteration range.
     :param step: Iteration stride.
-    :param equality_subs: Substitution dicts for the equality assumptions.
-    :param subs1: Substitution dict for the greater/lesser assumptions.
+    :param facts: What is known. A bound they fix to a number lets the sum be evaluated.
     :return: The accumulated expression over the range.
     """
     lower, upper, step = pystr_to_symbolic(lower), pystr_to_symbolic(upper), pystr_to_symbolic(step)
-    # Align the iteration symbol with the (assumption-substituted) symbol used inside ``expr``.
-    var = var.subs(subs1)
-    for sym in expr.free_symbols:
-        if sym.name == var.name and sym != var:
-            expr = expr.subs({sym: var})
-    shifted_hi = int_floor(upper - lower, step).subs(equality_subs[0]).subs(equality_subs[1]).subs(subs1)
+    shifted_hi = simplify(int_floor(upper - lower, step), facts)
     # Iterate from the lower bound unless the step is known-negative (a symbolic step, e.g. a tile
     # size, is treated as forward; map steps are never negative).
-    lower = lower.subs(subs1) if step.is_negative is not True else upper.subs(subs1)
+    lower = lower if step.is_negative is not True else upper
     step = sp.Abs(step)
     expr = expr.subs({var: step * var + lower})
     return sp.Sum(expr, (var, pystr_to_symbolic(0), shifted_hi)).doit()
@@ -1124,8 +1115,7 @@ def scope_work_depth(
     w_d_map: dict[str, sp.Expr],
     analyze_tasklet,
     symbols: dict[str, str],
-    equality_subs: tuple[dict[str, sp.Symbol], dict[str, sp.Expr]],
-    subs1: dict[str, sp.Expr],
+    facts: Facts,
     entry: nd.EntryNode = None,
     detailed_analysis: bool = False,
 ) -> tuple[sp.Expr, sp.Expr]:
@@ -1147,8 +1137,7 @@ def scope_work_depth(
     :param detailed_analysis: If True, detailed analysis gets used. For each branch, we keep track of its condition
     and work depth values for both branches. If False, the worst-case branch is taken. Discouraged to use on bigger SDFGs,
     as computation time sky-rockets, since expression can became HUGE (depending on number of branches etc.).
-    :param equality_subs: Substitution dict taking care of the equality assumptions.
-    :param subs1: First substitution dict for greater/lesser assumptions.
+    :param facts: What is known about the symbols.
     :param entry: The entry node of the scope to analyze. If None, the entire state is analyzed.
     :return: A tuple containing the work and depth of the scope.
     """
@@ -1165,10 +1154,8 @@ def scope_work_depth(
         if isinstance(node, nd.EntryNode):
             # If the scope contains an entry node, we need to recursively analyze the sub-scope of the entry node first.
             # The resulting work/depth are summarized into the entry node
-            s_work, s_depth = scope_work_depth(
-                state, w_d_map, analyze_tasklet, symbols, equality_subs, subs1, node, detailed_analysis
-            )
-            s_work, s_depth = do_initial_subs(s_work, s_depth, equality_subs, subs1)
+            s_work, s_depth = scope_work_depth(state, w_d_map, analyze_tasklet, symbols, facts, node, detailed_analysis)
+            s_work, s_depth = simplify_work_depth(s_work, s_depth, facts)
             # add up work for whole state, but also save work for this sub-scope scope in w_d_map
             work += s_work
             w_d_map[get_uuid(node, state)] = (s_work, s_depth)
@@ -1179,7 +1166,7 @@ def scope_work_depth(
                 wcr = _edge_wcr(state, edge)
                 if wcr is not None:
                     t_work += count_arithmetic_ops_code(wcr)
-            t_work, t_depth = do_initial_subs(t_work, t_depth, equality_subs, subs1)
+            t_work, t_depth = simplify_work_depth(t_work, t_depth, facts)
             work += t_work
             w_d_map[get_uuid(node, state)] = (t_work, t_depth)
         elif isinstance(node, nd.NestedSDFG):
@@ -1190,14 +1177,14 @@ def scope_work_depth(
             nested_syms.update(evaluate_symbols(symbols, node.symbol_mapping))
             # Nested SDFGs are recursively analyzed first.
             nsdfg_work, nsdfg_depth = control_flow_region_work_depth(
-                node.sdfg, w_d_map, analyze_tasklet, {}, equality_subs, {}, detailed_analysis
+                node.sdfg, w_d_map, analyze_tasklet, {}, known_facts(node.sdfg), detailed_analysis
             )
 
             nsdfg_work, nsdfg_depth = (
                 nsdfg_work.subs(nested_syms),
                 nsdfg_depth.subs(nested_syms),
-            )  # We cannot use assumptions for nested sdfg analysis. It interfers with the global assumptions. We thus substitute afterwards
-            nsdfg_work, nsdfg_depth = do_initial_subs(nsdfg_work, nsdfg_depth, equality_subs, subs1)
+            )  # The assumptions name symbols of the outer SDFG, so they apply only after the substitution
+            nsdfg_work, nsdfg_depth = simplify_work_depth(nsdfg_work, nsdfg_depth, facts)
 
             # add up work for whole state, but also save work for this nested SDFG in w_d_map
             work += nsdfg_work
@@ -1211,13 +1198,8 @@ def scope_work_depth(
                 # TODO: This symbol should now appear in the VS code extension in the SDFG analysis tab,
                 # such that the user can define its value. But it doesn't...
                 # How to achieve this?
-                try:
-                    top_level_sdfg.add_symbol(f"{node.name}_work", dtypes.int64)
-                except FileExistsError:
-                    # Such a library node was already encountered by the analysis.
-                    # Hence, we don't need to add anyting.
-                    pass
-                lib_node_work = symbol(f"{node.name}_work", positive=True)
+                top_level_sdfg.add_symbol(f"{node.name}_work", dtypes.int64)
+                lib_node_work = symbol(f"{node.name}_work")
             lib_node_depth = pystr_to_symbolic(-1)
             if analyze_tasklet != get_tasklet_work:
                 # we are analyzing depth
@@ -1225,12 +1207,9 @@ def scope_work_depth(
                     lib_node_depth = LIBNODES_TO_DEPTH[type(node)](node, symbols, state)
                 except KeyError:
                     top_level_sdfg = state.parent
-                    try:
-                        top_level_sdfg.add_symbol(f"{node.name}_depth", dtypes.int64)
-                    except FileExistsError:
-                        pass
-                    lib_node_depth = symbol(f"{node.name}_depth", positive=True)
-            lib_node_work, lib_node_depth = do_initial_subs(lib_node_work, lib_node_depth, equality_subs, subs1)
+                    top_level_sdfg.add_symbol(f"{node.name}_depth", dtypes.int64)
+                    lib_node_depth = symbol(f"{node.name}_depth")
+            lib_node_work, lib_node_depth = simplify_work_depth(lib_node_work, lib_node_depth, facts)
             work += lib_node_work
             w_d_map[get_uuid(node, state)] = (lib_node_work, lib_node_depth)
 
@@ -1241,8 +1220,8 @@ def scope_work_depth(
         # triangular map whose inner bound is the outer parameter -- is summed, not multiplied.
         if isinstance(entry, nd.MapEntry):
             for param, (begin, end, step) in zip(entry.map.params, entry.map.range):
-                work = accumulate_over_range(work, pystr_to_symbolic(param), begin, end, step, equality_subs, subs1)
-            work = simplify(work)
+                work = accumulate_over_range(work, pystr_to_symbolic(param), begin, end, step, facts)
+            work = simplify(work, facts)
         else:
             warnings.warn("Only Map scopes are supported in work analysis; assuming 1 iteration.")
 
@@ -1273,7 +1252,7 @@ def scope_work_depth(
             if in_edge is not None:
                 visited.add(in_edge)
 
-            n_depth = simplify(in_depth + w_d_map[get_uuid(node, state)][1])
+            n_depth = simplify(in_depth + w_d_map[get_uuid(node, state)][1], facts)
 
             if node in depth_map:
                 depth_map[node] = sp.Max(depth_map[node], n_depth)
@@ -1335,8 +1314,7 @@ def state_work_depth(
     w_d_map: dict[str, sp.Expr],
     analyze_tasklet,
     symbols,
-    equality_subs,
-    subs1,
+    facts: Facts,
     detailed_analysis=False,
 ) -> tuple[sp.Expr, sp.Expr]:
     """
@@ -1349,13 +1327,10 @@ def state_work_depth(
     :param detailed_analysis: If True, detailed analysis gets used. For each branch, we keep track of its condition
     and work depth values for both branches. If False, the worst-case branch is taken. Discouraged to use on bigger SDFGs,
     as computation time sky-rockets, since expression can became HUGE (depending on number of branches etc.).
-    :param equality_subs: Substitution dict taking care of the equality assumptions.
-    :param subs1: First substitution dict for greater/lesser assumptions.
+    :param facts: What is known about the symbols.
     :return: A tuple containing the work and depth of the state.
     """
-    work, depth = scope_work_depth(
-        state, w_d_map, analyze_tasklet, symbols, equality_subs, subs1, None, detailed_analysis
-    )
+    work, depth = scope_work_depth(state, w_d_map, analyze_tasklet, symbols, facts, None, detailed_analysis)
     return work, depth
 
 
@@ -1373,10 +1348,11 @@ def analyze_sdfg(
     :param sdfg: The SDFG to analyze.
     :param w_d_map: Dictionary of SDFG elements to (work, depth) tuples. Result will be saved in here.
     :param analyze_tasklet: Function used to analyze tasklet nodes. Analyzes either just work, work and depth or average parallelism.
-    :param assumptions: List of strings. Each string corresponds to one assumption for some symbol, e.g. 'N>5'.
+    :param assumptions: Comparisons that hold for the symbols, such as ``"N>5"`` or ``"N==M"``.
     :param detailed_analysis: If True, detailed analysis gets used. For each branch, we keep track of its condition
     and work depth values for both branches. If False, the worst-case branch is taken. Discouraged to use on bigger SDFGs,
     as computation time sky-rockets, since expression can became HUGE (depending on number of branches etc.).
+    :raise ValueError: If an assumption is not a comparison.
     """
     # deepcopy such that original sdfg not changed
     sdfg = deepcopy(sdfg)
@@ -1401,9 +1377,7 @@ def analyze_sdfg(
     pipeline = FixedPointPipeline([StrictSymbolSSA()])
     pipeline.apply_pass(sdfg, {})
     static_symbol_mapping = get_static_symbols(sdfg)
-    array_symbols = get_array_size_symbols(sdfg)
-    # parse assumptions
-    equality_subs, all_subs = parse_assumptions(assumptions if assumptions is not None else [], array_symbols)
+    facts = known_facts(sdfg, [as_relation(assumption) for assumption in assumptions or []])
 
     # Run state propagation (which recurses into nested SDFGs). This is necessary to determine the number of times
     # each state will be executed, or to determine upper bounds for that number (such as in the case of branching)
@@ -1411,30 +1385,13 @@ def analyze_sdfg(
 
     # Analyze the work and depth of the SDFG.
     symbols = {}
-    control_flow_region_work_depth(
-        sdfg,
-        w_d_map,
-        analyze_tasklet,
-        symbols,
-        equality_subs,
-        all_subs[0][0] if len(all_subs) > 0 else {},
-        detailed_analysis,
-    )
+    control_flow_region_work_depth(sdfg, w_d_map, analyze_tasklet, symbols, facts, detailed_analysis)
 
     for k, (v_w, v_d) in w_d_map.items():
         # The symeval replaces nested SDFG symbols with their global counterparts.
-        v_w, v_d = do_subs(v_w, v_d, all_subs)
-        v_w = symeval(v_w, symbols)
-        v_d = symeval(v_d, symbols)
-        w_d_map[k] = (v_w, v_d)
-
-    for (
-        k,
-        v,
-    ) in w_d_map.items():
         w_d_map[k] = (
-            (v[0].subs(static_symbol_mapping).subs(equality_subs[1])),
-            (v[1].subs(static_symbol_mapping).subs(equality_subs[1])),
+            symeval(v_w, symbols).subs(static_symbol_mapping),
+            symeval(v_d, symbols).subs(static_symbol_mapping),
         )
 
     if analyze_tasklet == get_tasklet_work_depth:
@@ -1442,42 +1399,23 @@ def analyze_sdfg(
             k,
             v,
         ) in w_d_map.items():
-            w_d_map[k] = ((simplify(v[0])), (simplify(v[1])))
+            w_d_map[k] = simplify_work_depth(*v, facts)
     elif analyze_tasklet == get_tasklet_work:
         for (
             k,
             v,
         ) in w_d_map.items():
-            w_d_map[k] = simplify(v[0])
+            w_d_map[k] = simplify_conditions(v[0], facts)
     elif analyze_tasklet == get_tasklet_avg_par:
         for (
             k,
             v,
         ) in w_d_map.items():
-            w_d_map[k] = simplify(v[0] / v[1]) if (v[1]) != 0 else 0  # work / depth = avg par
+            w_d_map[k] = simplify_conditions(v[0] / v[1], facts) if (v[1]) != 0 else 0  # work / depth = avg par
 
     result_whole_sdfg = w_d_map[get_uuid(sdfg)]
 
     return result_whole_sdfg
-
-
-def do_subs(work, depth, all_subs):
-    """
-    Handles all substitutions beyond the equality substitutions and the first substitution.
-    :param work: Some work expression.
-    :param depth: Some depth expression.
-    :param all_subs: List of substitution pairs to perform.
-    :return: Work depth expressions after doing all substitutions.
-    """
-    # first do subs2 of first sub
-    # then do all the remaining subs
-    subs2 = all_subs[0][1] if len(all_subs) > 0 else {}
-    work, depth = simplify(pystr_to_symbolic(work).subs(subs2)), simplify(pystr_to_symbolic(depth).subs(subs2))
-    for i in range(1, len(all_subs)):
-        subs1, subs2 = all_subs[i]
-        work, depth = simplify(work.subs(subs1)), simplify(depth.subs(subs1))
-        work, depth = simplify(work.subs(subs2)), simplify(depth.subs(subs2))
-    return work, depth
 
 
 ################################################################################

@@ -407,25 +407,28 @@ def reject_overlapping_output(
     :param accumulator: The input the node updates in place, legal on exactly the output's subset.
     """
     write = sdutil.out_edge_with_name(node, state, output).data
+    facts = state.facts_at(node)
     for edge in state.in_edges(node):
         read = edge.data
         if read.data != write.data or (edge.dst_conn == accumulator and read.subset == write.subset):
             continue
-        if subsets.intersects(read.subset, write.subset) is True:
+        if subsets.intersects(read.subset, write.subset, facts) is symbolic.Truth.TRUE:
             raise ValueError(f"{node.label}: {output} overlaps {edge.dst_conn} on {read.data}")
 
 
 def connector_sdfg(node: nodes.LibraryNode, state: "dace.SDFGState", sdfg: "dace.SDFG") -> "dace.SDFG":
     """A nested SDFG with one array per connector of ``node``, in the shape and strides of its :func:`operand`."""
     nsdfg = dace.SDFG(f"{node.label}_sdfg")
+    defined = state.symbols_defined_at(node)
     for connector in dict.fromkeys([*node.in_connectors, *node.out_connectors]):
         if connector in SCALE_CONNECTORS:
             continue
         desc, shape, strides = operand(node, state, sdfg, connector)
+        for name in sorted(symbolic.symlist([*shape, *strides]).keys() & defined.keys() - nsdfg.symbols.keys()):
+            nsdfg.add_symbol(name, defined[name])
         nsdfg.add_array(connector, shape, desc.dtype, desc.storage, strides=strides)
     add_scale_scalars(nsdfg, node, state, sdfg)
     # A C++ tasklet hides the symbols it names from inference: declare what the node reads, typed as where it sits
-    defined = state.symbols_defined_at(node)
     for name in sorted(node.free_symbols - nsdfg.symbols.keys()):
         if name in defined:
             nsdfg.add_symbol(name, defined[name])

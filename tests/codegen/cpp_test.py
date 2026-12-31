@@ -198,6 +198,7 @@ def test_pointer_argument_keeps_a_decimal_literal():
     # expression a pointer argument carries: `&A[(0.5 * j)]` became `&A[(0->5 * j)]`.
     N = symbol("N")
     nsdfg = SDFG("inner")
+    nsdfg.add_symbol("j", dtypes.int64)
     nsdfg.add_array("a", [1], dtypes.float64)
     nstate = nsdfg.add_state()
     tasklet = nstate.add_tasklet("z", {}, {"o"}, "o = 1.0")

@@ -7,8 +7,9 @@ import sympy as sp
 from pytest import raises
 
 import dace
+from dace import symbolic
 from dace.frontend.python.parser import DaceProgram
-from dace.sdfg.performance_evaluation.assumptions import ContradictingAssumptions
+from dace.libraries.blas import Ger
 from dace.sdfg.performance_evaluation.helpers import get_uuid
 from dace.sdfg.performance_evaluation.work_depth import (
     analyze_sdfg,
@@ -16,7 +17,6 @@ from dace.sdfg.performance_evaluation.work_depth import (
     count_depth_code,
     get_tasklet_avg_par,
     get_tasklet_work_depth,
-    parse_assumptions,
 )
 from dace.sdfg.state import LoopRegion
 from dace.sdfg.utils import inline_control_flow_regions
@@ -230,22 +230,12 @@ work_depth_test_cases: dict[str, tuple[DaceProgram, tuple[SymbolicType, Symbolic
     ),
     "sequential_ifs": (sequntial_ifs, (sp.Max(N + 1, M) + sp.Max(N + 1, M + 1), sp.Max(1, M) + 1)),
     "reduction_library_node": (reduction_library_node, (456, sp.log(456) / sp.log(2))),
-    "reduction_library_node_symbolic": (reduction_library_node_symbolic, (N, sp.log(sp.Max(1, N)) / sp.log(2))),
+    "reduction_library_node_symbolic": (reduction_library_node_symbolic, (N, sp.log(N) / sp.log(2))),
     "gemm_library_node": (gemm_library_node, (2 * 456 * 200 * 111, sp.log(200) / sp.log(2))),
-    "gemm_library_node_symbolic": (
-        gemm_library_node_symbolic,
-        (2 * M * K * N, sp.Max(1, sp.log(sp.Max(1, K)) / sp.log(2))),
-    ),
+    "gemm_library_node_symbolic": (gemm_library_node_symbolic, (2 * M * K * N, sp.Max(1, sp.log(K) / sp.log(2)))),
     "loop_var_dependent_work": (
         loop_var_dependent_work,
-        (
-            N**2,
-            N
-            + sp.Sum(
-                sp.log(dace.symbol("_p_i", nonnegative=True) + 1), (dace.symbol("_p_i", nonnegative=True), 0, N - 1)
-            )
-            / sp.log(2),
-        ),
+        (N**2, N + sp.Sum(sp.log(dace.symbol("i") + 1), (dace.symbol("i"), 0, N - 1)) / sp.log(2)),
     ),
 }
 
@@ -292,12 +282,9 @@ tests_cases_avg_par = {
     "unbounded_while_do": (unbounded_while_do, N),
     "unbounded_nonnegify": (unbounded_nonnegify, N),
     "reduction_library_node": (reduction_library_node, 456 / (sp.log(456) / sp.log(2))),
-    "reduction_library_node_symbolic": (reduction_library_node_symbolic, N * sp.log(2) / sp.log(sp.Max(1, N))),
+    "reduction_library_node_symbolic": (reduction_library_node_symbolic, N * sp.log(2) / sp.log(N)),
     "gemm_library_node": (gemm_library_node, 2 * 456 * 200 * 111 / (sp.log(200) / sp.log(2))),
-    "gemm_library_node_symbolic": (
-        gemm_library_node_symbolic,
-        2 * K * M * N / sp.Max(1, sp.log(sp.Max(1, K)) / sp.log(2)),
-    ),
+    "gemm_library_node_symbolic": (gemm_library_node_symbolic, 2 * K * M * N / sp.Max(1, sp.log(K) / sp.log(2))),
 }
 
 
@@ -407,12 +394,11 @@ assumptions_tests = [
     (sp.Max(x, 11) + sp.Max(a, 5), ["a==b", "b==c", "c==x", "b==7"], 18),
     (sp.Max(x, y), ["y>x", "y==1000"], 1000),
     (sp.Max(x, y), ["y<x", "y==1000"], x),
-    # This test is not working yet and is here as an example of what can still be improved in the assumption system.
-    # Further details in the TODO in the parse_assumptions method.
-    # (sp.Max(M, N), ['N>0', 'N<5', 'M>5'], M)
+    # Needs the deduced M > N
+    (sp.Max(M, N), ["N>0", "N<5", "M>5"], M),
 ]
 
-# These assumptions should trigger the ContradictingAssumptions exception.
+# These assumptions contradict each other.
 tests_for_exception = [
     ["x>10", "x<9"],
     ["x==y", "x>10", "y<9"],
@@ -423,20 +409,17 @@ tests_for_exception = [
 
 @pytest.mark.parametrize("expr,assums,res", assumptions_tests)
 def test_assumption_system(expr: sp.Expr, assums: list[str], res: sp.Expr):
-    equality_subs, all_subs = parse_assumptions(assums, set())
-    expr = expr.subs(equality_subs[0])
-    expr = expr.subs(equality_subs[1])
-    for subs1, subs2 in all_subs:
-        expr = expr.subs(subs1)
-        expr = expr.subs(subs2)
-    assert expr == res
+    facts = symbolic.Facts(map(symbolic.as_relation, assums), frozenset())
+    simplified, res = simplify(expr, facts), sp.sympify(res)
+    # Equal under the assumptions, whichever of equal symbols the result is written in
+    assert not (simplified.atoms(sp.Max) | simplified.atoms(sp.Min)) - (res.atoms(sp.Max) | res.atoms(sp.Min))
+    assert symbolic.ask(symbolic.Relation(symbolic.RelationKind.EQ, simplified, res), facts) is symbolic.Truth.TRUE
 
 
 @pytest.mark.parametrize("assumptions", tests_for_exception)
 def test_assumption_system_contradictions(assumptions):
-    # check that the Exception gets raised.
-    with raises(ContradictingAssumptions):
-        parse_assumptions(assumptions, set())
+    with raises(symbolic.InconsistentPremisesError):
+        symbolic.Facts(map(symbolic.as_relation, assumptions), frozenset())
 
 
 def test_depth_counter_vs_work_counter():
@@ -558,6 +541,69 @@ x += 3
     assert count_depth_code(code14) == 4, "Depth should be 4"
 
 
+# Reproducer: equality assumptions left sums and maxima unevaluated (work_depth.py, symbolic.simplify)
+def test_equality_assumptions_evaluate_the_result():
+    n = dace.symbol("n")
+
+    @dace.program
+    def program(A: dace.float64[n], B: dace.float64[n]):
+        for i in range(n):
+            if A[0] > 0:
+                for j in range(i):
+                    B[j] = A[j] * 2
+            else:
+                for j in range(5):
+                    B[j] = A[j] + 1
+
+    assert analyze_sdfg(program.to_sdfg(), {}, get_tasklet_work_depth, ["n==8"]) == (43, 43)
+    facts = symbolic.Facts(map(symbolic.as_relation, ["y<x", "y==3"]), frozenset())
+    assert simplify(sp.Max(x, y), facts) == x
+
+
+# Reproducer: the depth of a library node in a nested SDFG lost its sign (work_depth.py)
+def test_unknown_depth_of_a_nested_library_node_stays_positive():
+    inner = dace.SDFG("inner")
+    outer = dace.SDFG("outer")
+    for sdfg in (inner, outer):
+        sdfg.add_symbol("n", dace.int64)
+        for name in ("x", "y"):
+            sdfg.add_array(name, ["n"], dace.float64)
+        for name in ("A", "R"):
+            sdfg.add_array(name, ["n", "n"], dace.float64)
+
+    state = inner.add_state()
+    ger = Ger("ger", n="n", m="n")
+    for name in ("x", "y", "A"):
+        state.add_edge(state.add_read(name), None, ger, f"_{name}", inner.make_array_memlet(name))
+    state.add_edge(ger, "_res", state.add_write("R"), None, inner.make_array_memlet("R"))
+
+    state = outer.add_state()
+    node = state.add_nested_sdfg(inner, {"x", "y", "A"}, {"R"}, {"n": "n"})
+    for name in ("x", "y", "A"):
+        state.add_edge(state.add_read(name), None, node, name, outer.make_array_memlet(name))
+    state.add_edge(node, "R", state.add_write("R"), None, outer.make_array_memlet("R"))
+
+    result = analyze_sdfg(outer, {}, get_tasklet_work_depth, [])
+    assert result == (dace.symbol("ger_work"), dace.symbol("ger_depth"))
+
+
+# Reproducer (never remove): assumptions no longer decided comparisons (work_depth.py) (#2673)
+@pytest.mark.parametrize("assumption, avg_par, work", [("N>M", M, N), ("M>N", N, M)])
+def test_assumptions_decide_comparisons(assumption: str, avg_par: sp.Expr, work: sp.Expr):
+    @dace.program
+    def larger_branch(x: dace.float64[N], y: dace.float64[M]):
+        if N > M:
+            for i in dace.map[0:N]:
+                x[i] = x[i] + 1
+        else:
+            for i in dace.map[0:M]:
+                y[i] = y[i] + 1
+
+    sdfg = larger_branch.to_sdfg()
+    assert analyze_sdfg(sdfg, {}, get_tasklet_avg_par, [assumption]) == avg_par
+    assert analyze_sdfg(sdfg, {}, get_tasklet_work_depth, [assumption], detailed_analysis=True) == (work, 1)
+
+
 if __name__ == "__main__":
     test_map_write_conflict_work(False)
     test_map_write_conflict_work(True)
@@ -574,3 +620,7 @@ if __name__ == "__main__":
         test_assumption_system_contradictions(assumptions)
 
     test_depth_counter_vs_work_counter()
+    test_equality_assumptions_evaluate_the_result()
+    test_unknown_depth_of_a_nested_library_node_stays_positive()
+    test_assumptions_decide_comparisons("N>M", M, N)
+    test_assumptions_decide_comparisons("M>N", N, M)

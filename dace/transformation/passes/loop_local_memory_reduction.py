@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import copy
 from typing import Any
@@ -248,6 +248,7 @@ class LoopLocalMemoryReduction(ppl.Pass):
     ) -> list[int | None]:
         k_values = []
         max_indices = self._get_max_indices_before_loop(array_name, sdfg, loop)
+        facts = loop.facts_at()
 
         # For each dimension
         for dim in range(len(read_indices[0])):
@@ -292,15 +293,18 @@ class LoopLocalMemoryReduction(ppl.Pass):
             if cond in (False, sp.false):
                 cond = self._writes_precede_reads(array_name, loop)
 
-            # Add positive symbol assumption
-            if self.assume_positive_symbols and issymbolic(cond):
-                pos_syms = {s: sp.Symbol(s.name, positive=True) for s in cond.free_symbols}
-                cond = cond.xreplace(pos_syms)
+            if issymbolic(cond):
+                query, symbols = symbolic.as_relation(cond), cond.free_symbols
+                cond = symbolic.holds(query, facts)
+                # Facts that contradict the assumption prove nothing together with it
+                if not cond and self.assume_positive_symbols:
+                    positive = [symbolic.predicate_relation(symbolic.Predicate.POSITIVE, s) for s in symbols]
+                    known = symbolic.Facts((*facts.relations, *positive), facts.integers, check=False)
+                    cond = symbolic.holds(query, known)
 
             # Take maximum from previous accesses into account
             try:
                 k = sp.Max(span, max_indices[dim])
-                not cond  # XXX: This ensures the condition can be evaluated. Do not remove.
             except TypeError:
                 k_values.append(None)
                 continue
@@ -499,7 +503,10 @@ class LoopLocalMemoryReduction(ppl.Pass):
         step = symbolic.resolve_symbol_to_constant(loop_analysis.get_loop_stride(loop), sdfg)
         a = a_values.pop() * step
         if a != 0 and any(
-            i[1] % a != 0 for il in collapsed_read_indices + collapsed_all_write_indices for i in il if i[0] != 0
+            not symbolic.is_multiple(i[1], a)
+            for il in collapsed_read_indices + collapsed_all_write_indices
+            for i in il
+            if i[0] != 0
         ):
             return
 

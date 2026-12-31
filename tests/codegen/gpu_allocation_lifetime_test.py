@@ -63,7 +63,6 @@ def _kernel(kind: str, storage: StorageType, lifetime: AllocationLifetime, name:
         body.add_nedge(block_entry, write, dace.Memlet())
         body.add_memlet_path(read, block_exit, body.add_access("A"), src_conn="out", memlet=dace.Memlet("A[i]"))
     else:
-        nested.add_symbol("t", dace.int64)
         loop = LoopRegion("loop", "t < 3", "t", "t = 0", "t = t + 1")
         nested.add_node(loop, is_start_block=True)
         body = loop.add_state("body", is_start_block=True)

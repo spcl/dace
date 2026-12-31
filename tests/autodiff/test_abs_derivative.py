@@ -15,7 +15,7 @@ N = 6
 @pytest.mark.parametrize("dtype", [dace.float16, dace.float32, dace.float64])
 def test_connector_symbol_float_is_real(dtype):
     sym = ad_utils.connector_symbol("x", dtype)
-    assert sym.dtype == dtype
+    assert sym.declaration.dtype == dtype
     assert sym.is_real is True
     assert sym.is_integer is None
     assert sp.Abs(sym).diff(sym) == sp.sign(sym)
@@ -25,15 +25,15 @@ def test_connector_symbol_float_is_real(dtype):
 @pytest.mark.parametrize("dtype", [dace.complex64, dace.complex128])
 def test_connector_symbol_complex_is_not_real(dtype):
     sym = ad_utils.connector_symbol("z", dtype)
-    assert sym.dtype == dtype
     assert sym.is_real is None
 
 
 @pytest.mark.autodiff
 @pytest.mark.parametrize("dtype", [None, dace.dtypes.typeclass(None)])
 def test_connector_symbol_unknown_dtype(dtype):
+    """Every DaCe symbol is real. That it is an integer needs a declaration."""
     sym = ad_utils.connector_symbol("u", dtype)
-    assert sym.is_real is None
+    assert sym.is_real is True
     assert sym.is_integer is None
 
 
@@ -192,8 +192,54 @@ def test_non_differentiable_mul_raises_autodiff_exception():
         add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["loss"], simplify=False)
 
 
+# Reproducer (never remove): a complex connector got a DaCe symbol, which only stands for a real scalar and raised
+@pytest.mark.autodiff
+def test_product_of_complex_values():
+    """The gradient of a complex product is the other factor."""
+    sdfg = dace.SDFG("complex_product_derivative")
+    for name in ("x", "w", "y"):
+        sdfg.add_array(name, [N], dace.complex128)
+    sdfg.add_array("loss", [1], dace.complex128)
+    state = sdfg.add_state()
+    y = state.add_access("y")
+    state.add_mapped_tasklet(
+        "product",
+        dict(i=f"0:{N}"),
+        dict(a=dace.Memlet("x[i]"), b=dace.Memlet("w[i]")),
+        "c = a * b",
+        dict(c=dace.Memlet("y[i]")),
+        external_edges=True,
+        output_nodes={"y": y},
+    )
+    state.add_mapped_tasklet(
+        "sum",
+        dict(i=f"0:{N}"),
+        dict(a=dace.Memlet("y[i]")),
+        "c = a",
+        dict(c=dace.Memlet("loss[0]", wcr="lambda u, v: u + v")),
+        external_edges=True,
+        input_nodes={"y": y},
+    )
+
+    add_backward_pass(sdfg=sdfg, inputs=["x"], outputs=["loss"])
+
+    x = np.arange(N) + 1j
+    w = 2.0 - 1j * np.arange(N)
+    gradient_x = np.zeros(N, dtype=np.complex128)
+    sdfg(
+        x=x,
+        w=w,
+        y=np.zeros(N, dtype=np.complex128),
+        loss=np.zeros(1, dtype=np.complex128),
+        gradient_x=gradient_x,
+        gradient_loss=np.ones(1, dtype=np.complex128),
+    )
+    assert np.allclose(gradient_x, w)
+
+
 if __name__ == "__main__":
     test_abs_derivative_api(dace.float64, np.float64)
     test_abs_derivative_frontend()
     test_max_derivative_heaviside()
     test_non_differentiable_mul_raises_autodiff_exception()
+    test_product_of_complex_values()

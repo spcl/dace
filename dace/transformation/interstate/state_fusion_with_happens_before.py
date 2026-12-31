@@ -4,7 +4,7 @@
 import networkx as nx
 
 from dace import data as dt
-from dace import memlet, properties, sdfg, subsets
+from dace import memlet, properties, sdfg, subsets, symbolic
 from dace.config import Config
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
@@ -277,6 +277,7 @@ class StateFusionExtended(transformation.MultiStateTransformation):
 
             # Find source/sink (data) nodes
             top1, top2 = top_level_nodes(first_state), top_level_nodes(second_state)
+            facts = first_state.facts_at()
             first_input = in_state_order(
                 [n for n in first_state.source_nodes() if isinstance(n, nodes.AccessNode)], first_order
             )
@@ -321,7 +322,11 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                 if e.data.wcr is None or e.data.data not in first_written:
                     continue
                 wsub = e.data.get_dst_subset(e, second_state) or e.data.subset
-                if wsub is not None and all(subsets.intersects(wsub, fs) is False for fs in first_written[e.data.data]):
+                # A scope in the second state may hide names of the first state
+                known = facts if e.dst in top2 else symbolic.Facts.none()
+                if wsub is not None and all(
+                    subsets.intersects(wsub, fs, known) is symbolic.Truth.FALSE for fs in first_written[e.data.data]
+                ):
                     continue
                 seed = sdfg.arrays[e.data.data]
                 accumulated = second_state.memlet_path(e)[-1].dst
@@ -404,7 +409,10 @@ class StateFusionExtended(transformation.MultiStateTransformation):
                             return False
                     if ordered_by_existing_dataflow(consumers, we):
                         continue
-                    if any(subsets.intersects(wsub, rs) is not False for rs in first_read_subsets[wnode.data]):
+                    if any(
+                        subsets.intersects(wsub, rs, facts) is not symbolic.Truth.FALSE
+                        for rs in first_read_subsets[wnode.data]
+                    ):
                         if consumers:
                             self._connections_to_make.append(("war", consumers, [wnode]))
                         break

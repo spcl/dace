@@ -146,6 +146,14 @@ def test_a_real_transform_outputs_the_halved_shape_and_real_type():
     assert returned.dtype == dace.float64 and returned.shape[1] == 9
 
 
+def test_irfft_of_the_default_length_reads_the_input_extent_unchanged():
+    sdfg = irfft_of_rows.to_sdfg(simplify=False)
+    state, node = next((s, n) for n, s in sdfg.all_nodes_recursive() if isinstance(n, IFFT))
+    source = next(iter(state.in_edges(node))).data.data
+    assert source == "x"
+    assert [str(extent) for extent in sdfg.arrays[source].shape] == ["M", "N"]
+
+
 def test_rfft_refuses_a_complex_input():
 
     @dace.program
@@ -369,3 +377,4 @@ if __name__ == "__main__":
     test_a_typed_extent_is_not_resized_to_itself()
     test_a_one_point_axis_is_a_scaled_copy()
     test_norm_none_is_backward()
+    test_irfft_of_the_default_length_reads_the_input_extent_unchanged()

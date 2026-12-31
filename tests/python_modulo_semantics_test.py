@@ -101,11 +101,8 @@ def test_a_symbolic_modulo_reads_back_from_its_string_with_its_own_rounding():
 
 
 def test_the_c_modulo_of_a_nonnegative_dividend_and_a_positive_divisor_is_sympy_mod():
-    """The two roundings agree there, so simplification sees a single form."""
-    k = dace.symbol("k", nonnegative=True)
-    m = dace.symbol("m", positive=True)
-
-    assert isinstance(symbolic.pystr_to_symbolic("CMod(k, m)", symbol_map={"k": k, "m": m}), sympy.Mod)
+    k, m = dace.symbol("k"), dace.symbol("m")
+    assert isinstance(symbolic.CMod(sympy.Abs(k), m**2 + 1), sympy.Mod)
 
 
 def test_the_floored_spellings_are_one_sympy_mod_and_simplify_as_one():
@@ -118,7 +115,8 @@ def test_the_floored_spellings_are_one_sympy_mod_and_simplify_as_one():
     ]
 
     assert spellings == [sympy.Mod(I, m)] * 3
-    assert symbolic.pystr_to_symbolic("FtnModulo(2*I, 2)", symbol_map=symbols) == 0
+    integers = symbolic.Facts((), frozenset({"I"}))
+    assert symbolic.simplify(symbolic.pystr_to_symbolic("FtnModulo(2*I, 2)", symbol_map=symbols), integers) == 0
 
 
 def test_the_truncating_spellings_simplify_only_where_truncation_allows():

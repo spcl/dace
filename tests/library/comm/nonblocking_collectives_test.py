@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace import symbolic
 from dace.libraries import comm
 from dace.libraries.comm import communicators
 from dace.memlet import Memlet
@@ -45,6 +46,8 @@ def _nonblocking_sdfg(
     """``node`` starts in the first state, writing its request; a ``Wait`` completes it in the second state, ordered
     before the readers of the output through its ordering connectors."""
     sdfg = dace.SDFG(name)
+    for size_symbol in symbolic.symlist([symbolic.pystr_to_symbolic(size) for size in (in_size, out_size)]):
+        sdfg.add_symbol(size_symbol, dace.int32)
     start = sdfg.add_state("start")
     kwargs = {} if storage is None else {"storage": storage}
     sdfg.add_array("inbuf", [in_size], dace.float64, **kwargs)

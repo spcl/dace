@@ -1,4 +1,4 @@
-# Copyright 2019-2022 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import copy
 import functools
@@ -21,6 +21,7 @@ from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.common import DaceSyntaxError, SDFGClosure, SDFGConvertible, StringLiteral
 from dace.sdfg import SDFG
+from dace.sdfg.symbol_repo import SymbolRepo
 
 
 class DaceRecursionError(Exception):
@@ -236,6 +237,17 @@ class ConditionalCodeResolver(ast.NodeTransformer):
 
             # Check symbolic conditions separately
             if isinstance(result, sympy.Basic):
+                # The declarations of the program's symbols may decide a comparison
+                relation = symbolic.comparison_relation(result)
+                if relation is not None:
+                    values = [v for v in self.globals_and_locals.values() if isinstance(v, symbolic.symbol)]
+                    declared = SymbolRepo(
+                        {v.name: v.declaration.dtype for v in values},
+                        {v.name: v.declaration.predicates for v in values},
+                    )
+                    truth = symbolic.ask(relation, declared.facts())
+                    if truth is not symbolic.Truth.UNKNOWN:
+                        return node.body if truth is symbolic.Truth.TRUE else node.orelse
                 if result == True:
                     # Only return "if" body
                     return node.body
