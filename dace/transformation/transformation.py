@@ -78,12 +78,6 @@ class TransformationBase(ppl.Pass):
         return True
 
 
-@functools.lru_cache(maxsize=1024)
-def _pattern_node_ids(transformation: type["PatternTransformation"], expr_index: int) -> dict["PatternNode", int]:
-    """The ID of each node in a pattern of a transformation. Creating the pattern takes longer than most checks."""
-    return {node: i for i, node in enumerate(transformation.expressions()[expr_index].nodes())}
-
-
 @make_properties
 class PatternTransformation(TransformationBase):
     """
@@ -221,7 +215,7 @@ class PatternTransformation(TransformationBase):
         self.cfg_id = cfg_id
         self.state_id = state_id
         if not override:
-            node_ids = _pattern_node_ids(type(self), expr_index)
+            node_ids = self._pattern_node_ids(expr_index)
             for value in subgraph.values():
                 if not isinstance(value, int):
                     raise TypeError("All values of subgraph dictionary must be instances of int.")
@@ -314,6 +308,18 @@ class PatternTransformation(TransformationBase):
             if isinstance(getattr(cls, k), PatternNode)
             or (k.startswith("_") and isinstance(getattr(cls, k), (nd.Node, SDFGState)))
         }
+
+    @classmethod
+    @functools.lru_cache(maxsize=1024)
+    def _pattern_node_ids(cls, expr_index: int) -> dict["PatternNode", int]:
+        """
+        Returns the ID of each node in a pattern of this transformation. The result is cached, because creating the
+        pattern takes longer than most checks. Subclasses whose patterns can change must override this method.
+
+        :param expr_index: The list index from `PatternTransformation.expressions`.
+        :return: A dictionary mapping between pattern nodes and their IDs in the pattern.
+        """
+        return {node: i for i, node in enumerate(cls.expressions()[expr_index].nodes())}
 
     @classmethod
     def _can_be_applied_and_apply(
@@ -733,6 +739,11 @@ class ExpandTransformation(PatternTransformation):
     @classmethod
     def expressions(clc):
         return [sdutil.node_path_graph(clc._match_node)]
+
+    @classmethod
+    def _pattern_node_ids(cls, expr_index: int) -> dict[PatternNode, int]:
+        # Not cached: ``_match_node`` changes when an expansion is registered for, or applied to, another node
+        return {cls._match_node: 0}
 
     def can_be_applied(self, graph: gr.OrderedMultiDiConnectorGraph, expr_index: int, sdfg, permissive: bool = False):
         # All we need is the correct node
