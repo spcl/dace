@@ -506,5 +506,27 @@ def test_imports_of_one_package():
     assert np.allclose(A, np.sin(0.5))
 
 
+@dace.program
+def _add_one(values: dace.float64[4]):
+    return values + 1
+
+
+@dace.program
+def _parameter_named_as_builtin(input: dace.float64[4]):
+    return _add_one(input) * 2
+
+
+def test_parameter_with_the_name_of_a_builtin():
+    """A called program passes on a parameter that has the name of a built-in function."""
+
+    @dace.program(no_callbacks=True)
+    def program(A: dace.float64[4]):
+        return _parameter_named_as_builtin(A)
+
+    A = np.full(4, 0.5)
+    for _ in range(2):
+        assert np.allclose(program(A), 3.0)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

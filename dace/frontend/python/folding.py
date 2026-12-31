@@ -220,6 +220,8 @@ class Namespace:
                 result.append((name, "constant"))
             elif source is self.imported:
                 result.append((name, "import", id(self.function.__code__)))
+            elif source is self.values and name not in source:
+                result.append((name, "parameter"))  # A parameter without a value when the program is parsed
             elif source is self.values or source is self.kept:
                 result.append((name, "value", id(source[name])))
             else:
