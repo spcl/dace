@@ -8,6 +8,7 @@ placed on a path that does not need it:
 
 * a loop is entered where its body first uses each container, and every path back to the header (the end of the
   body, ``continue``) and out of it (``break``) restores that location, so the loop's copy-in runs once;
+  A container that the loop reads on both sides and never writes is copied before the loop, and then valid on both.
   A container with no location at the loop entry ends each iteration on the side it is stored on;
 * the arms of a conditional meet where the first arm leaves each container, or where it was before the
   conditional if no ``else`` makes the arms exhaustive; every other arm copies at its end;
@@ -73,6 +74,8 @@ class Placement:
         # run of kernels stays free of host states, which GPUPersistentKernel needs.
         self.seen: OrderedSet[str] = OrderedSet()
         self.at_entry = True
+        # Containers that a loop around the current block only reads, and that are up to date on both sides.
+        self.on_both_sides: OrderedSet[str] = OrderedSet()
         # A transient that outlives the call is found, and left, where the program uses it first.
         first: Where = {}
         self.first_uses(sdfg, first)
@@ -117,6 +120,7 @@ class Placement:
             elif isinstance(block, ControlFlowRegion):
                 current, _ = self.walk(block, current, loop_entry)
             if current is None:
+                region.remove_nodes_from(blocks[index + 1 :])  # no path reaches them
                 return None, block
             self.at_entry = self.at_entry and isinstance(block, SDFGState)
         return current, blocks[-1]
@@ -139,9 +143,32 @@ class Placement:
         self.first_uses(loop, entry)
         self.move(where, entry, region, loop, before=True)
         loop.replace_meta_accesses(self.twins.host_names(reads))
+        read_only = self.read_on_both_sides(loop) - self.on_both_sides
+        for to_gpu in (True, False):
+            if names := OrderedSet(name for name in read_only if where[name] != to_gpu):
+                self.copies.append(Copy(region, loop, True, names, to_gpu))
+        self.on_both_sides |= read_only
         body_end, last = self.walk(loop, dict(where), dict(where))
         if body_end is not None:
             self.restore(body_end, {**self.homes(body_end), **where}, loop, last, before=False)
+        self.on_both_sides -= read_only
+
+    def read_on_both_sides(self, loop: LoopRegion) -> OrderedSet[str]:
+        """The containers that ``loop`` reads on the host and on the device, and never writes. Not an optional one,
+        which may be None."""
+        host: OrderedSet[str] = OrderedSet()
+        device: OrderedSet[str] = OrderedSet()
+        written: OrderedSet[str] = OrderedSet()
+        for region in loop.all_control_flow_regions():
+            host |= self.header_reads(region)
+            for block in region.nodes():
+                host |= self.edge_reads(region, block)
+                if isinstance(block, SDFGState):
+                    host |= self.wants[block].cpu
+                    device |= self.wants[block].gpu
+                    written |= OrderedSet(node.data for node in block.data_nodes() if node.has_writes(block))
+        names = (host & device) - written - self.scope_local
+        return OrderedSet(name for name in names if not self.sdfg.arrays[name].optional)
 
     def visit_conditional(
         self, region: ControlFlowRegion, block: ConditionalBlock, where: Where, loop_entry: Where
@@ -212,7 +239,7 @@ class Placement:
             where[name] = on_gpu
             if current is None:
                 self.place_transient(name, on_gpu)
-            elif current != on_gpu:
+            elif current != on_gpu and name not in self.on_both_sides:
                 moved.setdefault((on_gpu, first), OrderedSet()).add(name)
         for (to_gpu, first), names in moved.items():
             self.copies.append(Copy(region, region.start_block if first else block, before, names, to_gpu))

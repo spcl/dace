@@ -95,12 +95,12 @@ class PrepareForOffloading(ppl.Pass):
         isolate_host_nodes(sdfg, host_nodes)
         wrapped = wrap_host_tasklets(sdfg)
         read_elements_in_kernels(sdfg)
-        if wrapped:
-            # No validation: host code may still read an array that the caller stored on the device.
-            ppl.Pipeline([FullMapFusion(validate=False)]).apply_pass(sdfg, {})
         for state in sdfg.states():  # a memlet wider than the accesses hides which elements an iteration uses
             propagate_memlets_scope(sdfg, state, state.scope_leaves())
         separate_private_data(sdfg)
+        if wrapped:
+            # No validation: host code may still read an array that the caller stored on the device.
+            ppl.Pipeline([FullMapFusion(validate=False)]).apply_pass(sdfg, {})
         device_scalars_to_arrays(sdfg)
         return sum(len(helpers.kernels_of(state)) for state in sdfg.states()) or None
 
