@@ -1087,6 +1087,8 @@ def isolate_nested_sdfg(
             or (not isinstance(oedge.dst, nodes.AccessNode))
             or isinstance(oedge.dst.desc(state.sdfg), data.View)
         ):
+            if oedge.data.is_empty():
+                continue  # its target runs in the post state
             if test_if_applicable:
                 return False
             raise ValueError(
@@ -1183,8 +1185,8 @@ def isolate_nested_sdfg(
         for pnode in post_nodes.copy():
             for iedge in state.in_edges(pnode):
                 node: nodes.Node = iedge.src
-                # The state order runs every pre node first
-                if iedge.data.is_empty() and node in pre_nodes:
+                # The state order runs every pre node and the isolated node first
+                if iedge.data.is_empty() and (node in pre_nodes or node is nsdfg_node):
                     continue
                 if (
                     node in pre_nodes

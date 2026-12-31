@@ -1135,6 +1135,27 @@ def test_an_order_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer
     sdfg.validate()
 
 
+# Reproducer (never remove): refused, so offloading refused a callback with such an edge (fuzzing of offloading)
+def test_an_ordering_edge_out_of_the_isolated_node_puts_its_target_in_the_post_state():
+    sdfg = dace.SDFG("order_after")
+    for name in "AB":
+        sdfg.add_array(name, shape=(10,), dtype=dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    isolated, after = (
+        state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"}),
+        state.add_tasklet("t", {}, {}, ""),
+    )
+    state.add_edge(state.add_read("A"), None, isolated, "A", dace.Memlet("A[0:10]"))
+    state.add_edge(isolated, "B", state.add_write("B"), None, dace.Memlet("B[0:10]"))
+    state.add_nedge(isolated, after, dace.Memlet())
+    assert isolate_nested_sdfg(state, isolated, test_if_applicable=True)
+
+    pre, middle, post = isolate_nested_sdfg(state, isolated)
+
+    assert isolated in middle.nodes() and after in post.nodes() and after not in middle.nodes()
+    sdfg.validate()
+
+
 def test_the_part_that_moved_out_leaves_at_once():
     """Removed one by one, each node handed the order it carried to the next node to remove."""
     sdfg, state, nest = _make_non_empty_pre_set_sdfg()
@@ -1216,3 +1237,4 @@ if __name__ == "__main__":
     test_an_ordering_edge_from_an_access_node_leaves_no_isolated_node()
     test_an_ordering_edge_from_a_written_access_node_runs_its_writer_first()
     test_an_order_read_on_both_sides_of_the_isolated_node_leaves_with_its_writer()
+    test_an_ordering_edge_out_of_the_isolated_node_puts_its_target_in_the_post_state()
