@@ -90,6 +90,8 @@ class AccessInference:
         #: are included to keep the objects in them alive.
         self._parsed: dict[Hashable, tuple[ast.expr, MemletExpr, dict[str, data.Data]]] = {}
         self._parsed_revision = -1
+        #: The shapes of the arrays in whose subscripts no slice is always out of range, for accesses in ``_parsed``
+        self._checked_slices: dict[Hashable, tuple[tuple[Any, ...], bool]] = {}
 
     def parse_access(self, node: ast.Name | ast.Subscript) -> MemletExpr:
         """
@@ -109,6 +111,7 @@ class AccessInference:
         revision = self.context.revision.number
         if revision != self._parsed_revision:
             self._parsed.clear()
+            self._checked_slices.clear()
             self._parsed_revision = revision
         if key in self._parsed:
             _, access, index_types = self._parsed[key]
@@ -194,6 +197,21 @@ class AccessInference:
                 if None in in_range:
                     result.append((axis, bound, in_range))
         return result
+
+    def _reject_slices_out_of_range(self, access: MemletExpr, node: ast.Subscript, descriptor: data.Data) -> None:
+        """
+        Raises the error of :meth:`unproven_bounds` for a subscript that :meth:`parse_access_typed` has just parsed.
+        Lowering a statement infers the type of each operand several times, so that a subscript without this error is
+        only checked again after a change of the context.
+        """
+        key = _structure(node)
+        if key not in self._parsed or self.context.revision.number != self._parsed_revision:
+            self.unproven_bounds(access, node, descriptor)
+            return
+        checked = tuple(descriptor.shape), isinstance(descriptor.dtype, dtypes.pyobject)
+        if self._checked_slices.get(key) != checked:
+            self.unproven_bounds(access, node, descriptor)
+            self._checked_slices[key] = checked
 
     def _empty_slices(self, subset: subsets.Range, access: MemletExpr) -> subsets.Range:
         """Gives slices without elements (``A[5:3]``) the size zero, if their bounds are constants."""
@@ -379,7 +397,7 @@ class AccessInference:
             # The index may be an array, so that the number of elements is unknown
             return Inferred(kind="data", descriptor=data.Scalar(dtypes.pyobject()))
         expr, index_types = self.parse_access_typed(node)
-        self.unproven_bounds(expr, node, base.descriptor)
+        self._reject_slices_out_of_range(expr, node, base.descriptor)
         if expr.arrdims:
             from dace.frontend.python.nextgen.lowering.mechanisms import advanced_indexing
 
