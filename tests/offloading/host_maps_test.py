@@ -340,6 +340,38 @@ def test_an_index_read_the_propagation_cannot_see_moves_at_most_its_subset():
     assert moved_elements(dace.Memlet(data="A", subset="0:N", volume=n * n)) == n * n
 
 
+# Reproducer (never remove): NotImplementedError, "no state can be split around the callback" (fuzzing of offloading)
+@pytest.mark.parametrize("kernel_first", [True, False])
+def test_a_map_around_a_callback_is_split_from_a_kernel_on_the_same_array(kernel_first):
+    sdfg = dace.SDFG("callback_beside_a_kernel")
+    for name in "ABC":
+        sdfg.add_array(name, [256], dace.float64)
+    sdfg.add_symbol("host_only", dace.dtypes.callback(dace.float64, dace.float64))
+    state = sdfg.add_state()
+    shared = state.add_access("A")
+    maps = {
+        "call": ("A", "B", "o = host_only(a)"),
+        "kernel": ("C", "A", "o = 2 * a") if kernel_first else ("A", "C", "o = 2 * a"),
+    }
+    for label, (source, target, code) in maps.items():
+        state.add_mapped_tasklet(
+            label,
+            {"i": "0:256"},
+            {"a": dace.Memlet(f"{source}[i]")},
+            code,
+            {"o": dace.Memlet(f"{target}[i]")},
+            input_nodes={"A": shared} if source == "A" else None,
+            output_nodes={"A": shared} if target == "A" else None,
+            external_edges=True,
+        )
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert map_schedules(sdfg)["kernel_map"] == dace.ScheduleType.GPU_Device
+    (caller,) = [s for s in sdfg.states() if any(node.label == "call" for node in s.nodes())]
+    assert {node.data for node in caller.data_nodes()} == {"A", "B"}
+    order = [node.map.label for s in sdfg.bfs_nodes() for node in s.nodes() if isinstance(node, nodes.MapEntry)]
+    assert not kernel_first or order == ["kernel_map", "call_map"]
+
+
 # Reproducer (never remove): a map around ``float(a)`` stayed on the host because a callback is called ``f`` (review of
 # #2553, H3)
 def test_a_callback_is_recognized_by_its_whole_name():
