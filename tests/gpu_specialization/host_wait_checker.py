@@ -138,8 +138,7 @@ class HostWaitChecker:
         if desc.storage == dace.StorageType.GPU_Global or isinstance(node, CopyLibraryNode):
             return False, True
         if isinstance(node, nodes.Tasklet):
-            if CUDA.full_class_path() in node.environments:
-                return False, True
-            return True, isinstance(connector, dace.pointer)
+            by_pointer = isinstance(connector, dace.pointer)
+            return not by_pointer or CUDA.full_class_path() not in node.environments, by_pointer
         by_value = isinstance(desc, dace.data.Scalar) or desc.storage != dace.StorageType.CPU_Pinned
         return kind == "r" and by_value, kind == "w" or not by_value

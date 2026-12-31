@@ -105,7 +105,11 @@ def auto_dispatch(
     impl_name = select_fn(node, parent_state)
     assert impl_name != "Auto", f"{select_fn.__name__} must not return 'Auto'."
     node.implementation = impl_name
-    return library_cls.implementations[impl_name].expansion(node, parent_state, parent_state.sdfg)
+    implementation = library_cls.implementations[impl_name]
+    expansion = implementation.expansion(node, parent_state, parent_state.sdfg)
+    if isinstance(expansion, nodes.CodeNode):
+        expansion.environments = expansion.environments | {e.full_class_path() for e in implementation.environments}
+    return expansion
 
 
 def broadcast_indices(shape: Sequence, result: Sequence, axis: int | None = None) -> list[str]:

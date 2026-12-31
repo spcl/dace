@@ -8,6 +8,7 @@ import pytest
 import dace
 from dace import dtypes
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
+from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from tests.gpu_specialization.host_wait_checker import HostWaitChecker
@@ -131,6 +132,72 @@ def test_the_host_waits_for_the_arguments_of_a_nested_sdfg(argument):
     second.add_edge(call, "a", second.add_write("A"), None, dace.Memlet(f"A[{offset}]"))
     place_waits(sdfg)
     assert stream_syncs(next(iter(sdfg.successors(first))))
+
+
+# Reproducer (never remove): the host read the value of a fill while a kernel still wrote it (#2259 review 8, A1)
+@pytest.mark.parametrize("implementation", ("CUDA", "Auto"))
+def test_the_host_waits_for_the_value_of_a_fill(implementation):
+    sdfg = dace.SDFG("fill_value")
+    sdfg.add_array("value", [1], dace.float32, storage=PINNED)
+    sdfg.add_array("G", [8], dace.float32, storage=GLOBAL)
+    first = sdfg.add_state()
+    first.add_mapped_tasklet(
+        "set_value",
+        {"i": "0:1"},
+        {},
+        "o = 3",
+        {"o": dace.Memlet("value[0]")},
+        schedule=dtypes.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    second = sdfg.add_state_after(first)
+    fill = FillLibraryNode("fill")
+    fill.implementation = implementation
+    second.add_edge(second.add_read("value"), None, fill, fill.VALUE_CONNECTOR_NAME, dace.Memlet("value[0]"))
+    second.add_edge(fill, fill.OUTPUT_CONNECTOR_NAME, second.add_write("G"), None, dace.Memlet("G[0:8]"))
+    code = program_code(sdfg)
+    launch = code.index("__dace_runkernel_set_value")
+    assert launch < code.index("StreamSynchronize(", launch) < code.index("_fill_val = ")
+
+
+# Reproducer (never remove): a copy that chose its implementation itself waited twice in each iteration (#2259 review 8, A2)
+@pytest.mark.parametrize("host", ({"host": "H"}, {"pinned": "H"}))
+def test_a_copy_to_the_host_in_a_loop_waits_once_after_the_loop(host):
+    sdfg = program("copy_in_loop", **host)
+    for array in "AB":
+        sdfg.add_array(array, [8], dace.float64, storage=GLOBAL)
+    loop = LoopRegion("loop", "t < 100", "t", "t = 0", "t = t + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state(is_start_block=True)
+    state.add_nedge(kernel(state, "A", "B"), state.add_write("H"), dace.Memlet("B[0:8]"))
+    code = program_code(sdfg)
+    assert code.count("StreamSynchronize(") == 1
+    assert code.index("MemcpyAsync(") < code.index("StreamSynchronize(")
+
+
+def test_the_host_waits_only_in_the_branch_that_reads():
+    sdfg = program("read_sometimes", pinned="PQ", host="H")
+    loop = LoopRegion("loop", "t < 100", "t", "t = 0", "t = t + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    write = loop.add_state(is_start_block=True)
+    kernel(write, "P", "Q")
+    branch = ConditionalBlock("branch")
+    loop.add_node(branch)
+    loop.add_edge(write, branch, dace.InterstateEdge())
+    sometimes = ControlFlowRegion("sometimes", sdfg=sdfg)
+    branch.add_branch(CodeBlock("t % 10 == 0"), sometimes)
+    on_host(sometimes.add_state(is_start_block=True), "Q", "H")
+    place_waits(sdfg)
+    outside = [block for block in loop.nodes() if isinstance(block, dace.SDFGState)]
+    assert not any(stream_syncs(state) for state in outside)
+    assert any(stream_syncs(state) for state in sometimes.nodes())
+
+
+def program_code(sdfg: dace.SDFG) -> str:
+    """The host code of the program function of ``sdfg``."""
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        frame = next(obj.clean_code for obj in sdfg.generate_code() if obj.title == "Frame")
+    return frame[frame.index("_internal(") : frame.rindex("__dace_init_")]
 
 
 def test_the_checker_finds_a_missing_wait():
@@ -302,6 +369,11 @@ def test_random_programs_have_no_conflict(seed):
 
 
 if __name__ == "__main__":
+    for chosen in ("CUDA", "Auto"):
+        test_the_host_waits_for_the_value_of_a_fill(chosen)
+    for memory in ({"host": "H"}, {"pinned": "H"}):
+        test_a_copy_to_the_host_in_a_loop_waits_once_after_the_loop(memory)
+    test_the_host_waits_only_in_the_branch_that_reads()
     for written in (False, True):
         test_a_host_call_that_takes_the_stream_waits_for_its_operands(written)
     for run_offset in (on_host, kernel):

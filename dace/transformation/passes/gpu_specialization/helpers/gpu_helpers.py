@@ -101,10 +101,10 @@ def operand_users(node: nodes.Node, desc: data.Data, connector: dtypes.typeclass
     if desc.storage in GPU_RESIDENT_STORAGES or isinstance(node, (CopyLibraryNode, FillLibraryNode)):
         return Side.GPU
     if isinstance(node, nodes.Tasklet):
-        if CUDA.full_class_path() in node.environments:
-            return Side.GPU  # An expanded copy or fill passes its operands on to the GPU runtime
-        # The code of any other tasklet may use the pointer itself, or pass it on
-        return Side.HOST | Side.GPU if isinstance(connector, dtypes.pointer) else Side.HOST
+        if not isinstance(connector, dtypes.pointer):
+            return Side.HOST  # A value, such as that of an expanded fill
+        # An expanded copy or fill passes its pointers on to the GPU runtime. Other code may use them itself, too
+        return Side.GPU if CUDA.full_class_path() in node.environments else Side.HOST | Side.GPU
     # A kernel takes a host scalar, and an element of an array it cannot reach, as a value
     if desc.storage == dtypes.StorageType.CPU_Pinned and not isinstance(desc, data.Scalar):
         return Side.GPU

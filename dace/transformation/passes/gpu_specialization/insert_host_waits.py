@@ -94,8 +94,8 @@ class QueuedWork(ProgramWalk):
         return Accesses(OrderedSet(self.container(sdfg, name, state) for name in names if name in sdfg.arrays))
 
     def needs(self, block: ControlFlowBlock) -> Accesses:
-        # The host waits before a whole block, so that no wait moves into a loop
-        return self.by_host(block)
+        # The host waits before a whole loop, so that no wait moves into it, but only in the branch that needs it
+        return self.control_code(block) if isinstance(block, ConditionalBlock) else self.by_host(block)
 
     def add_offsets(self, state: SDFGState, edge: MultiConnectorEdge[Memlet], host: Accesses) -> None:
         """The containers in the subsets of ``edge``: the host evaluates them to run or launch what the edge belongs to."""
