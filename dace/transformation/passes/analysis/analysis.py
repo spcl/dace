@@ -1679,6 +1679,8 @@ def writes_whole_array(state: SDFGState, edge: Edge[Memlet], desc: dt.Data) -> b
         src = tree_edge.src
         if isinstance(src, nd.LibraryNode) and src.folds_onto_output():
             return False
+        if isinstance(src, nd.AccessNode) and isinstance(src.desc(state), dt.Stream):
+            return False  # it writes as many elements as it holds
         # A write through a view, also one in a map, carries the view's full range, whatever reached the view itself.
         if isinstance(src, nd.AccessNode) and isinstance(src.desc(state), dt.View):
             into_view = data_in_edges(state, src)
