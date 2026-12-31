@@ -312,7 +312,7 @@ class ProgramContext(Observed):
     """
 
     #: Generated names stay unique if the code that uses them is discarded, as caches can contain them
-    _unrecorded = frozenset({"parse_cache", "_name_counter"})
+    _unrecorded = frozenset({"parse_cache", "_name_counter", "_signs", "_signs_revision"})
     _shared = frozenset({"globals"})  # Functions share their globals
 
     def __init__(
@@ -465,6 +465,9 @@ class ProgramContext(Observed):
         self.callback_accesses: list[tuple[Any, list[tuple[Any, ...] | None]]] = []
 
         self._name_counter = 0
+        #: The results of :meth:`_sign` since the last change of this context, which is ``_signs_revision``
+        self._signs: dict[tuple[sympy.Expr, sympy.Expr], bool | None] = {}
+        self._signs_revision = -1
         self._map_label_counters: dict[str, int] = {}
 
         #: The containers of the arguments that have another name (see :func:`containers_of_keywords`)
@@ -1124,7 +1127,22 @@ class ProgramContext(Observed):
         return symbolic.replace_symbols(index, symbolic.symbol_replacements(values))
 
     def _sign(self, index: sympy.Expr, extent: sympy.Expr) -> bool | None:
-        """Finds out the sign of an expression of symbols. See :meth:`is_nonnegative`."""
+        """
+        Finds out the sign of an expression of symbols. See :meth:`is_nonnegative`. Lowering a statement asks for the
+        signs of the same indices and bounds several times, so that the results are kept until this context changes.
+        """
+        if isinstance(index, sympy.Integer):
+            return bool(index >= 0)  # Nothing that is known about symbols changes the sign of a number
+        revision = self.revision.number
+        if revision != self._signs_revision:
+            self._signs.clear()
+            self._signs_revision = revision
+        key = index, extent
+        if key not in self._signs:
+            self._signs[key] = self._sign_of_expression(index, extent)
+        return self._signs[key]
+
+    def _sign_of_expression(self, index: sympy.Expr, extent: sympy.Expr) -> bool | None:
         symbols = {name: self.symbols.get(name) for name in symbolic.symlist(index)}
         unsigned = {
             name
