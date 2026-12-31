@@ -245,18 +245,59 @@ def test_other_names_for_the_source_are_refused():
     assert "not a plain array or scalar" in str(turn_copy_into_view(sdfg, "queue"))
 
 
-def test_partly_written_container_is_refused():
-    """Only half of the transient is written; the copy would also have moved the other half."""
-    sdfg, state = make_copy_out_program("copy_out_partly_written")
+def halve_the_writes(state: SDFGState) -> None:
+    """Lets the program of :func:`make_copy_out_program` write only the first half of its transient."""
     for node in state.nodes():
         if isinstance(node, nodes.MapEntry):
             node.map.range = dace.subsets.Range([(0, N // 2 - 1, 1)])
     for edge in state.edges():
         if edge.data.data == "result" and isinstance(edge.src, nodes.MapExit):
             edge.data.subset = dace.subsets.Range([(0, N // 2 - 1, 1)])
+
+
+def test_partly_written_container_is_eliminated():
+    """
+    Only half of the transient is written. The copy also moved the other half, which has no defined value; without
+    the transient, these elements of the region keep what they held. All defined elements are the same.
+    """
+    sdfg, state = make_copy_out_program("copy_out_partly_written")
+    halve_the_writes(state)
+    A, reference = run_copy_out(sdfg, 6)
+    assert numpy.allclose(reference[1:4], 3 * A[:3] + numpy.arange(3))
+
+    assert eliminate_container(sdfg, "result") is True
+    assert "result" not in sdfg.arrays
+    _, result = run_copy_out(sdfg, 6)
+    defined = [0, 1, 2, 3, 7, 8, 9, 10, 11, 12, 13]
+    assert numpy.allclose(result[defined], reference[defined])
+    assert numpy.all(result[4:7] == -1)
+
+
+def test_container_that_keeps_its_values_between_runs():
+    """
+    Elements of a persistent transient that a run does not write hold the values of the last run. Writing into the
+    destination directly would lose them, so that form is refused; a persistent transient that is filled by a copy
+    is overwritten as a whole before it is read, and is eliminated.
+    """
+    sdfg, state = make_copy_out_program("copy_out_persistent")
+    halve_the_writes(state)
+    sdfg.arrays["result"].lifetime = dace.AllocationLifetime.Persistent
     sdfg.validate()
+    before = serialize.dumps(sdfg.to_json())
     refusal = turn_copy_into_view(sdfg, "result")
-    assert "No single edge is known to write the whole container" in str(refusal)
+    assert "keep their values of the last run" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    sdfg, _ = make_copy_out_program("copy_out_persistent_whole")
+    sdfg.arrays["result"].lifetime = dace.AllocationLifetime.Persistent
+    assert "keep their values of the last run" in str(turn_copy_into_view(sdfg, "result"))
+
+    sdfg, _ = make_copy_in_program("copy_in_persistent")
+    sdfg.arrays["window"].lifetime = dace.AllocationLifetime.Persistent
+    A = numpy.random.default_rng(10).random(10)
+    reference = run_copy_in(sdfg, A)
+    assert eliminate_container(sdfg, "window") is True
+    assert numpy.allclose(run_copy_in(sdfg, A), reference)
 
 
 def test_column_handed_to_a_nested_sdfg_is_not_made_a_view():
@@ -346,7 +387,8 @@ if __name__ == "__main__":
     test_destination_read_by_the_writers_is_refused()
     test_container_used_elsewhere_is_refused()
     test_other_names_for_the_source_are_refused()
-    test_partly_written_container_is_refused()
+    test_partly_written_container_is_eliminated()
+    test_container_that_keeps_its_values_between_runs()
     test_column_handed_to_a_nested_sdfg_is_not_made_a_view()
     test_inline_view_of_the_frontend()
     test_inline_view_refuses_other_containers()

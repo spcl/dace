@@ -406,6 +406,22 @@ def copy_partner(
     return region_for(descriptor, partner.data, region_subset)
 
 
+def keeps_values_between_runs(descriptor: data.Data) -> bool:
+    """
+    Tells whether the elements of a transient have a value before the program writes them, namely the value that an
+    earlier run of the program left there.
+
+    For every other transient, an element that was never written has no defined value: a program that reads it means
+    nothing in particular, and a change may let such a read see any value.
+
+    :param descriptor: The descriptor of the transient.
+    :return: True if elements that a run does not write keep their values.
+    :note: This is the one place to extend when DaCe gets further lifetimes that outlast a run of the program (for
+           example, one for the whole process).
+    """
+    return descriptor.lifetime is dtypes.AllocationLifetime.Persistent
+
+
 def copy_candidate(sdfg: SDFG, name: str) -> tuple[SDFGState, nodes.AccessNode] | Refusal:
     """
     Checks what both ways of turning a copy into a view need of the container itself.
@@ -420,8 +436,6 @@ def copy_candidate(sdfg: SDFG, name: str) -> tuple[SDFGState, nodes.AccessNode] 
     descriptor = sdfg.arrays[name]
     if not descriptor.transient:
         return Refusal("The container is part of the interface of the SDFG", name)
-    if descriptor.lifetime is dtypes.AllocationLifetime.Persistent:
-        return Refusal("The container keeps its memory between runs of the program", name)
     if any(other.startswith(name + ".") for other in sdfg.arrays):
         return Refusal("The container has members with descriptors of their own", name)
     return only_access_node(sdfg, name)
@@ -516,8 +530,12 @@ def turn_copy_into_view_of_its_destination(sdfg: SDFG, name: str) -> bool | Refu
 
     Before, the region got its new elements all at once, when the copy ran; through the view it gets them as they
     are written. This is the same only if nothing uses the other container in between: every other access node of
-    the other container in the state must come after the node that the copy writes to. The writers must also be
-    known to write the whole transient, because the copy replaced the whole region.
+    the other container in the state must come after the node that the copy writes to.
+
+    The copy replaced the whole region, also by elements of the transient that the program never wrote. Those have
+    no defined value, so the region may as well keep what it held. This does not hold for a transient that keeps its
+    values between runs (:func:`keeps_values_between_runs`): there, every element would have to be known to be
+    written, which the memlets of a program do not say exactly. Such a transient is refused.
 
     :param sdfg: The SDFG.
     :param name: The name of the transient.
@@ -546,13 +564,14 @@ def turn_copy_into_view_of_its_destination(sdfg: SDFG, name: str) -> bool | Refu
     if any(edge.src is destination for edge in writers):
         return Refusal("The container is filled from the node it is copied to", node)
     for edge in state.edges():
-        if edge.data.data == name and (edge.data.wcr is not None or edge.data.dynamic):
-            return Refusal("A memlet on the container combines values, or may move nothing", edge)
-    whole = subsets.Range.from_array(sdfg.arrays[name])
-    if not any(
-        edge.data.data == name and edge.data.subset is not None and edge.data.subset.covers(whole) for edge in writers
-    ):
-        return Refusal("No single edge is known to write the whole container", node)
+        if edge.data.data == name and edge.data.wcr is not None:
+            return Refusal("A memlet on the container combines its value with the one that is there", edge)
+    if keeps_values_between_runs(sdfg.arrays[name]):
+        return Refusal(
+            "Elements that this run does not write keep their values of the last run, and the container is not "
+            "known to be written as a whole",
+            name,
+        )
 
     refusal = make_view(sdfg, state, name, region)
     if refusal is not None:
