@@ -272,6 +272,25 @@ def test_python_object_as_loop_bound():
     assert np.array_equal(result, expected)
 
 
+def test_results_of_sdfg_named_like_a_return_value():
+    """The containers for the results of a called SDFG are not return values of the caller, whatever its name is."""
+
+    def return_pair(A: dace.float64[4], n: dace.int64) -> tuple[float, int]:
+        return n, n + 1
+
+    return_pair.__module__ = "__main__"  # The name of the SDFG is the name of the function
+    callee = dace.program(return_pair)
+
+    @dace.program
+    def program(A: dace.float64[4], n: dace.int64):
+        result = callee(A, n)
+        return result
+
+    with dace.config.set_temporary("frontend", "function_call_regions", value=False):
+        number, successor = program(np.arange(4.0), 3)
+    assert number == 3.0 and successor == 4
+
+
 if __name__ == "__main__":
     test_np_zeros_descriptor_and_fill()
     test_np_full_value()
@@ -289,3 +308,4 @@ if __name__ == "__main__":
     test_unknown_call_falls_back()
     test_symbolic_size_in_callee()
     test_python_object_as_loop_bound()
+    test_results_of_sdfg_named_like_a_return_value()
