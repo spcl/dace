@@ -79,7 +79,7 @@ if TYPE_CHECKING:
     from dace.codegen.targets.framecode import DaCeCodeGenerator
 
 #: The stream parameter of a kernel wrapper
-KERNEL_STREAM_ARG = "gpu_stream"
+KERNEL_STREAM_ARG = "__dace_stream"
 
 #: Lifetimes that allocate an array for the whole program rather than inside a state or scope.
 GLOBAL_LIFETIMES = (

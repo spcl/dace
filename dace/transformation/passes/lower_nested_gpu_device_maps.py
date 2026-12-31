@@ -18,6 +18,7 @@ from dace.sdfg import nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.nodes import CodeBlock
+from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import (
     ConditionalBlock,
     ControlFlowBlock,
@@ -31,6 +32,12 @@ from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow.map_fission import MapFission
 from dace.transformation.passes.lower_dynamic_thread_block_maps import guard_block
+from dace.transformation.passes.move_array_out_of_kernel import (
+    MoveArrayOutOfKernel,
+    array_limit,
+    fits_registers,
+    is_move_candidate,
+)
 from dace.transformation.passes.scalar_promotion import promote_scalar_to_array
 
 InnerMap = tuple[SDFGState, nodes.MapEntry]
@@ -46,6 +53,10 @@ GRID_POSITION = {
     "tid": "threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)",
     "nthr": "blockDim.x * blockDim.y * blockDim.z",
 }
+
+
+#: How the code beside the maps of a kernel uses a container. All but an update, of an accumulation or a stream, may repeat.
+READ, STORE, UPDATE = "read", "store", "update"
 
 
 class Access(typing.NamedTuple):
@@ -94,18 +105,50 @@ def has_map(nodes_: typing.Iterable[nodes.Node], schedules: tuple[dtypes.Schedul
     return False
 
 
-def write_scope(sdfg: SDFG, state: SDFGState, component: list[nodes.Node]) -> str:
-    """Who runs a map-free part of a persistent kernel: one thread of the ``grid`` if it writes global memory, one
-    thread of each ``block`` if it writes shared memory, else every ``thread`` (e.g., one that updates a register)."""
-    written = [n for n in component if isinstance(n, nodes.AccessNode) and is_written(state, n)]
-    storages = {sdfg.arrays[n.data].storage for n in written}
-    if dtypes.StorageType.Register in storages:
+def who_needs(sdfg: SDFG, name: str) -> str | None:
+    """Which threads of a persistent kernel need a write to ``name``: every ``thread``, one of each ``block``, or one of
+    the ``grid``."""
+    desc = sdfg.arrays[name]
+    if desc.storage == dtypes.StorageType.Register:
         return "thread"
-    if dtypes.StorageType.GPU_Shared in storages:
+    if desc.storage == dtypes.StorageType.GPU_Shared:
         return "block"
-    if storages & {dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned}:
+    if desc.storage not in (dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned):
+        return None
+    if not is_move_candidate(desc, 0):
         return "grid"
-    return "thread"
+    # MoveArrayOutOfKernel gives each thread a small array of the kernel, and each block a part of a large one
+    is_updated = any(e.data.data == name and e.data.wcr is not None for s in sdfg.states() for e in s.edges())
+    limit = array_limit(sdfg, MoveArrayOutOfKernel().register_limit)
+    return "thread" if fits_registers(desc, limit) and not is_updated else "block"
+
+
+def updates_global_memory(state: SDFGState, component: list[nodes.Node]) -> bool:
+    """Whether ``component`` accumulates into global memory of the program, or writes what it reads there."""
+    part = StateSubgraphView(state, component)
+    read, written = part.read_and_write_sets()
+    updated = {e.data.data for e in part.edges() if e.data.wcr is not None} | (read & written)
+    descs = [state.sdfg.arrays[name] for name in updated]
+    return any(desc.storage == dtypes.StorageType.GPU_Global and not desc.transient for desc in descs)
+
+
+def write_scope(sdfg: SDFG, state: SDFGState, component: list[nodes.Node]) -> str:
+    """Who runs a map-free part of a persistent kernel, by what it writes for others (see :func:`who_needs`): one thread
+    of the ``grid``, one of each ``block``, or every ``thread``.
+
+    :raises NotImplementedError: Several threads need a value of a part that updates global memory, which may run once.
+    """
+    written = OrderedSet(n.data for n in component if isinstance(n, nodes.AccessNode) and is_written(state, n))
+    beside = OrderedSet(n.data for n in state.data_nodes() if n not in component)
+    shared = sdfg.shared_transients()
+    results = [n for n in written if not sdfg.arrays[n].transient or n in shared or n in beside]
+    needed = OrderedSet(who_needs(sdfg, name) for name in results or written) - {None}
+    if len(needed) > 1 and "grid" in needed and updates_global_memory(state, component):
+        raise NotImplementedError(
+            f"State {state.label} of a persistent kernel updates global memory, which happens once, and computes a value "
+            f"that several threads need, in the part that writes {list(written)}. Put them into states of their own."
+        )
+    return next((scope for scope in ("thread", "block", "grid") if scope in needed), "thread")
 
 
 def copies_with_the_block(state: SDFGState, component: list[nodes.Node]) -> bool:
@@ -133,6 +176,14 @@ def copies_with_the_block(state: SDFGState, component: list[nodes.Node]) -> bool
     return any(copies)
 
 
+def bind_grid_position(call: nodes.NestedSDFG, ids: dict[str, str]) -> None:
+    """Passes the symbols ``ids``, which hold the grid position of the thread, on to ``call``."""
+    for name in ids.values():
+        if name not in call.sdfg.symbols:
+            call.sdfg.add_symbol(name, dtypes.int64)
+        call.symbol_mapping.setdefault(name, name)
+
+
 def share_among_threads(sdfg: SDFG, written: list[str]) -> None:
     """Declare that the containers ``written`` of ``sdfg`` may alias. The threads of a persistent kernel read across a
     barrier what others wrote, each through its own pointer: a restrict-qualified one lets the compiler keep a value
@@ -156,6 +207,30 @@ def add_sync_after(region: ControlFlowRegion, block: ControlFlowBlock, scope: Sy
         region.remove_edge(edge)
     region.add_edge(block, sync, dace.InterstateEdge())
     return sync
+
+
+def reset_streams(state: SDFGState) -> None:
+    """Empties the streams of ``state`` ahead of it, if they live no longer than the kernel: the host allocates them
+    once. A state that takes elements it has not pushed needs those of the states before it."""
+    streams = OrderedSet(
+        node.data
+        for node in state.data_nodes()
+        if isinstance(node.desc(state), data.Stream) and node.desc(state).lifetime.is_automatic
+    )
+    streams -= OrderedSet(node.data for node in state.data_nodes() if state.in_degree(node) == 0)
+    if not streams:
+        return
+    region = state.parent_graph
+    before = region.add_state_before(
+        state, f"reset_streams_of_{state.label}", is_start_block=region.start_block is state
+    )
+    for name in streams:
+        tasklet = before.add_tasklet(f"reset_{name}", {}, {"__stream": None}, "__stream.reset();", dtypes.Language.CPP)
+        before.add_edge(
+            tasklet, "__stream", before.add_write(name), None, dace.Memlet(data=name, subset="0", dynamic=True)
+        )
+    # A block that comes late would empty the stream after others have pushed
+    add_sync_after(region, before, SyncScope.GRID)
 
 
 def inner_accesses(state: SDFGState, entry: nodes.MapEntry) -> dict[str, list[Access]]:
@@ -192,6 +267,81 @@ def same_iteration(inner_maps: list[InnerMap]) -> bool:
         if any(a.subset != accesses[0].subset or a.wcr is not None or not a.owned for a in accesses):
             return False
     return True
+
+
+def owner(sdfg: SDFG, name: str, outer: SDFG) -> tuple[SDFG, str]:
+    """The SDFG that holds the memory of ``name`` in ``sdfg``, seen through connectors up to ``outer``, and its name there."""
+    while sdfg is not outer and not sdfg.arrays[name].transient:
+        call, state = sdfg.parent_nsdfg_node, sdfg.parent
+        edges = [*state.in_edges_by_connector(call, name), *state.out_edges_by_connector(call, name)]
+        sdfg, name = state.sdfg, edges[0].data.data
+    return sdfg, name
+
+
+def accesses_beside(
+    state: SDFGState, scope: nodes.EntryNode | None, inner: OrderedSet[nodes.MapEntry], outer: SDFG
+) -> Iterator[tuple[tuple[SDFG, str], str]]:
+    """The :func:`owner` and the kind of each access of the code in ``scope`` outside of the maps ``inner``, control flow
+    included."""
+    sdfg = state.sdfg
+
+    def written(name: str, memlet: dace.Memlet) -> tuple[tuple[SDFG, str], str]:
+        is_update = memlet.wcr is not None or isinstance(sdfg.arrays[name], data.Stream)
+        return owner(sdfg, name, outer), UPDATE if is_update else STORE
+
+    for node in state.scope_children()[scope]:
+        if node in inner:
+            continue
+        if isinstance(node, nodes.EntryNode):
+            yield from accesses_beside(state, node, inner, outer)
+        elif isinstance(node, nodes.NestedSDFG):
+            for region in node.sdfg.all_control_flow_regions():
+                read = OrderedSet(name for edge in region.edges() for name in edge.data.read_symbols())
+                read.update(name for code in region.get_meta_codeblocks() for name in code.get_free_symbols())
+                yield from ((owner(node.sdfg, name, outer), READ) for name in read if name in node.sdfg.arrays)
+            for nested_state in node.sdfg.states():
+                yield from accesses_beside(nested_state, None, inner, outer)
+        elif isinstance(node, nodes.CodeNode):
+            yield from ((owner(sdfg, e.data.data, outer), READ) for e in state.in_edges(node) if not e.data.is_empty())
+            yield from (written(e.data.data, e.data) for e in state.out_edges(node) if not e.data.is_empty())
+        elif isinstance(node, nodes.AccessNode):
+            for edge in state.out_edges(node):
+                if isinstance(edge.dst, nodes.AccessNode) and not edge.data.is_empty():
+                    yield owner(sdfg, node.data, outer), READ
+                    yield written(edge.dst.data, edge.data)
+
+
+def is_private(container: tuple[SDFG, str], outer: SDFG) -> bool:
+    """Whether each thread has its own ``container``."""
+    sdfg, name = container
+    return sdfg is not outer and sdfg.arrays[name].storage == dtypes.StorageType.Register
+
+
+def can_repeat_the_rest(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> bool:
+    """Whether each iteration of the merged kernel, which runs one iteration of ``inner_maps``, may also run the code
+    beside them. That code may not access what the maps write, of which each iteration has a part. What it writes in
+    memory that threads share must be plain stores that nothing else in the kernel accesses. A parameter that only some
+    of the maps have would repeat the others."""
+    if len({frozenset(entry.map.params) for _, entry in inner_maps}) > 1:
+        return False
+    outer = state.sdfg
+    read, written = (
+        OrderedSet(
+            owner(map_state.sdfg, edge.data.data, outer)
+            for map_state, entry in inner_maps
+            for edge in edges(map_state, entry)
+            if not edge.data.is_empty()
+        )
+        for edges in (lambda s, entry: s.in_edges(entry), lambda s, entry: s.out_edges(s.exit_node(entry)))
+    )
+    beside: dict[tuple[SDFG, str], OrderedSet[str]] = {}
+    for container, kind in accesses_beside(state, kernel, OrderedSet(entry for _, entry in inner_maps), outer):
+        beside.setdefault(container, OrderedSet()).add(kind)
+    return not any(
+        container in written
+        or (not is_private(container, outer) and kinds != {READ} and (kinds != {STORE} or container in read))
+        for container, kinds in beside.items()
+    )
 
 
 def split_off(state: SDFGState, first: nodes.Node) -> None:
@@ -414,7 +564,7 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         it splits it. Returns how many were absorbed."""
         absorbed = 0
         while inner_maps := list(gpu_maps_below(state, kernel)):
-            if not same_iteration(inner_maps):
+            if not same_iteration(inner_maps) or not can_repeat_the_rest(state, kernel, inner_maps):
                 self.split(state, kernel)
                 break
             absorbed += self.merge(state, kernel, inner_maps)
@@ -526,12 +676,22 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
             node.map.schedule = dtypes.ScheduleType.Sequential
         return bool(tblock) and not dynamic
 
-    def stride_device_maps(self, body: SDFG, id_state: SDFGState, ids: dict[str, str]) -> int:
-        """Turns the device maps of ``body`` into sequential grid-stride loops; returns how many."""
+    def stride_device_maps(self, body: SDFG, id_state: SDFGState | None, ids: dict[str, str]) -> int:
+        """Turns the device maps of ``body``, also those below sequential maps and NestedSDFGs, which every thread runs,
+        into sequential grid-stride loops; returns how many."""
         blk, nblk, tid, nthr = (symbolic.pystr_to_symbolic(ids[k]) for k in ("blk", "nblk", "tid", "nthr"))
         lowered = 0
         for region_state in [s for s in body.states() if s is not id_state]:
-            for entry in [n for n in region_state.scope_children()[None] if is_gpu_device_map(n)]:
+            outermost = [
+                node
+                for node in region_state.nodes()
+                if not is_in_scope(body, region_state, node, [dtypes.ScheduleType.GPU_Device])
+            ]
+            for call in [n for n in outermost if isinstance(n, nodes.NestedSDFG)]:
+                if has_map([call], (dtypes.ScheduleType.GPU_Device,)):
+                    bind_grid_position(call, ids)
+                    lowered += self.stride_device_maps(call.sdfg, None, ids)
+            for entry in [n for n in outermost if is_gpu_device_map(n)]:
                 if len(entry.map.params) != 1:
                     raise NotImplementedError(f"The device map {entry.map.label} of a persistent kernel is not 1D")
                 begin, end, step = entry.map.range[0]
@@ -553,7 +713,10 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
         conditions = {"grid": f"{first_block} and {ids['tid']} == 0", "block": f"{ids['tid']} == 0"}
         for state in [s for s in sdfg.states() if s is not id_state]:
             separate_mapped_code(state)
-        for state in [s for s in sdfg.states() if s is not id_state]:
+        states = [s for s in sdfg.states() if s is not id_state]
+        for state in states:
+            reset_streams(state)
+        for state in states:
             region = state.parent_graph
             # The block of ``region`` the barrier follows
             last = state
@@ -562,10 +725,7 @@ class NestedGPUDeviceMapLowering(ppl.Pass):
                 if has_map(component_nodes, MAPS_IN_KERNEL):
                     for node in component_nodes:
                         if isinstance(node, nodes.NestedSDFG) and state.entry_node(node) is None:
-                            for name in ids.values():
-                                if name not in node.sdfg.symbols:
-                                    node.sdfg.add_symbol(name, dtypes.int64)
-                                node.symbol_mapping.setdefault(name, name)
+                            bind_grid_position(node, ids)
                             self.synchronize(node.sdfg, None, ids)
                     continue
                 scope = write_scope(sdfg, state, component_nodes)

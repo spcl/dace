@@ -2112,13 +2112,17 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
         # by a single thread only. (Device) Maps however can be distributed
         # across multiple threads
         elif self._toplevel_schedule == dtypes.ScheduleType.GPU_Persistent:
+            # A lowered kernel (NestedGPUDeviceMapLowering) resets and synchronizes through states and nodes of its own
+            is_lowered = has_grid_sync(self._kernel_state, self._kernel_map)
             # reset streams in GPU persistent maps if the lifetime is scope,
             # otherwise streams do not behave as expected becasue they are
             # allocated on host side
             streams_to_reset = [
                 node
                 for node in state.data_nodes()
-                if isinstance(node.desc(sdfg), dace.data.Stream) and node.desc(sdfg).lifetime.is_automatic
+                if not is_lowered
+                and isinstance(node.desc(sdfg), dace.data.Stream)
+                and node.desc(sdfg).lifetime.is_automatic
             ]
 
             # A state machine needs a barrier between its states wherever it runs: a nested SDFG
@@ -2197,9 +2201,8 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
 
                 callsite_stream.write("}  // subgraph end", cfg, state.block_id)
 
-            # A lowered kernel (NestedGPUDeviceMapLowering) synchronizes through its own Sync nodes: a second barrier here
-            # would sit inside the guard of a single-thread state, where the other threads never reach it
-            if can_sync and not has_grid_sync(self._kernel_state, self._kernel_map):
+            # A second barrier here would sit inside the guard of a single-thread state, which the other threads never reach
+            if can_sync and not is_lowered:
                 callsite_stream.write(sync_code(SyncScope.GRID, self.backend), cfg, state.block_id)
                 self._kernel_syncs_grid = True
 

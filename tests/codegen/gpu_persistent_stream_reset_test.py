@@ -74,7 +74,7 @@ def test_a_stream_reset_is_ordered_against_the_pushes_of_its_state():
     with set_temporary("compiler", "cuda", "implementation", value="legacy"):
         code = "\n".join(obj.clean_code for obj in push_and_drain().generate_code())
 
-    resets = list(re.finditer(r"(\w+)\.reset\(\);", code))
+    resets = list(re.finditer(r"auto &__stream = (\w+);\s*__stream\.reset\(\);", code))
     assert resets, "no stream reset was emitted, so this test would pass vacuously"
 
     for reset in resets:
