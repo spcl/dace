@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Where :class:`InsertKernelBarriers` makes the threads of a kernel wait for each other: no race, and no barrier too many."""
+""":class:`InsertKernelBarriers` leaves no race between the threads and adds no extra barrier."""
 
 import random
 from collections.abc import Callable
@@ -23,8 +23,7 @@ Schedule = dtypes.ScheduleType
 
 
 def kernel(name: str, build: Callable[[dace.SDFG], None], schedule: Schedule = Schedule.GPU_Device) -> dace.SDFG:
-    """A kernel whose threads all run the nested SDFG that ``build`` fills. It has the global arrays ``A``, ``B`` and
-    ``C``, the shared arrays ``R``, ``S`` and ``T``, and the register ``v``."""
+    """Threads run the nested SDFG of ``build`` with global ``A``-``C``, shared ``R``-``T``, and register ``v``."""
     sdfg, inner = dace.SDFG(name), dace.SDFG(f"{name}_body")
     for array in "ABC":
         sdfg.add_array(array, [THREADS], dace.int32, storage=GLOBAL)
@@ -44,7 +43,6 @@ def kernel(name: str, build: Callable[[dace.SDFG], None], schedule: Schedule = S
 
 
 def block_map(state: dace.SDFGState, source: str, target: str, wcr: str | None = None) -> nodes.MapEntry:
-    """Thread ``t`` computes ``target`` from ``source``, two memlets."""
     _, entry, _ = state.add_mapped_tasklet(
         f"{source[0]}_to_{target[0]}",
         {"t": f"0:{THREADS}"},
@@ -58,7 +56,6 @@ def block_map(state: dace.SDFGState, source: str, target: str, wcr: str | None =
 
 
 def copy(state: dace.SDFGState, source: str, target: str) -> nodes.Tasklet:
-    """The threads of the block copy an array together."""
     tasklet = state.add_tasklet(
         f"copy_{source}_to_{target}",
         {"i": dace.pointer(dace.int32)},
@@ -72,7 +69,6 @@ def copy(state: dace.SDFGState, source: str, target: str) -> nodes.Tasklet:
 
 
 def assign(state: dace.SDFGState, source: str, target: str, **kwargs) -> nodes.Tasklet:
-    """Every thread computes ``target`` from ``source``."""
     tasklet = state.add_tasklet("assign", {"i"}, {"o"}, "o = i", **kwargs)
     state.add_edge(state.add_read(source.split("[")[0]), None, tasklet, "i", dace.Memlet(source))
     state.add_edge(tasklet, "o", state.add_write(target.split("[")[0]), None, dace.Memlet(target))
@@ -84,7 +80,7 @@ def barriers(sdfg: dace.SDFG) -> list[SyncScope]:
 
 
 def synchronize(sdfg: dace.SDFG, races_before: set[str] | None = None) -> list[SyncScope]:
-    """Runs the pass; returns the barriers of ``sdfg``, which has no race then."""
+    """Runs the pass, checks that no race remains, and returns the barriers."""
     if races_before is not None:
         assert races(sdfg) == races_before
     InsertKernelBarriers().apply_pass(sdfg, {})
@@ -93,7 +89,7 @@ def synchronize(sdfg: dace.SDFG, races_before: set[str] | None = None) -> list[S
     return barriers(sdfg)
 
 
-# Reproducer (never remove): every copy to shared memory had its own barrier
+# Reproducer (never remove): each copy to shared memory got its own barrier
 def test_one_barrier_after_several_copies_to_shared_memory():
     def build(inner):
         state = inner.add_state()
@@ -115,7 +111,7 @@ def test_one_barrier_after_several_copies_to_shared_memory():
     assert synchronize(kernel("three_copies", build), set("RST")) == [SyncScope.BLOCK]
 
 
-# Reproducer (never remove): a map read what another thread of the previous map had not yet written (#2259 review, F8)
+# Reproducer (never remove): a map read values that other threads of the last map had not written (#2259 review, F8)
 def test_a_map_waits_for_the_global_memory_the_map_before_it_writes():
     def build(inner):
         state = inner.add_state()
@@ -129,7 +125,7 @@ def test_a_map_waits_for_the_global_memory_the_map_before_it_writes():
     assert synchronize(kernel("global_between_maps", build), {"B"}) == [SyncScope.BLOCK]
 
 
-# Reproducer (never remove): a thread overwrote a global element that a late thread had yet to load (#2259 review)
+# Reproducer (never remove): a thread overwrote a global value before a late thread loaded it (#2259 review)
 def test_a_map_waits_before_it_overwrites_what_every_thread_loads():
     def build(inner):
         load = inner.add_state("load", is_start_block=True)
@@ -139,7 +135,7 @@ def test_a_map_waits_before_it_overwrites_what_every_thread_loads():
     assert synchronize(kernel("load_then_overwrite", build)) == [SyncScope.BLOCK]
 
 
-# Reproducer (never remove): threads popped from a queue before others had pushed (#2259 review 7)
+# Reproducer (never remove): threads popped from a queue before other threads had pushed (#2259 review 7)
 @pytest.mark.parametrize("schedule, scope", ((Schedule.GPU_Device, "BLOCK"), (Schedule.GPU_Persistent, "GRID")))
 @pytest.mark.parametrize("pops_in_a_map", (False, True))
 def test_a_pop_waits_for_the_pushes_before_it(pops_in_a_map, schedule, scope):
@@ -160,7 +156,7 @@ def test_a_pop_waits_for_the_pushes_before_it(pops_in_a_map, schedule, scope):
     assert barrier.scope.name == scope
 
 
-# Reproducer (never remove): the count of a pop hid that it needs the pushes before it (#2259 review 8, B1)
+# Reproducer (never remove): a counted pop ran before the pushes (#2259 review 8, B1)
 @pytest.mark.parametrize("schedule, scope", ((Schedule.GPU_Device, "BLOCK"), (Schedule.GPU_Persistent, "GRID")))
 def test_a_pop_that_counts_waits_for_the_pushes_before_it(schedule, scope):
     def build(inner):
@@ -181,7 +177,7 @@ def test_a_pop_that_counts_waits_for_the_pushes_before_it(schedule, scope):
     assert barrier.scope.name == scope
 
 
-# Reproducer (never remove): the next iteration cleared shared memory that other threads still read (#2259 review 8, B2)
+# Reproducer (never remove): a thread cleared shared memory that other threads still read (#2259 review 8, B2)
 def test_shared_memory_is_cleared_after_the_last_iteration_has_read_it():
     def build(inner):
         loop = LoopRegion("loop", "k < 3", "k", "k = 0", "k = k + 1")
@@ -201,7 +197,7 @@ def test_shared_memory_is_cleared_after_the_last_iteration_has_read_it():
     assert "__syncthreads();" in before_reset
 
 
-# Reproducer (never remove): all arrays in dynamic shared memory counted as one, so the kernel was refused (#2259 review 8, B3)
+# Reproducer (never remove): the pass refused a kernel with several arrays in dynamic shared memory (#2259 review 8, B3)
 @pytest.mark.parametrize("dynamic", (False, True))
 def test_arrays_in_dynamic_shared_memory_are_apart(dynamic):
     def writes(state):
@@ -248,7 +244,7 @@ def test_maps_of_different_ranges_do_not_prove_the_same_thread(second):
     assert barriers(sdfg) == [SyncScope.BLOCK]
 
 
-# Reproducer (never remove): a thread overwrote shared memory in the next iteration before the others had read it (#2259 review, F8)
+# Reproducer (never remove): the next iteration overwrote shared memory before all threads read it (#2259 review, F8)
 @pytest.mark.parametrize("loop", ("region", "map"))
 def test_the_next_iteration_waits_for_the_readers_of_the_last(loop):
     def fill(state, scope=None):
@@ -275,7 +271,7 @@ def test_the_next_iteration_waits_for_the_readers_of_the_last(loop):
     assert synchronize(kernel(f"iterations_{loop}", build), {"S"}) == [SyncScope.BLOCK] * 2
 
 
-# Reproducer (never remove): the second use of a buffer had to wait for the readers of the first
+# Reproducer (never remove): a reused buffer waited for the readers of its first use
 def test_a_buffer_is_reused_after_its_readers():
     def build(inner):
         state = inner.add_state(is_start_block=True)
@@ -284,12 +280,12 @@ def test_a_buffer_is_reused_after_its_readers():
             state = inner.add_state_after(state, f"copy_{index}")
             copy(state, source, target)
 
-    # Copies split the elements in an order that the pass does not know
+    # The pass does not know how copies split the elements
     sdfg = kernel("reuse", build)
     assert synchronize(sdfg) == [SyncScope.BLOCK] * 3
 
 
-# Reproducer (never remove): a condition had to wait for what threads wrote, and their next write for the condition
+# Reproducer (never remove): a condition on values of other threads ran without the needed barriers
 @pytest.mark.parametrize("shape", ("transition", "branch", "loop"))
 def test_conditions_and_the_writes_around_them_wait_for_each_other(shape):
     def build(inner):
@@ -356,10 +352,10 @@ def test_a_barrier_inside_of_a_tasklet_counts():
     assert InsertKernelBarriers().apply_pass(sdfg, {}) is None
 
 
-# Reproducer (never remove): all threads were taken to pop the same from a queue (#2259, consume scopes)
+# Reproducer (never remove): threads popped different elements but the pass assumed the same (#2259, consume scopes)
 @pytest.mark.parametrize("chunk", ("v", "R"))
 def test_only_a_pop_of_the_whole_block_gives_all_threads_the_same_count(chunk):
-    """A barrier may go into a branch on the count only if the block popped together, into shared memory."""
+    """A barrier may sit in a branch on the count only if the block popped together."""
 
     def build(inner):
         inner.add_stream("queue", dace.int32, buffer_size=64, storage=GLOBAL, transient=True)
@@ -390,7 +386,7 @@ def test_only_a_pop_of_the_whole_block_gives_all_threads_the_same_count(chunk):
     assert barriers(sdfg) == [SyncScope.BLOCK]
 
 
-# Reproducer (never remove): what a C++ tasklet wrote to shared memory was taken to differ for each thread that reads it
+# Reproducer (never remove): threads read different values from a shared element that a C++ tasklet wrote
 # (#2259, breadth-first search in a persistent kernel)
 def test_all_threads_read_the_same_from_an_element_of_shared_memory():
     def build(inner):
@@ -415,7 +411,7 @@ def test_all_threads_read_the_same_from_an_element_of_shared_memory():
 
 
 def diverging_branch(accesses: Callable[[dace.SDFGState], None], label: str) -> dace.SDFG:
-    """A kernel that writes ``S``, runs ``accesses`` only in thread 0, and reads ``S`` again."""
+    """Writes ``S``, runs ``accesses`` in thread 0 only, and reads ``S`` again."""
 
     def build(inner):
         first = inner.add_state(is_start_block=True)
@@ -453,7 +449,7 @@ def test_a_barrier_that_not_all_threads_reach_is_an_error():
         InsertKernelBarriers().apply_pass(diverging_branch(accesses, "inside"), {})
 
 
-# Reproducer (never remove): code generation expanded the barriers in a kernel before the pass counted them (#2259)
+# Reproducer (never remove): code generation expanded barriers before the pass counted them (#2259)
 @pytest.mark.new_gpu_codegen_only
 def test_code_generation_keeps_the_barriers_that_the_author_of_a_kernel_placed():
     def accesses(state):
@@ -553,7 +549,7 @@ def test_a_warp_map_waits_for_its_warp_or_the_block(threads, block_size, index, 
 
 
 class RandomBody:
-    """A random body of a kernel. Only its barriers are missing: no part has a race of its own."""
+    """A random kernel body without barriers. No part has a race of its own."""
 
     def __init__(self, seed: int):
         self.random = random.Random(seed)
@@ -622,7 +618,7 @@ def test_random_kernels_have_no_race(seed):
     assert InsertKernelBarriers().apply_pass(sdfg, {}) is None, "the barriers that are there must be enough"
 
 
-# Reproducer (never remove): the grid waited in a branch on the shared memory of each block, which not all take (#2259 review 5, 1)
+# Reproducer (never remove): the grid hung in a branch that only some blocks take (#2259 review 5, 1)
 def test_blocks_do_not_agree_on_their_shared_memory():
     def build(inner):
         write = inner.add_state(is_start_block=True)

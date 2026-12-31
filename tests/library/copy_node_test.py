@@ -1975,7 +1975,7 @@ def test_host_tasklet_writing_gpu_memory_gets_the_stream_in_scope():
     assert stream_decl < memcpy_call
 
 
-@pytest.mark.old_gpu_codegen_only  # The new generator places barriers where threads conflict, not at each state
+@pytest.mark.old_gpu_codegen_only  # The new generator has no barrier per state
 def test_in_kernel_copy_does_not_emit_a_grid_barrier():
     """A grid barrier releases only once EVERY thread reaches it. The copy expansion runs inside a
     single-thread component of a persistent kernel, so a barrier at its own state boundary is
@@ -2009,7 +2009,7 @@ def test_in_kernel_copy_does_not_emit_a_grid_barrier():
     assert "cooperative_groups::this_grid().sync();" in cuda[end:]
 
 
-@pytest.mark.old_gpu_codegen_only  # The new generator places barriers where threads conflict, not at each state
+@pytest.mark.old_gpu_codegen_only  # The new generator has no barrier per state
 def test_a_multi_state_nested_sdfg_below_the_kernel_keeps_its_barriers():
     """A nested SDFG with several states below the kernel map is a state machine, and its states
     still need grid barriers between them -- the lone-state narrowing must not eat those."""
@@ -2233,7 +2233,7 @@ def test_host_level_cross_boundary_cast_stages_through_a_pooled_device_buffer():
     assert any("dace.float32(" in c for c in tasklet_codes(sdfg))
 
 
-# Reproducer (never remove): a failed copy between GPU arrays went unnoticed (#2259)
+# Reproducer (never remove): a failed copy between GPU arrays raised no error (#2259)
 @pytest.mark.parametrize(
     "implementation,call,subset",
     [("MemcpyCUDA1D", "MemcpyAsync", "0:8, 0:8"), ("MemcpyCUDA2D", "Memcpy2DAsync", "0:8, 0:4")],

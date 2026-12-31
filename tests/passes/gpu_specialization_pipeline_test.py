@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The passes before GPU code generation: run twice, with stream numbers on nodes, and with maps of unknown size."""
+"""The passes before GPU code generation."""
 
 import pytest
 
@@ -17,8 +17,7 @@ from tests.utils import wire_gpu_stream
 
 
 def build_simple_gpu_copy_sdfg() -> SDFG:
-    """Tiny CPU->GPU->CPU pipeline: a host array staged into a GPU_Global transient and copied back,
-    enough to trigger the full gpu_specialization pipeline."""
+    """A host array goes to the device and back."""
     sdfg = SDFG("idem_pipeline")
     sdfg.add_array("A", [16], dace.float32)
     sdfg.add_array("B", [16], dace.float32)
@@ -36,14 +35,12 @@ def build_simple_gpu_copy_sdfg() -> SDFG:
 
 
 def topology_signature(sdfg: SDFG):
-    """A coarse but stable signature: array names + per-state node count."""
     arrays = tuple(sorted(sdfg.arrays.keys()))
     state_sizes = tuple((s.label, len(s.nodes()), len(list(s.edges()))) for s in sdfg.states())
     return arrays, state_sizes
 
 
 def test_pipeline_idempotent_on_simple_sdfg():
-    """Re-applying the pipeline leaves the SDFG untouched, also after it was saved and loaded."""
     sdfg = build_simple_gpu_copy_sdfg()
 
     wire_gpu_stream(sdfg)
@@ -55,7 +52,6 @@ def test_pipeline_idempotent_on_simple_sdfg():
     wire_gpu_stream(sdfg)
 
     assert topology_signature(sdfg) == sig_after_first, "re-application must not mutate topology"
-    # Defensive: still exactly one ``gpu_streams`` array.
     assert sum(1 for k in sdfg.arrays if k == GPU_STREAM_ARRAY) == 1
 
 
@@ -79,7 +75,7 @@ def test_an_array_of_the_user_may_not_have_the_name_of_the_streams():
 
 @pytest.mark.parametrize("size, is_strided", (("M", False), ("k + 1", True), ("count", True)))
 def test_a_thread_block_map_strides_if_only_the_kernel_knows_its_size(size, is_strided):
-    """``M`` comes from outside the kernel. A loop in the kernel sets ``k``, and a transition in it sets ``count``."""
+    """``M`` comes from outside the kernel. The kernel itself sets ``k`` and ``count``."""
     body = SDFG("body")
     body.add_array("A", [64], dace.float64, storage=dtypes.StorageType.GPU_Global)
     for symbol in ("M", "k", "count"):

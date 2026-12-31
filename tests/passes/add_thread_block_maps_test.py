@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Reconciling an explicit ``block_size`` with the sizes of nested ``GPU_ThreadBlock`` maps."""
+"""A ``block_size`` of the user next to the sizes of ``GPU_ThreadBlock`` maps."""
 
 import pytest
 
@@ -9,7 +9,6 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
 
 
 def kernel_with_nested_threadblock(user_block_size, tb_extent: int) -> tuple:
-    """``(sdfg, state, kernel entry)`` of a kernel with ``block_size = user_block_size`` around one thread-block map."""
     sdfg = dace.SDFG("infer_block")
     sdfg.add_array("A", [tb_extent], dace.float64, storage=dace.dtypes.StorageType.GPU_Global, transient=False)
     state = sdfg.add_state("s")
@@ -31,10 +30,7 @@ def kernel_with_nested_threadblock(user_block_size, tb_extent: int) -> tuple:
 
 
 def test_infer_block_size_conflict_with_larger_threadblock_map():
-    """A user ``block_size`` smaller than a nested ``GPU_ThreadBlock`` map is a conflict and must
-    raise. Regression: the conflict check compared the running elementwise max against the current
-    size, so a monotonically larger thread-block size ([64,1,1] vs the declared [32,1,1]) was
-    silently accepted and the user's block size overridden."""
+    """A ``block_size`` below the size of a thread-block map must raise, not be overridden."""
     sdfg, _state, _dev = kernel_with_nested_threadblock([32, 1, 1], tb_extent=64)
     with pytest.raises(ValueError, match="conflicts with its thread-block maps"):
         AddThreadBlockMaps().apply_pass(sdfg, {})
@@ -42,7 +38,6 @@ def test_infer_block_size_conflict_with_larger_threadblock_map():
 
 @pytest.mark.parametrize("user_block_size", ([64, 1, 1], [64]))
 def test_infer_block_size_matching_user_and_threadblock_no_conflict(user_block_size):
-    """A user ``block_size`` equal to the nested thread-block size is not a conflict, whatever its dimensions."""
     sdfg, state, dev = kernel_with_nested_threadblock(user_block_size, tb_extent=64)
     AddThreadBlockMaps().apply_pass(sdfg, {})
     block = gpu_helpers.kernel_dimensions(dev, state.scope_subgraph(dev)).block_size
@@ -50,8 +45,7 @@ def test_infer_block_size_matching_user_and_threadblock_no_conflict(user_block_s
 
 
 def test_infer_block_size_of_a_threadblock_map_in_a_nested_sdfg_uses_outer_symbols():
-    """A thread-block map in a nested SDFG sized by the nested ``M`` (bound to 32 by the node) gives a
-    block of 32: the launch is sized on the host, where ``M`` does not exist."""
+    """A nested ``M`` of 32 gives a block of 32. The host sizes the launch and does not know ``M``."""
     inner = dace.SDFG("inner")
     inner.add_symbol("M", dace.int64)
     inner.add_array("a", [64], dace.float64, storage=dace.dtypes.StorageType.GPU_Global)

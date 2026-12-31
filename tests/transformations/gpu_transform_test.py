@@ -267,7 +267,7 @@ def test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output():
     sdfg.validate()
 
 
-# Reproducer (never remove): GPUTransformSDFG failed with a TypeError on a tasklet with an ordering edge (#2259)
+# Reproducer (never remove): GPUTransformSDFG raised a TypeError for a tasklet with an ordering edge (#2259)
 def test_a_free_tasklet_keeps_its_ordering_edges():
     sdfg = dace.SDFG("ordered_free_tasklet")
     sdfg.add_array("A", [1], dace.float64, storage=dace.StorageType.GPU_Global)
@@ -288,7 +288,7 @@ def test_a_free_tasklet_keeps_its_ordering_edges():
 
 
 def filter_into(stream_is_argument: bool) -> dace.SDFG:
-    """A map pushes elements of ``A`` onto a stream, which is an argument or goes on into the array ``out``."""
+    """A map pushes ``A`` to a stream, which is an argument or drains into ``out``."""
     sdfg = dace.SDFG("filter_into_argument" if stream_is_argument else "filter_into_array")
     sdfg.add_array("A", [20], dace.float64)
     sdfg.add_stream("S", dace.float64, buffer_size=20, transient=not stream_is_argument)
@@ -304,13 +304,13 @@ def filter_into(stream_is_argument: bool) -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): the queue of a stream argument was copied to the device like an array (#2259, sample
-# explicit/fibonacci.py)
+# Reproducer (never remove): the transformation copied the queue of a stream argument to the device
+# (#2259, sample explicit/fibonacci.py)
 def test_a_stream_argument_stays_on_the_host():
     assert filter_into(stream_is_argument=True).apply_transformations(GPUTransformSDFG) == 0
 
 
-# Reproducer (never remove): a program with a stream argument stayed on the CPU without a word (#2259 review 8, G4)
+# Reproducer (never remove): a program with a stream argument stayed on the CPU without a warning (#2259 review 8, G4)
 def test_a_stream_argument_is_reported():
     sdfg = filter_into(stream_is_argument=True)
     sdfg.add_state_after(sdfg.start_state)
@@ -320,7 +320,7 @@ def test_a_stream_argument_is_reported():
     assert [str(w.message).count("stream arguments ['S']") for w in caught] == [1], [str(w.message) for w in caught]
 
 
-# Reproducer (never remove): the new generator refused a queue that lies over an array (#2259, sample explicit/filter.py)
+# Reproducer (never remove): the new generator refused a queue on top of an array (#2259, sample explicit/filter.py)
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_a_stream_into_an_array_is_not_copied(implementation: str):
     sdfg = filter_into(stream_is_argument=False)

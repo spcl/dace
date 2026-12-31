@@ -1,8 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Split-DECLARE/ALLOCATE path: a Scope-lifetime GPU transient with a
-non-free-symbol shape used across two states must stay visible to the
-consuming state's kernel codegen.
-"""
+"""A GPU transient whose size a loop sets, used in two states."""
 
 import pytest
 
@@ -21,7 +18,7 @@ def build_split_scope_transient_sdfg():
     sdfg.add_array("Z", (L,), dace.float64, storage=GPU)
     sdfg.add_array("C", (L,), dace.float64, storage=GPU)
     sdfg.add_array("out", (L,), dace.float64, storage=GPU)
-    # Shape on the LoopRegion-assigned (non-free) symbol -> split-alloc path.
+    # The loop sets the size, so declaration and allocation are apart
     sdfg.add_transient("tmp", (length_sym,), dace.float64, storage=GPU, lifetime=dace.dtypes.AllocationLifetime.Scope)
 
     init = sdfg.add_state("init", is_start_block=True)
@@ -59,7 +56,7 @@ def build_split_scope_transient_sdfg():
 
 @pytest.mark.gpu
 def test_split_scope_lifetime_transient_across_states():
-    import cupy as cp  # Only GPU tests use CuPy
+    import cupy as cp
 
     Z, C, out = cp.arange(8.0), cp.full(8, 3.0), cp.zeros(8)
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
@@ -67,7 +64,7 @@ def test_split_scope_lifetime_transient_across_states():
     assert cp.array_equal(out, Z * Z + C)
 
 
-# Reproducer (never remove): "Variable tmp has not been defined" for an array the loop sizes (GPU job 968467)
+# Reproducer (never remove): "Variable tmp has not been defined" for an array that a loop sizes (GPU job 968467)
 def test_kernels_receive_an_array_declared_apart_from_its_allocation():
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         code = "".join(c.clean_code for c in build_split_scope_transient_sdfg().generate_code())

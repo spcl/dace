@@ -521,7 +521,8 @@ def test_inlining_keeps_the_declared_type_of_a_loop_variable():
     np.testing.assert_array_equal(data, np.arange(10.0))
 
 
-# Reproducer (never remove): the nested SDFG kept a view of the parent for its connector (#2259 review 5, library nodes)
+# Reproducer (never remove): the nested SDFG took a view of the parent as its connector
+# (#2259 review 5, library nodes)
 def test_a_view_passed_into_the_nest_becomes_a_container():
     sdfg = dace.SDFG("nested_write_to_view")
     sdfg.add_array("A", [4, 8], dace.float64)
@@ -539,7 +540,7 @@ def test_a_view_passed_into_the_nest_becomes_a_container():
     assert np.all(A[2] == 3) and A.sum() == 24
 
 
-# Reproducer (never remove): the nest lost the edges that order it if it also had data on that side (#2259 review 6, 5)
+# Reproducer (never remove): nesting dropped the ordering edges of a node that also had data edges (#2259 review 6, 5)
 def test_the_nest_keeps_the_edges_that_order_it():
     sdfg = dace.SDFG("ordered_nest")
     for name in "AB":

@@ -150,8 +150,7 @@ def test_fill_cuda_1d_gpu():
 
 
 def test_fill_cuda_frame_includes_no_cuda_runtime():
-    """The host frame reaches the GPU runtime through ``dace.h``, which picks CUDA or HIP; a HIP
-    build cannot include ``cuda_runtime.h``."""
+    """The host code includes ``dace.h``, which picks CUDA or HIP. HIP has no ``cuda_runtime.h``."""
     sdfg = _get_sdfg("CUDA", gpu=True)
     sdfg.name += "_frame_headers"
     sdfg.expand_library_nodes()

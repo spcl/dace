@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The stream is wired on the root SDFG only."""
+"""Only the root SDFG gets the stream."""
 
 import pytest
 

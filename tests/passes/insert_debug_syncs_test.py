@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The pass behind ``compiler.cuda.syncdebug``. Codegen only."""
+"""The pass behind ``compiler.cuda.syncdebug``. Needs no GPU."""
 
 import re
 
@@ -11,7 +11,6 @@ from dace.config import Config
 
 
 def copy_then_kernel(name: str) -> dace.SDFG:
-    """``g = h`` as a copy to the device, then ``out[i] = g[i] + 1`` as a kernel."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("h", [32], dace.float64)
     sdfg.add_transient("g", [32], dace.float64, storage=dtypes.StorageType.GPU_Global)

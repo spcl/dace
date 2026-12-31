@@ -1392,7 +1392,7 @@ def test_unstructured_loop_warns():
         sdfg.generate_code()
 
 
-# Reproducer (never remove): a tasklet that pushed to a persistent stream named it without the state struct (#2259 review 8, G1)
+# Reproducer (never remove): a tasklet that pushed to a persistent stream did not compile (#2259 review 8, G1)
 def test_a_tasklet_names_a_persistent_stream_in_the_state_struct():
     sdfg = dace.SDFG("persistent_stream_push")
     sdfg.add_array("out", [8], dace.float64)

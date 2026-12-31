@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""One stream for all GPU work: few waits, whatever the number of kernels."""
+"""All GPU work runs on one stream, with few waits."""
 
 import numpy as np
 import pytest
@@ -13,7 +13,7 @@ N = dace.symbol("N")
 
 
 def mixed_host_gpu_sdfg() -> dace.SDFG:
-    """A NestedSDFG whose one state holds a free host tasklet next to a GPU kernel."""
+    """One state with a host tasklet next to a GPU kernel."""
     # Built by hand: the frontend won't produce a free host tasklet next to a GPU kernel in one body.
     outer = dace.SDFG("outer_mixed")
     outer.add_array("A", [16], dace.float32, storage=dace.dtypes.StorageType.GPU_Global)
@@ -59,7 +59,6 @@ def add_gpu_state(sdfg: dace.SDFG, label: str, array: str) -> dace.SDFGState:
 
 
 def kernel_streams(sdfg: dace.SDFG) -> set[str]:
-    """The streams that the kernels of ``sdfg`` take."""
     return {
         str(edge.data)
         for node, state in sdfg.all_nodes_recursive()

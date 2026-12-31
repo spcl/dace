@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A constant array read inside a kernel is declared in the kernel: device code cannot read a host ``constexpr``."""
+"""A kernel declares the constant arrays it reads: device code cannot read a host ``constexpr``."""
 
 import numpy as np
 import pytest
@@ -12,7 +12,6 @@ TABLE = np.array([1.0, 2.0, 0.5, -3.0])
 
 
 def table_kernel_sdfg() -> dace.SDFG:
-    """``B[i] = A[i] * table[i % 4]`` in a GPU_Device map, ``table`` an SDFG constant."""
     sdfg = dace.SDFG("new_gpu_constant_array")
     sdfg.add_constant("table", TABLE, dace.data.Array(dace.float64, [4]))
     for name in "AB":

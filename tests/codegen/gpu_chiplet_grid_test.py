@@ -118,7 +118,7 @@ def test_chiplet_distribution():
     assert re.search(r"if \(\w+ < %d\)" % M, code)
 
 
-@pytest.mark.old_gpu_codegen_only  # The new generator takes kernels with thread-block maps only
+@pytest.mark.old_gpu_codegen_only  # The new generator needs thread-block maps
 def test_chiplet_distribution_without_threadblock_map(monkeypatch):
     # Kernels without an inner thread-block map offset the block index by the thread index
     # themselves. `AddThreadBlockMap` inserts such a map into every simple kernel, so it is
@@ -240,7 +240,7 @@ def test_chiplet_distribution_disabled_per_map():
     assert not [w for w in caught if re.search(r"chiplets?[ ,.]|chiplet_number", str(w.message))]
 
 
-@pytest.mark.old_gpu_codegen_only  # The new generator takes kernels with thread-block maps only
+@pytest.mark.old_gpu_codegen_only  # The new generator needs thread-block maps
 def test_chiplet_distribution_disabled_per_map_without_threadblock_map(monkeypatch):
     # Same, for a kernel whose map is the kernel map itself (see the test above)
     monkeypatch.setattr(AddThreadBlockMap, "can_be_applied", lambda *args, **kwargs: False)

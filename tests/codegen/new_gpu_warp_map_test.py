@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""GPU_Warp maps in the new GPU code generator, for both backends. Codegen only."""
+"""GPU_Warp maps in the new GPU code generator, for both backends. Needs no GPU."""
 
 import re
 
@@ -11,7 +11,6 @@ from dace.codegen import common
 
 
 def warp_code(name: str, warps: str, backend: str) -> str:
-    """The device code of a kernel whose block of 256 threads runs a warp map over ``warps``."""
     sdfg = dace.SDFG(name)
     sdfg.add_symbol("N", dace.int32)
     sdfg.add_array("A", [64], dace.int32, storage=dtypes.StorageType.GPU_Global)
@@ -46,7 +45,7 @@ def test_a_warp_map_counts_the_warps_of_the_backend(backend, lanes):
     assert re.search(r"if \(ThreadId_w\w* < 2\)", code), code
 
 
-# Reproducer (never remove): only a wrong number of warps ran the map, or a comparison crashed (second #2259 review, 1)
+# Reproducer (never remove): a short warp map ran in all warps, or codegen crashed (second #2259 review, 1)
 @pytest.mark.parametrize("warps", ("0:N", "0:N + 1", "0:16"))
 @pytest.mark.parametrize("backend", ("cuda", "hip"))
 def test_a_warp_map_that_may_not_fit_the_block_is_refused(backend, warps):

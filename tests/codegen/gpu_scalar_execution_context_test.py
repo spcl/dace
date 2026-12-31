@@ -87,7 +87,7 @@ def test_register_scalar_update(persistent):
     assert np.allclose(a, aref)
 
 
-# Reproducer (never remove): the grid waited in a branch that one block takes, so the kernel never ended (GPU job 968467)
+# Reproducer (never remove): the kernel hung on a grid barrier in a branch of one block (GPU job 968467)
 def test_no_grid_barrier_in_the_branch_of_one_block():
     functions = [
         f
@@ -95,12 +95,12 @@ def test_no_grid_barrier_in_the_branch_of_one_block():
         if "__dace_blk == 0" in f
     ]
     waiting = [f for f in functions if "this_grid().sync()" in f]
-    assert waiting  # The update of ``t`` waits for the blocks that read it...
+    assert waiting
     for function in waiting:
-        assert function.index("this_grid().sync()") < function.index("__dace_blk == 0")  # ...before the branch
+        assert function.index("this_grid().sync()") < function.index("__dace_blk == 0")  # Wait before the branch
 
 
-# Reproducer (never remove): undeclared block index in the body of a persistent kernel (GPU jobs 968469 and 968470)
+# Reproducer (never remove): a persistent kernel did not compile, with no block index (GPU jobs 968469 and 968470)
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_a_persistent_kernel_declares_its_block_index(implementation):
     assert "ignore = blockIdx.x;" in generated(_make_program(dace.StorageType.GPU_Global, True), implementation)[1]

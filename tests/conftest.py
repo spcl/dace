@@ -32,8 +32,8 @@ def pytest_generate_tests(metafunc):
 
 @pytest.fixture(autouse=True)
 def pinned_cuda_implementation(request):
-    """Run a test marked for one CUDA implementation under that implementation, whatever the default is."""
-    from dace.config import set_temporary  # Imported late: collection must not depend on importing dace.
+    """A test marked for one GPU code generator runs with that generator, whatever the default is."""
+    from dace.config import set_temporary  # Imported late: collection must work without dace
 
     if request.node.get_closest_marker("old_gpu_codegen_only"):
         impl = "old"

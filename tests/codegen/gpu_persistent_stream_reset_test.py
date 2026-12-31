@@ -67,7 +67,7 @@ def test_a_stream_reset_is_ordered_against_the_pushes_of_its_state():
     resets = list(re.finditer(r"(\w+)\.reset\(\);", code))
     assert resets, "no stream reset was emitted, so this test would pass vacuously"
 
-    aliases = dict(re.findall(r"auto &(\w+) = (\w+);", code))  # A reset may name its stream through a reference
+    aliases = dict(re.findall(r"auto &(\w+) = (\w+);", code))  # A reset may use a reference to the stream
     for reset in resets:
         stream = aliases.get(reset.group(1), reset.group(1))
         after = code[reset.end() :]

@@ -796,10 +796,9 @@ def test_lift_stage_out_copy():
     _run_and_check(sdfg, lambda A: A + 1.0)
 
 
-# Reproducer (never remove): a slice that a map hands on as its own container was copied onto itself (#2259)
+# Reproducer (never remove): a map copied a slice onto itself (#2259)
 @pytest.mark.parametrize("through", ("entry", "exit"))
 def test_a_container_passing_through_a_map_is_not_a_copy(through):
-    """An access node inside a map names the array of the access node outside it: the slice is already in place."""
     sdfg = dace.SDFG(f"same_container_through_{through}")
     sdfg.add_array("A", [_N_STAGE], dace.float64, storage=_CPU)
     sdfg.add_array("B", [_N_STAGE], dace.float64, storage=_CPU)
@@ -823,13 +822,12 @@ def test_a_container_passing_through_a_map_is_not_a_copy(through):
     InsertExplicitCopies().apply_pass(sdfg, {})
 
     assert not [n for n in state.nodes() if isinstance(n, CopyLibraryNode)]
-    # Nor does the CPU code generator copy it
     _assert_no_copynd(sdfg)
     _run_and_check(sdfg, lambda A: A + 1.0)
 
 
 def _gpu_stage_in_of_itself(implementation: str) -> dace.SDFG:
-    """A kernel reads a slice of ``A`` through an access node of ``A`` inside the map, between two copies of ``A``."""
+    """A kernel reads a slice through an inner access node of ``A``, between two copies of ``A``."""
     sdfg = dace.SDFG(f"gpu_same_container_{implementation}")
     for name in ("HA", "HB"):
         sdfg.add_array(name, [64], dace.float64)
@@ -851,7 +849,7 @@ def _gpu_stage_in_of_itself(implementation: str) -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): the GPU code wrote the slice it handed on through a const pointer (#2259 review 8, G2)
+# Reproducer (never remove): the kernel wrote a slice through a const pointer and did not compile (#2259 review 8, G2)
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_a_kernel_does_not_copy_a_container_onto_itself(implementation: str):
     with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):

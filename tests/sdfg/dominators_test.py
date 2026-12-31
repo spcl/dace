@@ -96,10 +96,8 @@ def test_code_is_generated_for_a_program_with_two_maps_over_a_transient():
     assert len(sdfg.generate_code()) > 0
 
 
-# Reproducer (never remove): the dominators of a region that is the whole SDFG formed a cycle (#2259)
+# Reproducer (never remove): walking up the dominator tree of a root region never ended (#2259)
 def test_a_region_that_starts_and_ends_the_sdfg_roots_both_trees_at_its_own_blocks():
-    """A plain region as the first and last block: its first block is the dominator root and its last block the
-    post-dominator root, so walking either tree up terminates instead of cycling between the two."""
     sdfg = dace.SDFG("dominators_in_a_region")
     region = dace.sdfg.state.ControlFlowRegion("body", sdfg=sdfg)
     sdfg.add_node(region, is_start_block=True)
@@ -113,8 +111,7 @@ def test_a_region_that_starts_and_ends_the_sdfg_roots_both_trees_at_its_own_bloc
 
 
 def test_a_loop_that_ends_a_region_ending_the_sdfg_post_dominates_its_body():
-    """The loop closing a root region is itself the post-dominator root, so its body's last state walks up to the loop,
-    not past it to a root of its own: deallocation then finds one common post-dominator."""
+    """The loop roots the post-dominator tree, so deallocation finds one common post-dominator."""
     sdfg = dace.SDFG("dominators_loop_ends_a_region")
     region = dace.sdfg.state.ControlFlowRegion("body", sdfg=sdfg)
     sdfg.add_node(region, is_start_block=True)

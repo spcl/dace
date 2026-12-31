@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Names in the code that all code generators share. Codegen only."""
+"""Names that all code generators share."""
 
 import re
 
@@ -7,7 +7,7 @@ import dace
 from dace import dtypes
 
 
-# Reproducer (never remove): two program-long register arrays of nested SDFGs got one name and one buffer (second #2259 review, 8)
+# Reproducer (never remove): two register arrays of nested SDFGs shared one buffer (second #2259 review, 8)
 def test_program_long_register_arrays_of_two_nested_sdfgs_have_two_names():
     sdfg = dace.SDFG("two_register_buffers")
     sdfg.add_array("A", [8], dace.float64)

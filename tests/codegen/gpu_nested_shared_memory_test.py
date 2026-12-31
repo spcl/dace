@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Shared memory declared in nested SDFGs of a kernel, at several depths and in sibling nested SDFGs, placed
-statically or dynamically by ``gpu_shared_memory.PlanSharedMemory``."""
+"""Shared memory that nested SDFGs of a kernel declare, at several depths and side by side."""
 
 import numpy as np
 import pytest
@@ -13,7 +12,6 @@ M = dace.symbol("M")
 
 
 def block_loop(state: dace.SDFGState, src: str, dst: str, size, scale: int, src_offset=0, dst_offset=0) -> None:
-    """The 32 threads of a block copy every 32nd element: ``dst[dst_offset + k] = src[src_offset + k] * scale``."""
     tme, tmx = state.add_map("t", {"t": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
     jme, jmx = state.add_map("j", {"j": f"0:{size} / 32"}, schedule=dtypes.ScheduleType.Sequential)
     tasklet = state.add_tasklet("scale", {"x"}, {"y"}, f"y = x * {scale}")
@@ -26,8 +24,7 @@ def block_loop(state: dace.SDFGState, src: str, dst: str, size, scale: int, src_
 
 
 def pass_through(name: str, size, depth: int, total, offset) -> dace.SDFG:
-    """``depth`` nested SDFGs over whole ``total``-element arrays, as a nested connector takes its container's
-    descriptor; the innermost stages the ``size`` elements from ``offset`` through its own shared array."""
+    """``depth`` nested SDFGs. The innermost copies ``size`` elements through its own shared array."""
     sdfg = dace.SDFG(name)
     for arr in ("inp", "out"):
         sdfg.add_array(arr, [total], dace.float32, storage=dtypes.StorageType.GPU_Global)

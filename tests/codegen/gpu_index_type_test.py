@@ -188,7 +188,7 @@ def test_nested_device_map():
         tasklet, inner_exit, outer_exit, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i, j]")
     )
 
-    # The inner map becomes a dimension of the kernel, as wide as it
+    # The inner map is a kernel dimension, so it needs the index type of the outer map
     code = _cuda_code(sdfg)
     assert _declaration(code, "b_i") == "int64_t b_i = static_cast<int64_t>(blockIdx.y);"
     assert _declaration(code, "b_j") == "int64_t b_j = (32 * static_cast<int64_t>(blockIdx.x));"
@@ -212,7 +212,7 @@ def test_nested_sdfg_receives_wide_index():
 
 def test_persistent_map():
     code = _cuda_code(_persistent(persistent_offset_indices.to_sdfg(simplify=False)))
-    # A grid-stride loop over the threads of the grid, from the 64-bit offset
+    # The grid strides over the map from a 64-bit offset
     header = _declaration(code, "i")
     assert header == "for (int64_t i = ((O + (__dace_blk * __dace_nthr)) + __dace_tid);", header
     assert "i += (__dace_nblk * __dace_nthr)" in code

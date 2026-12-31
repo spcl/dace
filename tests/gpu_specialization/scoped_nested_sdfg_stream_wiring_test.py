@@ -86,7 +86,7 @@ def test_gpu_kernel_inside_cpu_multicore_map_threads_stream_through_scope():
 
 
 def test_two_kernels_inside_one_sequential_map_share_the_stream_of_the_map():
-    """Two kernels inside one ``Sequential`` map take the stream from one edge into the map."""
+    """Two kernels in a ``Sequential`` map share the stream edge into the map."""
     from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 
     sdfg = dace.SDFG("seq_two_kernels")

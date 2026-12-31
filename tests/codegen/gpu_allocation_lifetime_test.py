@@ -174,7 +174,7 @@ def test_run(kind, storage, lifetime):
     assert result.tolist() == [i + 2 for i in range(16)]
 
 
-# Reproducer (never remove): the kernel parameter of a nested SDFG's global array was named unlike in the kernel body (#2259 review, F12)
+# Reproducer (never remove): a global array of a nested SDFG did not compile in the kernel (#2259 review, F12)
 @pytest.mark.parametrize("lifetime", (AllocationLifetime.Global, AllocationLifetime.Persistent))
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_kernel_parameter_of_a_nested_program_long_array(implementation, lifetime):
@@ -191,7 +191,7 @@ def test_kernel_parameter_of_a_nested_program_long_array(implementation, lifetim
         schedule=ScheduleType.GPU_Device,
         external_edges=True,
     )
-    # Two states and a host map around the nested SDFG keep it from being inlined
+    # Two states and a host map prevent inlining
     drain = nested.add_state_after(fill)
     drain.add_nedge(drain.add_read("tmp"), drain.add_write("A"), dace.Memlet("A[0:16]"))
     sdfg = dace.SDFG(f"nested_{lifetime.name.lower()}_parameter")
@@ -208,7 +208,7 @@ def test_kernel_parameter_of_a_nested_program_long_array(implementation, lifetim
     assert re.search(rf"\* (__restrict__ )?{name}\b", parameters), parameters
 
 
-# Reproducer (never remove): a zeroed GPU array was zeroed on the default stream, unordered with its kernels (#2259 review, F11)
+# Reproducer (never remove): zeroing a GPU array raced with the kernels on the array (#2259 review, F11)
 def test_zeroing_is_queued_on_the_stream_of_the_kernels():
     sdfg = dace.SDFG("zeroed")
     sdfg.add_array("A", [16], dace.float64, storage=StorageType.GPU_Global)
@@ -228,7 +228,7 @@ def test_zeroing_is_queued_on_the_stream_of_the_kernels():
     state.add_nedge(tmp, state.add_write("A"), dace.Memlet("A[0:16]"))
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
         host, _, _ = _generate(sdfg)
-    # The only component of the program runs on the first stream
+    # All work of the program runs on stream 0
     stream = r"__state->gpu_context->streams\[0\]"
     assert re.search(rf"cudaMemsetAsync\((__state->__0_)?tmp, 0, [^;]*, {stream}\)\);", host), host
 

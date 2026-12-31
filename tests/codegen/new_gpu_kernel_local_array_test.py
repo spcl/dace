@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A kernel-local array the new GPU codegen lifts out of the kernel is handed on through the kernel exit as
-the same container; that hand-over moves no data."""
+"""The new generator moves a kernel-local array out of the kernel. The array then leaves through the kernel exit
+without a copy.
+"""
 
 import numpy as np
 import pytest
@@ -14,7 +15,6 @@ M = dace.symbol("M")
 
 
 def kernel_local_array_sdfg() -> dace.SDFG:
-    """B[i, :] = A[i, :]^2 + 1 per kernel thread, staged through a per-thread array of M elements."""
     sdfg = dace.SDFG("kernel_local_array")
     sdfg.add_array("A", (N, M), dace.float64)
     sdfg.add_array("B", (N, M), dace.float64)

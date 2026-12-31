@@ -1,8 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Host synchronization of device-to-host copies: the first host read of the destination blocks on the copy's stream.
-
-The trisolv shape: scalars copied back and handed to a kernel wrapper, which packs them by value on the host.
-Host-to-device copies need none: their consumer runs on the same stream. Codegen only.
+"""The host waits for a copy to the host before it first reads the destination. A copy to the device needs no wait.
+Needs no GPU.
 """
 
 import re
@@ -13,7 +11,6 @@ from tests.utils import generated
 
 
 def add_kernel(state: dace.SDFGState, label: str, scalar, dst: str) -> None:
-    """A GPU_Device map multiplying ``gA`` by the host scalar ``scalar``, writing ``dst``."""
     entry, exit_node = state.add_map(label, dict(i="0:16"), schedule=dtypes.ScheduleType.GPU_Device)
     tasklet = state.add_tasklet(f"{label}mul", {"a": None, "sc": None}, {"o": None}, "o = a * sc")
     state.add_memlet_path(state.add_read("gA"), entry, tasklet, dst_conn="a", memlet=dace.Memlet("gA[i]"))
@@ -22,7 +19,7 @@ def add_kernel(state: dace.SDFGState, label: str, scalar, dst: str) -> None:
 
 
 def scalar_readback_sdfg(name: str, num_kernels: int = 2) -> dace.SDFG:
-    """``gA[0]`` copied back to a host scalar, which ``num_kernels`` kernels then consume by value."""
+    """``gA[0]`` is copied to a host scalar, which ``num_kernels`` kernels take by value."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("gA", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
     for idx in range(num_kernels):
@@ -39,7 +36,6 @@ def scalar_readback_sdfg(name: str, num_kernels: int = 2) -> dace.SDFG:
 
 
 def host_upload_sdfg(name: str) -> dace.SDFG:
-    """A host array uploaded to ``gA``, consumed by a kernel on the same stream."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("h", [16], dace.float64)
     sdfg.add_array("gA", [16], dace.float64, storage=dtypes.StorageType.GPU_Global, transient=True)
@@ -57,7 +53,7 @@ def host_upload_sdfg(name: str) -> dace.SDFG:
 
 
 def launch_call(label: str) -> str:
-    """The wrapper's call site. Its forward declaration takes the state struct by type, not ``__state``."""
+    """The call of the wrapper, unlike its forward declaration, passes ``__state``."""
     return rf"__dace_runkernel_{label}\w*\(__state"
 
 
@@ -77,7 +73,6 @@ def test_the_first_of_two_launches_waits_for_a_copy_of_their_state():
 
 
 def test_a_host_to_device_copy_is_not_synchronized_before_the_kernel():
-    """The kernel is issued on the copy's stream, which orders it without blocking the host."""
     code = generated(host_upload_sdfg("h2d_no_sync"), "new")[0]
     copy = position(code, r"MemcpyAsync\([^;]*HostToDevice")
     launch = position(code, launch_call("k"))
@@ -86,7 +81,7 @@ def test_a_host_to_device_copy_is_not_synchronized_before_the_kernel():
     )
 
 
-# Reproducer (never remove): a launch read a value of the previous state before its copy to the host ended (#2259 review, F13)
+# Reproducer (never remove): a launch read a value before the copy of the previous state ended (#2259 review, F13)
 def test_a_launch_waits_for_a_copy_of_the_state_before_it():
     sdfg = dace.SDFG("d2h_across_states")
     for array in ("gA", "gB0"):
@@ -96,7 +91,7 @@ def test_a_launch_waits_for_a_copy_of_the_state_before_it():
     readback.add_nedge(readback.add_read("gA"), readback.add_access("s"), dace.Memlet("gA[0] -> [0]"))
     launch = sdfg.add_state_after(readback, "launch")
     add_kernel(launch, "k0", launch.add_read("s"), "gB0")
-    code = generated(sdfg, "new")[0]  # The host code, so that positions compare
+    code = generated(sdfg, "new")[0]  # Host code only, so that positions compare
     copy = position(code, r"MemcpyAsync\([^;]*DeviceToHost")
     assert copy < position(code, r"StreamSynchronize") < position(code, launch_call("k0")), code
 

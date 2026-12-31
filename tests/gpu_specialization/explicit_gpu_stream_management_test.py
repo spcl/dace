@@ -26,12 +26,10 @@ backend = common.get_gpu_backend()
 
 
 def test_three_kernels_dependent_and_independent():
-    """
-    K1:  B = A * 2        -- produces B
-    K2:  C = B + 1        -- depends on K1 through B
-    K3:  E = D * 3        -- independent of K1 and K2
-
-    All run on stream 0, which orders K2 after K1, and the program ends with one wait.
+    """K1:  B = A * 2
+    K2:  C = B + 1    reads B of K1
+    K3:  E = D * 3
+    Stream 0 runs all three in order, and one wait ends the program.
     """
     N = dace.symbol("N")
 
@@ -50,10 +48,8 @@ def test_three_kernels_dependent_and_independent():
     sdfg.apply_transformations_repeated(StateFusionExtended)
     sdfg.apply_gpu_transformations()
     sdfg.apply_transformations_repeated(StateFusionExtended)
-    # Explicit GPU copies first
     Pipeline([MoveArrayOutOfKernel(), InsertExplicitCopies()]).apply_pass(sdfg, {})
 
-    # Then stream scheduling and wiring
     wire_gpu_stream(sdfg)
 
     kernel_states = []
@@ -70,9 +66,7 @@ def test_three_kernels_dependent_and_independent():
     assert len(kernels) == 3
 
     def stream_id_of(map_entry):
-        """Read the stream id from the wired ``gpu_streams[<i>]`` memlet
-        on the kernel's stream connector. The connector name is
-        uniformly ``__stream``; the id rides on the memlet subset."""
+        """The stream number in the ``gpu_streams[<i>]`` memlet of the kernel."""
         stream_inputs = [e for e in kernel_state.in_edges(map_entry) if e.dst_conn == STREAM_CONNECTOR]
         assert len(stream_inputs) == 1
         return int(stream_inputs[0].data.subset[0][0])
@@ -94,8 +88,7 @@ def test_three_kernels_dependent_and_independent():
         dace.dtypes.StorageType.CPU_Pinned,
         dace.dtypes.StorageType.CPU_ThreadLocal,
     }
-    # The host-level copies are the transfers; an in-kernel copy (an element read into a register) stays on the
-    # device.
+    # A copy inside a kernel stays on the device
     copy_nodes = [
         n for n in kernel_state.nodes() if isinstance(n, CopyLibraryNode) and kernel_state.entry_node(n) is None
     ]
@@ -111,7 +104,6 @@ def test_three_kernels_dependent_and_independent():
 
 
 def stream_layout(sdfg: dace.SDFG) -> list[tuple[str, str, str]]:
-    """Every node of ``sdfg`` with its state and the stream it takes."""
     return sorted(
         (state.label, str(node), str([str(edge.data) for edge in state.in_edges_by_connector(node, STREAM_CONNECTOR)]))
         for node, state in sdfg.all_nodes_recursive()
@@ -120,7 +112,7 @@ def stream_layout(sdfg: dace.SDFG) -> list[tuple[str, str, str]]:
 
 
 def test_rerun_after_sync_expansion_keeps_streams_and_syncs():
-    """The pipeline on a wired SDFG whose syncs are expanded adds no sync, state or stream."""
+    """Running the pipeline again adds no wait, state, or stream."""
 
     @dace.program
     def two_copies(A: dace.uint32[128], B: dace.uint32[128], C: dace.uint32[128], D: dace.uint32[128]):
@@ -143,7 +135,7 @@ def test_rerun_after_sync_expansion_keeps_streams_and_syncs():
 
 @pytest.mark.parametrize("fill", (False, True))
 def test_a_copy_or_fill_library_node_is_wired(fill):
-    """A ``FillLibraryNode``, or a ``CopyLibraryNode`` from the host, takes the stream, and the program ends with a wait."""
+    """A fill or host copy library node takes the stream, and the program ends with a wait."""
     sdfg = dace.SDFG(f"single_node_{fill}")
     sdfg.add_array("B", [128], dace.uint32, storage=dace.dtypes.StorageType.GPU_Global)
     state = sdfg.add_state()
@@ -238,13 +230,11 @@ def test_libnode_expansion_propagates_stream_to_child_libnode():
     assert isinstance(matmul_stream_in[0].src, dace.nodes.AccessNode)
     assert matmul_stream_in[0].src.data == GPU_STREAM_ARRAY
 
-    # The program ends with a wait after the unexpanded GPU library node
     assert len(stream_waits(sdfg)) == 1
 
     # Expand exactly one level so MatMul -> Gemm (via SpecializeMatMul).
     matmul.expand(state)
 
-    # Find the child library node that replaced MatMul (excluding any Sync).
     children = [n for n in state.nodes() if isinstance(n, dace.nodes.LibraryNode) and not isinstance(n, Sync)]
     assert len(children) == 1, f"Expected exactly one child library node after MatMul.specialize, got {len(children)}"
     child = children[0]
@@ -262,10 +252,8 @@ def test_libnode_expansion_propagates_stream_to_child_libnode():
 
 
 def test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes():
-    """A library node whose expansion produces a nested SDFG of more library
-    nodes (``Cholesky`` cuSolverDn -> NestedSDFG{Potrf, Transpose, Transpose})
-    must propagate stream wiring to every nested runtime call after the
-    recursive expansion and the stream wiring.
+    """Expanding ``Cholesky`` gives a nested SDFG with more library nodes.
+    All of their runtime calls get the stream.
     """
 
     N = 8
@@ -281,7 +269,6 @@ def test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes():
     state.add_edge(a, None, chol, "_a", dace.Memlet(f"A[0:{N}, 0:{N}]"))
     state.add_edge(chol, "_b", b, None, dace.Memlet(f"B[0:{N}, 0:{N}]"))
 
-    # Code generation also expands first and wires the stream after it
     sdfg.expand_library_nodes(recursive=True)
     wire_gpu_stream(sdfg)
 
@@ -364,7 +351,6 @@ def test_kernel_gets_a_stream_and_a_wait(schedule, storage):
 
 
 def build_h2d_d2h_pre_expanded_sdfg():
-    """Build an SDFG with ``CopyLibraryNode`` H2D + D2H, then pre-expand."""
     sdfg = dace.SDFG("preexpanded_h2d_d2h")
     sdfg.add_array("host_in", [16], dace.float64, dace.dtypes.StorageType.CPU_Heap)
     sdfg.add_array("host_out", [16], dace.float64, dace.dtypes.StorageType.CPU_Heap)

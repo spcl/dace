@@ -17,7 +17,6 @@ def axpy(a: dace.float64, x: dace.float64[N], y: dace.float64[N]):
 
 
 def instrumented_code() -> str:
-    """axpy on the GPU with every state instrumented."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         sdfg = axpy.to_sdfg(simplify=True)
@@ -30,10 +29,7 @@ def instrumented_code() -> str:
 
 @pytest.mark.new_gpu_codegen_only
 def test_gpu_events_instrumentation_resolves_a_real_stream_index():
-    """Per-node events (three-part ids) must record on the stream their ``gpu_streams[i]`` edge names.
-
-    State-level events hardcode stream 0, so only the per-node ids isolate the stream lookup.
-    """
+    """The events of a node record on the stream that the node uses. State events always use stream 0."""
     code = instrumented_code()
 
     node_streams = {m.group(1) for m in re.finditer(r"EventRecord\(__dace_ev_[be]\d+_\d+_\d+, (\S+)\);", code)}
