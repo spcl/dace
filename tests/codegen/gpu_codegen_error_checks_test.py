@@ -6,6 +6,8 @@ These assert on emitted code, so they need a GPU for neither compilation nor a r
 
 import re
 
+import pytest
+
 import dace
 from dace import dtypes
 from dace.codegen import common
@@ -201,9 +203,36 @@ def test_the_gpu_blas_gemm_expansion_still_emits_the_pointer_mode_switch():
     assert spelled(f"{gemm.set_pointer_mode}({handle}, {gemm.pointer_device})") in code
 
 
+# Reproducer (never remove): AttributeError on ``IllegalCopy``, which said nothing about the stream (fuzzing)
+def test_a_kernel_that_fills_a_stream_of_the_host_is_refused_with_advice():
+    for storage in (dtypes.StorageType.Default, dtypes.StorageType.GPU_Global):
+        sdfg = dace.SDFG("filled_stream")
+        sdfg.add_array("A", [256], dace.float64, storage=storage)
+        sdfg.add_stream("S", dace.float64, transient=True, buffer_size=256, storage=storage)
+        push = sdfg.add_state(is_start_block=True)
+        push.add_mapped_tasklet(
+            "push",
+            {"i": "0:256"},
+            {},
+            "o = 1",
+            {"o": dace.Memlet("S[0]")},
+            schedule=dtypes.ScheduleType.GPU_Device,
+            external_edges=True,
+        )
+        pop = sdfg.add_state_after(push)
+        pop.add_nedge(pop.add_read("S"), pop.add_write("A"), dace.Memlet("S[0]"))
+        with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+            if storage == dtypes.StorageType.GPU_Global:
+                assert sdfg.generate_code()
+            else:
+                with pytest.raises(TypeError, match="needs GPU_Global storage"):
+                    sdfg.generate_code()
+
+
 if __name__ == "__main__":
     test_a_failed_target_initializer_stops_before_the_state_it_left_unset()
     test_the_init_function_still_checks_what_runs_after_the_allocations()
     test_cross_stream_event_synchronization_is_checked()
     test_gpu_blas_calls_are_checked()
     test_the_gpu_blas_gemm_expansion_still_emits_the_pointer_mode_switch()
+    test_a_kernel_that_fills_a_stream_of_the_host_is_refused_with_advice()

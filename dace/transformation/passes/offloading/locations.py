@@ -16,6 +16,7 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
 )
+from dace.sdfg.utils import get_all_view_nodes
 from dace.transformation.passes.offloading.entry_copies import EntryCopies
 from dace.transformation.passes.offloading.host_code import HostCode
 from dace.transformation.passes.offloading.host_maps import holds_fallback_loop
@@ -286,6 +287,13 @@ class Locations:
             self.hybrid_states.add(state)
             gpu_set |= cpu_set - pinned
             cpu_set &= pinned
+        elif not any(is_device_work(node) for node in state.nodes()):
+            # Host code alone uses these views, so what they view is host data too
+            views = [node for node in state.data_nodes() if node.data in cpu_set and is_view(node.data, sdfg)]
+            cpu_set |= (
+                OrderedSet(node.data for view in views for node in get_all_view_nodes(state, view) or ()) & gpu_set
+            )
+            gpu_set -= cpu_set
 
         return gpu_set, cpu_set
 

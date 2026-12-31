@@ -4,6 +4,8 @@
 
 from copy import deepcopy
 
+from ordered_set import OrderedSet
+
 from dace import Memlet, subsets
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.memlet_utils import can_memlet_be_turned_into_a_map, memlet_to_map
@@ -12,7 +14,7 @@ from dace.sdfg.state import SDFGState
 from dace.transformation.helpers import isolate_nested_sdfg
 from dace.transformation.interstate.map_loop_interchange import isolate_map
 from dace.transformation.passes.offloading.host_code import HostCode
-from dace.transformation.passes.offloading.offloading_helpers import has_GPU_schedule
+from dace.transformation.passes.offloading.offloading_helpers import get_data_used_by_access_nodes, has_GPU_schedule
 from dace.transformation.passes.offloading.taskloop import is_device_work
 
 
@@ -126,6 +128,13 @@ def isolate_callbacks(host_code: HostCode, sdfg: SDFG) -> bool:
     while pending:
         state = pending.pop()
         code = [node for node in state.scope_children()[None] if isinstance(node, nodes.CodeNode | nodes.EntryNode)]
+        entry = next((node for node in code if shares_callback_data(host_code, state, node, code)), None)
+        if entry is not None:
+            isolated = isolate_map(state, entry)
+            before = isolated.parent_graph.predecessors(isolated)
+            pending += [state, *(block for block in before if isinstance(block, SDFGState))]
+            changed = True
+            continue
         callback = next((node for node in code if node in host_code.callbacks), None)
         if callback is None or len(code) == 1:
             continue
@@ -134,3 +143,16 @@ def isolate_callbacks(host_code: HostCode, sdfg: SDFG) -> bool:
             pending += [pre, post]
             changed = True
     return changed
+
+
+def shares_callback_data(host_code: HostCode, state: SDFGState, node: nodes.Node, code: list[nodes.Node]) -> bool:
+    """Whether ``node`` is a map around a callback, with an array that device work in ``code`` uses too."""
+    if not isinstance(node, nodes.MapEntry) or host_code.callbacks.isdisjoint(state.scope_children()[node]):
+        return False
+
+    def used(code_node: nodes.Node) -> OrderedSet[str]:
+        end = state.exit_node(code_node) if isinstance(code_node, nodes.EntryNode) else code_node
+        reads = get_data_used_by_access_nodes(state.sdfg, state, code_node, downstream=False)
+        return reads | get_data_used_by_access_nodes(state.sdfg, state, end, downstream=True)
+
+    return any(used(node) & used(other) for other in code if other is not node and is_device_work(other))

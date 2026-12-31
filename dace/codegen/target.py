@@ -323,6 +323,14 @@ class IllegalCopy(TargetCodeGenerator):
     def copy_memory(self, sdfg, cfg, dfg, state_id, src_node, dst_node, edge, function_stream, callsite_stream):
         raise TypeError("Illegal copy! (from " + str(src_node) + " to " + str(dst_node) + ")")
 
+    def define_out_memlet(
+        self, sdfg, cfg, dfg, state_id, src_node, dst_node, edge, function_stream, callsite_stream
+    ) -> None:
+        raise TypeError(
+            f"Illegal copy! (from {src_node} to {dst_node}): the memory of {dst_node}, or of the array that a stream is "
+            "popped into, is on the other side. A stream that only kernels fill needs GPU_Global storage"
+        )
+
 
 def make_absolute(path: str) -> str:
     """

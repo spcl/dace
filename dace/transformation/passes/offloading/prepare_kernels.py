@@ -27,6 +27,7 @@ from dace.transformation.passes.gpu_specialization.contiguous_axis_to_threads im
     isolate_short_reduced_axes,
     isolate_small_map_axes,
 )
+from dace.transformation.passes.offloading.device_data import data_written_by_device_code
 from dace.transformation.passes.offloading.host_code import HostCode
 from dace.transformation.passes.offloading.offloading_helpers import is_array
 from dace.transformation.passes.offloading.size1_wrappers import wrap_region_in_size1_map
@@ -154,11 +155,20 @@ def serial_loop_beside_kernels(host_code: HostCode, loop: LoopRegion) -> bool:
 def read_launch_ranges_on_host(host_code: HostCode, sdfg: SDFG) -> bool:
     """Hoist host-launched kernel range connectors read from data into interstate reads, as a symbol.
 
-    A kernel under a host map keeps its connector since its range may name outer iterators.
+    A kernel under a host map keeps its connector since its range may name outer iterators. A host map gives up its
+    connector only if device code writes the range.
     :returns: whether any range was hoisted.
     """
     hoisted = False
-    for state, entry in host_code.kernel_maps(sdfg):
+    on_device = data_written_by_device_code(sdfg)
+    host_launchers = [
+        (state, node)
+        for state in sdfg.states()
+        for node in host_code.scope_children[state][None]
+        if (node in host_code.host_maps or node in host_code.taskloops)
+        and any(edge.data.data in on_device for edge in sdutil.dynamic_map_inputs(state, node))
+    ]
+    for state, entry in [*host_code.kernel_maps(sdfg), *host_launchers]:
         if host_code.scopes[state][entry] is not None:
             continue
         owner = state.sdfg
