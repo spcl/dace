@@ -1710,7 +1710,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
     def memlet_stream_ctor(self, sdfg: SDFG, memlet: mmlt.Memlet) -> str:
         stream = sdfg.arrays[memlet.data]
-        return memlet.data + (
+        return self.ptr(memlet.data, stream, sdfg) + (
             f"[{cpp.cpp_offset_expr(stream, memlet.subset)}]"
             if isinstance(stream, data.Stream) and stream.is_stream_array()
             else ""
