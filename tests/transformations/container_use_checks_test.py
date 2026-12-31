@@ -288,6 +288,70 @@ def test_result_is_unchanged_by_transformation(producer: str, reader: str):
     assert numpy.array_equal(result_c, expected_c)
 
 
+def make_maps_with_dependency(name: str, read_through_view: bool) -> SDFG:
+    """
+    Builds two maps that must not be fused: the first computes ``intermediate[i]`` from ``A[i - 1]`` and ``A[i]``,
+    and the second writes ``intermediate[i]`` back to ``A[i]``. Fused, an iteration would read an element of ``A``
+    that another iteration has already overwritten.
+
+    :param name: The name of the SDFG.
+    :param read_through_view: If True, the first map reads ``A[i]`` through a view of ``A``, so that the two reads
+                              have access nodes with different names.
+    """
+    sdfg = SDFG(name)
+    sdfg.add_array("A", [12], dace.float64)
+    sdfg.add_transient("intermediate", [12], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    source = state.add_read("A")
+    if read_through_view:
+        sdfg.add_view("window", [12], dace.float64)
+        view = state.add_access("window")
+        state.add_edge(source, None, view, "views", Memlet("A[0:12]"))
+        inputs = {"previous": Memlet("A[i - 1]"), "current": Memlet("window[i]")}
+        input_nodes = {"A": source, "window": view}
+    else:
+        inputs = {"previous": Memlet("A[i - 1]"), "current": Memlet("A[i]")}
+        input_nodes = {"A": source}
+    intermediate = state.add_access("intermediate")
+    state.add_mapped_tasklet(
+        "combine",
+        {"i": "1:12"},
+        inputs,
+        "result = previous + current",
+        {"result": Memlet("intermediate[i]")},
+        input_nodes=input_nodes,
+        output_nodes={"intermediate": intermediate},
+        external_edges=True,
+        schedule=dace.ScheduleType.Sequential,
+    )
+    state.add_mapped_tasklet(
+        "write_back",
+        {"i": "1:12"},
+        {"value": Memlet("intermediate[i]")},
+        "result = value",
+        {"result": Memlet("A[i]")},
+        input_nodes={"intermediate": intermediate},
+        external_edges=True,
+        schedule=dace.ScheduleType.Sequential,
+    )
+    sdfg.validate()
+    return sdfg
+
+
+@pytest.mark.parametrize("read_through_view", [False, True])
+def test_map_fusion_sees_dependency_through_a_view(read_through_view: bool):
+    suffix = "view" if read_through_view else "direct"
+    values = numpy.arange(12, dtype=numpy.float64) + 1
+    expected = values.copy()
+    expected[1:] = values[:-1] + values[1:]
+
+    sdfg = make_maps_with_dependency(f"map_fusion_dependency_{suffix}", read_through_view)
+    assert sdfg.apply_transformations_repeated(MapFusionVertical) == 0
+    result = values.copy()
+    sdfg(A=result)
+    assert numpy.allclose(result, expected)
+
+
 if __name__ == "__main__":
     for reader_name in READERS:
         test_query_reports_reads_without_access_nodes(reader_name)
@@ -300,3 +364,5 @@ if __name__ == "__main__":
     for producer_name in ["tasklet_fusion", "redundant_array", "map_fusion"]:
         for reader_name in ["conditional_block", "interstate_edge_in_loop"]:
             test_result_is_unchanged_by_transformation(producer_name, reader_name)
+    for through_view in (False, True):
+        test_map_fusion_sees_dependency_through_a_view(through_view)
