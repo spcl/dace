@@ -1,6 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Copies from and to shared memory in a persistent kernel: every thread of a block copies a part."""
+"""Which threads of a persistent kernel run what no map spreads: all share a copy of shared memory, one runs the rest."""
 
 from collections.abc import Callable
 
@@ -87,7 +87,37 @@ def test_a_copy_of_shared_memory_beside_serial_code_is_refused() -> None:
             persistent_kernel("mixed", build).generate_code()
 
 
+# Reproducer (never remove): the guard checked threadIdx.x alone, so eight threads ran the update
+@pytest.mark.gpu
+@pytest.mark.old_gpu_codegen_only
+def test_serial_code_beside_a_two_dimensional_thread_block_runs_once() -> None:
+    import cupy as cp  # Only GPU tests use CuPy
+
+    def build(body: dace.SDFG) -> None:
+        fill = body.add_state("fill", is_start_block=True)
+        fill.add_mapped_tasklet(
+            "fill",
+            {"i": "0:8", "j": "0:4"},
+            {},
+            "o = 1",
+            {"o": dace.Memlet("A[4*i + j]")},
+            schedule=dtypes.ScheduleType.GPU_ThreadBlock,
+            external_edges=True,
+        )
+        update = body.add_state_after(fill)
+        tasklet = update.add_tasklet("update", {}, {"o": None}, "o = 1")
+        added = dace.Memlet("A[0]", wcr="lambda a, b: a + b")
+        update.add_edge(tasklet, "o", update.add_write("A"), None, added)
+
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+        sdfg = persistent_kernel("serial_beside_two_dimensions", build)
+        values = cp.zeros(THREADS, dtype=cp.int32)
+        sdfg(A=values)
+    assert values.get().tolist() == [2] + [1] * (THREADS - 1)
+
+
 if __name__ == "__main__":
     for build in (reverse_through_shared, fill_through_shared):
         test_a_copy_of_shared_memory_in_a_persistent_kernel_is_complete(build)
     test_a_copy_of_shared_memory_beside_serial_code_is_refused()
+    test_serial_code_beside_a_two_dimensional_thread_block_runs_once()

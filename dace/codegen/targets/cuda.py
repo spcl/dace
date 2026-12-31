@@ -2163,6 +2163,8 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                     if any(sdfg.arrays[n.data].storage == dtypes.StorageType.Register for n in written_nodes):
                         write_scope = "thread"
 
+                    # The block has the dimensions of the thread-block maps inside
+                    one_thread = "threadIdx.x == 0 && threadIdx.y == 0 && threadIdx.z == 0"
                     # Each thread of the block does a part of such work
                     shared = any(
                         isinstance(n, nodes.Tasklet) and BlockShare.full_class_path() in n.environments
@@ -2174,10 +2176,10 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                         callsite_stream.write("{  // subgraph begin", cfg, state.block_id)
                     elif write_scope == "grid":
                         callsite_stream.write(
-                            "if (blockIdx.x == 0 && threadIdx.x == 0) {  // sub-graph begin", cfg, state.block_id
+                            f"if (blockIdx.x == 0 && {one_thread}) {{  // sub-graph begin", cfg, state.block_id
                         )
                     elif write_scope == "block":
-                        callsite_stream.write("if (threadIdx.x == 0) {  // sub-graph begin", cfg, state.block_id)
+                        callsite_stream.write(f"if ({one_thread}) {{  // sub-graph begin", cfg, state.block_id)
                     else:
                         callsite_stream.write("{  // subgraph begin", cfg, state.block_id)
                 else:
