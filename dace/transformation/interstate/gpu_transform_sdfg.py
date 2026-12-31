@@ -205,7 +205,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
 
     @staticmethod
     def stream_arguments(sdfg: sd.SDFG) -> list[str]:
-        """The stream arguments of ``sdfg`` in host memory, with which this transformation does not apply."""
+        """The stream arguments of ``sdfg`` in host memory. This transformation does not apply if there are any."""
         return [
             name
             for name, desc in sdfg.arrays.items()
@@ -217,7 +217,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
             # Consume scopes are currently unsupported
             if isinstance(node, (nodes.ConsumeEntry, nodes.ConsumeExit)):
                 return False
-        # The queue of a stream argument cannot be copied to the device and back like an array
+        # A stream cannot be copied to the device and back like an array
         if self.stream_arguments(sdfg):
             return False
 
@@ -602,7 +602,7 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
                 # Store in/out edges in lists so that they don't get corrupted when they are removed from the graph.
                 in_edges = [e for e in state.in_edges(gcode) if not e.data.is_empty()]
                 out_edges = [e for e in state.out_edges(gcode) if not e.data.is_empty()]
-                # Edges without data only order the tasklet, and then its map
+                # Move the ordering edges without data from the tasklet to its new map
                 for e in [e for e in state.all_edges(gcode) if e.data.is_empty()]:
                     state.remove_edge(e)
                     if e.dst is gcode:

@@ -15,11 +15,11 @@ from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 
-#: The stream connector: the legacy codegen's ambient stream name, which expanded code uses under both codegens
+#: The stream connector. Expanded code uses this name under both code generators.
 STREAM_CONNECTOR = CURRENT_STREAM_NAME
 
 
-#: The array of the GPU streams of an SDFG
+#: The array that holds the GPU stream of an SDFG
 GPU_STREAM_ARRAY = "gpu_streams"
 
 
@@ -92,8 +92,7 @@ class Side(Flag):
 
 
 def operand_users(node: nodes.Node, desc: data.Data, connector: dtypes.typeclass | None, writes: bool = False) -> Side:
-    """Who accesses the operand ``desc`` of a node that issues GPU work: the host when it launches the node, the queued
-    work, or either.
+    """Returns who accesses the operand ``desc`` of a GPU node: the host at launch, the queued work, or both.
 
     :param connector: The type of the connector that takes the operand.
     :param writes: Whether the node writes the operand.
@@ -102,10 +101,10 @@ def operand_users(node: nodes.Node, desc: data.Data, connector: dtypes.typeclass
         return Side.GPU
     if isinstance(node, nodes.Tasklet):
         if not isinstance(connector, dtypes.pointer):
-            return Side.HOST  # A value, such as that of an expanded fill
-        # An expanded copy or fill passes its pointers on to the GPU runtime. Other code may use them itself, too
+            return Side.HOST  # Passed by value, e.g. the value of an expanded fill
+        # Expanded copies and fills only pass pointers to the GPU runtime. Other tasklets may also dereference them.
         return Side.GPU if CUDA.full_class_path() in node.environments else Side.HOST | Side.GPU
-    # A kernel takes a host scalar, and an element of an array it cannot reach, as a value
+    # Below: the host passes scalars and elements of host arrays to a kernel by value
     if desc.storage == dtypes.StorageType.CPU_Pinned and not isinstance(desc, data.Scalar):
         return Side.GPU
     if not writes:
@@ -125,7 +124,7 @@ def has_stream_connector(node) -> bool:
 
 
 def wait_for_device_after(state: SDFGState, node: nodes.Node, label: str) -> None:
-    """Makes the host wait for all work of the device between ``node``, with its scope, and what follows it."""
+    """Makes the host wait for all device work after ``node`` and before its successors."""
     last = state.exit_node(node) if isinstance(node, nodes.EntryNode) else node
     sync = Sync(label, scope=SyncScope.DEVICE)
     state.add_node(sync)

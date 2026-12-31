@@ -62,7 +62,7 @@ class GPUStreamWiring(ppl.Pass):
             return None
 
         allocate_stream_array(sdfg)
-        # The access node that the consumer before wrote, which orders the consumers of a state
+        # The stream access node that the last consumer of each state wrote. It orders the consumers.
         previous: dict[SDFGState, nodes.AccessNode] = {}
         for state, node in consumers:
             node.add_in_connector(STREAM_CONNECTOR, dtypes.gpuStream_t)
@@ -78,7 +78,7 @@ class GPUStreamWiring(ppl.Pass):
 
 
 def host_level_consumers(sdfg: SDFG) -> list[tuple[SDFGState, nodes.Node]]:
-    """The nodes that queue GPU work, in the order of each state. The body of a kernel is part of the kernel."""
+    """The nodes outside of kernels that queue GPU work, in topological order per state."""
     return [
         (state, node)
         for nested in sdfg.all_sdfgs_recursive()
@@ -113,7 +113,7 @@ def connect_through_scopes(state: SDFGState, node: nodes.Node, connector: str) -
     source, source_connector = None, None
     passed_in, passed_on = f"IN_{STREAM_CONNECTOR}", f"OUT_{STREAM_CONNECTOR}"
     for entry in reversed(enclosing_entries(state.scope_dict(), state.entry_node(node), None)):
-        if passed_in not in entry.in_connectors:  # Another node of the scope may use the stream too
+        if passed_in not in entry.in_connectors:  # Another node may have connected this scope already
             entry.add_in_connector(passed_in)
             entry.add_out_connector(passed_on)
             source = source or state.add_access(GPU_STREAM_ARRAY)

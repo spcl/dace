@@ -22,18 +22,19 @@ from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToAr
 
 
 class GPUCodegenPreprocessPipeline(Pipeline):
-    """Brings a root SDFG to the form the new GPU codegen emits. Expects the dynamic thread-block and
-    nested ``GPU_Device`` maps lowered, and default schedules and storages set."""
+    """Prepares a root SDFG for the new GPU code generator.
+
+    Expects set schedules and storages, and lowered dynamic thread-block maps and nested ``GPU_Device`` maps.
+    """
 
     def __init__(self):
         # Order requirements:
-        #   * ReadRangeElementsOnHost before InsertExplicitCopies, which lowers its reads of GPU memory
-        #   * GPUStreamWiring and InsertHostWaits after both, which add copies; ExpandForKernelBarriers after them carries
-        #     each library node's stream onto its expansion
-        #   * LowerStridedGPUMaps before MoveArrayOutOfKernel: arrays get a slice per thread rather than per iteration
-        #   * MoveArrayOutOfKernel before AddThreadBlockMaps: host-side allocation sizes take no thread-block symbols
-        #   * ConvertLengthOneArraysToScalars before PromoteScalarOutputsToArrays, which turns the scalars in GPU
-        #     memory back into arrays
+        #   * ReadRangeElementsOnHost before InsertExplicitCopies, which lowers the new reads of GPU memory
+        #   * GPUStreamWiring and InsertHostWaits after both passes above, because both add copies
+        #   * ExpandForKernelBarriers after GPUStreamWiring, so that expansions get the stream
+        #   * LowerStridedGPUMaps before MoveArrayOutOfKernel, so that arrays get one slice per thread
+        #   * MoveArrayOutOfKernel before AddThreadBlockMaps, so that allocation sizes have no thread-block symbols
+        #   * ConvertLengthOneArraysToScalars before PromoteScalarOutputsToArrays, which restores GPU arrays
         #   * ReinferConnectorTypes last
         scalar_promotion = PromoteScalarOutputsToArrays()
         scalar_promotion.gpu = True

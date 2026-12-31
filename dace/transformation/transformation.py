@@ -778,7 +778,7 @@ class ExpandTransformation(PatternTransformation):
         # The node the expansion replaces is the one the user asked to measure.
         expansion.instrument = node.instrument
 
-        # The expansion may need more than every expansion of this class does
+        # Keep the environments that the expanded node already declares
         expansion.environments = expansion.environments | {a.full_class_path() for a in type(self).environments}
         sdutil.change_edge_dest(state, node, expansion)
         sdutil.change_edge_src(state, node, expansion)

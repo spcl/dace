@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Reads the elements in the range of a GPU kernel once, on the host, before the launch."""
+"""Reads the array elements in a kernel range into host scalars before the launch."""
 
 from typing import Any
 
@@ -13,7 +13,7 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import Si
 
 
 def rename_range_connector(kernel: nodes.MapEntry, edge: MultiConnectorEdge[Memlet], name: str) -> None:
-    """Renames the range connector ``edge`` enters, in the range of the map as well."""
+    """Renames the range connector of ``edge``, also in the map range."""
     old = edge.dst_conn
     kernel.add_in_connector(name, kernel.in_connectors[old])
     kernel.remove_in_connector(old)
@@ -26,11 +26,11 @@ def rename_range_connector(kernel: nodes.MapEntry, edge: MultiConnectorEdge[Meml
 
 @properties.make_properties
 class ReadRangeElementsOnHost(ppl.Pass):
-    """Copies every array element that a range connector of a kernel reads into a host scalar before the kernel.
+    """Copies each array element that a range connector reads into a host scalar.
 
-    The launch evaluates the range for the grid and the kernel evaluates it for its bounds. Through the array, the
-    kernel would read host memory for ``h[5]``, or the launch device memory. The copy also gives the scheduler an
-    edge to wait on.
+    Both the host (grid size) and the kernel (loop bounds) evaluate the range. A scalar is readable for both. An array
+    is not: the kernel cannot read host memory, and the host cannot read device memory. The copy is also visible to
+    :class:`~.insert_host_waits.InsertHostWaits`.
     """
 
     def modifies(self) -> ppl.Modifies:
@@ -68,7 +68,7 @@ class ReadRangeElementsOnHost(ppl.Pass):
             find_new_name=True,
         )
         if edge.dst_conn in sdfg.arrays:
-            # The kernel may take that array as well
+            # The connector has the name of an array, which the kernel may also use
             rename_range_connector(kernel, edge, value)
         staged = state.add_access(value)
         state.remove_edge(edge)

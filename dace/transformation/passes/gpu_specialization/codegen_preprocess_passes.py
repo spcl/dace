@@ -17,8 +17,10 @@ from dace.transformation.passes.scalar_promotion import invalidate_array_connect
 
 
 def expand_but_barriers(sdfg: SDFG) -> None:
-    """Expands all library nodes but the barriers in kernels, which ``InsertKernelBarriers`` counts. Copies in kernels
-    expand without barriers: that pass places them where they are needed."""
+    """Expands all library nodes except barriers, which ``InsertKernelBarriers`` must see.
+
+    Copies in kernels expand without barriers, because that pass places the barriers.
+    """
     for node, state in sdfg.all_nodes_recursive():
         if isinstance(node, CopyLibraryNode) and is_devicelevel_gpu(state.sdfg, state, node):
             node.sync = False
@@ -43,9 +45,9 @@ class ExpandForKernelBarriers(ppl.Pass):
 
 
 def check_block_size(state: SDFGState, kernel: nodes.MapEntry) -> None:
-    """Checks the size of the thread block of a kernel that has thread-block maps.
+    """Checks the thread block size of a kernel with thread-block maps.
 
-    :raises ValueError: The ``block_size`` of the schedule conflicts with the maps, or the block exceeds the limits of the device.
+    :raises ValueError: ``block_size`` conflicts with the maps, or the block exceeds the device limits.
     """
     dims = gpu_helpers.kernel_dimensions(kernel, state.scope_subgraph(kernel))
     preset = kernel.map.schedule.block_size
@@ -69,10 +71,9 @@ def check_block_size(state: SDFGState, kernel: nodes.MapEntry) -> None:
 
 @properties.make_properties
 class AddThreadBlockMaps(ppl.Pass):
-    """Tiles every kernel without a thread-block map, so that every kernel has one, and checks the size of the others.
+    """Adds a thread-block map to every kernel that has none, and checks the block size of the others.
 
-    Tiling comes late: earlier, the outer-loop symbol would leak into the host-side allocation sizes of the arrays
-    lifted out of the kernel.
+    Runs late. Otherwise, symbols of the tiling would appear in the sizes of arrays that the host allocates.
     """
 
     def modifies(self) -> ppl.Modifies:
@@ -98,7 +99,7 @@ class AddThreadBlockMaps(ppl.Pass):
                 check_block_size(state, kernel)
         tiled = sdfg.apply_transformations_once_everywhere(AddThreadBlockMap)
         for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
-            is_persistent = kernel.map.schedule == dtypes.ScheduleType.GPU_Persistent  # Its loops stride by thread
+            is_persistent = kernel.map.schedule == dtypes.ScheduleType.GPU_Persistent  # Needs no thread-block map
             if not is_persistent and not helpers.gpu_map_has_explicit_threadblocks(state, kernel):
                 raise NotImplementedError(f"Kernel {kernel.map.label} has GPU maps but no thread-block map around them")
         return tiled or None

@@ -1,5 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Runs what a persistent kernel does outside of its maps once, and not in every thread."""
+"""Runs the serial parts of a persistent kernel only once.
+
+Problem: all threads of a persistent kernel run its whole body. Code outside of maps therefore runs once per thread.
+That is wrong for a write to memory that threads share::
+
+    map blk (GPU_Persistent):
+        total[0] += 1           # global memory: added once per thread
+
+Idea: guard each such part, depending on who needs the write::
+
+    map blk (GPU_Persistent):
+        if blk == 0:            # global memory: one block ...
+            map once (GPU_ThreadBlock, 1 iteration):   # ... and one thread of it
+                total[0] += 1
+
+Shared memory and per-block arrays need one thread of each block. Registers need every thread.
+"""
 
 from collections.abc import Iterable
 from typing import Any
@@ -34,11 +50,10 @@ GRID_STORAGES = (dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned)
 
 
 def restrict_threads(state: SDFGState, component: OrderedSet, one_thread: bool, one_block: bool) -> None:
-    """Moves ``component`` into a nested SDFG. With ``one_thread``, a thread-block map of one iteration around it lets one
-    thread of each block run it. With ``one_block``, a guard lets only the first block run it."""
+    """Lets one thread of each block (``one_thread``), or only the first block (``one_block``), run ``component``."""
     ends = OrderedSet(n for n in component if isinstance(n, nodes.AccessNode) and state.in_degree(n) == 0)
     ends |= OrderedSet(n for n in component if isinstance(n, nodes.AccessNode) and state.out_degree(n) == 0)
-    # A copy has no other nodes
+    # A plain copy has only end nodes, so keep them all
     part = StateSubgraphView(state, list(component - ends or component))
     call = helpers.nest_state_subgraph(state.sdfg, state, part, name=f"once_{state.label}")
     guarded = call
@@ -57,7 +72,7 @@ def written_containers(state: SDFGState, node: nodes.CodeNode) -> set[str]:
 
 
 def is_used_outside(state: SDFGState, component: OrderedSet, name: str) -> bool:
-    """Whether anything but ``component`` uses the memory ``name``."""
+    """Whether code outside of ``component`` uses ``name``."""
     return (
         not state.sdfg.arrays[name].transient
         or name in state.sdfg.shared_transients()
@@ -66,7 +81,7 @@ def is_used_outside(state: SDFGState, component: OrderedSet, name: str) -> bool:
 
 
 def who_needs(state: SDFGState, name: str) -> Level | None:
-    """Which threads need a write to ``name``: each one, one of each block, or one of the grid."""
+    """Which threads must write ``name``: each thread, one per block, or one per grid. ``None`` for other storage."""
     desc = state.sdfg.arrays[name]
     if desc.storage == dtypes.StorageType.Register:
         return Level.THREAD
@@ -76,7 +91,7 @@ def who_needs(state: SDFGState, name: str) -> Level | None:
         return None
     if not desc.transient or isinstance(desc, (data.View, data.Reference, data.Stream)):
         return Level.GRID
-    # MoveArrayOutOfKernel gives each thread a small array of the kernel, and each block a part of a large one
+    # MoveArrayOutOfKernel gives a small array to each thread, and a large array to each block
     is_updated = any(
         edge.data.wcr is not None and edge.data.data == name for s in state.sdfg.states() for edge in s.edges()
     )
@@ -85,8 +100,7 @@ def who_needs(state: SDFGState, name: str) -> Level | None:
 
 
 def updates_global_memory(part: StateSubgraphView, state: SDFGState) -> bool:
-    """Whether ``part`` uses a stream, adds to global or pinned memory, or changes what it reads there: it may then not
-    run twice."""
+    """Whether ``part`` must not run twice: it uses a stream, or updates or rewrites global or pinned memory."""
     edges = OrderedSet(edge for node in part.nodes() for edge in state.all_edges(node) if not edge.data.is_empty())
     inside = [
         (edge.data, parent.sdfg)
@@ -98,7 +112,7 @@ def updates_global_memory(part: StateSubgraphView, state: SDFGState) -> bool:
         if isinstance(desc, data.Stream) or (memlet.wcr is not None and desc.storage in GRID_STORAGES):
             return True
     if any(isinstance(node, nodes.NestedSDFG) for node in part.nodes()):
-        return False  # The connectors of one name do not tell whether it changes an element
+        return False  # Equal connector names do not show that an element changes
     read = {edge.src.data for edge in edges if isinstance(edge.src, nodes.AccessNode)}
     written = {edge.dst.data for edge in edges if isinstance(edge.dst, nodes.AccessNode)}
     descs = [state.sdfg.arrays[name] for name in read & written]
@@ -106,11 +120,7 @@ def updates_global_memory(part: StateSubgraphView, state: SDFGState) -> bool:
 
 
 def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bool:
-    """Runs ``component`` in one thread, or in the threads of one block if each does a part, if what it writes needs
-    that; returns whether it does.
-
-    :raises NotImplementedError: Several threads need a value of ``component``, which updates global memory.
-    """
+    """Guards ``component`` if its writes need it, and returns whether it did."""
     part = StateSubgraphView(state, list(component))
     counted = [n.data for n in component if isinstance(n, nodes.AccessNode) and NUM_POPPED in n.out_connectors]
     if any(state.sdfg.arrays[name].storage == dtypes.StorageType.GPU_Shared for name in written if counted):
@@ -120,7 +130,7 @@ def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bo
         )
     inside = [node for node, _ in part.all_nodes_recursive() if isinstance(node, nodes.Tasklet)]
     if any(declares(tasklet, BlockBarrier, BlockCollective, QueueReset) for tasklet in inside):
-        return False  # The threads of a block run it together
+        return False  # A whole block runs this part together
     results = [name for name in written if is_used_outside(state, component, name)]
     needed = OrderedSet(who_needs(state, name) for name in results or written) - {None}
     if not needed:
@@ -139,10 +149,7 @@ def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bo
 
 
 def give_updates_a_tasklet(state: SDFGState, component: OrderedSet) -> list[nodes.Tasklet]:
-    """Puts a tasklet on each edge outside of maps that updates one element from another, so that it can be guarded.
-
-    :raises NotImplementedError: Such an edge updates several elements.
-    """
+    """Turns each WCR copy between access nodes outside of maps into a tasklet, which can be guarded."""
     tasklets = []
     for source in [n for n in component if isinstance(n, nodes.AccessNode) and is_run_by_every_thread(state, n)]:
         for edge in state.out_edges(source):
@@ -165,7 +172,7 @@ def give_updates_a_tasklet(state: SDFGState, component: OrderedSet) -> list[node
 
 
 def pushes_beside_arrays(sdfg: SDFG, containers: Containers) -> set[Container]:
-    """The streams to which a state pushes that does not hand the elements to an array itself."""
+    """The streams that get pushes in a state that does not collect them into an array."""
     return {
         containers(state.sdfg, node.data, state)
         for node, state in sdfg.all_nodes_recursive()
@@ -186,10 +193,7 @@ def add_resets(before: SDFGState, streams: Iterable[str]) -> None:
 
 
 def reset_collected(state: SDFGState, containers: Containers, pushed_beside: set[Container]) -> int:
-    """Empties, before ``state``, the streams that lie over an array it fills: nothing pops the elements.
-
-    :raises NotImplementedError: Another state pushes elements for the array.
-    """
+    """Resets, before ``state``, the streams that ``state`` collects into an array. Nothing else pops them."""
     streams = OrderedSet(
         node.data
         for node in state.data_nodes()
@@ -211,7 +215,7 @@ def reset_collected(state: SDFGState, containers: Containers, pushed_beside: set
 
 
 def reset_own_streams(body: SDFG) -> int:
-    """Empties the streams of a nested SDFG when it starts: each call has new ones, but the host allocates them once."""
+    """Resets the streams of a nested SDFG at its start, because the host allocates them only once."""
     streams = [
         name
         for name, desc in body.arrays.items()
@@ -224,8 +228,7 @@ def reset_own_streams(body: SDFG) -> int:
 
 @properties.make_properties
 class RunSerialWorkOnce(ppl.Pass):
-    """Guards the parts of a persistent kernel that write global or shared memory outside of its maps, so that one thread
-    of the grid or of each block runs them, and empties the streams whose elements nothing pops.
+    """Guards the serial parts of persistent kernels (see the module docstring) and resets their streams.
 
     Runs after :class:`~dace.transformation.passes.lower_persistent_gpu_maps.LowerPersistentGPUMaps`.
     """
@@ -243,8 +246,8 @@ class RunSerialWorkOnce(ppl.Pass):
         pushed_beside = pushes_beside_arrays(sdfg, containers)
         for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
             if kernel.map.schedule != dtypes.ScheduleType.GPU_Persistent or kernel.map.schedule.grid_strided:
-                continue  # The kernel of a grid-strided map runs only that map
-            # The maps of one iteration that this pass adds do not tell how many threads the block has
+                continue  # A grid-strided kernel has no serial parts
+            # Read the block size now. The one-iteration maps added below would hide it.
             dimensions = gpu_helpers.kernel_dimensions(kernel, state.scope_subgraph(kernel))
             found = 0
             for call in [node for node in state.scope_children()[kernel] if isinstance(node, nodes.NestedSDFG)]:
@@ -258,7 +261,7 @@ class RunSerialWorkOnce(ppl.Pass):
         return changed or None
 
     def run_once(self, body: SDFG, containers: Containers, pushed_beside: set[Container]) -> int:
-        """Handles the states of ``body`` and of the nested SDFGs in it whose maps are spread over the threads."""
+        """Guards the serial parts of ``body``, and of nested SDFGs that share work between threads."""
         changed = 0
         for state in list(body.states()):
             for view in concurrent_subgraphs(state):

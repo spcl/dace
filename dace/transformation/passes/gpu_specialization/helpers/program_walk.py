@@ -1,8 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Follows work that may not be complete yet through a program, in the order in which its code runs.
+"""The control-flow walk that decides where to place waits.
 
-The passes that place waits share this walk: :class:`InsertHostWaits` follows queued GPU work through the host code,
-:class:`InsertKernelBarriers` the accesses of other threads through a kernel. They say what conflicts, the walk says where.
+Problem: a wait is needed where code touches data that earlier work may not have finished. Loops, branches and jumps
+decide which work is "earlier".
+
+Idea: :class:`ProgramWalk` visits the code in execution order and keeps the *pending* work. At each block, the
+subclass says whether the accesses of the block conflict with the pending work. A conflict places a wait, and a wait
+clears pending work. A loop repeats until the pending work stops growing::
+
+    for k in range(K):
+        x = A[0]        # conflicts with the write of the previous iteration: wait here
+        A[0] = work(x)  # pending after this line
+
+:class:`InsertHostWaits` and :class:`InsertKernelBarriers` use this walk.
 """
 
 from abc import ABC, abstractmethod
@@ -29,16 +39,15 @@ from dace.sdfg.state import (
 from dace.transformation.passes.gpu_shared_memory import is_dynamic_shared_memory_buffer
 from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
 
-#: A container by the SDFG that owns it, or ``UNKNOWN``, which may be any container
+#: A container as (owning SDFG, name). ``UNKNOWN`` may be any container.
 Container = tuple[SDFG, str] | None
 UNKNOWN: Container = None
-#: The work that may not be complete
 Pending = OrderedSet
 
 
 @dataclass
 class RegionWaits:
-    """The waits between the blocks of a region: before its start block, on edges, and right after blocks."""
+    """The waits of a region: before the start block, on edges, and after blocks."""
 
     at_start: SyncScope | None = None
     edges: dict[Any, SyncScope] = field(default_factory=dict)
@@ -46,7 +55,7 @@ class RegionWaits:
 
 
 class Containers:
-    """The container that a name means, through views and the calls of nested SDFGs."""
+    """Resolves a name to its container, through views and nested SDFG connectors."""
 
     def __init__(self):
         self.known: dict[tuple[SDFG, SDFGState | None, str], Container] = {}
@@ -68,7 +77,7 @@ class Containers:
             if len(names) != 1 or None in viewed:
                 return UNKNOWN
             if is_dynamic_shared_memory_buffer(sdfg.arrays[names[0]]):
-                return (sdfg, name)  # Every array has a part of the buffer
+                return (sdfg, name)  # Each view of the dynamic shared memory buffer is separate memory
             return self(sdfg, names[0], state)
         if desc.transient or sdfg.parent_nsdfg_node is None:
             return (sdfg, name)
@@ -78,47 +87,47 @@ class Containers:
 
 
 class ProgramWalk(ABC):
-    """The walk through regions, loops, branches and jumps. ``Accesses`` is the subclass's own type, joined with ``|``."""
+    """The walk over regions, loops, branches and jumps. A subclass picks its type of accesses, joined with ``|``."""
 
     def __init__(self):
         self.container = Containers()
         self.region_waits: dict[AbstractControlFlowRegion, RegionWaits] = {}
-        #: What is pending at the jumps out of each loop and nested SDFG
+        #: The pending work at each break, continue and return, by jump type and target
         self.at_jumps: dict[tuple[type, AbstractControlFlowRegion], Pending] = {}
 
     @abstractmethod
     def reads_of(self, names: Iterable[str], sdfg: SDFG) -> Any:
-        """The accesses of an expression of ``sdfg`` that uses ``names``."""
+        """The accesses of an expression in ``sdfg`` that uses ``names``."""
 
     @abstractmethod
     def needs(self, block: ControlFlowBlock) -> Any:
-        """The accesses that must not conflict with pending work when ``block`` starts."""
+        """The accesses to check against pending work before ``block`` starts."""
 
     @abstractmethod
     def conflict(self, accesses: Any, pending: Pending) -> SyncScope | None:
-        """The wait that ``accesses`` need after ``pending``, if any."""
+        """Returns the wait that ``accesses`` need after ``pending``, or ``None``."""
 
     @abstractmethod
     def walk_scope(self, state: SDFGState, scope: nodes.EntryNode | None, pending: Pending) -> Pending:
-        """Walks the nodes of ``state`` directly in ``scope`` once; returns what is pending after them."""
+        """Walks the direct nodes of ``scope`` once and returns the pending work after them."""
 
     def after_return(self, sdfg: SDFG) -> Any:
-        """What may be accessed once ``sdfg`` returns."""
+        """The accesses that may follow the return of ``sdfg``."""
         return self.reads_of((), sdfg)
 
     def after_wait(self, pending: Pending, scope: SyncScope | None) -> Pending:
         return pending if scope is None else OrderedSet()
 
     def remains(self, accesses: Any) -> Pending:
-        """What stays pending after ``accesses`` of a condition or transition."""
+        """The work that the ``accesses`` of a condition or transition leave pending."""
         return OrderedSet()
 
     def control_code(self, block: ControlFlowBlock) -> Any:
-        """What the conditions, and the init and update of a loop, read."""
+        """The reads of the conditions of ``block``, and of the init and update of a loop."""
         return self.reads_of(control_names(block), block.sdfg)
 
     def repeat(self, body: Callable[[Pending], Pending], pending: Pending) -> Pending:
-        """What is pending after any number of iterations of ``body``."""
+        """The pending work after any number of iterations of ``body``."""
         while True:
             after = pending | body(pending)
             if after == pending:
@@ -129,7 +138,7 @@ class ProgramWalk(ABC):
         return self.walk_region(sdfg, pending) | self.at_jumps.pop((ReturnBlock, sdfg), OrderedSet())
 
     def walk_block(self, block: ControlFlowBlock, pending: Pending) -> Pending:
-        """What is pending after ``block`` if ``pending`` is before it."""
+        """Returns the pending work after ``block``."""
         if isinstance(block, (BreakBlock, ContinueBlock, ReturnBlock)):
             target = block.sdfg if isinstance(block, ReturnBlock) else enclosing_loops(block)[0]
             jump = (type(block), target)
@@ -153,7 +162,7 @@ class ProgramWalk(ABC):
         return self.walk_region(block, pending)
 
     def walk_region(self, region: AbstractControlFlowRegion, pending: Pending) -> Pending:
-        """Walks the blocks of ``region`` in order; returns what is pending at its end."""
+        """Walks the blocks of ``region`` in order and returns the pending work at the end."""
         if region.number_of_nodes() == 0:
             return pending
         blocks = OrderedSet(sdutil.dfs_topological_sort(region, sources=[region.start_block])) | region.nodes()
@@ -194,7 +203,7 @@ class ProgramWalk(ABC):
                     on_edge[edge] = on_edge.get(edge, OrderedSet()) | after
                 if region.out_degree(block) == 0:
                     result = result | after
-            # Only a cycle without a loop region changes an edge behind the walk
+            # A cycle without a loop region can add work on an already visited edge. Walk again.
             if on_edge == known or not region.has_cycles():
                 break
         return result
@@ -208,7 +217,7 @@ def control_names(block: ControlFlowBlock) -> OrderedSet:
 def access_node_edges(
     state: SDFGState, node: nodes.AccessNode
 ) -> Iterable[tuple[MultiConnectorEdge[Memlet], nodes.AccessNode, nodes.AccessNode]]:
-    """The edges of ``node`` that copy between two access nodes, such as reductions and casts, with these two."""
+    """The copies between access nodes at ``node``, each as (edge, source, target)."""
     for edge in state.all_edges(node):
         path = state.memlet_path(edge)
         source, target = path[0].src, path[-1].dst
@@ -230,14 +239,14 @@ def ordered_children(state: SDFGState, scope: nodes.EntryNode | None) -> list[no
 
 
 def last_node(state: SDFGState, node: nodes.Node) -> nodes.Node:
-    """The node after which ``node``, with its scope, is done."""
+    """The exit node of a scope entry, else ``node``."""
     return state.exit_node(node) if isinstance(node, nodes.EntryNode) else node
 
 
 def add_region_waits(
     region: AbstractControlFlowRegion, waits: RegionWaits, add_wait: Callable[[SDFGState, SyncScope], Any]
 ) -> int:
-    """Adds a state with a wait at each place in ``waits``; returns their number."""
+    """Adds a wait state for each entry of ``waits`` and returns the number of states."""
     for edge, scope in waits.edges.items():
         state = region.add_state(f"__gpu_sync_before_{edge.dst.label}")
         add_wait(state, scope)

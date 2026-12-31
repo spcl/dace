@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Lowering of nested ``GPU_Device`` maps into a single kernel guarded by bound checks."""
+"""Removes ``GPU_Device`` maps nested in a ``GPU_Device`` kernel. See :class:`LowerNestedGPUDeviceMaps`."""
 
 import copy
 import typing
@@ -42,8 +42,7 @@ InnerMap = tuple[SDFGState, nodes.MapEntry]
 
 
 class InnerAccess(typing.NamedTuple):
-    """One innermost access of a map to a container. ``owned``: whether its element tells the iteration of the map, also if
-    code around the map repeats it with other symbols."""
+    """An innermost access of a map. ``owned``: the element identifies the map iteration."""
 
     subset: subsets.Subset
     write: bool
@@ -57,7 +56,7 @@ def is_gpu_device_map(node: nodes.Node) -> typing.TypeGuard[nodes.MapEntry]:
 
 
 def gpu_maps_below(state: SDFGState, scope: nodes.EntryNode | None) -> Iterator[InnerMap]:
-    """Outermost ``GPU_Device`` maps inside ``scope`` (``None``: the whole state), through scopes and NestedSDFGs."""
+    """The outermost ``GPU_Device`` maps in ``scope`` (``None``: the state), also in scopes and nested SDFGs."""
     for node in state.scope_children()[scope]:
         if is_gpu_device_map(node):
             yield state, node
@@ -69,7 +68,7 @@ def gpu_maps_below(state: SDFGState, scope: nodes.EntryNode | None) -> Iterator[
 
 
 def nested_sdfg_chain(inner: SDFG, outer: SDFG) -> list[SDFG]:
-    """SDFGs from ``inner`` up to, but excluding, its ancestor ``outer``, innermost first."""
+    """The SDFGs from ``inner`` up to but without ``outer``, innermost first."""
     chain = []
     while inner is not outer:
         chain.append(inner)
@@ -78,13 +77,12 @@ def nested_sdfg_chain(inner: SDFG, outer: SDFG) -> list[SDFG]:
 
 
 def has_map(graph: SDFG | SDFGState | StateSubgraphView, schedules: Iterable[dtypes.ScheduleType]) -> bool:
-    """Whether a map of one of ``schedules`` is in ``graph``, also through NestedSDFGs."""
+    """Whether ``graph`` or its nested SDFGs contain a map with one of the ``schedules``."""
     return any(isinstance(n, nodes.MapEntry) and n.map.schedule in schedules for n, _ in graph.all_nodes_recursive())
 
 
 def inner_accesses(state: SDFGState, entry: nodes.MapEntry, varying: OrderedSet) -> dict[str, list[InnerAccess]]:
-    """The innermost accesses of the map ``entry`` to each container it reads or writes. The symbols in ``varying``, by
-    SDFG and name, take several values in an iteration of the kernel."""
+    """The innermost accesses of map ``entry``, by container name. ``varying``: see :class:`KernelAccesses`."""
     params = OrderedSet(entry.map.params)
     accesses: dict[str, list[InnerAccess]] = {}
     for outer, write in [(e, False) for e in state.in_edges(entry)] + [
@@ -106,7 +104,7 @@ def inner_accesses(state: SDFGState, entry: nodes.MapEntry, varying: OrderedSet)
 def accesses_beside(
     accesses: KernelAccesses, state: SDFGState, scope: nodes.EntryNode | None, inner_maps: OrderedSet[nodes.MapEntry]
 ) -> OrderedSet[Access]:
-    """What the code in ``scope`` outside of ``inner_maps``, control flow included, accesses."""
+    """The accesses of the code in ``scope`` outside of ``inner_maps``, including control flow."""
     found = OrderedSet()
     for node in children(state, scope):
         if node in inner_maps:
@@ -127,10 +125,14 @@ def accesses_beside(
 
 
 def can_share_kernel(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> bool:
-    """Whether ``kernel`` may absorb ``inner_maps``, so that each of its iterations runs one iteration of them, and the code
-    beside them, on its own. That code may then not write memory that threads share, or access what the maps write. The
-    accesses of the maps to a container that one of them writes must have one subset, which tells the iteration, or all
-    accumulate with the same operation. A parameter that only some of the maps have would repeat the others."""
+    """Whether the iterations of the merged kernel would be independent.
+
+    After a merge, each thread block runs one (kernel, inner) iteration pair. That is safe only if:
+
+    * all inner maps have the same parameters, else some maps repeat,
+    * the code beside the maps writes no shared memory and does not touch what the maps write,
+    * each written container has one subset that identifies the iteration, or only updates with one WCR.
+    """
     if len({frozenset(entry.map.params) for _, entry in inner_maps}) > 1:
         return False
     accesses = KernelAccesses(state, kernel, Containers(), with_private=True)
@@ -156,7 +158,7 @@ def can_share_kernel(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[
         if not any(access.write for access in inner):
             continue
         if any(name != names[0] for name in names):
-            return False  # Subsets under different names cannot be compared
+            return False  # Cannot compare subsets of different names
         if all(access.write and access.wcr is not None and access.wcr == inner[0].wcr for access in inner):
             continue
         if any(a.subset != inner[0].subset or a.wcr is not None or not a.owned for a in inner):
@@ -165,7 +167,7 @@ def can_share_kernel(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[
 
 
 def separate_device_maps(sdfg: SDFG) -> None:
-    """Moves each top-level ``GPU_Device`` map of a state of ``sdfg``, with what it needs, into a state of its own."""
+    """Gives each top-level ``GPU_Device`` map of ``sdfg`` a state of its own, so that fission can separate them."""
     for state in list(sdfg.states()):
         while True:
             entries = [
@@ -182,7 +184,7 @@ def separate_device_maps(sdfg: SDFG) -> None:
 
 
 def bound_check(map_entry: nodes.MapEntry) -> str:
-    """Condition selecting the iterations of ``map_entry``'s range; maps never have a negative step."""
+    """The condition that selects the iterations of ``map_entry``. Map steps are positive."""
     terms = []
     for param, (begin, end, step) in zip(map_entry.map.params, map_entry.map.range, strict=True):
         terms.append(f"({param} >= {begin} and {param} <= {end})")
@@ -192,21 +194,28 @@ def bound_check(map_entry: nodes.MapEntry) -> str:
 
 
 class LowerNestedGPUDeviceMaps(ppl.Pass):
-    """Lowers ``GPU_Device`` maps nested in a ``GPU_Device`` kernel, directly or behind NestedSDFGs, into one kernel.
+    """Removes ``GPU_Device`` maps nested in a ``GPU_Device`` kernel, also behind nested SDFGs.
 
-    ``map i (GPU_Device) { map j in [a:b] (GPU_Device) { body(i, j) } }`` becomes::
+    A kernel cannot launch a grid, so the new code generator has no nested device maps. The pass tries, in order:
 
-        map i, j in [a:b] (GPU_Device):
-            nested SDFG:
-                if a <= j <= b:
-                    body(i, j)
+    1. **Merge**, if the merged iterations are independent (:func:`can_share_kernel`). The inner parameters join the
+       kernel range, and a guard selects the iterations of each body::
 
-    The kernel absorbs the parameters of the maps below it; siblings sharing a parameter get the bounding box of
-    their ranges, and each guard keeps the iterations its body owns. Bounds must be evaluable where the kernel is
-    launched. Siblings that touch the same elements in different iterations cannot share a kernel, nor can other code
-    of the kernel that writes shared or global memory: the kernel is split into one kernel per part, or, if it cannot be
-    split, they stay nested, which only the old code generator supports. ``GPU_Device`` maps in a ``GPU_Persistent``
-    kernel are :class:`LowerPersistentGPUMaps`' work.
+           map i:                        map i, j in [a:b]:
+               map j in [a:b]:    ->         if a <= j <= b:
+                   body(i, j)                    body(i, j)
+
+       Inner maps with the same parameter share the bounding box of their ranges.
+
+    2. **Split** the kernel into one kernel per part, with map fission::
+
+           map i:                        map i: tmp[i] = f(i)
+               tmp = f(i)         ->     map i, j: g(tmp[i], j)
+               map j: g(tmp, j)
+
+    3. Otherwise, leave the maps nested and warn. Only the old code generator supports that.
+
+    :class:`LowerPersistentGPUMaps` handles device maps in ``GPU_Persistent`` kernels.
     """
 
     def modifies(self) -> ppl.Modifies:
@@ -223,14 +232,14 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
         return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes))
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
-        """Lower every nested ``GPU_Device`` map; returns how many maps were absorbed and kernels split, or ``None``.
+        """:returns: the number of maps merged plus kernels split, or ``None``.
 
-        :raises NotImplementedError: A bound cannot be evaluated at the kernel launch.
+        :raises NotImplementedError: The kernel launch cannot evaluate the range of an inner map.
         """
         lowered = 0
         done: OrderedSet[nodes.MapEntry] = OrderedSet()
         isolated: OrderedSet[ControlFlowBlock] = OrderedSet()
-        # A split leaves new kernels
+        # A split creates new kernels, so search again
         while kernels := [(state, k) for _, state, k in gpu_kernels(sdfg) if is_gpu_device_map(k) and k not in done]:
             for state, kernel in kernels:
                 done.add(kernel)
@@ -239,8 +248,7 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
 
 
 def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry, defined: dict[str, dtypes.typeclass]) -> None:
-    """Replace a map scope with a bound-checked nested SDFG holding its body; ``defined``: the symbols the map
-    sees, resolved before any map of its kernel was moved."""
+    """Replaces a map with a guarded nested SDFG. ``defined``: the symbols of the map, from before any move."""
     map_exit = typing.cast(nodes.MapExit, state.exit_node(map_entry))
     nsdfg_node = helpers.nest_state_subgraph(
         state.sdfg,
@@ -269,7 +277,7 @@ def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry, defined: dict[st
 
 
 def hoisted_ranges(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> list[subsets.Range]:
-    """Each inner map's range in the kernel SDFG's symbols; refuses a bound the host cannot evaluate."""
+    """The range of each inner map, in symbols of the kernel SDFG. Raises if the host cannot evaluate a bound."""
     host_symbols = OrderedSet(state.symbols_defined_at(kernel)).union(state.sdfg.constants.keys())
     hoisted = []
     for map_state, inner_map in inner_maps:
@@ -287,7 +295,7 @@ def hoisted_ranges(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[In
 
 
 def fresh_param_names(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> dict[str, str]:
-    """New names for inner params clashing with a kernel param or a symbol on the way down; siblings share."""
+    """New names for inner parameters that clash with a name in use. Sibling maps share the new name."""
     scope_sdfgs = OrderedSet(sdfg for s, _ in inner_maps for sdfg in nested_sdfg_chain(s.sdfg, state.sdfg))
     scope_sdfgs.add(state.sdfg)
     inner_params = OrderedSet(p for _, m in inner_maps for p in m.map.params)
@@ -305,7 +313,7 @@ def rename_params(inner_maps: list[InnerMap], fresh: dict[str, str]) -> None:
         repl = {p: fresh[p] for p in inner_map.map.params if p in fresh}
         if not repl:
             continue
-        # The range is evaluated outside the scope, where the old names keep their meaning.
+        # Keep the range: it uses the outer names
         outer_range = copy.deepcopy(inner_map.map.range)
         symbolic.safe_replace(repl, map_state.scope_subgraph(inner_map).replace_dict)
         inner_map.map.params = [fresh.get(p, p) for p in inner_map.map.params]
@@ -313,10 +321,9 @@ def rename_params(inner_maps: list[InnerMap], fresh: dict[str, str]) -> None:
 
 
 def check_fission(body: SDFG, isolated: OrderedSet[ControlFlowBlock]) -> None:
-    """Checks that fission can separate the parts of ``body``, the nested SDFG in a kernel, beyond what fission checks.
-    ``isolated`` collects the loops and branches with device maps, which one split puts into a kernel of their own.
+    """Raises ``ValueError`` for cases that map fission does not check.
 
-    :raises ValueError: It cannot.
+    ``isolated`` collects the loops and branches with device maps. A second split of one of these cannot help.
     """
     regions = [
         block
@@ -333,12 +340,11 @@ def check_fission(body: SDFG, isolated: OrderedSet[ControlFlowBlock]) -> None:
 
 
 def split(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[ControlFlowBlock]) -> bool:
-    """Splits ``kernel`` into one kernel per part, or leaves it whole with a warning if the parts depend on each
-    other across iterations; returns whether it was split. ``isolated``: see :func:`check_fission`."""
+    """Splits ``kernel`` into one kernel per part and returns ``True``. Warns and returns ``False`` if that fails."""
     parts = children(state, kernel)
     matched = {"map_entry": kernel}
     if len(parts) == 1 and isinstance(parts[0], nodes.NestedSDFG):
-        # Fission splits a nested SDFG at its states
+        # Fission splits a nested SDFG between states
         matched["nested_sdfg"] = parts[0]
         whole = copy.deepcopy(parts[0].sdfg)
         separate_device_maps(parts[0].sdfg)
@@ -351,12 +357,12 @@ def split(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[Control
             f"The device maps nested in {kernel.map.label} depend on each other across iterations and the "
             "kernel cannot be split; they stay nested, which only the old GPU code generator supports"
         )
-        if len(matched) == 2:  # The old generator orders the maps of one state
+        if len(matched) == 2:  # Restore the original body: the old generator needs the maps in one state
             parts[0].sdfg = whole
             whole.parent_nsdfg_node, whole.parent, whole.parent_sdfg = parts[0], state, state.sdfg
             state.sdfg.reset_cfg_list()
         return False
-    # What the new kernels hand on is no longer in a kernel. A scalar that they only read travels as an argument.
+    # Data passed between the new kernels must be in global memory. A scalar that kernels only read stays an argument.
     for node, parent in state.all_nodes_recursive():
         if (
             isinstance(node, nodes.AccessNode)
@@ -370,11 +376,11 @@ def split(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[Control
 
 
 def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> int:
-    """Absorbs independent ``inner_maps`` into ``kernel``; returns how many."""
+    """Merges ``inner_maps`` into ``kernel`` and returns their number."""
     hoisted = hoisted_ranges(state, kernel, inner_maps)
     rename_params(inner_maps, fresh_param_names(state, kernel, inner_maps))
 
-    # Siblings sharing a param get a bounding box; each guard drops what its body does not own.
+    # Maps with the same parameter share a bounding box. Each guard skips the iterations of other maps.
     ranges: dict[str, subsets.Range] = {}
     param_types: dict[str, dtypes.typeclass] = {}
     for (map_state, inner_map), rng in zip(inner_maps, hoisted, strict=True):
@@ -389,7 +395,6 @@ def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap])
     kernel.map.params.extend(ranges)
     kernel.map.range = subsets.Range(list(kernel.map.range) + [merged[0] for merged in ranges.values()])
 
-    # Every NestedSDFG on the way down binds the absorbed params.
     for map_state, _ in inner_maps:
         for sdfg in nested_sdfg_chain(map_state.sdfg, state.sdfg):
             for param in ranges:
@@ -397,7 +402,7 @@ def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap])
                     sdfg.add_symbol(param, param_types[param])
                 sdfg.parent_nsdfg_node.symbol_mapping.setdefault(param, param)
 
-    # Resolved before the first move rewrites the scopes; each map's own params are defined by the map it
+    # Collect the symbols of each map before the first move changes the scopes
     resolver = SymbolResolver()
     defined = []
     for map_state, inner_map in inner_maps:
@@ -410,7 +415,7 @@ def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap])
 
 
 def lower_kernel(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[ControlFlowBlock]) -> int:
-    """Absorbs the device maps below ``kernel`` one layer at a time; a layer that cannot share it splits it."""
+    """Merges the device maps below ``kernel`` layer by layer. Splits the kernel at a layer that cannot merge."""
     lowered = 0
     while inner_maps := list(gpu_maps_below(state, kernel)):
         if not can_share_kernel(state, kernel, inner_maps):

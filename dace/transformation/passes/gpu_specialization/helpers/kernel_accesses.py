@@ -1,5 +1,21 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""What the parts of a GPU kernel read and write in memory that threads have in common, and which threads do so."""
+"""Finds what a GPU kernel reads and writes in memory that threads share, and where a barrier is needed.
+
+Problem: threads of a kernel run at their own speed. A thread may read an element before another thread wrote it.
+Barriers prevent that, but each barrier costs time.
+
+Idea: :class:`KernelAccesses` records each access with the group of threads that can meet in the element
+(:class:`Level`). :func:`barrier_between` compares two accesses. It also asks whether both use the same element
+only in the same thread::
+
+    map t (GPU_ThreadBlock): tile[t] = A[t]
+    map t (GPU_ThreadBlock): B[t] = tile[t]      # no barrier: thread t reads what thread t wrote
+    map t (GPU_ThreadBlock): C[t] = tile[t + 1]  # block barrier: thread t reads what thread t + 1 wrote
+
+:class:`~dace.transformation.passes.gpu_specialization.insert_kernel_barriers.InsertKernelBarriers` places barriers
+with these answers. :class:`~dace.transformation.passes.lower_nested_gpu_device_maps.LowerNestedGPUDeviceMaps` uses
+the accesses to decide whether nested maps can share one kernel.
+"""
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -32,13 +48,13 @@ from dace.transformation.passes.gpu_specialization.helpers.program_walk import (
 )
 
 READ, WRITE = "read", "write"
-#: What threads do to a queue: a pop may find it empty while others still push. A thread that counts what it pops, or the
-#: tasks of the queue, tends it: a consume scope does so in a loop, until no task is left.
+#: Operations on a queue. A thread that counts its popped elements or the open tasks "tends" the queue.
+#: A consume scope tends the queue in a loop until no task is left.
 PUSH, POP, TEND = "push to a queue", "pop from a queue", "tend a queue"
 
 
 class Level(IntEnum):
-    """Which threads agree on a value, meet in an element, or wait for each other in a barrier."""
+    """A group of threads: the threads that agree on a value, meet in an element, or wait in one barrier."""
 
     THREAD = 0
     WARP = 1
@@ -46,7 +62,7 @@ class Level(IntEnum):
     GRID = 3
 
 
-#: The threads among which the parameters of a map differ. The parameters of other maps are the same for all.
+#: The widest group of threads that agree on the parameters of a map. All threads agree for other schedules.
 PARAMETER_LEVELS = {
     dtypes.ScheduleType.GPU_Device: Level.BLOCK,
     dtypes.ScheduleType.GPU_Persistent: Level.BLOCK,
@@ -56,13 +72,13 @@ PARAMETER_LEVELS = {
 
 
 def declares(node: nodes.CodeNode, *environments: type) -> bool:
-    """Whether ``node`` has one of the ``environments`` that tell what a tasklet does beyond its memlets."""
+    """Whether ``node`` has one of the ``environments``, which declare effects that memlets do not show."""
     return any(environment.full_class_path() in node.environments for environment in environments)
 
 
 @dataclass(frozen=True)
 class Spread:
-    """How a map spreads its iterations: its range, and the dimensions with more than one iteration."""
+    """The range of a thread-block or warp map, and its dimensions with more than one iteration."""
 
     ranges: tuple[str, ...]
     dimensions: frozenset[int]
@@ -71,25 +87,25 @@ class Spread:
 @dataclass(frozen=True)
 class Access:
     container: Any
-    #: ``READ``, ``WRITE``, or the operation of an atomic update
+    #: ``READ``, ``WRITE``, a queue operation, or the operation of an atomic update
     kind: str
-    #: The part of the kernel that does it, for messages
+    #: The accessing node, for error messages
     where: str
     #: The widest group of threads that can meet in one element
     reach: Level
-    #: The thread-block and the warp map around it, if they are known to put the same iteration on the same thread or warp
+    #: The surrounding thread-block and warp map, if each iteration always runs on the same thread or warp
     threads: Spread | None = None
     warps: Spread | None = None
-    #: The indices that differ for each iteration of these maps: (schedule, map dimension, array, array dimension, index)
+    #: Indices that differ between map iterations: (schedule, map dimension, array, array dimension, index)
     apart: frozenset = frozenset()
-    #: Whether a whole warp or block does it together, also inside a thread-block map
+    #: Whether a whole warp or block makes this access together, even inside a thread-block map
     collective: bool = False
-    #: The widest barrier since then
+    #: The widest barrier after this access
     synced: Level = Level.THREAD
 
 
 def barrier_between(first: Access, second: Access) -> Level:
-    """The barrier ``second`` needs after ``first``; ``THREAD`` if none."""
+    """Returns the group that must wait between ``first`` and ``second``. ``THREAD`` means no barrier."""
     if first.container != second.container and UNKNOWN not in (first.container, second.container):
         return Level.THREAD
     if first.kind == second.kind != WRITE or {first.kind, second.kind} == {POP, TEND}:
@@ -106,8 +122,10 @@ def barrier_between(first: Access, second: Access) -> Level:
 def stay_apart(
     first: Access, second: Access, schedule: dtypes.ScheduleType, spread: Spread | None, other: Spread | None
 ) -> bool:
-    """Whether only the same thread (or warp) meets in an element: both maps put the same iteration on it, and the same
-    index tells the elements of their iterations apart."""
+    """Whether two accesses meet in an element only within one thread (or warp).
+
+    This holds if both maps have the same range and both accesses use the same index per iteration.
+    """
     if spread is None or spread != other:
         return False
     return spread.dimensions <= {dim for kind, dim, *_ in first.apart & second.apart if kind == schedule}
@@ -115,18 +133,18 @@ def stay_apart(
 
 @dataclass(frozen=True)
 class Fact:
-    """``target`` has the lowest level of ``sources`` and ``limit``, and changes in the kernel if one of them does."""
+    """``target`` is computed from ``sources``. Its level is the lowest level of ``sources`` and ``limit``."""
 
     target: Any
     sources: tuple
     limit: Level = Level.GRID
     changes: bool = False
-    #: Whether ``target`` gets its value once in an iteration of the kernel, whatever happens to ``sources`` later
+    #: Whether ``target`` gets a value only once per kernel iteration, even if ``sources`` change later
     once: bool = False
 
 
 def changing_targets(facts: Iterable[Fact]) -> OrderedSet:
-    """What changes, or takes its value from what changes."""
+    """Returns the targets that change in the kernel, directly or through their sources."""
     facts = list(facts)
     changing = OrderedSet(fact.target for fact in facts if fact.changes)
     before = None
@@ -137,29 +155,32 @@ def changing_targets(facts: Iterable[Fact]) -> OrderedSet:
 
 
 class KernelAccesses:
-    """The accesses of one kernel. A name is the pair of its SDFG and itself, for a container that of its owner."""
+    """The accesses of one kernel.
+
+    A name is a pair (SDFG, string). For a container, the SDFG is the one that owns the data.
+    """
 
     def __init__(self, state: SDFGState, kernel: nodes.MapEntry, containers: Containers, with_private: bool = False):
         self.container = containers
-        #: Whether memory of one thread counts as well
+        #: Whether to record accesses to private memory too
         self.with_private = with_private
         inside = state.scope_subgraph(kernel, include_entry=False).all_nodes_recursive()
-        #: Whether the blocks run the same code and share its iterations. Those of one device map are independent.
+        #: Whether blocks can conflict. The blocks of a single device map run independent iterations.
         self.blocks_share_work = kernel.map.schedule == dtypes.ScheduleType.GPU_Persistent or any(
             isinstance(node, nodes.MapEntry) and node.map.schedule in dtypes.GPU_KERNEL_SCHEDULES for node, _ in inside
         )
         self.widest = Level.GRID if self.blocks_share_work else Level.BLOCK
         self.facts: list[Fact] = []
-        #: The dimension of a thread-block or warp map that a name stands for
+        #: The thread-block or warp map dimension of each map parameter
         self.axes: dict[Any, tuple[dtypes.ScheduleType, int]] = {}
-        #: The innermost thread-block and warp map around each scope
+        #: The innermost thread-block and warp map of each scope
         self.maps: dict[tuple[SDFGState, nodes.EntryNode | None], dict[dtypes.ScheduleType, nodes.MapEntry]] = {}
         self.known: dict[Any, OrderedSet] = {}
-        #: Whether the code that the constructor looks at may run several times in an iteration of the kernel
+        #: Whether the currently visited code may run several times per kernel iteration
         self.repeats = False
         self.learn_map(state, kernel, (), {})
         self.levels, self.changing = self.solve()
-        #: The names with several values in one iteration of the kernel
+        #: The names that take several values in one kernel iteration
         self.varying = changing_targets(fact for fact in self.facts if not fact.once)
 
     # Which threads agree on a value
@@ -183,7 +204,7 @@ class KernelAccesses:
         common = OrderedSet(s for fact in self.facts for s in (fact.target, *fact.sources) if self.is_common(s))
         levels = {fact.target: Level.GRID for fact in self.facts}
         for container in common:
-            # All threads that read one element of it get the same value, but each pops its own from a queue
+            # Threads that read one element agree. Each thread pops its own element from a queue.
             is_queue = container is not UNKNOWN and isinstance(container[0].arrays[container[1]], data.Stream)
             levels[container] = Level.THREAD if is_queue else self.reach(container)
         before = None
@@ -202,7 +223,7 @@ class KernelAccesses:
                 self.learn_map(state, node, controls, maps)
             elif isinstance(node, nodes.NestedSDFG):
                 for symbol, value in node.symbol_mapping.items():
-                    # A mapping may hold strings, in which ``symlist`` finds no symbols
+                    # ``symlist`` finds no symbols in a plain string
                     sources = self.names(state.sdfg, symbolic.symlist(symbolic.pystr_to_symbolic(value)), state)
                     self.facts.append(Fact((node.sdfg, symbol), sources, once=not self.repeats))
                     if (state.sdfg, str(value)) in self.axes:
@@ -250,10 +271,10 @@ class KernelAccesses:
                 if spreads:
                     self.axes[(state.sdfg, parameter)] = (schedule, dim)
             if spreads:
-                # The threads of a thread-block map inside another are not told apart by the inner one
+                # A nested thread-block map does not give each thread its own iteration
                 maps = maps | {schedule: None if schedule in maps else entry}
             if is_kernel:
-                parameters = ()  # Every thread of the grid runs its body
+                parameters = ()  # All threads run the kernel body
         with self.repeated(repeats):
             self.learn_scope(state, entry, controls + parameters, maps)
 
@@ -293,18 +314,18 @@ class KernelAccesses:
                 self.learn_region(block, controls + decides, maps)
 
     def block_level(self, block: ControlFlowBlock) -> Level:
-        """Which threads decide alike in the conditions of ``block``."""
+        """The widest group of threads that agree on the conditions of ``block``."""
         return self.level(self.names(block.sdfg, control_names(block) | names_of_jumps(block)))
 
     def region_level(self, region: AbstractControlFlowRegion) -> Level:
-        """Which threads take the same edges of ``region``."""
+        """The widest group of threads that take the same edges in ``region``."""
         if isinstance(region, ConditionalBlock):
             return Level.GRID
         names = OrderedSet(str(name) for edge in region.edges() for name in edge.data.condition.get_free_symbols())
         return self.level(self.names(region.sdfg, names | names_of_jumps(region)))
 
     def map_level(self, state: SDFGState, entry: nodes.EntryNode) -> Level:
-        """Which threads run the same iterations of a map."""
+        """The widest group of threads that run the same iterations of a map."""
         if not isinstance(entry, nodes.MapEntry):
             return Level.THREAD
         return self.level((state.sdfg, parameter) for parameter in entry.map.params)
@@ -312,7 +333,7 @@ class KernelAccesses:
     # Who accesses what
 
     def reads(self, sdfg: SDFG, names: Iterable[str], where: str, state: SDFGState | None = None) -> OrderedSet:
-        """The accesses of threads that evaluate an expression with ``names``."""
+        """The reads of an expression that uses ``names``."""
         found = OrderedSet()
         for name in names:
             if str(name).split(".")[0] in sdfg.arrays:
@@ -328,7 +349,7 @@ class KernelAccesses:
         return Level.BLOCK if owner.arrays[name].storage == dtypes.StorageType.GPU_Shared else self.widest
 
     def in_region(self, region: AbstractControlFlowRegion) -> OrderedSet:
-        """Everything that threads access in ``region``."""
+        """All accesses in ``region``."""
         found = self.reads(region.sdfg, control_names(region), region.label)
         if not isinstance(region, ConditionalBlock):
             for edge in region.edges():
@@ -342,13 +363,13 @@ class KernelAccesses:
         return found
 
     def of(self, state: SDFGState, node: nodes.Node) -> OrderedSet:
-        """Everything that threads access in ``node``, and in its scope or nested SDFG."""
+        """All accesses of ``node``, including its scope or nested SDFG."""
         if node not in self.known:
             self.known[node] = self.find(state, node)
         return self.known[node]
 
     def to_enter(self, state: SDFGState, node: nodes.Node) -> OrderedSet:
-        """What threads read to start a scope or nested SDFG: its range, or the offsets of its arguments."""
+        """The reads that start a scope or nested SDFG: the range or the argument offsets."""
         found = OrderedSet()
         edges = sdutil.dynamic_map_inputs(state, node) if isinstance(node, nodes.EntryNode) else state.all_edges(node)
         for edge in edges:
@@ -357,7 +378,7 @@ class KernelAccesses:
         return found
 
     def zeroed(self, state: SDFGState, node: nodes.Node) -> OrderedSet:
-        """The shared memory that the start of a scope or nested SDFG sets to zero, with a barrier behind it."""
+        """The writes that zero shared memory when a scope or nested SDFG starts. A barrier follows them."""
         if isinstance(node, nodes.NestedSDFG):
             accessed = [(n, s) for s in node.sdfg.states() for n in s.data_nodes()]
         else:
@@ -392,14 +413,14 @@ class KernelAccesses:
             for access in self.access(state, node, edge.data.data, kind, edge.data.subset):
                 kind = WRITE if resets else access.kind
                 found.add(replace(access, kind=kind))
-        if declares(node, BlockBarrier):  # With shared memory of its own
+        if declares(node, BlockBarrier):  # Such a tasklet also uses shared memory of its own
             found.add(
                 Access((state.sdfg, f"scratch memory of {node.guid}"), WRITE, node.label, Level.BLOCK, collective=True)
             )
         return found
 
     def is_block_collective(self, state: SDFGState, node: nodes.Node) -> bool:
-        """Whether a tasklet declares it, or ``node`` is a queue that the block pops into its shared memory."""
+        """Whether the whole block runs ``node`` together: a declared tasklet, or a pop into shared memory."""
         if isinstance(node, nodes.CodeNode):
             return declares(node, BlockCollective)
         return (
@@ -413,7 +434,7 @@ class KernelAccesses:
         )
 
     def has_barrier(self, state: SDFGState, node: nodes.Node) -> bool:
-        """Whether a tasklet in ``node`` contains a barrier of the block."""
+        """Whether a tasklet in ``node`` contains a block barrier."""
         inside = [node]
         if isinstance(node, nodes.EntryNode):
             inside = [n for n, _ in state.scope_subgraph(node).all_nodes_recursive()]
@@ -428,7 +449,7 @@ class KernelAccesses:
     def access(
         self, state: SDFGState, node: nodes.Node, name: str, kind: str, subset: subsets.Subset | None = None
     ) -> OrderedSet:
-        """The access of ``node`` to ``subset`` of ``name``, or to unknown elements; empty for private memory."""
+        """Returns the access of ``node`` to ``name``. Returns an empty set for private memory."""
         container = self.container(state.sdfg, name, state)
         desc = state.sdfg.arrays[name]
         if not (self.with_private or self.is_common(container)) or (
@@ -472,7 +493,7 @@ class KernelAccesses:
         return Spread(ranges, frozenset(dim for dim, size in enumerate(sizes) if (size == 1) != True))
 
     def is_fixed(self, sdfg: SDFG, name: str) -> bool:
-        """Whether ``name`` means the same memory for all threads and during the whole kernel."""
+        """Whether ``name`` means the same memory in all threads for the whole kernel."""
         while not isinstance(sdfg.arrays[name], data.View):
             call = sdfg.parent_nsdfg_node
             if (
@@ -489,7 +510,7 @@ class KernelAccesses:
         return False
 
     def indices_apart(self, sdfg: SDFG, name: str, subset: subsets.Range) -> Iterable[tuple]:
-        """The dimensions of ``subset`` with a single index that differs for each iteration of a map around it."""
+        """The single indices of ``subset`` that differ between iterations of a surrounding map."""
         for dim, (begin, end, _) in enumerate(subset.ranges):
             symbols = {(sdfg, str(symbol)): symbol for symbol in symbolic.symlist(begin).values()}
             moving = [key for key in symbols if key in self.axes]
@@ -498,12 +519,12 @@ class KernelAccesses:
             (key,) = moving
             step = begin.diff(symbols[key])
             if step.is_number and step != 0:
-                # The rest of the index and the step say all of it, whatever the parameter is called
+                # Offset and step describe the index without the parameter name
                 yield (*self.axes[key], (sdfg, name), dim, str((begin.subs(symbols[key], 0), step)))
 
 
 def names_of_jumps(region: AbstractControlFlowRegion) -> OrderedSet:
-    """The names in the conditions that decide whether a thread leaves a loop or an SDFG early."""
+    """The names in the conditions that guard a break, continue or return."""
     jumps = (ReturnBlock,) if isinstance(region, SDFG) else (BreakBlock, ContinueBlock, ReturnBlock)
     if not isinstance(region, (SDFG, LoopRegion)):
         return OrderedSet()
@@ -515,19 +536,19 @@ def names_of_jumps(region: AbstractControlFlowRegion) -> OrderedSet:
 
 
 def used_names(edge: Any) -> OrderedSet:
-    """The container of a memlet and the names in its subset."""
+    """The container and subset names of a memlet."""
     return OrderedSet() if edge.data.is_empty() else OrderedSet([edge.data.data, *map(str, edge.data.free_symbols)])
 
 
 def copy_site(state: SDFGState, source: nodes.AccessNode, target: nodes.AccessNode) -> nodes.AccessNode:
-    """The end whose scope runs a copy between access nodes: the target if it lies in a scope below the source."""
+    """Returns the access node whose scope runs the copy. A copy into an inner scope runs at ``target``."""
     scopes = state.scope_dict()
     is_staged_in = scopes[source] is not scopes[target] and scope_contains_scope(scopes, source, target)
     return target if is_staged_in else source
 
 
 def direct_copies(state: SDFGState, node: nodes.AccessNode) -> Iterable[tuple[Any, nodes.AccessNode, nodes.AccessNode]]:
-    """The :func:`access_node_edges` that run where ``node`` is, not at their other end."""
+    """The :func:`access_node_edges` of ``node`` that run in the scope of ``node``."""
     for edge, source, target in access_node_edges(state, node):
         if node is copy_site(state, source, target):
             yield edge, source, target
