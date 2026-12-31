@@ -10,6 +10,7 @@ import ctypes
 import warnings
 from typing import TYPE_CHECKING, Any
 
+import ml_dtypes
 import numpy as np
 import sympy as sp
 
@@ -17,6 +18,20 @@ from dace import config, dtypes, symbolic
 
 if TYPE_CHECKING:
     from dace.data import Data
+
+
+class ComplexFloat(ctypes.Structure):
+    _fields_ = [("real", ctypes.c_float), ("imag", ctypes.c_float)]
+
+
+class ComplexDouble(ctypes.Structure):
+    _fields_ = [("real", ctypes.c_double), ("imag", ctypes.c_double)]
+
+
+# A complex number is passed by value in floating-point registers, as a struct of its two parts is
+COMPLEX_CTYPES = {np.complex64: ComplexFloat, np.complex128: ComplexDouble}
+# Scalars that their ctypes type takes as raw bytes, not as a number
+RAW_SCALAR_TYPES = (np.float16, ml_dtypes.bfloat16, ml_dtypes.float8_e4m3fn, ml_dtypes.float8_e5m2, *COMPLEX_CTYPES)
 
 
 def _owns_its_buffer_through_a_proxy(arg: np.ndarray, argtype: "Data") -> bool:
@@ -211,7 +226,11 @@ def make_ctypes_argument(
         if dtypes.is_array(result):  # `c_void_p` is subclass of `ctypes._SimpleCData`.
             result = ctypes.c_void_p(dtypes.array_interface_ptr(result, argtype.storage))
         elif not isinstance(result, (ctypes._SimpleCData, ctypes._Pointer)):
-            result = actype(result)
+            if argtype.dtype.type in RAW_SCALAR_TYPES:
+                raw = np.asarray(result, dtype=argtype.dtype.type).tobytes()
+                result = COMPLEX_CTYPES.get(argtype.dtype.type, actype).from_buffer_copy(raw)
+            else:
+                result = actype(result)
         else:
             pass
     except TypeError as ex:
