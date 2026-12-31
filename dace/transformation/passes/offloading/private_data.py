@@ -10,8 +10,8 @@ from dace.sdfg import SDFG, SDFGState, nodes
 
 
 def separate_private_data(sdfg: SDFG) -> None:
-    """Renames a transient that several kernels fill and read inside themselves, so that each kernel holds its own. Under
-    one name it would be one buffer on the device, which all threads write."""
+    """Renames a transient that several kernels fill and read inside themselves, so that each kernel holds its own.
+    Under one name it would be one buffer on the device, which all threads write."""
     for name, kernels in helpers.kernels_touching(sdfg).items():
         desc = sdfg.arrays[name]
         if (

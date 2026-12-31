@@ -22,8 +22,8 @@ class OffloadToGPU(ppl.Pass):
     """Transforms the whole SDFG to run on the GPU. Run it in a pipeline: ``PrepareForOffloading`` makes the
     kernels and has the options, and this pass places the data and inserts the copies.
 
-    Supports loops, conditionals, ``break``, ``continue`` and ``return``. Raises ``NotImplementedError`` for control
-    flow that ``ControlFlowRaising`` cannot raise.
+    Supports loops, conditionals, ``break``, ``continue`` and ``return``. ``PrepareForOffloading`` raises
+    ``NotImplementedError`` for control flow that ``ControlFlowRaising`` cannot raise.
     """
 
     def modifies(self) -> ppl.Modifies:
@@ -101,7 +101,7 @@ def refuse_structures(sdfg: SDFG) -> None:
     """Raise if a kernel accesses a structure or a container of containers in host memory: only arrays are copied."""
     for state in sdfg.states():
         for node in state.data_nodes():
-            origin = sdutil.get_last_view_node(state, node) if isinstance(node.desc(sdfg), data.View) else node
+            origin = sdutil.get_last_view_node(state, node)
             if (
                 origin is not None
                 and isinstance(origin.desc(sdfg), (data.Structure, data.ContainerArray))

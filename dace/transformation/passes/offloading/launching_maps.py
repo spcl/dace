@@ -5,10 +5,15 @@ from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import dtypes, symbolic
+from dace.libraries.standard import nodes as stdnodes
 from dace.sdfg import SDFG, nodes
 from dace.transformation.dataflow import MapExpansion, MapToForLoop
 from dace.transformation.helpers import get_internal_scopes
 from dace.transformation.passes.offloading.viewed_arguments import inline_nested_sdfgs
+
+#: Expansions of a library node that emit code for inside a kernel; any other chosen expansion is a call
+#: only host code can issue (a cub device reduce, a vendor BLAS call).
+IN_KERNEL_IMPLEMENTATIONS = frozenset({"auto", "pure", "pure-seq", "CUDA (block)", "CUDA (block allreduce)"})
 
 
 def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_size: int) -> int:
@@ -16,7 +21,8 @@ def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_si
     then outside every map, and each map left there can be a kernel. These maps launch work:
 
     * a map of ``host_maps`` around a map that is not one;
-    * a map with fewer than ``small_map_size`` iterations around a map with more, which has the parallelism;
+    * a map with fewer than ``small_map_size`` iterations around a map with at least as many, or a symbolic number,
+      unless one of them has a GPU schedule;
     * a map around a callback, or around a library call that only the host can issue.
 
     :return: how many loops were made.
@@ -46,10 +52,8 @@ def launching_map(
                 continue
             body = state.scope_subgraph(entry, include_entry=False, include_exit=False)
             if any(
-                helpers.holds(
-                    node, lambda n: helpers.is_callback_tasklet(n, callbacks) or helpers.is_device_wide_libnode(n)
-                )
-                for node in body.nodes()
+                helpers.is_callback_tasklet(node, callbacks) or is_device_wide_libnode(node)
+                for node, _ in body.all_nodes_recursive()
             ):
                 return entry
             maps = [
@@ -75,3 +79,13 @@ def is_small(entry: nodes.MapEntry, sdfg: SDFG, small_map_size: int) -> bool:
     if symbolic.issymbolic(iterations, sdfg.constants):
         return False
     return bool(symbolic.evaluate(iterations, sdfg.constants) < small_map_size)
+
+
+def is_device_wide_libnode(node: nodes.Node) -> bool:
+    """A library node with a chosen expansion that host code issues, so no kernel can contain it."""
+    return (
+        isinstance(node, nodes.LibraryNode)
+        and not isinstance(node, (stdnodes.CopyLibraryNode, stdnodes.FillLibraryNode))
+        and node.implementation is not None
+        and node.implementation not in IN_KERNEL_IMPLEMENTATIONS
+    )

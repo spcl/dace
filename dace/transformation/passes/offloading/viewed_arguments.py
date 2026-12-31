@@ -19,13 +19,11 @@ def inline_nested_sdfgs(sdfg: SDFG) -> int:
     such a nested SDFG gets the viewed container first. Returns how many were inlined."""
     inlined = InlineSDFGs().apply_pass(sdfg, {}) or 0
     while any(
-        [
-            pass_viewed_container(state, node, connector)
-            for state in sdfg.states()
-            for node in state.scope_children()[None]
-            if isinstance(node, nodes.NestedSDFG) and not node.no_inline
-            for connector in list(OrderedSet([*node.in_connectors, *node.out_connectors]))
-        ]
+        pass_viewed_container(state, node, connector)
+        for state in sdfg.states()
+        for node in state.scope_children()[None]
+        if isinstance(node, nodes.NestedSDFG) and not node.no_inline
+        for connector in OrderedSet([*node.in_connectors, *node.out_connectors])
     ):
         inlined += InlineSDFGs().apply_pass(sdfg, {}) or 0
     return inlined

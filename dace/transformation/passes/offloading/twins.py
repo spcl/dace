@@ -47,19 +47,14 @@ class Twins:
         return {name: self.of(name) for name in names if helpers.is_array_stored_on_GPU(self.sdfg, name)}
 
     def rename_in_state(self, state: SDFGState, where: dict[str, bool]) -> None:
-        """Point ``state``'s accesses at the twin of every container that is on the side it does not live on, and those of
-        its views at a view of the twin."""
+        """Point ``state``'s accesses at the twin of every container that is on the side it does not live on, and those
+        of its views at a view of the twin."""
         names = OrderedSet(node.data for node in state.data_nodes())
         names |= OrderedSet(edge.data.data for edge in state.edges() if not edge.data.is_empty())
         away = OrderedSet(
             name for name in names if name in where and helpers.is_array_stored_on_GPU(self.sdfg, name) != where[name]
         )
-        for access in state.data_nodes():
-            if isinstance(access.desc(self.sdfg), data.View):
-                origin = sdutil.get_last_view_node(state, access)
-                if origin is not None and origin.data in away:
-                    away.add(access.data)
-        rename = {name: self.of(name) for name in away}
+        rename = {name: self.of(name) for name in helpers.with_views(state, away)}
         for access in state.data_nodes():
             access.data = rename.get(access.data, access.data)
         for edge in state.edges():
@@ -109,8 +104,8 @@ class Twins:
 
 
 def place_views_and_streams(sdfg: SDFG) -> None:
-    """Stores a view where the container it aliases lives, or in a register inside a kernel, and a transient stream that a
-    kernel uses on the device."""
+    """Stores a view where the container it aliases lives, or in a register directly in the scope of a kernel, and a
+    transient stream that a kernel uses on the device."""
     for state in sdfg.states():
         scopes = state.scope_dict()
         for node in state.data_nodes():

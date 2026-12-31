@@ -6,7 +6,9 @@ from typing import NamedTuple
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
+from dace import data
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import utils as sdutil
 
 
 class Wants(NamedTuple):
@@ -33,25 +35,48 @@ class Locations:
             elif not isinstance(node, (nodes.MapExit, nodes.AccessNode)):
                 raise NotImplementedError(f"cannot offload {node} in state {state}: a {type(node).__name__}")
         if wants.gpu & wants.cpu:
-            raise RuntimeError(f"state {state} uses {list(wants.gpu & wants.cpu)} on the host and in a kernel")
+            raise RuntimeError(
+                f"state {state} uses {list(wants.gpu & wants.cpu)} on the host and in a kernel: "
+                "run OffloadToGPU right after PrepareForOffloading"
+            )
         return wants
 
     def used_by_node(self, state: SDFGState, node: nodes.Node) -> OrderedSet[str]:
         names = OrderedSet(edge.data.data for edge in state.all_edges(node) if not edge.data.is_empty())
         arrays = OrderedSet(name for name in names if helpers.is_array(name, self.sdfg))
         for downstream in (False, True):
-            arrays |= helpers.get_data_used_by_access_nodes(self.sdfg, state, node, downstream)
+            arrays |= get_data_used_by_access_nodes(self.sdfg, state, node, downstream)
         return arrays
 
     def used_by_kernel(self, state: SDFGState, entry: nodes.MapEntry | nodes.LibraryNode) -> OrderedSet[str]:
         """The arrays that a library node or the scope of a map accesses."""
         if isinstance(entry, nodes.LibraryNode):
             return self.used_by_node(state, entry)
-        used = helpers.get_data_used_by_access_nodes(self.sdfg, state, entry, downstream=False)
-        used |= helpers.get_data_used_by_access_nodes(self.sdfg, state, state.exit_node(entry), downstream=True)
-        for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).nodes():
-            if isinstance(node, nodes.AccessNode):
-                used |= helpers.get_data_used_by_access_nodes(self.sdfg, state, node, downstream=True)
-            elif isinstance(node, nodes.Tasklet):
-                used |= self.used_by_node(state, node)
+        used = get_data_used_by_access_nodes(self.sdfg, state, entry, downstream=False)
+        used |= get_data_used_by_access_nodes(self.sdfg, state, state.exit_node(entry), downstream=True)
+        for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).data_nodes():
+            used |= get_data_used_by_access_nodes(self.sdfg, state, node, downstream=True)
         return used
+
+
+def get_data_used_by_access_nodes(sdfg: SDFG, state: SDFGState, node: nodes.Node, downstream: bool) -> OrderedSet[str]:
+    """Arrays reachable from ``node`` through access nodes, along copies and ordering edges."""
+    arrays: OrderedSet[str] = OrderedSet()
+    visited: OrderedSet[nodes.Node] = OrderedSet()
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        children: list[nodes.Node] = []
+        if isinstance(current, nodes.AccessNode):
+            if helpers.is_array(current.data, sdfg):
+                arrays.add(current.data)
+            if isinstance(sdfg.arrays[current.data], data.View):
+                origin = sdutil.get_last_view_node(state, current)
+                children = [] if origin is None else [origin]
+        neighbors = state.successors(current) if downstream else state.predecessors(current)
+        children += [neighbor for neighbor in neighbors if isinstance(neighbor, nodes.AccessNode)]
+        stack.extend(reversed(children))
+    return arrays

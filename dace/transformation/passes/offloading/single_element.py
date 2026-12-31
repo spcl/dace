@@ -60,8 +60,8 @@ def stage_kernel_ranges_on_host(sdfg: SDFG) -> None:
 def read_elements_in_kernels(sdfg: SDFG) -> None:
     """Moves a copy of one element into the map that alone reads it: ``A -> s -> Map`` becomes ``A -> Map -> s``.
 
-    Not for a dynamic input of the map or for an edge that only orders. If the state writes ``A`` again, the kernel would
-    read the new value. If anything else reads ``s``, it would miss the copy when the map has no iteration."""
+    Not for a dynamic input of the map or for an edge that only orders. If the state writes ``A`` again, the kernel
+    would read the new value. If anything else reads ``s``, it would miss the copy when the map has no iteration."""
     single_use = FindSingleUseData().apply_pass(sdfg, {})[sdfg]
     for state in sdfg.states():
         for access in list(state.data_nodes()):

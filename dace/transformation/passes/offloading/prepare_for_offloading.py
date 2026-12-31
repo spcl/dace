@@ -34,8 +34,9 @@ from dace.transformation.passes.simplification.control_flow_raising import Contr
 class PrepareForOffloading(ppl.Pass):
     """Schedules the kernels and separates them from host code, so that ``OffloadToGPU`` can place the data.
 
-    Each map and library node outside every other map becomes a kernel, except what the options and callbacks keep on the
-    host. Maps that only launch kernels become loops. Tasklets beside a kernel become size-1 kernels.
+    Each map and library node outside every other map becomes a kernel, except what the options and callbacks keep on
+    the host. Maps that only launch kernels become loops. Tasklets that share data with a kernel of their state become
+    size-1 kernels.
     """
 
     host_maps = properties.ListProperty(element_type=str, default=[], desc="GUIDs of maps that are not offloaded.")
@@ -88,29 +89,17 @@ class PrepareForOffloading(ppl.Pass):
         host_data = OrderedSet(folded.get(name, name) for name in self.host_data)
         accumulating_copies_to_code(sdfg)
 
-        host_nodes = nodes_kept_on_host(sdfg, host_maps, host_data, helpers.callback_symbol_names(sdfg))
+        host_nodes = nodes_kept_on_host(sdfg, host_maps, host_data)
         schedule_kernels(sdfg, host_nodes)
         isolate_host_nodes(sdfg, host_nodes)
         wrapped = wrap_host_tasklets(sdfg)
         read_elements_in_kernels(sdfg)
         if wrapped:
             # No validation: host code may still read an array that the caller stored on the device.
-            fusion = FullMapFusion(
-                strict_dataflow=True,
-                perform_vertical_map_fusion=True,
-                perform_horizontal_map_fusion=True,
-                validate=False,
-            )
-            ppl.Pipeline([fusion]).apply_pass(sdfg, {})
+            ppl.Pipeline([FullMapFusion(validate=False)]).apply_pass(sdfg, {})
         separate_private_data(sdfg)
         device_scalars_to_arrays(sdfg)
-        kernels = [
-            node
-            for state in sdfg.states()
-            for node in state.scope_children()[None]
-            if helpers.is_kernel(node) and not isinstance(node, nodes.ExitNode)
-        ]
-        return len(kernels) or None
+        return sum(len(helpers.kernels_of(state)) for state in sdfg.states()) or None
 
 
 def refuse_unsupported_control_flow(sdfg: SDFG) -> None:
@@ -122,7 +111,9 @@ def refuse_unsupported_control_flow(sdfg: SDFG) -> None:
         if isinstance(node, nodes.NestedSDFG)
     ]
     if nested:
-        raise NotImplementedError(f"offloading requires that InlineSDFGs can inline the nested SDFGs {nested}")
+        raise NotImplementedError(
+            f"InlineSDFGs could not inline {nested}: offloading supports nested SDFGs only inside maps"
+        )
     offending = [block.label for block in unstructured_control_flow(sdfg)]
     if offending:
         raise NotImplementedError(
@@ -147,8 +138,10 @@ def unstructured_control_flow(sdfg: SDFG) -> list[ControlFlowBlock]:
 
 
 def schedule_kernels(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
-    """Schedules the maps and library nodes outside every map ``GPU_Device`` unless they are in ``host_nodes``, and those
-    below them ``Sequential``."""
+    """Schedules the maps and library nodes outside every map ``GPU_Device`` unless they are in ``host_nodes``, and
+    those below them ``Sequential``."""
+    if scheduled := [node.label for node in host_nodes if helpers.is_kernel(node)]:
+        raise ValueError(f"host_maps or host_data keep {scheduled} on the host, but they have a GPU schedule")
     for state in sdfg.states():
         for node, scope in state.scope_dict().items():
             if scope is not None:

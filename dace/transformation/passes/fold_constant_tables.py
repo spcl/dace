@@ -11,20 +11,19 @@ from dace.sdfg import SDFG, nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 #: Per table: the state that fills it, and the fill tasklets with the index and value each writes.
 Fill = tuple[SDFGState, dict[nodes.Tasklet, tuple[tuple[int, ...], int | float | complex]]]
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class FoldConstantTables(ppl.Pass):
     """Turns each table filled once with literals (``imelt[0:5] = 2, 3, 4, 3, -99``) into an SDFG constant.
 
-    A table is a transient array of constant shape with boolean, integer, float32 or float64 elements whose every element
-    is written exactly once, by a Python tasklet without inputs that assigns a literal, in one state outside every loop
-    and branch, and that nothing else writes. A read that the fill does not precede reads uninitialized memory, so the constant holds there too.
+    A table is a transient array of constant shape with boolean, integer, float32 or float64 elements. One state outside
+    every loop and branch writes each element exactly once, with Python tasklets that assign a literal and have no
+    inputs, and nothing else writes it. A read that the fill does not precede reads uninitialized memory, so the
+    constant holds there too.
 
     A table that code may take as a mutable pointer (a library node, a non-Python tasklet, a reference) stays, and so
     does one of External lifetime, whose memory the caller owns. Only the tables of the given SDFG are folded, not

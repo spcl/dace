@@ -8,7 +8,7 @@ placed on a path that does not need it:
 
 * a loop is entered where its body first uses each container, and every path back to the header (the end of the
   body, ``continue``) and out of it (``break``) restores that location, so the loop's copy-in runs once;
-  A container that the body uses first ends each iteration on the side it is stored on;
+  A container with no location at the loop entry ends each iteration on the side it is stored on;
 * the arms of a conditional meet where the first arm leaves each container, or where it was before the
   conditional if no ``else`` makes the arms exhaustive; every other arm copies at its end;
 * an optional container may be None where a branch guards it, so a branch never moves it for the blocks around it;
@@ -32,6 +32,7 @@ from dace.sdfg.state import (
     LoopRegion,
     ReturnBlock,
 )
+from dace.transformation.passes.offloading.full_overwrite import overwrites_all_elements
 from dace.transformation.passes.offloading.locations import Wants
 from dace.transformation.passes.offloading.twins import Copy, Twins, place_views_and_streams
 
@@ -68,8 +69,8 @@ class Placement:
         )
         self.fixed_storage = OrderedSet(self.scope_local)
         self.copies: list[Copy] = []
-        # The first copy of an argument stands at the entry of the SDFG, unless a loop or a branch comes before it: a run
-        # of kernels stays free of host states, which GPUPersistentKernel needs.
+        # The first copy of an argument stands at the entry of the SDFG, unless a loop or a branch comes before it: a
+        # run of kernels stays free of host states, which GPUPersistentKernel needs.
         self.seen: OrderedSet[str] = OrderedSet()
         self.at_entry = True
         # A transient that outlives the call is found, and left, where the program uses it first.
@@ -126,17 +127,18 @@ class Placement:
         for name in wants.gpu:
             accesses = [node for node in state.data_nodes() if node.data == name]
             if where.get(name) is False and len(accesses) == 1 and state.out_degree(accesses[0]) == 0:
-                if helpers.overwrites_all_elements(state, accesses[0]):
+                if overwrites_all_elements(state, accesses[0]):
                     where[name] = True  # nothing reads the value a copy right before the kernel would bring
         self.move(where, targets, region, state, before=True)
         self.seen |= OrderedSet(node.data for node in state.data_nodes())
         self.twins.rename_in_state(state, where)
 
     def visit_loop(self, region: ControlFlowRegion, loop: LoopRegion, where: Where) -> None:
-        entry: Where = dict.fromkeys(helpers.header_reads(self.sdfg, loop), False)
+        reads = helpers.header_reads(self.sdfg, loop)
+        entry: Where = dict.fromkeys(reads, False)
         self.first_uses(loop, entry)
         self.move(where, entry, region, loop, before=True)
-        loop.replace_meta_accesses(self.twins.host_names(helpers.header_reads(self.sdfg, loop)))
+        loop.replace_meta_accesses(self.twins.host_names(reads))
         body_end, last = self.walk(loop, dict(where), dict(where))
         if body_end is not None:
             self.restore(body_end, {**self.homes(body_end), **where}, loop, last, before=False)
@@ -144,8 +146,9 @@ class Placement:
     def visit_conditional(
         self, region: ControlFlowRegion, block: ConditionalBlock, where: Where, loop_entry: Where
     ) -> Where | None:
-        self.move(where, dict.fromkeys(helpers.header_reads(self.sdfg, block), False), region, block, before=True)
-        block.replace_meta_accesses(self.twins.host_names(helpers.header_reads(self.sdfg, block)))
+        reads = helpers.header_reads(self.sdfg, block)
+        self.move(where, dict.fromkeys(reads, False), region, block, before=True)
+        block.replace_meta_accesses(self.twins.host_names(reads))
         exits = []
         for _, arm in block.branches:
             end, last = self.walk(arm, dict(where), loop_entry)
@@ -215,7 +218,7 @@ class Placement:
             self.copies.append(Copy(region, region.start_block if first else block, before, names, to_gpu))
 
     def homes(self, names: Iterable[str]) -> Where:
-        """The side each container is stored on. A loop leaves the ones it placed there."""
+        """The side each container is stored on."""
         return {name: helpers.is_array_stored_on_GPU(self.sdfg, name) for name in names}
 
     def restore(

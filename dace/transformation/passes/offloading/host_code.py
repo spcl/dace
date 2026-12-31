@@ -17,10 +17,10 @@ from dace.transformation.passes.offloading.locations import Locations
 def accumulating_copies_to_code(sdfg: SDFG) -> None:
     """Turns each copy with a WCR outside every map into a map, or a tasklet for one element: no transfer adds."""
     for state in sdfg.states():
-        top_sdfg = state.scope_children()[None]
+        top_level = state.scope_children()[None]
         for edge in state.edges():
             if edge.data.wcr is None or not all(
-                isinstance(node, nodes.AccessNode) and node in top_sdfg for node in (edge.src, edge.dst)
+                isinstance(node, nodes.AccessNode) and node in top_level for node in (edge.src, edge.dst)
             ):
                 continue
             if edge.data.num_elements() != 1:
@@ -46,12 +46,11 @@ def accumulating_copies_to_code(sdfg: SDFG) -> None:
             )
 
 
-def nodes_kept_on_host(
-    sdfg: SDFG, host_maps: OrderedSet[str], host_data: OrderedSet[str], callbacks: OrderedSet[str]
-) -> OrderedSet[nodes.Node]:
+def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: OrderedSet[str]) -> OrderedSet[nodes.Node]:
     """The nodes outside every map of ``sdfg`` that no kernel may hold: callbacks, the maps of ``host_maps``, what
     accesses ``host_data``."""
     locations = Locations(sdfg)
+    callbacks = helpers.callback_symbol_names(sdfg)
     kept: OrderedSet[nodes.Node] = OrderedSet()
     for state in sdfg.states():
         names = helpers.with_views(state, host_data)
@@ -65,11 +64,10 @@ def nodes_kept_on_host(
                 used = locations.used_by_node(state, node)
                 edges = state.all_edges(node)
             used |= OrderedSet(edge.data.data for edge in edges if not edge.data.is_empty())
-            if used & names or helpers.holds(
-                node,
-                lambda n: (
-                    helpers.is_callback_tasklet(n, callbacks) or (isinstance(n, nodes.MapEntry) and n.guid in host_maps)
-                ),
+            if (
+                used & names
+                or helpers.is_callback_tasklet(node, callbacks)
+                or (isinstance(node, nodes.MapEntry) and node.guid in host_maps)
             ):
                 kept.add(node)
     return kept
@@ -96,40 +94,38 @@ def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
 
 
 def wrap_host_tasklets(sdfg: SDFG) -> bool:
-    """Wraps each tasklet that shares data with a kernel of its state in a size-1 map of its own. Returns whether any was
-    wrapped."""
+    """Wraps each tasklet that shares data with a kernel of its state in a size-1 map of its own.
+
+    :return: whether any was wrapped.
+    """
     locations = Locations(sdfg)
     # A kernel cannot hand a scalar to the host by value, so what kernels write is device data in every state.
     written = OrderedSet(
         name for name in helpers.data_written_by_device_code(sdfg) if isinstance(sdfg.arrays[name], data.Scalar)
     )
     on_device: dict[SDFGState, OrderedSet[str]] = {}
-    pending: list[tuple[SDFGState, nodes.Tasklet]] = []
+    pending: list[tuple[SDFGState, nodes.Tasklet, OrderedSet[str]]] = []
     for state in sdfg.states():
-        top_level = state.scope_children()[None]
-        kernels = [node for node in top_level if helpers.is_kernel(node) and not isinstance(node, nodes.ExitNode)]
-        if kernels:
-            on_device[state] = OrderedSet(
-                name for kernel in kernels for name in locations.used_by_kernel(state, kernel)
-            )
-            pending += [(state, node) for node in top_level if isinstance(node, nodes.Tasklet)]
+        kernels = helpers.kernels_of(state)
+        if not kernels:
+            continue
+        on_device[state] = OrderedSet(name for kernel in kernels for name in locations.used_by_kernel(state, kernel))
+        for node in state.scope_children()[None]:
+            if isinstance(node, nodes.Tasklet):
+                names = OrderedSet(edge.data.data for edge in state.all_edges(node) if not edge.data.is_empty())
+                pending.append((state, node, names | locations.used_by_node(state, node)))
     wrapped = False
-    while True:
-        # What a wrapped tasklet uses is on the device too, so the tasklets that share it follow.
-        for state, node in pending:
-            names = OrderedSet(edge.data.data for edge in state.all_edges(node) if not edge.data.is_empty())
-            used = names | locations.used_by_node(state, node)
-            if used & (on_device[state] | written):
-                break
-        else:
-            return wrapped
-        pending.remove((state, node))
-        on_device[state] |= locations.used_by_node(state, node)
+    # What a wrapped tasklet uses is on the device too, so the tasklets that share it follow.
+    while found := next((item for item in pending if item[2] & (on_device[item[0]] | written)), None):
+        pending.remove(found)
+        state, node, used = found
+        on_device[state] |= OrderedSet(name for name in used if helpers.is_array(name, sdfg))
         written |= OrderedSet(
             edge.data.data for edge in state.out_edges(node) if isinstance(sdfg.arrays.get(edge.data.data), data.Scalar)
         )
         wrap_in_size1_map(state, node)
         wrapped = True
+    return wrapped
 
 
 def wrap_in_size1_map(state: SDFGState, node: nodes.CodeNode) -> None:
