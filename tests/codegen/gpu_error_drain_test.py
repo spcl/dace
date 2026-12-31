@@ -122,7 +122,7 @@ def test_gpu_mempool_setup_is_checked_and_follows_context_creation():
     assert f"DACE_GPU_CHECK({backend}DeviceGetDefaultMemPool(&mempool, __dace_device))" in cu
 
 
-#: The runtime library of each GPU backend, as ``find_library`` names and as sonames to try.
+#: The runtime library of each GPU backend: names for ``find_library`` and sonames to try.
 RUNTIME_LIBRARIES = {
     "cuda": ("cudart", "libcudart.so", "libcudart.so.13", "libcudart.so.12"),
     "hip": ("amdhip64", "libamdhip64.so", "libamdhip64.so.7", "libamdhip64.so.6"),
@@ -130,8 +130,7 @@ RUNTIME_LIBRARIES = {
 
 
 def load_gpu_runtime():
-    """The configured backend's runtime as a ctypes handle: generated modules link it dynamically, so
-    it is the same instance and the same per-thread error slot."""
+    """The GPU runtime as a ctypes handle. Generated modules share it and its error slot of each thread."""
     lookup, *sonames = RUNTIME_LIBRARIES[common.get_gpu_backend()]
     for name in (find_library(lookup), *sonames):
         if not name:
@@ -174,7 +173,7 @@ def test_foreign_error_is_not_charged_to_the_next_program():
     reduce_node.implementation = "CUDA (device)"
     csdfg = sdfg.compile()
 
-    runtime[f"{backend}Free"](ctypes.c_void_p(0))  # initialize the runtime before handing it a bad call
+    runtime[f"{backend}Free"](ctypes.c_void_p(0))
     # Kind 2 is device-to-host on both backends
     rc = runtime[f"{backend}Memcpy"](ctypes.c_void_p(0), ctypes.c_void_p(0), ctypes.c_size_t(1), ctypes.c_int(2))
     if rc == 0 or runtime[f"{backend}PeekAtLastError"]() == 0:

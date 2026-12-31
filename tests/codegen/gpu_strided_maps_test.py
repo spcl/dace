@@ -65,7 +65,7 @@ def test_block_strided_maps():
     _mark_strided(sdfg, ["k"])
     code = _code(sdfg)
     assert "dim3(64, 1, 1)" in code  # The thread block of the kernel, not the width of the maps
-    assert re.search(r"reduce\(&?total_acc\b", code)  # Each thread accumulates in a register...
+    assert re.search(r"reduce\(&?total_acc\b", code)
     assert "warp_combine(" in code  # ...and the threads of a warp combine their updates of the total
 
     import cupy as cp  # Only GPU tests use CuPy
@@ -177,8 +177,8 @@ def test_block_strided_accumulates_per_thread():
     assert np.allclose(cp.asnumpy(norms), np.stack([(A * A).sum(axis=1), (B * B).sum(axis=1)], axis=1))
 
 
-# Reproducer (never remove): the accumulators were rebased in a nested SDFG while the exit of the map was not connected,
-# which stopped with "Leftover nodes in queue" (#2259, sample simple/spmv.py)
+# Reproducer (never remove): spmv.py stopped with "Leftover nodes in queue" for a block-strided map
+# (#2259, sample simple/spmv.py)
 def test_block_strided_accumulates_the_updates_of_a_nested_sdfg():
     sdfg = dace.SDFG("strided_nested_updates")
     sdfg.add_array("A", [N, WIDTH], dace.float64)

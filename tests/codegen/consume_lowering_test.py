@@ -249,7 +249,7 @@ def test_lowering_leaves_no_consume_scope():
     assert any(isinstance(n, dace.sdfg.state.LoopRegion) for n in all_nodes)
 
 
-# Reproducer (never remove): the tasklets of a queue on the CPU had a mark for GPU code, which linked CUDA (#2259 review 7)
+# Reproducer (never remove): a program with a queue on the CPU linked CUDA (#2259 review 7)
 def test_lowering_on_the_cpu_needs_no_environment():
     square = {"o": dace.Memlet("out[0]", wcr="lambda a, b: a + b")}
     sdfg, _, _ = _fill_and_consume("cpu_queue", 8, 2, "o = s * s", square, {"out": ([1], dace.int32)})

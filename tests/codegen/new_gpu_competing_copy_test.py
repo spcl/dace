@@ -1,13 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A device-to-device copy sharing its destination with a kernel whose write region may overlap.
-
-``InsertExplicitCopies`` leaves a copy implicit when another edge may write the same region, and
-the new GPU codegen then handed that copy to the CPU codegen: a host ``CopyND`` that
-dereferences device pointers. Reduced from GT4Py ``concat_where`` over a dynamic domain, where the
-two write regions are disjoint but bounded by ``Min``/``Max`` expressions ``intersects`` cannot
-decide.
-
-Codegen-only: no GPU and no nvcc required.
+"""A device copy and a kernel write one array, possibly in the same region. The copy must not run on the host.
+Needs no GPU.
 """
 
 from unittest import mock
@@ -22,7 +15,7 @@ from dace.transformation.passes import insert_explicit_copies
 
 
 def kernel_and_copy_into_one_array_sdfg() -> dace.SDFG:
-    """``C[0:Min(K, N)]`` written by a kernel, ``C[Max(K, 0):N]`` by a device-to-device copy from ``B``."""
+    """A kernel writes ``C[0:Min(K, N)]`` and a device copy from ``B`` writes ``C[Max(K, 0):N]``."""
     GPU = dtypes.StorageType.GPU_Global
     sdfg = dace.SDFG("kernel_and_copy_into_one_array")
     for name in "ABC":
@@ -41,12 +34,7 @@ def kernel_and_copy_into_one_array_sdfg() -> dace.SDFG:
 
 
 def one_source_copied_into_two_arrays_sdfg() -> dace.SDFG:
-    """``S[Max(K, 0):N]`` copied to both ``D`` and ``E``, each also written by a kernel over ``0:Min(K, N)``.
-
-    Reduced from GT4Py ``concat_where`` over a dynamic domain (``test_lap_like``): the two copies out
-    of ``S`` write different arrays, so their relative order is irrelevant and must not keep either
-    of them from being lifted.
-    """
+    """Two copies of ``S`` write ``D`` and ``E``, which kernels write too. The copies need no order."""
     GPU = dtypes.StorageType.GPU_Global
     sdfg = dace.SDFG("one_source_copied_into_two_arrays")
     for name in "ASDE":
@@ -81,7 +69,7 @@ def test_a_device_copy_with_an_undecidable_competing_write_is_not_emitted_on_the
 
 
 def test_a_device_copy_left_implicit_is_an_error_rather_than_a_host_copy():
-    """Should a device copy still reach the codegen as a plain edge, it has no correct host lowering."""
+    """A device copy that stays a plain edge has no correct code on the host."""
     with mock.patch.object(
         insert_explicit_copies.InsertExplicitCopies, "_replace_direct_copies", autospec=True, return_value=0
     ):

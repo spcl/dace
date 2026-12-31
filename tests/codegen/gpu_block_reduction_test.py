@@ -289,7 +289,7 @@ def test_global_memory_written_by_one_thread():
     assert np.array_equal(cp.asnumpy(out), np.repeat(expected[:, None], THREADS, axis=1))
 
 
-# Reproducer (never remove): each block copied all of "counts" onto its own element
+# Reproducer (never remove): each block overwrote its "counts" element with a copy of the whole array
 def test_global_memory_written_by_a_block_is_not_copied_onto_itself():
     sdfg = broadcast_count.to_sdfg(simplify=True)
     for name in ("A", "counts", "out"):

@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""What the launch of a GPU kernel needs to know before the kernel runs: the range, the thread block, the grid barrier."""
+"""What the launch of a GPU kernel must know: the range, the thread block, and the grid barrier."""
 
 import re
 
@@ -18,7 +18,7 @@ K = dace.symbol("K", dace.int64)
 
 
 def count_up_to_element(name: str, bounds_storage: dtypes.StorageType, connector: str) -> dace.SDFG:
-    """A kernel that adds 1 to ``A[j]`` for ``j`` below ``bounds[2]``, which it takes through ``connector``."""
+    """A kernel that increments ``A[j]`` below ``bounds[2]``. The bound arrives through ``connector``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("A", [64], dace.int32, storage=GLOBAL)
     sdfg.add_array("bounds", [4], dace.int32, storage=bounds_storage)
@@ -32,7 +32,7 @@ def count_up_to_element(name: str, bounds_storage: dtypes.StorageType, connector
     return sdfg
 
 
-# Reproducer (never remove): a range connector named unlike its data was undeclared in the launcher and the kernel (#2259 review, F5)
+# Reproducer (never remove): a range connector with another name than its data did not compile (#2259 review, F5)
 def test_a_range_connector_is_defined_where_the_range_is_evaluated():
     sdfg = count_up_to_element("range_connector", dtypes.StorageType.CPU_Heap, "limit")
     _, device = generated(sdfg, "new")
@@ -43,7 +43,7 @@ def test_a_range_connector_is_defined_where_the_range_is_evaluated():
         assert "bounds[" not in function, "a kernel or its launcher reads the array instead of the value"
 
 
-# Reproducer (never remove): the launch read a range element in device memory on the host (#2259 review, F6)
+# Reproducer (never remove): the launch read a range value in device memory on the host (#2259 review, F6)
 @pytest.mark.parametrize("connector", ("limit", "bounds"))
 def test_a_range_element_in_device_memory_is_copied_to_the_host(connector):
     sdfg = count_up_to_element(f"device_range_{connector}", GLOBAL, connector)
@@ -56,7 +56,7 @@ def test_a_range_element_in_device_memory_is_copied_to_the_host(connector):
 @pytest.mark.gpu
 @pytest.mark.parametrize("storage", (GLOBAL, dtypes.StorageType.CPU_Heap))
 def test_a_kernel_with_a_range_element_runs(storage):
-    import cupy as cp  # Only GPU tests use CuPy
+    import cupy as cp
 
     sdfg = count_up_to_element(f"range_element_{storage.name}", storage, "limit")
     module = cp if storage == GLOBAL else np
@@ -67,7 +67,7 @@ def test_a_kernel_with_a_range_element_runs(storage):
 
 
 def row_sums(name: str) -> dace.SDFG:
-    """``out[i]`` is the sum of ``values[row[i]:row[i + 1]]``: a kernel over ``i`` and a thread-block map over the row."""
+    """Kernel over ``i``. A thread-block map computes ``out[i]``, the sum of ``values[row[i]:row[i + 1]]``."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("row", [9], dace.int32, storage=GLOBAL)
     sdfg.add_array("values", [400], dace.int64, storage=GLOBAL)
@@ -94,7 +94,7 @@ def row_sums(name: str) -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): the launch of a kernel named the range connectors of a thread-block map as block size (#2259 review, F7)
+# Reproducer (never remove): a data-dependent thread-block map did not compile at the launch (#2259 review, F7)
 def test_the_thread_block_of_a_data_dependent_map_has_a_size_at_launch():
     _, device = generated(row_sums("unsized_block"), "new")
     launcher = device[device.rindex("void __dace_runkernel_rows") :]
@@ -104,7 +104,7 @@ def test_the_thread_block_of_a_data_dependent_map_has_a_size_at_launch():
 @pytest.mark.gpu
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 def test_a_data_dependent_thread_block_map_runs(implementation):
-    import cupy as cp  # Only GPU tests use CuPy
+    import cupy as cp
 
     row = np.cumsum([0, 3, 0, 150, 32, 33, 1, 64, 100]).astype(np.int32)
     values = np.arange(400, dtype=np.int64)
@@ -114,7 +114,7 @@ def test_a_data_dependent_thread_block_map_runs(implementation):
     assert np.array_equal(cp.asnumpy(out), [values[b:e].sum() for b, e in zip(row[:-1], row[1:])])
 
 
-# Reproducer (never remove): a kernel with a grid barrier was not launched cooperatively (#2259 review, F9)
+# Reproducer (never remove): a kernel with a grid barrier had no cooperative launch (#2259 review, F9)
 @pytest.mark.parametrize(
     "scope, launch", ((SyncScope.GRID, "LaunchCooperativeKernel"), (SyncScope.BLOCK, "LaunchKernel"))
 )
@@ -123,7 +123,7 @@ def test_a_kernel_with_a_grid_barrier_launches_cooperatively(scope, launch):
     assert re.search(rf"(cuda|hip){launch}\(", device), device
 
 
-# Reproducer (never remove): __restrict__ let the compiler move accesses of a written array across a warp barrier (third #2259 review, 3)
+# Reproducer (never remove): __restrict__ let the compiler move writes across a warp barrier (third #2259 review, 3)
 @pytest.mark.parametrize("scope", (SyncScope.WARP, SyncScope.BLOCK))
 def test_an_array_that_other_threads_write_is_not_restricted(scope):
     _, device = generated(kernel_with_barrier(scope), "new")
@@ -131,7 +131,6 @@ def test_an_array_that_other_threads_write_is_not_restricted(scope):
 
 
 def kernel_with_barrier(scope: SyncScope) -> dace.SDFG:
-    """A kernel that writes ``A`` after a barrier of ``scope``."""
     sdfg = dace.SDFG(f"barrier_{scope.name.lower()}")
     sdfg.add_array("A", [32], dace.int32, storage=GLOBAL)
     state = sdfg.add_state()
@@ -147,7 +146,7 @@ def kernel_with_barrier(scope: SyncScope) -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): a copy that code generation added to an SDFG with a wired stream got no stream and no wait (third #2259 review, 5)
+# Reproducer (never remove): a copy that code generation added got no stream and no wait (third #2259 review, 5)
 def test_a_range_element_in_device_memory_is_read_after_the_stream_is_wired():
     sdfg = count_up_to_element("wired_before", GLOBAL, "limit")
     wire_gpu_stream(sdfg)
@@ -173,7 +172,7 @@ def test_gpu_work_added_after_the_stream_is_wired_is_refused():
         generated(sdfg, "new")
 
 
-# Reproducer (never remove): a tasklet of block 0 also ran in the first block of every other row (second #2259 review, 17)
+# Reproducer (never remove): a tasklet of block 0 also ran in the first block of other rows (second #2259 review, 17)
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 def test_a_tasklet_of_one_block_counts_the_blocks_of_the_whole_grid(implementation):
     sdfg = dace.SDFG("one_block")
@@ -191,7 +190,7 @@ def test_a_tasklet_of_one_block_counts_the_blocks_of_the_whole_grid(implementati
     assert "if ((blockIdx.x + gridDim.x * blockIdx.y) == 0)" in device, device
 
 
-# Reproducer (never remove): ``2 * (z / 1) % 4`` in place of ``2 * ((z / 1) % 4)`` for a strided fourth dimension (#2259 reuse review)
+# Reproducer (never remove): a strided fourth dimension gave wrong indices (#2259 reuse review)
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 def test_a_strided_fourth_dimension_of_a_thread_block_map_has_its_own_index(implementation):
     sdfg = dace.SDFG("four_dimensions")
@@ -212,7 +211,7 @@ def test_a_strided_fourth_dimension_of_a_thread_block_map_has_its_own_index(impl
     assert indices == [[2 * (z % 4), z // 4] for z in range(8)]
 
 
-# Reproducer (never remove): a kernel without arguments got an empty list of arguments, which is no valid C++ (second #2259 review, 16)
+# Reproducer (never remove): a kernel without arguments did not compile (second #2259 review, 16)
 def test_a_kernel_without_arguments_has_a_valid_argument_list():
     sdfg = dace.SDFG("no_arguments")
     state = sdfg.add_state()
@@ -224,7 +223,7 @@ def test_a_kernel_without_arguments_has_a_valid_argument_list():
     assert re.search(r"_args\[\] = \{ nullptr \};", device), device
 
 
-# Reproducer (never remove): the launcher had two parameters of one name for data named like its stream (#2259 review 7)
+# Reproducer (never remove): data named like the stream of the launcher did not compile (#2259 review 7)
 def test_data_may_be_named_gpu_stream():
     sdfg = dace.SDFG("stream_name")
     sdfg.add_array("gpu_stream", [64], dace.float64, storage=GLOBAL)
@@ -239,7 +238,7 @@ def test_data_may_be_named_gpu_stream():
 
 
 def build_kernel_in_host_map_sdfg() -> dace.SDFG:
-    """Outer ``blocks`` map stays Sequential (host); the inner ``kernel`` map is GPU_Device."""
+    """A Sequential map ``blocks`` on the host around a GPU_Device map ``kernel``."""
     sdfg = dace.SDFG("kernel_in_host_map")
     sdfg.add_array("a", (K, N), dace.float64, storage=GLOBAL)
     sdfg.add_array("b", (K, N), dace.float64, storage=GLOBAL)
@@ -265,7 +264,7 @@ def test_a_kernel_in_a_host_map_launches_on_the_stream_of_the_map():
 
 
 def dynamic_range_kernel_sdfg() -> dace.SDFG:
-    """The bounds arrive through connectors named after their scalars, as the frontend emits them."""
+    """The frontend names each connector of a bound after its scalar."""
     sdfg = dace.SDFG("dynamic_range_kernel")
     sdfg.add_scalar("kidia", dace.int32)
     sdfg.add_scalar("kfdia", dace.int32)
@@ -284,7 +283,7 @@ def dynamic_range_kernel_sdfg() -> dace.SDFG:
 
 @pytest.mark.gpu
 def test_dynamic_range_bounds_reach_the_kernel():
-    import cupy as cp  # Only GPU tests use CuPy
+    import cupy as cp
 
     sdfg = dynamic_range_kernel_sdfg()
     host_code = "\n".join(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cpp")

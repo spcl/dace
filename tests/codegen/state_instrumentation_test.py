@@ -1,10 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The instrumentation of a state covers the state, and not each tasklet in it."""
 
 import dace
 
 
-# Reproducer (never remove): a timer on a state also timed every tasklet in it, in device code too (second #2259 review, 5)
+# Reproducer (never remove): a timer on a state also timed each tasklet, even in device code (second #2259 review, 5)
 def test_a_timed_state_does_not_time_its_tasklets():
     sdfg = dace.SDFG("timed_state")
     sdfg.add_array("A", [8], dace.float64)

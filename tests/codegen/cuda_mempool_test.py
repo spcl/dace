@@ -9,7 +9,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 
 
 def count_frees_on_stream_zero(code: str, name: str) -> int:
-    """``<backend>FreeAsync`` calls of ``name`` on stream 0, spelled either way the two codegens name it."""
+    """The calls that free ``name`` on stream 0, in the spelling of either code generator."""
     return len(
         re.findall(
             rf"{common.get_gpu_backend()}FreeAsync\({name}, (?:__state->gpu_context->streams\[0\]|gpu_stream0)", code
@@ -229,7 +229,7 @@ def test_memory_pool_if_states(cnd):
 
 
 def pooled_through_two_states(lifetime: dace.AllocationLifetime) -> dace.SDFG:
-    """``A`` is copied to a pooled ``tmp`` and back in two states; a third state (map ``triple``) does not use it."""
+    """Two states copy ``A`` to a pooled ``tmp`` and back. A third state does not use ``tmp``."""
     N = 20
     sdfg = dace.SDFG(f"pool_release_{lifetime.name.lower()}")
     sdfg.add_array("A", [N], dace.float64, storage=dace.StorageType.GPU_Global)
@@ -258,14 +258,14 @@ def pooled_through_two_states(lifetime: dace.AllocationLifetime) -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): pooled global arrays had no release point or were freed twice (#2259 review)
-# Reproducer (never remove): pooled memory was released with a free that does not wait for running kernels (#2259 review, F2)
+# Reproducer (never remove): pooled global arrays leaked or were freed twice (#2259 review)
+# Reproducer (never remove): the program freed pooled memory while kernels still used it (#2259 review, F2)
 @pytest.mark.parametrize("lifetime", (dace.AllocationLifetime.Global, dace.AllocationLifetime.Persistent))
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_pooled_array_is_freed_once(implementation, lifetime):
-    """A global pooled array is released right after its last use, and every pooled array exactly once: a
-    persistent one outlives the call, so it is only freed on exit. The kernels that use a global array may still run
-    when the host releases it, and only a release on their stream waits."""
+    """The program releases a global pooled array after its last use, on the stream of its kernels.
+    A persistent array outlives the call, so only the exit frees it.
+    """
     with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
         code = "".join(obj.clean_code for obj in pooled_through_two_states(lifetime).generate_code())
 
@@ -279,7 +279,7 @@ def test_pooled_array_is_freed_once(implementation, lifetime):
         assert frees[0] > code.index("__dace_exit_"), "a persistent pooled array is released before exit"
 
 
-# Reproducer (never remove): the host waited for the kernels of each state that uses a pooled global array (#2259 review 8, D1)
+# Reproducer (never remove): the host waited for the kernels in each state of a pooled global array (#2259 review 8, D1)
 def test_a_pooled_global_array_needs_no_wait_between_its_kernels():
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
         code = pooled_through_two_states(dace.AllocationLifetime.Global).generate_code()[0].clean_code
@@ -287,7 +287,7 @@ def test_a_pooled_global_array_needs_no_wait_between_its_kernels():
     assert "StreamSynchronize" not in code[calls[0] : calls[1]]
 
 
-# Reproducer (never remove): the instrumentation of a state that releases a pooled array ended twice (#2259 review 4, 1)
+# Reproducer (never remove): a state with a pooled array release stopped its timer twice (#2259 review 4, 1)
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_a_timed_state_that_releases_a_pooled_array_ends_once(implementation):
     sdfg = pooled_through_two_states(dace.AllocationLifetime.Global)
@@ -300,7 +300,6 @@ def test_a_timed_state_that_releases_a_pooled_array_ends_once(implementation):
 
 
 def add_pooled_kernels(state: dace.SDFGState) -> None:
-    """``pooled[j] = j`` and ``A[j] = pooled[j]``, in one kernel each."""
     pooled = state.add_access("pooled")
     for name, inputs, code, output, nodes in (
         ("write", {}, "o = j", "pooled[j]", {"output_nodes": {"pooled": pooled}}),
@@ -319,7 +318,7 @@ def add_pooled_kernels(state: dace.SDFGState) -> None:
 
 
 def block_end(code: str, header: str) -> int:
-    """The position of the brace that closes the block after the first match of ``header``."""
+    """The position of the brace that closes the block after ``header``."""
     match = re.search(header, code)
     assert match, f"{header!r} was not emitted, so this test is anchored on nothing"
     depth = 0
@@ -338,7 +337,6 @@ def add_program_long_pooled_array(sdfg: dace.SDFG) -> None:
 
 
 def assert_allocated_and_released_around(sdfg: dace.SDFG, header: str, implementation: str) -> None:
-    """``pooled`` is allocated once before the block after ``header``, and released once after it."""
     with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
         code = sdfg.generate_code()[0].clean_code
     allocations = [m.start() for m in re.finditer(r"MallocAsync\(", code)]
@@ -347,11 +345,10 @@ def assert_allocated_and_released_around(sdfg: dace.SDFG, header: str, implement
     assert allocations[0] < re.search(header, code).start() and releases[0] > block_end(code, header), code
 
 
-# Reproducer (never remove): a pooled array used by a single state in a loop was freed in every iteration (#2259 review)
+# Reproducer (never remove): the program freed a pooled array of one state in every loop iteration (#2259 review)
 @pytest.mark.parametrize("state_after_loop", (False, True))
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_pooled_array_of_a_single_state_in_a_loop(implementation, state_after_loop):
-    """The program allocates the array once, before the loop, also if the loop is the last block."""
     sdfg = dace.SDFG(f"pooled_in_a_loop_{state_after_loop}")
     sdfg.add_array("A", [20], dace.float64, storage=dace.StorageType.GPU_Global)
     add_program_long_pooled_array(sdfg)
@@ -364,11 +361,11 @@ def test_pooled_array_of_a_single_state_in_a_loop(implementation, state_after_lo
     assert_allocated_and_released_around(sdfg, r"for \(k = 0", implementation)
 
 
-# Reproducer (never remove): a pooled array of a nested SDFG was freed in every iteration of the host loop that calls it (#2259 review)
+# Reproducer (never remove): a host loop around a nested SDFG freed its pooled array in every iteration
+# (#2259 review)
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_pooled_array_of_a_nested_sdfg_in_a_host_loop(implementation):
-    """The program allocates the array once, before the loop. A release in the nested SDFG leaves freed memory to the
-    second iteration."""
+    """A release inside the nested SDFG would leave freed memory to the second iteration."""
     sdfg = dace.SDFG("pooled_in_a_looped_nested_sdfg")
     inner = dace.SDFG("inner")
     for owner in (sdfg, inner):
@@ -384,10 +381,10 @@ def test_pooled_array_of_a_nested_sdfg_in_a_host_loop(implementation):
     assert_allocated_and_released_around(sdfg, r"for \(k = 0", implementation)
 
 
-# Reproducer (never remove): a pooled array used only in a branch was never freed if a call skips the branch (#2259 review)
+# Reproducer (never remove): a pooled array leaked when the call skipped the branch that uses it (#2259 review)
 @pytest.mark.parametrize("implementation", ("old", "new"))
 def test_pooled_array_of_a_skipped_branch(implementation):
-    """The program allocates the array in every call, so a release in the branch leaks it when the branch is skipped."""
+    """Every call allocates the array, so a release inside the branch is not enough."""
     sdfg = dace.SDFG("pooled_in_a_branch")
     sdfg.add_symbol("flag", dace.int32)
     sdfg.add_array("A", [20], dace.float64, storage=dace.StorageType.GPU_Global)

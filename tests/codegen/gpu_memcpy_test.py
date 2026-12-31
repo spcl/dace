@@ -19,9 +19,7 @@ rng = cp.random.default_rng(42)
 def count_node(sdfg: dace.SDFG, node_type, ignore_gpustream_nodes=True):
     """Count the nodes of ``node_type``, also in nested SDFGs.
 
-    Skips access nodes whose name contains ``stream`` so the same assertion
-    works against both the old and the new GPU pipelines (the
-    latter inserts a ``gpu_streams`` array).
+    Skips access nodes of streams, as only the new generator adds ``gpu_streams``.
     """
     nb_nodes = 0
     for node, _ in sdfg.all_nodes_recursive():

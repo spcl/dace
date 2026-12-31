@@ -17,7 +17,7 @@ import pytest
 
 import dace
 
-# How the old code generator synchronizes its streams per state. tests/gpu_specialization covers the new one
+# The old generator synchronizes per state. tests/gpu_specialization covers the new generator
 pytestmark = pytest.mark.old_gpu_codegen_only
 
 

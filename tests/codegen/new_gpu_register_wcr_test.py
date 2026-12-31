@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""A WCR copy out of a per-thread register is a thread-level write; only a shared buffer is reduced block-wide."""
+"""A reduction from a register runs per thread. A reduction from a shared array runs per block."""
 
 import numpy as np
 import pytest
@@ -10,7 +10,6 @@ from tests.utils import generated
 
 
 def register_wcr_sdfg() -> dace.SDFG:
-    """``S += 2 * A[i]`` in a GPU_Device map without a thread-block map, through the register scalar ``t``."""
     sdfg = dace.SDFG("new_gpu_register_wcr")
     sdfg.add_array("A", [64], dace.float64, storage=dtypes.StorageType.GPU_Global)
     sdfg.add_array("S", [1], dace.float64, storage=dtypes.StorageType.GPU_Global)
@@ -38,7 +37,6 @@ def test_a_register_wcr_source_is_a_thread_level_write():
 
 
 def thread_wcr_sdfg() -> dace.SDFG:
-    """``S += 2 * A[i, t]``, reduced out of a thread-block map through the shared array ``buffer``."""
     sdfg = dace.SDFG("new_gpu_shared_wcr_in_threads")
     sdfg.add_array("A", [64, 32], dace.float64, storage=dtypes.StorageType.GPU_Global)
     sdfg.add_array("S", [1], dace.float64, storage=dtypes.StorageType.GPU_Global)
@@ -61,7 +59,7 @@ def thread_wcr_sdfg() -> dace.SDFG:
     return sdfg
 
 
-# Reproducer (never remove): a thread-level reduction ran as a block-level one because its target lies outside the thread-block map (#2259 review, F10)
+# Reproducer (never remove): a reduction out of a thread-block map lost the values of threads (#2259 review, F10)
 def test_a_reduction_that_leaves_a_thread_block_map_is_a_thread_level_write():
     sdfg = thread_wcr_sdfg()
     _, device = generated(sdfg, "new")
@@ -72,7 +70,7 @@ def test_a_reduction_that_leaves_a_thread_block_map_is_a_thread_level_write():
 @pytest.mark.gpu
 @pytest.mark.parametrize("build", (register_wcr_sdfg, thread_wcr_sdfg))
 def test_a_thread_level_reduction_adds_every_element(build):
-    import cupy as cp  # Only GPU tests use CuPy
+    import cupy as cp
 
     sdfg = build()
     shape = tuple(int(size) for size in sdfg.arrays["A"].shape)
