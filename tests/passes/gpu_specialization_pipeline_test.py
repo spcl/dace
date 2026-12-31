@@ -1,16 +1,18 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""The wiring of the GPU stream: run twice, and with stream numbers on nodes."""
+"""The passes before GPU code generation: run twice, with stream numbers on nodes, and with maps of unknown size."""
 
 import pytest
 
 import dace
 from dace import SDFG, dtypes
 from dace.memlet import Memlet
+from dace.sdfg.state import LoopRegion
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import allocate_stream_array
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     is_stream_wiring_applied,
 )
+from dace.transformation.passes.gpu_specialization.stride_unsized_thread_block_maps import StrideUnsizedThreadBlockMaps
 from tests.utils import wire_gpu_stream
 
 
@@ -75,8 +77,48 @@ def test_an_array_of_the_user_may_not_have_the_name_of_the_streams():
         allocate_stream_array(sdfg)
 
 
+@pytest.mark.parametrize("size, is_strided", (("M", False), ("k + 1", True), ("count", True)))
+def test_a_thread_block_map_strides_if_only_the_kernel_knows_its_size(size, is_strided):
+    """``M`` comes from outside the kernel. A loop in the kernel sets ``k``, and a transition in it sets ``count``."""
+    body = SDFG("body")
+    body.add_array("A", [64], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    for symbol in ("M", "k", "count"):
+        body.add_symbol(symbol, dace.int32)
+    loop = LoopRegion("loop", "k < 4", "k", "k = 0", "k = k + 1")
+    body.add_edge(body.add_state(is_start_block=True), loop, dace.InterstateEdge(assignments={"count": "M / 2"}))
+    _, entry, _ = loop.add_state(is_start_block=True).add_mapped_tasklet(
+        "threads",
+        {"t": f"0:{size}"},
+        {},
+        "o = t",
+        {"o": Memlet("A[t]")},
+        schedule=dtypes.ScheduleType.GPU_ThreadBlock,
+        external_edges=True,
+    )
+    sdfg = SDFG("unknown_size")
+    sdfg.add_symbol("M", dace.int32)
+    sdfg.add_array("A", [64], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    kernel, kernel_exit = state.add_map("kernel", {"i": "0:4"}, schedule=dtypes.ScheduleType.GPU_Device)
+    call = state.add_nested_sdfg(body, {}, {"A"}, symbol_mapping={"M": "M", "k": 0, "count": 0})
+    state.add_nedge(kernel, call, Memlet())
+    state.add_memlet_path(call, kernel_exit, state.add_write("A"), src_conn="A", memlet=Memlet("A[0:64]"))
+
+    assert StrideUnsizedThreadBlockMaps().apply_pass(sdfg, {}) == (1 if is_strided else None)
+    assert entry.map.schedule.strided == is_strided
+
+
+def test_an_unknown_code_generator_is_an_error():
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="newest"):
+        with pytest.raises(ValueError, match="'old' or 'new'"):
+            build_simple_gpu_copy_sdfg().generate_code()
+
+
 if __name__ == "__main__":
     test_an_array_of_the_user_may_not_have_the_name_of_the_streams()
     test_pipeline_idempotent_on_simple_sdfg()
     for stream_id in (None, 0, 1):
         test_a_node_may_only_ask_for_stream_0(stream_id)
+    for extent, strides in (("M", False), ("k + 1", True), ("count", True)):
+        test_a_thread_block_map_strides_if_only_the_kernel_knows_its_size(extent, strides)
+    test_an_unknown_code_generator_is_an_error()

@@ -114,6 +114,13 @@ host memory that is pinned for GPU access, and can be accessed from within a ker
 ``GPU_Global`` array, the copy will be done collaboratively across all threads in the block. This requires that the access node
 of the shared array will be outside the thread-block map (such that the copy is performed by the entire block).
 
+.. _gpu_code_generators:
+
+**Code generators**: The :envvar:`compiler.cuda.implementation` configuration entry chooses between two GPU code
+generators, ``new`` (the default) and ``old``. ``new`` runs all GPU work on one stream. The host waits only before it
+uses results of the GPU, and the threads of a kernel wait only where they access each other's data. The next two
+paragraphs describe ``old``.
+
 **Streams**: Streams are used to overlap computation and data transfer. During code generation, DaCe will automatically
 infer the streams that are needed for each kernel, and will create them.
 
@@ -282,7 +289,7 @@ function in the `Matrix Multiplication optimization example <https://github.com/
       can help reduce the amount of bytes allocated by the SDFG. For dynamic memory reuse, use memory pooling by setting
       the storage of a data descriptor to ``StorageType.GPU_Global(pool=True)``.
 
-    * **Stream and synchronization overhead**: For mostly sequential programs, disabling concurrent GPU streams (see above)
+    * **Stream and synchronization overhead** (``old`` code generator): For mostly sequential programs, disabling concurrent GPU streams (see above)
       may help performance. The synchronization between states inside GPU kernels and between thread-block maps can similarly
       be disabled (if you know what you are doing) with the ``nosync`` property.
 

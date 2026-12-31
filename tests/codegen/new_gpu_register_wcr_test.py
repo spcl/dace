@@ -31,6 +31,7 @@ def test_a_register_wcr_source_is_a_thread_level_write():
     kernel = device[device.index("__global__") :]
     assert "SharedToGlobal1D" not in kernel
     assert "Accum" not in kernel
+    assert "reduce_atomic(" in kernel
 
 
 # Reproducer (never remove): a thread-level reduction ran as a block-level one because its target lies outside the thread-block map (#2259 review, F10)

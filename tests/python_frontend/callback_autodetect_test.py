@@ -413,7 +413,7 @@ def stream_unaware_callback_code(nested: bool, simplify: bool | None) -> list:
 
 
 def device_sync_follows_callback(code: list) -> bool:
-    text = "".join(obj.clean_code for obj in code)
+    text = next(obj.clean_code for obj in code if obj.title == "Frame")  # The device code synchronizes when it exits
     call = re.search(r"\bcb_no_stream\(", text)
     return call is not None and re.search(r"DeviceSynchronize\(\)", text[call.end() :]) is not None
 

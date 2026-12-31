@@ -219,17 +219,6 @@ def test_exit_waits_for_a_loop_writing_host_output():
     assert any(stream_syncs(state) for state in sdfg.nodes() if isinstance(state, dace.SDFGState))
 
 
-def test_auto_puts_a_persistent_kernel_on_stream_zero():
-    sdfg = dace.SDFG("auto_persistent")
-    sdfg.add_array("G", [8], dace.float64, storage=GLOBAL)
-    state = sdfg.add_state("s")
-    entry = add_kernel(state, "G", schedule=dace.ScheduleType.GPU_Persistent)
-
-    schedule(sdfg)
-
-    assert [str(e.data) for e in state.in_edges_by_connector(entry, STREAM_CONNECTOR)] == ["gpu_streams[0]"]
-
-
 def test_interleaved_gpu_host_gpu_state_waits_inside():
     sdfg = dace.SDFG("interleaved")
     for name in "PQ":
@@ -381,7 +370,6 @@ if __name__ == "__main__":
     test_launch_with_the_last_iterations_gpu_result_waits_every_iteration()
     test_two_nested_sdfgs_in_one_sequential_map_share_the_stream_edge()
     test_exit_waits_for_a_loop_writing_host_output()
-    test_auto_puts_a_persistent_kernel_on_stream_zero()
     test_interleaved_gpu_host_gpu_state_waits_inside()
     test_early_return_block_after_gpu_work_syncs_before_returning()
     test_conditional_continue_in_gpu_loop_syncs_before_retesting_condition()

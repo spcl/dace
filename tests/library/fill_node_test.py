@@ -565,3 +565,7 @@ def test_fill_dynamic_value_gpu_routes_to_cuda_for_32bit():
     code = _generated_code(sdfg)
     assert "MemsetAsync" in code
     assert f"{FillLibraryNode.VALUE_CONNECTOR_NAME}" in code
+
+
+if __name__ == "__main__":
+    pytest.main([__file__])

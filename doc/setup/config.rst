@@ -129,5 +129,7 @@ GPU programming and debugging:
 
  * :envvar:`compiler.cuda.backend`: Chooses the GPU backend to use (can be ``cuda`` for NVIDIA GPUs or
    ``hip`` for AMD GPUs).
+ * :envvar:`compiler.cuda.implementation` (default: ``new``): Chooses the GPU code generator, ``new`` or ``old``
+   (see :ref:`Code generators <gpu_code_generators>`).
  * :envvar:`compiler.cuda.syncdebug` (default: False): If True, calls device-synchronization after every GPU kernel and checks
    for errors. Good for checking crashes or invalid memory accesses.

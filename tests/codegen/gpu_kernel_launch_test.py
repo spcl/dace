@@ -158,10 +158,9 @@ def kernel_with_barrier(scope: SyncScope) -> dace.SDFG:
 def test_a_range_element_in_device_memory_is_read_after_the_stream_is_wired():
     sdfg = count_up_to_element("wired_before", GLOBAL, "limit")
     wire_gpu_stream(sdfg)
-    with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
-        host, _ = generated(sdfg, "new")
-    copy = host.index("cudaMemcpyDeviceToHost, __dace_current_stream)")
-    assert host.index("cudaStreamSynchronize(", copy) < host.rindex("__dace_runkernel_count_0"), host
+    host, _ = generated(sdfg, "new")
+    copy = host.index("MemcpyDeviceToHost, __dace_current_stream)")
+    assert host.index("StreamSynchronize(", copy) < host.rindex("__dace_runkernel_count_0"), host
 
 
 def test_gpu_work_added_after_the_stream_is_wired_is_refused():

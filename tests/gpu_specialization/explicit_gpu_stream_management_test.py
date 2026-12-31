@@ -286,8 +286,7 @@ def test_libnode_expansion_propagates_stream_to_child_libnode():
 
     assert GPU_STREAM_ARRAY in sdfg.arrays, "Stream array must be present after the pipeline runs"
     # The MatMul itself must have been wired with a ``stream`` in-connector
-    # from a ``gpu_streams`` AccessNode (currently fails: scheduler ignores
-    # generic GPU library nodes).
+    # from a ``gpu_streams`` AccessNode.
     assert STREAM_CONNECTOR in matmul.in_connectors, (
         "MatMul (a GPU library node) should be wired with a ``stream`` connector "
         "by the stream pipeline before it is expanded"
@@ -324,7 +323,7 @@ def test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes():
     """A library node whose expansion produces a nested SDFG of more library
     nodes (``Cholesky`` cuSolverDn -> NestedSDFG{Potrf, Transpose, Transpose})
     must propagate stream wiring to every nested runtime call after the
-    unified recursive-expand + stream-scheduler pipeline.
+    recursive expansion and the stream wiring.
     """
 
     N = 8
@@ -340,8 +339,7 @@ def test_libnode_expansion_to_nested_sdfg_wires_inner_libnodes():
     state.add_edge(a, None, chol, "_a", dace.Memlet(f"A[0:{N}, 0:{N}]"))
     state.add_edge(chol, "_b", b, None, dace.Memlet(f"B[0:{N}, 0:{N}]"))
 
-    # Recursive expand first (the unified pipeline does this), then run the
-    # scheduler on the post-expansion shape.
+    # Code generation also expands first and wires the stream after it
     sdfg.expand_library_nodes(recursive=True)
     wire_gpu_stream(sdfg)
 
