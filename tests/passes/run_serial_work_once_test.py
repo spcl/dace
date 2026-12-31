@@ -115,7 +115,7 @@ def test_the_maps_of_a_kernel_still_decide_its_block_size():
     sdfg = persistent_kernel("two_sizes", build)
     assert RunSerialWorkOnce().apply_pass(sdfg, {}) == 1
     (kernel,) = (n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry) and n.label == "kernel")
-    assert kernel.map.gpu_block_size is None
+    assert kernel.map.schedule.block_size is None
 
 
 # Reproducer (never remove): the elements that a state pushed were lost before the state that takes them (#2259 review 5, 7)
@@ -135,21 +135,51 @@ def test_a_stream_keeps_the_elements_of_an_earlier_state():
     assert labels == ["reset_streams_of_seed"]
 
 
-# Reproducer (never remove): one thread ran a copy with a barrier in it, which the others then missed (#2259 review 5, 5)
-def test_a_copy_to_shared_memory_in_a_persistent_kernel_waits_outside_of_it():
-    def build(body):
-        body.add_transient("S", [THREADS], dace.int32, storage=SHARED)
-        load = body.add_state(is_start_block=True)
-        load.add_nedge(load.add_read("A"), load.add_write("S"), dace.Memlet(f"A[0:{THREADS}] -> [0:{THREADS}]"))
-        threads_map(body.add_state_after(load), THREADS, "o = i", {"i": f"S[{THREADS - 1} - t]"}, "A[t]")
+def reverse_through_shared_memory(body: dace.SDFG) -> None:
+    body.add_transient("S", [THREADS], dace.int32, storage=SHARED)
+    load = body.add_state(is_start_block=True)
+    load.add_nedge(load.add_read("A"), load.add_write("S"), dace.Memlet(f"A[0:{THREADS}] -> [0:{THREADS}]"))
+    threads_map(body.add_state_after(load), THREADS, "o = i", {"i": f"S[{THREADS - 1} - t]"}, "A[t]")
 
+
+# Reproducer (never remove): one thread ran a copy with a barrier in it, which the others then missed (#2259 review 5, 5).
+# Then one thread ran a copy of which each thread does a part (merge of #2870)
+def test_a_copy_to_shared_memory_in_a_persistent_kernel_runs_in_all_threads():
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        code = "".join(c.clean_code for c in persistent_kernel("copy_in", build).generate_code() if c.language == "cu")
-    functions = [part.split("\n}\n")[0] for part in code.split("DACE_DFI")[1:]]
-    (copying,) = (function for function in functions if "::Copy(" in function)
-    assert "__syncthreads" not in copying
+        objects = persistent_kernel("copy_in", reverse_through_shared_memory).generate_code()
+    code = next(obj.clean_code for obj in objects if obj.language == "cu")
+    assert "GlobalToShared1D<" in code and "__dace_once" not in code and "__syncthreads" not in code
     # The other blocks still read ``A``, so the barrier behind the copy is one of the grid
     assert "this_grid().sync();" in code
+
+
+# Reproducer (never remove): the copy moved one element, because one thread ran its part (merge of #2870)
+@pytest.mark.gpu
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_copy_to_shared_memory_in_a_persistent_kernel_is_complete(implementation):
+    import cupy as cp  # Only GPU tests use CuPy
+
+    A = cp.arange(THREADS, dtype=cp.int32)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        persistent_kernel(f"copy_in_{implementation}", reverse_through_shared_memory)(
+            A=A, count=cp.zeros(1, dtype=cp.int32)
+        )
+    assert A.get().tolist() == list(range(THREADS))[::-1]
+
+
+# Reproducer (never remove): the copy out of shared memory left the threads of all but one element out (merge of #2870)
+def test_a_copy_out_of_shared_memory_runs_in_all_threads_of_one_block():
+    def build(body):
+        body.add_transient("S", [THREADS], dace.int32, storage=SHARED)
+        fill = body.add_state(is_start_block=True)
+        threads_map(fill, THREADS, "o = t", {}, "S[t]")
+        store = body.add_state_after(fill)
+        store.add_nedge(store.add_read("S"), store.add_write("A"), dace.Memlet(f"S[0:{THREADS}] -> [0:{THREADS}]"))
+
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        objects = persistent_kernel("copy_out", build).generate_code()
+    code = next(obj.clean_code for obj in objects if obj.language == "cu")
+    assert "SharedToGlobal1D<" in code and "__dace_once" not in code and "__dace_blk == 0" in code
 
 
 if __name__ == "__main__":
@@ -158,4 +188,7 @@ if __name__ == "__main__":
     test_a_nested_sequential_map_runs_once("new", "__dace_blk == 0")
     test_the_maps_of_a_kernel_still_decide_its_block_size()
     test_a_stream_keeps_the_elements_of_an_earlier_state()
-    test_a_copy_to_shared_memory_in_a_persistent_kernel_waits_outside_of_it()
+    test_a_copy_to_shared_memory_in_a_persistent_kernel_runs_in_all_threads()
+    test_a_copy_to_shared_memory_in_a_persistent_kernel_is_complete("old")
+    test_a_copy_to_shared_memory_in_a_persistent_kernel_is_complete("new")
+    test_a_copy_out_of_shared_memory_runs_in_all_threads_of_one_block()

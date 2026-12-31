@@ -466,27 +466,9 @@ required:
                             are left untouched. The default of 0 detects the number of chiplets of the GPU of
                             this machine when targeting HIP, and disables the distribution when it cannot be
                             determined. A value of 1 disables the distribution as well. Individual kernels can
-                            be excluded from it by setting the `allow_chiplet_threadblock_distribution`
-                            property of their map to False.
+                            be excluded from it by setting the `chiplet_distribution` attribute of their
+                            schedule to False (`ScheduleType.GPU_Device(chiplet_distribution=False)`).
                         default: 0
-
-                    dynamic_map_block_size:
-                        type: str
-                        title: Thread-Block size for GPU_ThreadBlock_Dynamic
-                        description: >
-                            Thread-Block size for maps using GPU_ThreadBlock_Dynamic
-                            scheduler. Can be set to 'max' to maximize occupancy.
-                        default: '128,1,1'
-
-                    dynamic_map_fine_grained:
-                        type: bool
-                        title: Enable fine grained load balancing for GPU_ThreadBlock_Dynamic
-                        description: >
-                            If true the scheduler will dynamically redistribute the
-                            combined work of all threads in the warp equally across the
-                            warp (fine grained). Otherwise, each warp works sequentially
-                            only on its tasks (potential load imbalance).
-                        default: true
 
                     max_static_shared_memory:
                         type: int
@@ -498,32 +480,6 @@ required:
                             static while it fits, and is moved to dynamic shared memory otherwise; dynamic shared
                             memory beyond this size is requested from the device at kernel launch. If 0, the
                             limit of the GPU backend is used (48 KiB on CUDA, 64 KiB on HIP).
-
-                    persistent_map_SM_fraction:
-                        type: float
-                        title: Fraction of SMs to use for persistent GPU map
-                        description: >
-                            Sets the fraction of the number of SMs of the Device
-                            that the GPU_Persistent map can use. Together with
-                            persistent_map_occupancy this specifies the grid
-                            size of the kernel being launched.
-                            0.0 < persistent_map_SM_fraction <= 1.0
-                            The fraction will be rounded up to the next integer
-                            number of SMs. The max value of SMs that can/will
-                            be used is equal to cudaDevAttrMultiProcessorCount.
-                        default: 1.0
-
-                    persistent_map_occupancy:
-                        type: int
-                        title: Number of blocks to launch per SM used
-                        description: >
-                            Sets the number of thread block to be launched per
-                            SM being used. Essentially this is a simple
-                            multiplier to persistent_map_SM_fraction.
-                            It is up to the user to check if the resulting
-                            number of thread blocks can run efficiently on the
-                            GPU.
-                        default: 2
 
                     max_concurrent_streams:
                         type: int

@@ -31,8 +31,8 @@ def is_sizing_code(code: str, handle: str) -> bool:
 @library.node
 class ComputePersistentKernelRange(nodes.LibraryNode):
     """Writes to :data:`RESIDENT_BLOCKS_CONNECTOR` how many blocks of the cooperative kernel whose map is labeled
-    ``kernel_handle`` are resident on the device at once, within the configured share
-    (``persistent_map_SM_fraction`` and ``persistent_map_occupancy``). The kernel's map range takes this count, so
+    ``kernel_handle`` are resident on the device at once, within the share its
+    schedule asks for (``sm_fraction`` and ``blocks_per_sm``). The kernel's map range takes this count, so
     all its blocks are resident and its grid barriers are legal.
     """
 

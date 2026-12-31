@@ -13,7 +13,7 @@ from dace.transformation import pass_pipeline as ppl
 
 @properties.make_properties
 class StrideUnsizedThreadBlockMaps(ppl.Pass):
-    """Sets ``gpu_grid_strided`` on each ``GPU_ThreadBlock`` map whose size the launch of its kernel cannot evaluate, so
+    """Sets ``strided`` in the schedule of each ``GPU_ThreadBlock`` map whose size the launch of its kernel cannot evaluate, so
     that :class:`~dace.transformation.passes.gpu_strided_maps.LowerStridedGPUMaps` lowers it.
 
     The launch fixes the size of the thread block. The size of a map in the kernel may depend on a value that only the
@@ -43,8 +43,8 @@ class StrideUnsizedThreadBlockMaps(ppl.Pass):
             if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
                 sizes = [symbolic.overapproximate(size) for size in node.map.range.size()]
                 if any(symbolic.substitutable_names(size) - known for size in sizes):
-                    self.strided += not node.map.gpu_grid_strided
-                    node.map.gpu_grid_strided = True
+                    self.strided += not node.map.schedule.strided
+                    node.map.schedule = node.map.schedule.replace(strided=True)
             elif isinstance(node, nodes.NestedSDFG):
                 inner = node.sdfg
                 assigned = {name for edge in inner.all_interstate_edges() for name in edge.data.assignments}

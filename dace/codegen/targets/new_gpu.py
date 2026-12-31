@@ -85,7 +85,9 @@ class NewGPUCodeGen(CUDACodeGen):
                 raise NotImplementedError(
                     f"The new GPU code generator does not implement {schedule.name} maps ({node.map.label}) yet"
                 )
-            node.map.gpu_force_syncthreads = False  # InsertKernelBarriers knows where the threads must wait
+            if schedule == dtypes.ScheduleType.GPU_ThreadBlock:
+                # InsertKernelBarriers knows where the threads must wait
+                node.map.schedule = schedule.replace(force_syncthreads=False)
         # Streams popped on the device become work queues, which every use must agree on
         mark_device_queues(sdfg)
         GPUCodegenPreprocessPipeline().apply_pass(sdfg, {})

@@ -63,11 +63,12 @@ def test_shared_scalar_update():
     aref = np.copy(a)
     _tester(aref)
 
-    # Ensure block size will create at least two thread-blocks
-    with dace.config.set_temporary("compiler", "cuda", "persistent_map_SM_fraction", value=0.0001):
-        with dace.config.set_temporary("compiler", "cuda", "persistent_map_occupancy", value=2):
-            with dace.config.set_temporary("compiler", "cuda", "default_block_size", value="32,1,1"):
-                sdfg(a)
+    # Ensure block size will create at least two thread-blocks: one multiprocessor, with two blocks
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Persistent:
+            node.map.schedule = dace.ScheduleType.GPU_Persistent(sm_fraction=0.0001, blocks_per_sm=2)
+    with dace.config.set_temporary("compiler", "cuda", "default_block_size", value="32,1,1"):
+        sdfg(a)
 
     assert np.allclose(a, aref)
 

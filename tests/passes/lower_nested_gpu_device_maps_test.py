@@ -399,7 +399,7 @@ def build_inner_kernel_reusing_the_outer_param(name: str) -> dace.SDFG:
 
     state = sdfg.add_state("s")
     outer_me, outer_mx = state.add_map("outer", dict(i="0:1"), schedule=GPU_DEVICE)
-    outer_me.map.gpu_block_size = [32, 1, 1]
+    outer_me.map.schedule = outer_me.map.schedule.replace(block_size=(32, 1, 1))
     inner_me, inner_mx = state.add_map("inner", dict(i="0:3", j="0:4"), schedule=GPU_DEVICE)
 
     seven = state.add_tasklet("seven", {}, {"b": dace.float64}, "b = 7.0")

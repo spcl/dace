@@ -6,7 +6,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import Memlet, data, dtypes, properties, symbolic
-from dace.libraries.standard.environments.cuda import BlockBarrier, BlockCollective, QueueReset
+from dace.libraries.standard.environments.cuda import BlockBarrier, BlockCollective, BlockShare, QueueReset
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.state import StateSubgraphView
 from dace.sdfg.utils import concurrent_subgraphs
@@ -21,18 +21,21 @@ from dace.transformation.passes.lower_persistent_gpu_maps import is_spread_over_
 BLOCK = "__dace_blk"
 
 
-def run_in_one_thread(state: SDFGState, component: OrderedSet, one_block: bool) -> None:
-    """Moves ``component`` into a thread-block map of one iteration, which one thread of each block runs, and with
-    ``one_block`` guards it so that only the first block does."""
+def restrict_threads(state: SDFGState, component: OrderedSet, one_thread: bool, one_block: bool) -> None:
+    """Moves ``component`` into a nested SDFG. With ``one_thread``, a thread-block map of one iteration around it lets one
+    thread of each block run it. With ``one_block``, a guard lets only the first block run it."""
     ends = OrderedSet(n for n in component if isinstance(n, nodes.AccessNode) and state.in_degree(n) == 0)
     ends |= OrderedSet(n for n in component if isinstance(n, nodes.AccessNode) and state.out_degree(n) == 0)
     # A copy has no other nodes
     part = StateSubgraphView(state, list(component - ends or component))
     call = helpers.nest_state_subgraph(state.sdfg, state, part, name=f"once_{state.label}")
-    entry = _wrap_in_map(state, call, ["__dace_once"], ["0:1"], dtypes.ScheduleType.GPU_ThreadBlock)
-    if one_block:
+    guarded = call
+    if one_thread:
+        entry = _wrap_in_map(state, call, ["__dace_once"], ["0:1"], dtypes.ScheduleType.GPU_ThreadBlock)
+    if one_thread and one_block:
         scope = state.scope_subgraph(entry)
         guarded = helpers.nest_state_subgraph(state.sdfg, state, scope, name=f"first_block_{state.label}")
+    if one_block:
         guard_block(guarded.sdfg, guarded.sdfg.start_block, f"{BLOCK} == 0")
         forward_symbols(state, guarded, [BLOCK])
 
@@ -42,20 +45,23 @@ def written_containers(state: SDFGState, node: nodes.CodeNode) -> set[str]:
 
 
 def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bool:
-    """Runs ``component`` in one thread if what it writes needs that; returns whether it does."""
+    """Runs ``component`` in one thread, or in the threads of one block if each does a part, if what it writes needs
+    that; returns whether it does."""
     storages = {state.sdfg.arrays[name].storage for name in written}
     if dtypes.StorageType.Register in storages:
         return False  # Every thread needs the value
-    inside = StateSubgraphView(state, list(component)).all_nodes_recursive()
-    if any(
-        isinstance(node, nodes.Tasklet) and declares(node, BlockBarrier, BlockCollective, QueueReset)
-        for node, _ in inside
-    ):
+    inside = [
+        n for n, _ in StateSubgraphView(state, list(component)).all_nodes_recursive() if isinstance(n, nodes.Tasklet)
+    ]
+    if any(declares(tasklet, BlockBarrier, BlockCollective, QueueReset) for tasklet in inside):
         return False  # The threads of a block run it together
+    one_thread = not any(declares(tasklet, BlockShare) for tasklet in inside)
     if dtypes.StorageType.GPU_Shared in storages:
-        run_in_one_thread(state, component, one_block=False)
+        if not one_thread:
+            return False
+        restrict_threads(state, component, one_thread, one_block=False)
     elif storages & {dtypes.StorageType.GPU_Global, dtypes.StorageType.CPU_Pinned}:
-        run_in_one_thread(state, component, one_block=True)
+        restrict_threads(state, component, one_thread, one_block=True)
     else:
         return False
     return True
@@ -104,7 +110,7 @@ class RunSerialWorkOnce(ppl.Pass):
         """:returns: the number of parts guarded and streams emptied, or ``None``."""
         changed = 0
         for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
-            if kernel.map.schedule != dtypes.ScheduleType.GPU_Persistent or kernel.map.gpu_grid_strided:
+            if kernel.map.schedule != dtypes.ScheduleType.GPU_Persistent or kernel.map.schedule.grid_strided:
                 continue  # The kernel of a grid-strided map runs only that map
             # The maps of one iteration that this pass adds do not tell how many threads the block has
             dimensions = gpu_helpers.kernel_dimensions(kernel, state.scope_subgraph(kernel))
@@ -114,8 +120,8 @@ class RunSerialWorkOnce(ppl.Pass):
                     call.sdfg.add_symbol(BLOCK, dtypes.int64)
                 call.symbol_mapping[BLOCK] = symbolic.pystr_to_symbolic(kernel.map.params[0])
                 found += self.run_once(call.sdfg)
-            if found and not dimensions.has_tbmap and kernel.map.gpu_block_size is None:
-                kernel.map.gpu_block_size = dimensions.block_size
+            if found and not dimensions.has_tbmap and kernel.map.schedule.block_size is None:
+                kernel.map.schedule = kernel.map.schedule.replace(block_size=dimensions.block_size)
             changed += found
         return changed or None
 

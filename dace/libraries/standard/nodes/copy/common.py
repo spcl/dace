@@ -382,7 +382,7 @@ def _build_shmem_collective_copy_code(
     in_subset: dace.subsets.Range,
     out: data.Data,
     out_subset: dace.subsets.Range,
-) -> str:
+) -> tuple[str, bool]:
     """Build the C++ code for ``ExpandSharedMemoryCollective``.
 
     A static 1-D transfer inside a kernel uses DaCe's block-collective runtime helpers
@@ -398,7 +398,7 @@ def _build_shmem_collective_copy_code(
     :param in_subset: source memlet subset.
     :param out: destination descriptor (provides ``strides``).
     :param out_subset: destination memlet subset.
-    :returns: the tasklet body.
+    :returns: the tasklet body, and whether each thread of the block copies only a part of the elements.
     """
     copy_shape, src_strides = collapse_shape_and_strides(in_subset, inp.strides)
     _, dst_strides = collapse_shape_and_strides(out_subset, out.strides)
@@ -419,11 +419,11 @@ def _build_shmem_collective_copy_code(
             return (
                 f"dace::GlobalToShared1D<{args}, {sym2cpp(dst_strides[0])}, {is_async}>"
                 f"({in_conn}, {sym2cpp(src_strides[0])}, {out_conn});"
-            )
+            ), True
         return (
             f"dace::SharedToGlobal1D<{args}, {is_async}>::Copy"
             f"({in_conn}, {sym2cpp(src_strides[0])}, {out_conn}, {sym2cpp(dst_strides[0])});"
-        )
+        ), True
 
     shape_strs = [sym2cpp(s) for s in copy_shape]
     src_stride_strs = [sym2cpp(s) for s in src_strides]
@@ -463,4 +463,4 @@ def _build_shmem_collective_copy_code(
         if node.sync and (inp.storage == dtypes.StorageType.GPU_Shared or out.storage == dtypes.StorageType.GPU_Shared)
         else ""
     )
-    return f"{sync_barrier}{copy_tmpl}::{shape_tmpl}::Copy({', '.join(all_args)});\n{sync_barrier}"
+    return f"{sync_barrier}{copy_tmpl}::{shape_tmpl}::Copy({', '.join(all_args)});\n{sync_barrier}", False

@@ -45,16 +45,16 @@ class ExpandForKernelBarriers(ppl.Pass):
 def check_block_size(state: SDFGState, kernel: nodes.MapEntry) -> None:
     """Checks the size of the thread block of a kernel that has thread-block maps.
 
-    :raises ValueError: ``gpu_block_size`` conflicts with the maps, or the block exceeds the limits of the device.
+    :raises ValueError: The ``block_size`` of the schedule conflicts with the maps, or the block exceeds the limits of the device.
     """
     dims = gpu_helpers.kernel_dimensions(kernel, state.scope_subgraph(kernel))
-    preset = kernel.map.gpu_block_size
+    preset = kernel.map.schedule.block_size
     differ = len(dims.detected_block_sizes) > 1
     # The maximum hides a preset size below that of a thread-block map
     if preset is not None and (differ or to_3d_dims(list(preset)) != dims.block_size):
         raise ValueError(
-            f'The `gpu_block_size` {preset} of kernel "{kernel.map.label}" conflicts with its thread-block maps, which '
-            f"need {dims.block_size}. Use `gpu_block_size` only without thread-block maps. For more information, see "
+            f'The `block_size` {preset} of kernel "{kernel.map.label}" conflicts with its thread-block maps, which '
+            f"need {dims.block_size}. Use `block_size` only without thread-block maps. For more information, see "
             "https://spcldace.readthedocs.io/en/latest/optimization/gpu.html"
         )
     if differ:

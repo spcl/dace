@@ -6,6 +6,7 @@ from typing import Any
 from ordered_set import OrderedSet
 
 from dace import dtypes, nodes, subsets, symbolic
+from dace.libraries.standard.environments.cuda import BlockShare
 from dace.libraries.standard.nodes.compute_persistent_kernel_range import (
     RESIDENT_BLOCKS_CONNECTOR,
     ComputePersistentKernelRange,
@@ -17,6 +18,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import StateSubgraphView
 from dace.transformation import gpu_helpers, helpers, transformation
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import declares
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols
 from dace.transformation.passes.lower_nested_gpu_device_maps import has_map, is_gpu_device_map
 from dace.utils import find_new_name
@@ -38,10 +40,12 @@ def is_persistent_map(node: nodes.Node) -> bool:
 
 
 def is_spread_over_threads(graph: SDFG | StateSubgraphView) -> bool:
-    """Whether a map in ``graph``, also through NestedSDFGs, gives each thread of a persistent kernel its own iterations.
-    Each thread that reaches any other sequential map runs all of it."""
+    """Whether a map or a tasklet in ``graph``, also through NestedSDFGs, gives each thread of a persistent kernel its own
+    part. Each thread that reaches any other sequential map runs all of it."""
     return any(
-        isinstance(node, nodes.MapEntry)
+        declares(node, BlockShare)
+        if isinstance(node, nodes.Tasklet)
+        else isinstance(node, nodes.MapEntry)
         and (node.map.schedule != dtypes.ScheduleType.Sequential or BLOCKS in node.map.range.free_symbols)
         for node, _ in graph.all_nodes_recursive()
     )

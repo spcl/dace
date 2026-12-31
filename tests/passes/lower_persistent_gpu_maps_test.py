@@ -329,7 +329,8 @@ def test_the_sizing_node_must_name_an_existing_kernel():
 def test_the_thread_index_is_linear_over_a_multidimensional_block():
     """Every thread of a 2D or 3D block takes its own iterations, not only the threads of its first row."""
     sdfg = persistent_kernel(tiled=False, name="linear_thread_index")
-    kernel_of(sdfg).map.gpu_block_size = [16, 4, 1]
+    kernel = kernel_of(sdfg).map
+    kernel.schedule = kernel.schedule.replace(block_size=(16, 4, 1))
     lower(sdfg)
     code = next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
     assert "threadIdx.x + blockDim.x * (threadIdx.y + blockDim.y * threadIdx.z)" in code
@@ -355,7 +356,7 @@ def test_the_persistent_grid_is_the_occupancy_share_of_the_device():
     lower(sdfg)
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
     assert "int __dace_persistent_blocks_kernel(" in code
-    assert "OccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel_" in code
+    assert "OccupancyMaxActiveBlocksPerMultiprocessor(&dace_blocks_per_SM, kernel_" in code
     assert "resident_blocks = __dace_persistent_blocks_kernel(__state, 0);" in code
     assert "dim3(__dace_blocks_kernel, 1, 1)" in code
     assert "dace_number_blocks" not in code

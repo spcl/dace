@@ -445,7 +445,7 @@ def test_a_warp_map_waits_for_its_warp_or_the_block(threads, block_size, index, 
     sdfg.add_transient("S", [2, threads], dace.int32, storage=SHARED)
     state = sdfg.add_state()
     entry, exit_node = state.add_map("kernel", {"b": "0:2"}, schedule=Schedule.GPU_Device)
-    entry.map.gpu_block_size = [block_size, 1, 1]
+    entry.map.schedule = entry.map.schedule.replace(block_size=(block_size, 1, 1))
     block, block_exit = state.add_map("threads", {"t": f"0:{threads}"}, schedule=Schedule.GPU_ThreadBlock)
     previous = None
     state.add_nedge(entry, block, dace.Memlet())

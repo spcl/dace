@@ -63,5 +63,11 @@ class BlockCollective(TaskletProperty):
 
 
 @dace.library.environment
+class BlockShare(TaskletProperty):
+    """Of a tasklet that is complete only when every thread of the block ran it, as each does a part (e.g., copies a
+    part of the elements). It does not wait for the other threads."""
+
+
+@dace.library.environment
 class QueueReset(TaskletProperty):
     """Of a tasklet that empties the queue it writes to, which any thread may have pushed to before."""

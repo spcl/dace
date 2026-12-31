@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Reconciling an explicit ``gpu_block_size`` with the sizes of nested ``GPU_ThreadBlock`` maps."""
+"""Reconciling an explicit ``block_size`` with the sizes of nested ``GPU_ThreadBlock`` maps."""
 
 import pytest
 
@@ -9,13 +9,13 @@ from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes imp
 
 
 def kernel_with_nested_threadblock(user_block_size, tb_extent: int) -> tuple:
-    """``(sdfg, state, kernel entry)`` of a kernel with ``gpu_block_size = user_block_size`` around one thread-block map."""
+    """``(sdfg, state, kernel entry)`` of a kernel with ``block_size = user_block_size`` around one thread-block map."""
     sdfg = dace.SDFG("infer_block")
     sdfg.add_array("A", [tb_extent], dace.float64, storage=dace.dtypes.StorageType.GPU_Global, transient=False)
     state = sdfg.add_state("s")
 
     dev_me, dev_mx = state.add_map("kernel", dict(i="0:1"), schedule=dace.dtypes.ScheduleType.GPU_Device)
-    dev_me.map.gpu_block_size = list(user_block_size)
+    dev_me.map.schedule = dev_me.map.schedule.replace(block_size=user_block_size)
     tb_me, tb_mx = state.add_map("tb", dict(j=f"0:{tb_extent}"), schedule=dace.dtypes.ScheduleType.GPU_ThreadBlock)
     t = state.add_tasklet("w", {}, {"o": None}, "o = 1.0")
     a = state.add_write("A")
@@ -31,7 +31,7 @@ def kernel_with_nested_threadblock(user_block_size, tb_extent: int) -> tuple:
 
 
 def test_infer_block_size_conflict_with_larger_threadblock_map():
-    """A user ``gpu_block_size`` smaller than a nested ``GPU_ThreadBlock`` map is a conflict and must
+    """A user ``block_size`` smaller than a nested ``GPU_ThreadBlock`` map is a conflict and must
     raise. Regression: the conflict check compared the running elementwise max against the current
     size, so a monotonically larger thread-block size ([64,1,1] vs the declared [32,1,1]) was
     silently accepted and the user's block size overridden."""
@@ -42,7 +42,7 @@ def test_infer_block_size_conflict_with_larger_threadblock_map():
 
 @pytest.mark.parametrize("user_block_size", ([64, 1, 1], [64]))
 def test_infer_block_size_matching_user_and_threadblock_no_conflict(user_block_size):
-    """A user ``gpu_block_size`` equal to the nested thread-block size is not a conflict, whatever its dimensions."""
+    """A user ``block_size`` equal to the nested thread-block size is not a conflict, whatever its dimensions."""
     sdfg, state, dev = kernel_with_nested_threadblock(user_block_size, tb_extent=64)
     AddThreadBlockMaps().apply_pass(sdfg, {})
     block = gpu_helpers.kernel_dimensions(dev, state.scope_subgraph(dev)).block_size

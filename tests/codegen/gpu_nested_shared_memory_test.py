@@ -50,7 +50,7 @@ def kernel_of_siblings(name: str, size, depth: int, siblings: int) -> dace.SDFG:
         sdfg.add_array(arr, [size * siblings], dace.float32, storage=dtypes.StorageType.GPU_Global)
     state = sdfg.add_state()
     me, mx = state.add_map("kernel", {"i": "0:1"}, schedule=dtypes.ScheduleType.GPU_Device)
-    me.map.gpu_block_size = [32, 1, 1]
+    me.map.schedule = me.map.schedule.replace(block_size=(32, 1, 1))
     a, b = state.add_read("A"), state.add_write("B")
     total = size * siblings
     for k in range(siblings):
