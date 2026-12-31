@@ -603,7 +603,16 @@ def cpp_offset_expr(d: data.Data, subset_in: subsets.Subset, offset=None, packed
     if packed_veclen > 1:
         index /= packed_veclen
 
-    return sym2cpp(index)
+    printed = sym2cpp(index)
+    return f"(int64_t)({printed})" if prints_floating(index) else printed
+
+
+def prints_floating(index: symbolic.SymbolicType) -> bool:
+    """Whether ``index`` may be a ``double`` in C++: it holds a floating number (``ipow(2.0, i)``), or a power with a
+    non-constant exponent that was not lowered to ``ipow``, which prints as ``pow``."""
+    if not isinstance(index, sp.Basic):
+        return False
+    return index.has(sp.Float) or any(not power.exp.is_Integer for power in index.atoms(sp.Pow))
 
 
 def containers_by_pointer(

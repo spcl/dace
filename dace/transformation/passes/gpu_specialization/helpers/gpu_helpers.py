@@ -16,6 +16,7 @@ from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
 from dace.sdfg.state import AbstractControlFlowRegion
+from dace.sdfg.utils import reference_targets
 
 #: The stream connector: the legacy codegen's ambient stream name, which expanded code uses under both codegens
 STREAM_CONNECTOR = CURRENT_STREAM_NAME
@@ -245,13 +246,26 @@ def classify_sdfg(sdfg: SDFG) -> NodeKind:
     )
 
 
+def with_referenced(sdfg: SDFG, names) -> OrderedSet[str]:
+    """``names`` and every container that an access through one of them may reach, for the references among them."""
+    targets = reference_targets(sdfg)
+    reached = OrderedSet(names)
+    pending = list(reached)
+    while pending:
+        for target in sorted(targets.get(pending.pop(), ())):
+            if target not in reached:
+                reached.add(target)
+                pending.append(target)
+    return reached
+
+
 def block_host_reads_and_writes(block, sdfg: SDFG) -> tuple[OrderedSet[str], OrderedSet[str]]:
     """Arrays read or written by host code inside ``block`` (non-GPU states, interstate edges, and meta headers)."""
     if isinstance(block, SDFGState):
         if classify_state_top_level(block) == NodeKind.GPU:
             return nested_host_reads_and_writes(block)
         rs, ws = block.read_and_write_sets()
-        return OrderedSet(rs), OrderedSet(ws)
+        return with_referenced(sdfg, rs), with_referenced(sdfg, ws)
     if isinstance(block, AbstractControlFlowRegion):
         reads: OrderedSet[str] = OrderedSet()
         writes: OrderedSet[str] = OrderedSet()
@@ -267,7 +281,7 @@ def block_host_reads_and_writes(block, sdfg: SDFG) -> tuple[OrderedSet[str], Ord
             rs, ws = block_host_reads_and_writes(state, sdfg)
             reads |= rs
             writes |= ws
-        return reads, writes
+        return with_referenced(sdfg, reads), writes
     return OrderedSet(), OrderedSet()
 
 
@@ -301,6 +315,7 @@ def host_scratch_of_kernels(level: SDFG) -> OrderedSet[str]:
             reads, writes = state.read_and_write_sets()
             # A kernel takes a host scalar by value when it is launched
             accessed |= writes | {name for name in reads if not isinstance(level.arrays[name], data.Scalar)}
+    accessed = with_referenced(level, accessed)
     lasting = (
         dtypes.AllocationLifetime.Persistent,
         dtypes.AllocationLifetime.Global,

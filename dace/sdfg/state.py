@@ -24,6 +24,7 @@ from typing import (
     overload,
 )
 
+import numpy as np
 import sympy
 from ordered_set import OrderedSet
 
@@ -5267,6 +5268,9 @@ class LoopRegion(ControlFlowRegion):
             l_step = loop_analysis.get_loop_stride(self)
             # A part that cannot be read (e.g., the end of ``i <= N and a[i] > 0``) is None and is skipped
             inferred_type = infer_iteration_symbol_type(l_start, l_end, l_step, symbols=alltypes)
+            # A loop that counts down passes below its end: an unsigned iterator wraps around there and never ends
+            if l_step is not None and l_step.is_negative and np.issubdtype(inferred_type.type, np.unsignedinteger):
+                inferred_type = dtypes.int64 if inferred_type.bytes >= 4 else dtypes.int32
             init_rhs = loop_analysis.get_init_assignment(self)
             if self.loop_variable not in symbolic.free_symbols_and_functions(init_rhs):
                 self._new_symbols_value = {self.loop_variable: inferred_type}

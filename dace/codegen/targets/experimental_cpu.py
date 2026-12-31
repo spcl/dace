@@ -591,12 +591,6 @@ def wide_index(index: sympy.Basic, wide: Callable[[str], bool]) -> bool:
     return True
 
 
-def prints_floating(index: sympy.Basic) -> bool:
-    """Whether ``index`` holds a power with a non-constant exponent that was not lowered to ``ipow``: it prints as
-    ``pow``, which is a ``double`` in C++."""
-    return any(not power.exp.is_Integer for power in index.atoms(sympy.Pow))
-
-
 def inline_offset(info: IndexAccess, indices: list[str | sympy.Basic]) -> str:
     """The flat offset the ``<array>_idx`` helper would return, written out: ``i * M + j``. The index leads each
     product so the product computes in its 64-bit type; a narrow index is cast to ``int64_t`` first, and so is a
@@ -607,7 +601,7 @@ def inline_offset(info: IndexAccess, indices: list[str | sympy.Basic]) -> str:
         if index == 0:
             continue
         printed = sym2cpp(index)
-        floating = prints_floating(index)
+        floating = cpp.prints_floating(index)
         if floating:
             printed = f"(int64_t)({printed})"
         if stride == 1:
