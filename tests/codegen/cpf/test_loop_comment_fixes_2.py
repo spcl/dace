@@ -90,8 +90,10 @@ def test_a_kernel_whose_accumulation_each_block_owns_claims_no_atomic():
     assert "gpucub::BlockReduce" in device, device
     lines = [line.strip() for line in device.splitlines()]
     (at,) = [
-        n for n, line in enumerate(lines) if line.startswith("// parallel -- reduction") and "lane-strided" in line
-    ]
+        n
+        for n, line in enumerate(lines)
+        if line.startswith("// parallel -- reduction: + into acc_") and "lane-strided" in line
+    ]  # the fold of the lanes' partials has a loop and a line of its own
     strided = lines[at]
     # The comment heads the strided loop: only its accumulator's load sits between them
     assert any(line.startswith("for (int64_t j = k; j < M; j += 256)") for line in lines[at + 1 : at + 4]), lines[at:]

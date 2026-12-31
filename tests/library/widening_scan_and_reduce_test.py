@@ -209,7 +209,7 @@ def test_the_gpu_reduction_accumulates_at_the_output_width(shape, axes):
     """The device expansion held the rule nowhere: it typed its thread-local accumulator -- and, on
     the strided path, the shared-memory partials it stages them through -- from ``_in``.
 
-    ``warpReduce`` in the same kernel already widened, so the emitted body summed int8 partials and
+    the warp fold in the same kernel already widened, so the emitted body summed int8 partials and
     only then widened the wrapped result. Measured on ``compact_threshold_pack``: ``packed`` came
     out right (it rides the scan) while ``out_count`` wrapped past 127, which reads as a wrong
     answer with no error raised anywhere.

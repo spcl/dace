@@ -31,12 +31,10 @@ from dace.transformation.passes import pattern_matching
 from dace.transformation.passes.analysis.scopes import ScopedSymbolResolver
 from dace.transformation.passes.canonicalize.normalization.normalize_wcr import resolve_nested_output_wcr
 from dace.transformation.passes.canonicalize.split_local_transients import SplitLocalTransients
-from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 from dace.transformation.passes.cpu_specialization.specialize_transfers_under_threshold import (
     SpecializeTransfersUnderThreshold,
 )
-from dace.transformation.passes.gpu_shared_memory import PrivatizeKernelSharedMemory
 from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import InferDefaultSchedulesAndStorages
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import GPU_STREAM_ARRAY
 from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
@@ -48,7 +46,6 @@ from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDyna
 from dace.transformation.passes.lower_nested_gpu_device_maps import NestedGPUDeviceMapLowering
 from dace.transformation.passes.lower_symbol_mapping_reads import LowerSymbolMappingReads
 from dace.transformation.passes.mark_simd_maps import MarkSIMDMaps
-from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
 from dace.transformation.passes.multiple_buffering import LowerMultipleBuffering
 from dace.transformation.passes.promote_constant_transients import PromoteConstantTransients
 from dace.transformation.passes.region_boundary_states import RegionBoundaryStates
@@ -569,7 +566,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
-    # Readable generator: inlines nested SDFGs, promotes constants and inlines tasklet connectors
+    # Readable generator: inlines nested SDFGs and promotes constants; tasklet connectors follow after the targets'
+    # preprocessing
     if common.readable_cpu():
         # The readable generator never emits sections: maps carry the parallelism.
         for nsdfg in sdfg.all_sdfgs_recursive():
@@ -600,19 +598,6 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         lower_implicit_copies(sdfg)
         # Transients that only store literals become ``constexpr`` SDFG constants. No scalar fission here.
         PromoteConstantTransients().apply_pass(sdfg, {})
-        # The CUDA preprocess lifts in-kernel arrays too, but after the inlining below froze their accesses
-        # into tasklet code, so the readable path lifts them first.
-        if sdfg_uses_gpu(sdfg):
-            move_arrays = MoveArrayOutOfKernel()
-            move_arrays.raise_on_unsupported = False
-            if move_arrays.apply_pass(sdfg, {}) is not None:
-                infer_types.infer_connector_types(sdfg)
-                infer_types.set_default_schedule_and_storage_types(sdfg, None)
-        # Renames shared containers, so it must precede the inlining that writes data names into tasklet code.
-        PrivatizeKernelSharedMemory().apply_pass(sdfg, {})
-        InlineTaskletConnectors().apply_pass(sdfg, {})
-        # A nested SDFG that stays gets data names apart from differently-strided parent arrays
-        CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
         if validate:
             sdfg.validate()
 
@@ -672,6 +657,11 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     for target in frame.targets:
         target.preprocess(sdfg)
+
+    # After the targets have moved and renamed containers, whose names it writes into tasklet code
+    if common.readable_cpu():
+        InlineTaskletConnectors().apply_pass(sdfg, {})
+    frame.resolve_symbols_and_constants(sdfg)
 
     # Give the allocator a state at each loop/conditional boundary, so a transient whose shape depends
     # on a symbol assigned inside the block allocates after that symbol is defined.

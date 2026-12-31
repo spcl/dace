@@ -6,17 +6,14 @@ Every non-zero mask value is true: a ``LOGICAL`` mask may hold any non-zero valu
 """
 
 import dace
-from dace import data, dtypes, library, nodes, properties
-from dace.codegen.common import global_code_id, sym2cpp
-from dace.frontend.operations import detect_reduction_type
+from dace import dtypes, library, nodes, properties
+from dace.codegen.common import global_code_id
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import (
     BLOCK_COLLECTIVE_THREADS,
-    block_redop,
-    block_reduce_code,
-    block_tasklet_sdfg,
+    add_block_fold,
     in_kernel_block_or,
-    linear_element,
+    operand_sdfg,
 )
 from dace.libraries.standard.environments.cub import BlockCollectives
 from dace.libraries.standard.helper import (
@@ -27,6 +24,7 @@ from dace.libraries.standard.helper import (
     map_ranges,
 )
 from dace.libraries.standard.nodes.reduce import Reduce
+from dace.libraries.standard.pure_components import element
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
 from dace.utils import prod
@@ -121,23 +119,22 @@ class ExpandMaskCUDABlock(ExpandTransformation):
     def expansion(cls, node, parent_state, parent_sdfg):
 
         cls.environments = [BlockCollectives]
-        idstr = global_code_id(parent_sdfg, parent_state, node)
         mask, out = node.INPUT_CONNECTOR_NAME, node.OUTPUT_CONNECTOR_NAME
-
-        def code(arrays: dict[str, data.Data]) -> str:
-            ctype = arrays[out].dtype.ctype
-            return block_reduce_code(
-                idstr=idstr,
-                ctype=ctype,
-                lanes=BLOCK_COLLECTIVE_THREADS,
-                count_expr=sym2cpp(prod(arrays[mask].shape)),
-                element_expr=f"static_cast<{ctype}>({linear_element(f'__b{mask}', arrays[mask], '__bri')} != 0)",
-                redop=block_redop(detect_reduction_type(node.WCR), ctype),
-                identity=f"static_cast<{ctype}>({node.IDENTITY})",
-                out_expr=f"__b{out}[0]",
-            )
-
-        return block_tasklet_sdfg(node, parent_state, parent_sdfg, code)
+        nsdfg = operand_sdfg(node, parent_state, parent_sdfg)
+        add_block_fold(
+            nsdfg.add_state(f"{node.label}_block_state"),
+            node.label,
+            global_code_id(parent_sdfg, parent_state, node),
+            BLOCK_COLLECTIVE_THREADS,
+            prod(nsdfg.arrays[mask].shape),
+            lambda index: {"__lane_in": dace.Memlet(element(nsdfg, mask, index))},
+            "__lane_in != 0",
+            node.WCR,
+            nsdfg.arrays[out].dtype,
+            node.IDENTITY,
+            out,
+        )
+        return nsdfg
 
 
 # A library expansion belongs to one node class

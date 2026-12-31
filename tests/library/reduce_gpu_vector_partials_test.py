@@ -48,6 +48,26 @@ def test_partials_are_vectors_only_for_folds_the_vector_types_have(fold, dtype, 
     assert partials == ({"acc_vec"} if vectors else set())
 
 
+@pytest.mark.parametrize("backend,distances", [("cuda", [1, 2, 4, 8, 16]), ("hip", [1, 2, 4, 8, 16, 32])])
+def test_the_lanes_of_a_warp_fold_by_shuffles_in_the_graph(backend, distances):
+    """Each step shuffles the partial of the lane ``distance`` away and folds it with the node's own reduction."""
+    sdfg = whole_reduction("sum", dace.float64)
+    (state,) = sdfg.states()
+    (node,) = (n for n in state.nodes() if isinstance(n, dace.nodes.LibraryNode))
+    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
+        expanded = ExpandReduceGPUAuto.expansion(node, state, sdfg)
+    shuffles = [
+        (n, parent)
+        for n, parent in expanded.all_nodes_recursive()
+        if isinstance(n, dace.nodes.Tasklet) and n.label == "warp_shuffle"
+    ]
+    codes = [n.code.as_string.strip() for n, parent in shuffles]
+    assert codes == [f"__other = dace::warp_shfl_xor(__mine, {distance});" for distance in distances]
+    for n, parent in shuffles:
+        (fold,) = parent.out_edges(n)
+        assert fold.dst.data == "acc" and fold.data.wcr is not None
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("fold,dtype,vectors", CASES)
 def test_a_whole_device_reduction_matches_numpy(fold, dtype, vectors):

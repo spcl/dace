@@ -217,6 +217,45 @@ def test_a_symbolic_extent_gets_a_version_per_copy_its_size_allows():
     assert len(re.findall(r"__global__ void", kernel_bodies(code))) == 4
 
 
+def add_a_kernel_with_a_private_scalar(sdfg: dace.SDFG) -> None:
+    """A kernel beside the scatter, in its state, with a value one tasklet hands to the next. The ordering edge into the
+    scattered array keeps the state whole when the scatter is versioned, so that each version copies this kernel."""
+    state, scatter = next(
+        (state, node)
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.GPU_Device
+    )
+    scattered = state.out_edges(state.exit_node(scatter))[0].dst
+    for name in ("taken", "shifted"):
+        sdfg.add_array(name, ["N"], dace.float64, storage=dace.StorageType.GPU_Global)
+    sdfg.add_scalar("private_value", dace.float64, storage=dace.StorageType.Register, transient=True)
+    entry, exit_node = state.add_map("beside", {"j": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    add = state.add_tasklet("add", {"x"}, {"y"}, "y = x + 1")
+    private = state.add_access("private_value")
+    double = state.add_tasklet("double", {"x"}, {"y"}, "y = 2 * x")
+    state.add_memlet_path(state.add_read("taken"), entry, add, dst_conn="x", memlet=dace.Memlet("taken[j]"))
+    state.add_edge(add, "y", private, None, dace.Memlet("private_value[0]"))
+    state.add_edge(private, None, double, "x", dace.Memlet("private_value[0]"))
+    state.add_memlet_path(double, exit_node, state.add_write("shifted"), src_conn="y", memlet=dace.Memlet("shifted[j]"))
+    state.add_nedge(exit_node, scattered, dace.Memlet())
+
+
+# Reproducer (never remove): the versions of a scatter are copies of its state with private scalars renamed, and the
+# tasklets of the copies still named the old ones, which nothing declares (cloudsc with split scratch arrays, job 968879)
+def test_each_version_of_a_state_names_the_private_scalar_it_declares():
+    sdfg = canonical_gpu(scatter_add_symbolic, "bps_private_scalar")
+    add_a_kernel_with_a_private_scalar(sdfg)
+    sdfg.validate()
+    with copies_in("warp"), no_device():
+        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    kernels = [kernel for kernel in re.findall(r"__global__ void .*?\n}\n", code, re.DOTALL) if "shifted" in kernel]
+    assert len(kernels) == 4  # one per version
+    for kernel in kernels:
+        declared = re.findall(r"\bdouble (private_value\w*)(?:;| =)", kernel)
+        assert declared and set(re.findall(r"\bprivate_value\w*", kernel)) == set(declared), kernel
+
+
 @pytest.mark.parametrize(
     "program",
     [scatter_write, scatter_reading_target, scatter_sub, scatter_huge, scatter_per_iteration],
@@ -350,6 +389,7 @@ def test_a_thread_looping_over_its_scatter_is_coarsened_by_what_its_loop_covers(
 
 
 if __name__ == "__main__":
+    test_each_version_of_a_state_names_the_private_scalar_it_declares()
     test_a_scatter_into_a_small_array_folds_into_shared_memory_and_commits_once_per_element()
     test_a_scatter_into_a_few_bins_gives_each_warp_its_own_shared_copy()
     for backend in ["hip", "cuda"]:

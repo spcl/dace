@@ -1,11 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Tests for CanonicalizeNestedIndexNames and the per-output-file index-helper dedup.
+"""Names of the index helpers of the readable generator.
 
 A nested SDFG connector equals the parent container it is connected to except for its offset, which
 keeps the index space the inside is written in (one-based Fortran arrays). Under the SAME connector name
-that is a different-body ``<name>_idx`` with the same base name -> a hard C++ ODR redefinition in one
-translation unit. The pass renames the inner occurrence
-to a globally-unique name so every data name owns exactly one ``(ndim, strides, offset)`` signature.
+that is another ``<name>_idx`` body, so the second one takes a fresh name.
 Separately, ``_flush_generated_functions`` must emit each helper once per OUTPUT FILE (not per stream),
 so an un-inlined nested-SDFG function does not re-emit an identical helper into the same host TU.
 """
@@ -17,7 +15,6 @@ import pytest
 
 import dace
 from dace.sdfg import nodes
-from dace.transformation.passes.canonicalize_nested_index_names import CanonicalizeNestedIndexNames
 from tests.codegen.readable.conftest import EXPERIMENTAL, use_implementation
 
 N = dace.symbol("N")
@@ -27,7 +24,7 @@ N = dace.symbol("N")
 #: groups expose the helper name and its ``return`` body, so a test can assert two same-named helpers
 #: are byte-identical (a benign duplicate) versus different-bodied (the ODR bug the pass exists to kill).
 HELPER_DEF = re.compile(
-    r"static\s+DACE_HDFI\s+constexpr\s+\w+\s+(?P<name>\w+_idx)\s*"
+    r"static\s+DACE_HDFI\s+constexpr\s+\w+\s+(?P<name>\w+_idx(?:_\d+)?)\s*"
     r"\((?P<params>[^)]*)\)\s*\{\s*return\s+(?P<body>[^;]+);\s*\}"
 )
 
@@ -38,11 +35,6 @@ def _helper_bodies(code):
     for m in HELPER_DEF.finditer(code):
         out.setdefault(m.group("name"), []).append(m.group(0).strip())
     return out
-
-
-def _sig_of(desc):
-    """The ``(ndim, strides, offset)`` signature that keys an ``<name>_idx`` body (mirrors the pass)."""
-    return (len(desc.shape), tuple(str(s) for s in desc.strides), tuple(str(o) for o in desc.offset))
 
 
 def _nested_sdfg(name, offset):
@@ -61,18 +53,21 @@ def _nested_sdfg(name, offset):
     return nsdfg
 
 
-def _nested_view_sdfg(inner_offset, inner_name="A", outer_name="A"):
+def _nested_view_sdfg(inner_offset, inner_name="A", outer_name="A", outer_start=0):
     """Parent ``outer_name[N,N]`` element-wise map, plus a no_inline nested SDFG whose connector ``inner_name``
-    is the whole container, indexed from ``inner_offset``. Returns the top SDFG."""
+    is the whole container, indexed from ``inner_offset``. The parent indexes from ``outer_start``. Returns the top
+    SDFG."""
     sdfg = dace.SDFG("nested_view")
     sdfg.add_array(outer_name, [N, N], dace.float64)
+    sdfg.arrays[outer_name].offset = [-outer_start, -outer_start]
+    whole = f"{outer_start}:N + {outer_start}"
 
     nsdfg = _nested_sdfg(inner_name, inner_offset)
 
     st = sdfg.add_state("main")
     # parent element-wise access -> outer A_idx (strides N,1)
     pr, pw = st.add_access(outer_name), st.add_access(outer_name)
-    pme, pmx = st.add_map("pm", dict(i="0:N", j="0:N"))
+    pme, pmx = st.add_map("pm", dict(i=whole, j=whole))
     ptk = st.add_tasklet("pt", {"x"}, {"o"}, "o = x * 2.0")
     st.add_memlet_path(pr, pme, ptk, dst_conn="x", memlet=dace.Memlet(f"{outer_name}[i,j]"))
     st.add_memlet_path(ptk, pmx, pw, src_conn="o", memlet=dace.Memlet(f"{outer_name}[i,j]"))
@@ -80,69 +75,10 @@ def _nested_view_sdfg(inner_offset, inner_name="A", outer_name="A"):
     ar, aw = st.add_access(outer_name), st.add_access(outer_name)
     nn = st.add_nested_sdfg(nsdfg, {inner_name}, {inner_name}, symbol_mapping={"N": N})
     nn.no_inline = True
-    st.add_edge(ar, None, nn, inner_name, dace.Memlet(f"{outer_name}[0:N, 0:N]"))
-    st.add_edge(nn, inner_name, aw, None, dace.Memlet(f"{outer_name}[0:N, 0:N]"))
+    st.add_edge(ar, None, nn, inner_name, dace.Memlet(f"{outer_name}[{whole}, {whole}]"))
+    st.add_edge(nn, inner_name, aw, None, dace.Memlet(f"{outer_name}[{whole}, {whole}]"))
     sdfg.validate()
     return sdfg
-
-
-def _signatures(sdfg):
-    """name -> set of (ndim, strides, offset) signatures seen across the whole SDFG tree."""
-    sigs = {}
-    for sub in sdfg.all_sdfgs_recursive():
-        for name, desc in sub.arrays.items():
-            if hasattr(desc, "strides"):
-                sig = (len(desc.shape), tuple(str(s) for s in desc.strides), tuple(str(o) for o in desc.offset))
-                sigs.setdefault(name, set()).add(sig)
-    return sigs
-
-
-# Reproducer: Readable codegen: fix BLAS/reduction-lowered corpus kernels (f06067736c)
-def test_full_subset_same_name_not_renamed():
-    """Inner A indexed from (-1, -1) has a different signature than the zero-based outer A and is renamed."""
-    sdfg = _nested_view_sdfg((-1, -1))
-    before = _signatures(sdfg)
-    assert before["A"] == {(2, ("N", "1"), ("0", "0")), (2, ("N", "1"), ("-1", "-1"))}
-    renamed = CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-    sdfg.validate()
-    after = _signatures(sdfg)
-    # After the pass every name owns exactly ONE signature.
-    for name, s in after.items():
-        assert len(s) == 1, f"{name} still has multiple signatures: {s}"
-    assert renamed == 1  # the nested A was renamed
-
-
-# Reproducer: Readable codegen: fix BLAS/reduction-lowered corpus kernels (f06067736c)
-def test_identical_signature_kept():
-    """Inner A whose signature is identical to the outer A is left alone (emission dedup handles it)."""
-    sdfg = _nested_view_sdfg((0, 0))
-    renamed = CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-    sdfg.validate()
-    assert renamed is None  # no rename
-    assert _signatures(sdfg)["A"] == {(2, ("N", "1"), ("0", "0"))}
-
-
-# Reproducer: Readable codegen: fix BLAS/reduction-lowered corpus kernels (f06067736c)
-def test_distinct_inner_name_kept():
-    """A nested connector whose name is not present in the parent is never renamed."""
-    sdfg = _nested_view_sdfg((-1, -1), inner_name="_inner")
-    renamed = CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-    sdfg.validate()
-    assert renamed is None
-    sigs = _signatures(sdfg)
-    assert set(sigs["_inner"]) and set(sigs["A"])  # both present, no collision
-
-
-# Reproducer: Readable codegen: fix BLAS/reduction-lowered corpus kernels (f06067736c)
-def test_root_argument_never_renamed():
-    """The root SDFG's own array names always win; only the nested occurrence is renamed."""
-    sdfg = _nested_view_sdfg((-1, -1))
-    CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-    assert "A" in sdfg.arrays  # root name intact
-    # the nested SDFG's array was renamed away from 'A'
-    inner = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg][0]
-    assert "A" not in inner.arrays
-    assert "A_0" in inner.arrays, list(inner.arrays)
 
 
 @pytest.mark.parametrize("kernel", ["trisolv", "lu", "ludcmp"])
@@ -178,185 +114,13 @@ def test_uninlined_kernel_no_duplicate_idx(kernel):
             assert not dups, f"{kernel}/{co.name}: duplicate index helpers in one TU: {dups}"
 
 
-def test_pass_returns_rename_count():
-    """The pass reports the number of renames it performed (truthy int), or None when it did nothing."""
-    assert CanonicalizeNestedIndexNames().apply_pass(_nested_view_sdfg((-1, -1)), {}) == 1
-    assert CanonicalizeNestedIndexNames().apply_pass(_nested_view_sdfg((0, 0)), {}) is None
-
-
-def test_no_mutation_when_nothing_applies():
-    """A pass that does not apply must NOT mutate the SDFG (repo rule): identical-signature view -> the
-    serialized SDFG is byte-for-byte unchanged and the pass returns None."""
-    sdfg = _nested_view_sdfg((0, 0))
-    before = sdfg.to_json()
-    result = CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-    assert result is None
-    assert sdfg.to_json() == before
-
-
-def test_distinct_inner_name_no_mutation():
-    """A nested connector whose name is absent from the parent cannot collide -> no rename, no mutation."""
-    sdfg = _nested_view_sdfg((-1, -1), inner_name="_inner")
-    before = sdfg.to_json()
-    assert CanonicalizeNestedIndexNames().apply_pass(sdfg, {}) is None
-    assert sdfg.to_json() == before
-
-
-def test_every_name_owns_one_signature_after_pass():
-    """The pass invariant: once it has run, no data name maps to two different ``(ndim, strides, offset)``
-    signatures anywhere in the tree -- exactly the property that makes the ``<name>_idx`` map 1:1."""
-    sdfg = _nested_view_sdfg((-2, -2))  # inner offset (-2, -2) != outer (0, 0)
-    CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-    sdfg.validate()
-    for name, sigs in _signatures(sdfg).items():
-        assert len(sigs) == 1, f"{name} still owns multiple signatures: {sigs}"
-
-
-def test_renamed_descriptor_preserves_shape_strides_offset():
-    """A subset passed without a new name gets a fresh unique name whose descriptor COPIES the inner
-    descriptor's info (shape/strides/offset) -- the body must stay identical, only the name changes."""
-    sdfg = _nested_view_sdfg((-1, -1))
-    inner = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg][0]
-    old_sig = _sig_of(inner.arrays["A"])
-    CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-    new_names = [k for k in inner.arrays if re.fullmatch(r"A_\d+", k)]
-    assert len(new_names) == 1
-    assert _sig_of(inner.arrays[new_names[0]]) == old_sig  # descriptor info copied verbatim
-
-
-def test_internal_occurrences_fully_rewritten():
-    """``replace_dict`` must update every internal occurrence: no memlet inside the nested SDFG may still
-    name the old data, and the connector + incident edges move to the new name in lockstep."""
-    sdfg = _nested_view_sdfg((-1, -1))
-    CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-    inner = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg][0]
-    node = inner.parent_nsdfg_node
-    assert "A" not in inner.arrays and "A" not in node.in_connectors and "A" not in node.out_connectors
-    for state in inner.states():
-        for e in state.edges():
-            assert e.data.data != "A", f"stale memlet still references old name: {e.data}"
-
-
-def test_inout_connector_renamed_on_both_sides():
-    """An inout connector (same name in and out) with a differing signature is renamed consistently on
-    BOTH the in and out connector and both incident edges, leaving a single inner descriptor."""
-    sdfg = dace.SDFG("inout_top")
-    sdfg.add_array("A", [N, N], dace.float64)
-    st = sdfg.add_state("m")
-    nsdfg = _nested_sdfg("A", (-1, -1))
-    r, w = st.add_access("A"), st.add_access("A")
-    nn = st.add_nested_sdfg(nsdfg, {"A"}, {"A"}, symbol_mapping={"N": N})
-    nn.no_inline = True
-    st.add_edge(r, None, nn, "A", dace.Memlet("A[0:N,0:N]"))
-    st.add_edge(nn, "A", w, None, dace.Memlet("A[0:N,0:N]"))
-    sdfg.validate()
-    assert CanonicalizeNestedIndexNames().apply_pass(sdfg, {}) == 1
-    sdfg.validate()
-    inner = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg][0]
-    new = [k for k in inner.arrays if re.fullmatch(r"A_\d+", k)]
-    assert len(new) == 1 and "A" not in inner.arrays
-    # the SAME new name lands on both connectors (an inout stays a single binding)
-    assert set(nn.in_connectors) == {new[0]} and set(nn.out_connectors) == {new[0]}
-
-
-def test_new_name_avoids_existing_parent_name():
-    """New names are unique across all SDFGs: with ``A_0`` taken in the parent, the rename picks ``A_1``."""
-    sdfg = _nested_view_sdfg((-1, -1))
-    sdfg.add_array("A_0", [N], dace.float64, transient=True)  # occupy the first candidate
-    CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-    sdfg.validate()
-    inner = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg][0]
-    new = [k for k in inner.arrays if re.fullmatch(r"A_\d+", k)]
-    assert new == ["A_1"]  # A_0 was taken
-    assert "A_0" in sdfg.arrays  # the pre-existing parent array is untouched
-
-
-def test_three_level_nesting_all_renamed_uniquely():
-    """Three levels all named ``A`` with three different offsets: every level ends up owning a distinct
-    unique name, so all three helper bodies live under separate names."""
-    lvl3 = _nested_sdfg("A", (-2, -2))
-    lvl2 = dace.SDFG("lvl2")
-    lvl2.add_array("A", [N, N], dace.float64)
-    lvl2.arrays["A"].offset = [-1, -1]
-    s2 = lvl2.add_state("s")
-    r2, w2 = s2.add_access("A"), s2.add_access("A")
-    n3 = s2.add_nested_sdfg(lvl3, {"A"}, {"A"}, symbol_mapping={"N": N})
-    n3.no_inline = True
-    s2.add_edge(r2, None, n3, "A", dace.Memlet("A[1:N+1,1:N+1]"))
-    s2.add_edge(n3, "A", w2, None, dace.Memlet("A[1:N+1,1:N+1]"))
-    top = dace.SDFG("three")
-    top.add_array("A", [N, N], dace.float64)
-    st = top.add_state("m")
-    r, w = st.add_access("A"), st.add_access("A")
-    n2 = st.add_nested_sdfg(lvl2, {"A"}, {"A"}, symbol_mapping={"N": N})
-    n2.no_inline = True
-    st.add_edge(r, None, n2, "A", dace.Memlet("A[0:N,0:N]"))
-    st.add_edge(n2, "A", w, None, dace.Memlet("A[0:N,0:N]"))
-    top.validate()
-    assert CanonicalizeNestedIndexNames().apply_pass(top, {}) == 2  # two inner levels renamed
-    top.validate()
-    per_sdfg = [set(s.arrays) for s in top.all_sdfgs_recursive()]
-    assert per_sdfg == [{"A"}, {"A_0"}, {"A_1"}]
-
-
-def test_a_nested_return_is_not_renamed_into_the_return_namespace():
-    """A nested SDFG's ``__return`` collides with the parent's by name; its fresh name must stay out of the
-    ``__return_<i>`` namespace, which validation reads as a tuple of program return values."""
-    sdfg = dace.SDFG("return_top")
-    sdfg.add_array("__return", [N, N], dace.float64)
-    st = sdfg.add_state("m")
-    nn = st.add_nested_sdfg(_nested_sdfg("__return", (-1, -1)), {"__return"}, {"__return"}, symbol_mapping={"N": N})
-    nn.no_inline = True
-    st.add_edge(st.add_access("__return"), None, nn, "__return", dace.Memlet("__return[0:N,0:N]"))
-    st.add_edge(nn, "__return", st.add_access("__return"), None, dace.Memlet("__return[0:N,0:N]"))
-    sdfg.validate()
-    assert CanonicalizeNestedIndexNames().apply_pass(sdfg, {}) == 1
-    sdfg.validate()
-    inner = [s for s in sdfg.all_sdfgs_recursive() if s is not sdfg][0]
-    assert set(inner.arrays) == {"nested__return"}
-
-
-def test_scalar_connector_not_renamed():
-    """A Scalar connector has no ``<name>_idx`` helper (no strides), so it can never collide and must be
-    left alone even if it shares a name with a parent array."""
-    sdfg = dace.SDFG("scal_top")
-    sdfg.add_array("A", [N, N], dace.float64)
-    sdfg.add_scalar("s", dace.float64, transient=True)
-    nsdfg = dace.SDFG("inner")
-    nsdfg.add_scalar("s", dace.float64)
-    ist = nsdfg.add_state("i")
-    tk = ist.add_tasklet("t", {}, {"o"}, "o = 1.0")
-    ist.add_memlet_path(tk, ist.add_access("s"), src_conn="o", memlet=dace.Memlet("s[0]"))
-    st = sdfg.add_state("m")
-    sw = st.add_access("s")
-    nn = st.add_nested_sdfg(nsdfg, {}, {"s"}, symbol_mapping={"N": N})
-    st.add_edge(nn, "s", sw, None, dace.Memlet("s[0]"))
-    before = sdfg.to_json()
-    assert CanonicalizeNestedIndexNames().apply_pass(sdfg, {}) is None
-    assert sdfg.to_json() == before
-
-
-# Reproducer: CPF: render and canonicalization fixes for v1.0.1 (6db8721f3d)
-def test_a_renamed_container_is_renamed_in_the_loop_labels_too():
-    """The label of a loop in a renamed nested body names the renamed container."""
-    sdfg = _nested_view_sdfg((-1, -1))
-    inner = next(n.sdfg for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
-    (entry,) = [n for n in inner.start_block.nodes() if isinstance(n, nodes.MapEntry)]
-    entry.specialization_hint = "parallel -- reduction: + into A; the other accesses are independent of a value"
-    CanonicalizeNestedIndexNames().apply_pass(sdfg, {})
-    assert (
-        entry.specialization_hint == "parallel -- reduction: + into A_0; the other accesses are independent of a value"
-    )
-
-
 # #
-# Codegen-level: the pass + per-file dedup produce collision-free emitted C++.
+# The names + per-file dedup produce collision-free emitted C++.
 # #
 def test_synthetic_view_emits_no_colliding_helper(require_experimental):
     """End-to-end reproduction on a synthetic SDFG: a nested ``A`` indexed from a different offset than
     the parent ``A``, forced ``no_inline``, must NOT yield two ``A_idx`` helpers (identical OR
-    different-bodied). The pass renames the inner one, so the parent keeps ``A_idx`` and the view gets
-    its own uniquely-named helper."""
+    different-bodied). The parent keeps ``A_idx`` and the view gets its own uniquely-named helper."""
     sdfg = _nested_view_sdfg((-1, -1))
     sdfg.specialize({"N": 5})
     with use_implementation(EXPERIMENTAL):
@@ -370,29 +134,46 @@ def test_synthetic_view_emits_no_colliding_helper(require_experimental):
         for name, defs in bodies.items():
             assert len(defs) == 1, f"{co.name}: helper {name} defined {len(defs)}x in one TU: {defs}"
         assert len(set(bodies) & {"A_idx"}) <= 1
-    assert matched >= 2, "expected at least the parent A_idx and the renamed view's helper"
+    assert matched >= 2, "expected at least the parent A_idx and the view's helper"
 
 
 def test_synthetic_view_helpers_have_distinct_bodies(require_experimental):
-    """The renamed view's helper is not just uniquely named -- its body reflects the view's own offset,
-    proving the rename kept the (different) offset math instead of collapsing it onto the parent's."""
+    """The view's helper is not just uniquely named: its body reflects the view's own offset."""
     sdfg = _nested_view_sdfg((-1, -1))
     sdfg.specialize({"N": 5})
     with use_implementation(EXPERIMENTAL):
         code = "\n".join(co.code for co in sdfg.generate_code() if co.language == "cpp")
     bodies = _helper_bodies(code)
-    a_helpers = {k: v[0] for k, v in bodies.items() if k == "A_idx" or re.fullmatch(r"A_\d+_idx", k)}
-    assert len(a_helpers) == 2, f"expected parent + renamed view helper, got {sorted(a_helpers)}"
-    assert len(set(a_helpers.values())) == 2, "the two A-derived helpers must have distinct bodies"
+    a_helpers = {k: v[0] for k, v in bodies.items() if re.fullmatch(r"A_idx(_\d+)?", k)}
+    assert len(a_helpers) == 2, f"expected parent + view helper, got {sorted(a_helpers)}"
+    assert len({HELPER_DEF.fullmatch(text)["body"] for text in a_helpers.values()}) == 2, a_helpers
 
 
-def test_renamed_return_value_leaves_the_tuple_return_prefix():
-    """A renamed nested ``__return`` leaves the ``__return`` namespace that validation reads as tuple returns."""
-    sdfg = _nested_view_sdfg((-1, -1), inner_name="__return", outer_name="__return")
-    assert CanonicalizeNestedIndexNames().apply_pass(sdfg, {}) == 1
+def test_three_nested_layouts_of_one_name_have_three_helpers():
+    """``A`` with another offset at each of three nesting levels: every offset keeps its own helper."""
+    middle = _nested_view_sdfg((-2, -2), outer_start=1)
+    sdfg = dace.SDFG("three_levels")
+    sdfg.add_array("A", [N, N], dace.float64)
+    state = sdfg.add_state()
+    state.add_mapped_tasklet(
+        "outer",
+        dict(i="0:N", j="0:N"),
+        {"x": dace.Memlet("A[i, j]")},
+        "o = x * 2.0",
+        {"o": dace.Memlet("A[i, j]")},
+        external_edges=True,
+    )
+    after = sdfg.add_state_after(state)
+    nested = after.add_nested_sdfg(middle, {"A"}, {"A"}, symbol_mapping={"N": N})
+    nested.no_inline = True
+    after.add_edge(after.add_read("A"), None, nested, "A", dace.Memlet("A[0:N, 0:N]"))
+    after.add_edge(nested, "A", after.add_write("A"), None, dace.Memlet("A[0:N, 0:N]"))
     sdfg.validate()
-    nested = next(n.sdfg for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.NestedSDFG))
-    assert not any(name.startswith("__return") for name in nested.arrays), sorted(nested.arrays)
+    with use_implementation(EXPERIMENTAL):
+        code = "\n".join(co.code for co in sdfg.generate_code() if co.language == "cpp")
+    bodies = _helper_bodies(code)
+    assert set(bodies) == {"A_idx", "A_idx_0", "A_idx_1"}, bodies
+    assert len({HELPER_DEF.fullmatch(defs[0])["body"] for defs in bodies.values()}) == 3, bodies
 
 
 def helper_named_container_sdfg() -> dace.SDFG:
@@ -442,24 +223,8 @@ def test_helper_is_named_apart_from_a_container():
 
 
 if __name__ == "__main__":
-    test_full_subset_same_name_not_renamed()
-    test_identical_signature_kept()
-    test_distinct_inner_name_kept()
-    test_root_argument_never_renamed()
-    test_pass_returns_rename_count()
-    test_no_mutation_when_nothing_applies()
-    test_distinct_inner_name_no_mutation()
-    test_every_name_owns_one_signature_after_pass()
-    test_renamed_descriptor_preserves_shape_strides_offset()
-    test_internal_occurrences_fully_rewritten()
-    test_inout_connector_renamed_on_both_sides()
-    test_new_name_avoids_existing_parent_name()
-    test_three_level_nesting_all_renamed_uniquely()
-    test_a_nested_return_is_not_renamed_into_the_return_namespace()
-    test_scalar_connector_not_renamed()
-    test_renamed_return_value_leaves_the_tuple_return_prefix()
-    test_a_renamed_container_is_renamed_in_the_loop_labels_too()
     for k in ("trisolv", "lu", "ludcmp"):
         test_uninlined_kernel_no_duplicate_idx(k)
+    test_three_nested_layouts_of_one_name_have_three_helpers()
     test_helper_is_named_apart_from_a_container()
     print("ok")

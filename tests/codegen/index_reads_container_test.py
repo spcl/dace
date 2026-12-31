@@ -58,6 +58,32 @@ def test_an_index_reads_a_persistent_container(use):
     assert np.array_equal(B, np.arange(SIZE) + 3)
 
 
+def test_an_index_reads_an_index_that_reads_a_container():
+    """``B[i] = A[i + outer[inner[1, 0]]]`` from one memlet, with both index containers persistent."""
+    sdfg = dace.SDFG("index_reads_container_twice")
+    sdfg.add_array("A", [2 * SIZE], dace.float64)
+    sdfg.add_array("B", [SIZE], dace.float64)
+    copy, state = sdfg.add_state(is_start_block=True), sdfg.add_state()
+    sdfg.add_edge(copy, state, dace.InterstateEdge())
+    for name, shape, dtype in (("inner", [2, 2], dace.int32), ("outer", [4], dace.int64)):
+        sdfg.add_array(name, shape, dtype)
+        sdfg.add_transient(f"saved_{name}", shape, dtype, lifetime=dace.AllocationLifetime.Persistent)
+        copy.add_nedge(copy.add_read(name), copy.add_write(f"saved_{name}"), sdfg.make_array_memlet(name))
+    state.add_mapped_tasklet(
+        "shift",
+        dict(i=f"0:{SIZE}"),
+        dict(a=element("A", "i + saved_outer[saved_inner[1, 0]]")),
+        "b = a",
+        dict(b=Memlet("B[i]")),
+        external_edges=True,
+    )
+    B = np.zeros(SIZE)
+    inner = np.array([[0, 1], [3, 2]], dtype=np.int32)
+    sdfg(A=np.arange(2.0 * SIZE), B=B, inner=inner, outer=np.array([0, 1, 2, 5]))
+    assert np.array_equal(B, np.arange(SIZE) + 5)
+
+
 if __name__ == "__main__":
+    test_an_index_reads_an_index_that_reads_a_container()
     for use in ("memlet", "pointer", "copy", "interstate_edge"):
         test_an_index_reads_a_persistent_container(use)

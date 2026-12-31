@@ -183,6 +183,10 @@ def test_warp_reduction_into_a_length_one_array_writes_a_value():
     (out,) = state.out_edges(fold)
     assert not out.data.dynamic and out.data.wcr is None
     assert fold.out_connectors["__out"] == dace.float64
+    # The lanes fold their partials by shuffles in the graph, and each adds the total to the accumulator
+    assert fold.language == dace.Language.Python
+    shuffles = [n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet) and n.label == "warp_shuffle"]
+    assert len(shuffles) == 5
 
 
 @pytest.mark.gpu
@@ -236,7 +240,7 @@ def test_warp_reduction_leaving_the_kernel_counts_the_global_once():
         for node, parent in sdfg.all_nodes_recursive()
         if isinstance(node, dace.nodes.Tasklet) and node.label == "lanereduce"
     )
-    assert "__start = __acc" in fold.code.as_string
+    assert fold.language == dace.Language.Python and fold.code.as_string.count("__acc") == 1
 
     m, n = 37, 300
     rng = np.random.default_rng(0)

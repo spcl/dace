@@ -60,7 +60,8 @@ def test_the_kernel_and_the_launch_take_the_value(source, implementation, backen
     ):
         objects = program(source).generate_code()
     device = next(obj.clean_code for obj in objects if obj.title == "CUDA")
-    assert "ends" not in re.sub(r"range_elements\w*", "", device)
+    # The index helper of ``ends`` may stand in the file of every target
+    assert "ends" not in re.sub(r"range_elements\w*|\bends_idx\b", "", device)
     signature = re.search(r"__global__ void[^\n]*?(\w*kernel\w*)\(([^)]*)\)", device)
     for name in "rc":
         assert re.search(rf"const int64_t {name}(_\d+)?\b", signature[2]), signature[0]

@@ -3,18 +3,16 @@
 """``Norm2``: Fortran ``NORM2(X [, DIM])``, ``sqrt(sum(X**2))`` over the whole array or along ``DIM``."""
 
 import dace
-from dace import SDFG, SDFGState, data, dtypes, library, properties
+from dace import SDFG, SDFGState, library, properties
 from dace import memlet as mm
-from dace.codegen.common import global_code_id, sym2cpp
+from dace.codegen.common import global_code_id
 from dace.frontend.common import op_repository as oprepo
 from dace.libraries.standard import block_reduce
 from dace.libraries.standard.block_reduce import (
     BLOCK_COLLECTIVE_THREADS,
-    block_redop,
-    block_reduce_code,
-    block_tasklet_sdfg,
+    add_block_fold,
     in_kernel_block_or,
-    linear_element,
+    operand_sdfg,
 )
 from dace.libraries.standard.environments.cub import BlockCollectives
 from dace.libraries.standard.helper import (
@@ -24,6 +22,7 @@ from dace.libraries.standard.helper import (
     map_ranges,
     reduced_coordinates,
 )
+from dace.libraries.standard.pure_components import element
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.transformation import ExpandTransformation
@@ -83,24 +82,24 @@ class ExpandNorm2CUDABlock(ExpandTransformation):
     def expansion(node, parent_state, parent_sdfg, **kwargs):
 
         ExpandNorm2CUDABlock.environments = [BlockCollectives]
-        idstr = global_code_id(parent_sdfg, parent_state, node)
-
-        def code(arrays: dict[str, data.Data]) -> str:
-            ctype = arrays["_out"].dtype.ctype
-            element = linear_element("__b_x", arrays["_x"], "__bri")
-            fold = block_reduce_code(
-                idstr=idstr,
-                ctype=ctype,
-                lanes=BLOCK_COLLECTIVE_THREADS,
-                count_expr=sym2cpp(prod(arrays["_x"].shape)),
-                element_expr=f"static_cast<{ctype}>(({element}) * ({element}))",
-                redop=block_redop(dtypes.ReductionType.Sum, ctype),
-                identity=f"static_cast<{ctype}>(0)",
-                out_expr="__n2_sumsq",
-            )
-            return f"{ctype} __n2_sumsq;\n{fold}\n__b_out[0] = sqrt(__n2_sumsq);"
-
-        return block_tasklet_sdfg(node, parent_state, parent_sdfg, code)
+        sdfg = operand_sdfg(node, parent_state, parent_sdfg)
+        state = sdfg.add_state(f"{node.label}_block_state")
+        _, leave, squares = add_block_fold(
+            state,
+            node.label,
+            global_code_id(parent_sdfg, parent_state, node),
+            BLOCK_COLLECTIVE_THREADS,
+            prod(sdfg.arrays["_x"].shape),
+            lambda index: {"__lane_in": dace.Memlet(element(sdfg, "_x", index))},
+            "__lane_in * __lane_in",
+            "lambda a, b: a + b",
+            sdfg.arrays["_out"].dtype,
+            0,
+        )
+        root = state.add_tasklet("root", {"__squares"}, {"__root"}, "__root = sqrt(__squares)")
+        state.add_edge(squares, None, root, "__squares", dace.Memlet(f"{squares.data}[0]"))
+        state.add_memlet_path(root, leave, state.add_write("_out"), src_conn="__root", memlet=dace.Memlet("_out[0]"))
+        return sdfg
 
 
 @library.node

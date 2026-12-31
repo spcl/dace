@@ -60,7 +60,7 @@ from dace.transformation.passes.analysis.loop_analysis import counter_used_outsi
 from dace.transformation.passes.analysis.scatter_reductions import one_element
 from dace.transformation.passes.canonicalize.annotate_loop_kinds import MAP_DIMENSIONS, PARALLEL
 from dace.transformation.passes.cpu_specialization.decide_cpu_parallel_axes import NESTED_REASON
-from dace.transformation.passes.inline_tasklet_connectors import share_memory_through_view
+from dace.transformation.passes.inline_tasklet_connectors import may_overlap
 from dace.transformation.passes.mark_simd_maps import lanes_fold_apart
 from dace.utils import find_new_name
 
@@ -660,13 +660,6 @@ def parenthesized_ptr(expr: str) -> str:
     return expr if expr.isidentifier() else f"({expr})"
 
 
-def index_expr_nodes(slicenode: ast.AST) -> list[ast.AST]:
-    """The per-dimension index expressions of a subscript's slice."""
-    if isinstance(slicenode, ast.Tuple):
-        return list(slicenode.elts)
-    return [slicenode]
-
-
 # Not registered with the target registry: ``dace.codegen.codegen.generate_code`` selects it for
 # ``compiler.cpu.implementation = experimental_readable``, and registering would instantiate it twice.
 class ExperimentalCPUCodeGen(CPUCodeGen):
@@ -765,6 +758,10 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
     def map_scope_needs_brace(self, sdfg, state_dfg, node: nodes.MapEntry) -> bool:
         """Whether the map's ``{ }`` scope bounds a declaration; without one the braces only nest."""
         if dynamic_map_inputs(state_dfg, node):
+            return True
+        if (
+            node.map.schedule in dtypes.GPU_SCHEDULES
+        ):  # the legacy GPU generator opens it and leaves the end to this one
             return True
         if node.map.schedule == dtypes.ScheduleType.CPU_Persistent:
             return True
@@ -964,7 +961,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             if line:
                 # Only here is the line known to be brace-free, the one place a fused declaration is visible.
                 line = self.explicit_store_conversion(cfg, state_id, node, line)
-                line = self.fuse_pending_decl(node, line)
+                line = self.fused_declaration(node) + line
                 self.emit_pending_late_decls(cfg, state_id, node, callsite_stream)
                 callsite_stream.write("%s%s\n" % (line, label), cfg, state_id, node)
                 return
@@ -1142,7 +1139,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             for write in state_dfg.out_edges(node):
                 if read.data.is_empty() or write.data.is_empty():
                     continue
-                if read.data.data != write.data.data and not share_memory_through_view(state_dfg, read, write):
+                if read.data.data != write.data.data and not may_overlap(state_dfg.sdfg, read.data, write.data):
                     continue
                 reads = [index for index, names in enumerate(statements) if read.dst_conn in names]
                 stores = [index for index, names in enumerate(statements) if write.src_conn in names]
@@ -1454,6 +1451,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         self._late_pending[(id(sdfg), ptrname)] = {
             "ctype": desc.dtype.ctype,
             "ptrname": ptrname,
+            "data": node.data,
             "setzero": setzero,
             "tasklets": {id(t) for t in scope_tasklets},
             "writers": writers,
@@ -1630,22 +1628,26 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
             names |= identifiers_in(code_blocks_of(value))
         return names
 
-    def fuse_pending_decl(self, tasklet, line: str) -> str:
-        """Fold a pending declaration into ``line``, the brace-free statement of ``tasklet`` (``x = expr;``
-        becomes ``T x = expr;``). Unchanged unless the text itself
-        spells the scalar's first write."""
-        for key, info in list(self._late_pending.items()):
-            if not info["fusable"] or id(tasklet) not in info["writers"]:
-                continue
-            ptrname = info["ptrname"]
-            assignment = re.match(r"%s\s*=([^=].*)" % re.escape(ptrname), line)
-            if assignment is None or re.search(r"\b%s\b" % re.escape(ptrname), assignment.group(1)):
-                continue
-            del self._late_pending[key]
-            # The only writer of a scalar no other scope sees: written once, then only read
-            const = "const " if len(info["writers"]) == 1 else ""
-            return "%s%s %s" % (const, info["ctype"], line)
-        return line
+    def fused_declaration(self, tasklet: nodes.Tasklet) -> str:
+        """The pending declaration that the single statement of ``tasklet`` carries (``T x = expr;``), ``""`` if
+        there is none: only a plain assignment to the scalar that does not read it is its definition."""
+        stmt = tasklet.code.code[0]
+        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+            return ""
+        target = rname(stmt.targets[0])
+        # ``x = IT(c, v)`` prints as ``if (c) { x = v; }``
+        if {n.id for n in ast.walk(stmt.value) if isinstance(n, ast.Name)} & {
+            target,
+            cppunparse.CONDITIONAL_WRITE_FUNC,
+        }:
+            return ""
+        for key, info in self._late_pending.items():
+            if info["fusable"] and info["data"] == target and id(tasklet) in info["writers"]:
+                del self._late_pending[key]
+                # The only writer of a scalar no other scope sees: written once, then only read
+                const = "const " if len(info["writers"]) == 1 else ""
+                return f"{const}{info['ctype']} "
+        return ""
 
     def emit_pending_late_decls(self, cfg, state_id, tasklet, callsite_stream) -> None:
         """Emit before ``tasklet`` the deferred ``T x;`` of every scalar it uses first."""
@@ -1707,8 +1709,8 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 return defined_type == DefinedType.Scalar
         return isinstance(desc, dt.Scalar) and desc.storage != dtypes.StorageType.GPU_Global
 
-    def unshadowed_helper_name(self, fnname: str, registry: dict[str, str]) -> str:
-        """``fnname``, or a fresh name when a container, symbol or constant of the program is called ``fnname``:
+    def helper_name(self, name: str) -> str:
+        """``name``, or a fresh name if another helper, or a container, symbol or constant of the program, has it:
         helpers are file-scope functions, so a parameter or local of the same name shadows them at every call."""
         if self._program_names is None:
             self._program_names = {
@@ -1717,9 +1719,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
                 for names in (sd.arrays, sd.symbols, sd.constants)
                 for name in names
             }
-        if fnname not in self._program_names:
-            return fnname
-        return find_new_name(fnname, self._program_names | registry.keys())
+        return find_new_name(name, self._program_names | self._index_functions.keys() | self._size_functions.keys())
 
     def _register_index_function(self, data_name: str, desc):
         # Register the ``<name>_idx`` helper once per signature; return (name, extra symbol names).
@@ -1736,10 +1736,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if key in self._index_sig_to_name:
             return self._index_sig_to_name[key], extra_names
 
-        fnname = base + "_idx"
-        if fnname in self._index_functions:  # same name, different signature
-            fnname = "%s_%dd_%d_idx" % (base, ndim, len(self._index_sig_to_name))
-        fnname = self.unshadowed_helper_name(fnname, self._index_functions)
+        fnname = self.helper_name(base + "_idx")
         self._index_sig_to_name[key] = fnname
 
         dim_syms = [symbolic.symbol(name) for name in index_parameter_names(ndim, extra_names)]
@@ -1775,10 +1772,7 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         if key in self._size_sig_to_name:
             return self._size_sig_to_name[key], call_args
 
-        fnname = base + "_size"
-        if fnname in self._size_functions:  # same name, different signature
-            fnname = "%s_%d_size" % (base, len(self._size_sig_to_name))
-        fnname = self.unshadowed_helper_name(fnname, self._size_functions)
+        fnname = self.helper_name(base + "_size")
         self._size_sig_to_name[key] = fnname
 
         self._size_functions[fnname] = format_index_helper(
@@ -4194,22 +4188,6 @@ class ExperimentalCPUCodeGen(CPUCodeGen):
         return (cfg.cfg_id, state_id, state_dfg.node_id(entry))
 
 
-class NestedMultiDimSubscriptLowerer(ast.NodeTransformer):
-    """Rewrites a nested multi-dim subscript (``idx[i, j]``) inside an index expression to its
-    ``<array>_idx`` text. Left as a ``Tuple`` slice it would lower to ``std::make_tuple``; a rank-1 nested
-    subscript already round-trips and is left alone."""
-
-    def __init__(self, remover: "ReadableKeywordRemover"):
-        self.remover = remover
-
-    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
-        if isinstance(node.slice, ast.Tuple) and self.remover._is_bare_data(rname(node)):
-            access = self.remover._bare_access(node)
-            if access is not None:
-                return ast.copy_location(ast.Name(id=access), node)
-        return self.generic_visit(node)
-
-
 class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
     """The classic keyword remover that also lowers direct array accesses (``A[i, j]`` for ``A`` in
     ``sdfg.arrays``, left by InlineTaskletConnectors) to ``A[A_idx(i, j, ...)]``."""
@@ -4241,12 +4219,24 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
             return self.codegen.ptr(name, desc, self.sdfg)
         if not isinstance(node, ast.Subscript):
             return None
-        indices = self._index_list(node.slice)
+        indices = self.index_list(node.slice)
         if len(indices) != info.ndim:
             return None
-        # An index that reads a container (``A[i + off[0]]``) names it as the generated code does.
-        indices = [cpp.containers_by_pointer(self.sdfg, symbolic.pystr_to_symbolic(ix), self.codegen) for ix in indices]
-        return format_index_access(info, indices)
+        info = info._replace(wide=functools.partial(self.wide_operand, info.wide))
+        return self._expand_nested(format_index_access(info, indices))
+
+    def wide_operand(self, wide: Callable[[str], bool], name: str) -> bool:
+        """``wide``, which also knows the placeholder of a nested access by the type of its container."""
+        if name not in self._nested_subscripts:
+            return wide(name)
+        dtype = self.operand_dtypes.get(self._nested_subscripts[name])
+        return dtype in dtypes.INT_TYPES and dtype.bytes >= 8
+
+    def direct_access(self, text: str, data_name: str, node: ast.AST) -> ast.AST:
+        """The C++ access ``text`` of ``data_name`` in place of ``node``, with its type noted for the unparser."""
+        self.operand_dtypes[text] = self.sdfg.arrays[data_name].dtype
+        hidden = self._slice_depth > 0 and not text.isidentifier()
+        return ast.copy_location(ast.Name(id=self._hide_nested(text) if hidden else text), node)
 
     def visit_Assign(self, node: ast.Assign) -> ast.AST:
         # A chained assignment (``old = conn = value``) passes the last target on: the others, inlined data
@@ -4258,6 +4248,8 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
             return super().visit_Assign(node)
         # A bare-data target is never WCR. One statement, so the unparser does not declare the LHS ``auto``.
         value = self.visit(astutils.copy_tree(node.value))
+        if self.struct_initializer is not None:
+            value = self.struct_initializer.visit(value)  # printed below, ahead of the caller's own visit
         lhs = self._bare_access(target_node)
         if lhs is None:
             return self.generic_visit(node)
@@ -4277,8 +4269,7 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
         access = self._bare_access(node)
         if access is None:
             return self.generic_visit(node)
-        self.operand_dtypes[access] = self.sdfg.arrays[target].dtype
-        return ast.copy_location(ast.Name(id=access), node)
+        return self.direct_access(access, target, node)
 
     def visit_Name(self, node: ast.Name) -> ast.AST:
         name = rname(node)
@@ -4286,10 +4277,15 @@ class ReadableKeywordRemover(cpp.DaCeKeywordRemover):
             desc = self.sdfg.arrays[name]
             ptrname = self.codegen.ptr(name, desc, self.sdfg)
             if self.codegen._is_value_scalar(ptrname, desc):
-                self.operand_dtypes[ptrname] = desc.dtype
-                return ast.copy_location(ast.Name(id=ptrname), node)
+                return self.direct_access(ptrname, name, node)
         return super().visit_Name(node)
 
-    def _index_list(self, slicenode: ast.AST) -> list[str]:
-        lowerer = NestedMultiDimSubscriptLowerer(self)
-        return [ast.unparse(lowerer.visit(astutils.copy_tree(e))) for e in index_expr_nodes(slicenode)]
+    def index_list(self, slicenode: ast.AST) -> list[sympy.Basic]:
+        """Each index of a subscript, with the accesses inside it as placeholders (:meth:`_hide_nested`)."""
+        indices = slicenode.elts if isinstance(slicenode, ast.Tuple) else [slicenode]
+        self._slice_depth += 1
+        try:
+            visited = [self.visit(astutils.copy_tree(index)) for index in indices]
+        finally:
+            self._slice_depth -= 1
+        return [symbolic.pystr_to_symbolic(ast.unparse(index)) for index in visited]

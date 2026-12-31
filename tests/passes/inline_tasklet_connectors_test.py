@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 import dace
+import dace.sdfg.infer_types
 from dace.codegen import codegen
 from dace.sdfg import nodes as dnodes
 from dace.transformation.passes.inline_tasklet_connectors import InlineTaskletConnectors
@@ -239,7 +240,7 @@ def test_a_container_named_like_a_python_keyword_is_not_inlined():
 
 @readable_cpu_generator
 def test_the_writer_and_the_reader_of_a_transient_agree():
-    """A container is inlined in its reader only if its writer is inlined too, checked on the generated code."""
+    """The transient is declared although its writer keeps the copy of another connector."""
 
     sdfg = keyword_named_input_sdfg()
     code = [obj for obj in codegen.generate_code(sdfg) if obj.language == "cpp"][0].clean_code
@@ -290,10 +291,35 @@ def test_a_cpp_reader_keeps_no_copy_of_an_argument_in_other_tasklets():
 
 
 @readable_cpu_generator
-def test_a_cpp_reader_keeps_a_transient_classic_everywhere():
+def test_a_cpp_reader_keeps_no_copy_of_a_transient_in_other_tasklets():
     sdfg, double = argument_with_a_cpp_reader(transient=True)
     InlineTaskletConnectors().apply_pass(sdfg, {})
-    assert "A[" not in double.code.as_string, double.code.as_string
+    assert "A[i]" in double.code.as_string, double.code.as_string
+
+
+@pytest.mark.parametrize("python_writes", [False, True])
+def test_a_scalar_between_a_cpp_and_a_python_tasklet_is_declared_before_both(python_writes):
+    """The first tasklet declares the scalar whether it accesses it directly or through a copy."""
+    sdfg = dace.SDFG(f"scalar_between_languages_{python_writes}")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("m", {"i": "0:8"})
+    s = state.add_access("s")
+    languages = [dace.Language.Python, dace.Language.CPP]
+    if not python_writes:
+        languages.reverse()
+    first = state.add_tasklet("first", {"a"}, {"o"}, "o = a + 1;", language=languages[0])
+    second = state.add_tasklet("second", {"p"}, {"b"}, "b = p * 2;", language=languages[1])
+    state.add_memlet_path(state.add_read("A"), entry, first, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(first, "o", s, None, dace.Memlet("s[0]"))
+    state.add_edge(s, None, second, "p", dace.Memlet("s[0]"))
+    state.add_memlet_path(second, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet("B[i]"))
+    a, b = np.arange(8.0), np.zeros(8)
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        sdfg(A=a, B=b)
+    assert np.array_equal(b, 2 * (a + 1))
 
 
 @readable_cpu_generator
@@ -381,6 +407,96 @@ def test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(language, th
     assert (x[0], y[0]) == (4.0, 6.0)
 
 
+@readable_cpu_generator
+def test_a_direct_access_has_the_index_that_code_generation_lowered():
+    """Powers and divisions of a memlet become integer operations before the body names the element."""
+    sdfg = dace.SDFG("direct_access_lowered_index")
+    sdfg.add_array("A", [16], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_state().add_mapped_tasklet(
+        "read",
+        {"k": "0:4"},
+        {"a": dace.Memlet("A[2**k + k // 2]")},
+        "b = a",
+        {"b": dace.Memlet("B[k]")},
+        external_edges=True,
+    )
+    code = next(o for o in codegen.generate_code(copy.deepcopy(sdfg)) if o.language == "cpp").clean_code
+    line = next(line for line in code.splitlines() if "B[" in line and "=" in line)
+    assert "ipow(" in line and "py_floor" not in line, line
+    a, b, k = np.arange(16.0), np.zeros(4), np.arange(4)
+    sdfg(A=a, B=b)
+    assert np.array_equal(b, a[2**k + k // 2])
+
+
+def test_a_conditional_store_through_a_dynamic_memlet_is_direct():
+    """The store stays where the body makes it: an element the condition skips keeps its value."""
+    sdfg = dace.SDFG("direct_dynamic_store")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [8], dace.float64)
+    tasklet, _, _ = sdfg.add_state().add_mapped_tasklet(
+        "store",
+        {"i": "0:8"},
+        {"a": dace.Memlet("A[i]")},
+        "if a > 3:\n    b = a",
+        {"b": dace.Memlet("B[i]", dynamic=True)},
+        external_edges=True,
+    )
+    dace.sdfg.infer_types.infer_connector_types(sdfg)
+    direct = copy.deepcopy(sdfg)
+    InlineTaskletConnectors().apply_pass(direct, {})
+    body = next(t for t in tasklets(direct) if t.label == tasklet.label).code.as_string
+    assert "B[i] = A[i]" in body, body
+    a, b = np.arange(8.0), np.full(8, -1.0)
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        sdfg(A=a, B=b)
+    assert np.array_equal(b, np.where(a > 3, a, -1.0))
+
+
+@pytest.mark.parametrize("second", ["A", "B"])
+def test_an_element_read_through_a_reference_is_direct(second):
+    """The reference points to ``A`` or to ``B``, which only the generated code knows."""
+    sdfg = dace.SDFG(f"direct_reference_{second}")
+    for name in ("A", "B", "C"):
+        sdfg.add_array(name, [8], dace.float64)
+    sdfg.add_reference("ref", [8], dace.float64)
+    bind = sdfg.add_state()
+    bind.add_edge(bind.add_read(second), None, bind.add_write("ref"), "set", dace.Memlet(f"{second}[0:8]"))
+    use = sdfg.add_state_after(bind)
+    tasklet, _, _ = use.add_mapped_tasklet(
+        "use",
+        {"i": "0:8"},
+        {"r": dace.Memlet("ref[i]")},
+        "c = r + 1",
+        {"c": dace.Memlet("C[i]")},
+        external_edges=True,
+    )
+    direct = copy.deepcopy(sdfg)
+    InlineTaskletConnectors().apply_pass(direct, {})
+    body = next(t for t in tasklets(direct) if t.label == tasklet.label).code.as_string
+    assert "ref[i]" in body, body
+    a, b, c = np.arange(8.0), np.arange(8.0) * 10, np.zeros(8)
+    with dace.config.set_temporary("compiler", "cpu", "implementation", value="experimental_readable"):
+        sdfg(A=a, B=b, C=c)
+    assert np.array_equal(c, (a if second == "A" else b) + 1)
+
+
+@pytest.mark.parametrize("may_alias", [False, True])
+def test_a_read_after_a_store_to_an_array_that_may_alias_keeps_its_copy(may_alias):
+    sdfg = dace.SDFG("stored_then_read_alias")
+    for name in ("X", "O"):
+        sdfg.add_array(name, [8], dace.float64, may_alias=may_alias)
+    sdfg.add_array("Y", [8], dace.float64)
+    state = sdfg.add_state()
+    tasklet = state.add_tasklet("body", {"x"}, {"o", "y"}, "o = x + 1\ny = x * 2")
+    state.add_edge(state.add_read("X"), None, tasklet, "x", dace.Memlet("X[0]"))
+    state.add_edge(tasklet, "o", state.add_write("O"), None, dace.Memlet("O[0]"))
+    state.add_edge(tasklet, "y", state.add_write("Y"), None, dace.Memlet("Y[0]"))
+    sdfg.validate()
+    InlineTaskletConnectors().apply_pass(sdfg, {})
+    assert ("X[0]" in tasklet.code.as_string) == (not may_alias), tasklet.code.as_string
+
+
 # Reproducer (never remove): a tasklet local named like the container it reads did not compile (4386076e5f)
 def test_a_local_named_like_the_container_keeps_the_copy():
     sdfg = dace.SDFG("local_named_like_container")
@@ -413,12 +529,20 @@ if __name__ == "__main__":
     test_a_read_that_precedes_the_aliased_write_is_inlined()
     test_a_read_after_the_aliased_write_inside_one_branch_keeps_its_copy()
     test_a_cpp_reader_keeps_no_copy_of_an_argument_in_other_tasklets()
-    test_a_cpp_reader_keeps_a_transient_classic_everywhere()
+    test_a_cpp_reader_keeps_no_copy_of_a_transient_in_other_tasklets()
+    test_a_scalar_between_a_cpp_and_a_python_tasklet_is_declared_before_both(False)
+    test_a_scalar_between_a_cpp_and_a_python_tasklet_is_declared_before_both(True)
     test_an_argument_inlined_next_to_a_cpp_reader_computes()
     test_a_value_read_before_a_cpp_tasklet_overwrites_its_element_stays_the_old_one()
     test_a_read_after_a_dynamic_write_of_its_element_keeps_its_copy()
     for through_view in (False, True):
         test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(dace.Language.Python, through_view)
         test_a_read_after_a_store_to_the_same_memory_sees_the_old_value(dace.Language.CPP, through_view)
+    test_a_direct_access_has_the_index_that_code_generation_lowered()
+    test_a_conditional_store_through_a_dynamic_memlet_is_direct()
+    test_an_element_read_through_a_reference_is_direct("A")
+    test_an_element_read_through_a_reference_is_direct("B")
+    test_a_read_after_a_store_to_an_array_that_may_alias_keeps_its_copy(False)
+    test_a_read_after_a_store_to_an_array_that_may_alias_keeps_its_copy(True)
     test_a_local_named_like_the_container_keeps_the_copy()
     print("ok")

@@ -16,6 +16,7 @@ from dace.libraries.standard.block_reduce import in_kernel_block_implementation
 from dace.libraries.standard.nodes.arg_reduce import ArgReduce
 from dace.libraries.standard.nodes.find_first import FindFirst
 from dace.sdfg import nodes
+from dace.sdfg.state import LoopRegion
 
 R = dace.symbol("R", dtype=dace.int64)
 N = dace.symbol("N", dtype=dace.int64)
@@ -69,6 +70,7 @@ def find_first_kernel():
 
 
 def expanded_tasklet(sdfg: dace.SDFG) -> nodes.Tasklet:
+    """The one tasklet with the library call of the expanded node."""
     sdfg.expand_library_nodes()
     lanes = [
         n
@@ -76,7 +78,11 @@ def expanded_tasklet(sdfg: dace.SDFG) -> nodes.Tasklet:
         if isinstance(n, nodes.MapEntry) and n.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock
     ]
     assert [lane.map.range.size()[0] for lane in lanes] == [256], "one lane map of the collective's width"
-    (tasklet,) = [n for n, parent in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet)]
+    (tasklet,) = [
+        n
+        for n, parent in sdfg.all_nodes_recursive()
+        if isinstance(n, nodes.Tasklet) and n.language == dtypes.Language.CPP
+    ]
     return tasklet
 
 
@@ -90,6 +96,26 @@ def test_an_in_kernel_node_lowers_to_one_block_collective_by_default(build):
 def test_an_argmax_breaks_ties_with_the_shared_pair_fold():
     sdfg, state = argmax_kernel()
     assert "dace::arg_max_combine(__arl, __arr)" in expanded_tasklet(sdfg).code.as_string
+
+
+@pytest.mark.parametrize("op, tie", [("max", "first"), ("min", "first"), ("max", "last"), ("min", "last")])
+def test_the_lanes_of_an_extreme_step_through_the_row_in_the_graph(op, tie):
+    """The loop over a lane's elements is a loop region with the guard of the sequential source."""
+    sdfg, state = argmax_kernel()
+    node = next(n for n in state.nodes() if isinstance(n, ArgReduce))
+    node.op, node.tie = op, tie
+    assert "for (" not in expanded_tasklet(sdfg).code.as_string
+    sdfg.validate()
+    (loop,) = [
+        region
+        for nested in sdfg.all_sdfgs_recursive()
+        for region in nested.all_control_flow_regions()
+        if isinstance(region, LoopRegion)
+    ]
+    assert loop.update_statement.as_string.replace(" ", "").strip("()").endswith("+256")
+    (step,) = [n for s in loop.states() for n in s.nodes() if isinstance(n, nodes.Tasklet)]
+    guard = {"max": ">", "min": "<"}[op] + ("=" if tie == "last" else "")
+    assert step.language == dtypes.Language.Python and f"__x {guard} __v" in step.code.as_string
 
 
 def test_a_search_stops_at_the_first_block_step_with_a_hit():
@@ -164,6 +190,33 @@ def test_row_argmax_in_a_kernel_matches_numpy_with_ties():
 
 
 @pytest.mark.gpu
+@pytest.mark.parametrize("tie", ["first", "last"])
+def test_row_argmax_in_a_kernel_follows_the_sequential_loop_on_nan_and_ties(tie):
+    """A NaN in front is never replaced, and one further on is never taken, in whichever lane it falls."""
+    import cupy
+
+    sdfg, state = argmax_kernel()
+    next(n for n in state.nodes() if isinstance(n, ArgReduce)).tie = tie
+    rows, n = 4, 1000
+    a = np.random.default_rng(3).integers(0, 9, (rows, n)).astype(np.float64)
+    a[0, 0] = np.nan
+    a[1, 5] = np.nan  # the first element of its lane
+    a[2, 5 + 256] = np.nan  # a later element of its lane
+    a[3, 1:] = np.nan
+    want = []
+    for row in a:
+        at = 0
+        for i in range(1, n):
+            if row[i] > row[at] or (tie == "last" and row[i] == row[at]):
+                at = i
+        want.append(at)
+    val, idx = cupy.zeros(rows), cupy.zeros(rows, dtype=np.int64)
+    sdfg(A=cupy.asarray(a), val=val, idx=idx, R=rows, N=n)
+    assert idx.get().tolist() == want
+    np.testing.assert_array_equal(val.get(), a[np.arange(rows), want])
+
+
+@pytest.mark.gpu
 def test_row_find_first_in_a_kernel_matches_numpy():
     import cupy
 
@@ -208,8 +261,13 @@ if __name__ == "__main__":
     for build in (argmax_kernel, find_first_kernel):
         test_an_in_kernel_node_lowers_to_one_block_collective_by_default(build)
     test_an_argmax_breaks_ties_with_the_shared_pair_fold()
+    for op in ("max", "min"):
+        for tie in ("first", "last"):
+            test_the_lanes_of_an_extreme_step_through_the_row_in_the_graph(op, tie)
     test_a_search_stops_at_the_first_block_step_with_a_hit()
     test_a_node_in_thread_level_code_keeps_its_per_thread_lowering()
     test_row_argmax_in_a_kernel_matches_numpy_with_ties()
+    for tie in ("first", "last"):
+        test_row_argmax_in_a_kernel_follows_the_sequential_loop_on_nan_and_ties(tie)
     test_row_find_first_in_a_kernel_matches_numpy()
     test_a_complex_block_reduce_starts_from_a_cpp_identity()

@@ -34,11 +34,11 @@ def gemm_per_block(name: str, m: int, n: int, k: int, trans_b: bool, alpha, beta
 
 
 def block_code(sdfg: dace.SDFG) -> str:
-    """The one tasklet of the expanded block GEMM."""
+    """The C++ tasklets of the expanded block GEMM."""
     sdfg.expand_library_nodes()
     sdfg.validate()
-    (code,) = [n.code.as_string for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
-    return code
+    tasklets = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet)]
+    return "\n".join(n.code.as_string for n in tasklets if n.language == dace.Language.CPP)
 
 
 def test_a_gemm_in_a_kernel_lowers_to_tiles_or_per_element_reductions_on_the_block():
@@ -52,8 +52,15 @@ def test_a_gemm_in_a_kernel_lowers_to_tiles_or_per_element_reductions_on_the_blo
         for n, _ in sdfg.all_nodes_recursive()
         if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.ScheduleType.GPU_ThreadBlock
     ]
-    assert [lane.range.size()[0] for lane in lanes] == [256]
+    # One lane map per way to compute C, in the two branches of a condition
+    assert [lane.range.size()[0] for lane in lanes] == [256, 256]
     assert "__gsa" in code and "BlockReduce" in code
+    shares = [
+        n.map
+        for n, _ in sdfg.all_nodes_recursive()
+        if isinstance(n, dace.nodes.MapEntry) and n.map.schedule == dace.ScheduleType.Sequential
+    ]
+    assert [share.range[0][2] for share in shares] == [256]
 
 
 @pytest.mark.gpu
@@ -111,7 +118,7 @@ def test_a_real_operand_of_a_complex_gemm_on_the_block_is_read_as_it_is():
     node.implementation = "CUDA (block strided)"
     block_code(sdfg)
     schedules = [n.map.schedule for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
-    assert schedules == [dace.ScheduleType.GPU_Device, dace.ScheduleType.GPU_ThreadBlock]
+    assert schedules.count(dace.ScheduleType.GPU_Device) == 1
 
 
 @pytest.mark.gpu

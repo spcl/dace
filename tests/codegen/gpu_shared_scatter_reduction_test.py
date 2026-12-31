@@ -103,7 +103,9 @@ def test_a_subscripted_scatter_folds_into_the_slot_it_subscripts():
     """``o[ix] = v`` writes ``ix`` past the start of ``h``: the shared copy is updated there too, not at slot 0."""
     code = _device_code(tasklet_scatter())
     folds = [line for line in code.splitlines() if re.search(r"reduce_atomic\(h_gpu_block_private\w* \+ ", line)]
-    assert folds and all("idx_gpu[" in line.split("reduce_atomic(")[1].split(",")[0] for line in folds)
+    slots = [line.split("reduce_atomic(")[1].split(",")[0].split(" + ")[1] for line in folds]
+    # The slot is the element of ``idx`` itself or the connector that holds it
+    assert slots and all(slot == "ix" or slot.startswith("idx_gpu[") for slot in slots)
 
 
 # Reproducer: the capacity check ``M <= ...`` of a shared copy did not compile in a kernel that is not passed ``M``

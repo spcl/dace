@@ -13,8 +13,7 @@ Storage-aware lowering (the GPU ``Reduce`` expansions inspect their OUTPUT descr
 
 ITE (Custom) WCR: an ``a if a > b else b`` (argmax/argmin-style) reduction is a ``Custom`` reduction
 type; every GPU expansion must lower it as a device functor with a C++ ternary, never drop it or fall
-back to pure. ``ExpandReduceGPUAuto`` cannot express a Custom op through its ``dace::warpReduce``
-primitive, so it delegates to the CUB ``DeviceReduce`` functor path (carrying the CUB environments).
+back to pure. ``ExpandReduceGPUAuto`` has no neutral partial for a Custom op, so it delegates to the CUB ``DeviceReduce`` functor path (carrying the CUB environments).
 
 All tests are structural (build/expand/generate-code, inspect) -- none need a GPU.
 """
