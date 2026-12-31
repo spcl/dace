@@ -72,6 +72,16 @@ def store_is_superseded(
     )
 
 
+def tied_to_nested_sdfg(graph: SDFGState, accesses: list[nodes.AccessNode]) -> bool:
+    """Whether a connector that is both input and output of a nested SDFG reaches one of the ``accesses``."""
+    ends = [(path[0].src, path[0].src_conn) for a in accesses for path in map(graph.memlet_path, graph.in_edges(a))]
+    ends += [(path[-1].dst, path[-1].dst_conn) for a in accesses for path in map(graph.memlet_path, graph.out_edges(a))]
+    return any(
+        isinstance(node, nodes.NestedSDFG) and conn in node.in_connectors and conn in node.out_connectors
+        for node, conn in ends
+    )
+
+
 def same_connector(in_conn: str | None, out_conn: str | None) -> bool:
     """Whether the scope connectors ``IN_x`` and ``OUT_x`` pass the same data; an empty memlet has neither, and a
     dynamic map range connector is not an ``IN_`` connector."""
@@ -1457,6 +1467,15 @@ class SubgraphFusion(transformation.SubgraphTransformation):
                         else:
                             in_subset = ie.data.dst_subset
                             first_subset = ie.data.dst_subset
+
+                # A nested SDFG that reads and writes through one connector holds one container on both sides, so
+                # the data keeps its name: only the store out of the fused map is added
+                if tied_to_nested_sdfg(graph, accesses):
+                    for acc in intermediate_sinks[dname]:
+                        onode = store_through_exit(
+                            sdfg, graph, acc, dname, dcpy(in_subset), global_map_exit, onode, outer_facts
+                        )
+                    continue
 
                 # Create transient data corresponding to the union of the incoming subsets.
                 desc = sdfg.arrays[dname]

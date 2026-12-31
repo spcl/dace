@@ -3,6 +3,7 @@
 import numpy as np
 
 import dace
+from dace.sdfg import nodes
 from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import LoopRegion
 from dace.transformation.subgraph import SubgraphFusion
@@ -93,5 +94,54 @@ def test_fusion_into_nested_loop_region():
     assert np.allclose(B, 2 * A + 1)
 
 
+# Reproducer (never remove): SubgraphFusion renamed one side of a nested SDFG's in/out connector (blasst, dace_gpu_autoopt)
+def test_in_out_connector_keeps_its_container():
+    """An intermediate that a nested SDFG updates in place is not replaced by a fused-map transient."""
+    update = dace.SDFG("update")
+    update.add_array("A", [N], dace.float64)
+    update.add_symbol("i", dace.int64)
+    ustate = update.add_state("increment")
+    tasklet = ustate.add_tasklet("increment", {"x"}, {"y"}, "y = x + 1")
+    ustate.add_edge(ustate.add_read("A"), None, tasklet, "x", dace.Memlet("A[i]"))
+    ustate.add_edge(tasklet, "y", ustate.add_write("A"), None, dace.Memlet("A[i]"))
+
+    sdfg = dace.SDFG("fuse_in_place_update")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    state = sdfg.add_state("main")
+    mid = state.add_access("A")
+
+    entry, exit = state.add_map("produce", dict(i="0:N"))
+    node = state.add_nested_sdfg(update, {"A"}, {"A"}, symbol_mapping={"i": "i", "N": "N"})
+    state.add_memlet_path(state.add_read("A"), entry, node, dst_conn="A", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(node, exit, mid, src_conn="A", memlet=dace.Memlet("A[i]"))
+    state.add_mapped_tasklet(
+        "consume",
+        dict(i="0:N"),
+        dict(x=dace.Memlet("A[i]")),
+        "y = 2 * x",
+        dict(y=dace.Memlet("B[i]")),
+        external_edges=True,
+        input_nodes={"A": mid},
+    )
+    sdfg.validate()
+
+    subgraph = SubgraphView(state, state.nodes())
+    fusion = SubgraphFusion()
+    fusion.setup_match(subgraph)
+    assert fusion.can_be_applied(sdfg, subgraph)
+    fusion.apply(sdfg)
+    sdfg.validate()
+    assert sum(isinstance(n, nodes.MapEntry) for n in state.nodes()) == 1
+
+    A = np.random.rand(7)
+    expected = A + 1
+    B = np.zeros_like(A)
+    sdfg(A=A, B=B, N=7)
+    assert np.allclose(A, expected)
+    assert np.allclose(B, 2 * expected)
+
+
 if __name__ == "__main__":
     test_fusion_into_nested_loop_region()
+    test_in_out_connector_keeps_its_container()
