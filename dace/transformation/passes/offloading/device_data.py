@@ -210,7 +210,10 @@ def refuse_host_data_the_device_writes(sdfg: SDFG) -> None:
         and sdfg.arrays[name].storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
     ]
     if offenders:
-        raise ValueError(f"device code writes {offenders} in host memory, so the writes would be lost")
+        raise ValueError(
+            f"device code writes {offenders} in host memory, so the writes would be lost. If a copy with a WCR adds the "
+            "value of a kernel to one of them, add it in a tasklet instead: a transfer cannot accumulate"
+        )
 
 
 def device_resident(sdfg: SDFG) -> OrderedSet[str]:
