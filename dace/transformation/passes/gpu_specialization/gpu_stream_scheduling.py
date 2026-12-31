@@ -434,6 +434,33 @@ def sink_writes_host_visible_output(state) -> bool:
     return False
 
 
+def host_value_of_launch(edge, state: SDFGState) -> str | None:
+    """The host data on ``edge`` if a GPU kernel, or a nested SDFG that may launch one, takes it from an earlier state.
+    The host reads it when it launches the kernel, so the order of the GPU stream does not cover that read. What the
+    state of the launch writes itself, the generator waits for."""
+    if edge.data.is_empty() or both_within_gpu_kernel(state, edge.src, edge.dst):
+        return None
+    launches = isinstance(edge.dst, nodes.EntryNode) and edge.dst.schedule in dtypes.GPU_KERNEL_SCHEDULES
+    if not launches and not isinstance(edge.dst, nodes.NestedSDFG):
+        return None
+    if isinstance(edge.src, nodes.AccessNode) and state.in_degree(edge.src) > 0:
+        return None
+    desc = state.sdfg.arrays[edge.data.data]
+    if desc.dtype == dtypes.gpuStream_t or desc.storage in GPU_RESIDENT_STORAGES:
+        return None
+    # The kernel itself reads a pinned array, on the stream, but takes a pinned scalar by value
+    if desc.storage == dtypes.StorageType.CPU_Pinned and not isinstance(desc, data.Scalar):
+        return None
+    return edge.data.data
+
+
+def launches_read_gpu_written(block, gpu_written: OrderedSet) -> bool:
+    """Whether launching the kernels of ``block`` reads host data that GPU work writes."""
+    return any(
+        host_value_of_launch(edge, state) in gpu_written for state in block_states(block) for edge in state.edges()
+    )
+
+
 def pin_to_stream_zero(stream_users: list[nodes.Node]) -> dict[nodes.Node, int]:
     """Assign stream 0 to every node without a persisted stream, and report every node on stream 0."""
     for node in stream_users:
@@ -539,11 +566,11 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
     def splice_host_reads(self, level: SDFG, root: SDFG) -> OrderedSet:
         """Splice a sync state into every edge of ``level`` that follows GPU work the host waits on.
 
-        The host waits for stream 0 before it (a) reads data GPU work wrote, in a host block or in an interstate
-        condition or assignment, or (b) overwrites data queued GPU work still reads or writes. GPU work after GPU work
-        needs no sync: stream 0 runs it in order. So an edge ``src -> dst`` gets a sync state when ``src`` leaves GPU
-        work running and ``dst`` (or the edge) does (a) or (b), or when ``src`` leaves none, unsynchronized GPU work
-        precedes it, and ``dst`` (or the edge) does (a) or (b).
+        The host waits for stream 0 before it (a) reads data GPU work wrote, in a host block, a kernel launch or an
+        interstate condition or assignment, or (b) overwrites data queued GPU work still reads or writes. GPU work
+        after GPU work needs no sync: stream 0 runs it in order. So an edge ``src -> dst`` gets a sync state when
+        ``src`` leaves GPU work running and ``dst`` (or the edge) does (a) or (b), or when ``src`` leaves none,
+        unsynchronized GPU work precedes it, and ``dst`` (or the edge) does (a) or (b).
         """
         gpu_written = self._gpu_written if level is root else collect_gpu_written_arrays(level)
         edges_to_splice: list[tuple[AbstractControlFlowRegion, Any]] = []
@@ -569,7 +596,7 @@ class AutoGPUStreamScheduler(GPUStreamSchedulingStrategy):
                     dst, level, gpu_written
                 )
                 dst_host_reads, dst_host_writes = block_host_reads_and_writes(dst, level)
-                dst_reads_gpu = bool(dst_host_reads & gpu_written)
+                dst_reads_gpu = bool(dst_host_reads & gpu_written) or launches_read_gpu_written(dst, gpu_written)
                 if not leaves_gpu_work(src, frozenset(), synced_edges):
                     if isinstance(src, SDFGState) and classify_state_top_level(src) == NodeKind.MIXED:
                         continue
