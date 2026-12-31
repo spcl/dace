@@ -14,7 +14,6 @@ decided in Python, and the one header question that is not (does the tile-op GPU
 CUDA-toolkit-only include under hipcc?) the C preprocessor answers on its own.
 """
 
-import contextlib
 import os
 import pathlib
 import re
@@ -558,16 +557,11 @@ def test_the_gather_iterator_declares_a_std_random_access_category() -> None:
         )
 
 
-def generated_gpu_code(program, backend: str, mutate=None, implementation: str = None) -> str:
+def generated_gpu_code(program, backend: str) -> str:
     """Code for ``program`` lowered to the GPU under ``backend``, without compiling it."""
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(dace.config.set_temporary("compiler", "cuda", "backend", value=backend))
-        if implementation is not None:
-            stack.enter_context(dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation))
+    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
         sdfg = program.to_sdfg(simplify=True)
         sdfg.apply_gpu_transformations(validate=False, simplify=False)
-        if mutate is not None:
-            mutate(sdfg)
         return "\n".join(obj.clean_code for obj in sdfg.generate_code())
 
 
@@ -605,17 +599,23 @@ def persistent_kernel(x: dace.float32[SIZE_SYMBOL], b: dace.float32[SIZE_SYMBOL]
                 o = a + 1.0
 
 
-def make_outermost_map_persistent(sdfg) -> None:
-    for state in sdfg.states():
-        for scope in state.nodes():
-            if isinstance(scope, dace.sdfg.nodes.EntryNode) and state.entry_node(scope) is None:
-                scope.map.schedule = dtypes.ScheduleType.GPU_Persistent
+def persistent_kernel_code(backend: str) -> str:
+    sdfg = persistent_kernel.to_sdfg(simplify=True)
+    for desc in sdfg.arrays.values():
+        desc.storage = dtypes.StorageType.GPU_Global
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.sdfg.nodes.MapEntry):
+            is_grid = "ignore" in node.map.params
+            node.map.schedule = dtypes.ScheduleType.GPU_Persistent if is_grid else dtypes.ScheduleType.GPU_Device
+    with dace.config.set_temporary("compiler", "cuda", "backend", value=backend):
+        with dace.config.set_temporary("compiler", "cuda", "implementation", value="legacy"):
+            return "\n".join(obj.clean_code for obj in sdfg.generate_code())
 
 
 def test_the_grid_barrier_of_a_persistent_kernel_follows_the_backend() -> None:
     """A persistent kernel synchronizes its grid through cooperative groups under a cooperative launch of the
     selected backend, and names nothing in CUB's namespace."""
-    code = generated_gpu_code(persistent_kernel, "hip", make_outermost_map_persistent, implementation="legacy")
+    code = persistent_kernel_code("hip")
     assert "cooperative_groups::this_grid().sync();" in code, "no grid barrier was emitted; the test lowers nothing"
     assert "hipLaunchCooperativeKernel(" in code
     assert not BARE_CUB_NAMESPACE.findall(code), BARE_CUB_NAMESPACE.findall(code)
