@@ -47,7 +47,7 @@ def use_persistent_dynamic_schedules(sdfg: dace.SDFG) -> None:
             elif state.entry_node(state.entry_node(scope)) is None:
                 scope.map.schedule = ScheduleType.GPU_Device
             else:
-                scope.map.schedule = ScheduleType.GPU_ThreadBlock_Dynamic
+                scope.map.schedule = ScheduleType.GPU_ThreadBlock(dynamic=True)
 
 
 @pytest.mark.gpu
