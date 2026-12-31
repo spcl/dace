@@ -1051,7 +1051,7 @@ def test_custom_generator_with_break():
             cur -= 1
 
     @dace_inhibitor
-    def my_next(generator):
+    def my_next(generator) -> tuple[int, bool]:
         try:
             return next(generator), False
         except StopIteration:
