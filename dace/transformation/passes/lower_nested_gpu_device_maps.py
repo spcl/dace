@@ -285,6 +285,10 @@ def accesses_beside(
     included."""
     sdfg = state.sdfg
 
+    def read(name: str) -> tuple[tuple[SDFG, str], str]:
+        # A read pops a stream
+        return owner(sdfg, name, outer), UPDATE if isinstance(sdfg.arrays[name], data.Stream) else READ
+
     def written(name: str, memlet: dace.Memlet) -> tuple[tuple[SDFG, str], str]:
         is_update = memlet.wcr is not None or isinstance(sdfg.arrays[name], data.Stream)
         return owner(sdfg, name, outer), UPDATE if is_update else STORE
@@ -296,19 +300,24 @@ def accesses_beside(
             yield from accesses_beside(state, node, inner, outer)
         elif isinstance(node, nodes.NestedSDFG):
             for region in node.sdfg.all_control_flow_regions():
-                read = OrderedSet(name for edge in region.edges() for name in edge.data.read_symbols())
-                read.update(name for code in region.get_meta_codeblocks() for name in code.get_free_symbols())
-                yield from ((owner(node.sdfg, name, outer), READ) for name in read if name in node.sdfg.arrays)
+                names = OrderedSet(name for edge in region.edges() for name in edge.data.read_symbols())
+                names.update(name for code in region.get_meta_codeblocks() for name in code.get_free_symbols())
+                yield from ((owner(node.sdfg, name, outer), READ) for name in names if name in node.sdfg.arrays)
             for nested_state in node.sdfg.states():
                 yield from accesses_beside(nested_state, None, inner, outer)
         elif isinstance(node, nodes.CodeNode):
-            yield from ((owner(sdfg, e.data.data, outer), READ) for e in state.in_edges(node) if not e.data.is_empty())
+            yield from (read(e.data.data) for e in state.in_edges(node) if not e.data.is_empty())
             yield from (written(e.data.data, e.data) for e in state.out_edges(node) if not e.data.is_empty())
         elif isinstance(node, nodes.AccessNode):
-            for edge in state.out_edges(node):
-                if isinstance(edge.dst, nodes.AccessNode) and not edge.data.is_empty():
-                    yield owner(sdfg, node.data, outer), READ
-                    yield written(edge.dst.data, edge.data)
+            for edge in state.all_edges(node):
+                if edge.data.is_empty():
+                    continue
+                # A copy may pass through map scopes
+                path = state.memlet_path(edge)
+                source, target = path[0].src, path[-1].dst
+                if isinstance(source, nodes.AccessNode) and isinstance(target, nodes.AccessNode):
+                    yield read(source.data)
+                    yield written(target.data, edge.data)
 
 
 def is_private(container: tuple[SDFG, str], outer: SDFG) -> bool:
@@ -320,8 +329,8 @@ def is_private(container: tuple[SDFG, str], outer: SDFG) -> bool:
 def can_repeat_the_rest(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> bool:
     """Whether each iteration of the merged kernel, which runs one iteration of ``inner_maps``, may also run the code
     beside them. That code may not access what the maps write, of which each iteration has a part. What it writes in
-    memory that threads share must be plain stores that nothing else in the kernel accesses. A parameter that only some
-    of the maps have would repeat the others."""
+    memory that threads share must be plain stores that nothing else in the kernel accesses. What a View or Reference
+    accesses is unknown. A parameter that only some of the maps have would repeat the others."""
     if len({frozenset(entry.map.params) for _, entry in inner_maps}) > 1:
         return False
     outer = state.sdfg
@@ -337,6 +346,10 @@ def can_repeat_the_rest(state: SDFGState, kernel: nodes.MapEntry, inner_maps: li
     beside: dict[tuple[SDFG, str], OrderedSet[str]] = {}
     for container, kind in accesses_beside(state, kernel, OrderedSet(entry for _, entry in inner_maps), outer):
         beside.setdefault(container, OrderedSet()).add(kind)
+    if beside and any(
+        isinstance(sdfg.arrays[name], data.View | data.Reference) for sdfg, name in [*beside, *read, *written]
+    ):
+        return False
     return not any(
         container in written
         or (not is_private(container, outer) and kinds != {READ} and (kinds != {STORE} or container in read))

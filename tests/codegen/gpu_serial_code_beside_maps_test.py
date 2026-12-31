@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Code beside the maps of a GPU kernel runs as often as the program says, and with what the maps computed."""
 
+import warnings
 from collections.abc import Callable
 
 import numpy as np
@@ -279,6 +280,96 @@ def test_data_may_be_named_gpu_stream() -> None:
     assert "gpu_stream" in names and len(names) == len(set(names)), names
 
 
+def copy_of_the_sum() -> dace.SDFG:
+    """``S[i]`` is the sum of row ``i`` of ``A``, copied out of the kernel map from the register that the threads add to."""
+    sdfg = dace.SDFG("copy_of_the_sum")
+    sdfg.add_array("A", [ROWS, SIZE], dace.int32, storage=GLOBAL)
+    sdfg.add_array("S", [ROWS], dace.int32, storage=GLOBAL)
+    sdfg.add_scalar("total", dace.int32, storage=REGISTER, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": f"0:{ROWS}"}, schedule=Schedule.GPU_Device)
+    inner, inner_exit = state.add_map("inner", {"j": f"0:{SIZE}"}, schedule=Schedule.GPU_Device)
+    tasklet = state.add_tasklet("add", {"a": None}, {"o": None}, "o = a")
+    total = state.add_access("total")
+    state.add_memlet_path(state.add_read("A"), entry, inner, tasklet, dst_conn="a", memlet=dace.Memlet("A[i, j]"))
+    state.add_memlet_path(tasklet, inner_exit, total, src_conn="o", memlet=dace.Memlet("total[0]", wcr=SUM))
+    state.add_memlet_path(total, exit_node, state.add_write("S"), memlet=dace.Memlet("S[i]"))
+    return sdfg
+
+
+def pop_beside_a_map() -> dace.SDFG:
+    """Each iteration of the kernel pops one element of a stream, which all threads of the map use."""
+
+    def build(body: dace.SDFG) -> None:
+        body.add_stream("Q", dace.int32, buffer_size=2**10, storage=GLOBAL)
+        body.add_scalar("first", dace.int32, storage=REGISTER, transient=True)
+        state = body.add_state("pop", is_start_block=True)
+        add_store(state, "o = v", "Q[0]", "first[0]")
+        add_map(body.add_state_after(state), Schedule.GPU_Device, SIZE, "o = v", {"v": "first[0]"}, "B[i, j]")
+
+    sdfg = device_kernel(build)
+    sdfg.add_stream("Q", dace.int32, buffer_size=2**10, storage=GLOBAL, transient=True)
+    state = sdfg.nodes()[0]
+    call = next(n for n in state.nodes() if isinstance(n, dace.nodes.NestedSDFG))
+    entry = state.entry_node(call)
+    call.add_in_connector("Q")
+    state.add_memlet_path(state.add_read("Q"), entry, call, dst_conn="Q", memlet=dace.Memlet("Q[0]", dynamic=True))
+    return sdfg
+
+
+def read_through_a_view() -> dace.SDFG:
+    """The map sets ``B`` to 1, and then ``S[i]`` is ``B[i, 0]``, read through a view of ``B``."""
+    sdfg, body = dace.SDFG("read_through_a_view"), dace.SDFG("body")
+    for owner in (sdfg, body):
+        owner.add_array("B", [ROWS, SIZE], dace.int32, storage=GLOBAL)
+        owner.add_array("S", [ROWS], dace.int32, storage=GLOBAL)
+    sdfg.add_view("V", [ROWS, SIZE], dace.int32, storage=GLOBAL)
+    body.add_array("V", [ROWS, SIZE], dace.int32, storage=GLOBAL)
+    body.add_symbol("i", dace.int32)
+    write = body.add_state("write", is_start_block=True)
+    add_map(write, Schedule.GPU_Device, SIZE, "o = 1", {}, "B[i, j]")
+    add_store(body.add_state_after(write), "o = v", "V[i, 0]", "S[i]")
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": f"0:{ROWS}"}, schedule=Schedule.GPU_Device)
+    call = state.add_nested_sdfg(body, {"V": None}, {"B": None, "S": None}, {"i": "i"})
+    whole = f"B[0:{ROWS}, 0:{SIZE}]"
+    view = state.add_access("V")
+    state.add_edge(state.add_read("B"), None, view, "views", dace.Memlet(whole))
+    state.add_memlet_path(view, entry, call, dst_conn="V", memlet=dace.Memlet(f"V[0:{ROWS}, 0:{SIZE}]"))
+    state.add_memlet_path(call, exit_node, state.add_write("B"), src_conn="B", memlet=dace.Memlet(whole))
+    state.add_memlet_path(call, exit_node, state.add_write("S"), src_conn="S", memlet=dace.Memlet(f"S[0:{ROWS}]"))
+    return sdfg
+
+
+# Reproducer (never remove): a pop or a view beside a map was not seen, and the kernel merged
+@pytest.mark.parametrize("build", (pop_beside_a_map, read_through_a_view))
+def test_a_kernel_is_split_at_a_pop_or_a_view_beside_its_map(build) -> None:
+    sdfg = build()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*stay nested")
+        NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
+    assert number_of_kernels(sdfg) == 2
+
+
+# Reproducer (never remove): a copy out of a map scope was not seen, and each thread stored its part of the sum
+def test_a_copy_of_a_sum_out_of_a_kernel_is_not_merged() -> None:
+    sdfg = copy_of_the_sum()
+    # MapFission cannot split a copy, so code generation refuses the nested map
+    with pytest.warns(UserWarning, match="stay nested"):
+        NestedGPUDeviceMapLowering().apply_pass(sdfg, {})
+    assert number_of_kernels(sdfg) == 2
+
+
+@pytest.mark.gpu
+def test_a_read_through_a_view_beside_a_map_computes() -> None:
+    import cupy as cp  # Only GPU tests use CuPy
+
+    B, S = cp.full((ROWS, SIZE), 5, cp.int32), cp.zeros(ROWS, cp.int32)
+    read_through_a_view()(B=B, S=S)
+    np.testing.assert_array_equal(S.get(), 1)
+    np.testing.assert_array_equal(B.get(), 1)
+
+
 if __name__ == "__main__":
     for build in (store_the_sum, branch_on_the_sum, update_beside_a_map, store_beside_a_map):
         test_code_beside_nested_device_maps_computes(build)
@@ -295,3 +386,7 @@ if __name__ == "__main__":
     test_a_device_map_in_a_sequential_map_of_a_persistent_kernel_is_lowered()
     test_a_device_map_in_a_sequential_map_of_a_persistent_kernel_computes()
     test_data_may_be_named_gpu_stream()
+    for build in (pop_beside_a_map, read_through_a_view):
+        test_a_kernel_is_split_at_a_pop_or_a_view_beside_its_map(build)
+    test_a_copy_of_a_sum_out_of_a_kernel_is_not_merged()
+    test_a_read_through_a_view_beside_a_map_computes()
