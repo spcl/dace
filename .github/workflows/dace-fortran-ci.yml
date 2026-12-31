@@ -26,7 +26,7 @@ env:
   UV_FROZEN: 1 # sync without updating uv.lock
   UV_NO_DEV: 1 # don't install dev dependency group by default
   # The dace-fortran commit the frontend comes from: #74 on main, later than 2.0.0a13. A commit, so a dace-fortran push cannot change what this job tests.
-  DACE_FORTRAN_REF: 92754cc4f763c6c36e123cd86a5c135bb078a7d4
+  DACE_FORTRAN_REF: a2c125a07f46b5dc1bdd6cea53ff382b4052ced5
   LLVM_VERSION: '22'
   OMPI_MCA_pml: ob1
   OMPI_MCA_btl: self,vader
