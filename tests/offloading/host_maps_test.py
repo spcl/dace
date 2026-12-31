@@ -364,6 +364,28 @@ def test_a_host_map_without_a_kernel_finds_its_data_behind_a_view_on_the_host(in
     assert all(desc.storage != dace.StorageType.GPU_Global for desc in sdfg.arrays.values())
 
 
+# Reproducer (never remove): the host read the range of a named map through a device pointer (fuzzing)
+def test_the_range_of_a_host_map_that_a_kernel_wrote_is_read_from_host_memory():
+    sdfg = dace.SDFG("host_map_range")
+    for name in "AB":
+        sdfg.add_array(name, [256], dace.float64)
+    sdfg.add_transient("n", [2], dace.int64)
+    start = sdfg.add_state(is_start_block=True)
+    start.add_mapped_tasklet("sizes", {"i": "0:2"}, {}, "o = i + 3", {"o": dace.Memlet("n[i]")}, external_edges=True)
+    state = sdfg.add_state_after(start)
+    entry, exit_node = state.add_map("on_the_host", {"k": "0:end"})
+    entry.add_in_connector("end")
+    state.add_edge(state.add_read("n"), None, entry, "end", dace.Memlet("n[1]"))
+    kernel, kernel_exit = state.add_map("kernel", {"i": "0:256"})
+    add = state.add_tasklet("add", {"a"}, {"o"}, "o = a + k")
+    state.add_memlet_path(state.add_read("A"), entry, kernel, add, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    result = dace.Memlet("B[i]", wcr="lambda x, y: x + y")
+    state.add_memlet_path(add, kernel_exit, exit_node, state.add_write("B"), src_conn="o", memlet=result)
+    sdfg.apply_gpu_transformations(simplify=False, host_maps=["on_the_host"])
+    assert map_schedules(sdfg)["kernel"] == dace.ScheduleType.GPU_Device
+    assert [value for edge in sdfg.all_interstate_edges() for value in edge.data.assignments.values()] == ["n_host[1]"]
+
+
 # Reproducer (never remove): NotImplementedError, "no state can be split around the callback" (fuzzing of offloading)
 @pytest.mark.parametrize("kernel_first", [True, False])
 def test_a_map_around_a_callback_is_split_from_a_kernel_on_the_same_array(kernel_first):
