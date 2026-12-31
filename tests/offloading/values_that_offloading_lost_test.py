@@ -232,6 +232,38 @@ def test_a_persistent_array_that_an_arm_writes_in_part_is_copied_in():
     assert {("P", "P_gpu"), ("P_gpu", "P")} <= copies(sdfg)
 
 
+# Reproducer (never remove): ValueError, ``L`` was made a scalar before the kernel that writes it existed (fuzzing)
+def test_a_host_value_that_a_later_round_writes_on_the_device_is_an_array_again():
+    sdfg = dace.SDFG("host_value_then_device_value")
+    for name in "AB":
+        sdfg.add_array(name, [256], dace.float64)
+    sdfg.add_transient("L", [1], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    sdfg.add_symbol("z", dace.float64)
+    start = sdfg.add_state(is_start_block=True)
+    for name in ("L", "s"):
+        one = start.add_tasklet(f"one_{name}", {}, {"o"}, "o = 1")
+        start.add_edge(one, "o", start.add_write(name), None, dace.Memlet(f"{name}[0]"))
+    state = sdfg.add_state_after(start, assignments={"z": "L[0]"})
+    total = state.add_access("s")
+    state.add_mapped_tasklet(
+        "sum",
+        {"i": "0:256"},
+        {"a": dace.Memlet("A[i]")},
+        "o = a",
+        {"o": dace.Memlet("s[0]", wcr="lambda x, y: x + y")},
+        output_nodes={"s": total},
+        external_edges=True,
+    )
+    add = state.add_tasklet("add", {"a"}, {"o"}, "o = a + z")
+    state.add_edge(total, None, add, "a", dace.Memlet("s[0]"))
+    state.add_edge(add, "o", state.add_write("L"), None, dace.Memlet("L[0]"))
+    end = sdfg.add_state_after(state)
+    end.add_nedge(end.add_read("L"), end.add_write("B"), dace.Memlet("L[0]"))
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert all(isinstance(sdfg.arrays[name], dace.data.Array) for name in ("L", "s"))
+
+
 def structure_read_by_a_map() -> dace.SDFG:
     sdfg = dace.SDFG("structure_in_a_map")
     sdfg.add_array("B", [256], dace.float64)
@@ -279,5 +311,6 @@ if __name__ == "__main__":
     test_external_memory_gets_the_last_write_of_the_host()
     test_a_kernel_that_an_earlier_split_moved_is_still_found()
     test_a_persistent_array_that_an_arm_writes_in_part_is_copied_in()
+    test_a_host_value_that_a_later_round_writes_on_the_device_is_an_array_again()
     test_a_structure_of_the_host_in_a_kernel_is_refused()
     test_a_structure_that_no_kernel_uses_is_no_reason_to_refuse()

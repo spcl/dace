@@ -178,12 +178,14 @@ class OffloadToAccelerator(ppl.Pass):
         # Names already converted; signature descriptors are staged beside the ABI array and copied, so
         # track attempts or they are requested forever.
         attempted: OrderedSet[str] = OrderedSet()
+        #: Names that became scalars: one that a kernel writes after a later round becomes an array again, once
+        made_scalar: OrderedSet[str] = OrderedSet()
         initialize_device_tables_on_the_device(self._host_code, sdfg)
         locations = Locations(self._host_code, self._entry_copies)
 
         # A round converts a name it has not tried (``attempted`` only grows) or wraps host work into kernels, which
-        # exposes the containers they write: at most two changes per container, then a round that changes nothing.
-        for _ in range(2 * len(sdfg.arrays) + 1):
+        # exposes the containers they write: at most three changes per container, then a round that changes nothing.
+        for _ in range(3 * len(sdfg.arrays) + 1):
             # step 2: on which side each state uses its containers
             locations.hybrid_states = OrderedSet()
             wants: dict[SDFGState, dict[str, Side]] = {}
@@ -213,7 +215,8 @@ class OffloadToAccelerator(ppl.Pass):
 
             to_len1_arrays = (
                 (all_scalars & gpu_written) | scalars_staging_device_data(self._host_code, sdfg, gpu_written)
-            ) - attempted
+            ) - attempted | (all_scalars & gpu_written & made_scalar)
+            made_scalar -= to_len1_arrays
             # ``__return`` stays by reference: the caller reads the result back through it.
             to_scalars = {
                 name
@@ -222,6 +225,7 @@ class OffloadToAccelerator(ppl.Pass):
                 if not name.startswith("__return") and name not in self._entry_copies.arguments
             }
             attempted |= to_len1_arrays | to_scalars
+            made_scalar |= to_scalars
             # Track what conversions REWROTE, not requests: declined descriptors stay declined each round,
             # so requests would spin until the retry budget fails.
             rewritten: OrderedSet[str] = OrderedSet()
