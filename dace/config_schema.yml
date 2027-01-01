@@ -209,6 +209,15 @@ required:
                     of the code generator that generated it. Used for debugging
                     code generation.
 
+            debug_alloc:
+                type: bool
+                default: false
+                title: Initialize heap allocations to NaN
+                description: >
+                    If enabled, heap-allocated arrays (via ``dace::aligned_new_array``)
+                    are filled with NaN for floating-point types, helping detect
+                    uninitialized memory reads during debugging.
+
             codegen_state_struct_suffix:
                 type: str
                 default: "_state_t"

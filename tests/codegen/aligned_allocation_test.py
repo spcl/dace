@@ -163,8 +163,49 @@ DACE_EXPORTED int counted_live() { return counted::live; }
     assert csdfg._lib.get_symbol("counted_live")() == 0
 
 
+def test_debug_alloc_codegen_disabled_by_default():
+    """Without debug_alloc, aligned_new_array is emitted without the Debug template parameter."""
+    code = _heap_transient_sdfg("debug_alloc_off").generate_code()[0].clean_code
+    assert "dace::aligned_new_array<double>(2, 64);" in code
+    assert "dace::aligned_new_array<double, true>" not in code
+
+
+def test_debug_alloc_codegen_enabled():
+    """With debug_alloc enabled, aligned_new_array is emitted with the Debug template parameter."""
+    with set_temporary("compiler", "debug_alloc", value=True):
+        code = _heap_transient_sdfg("debug_alloc_on").generate_code()[0].clean_code
+    assert "dace::aligned_new_array<double, true>(2, 64);" in code
+
+
+def test_debug_alloc_end_to_end():
+    """With debug_alloc enabled, a heap transient that is only partially written
+    contains NaN in the unwritten elements."""
+    sdfg = dace.SDFG("debug_alloc_e2e")
+    sdfg.add_array("A", [4], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    sdfg.add_transient("tmp", [4], dace.float64, storage=dace.StorageType.CPU_Heap)
+    state = sdfg.add_state()
+    tmp = state.add_access("tmp")
+    # Only write the first two elements of tmp; the other two should stay NaN.
+    state.add_edge(state.add_read("A"), None, tmp, None, dace.Memlet("A[0:2] -> tmp[0:2]"))
+    state.add_edge(tmp, None, state.add_write("B"), None, dace.Memlet("tmp[0:4] -> B[0:4]"))
+
+    with set_temporary("compiler", "debug_alloc", value=True):
+        csdfg = sdfg.compile()
+
+    A = np.array([1.0, 2.0, 3.0, 4.0])
+    B = np.zeros(4)
+    csdfg(A=A, B=B)
+
+    assert np.allclose(B[0:2], A[0:2])
+    assert np.all(np.isnan(B[2:4]))
+
+
 if __name__ == "__main__":
     test_heap_allocation_aligned_new_cpp17()
     test_heap_allocation_plain_new_below_cpp17()
     test_heap_transient_end_to_end()
     test_heap_transient_with_destructor()
+    test_debug_alloc_codegen_disabled_by_default()
+    test_debug_alloc_codegen_enabled()
+    test_debug_alloc_end_to_end()
