@@ -16,7 +16,6 @@ from dace.transformation.passes.gpu_specialization.run_serial_work_once import R
 from dace.transformation.passes.gpu_specialization.stride_unsized_thread_block_maps import StrideUnsizedThreadBlockMaps
 from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
-from dace.transformation.passes.length_one_array_scalar_conversion import ConvertLengthOneArraysToScalars
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel
 from dace.transformation.passes.scalar_promotion import PromoteScalarOutputsToArrays
 
@@ -34,14 +33,12 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #   * ExpandForKernelBarriers after GPUStreamWiring, so that expansions get the stream
         #   * LowerStridedGPUMaps before MoveArrayOutOfKernel, so that arrays get one slice per thread
         #   * MoveArrayOutOfKernel before AddThreadBlockMaps, so that allocation sizes have no thread-block symbols
-        #   * ConvertLengthOneArraysToScalars before PromoteScalarOutputsToArrays, which restores GPU arrays
         #   * ReinferConnectorTypes last
         scalar_promotion = PromoteScalarOutputsToArrays()
         scalar_promotion.gpu = True
         super().__init__(
             [
                 RunSerialWorkOnce(),
-                ConvertLengthOneArraysToScalars(),
                 scalar_promotion,
                 StrideUnsizedThreadBlockMaps(),
                 LowerStridedGPUMaps(),

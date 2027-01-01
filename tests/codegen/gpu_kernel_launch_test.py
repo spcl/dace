@@ -299,7 +299,49 @@ def test_dynamic_range_bounds_reach_the_kernel():
     assert np.array_equal(b.get(), expected)
 
 
+# Reproducer (never remove): a kernel took a pinned array of one element by value and wrote it (#2259 review, 1 Jan)
+def test_a_kernel_writes_a_pinned_array_of_one_element_through_a_pointer():
+    sdfg = dace.SDFG("pinned_element")
+    sdfg.add_array("result", [1], dace.float64, storage=dtypes.StorageType.CPU_Pinned, transient=True)
+    sdfg.add_array("B", [1], dace.float64)
+    state = sdfg.add_state()
+    _, _, kernel_exit = state.add_mapped_tasklet(
+        "kernel",
+        {"i": "0:1"},
+        {},
+        "o = 42",
+        {"o": dace.Memlet("result[i]")},
+        schedule=dtypes.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    state.add_nedge(state.out_edges(kernel_exit)[0].dst, state.add_write("B"), dace.Memlet("result[0]"))
+    _, device = generated(sdfg, "new")
+    assert re.search(r"__global__ void .*\(double ?\* ?(__restrict__ )?result\)", device), device
+
+
+# Reproducer (never remove): the new generator dropped the barrier that the user forced (#2259 review, 1 Jan)
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+@pytest.mark.parametrize("forced", (False, True))
+def test_a_thread_block_map_has_the_barrier_that_the_user_forces(implementation, forced):
+    sdfg = dace.SDFG(f"forced_barrier_{forced}")
+    sdfg.add_array("A", [4, 32], dace.int32, storage=GLOBAL)
+    state = sdfg.add_state()
+    kernel, kernel_exit = state.add_map("kernel", {"i": "0:4"}, schedule=dtypes.ScheduleType.GPU_Device)
+    schedule = dtypes.ScheduleType.GPU_ThreadBlock(force_syncthreads=forced)
+    threads, threads_exit = state.add_map("threads", {"t": "0:32"}, schedule=schedule)
+    tasklet = state.add_tasklet("write", {}, {"o"}, "o = i + t")
+    state.add_nedge(kernel, threads, dace.Memlet())
+    state.add_nedge(threads, tasklet, dace.Memlet())
+    write = state.add_write("A")
+    state.add_memlet_path(tasklet, threads_exit, kernel_exit, write, src_conn="o", memlet=dace.Memlet("A[i, t]"))
+    assert ("__syncthreads();" in generated(sdfg, implementation)[1]) == forced
+
+
 if __name__ == "__main__":
+    test_a_kernel_writes_a_pinned_array_of_one_element_through_a_pointer()
+    for generator in IMPLEMENTATIONS:
+        for is_forced in (False, True):
+            test_a_thread_block_map_has_the_barrier_that_the_user_forces(generator, is_forced)
     test_a_kernel_without_arguments_has_a_valid_argument_list()
     test_a_range_connector_is_defined_where_the_range_is_evaluated()
     for name in ("limit", "bounds"):
