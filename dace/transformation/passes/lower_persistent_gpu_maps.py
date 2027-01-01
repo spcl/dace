@@ -5,7 +5,7 @@ from typing import Any
 
 from ordered_set import OrderedSet
 
-from dace import dtypes, nodes, subsets, symbolic
+from dace import data, dtypes, nodes, subsets, symbolic
 from dace.libraries.standard.environments.cuda import BlockShare
 from dace.libraries.standard.nodes.compute_persistent_kernel_range import (
     RESIDENT_BLOCKS_CONNECTOR,
@@ -152,6 +152,18 @@ def lower_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> int:
             state.sdfg, state, StateSubgraphView(state, inside), name=f"{kernel.map.label}_body"
         )
     body = call.sdfg
+    shared = [
+        name
+        for _, name, desc in body.arrays_recursive()
+        if desc.transient
+        and desc.storage == dtypes.StorageType.GPU_Global
+        and not isinstance(desc, (data.View, data.Reference))
+    ]
+    if shared:
+        raise NotImplementedError(
+            f"The persistent kernel {kernel.map.label} allocates global memory that its blocks share: {shared}. Allocate "
+            "it outside of the kernel"
+        )
 
     lowered = stride_device_maps(body, add_grid_position(call, kernel.map))
     if has_device_map(body):

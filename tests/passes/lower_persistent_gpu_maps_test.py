@@ -237,6 +237,50 @@ def test_a_persistent_kernel_with_shared_memory_of_a_symbolic_size_is_sized(impl
     assert re.search(r"resident_blocks = __dace_persistent_blocks_kernel\(__state, .*\bN\b.*\);", code)
 
 
+# Reproducer (never remove): a block of a symbolic number of threads was refused (#2259 review, 1 Jan)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_persistent_kernel_with_a_symbolic_block_size_is_sized(implementation):
+    sdfg = persistent_kernel(tiled=True, name="symbolic_block")
+    T = dace.symbol("T", dtype=dace.int32)
+    sdfg.add_symbol("T", dace.int32)
+    strided_map(sdfg).map.range = dace.subsets.Range([(0, N - 1, T)])
+    block = next(n for n in sdfg.start_state.nodes() if isinstance(n, dace.nodes.MapEntry) and n.map.label == "block")
+    t = dace.symbol("t", dtype=dace.int64)
+    block.map.range = dace.subsets.Range([(t, t + T - 1, 1)])
+    code = "".join(generated(sdfg, implementation))
+    assert "resident_blocks = __dace_persistent_blocks_kernel(__state, T, 0);" in code
+    assert "dim3(T, 1, 1)" in code
+
+
+# Reproducer (never remove): the threads of a block raced on a sum in shared memory (#2259 review, 1 Jan)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_sum_over_the_grid_into_shared_memory_is_atomic(implementation):
+    sdfg = fill_in_persistent_kernel()
+    (body,) = (nested for nested in sdfg.all_sdfgs_recursive() if nested is not sdfg)
+    body.add_transient("S", [1], dace.float64, storage=dace.dtypes.StorageType.GPU_Shared)
+    body.add_state_after(body.start_state, "sum").add_mapped_tasklet(
+        "sum",
+        {"i": "0:N"},
+        {"a": dace.Memlet("A[i]")},
+        "o = a",
+        {"o": dace.Memlet("S[0]", wcr="lambda x, y: x + y")},
+        schedule=GPU_DEVICE,
+        external_edges=True,
+    )
+    _, code = generated(sdfg, implementation)
+    assert "::reduce_atomic(S, o)" in code
+
+
+def test_an_array_in_global_memory_allocated_by_a_persistent_kernel_is_refused():
+    """Each block would get its own array, but the device maps share their iterations between the blocks."""
+    sdfg = fill_in_persistent_kernel("N")
+    for _, name, desc in sdfg.arrays_recursive():
+        if name == "S":
+            desc.storage = GPU_GLOBAL
+    with pytest.raises(NotImplementedError, match="global memory that its blocks share"):
+        lower(sdfg)
+
+
 # Reproducer (never remove): a second lowering sized a kernel with shared memory again (#2259 review 6, 7)
 def test_a_kernel_with_shared_memory_is_sized_once():
     sdfg = fill_in_persistent_kernel("N")
@@ -380,7 +424,7 @@ def test_a_persistent_kernel_is_sized_on_the_host_before_its_state():
     code = "".join(obj.clean_code for obj in sdfg.generate_code())
     assert "int __dace_persistent_blocks_kernel(" in code
     assert "OccupancyMaxActiveBlocksPerMultiprocessor(&dace_blocks_per_SM, kernel_" in code
-    assert "resident_blocks = __dace_persistent_blocks_kernel(__state, 0);" in code
+    assert "resident_blocks = __dace_persistent_blocks_kernel(__state, 32, 0);" in code
     assert "dim3(__dace_blocks_kernel, 1, 1)" in code
     assert "dace_number_blocks" not in code
     # The launcher takes the block count as an argument
@@ -421,6 +465,9 @@ if __name__ == "__main__":
     for implementation in ("old", "new"):
         test_a_library_node_in_a_persistent_kernel_strides_over_the_grid(implementation)
         test_a_persistent_kernel_with_shared_memory_of_a_symbolic_size_is_sized(implementation)
+        test_a_persistent_kernel_with_a_symbolic_block_size_is_sized(implementation)
+        test_a_sum_over_the_grid_into_shared_memory_is_atomic(implementation)
+    test_an_array_in_global_memory_allocated_by_a_persistent_kernel_is_refused()
     for shared_size in (None, "N"):
         test_a_persistent_kernel_with_a_library_node_or_shared_memory_runs(shared_size)
     test_a_device_map_mixing_static_and_dynamic_thread_block_maps_is_refused()

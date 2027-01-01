@@ -15,13 +15,14 @@ def persistent_blocks_name(handle: str) -> str:
     return f"__dace_persistent_blocks_{handle}"
 
 
-def sizing_code(handle: str, dynamic_shared_bytes: str = "0") -> str:
-    """Returns the C++ code that sizes kernel ``handle``. The code generator sets ``dynamic_shared_bytes``."""
-    return f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(handle)}(__state, {dynamic_shared_bytes});"
+def sizing_code(handle: str, block_threads: str = "0", dynamic_shared_bytes: str = "0") -> str:
+    """Returns the C++ code that sizes kernel ``handle``. The code generator sets the threads and bytes per block."""
+    arguments = f"__state, {block_threads}, {dynamic_shared_bytes}"
+    return f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(handle)}({arguments});"
 
 
 def is_sizing_code(code: str, handle: str) -> bool:
-    """Whether ``code`` is :func:`sizing_code` of the kernel labeled ``handle``, for any amount of shared memory."""
+    """Whether ``code`` is :func:`sizing_code` of the kernel labeled ``handle``, for any block."""
     return code.startswith(f"{RESIDENT_BLOCKS_CONNECTOR} = {persistent_blocks_name(handle)}(")
 
 

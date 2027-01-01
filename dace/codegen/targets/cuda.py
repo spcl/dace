@@ -437,24 +437,26 @@ class CUDACodeGen(TargetCodeGenerator):
                 f"extern __shared__ __align__({gpu_shared_memory.DYNAMIC_SHARED_MEMORY_ALIGNMENT}) "
                 f"uint8_t {_DYNAMIC_SHARED_MEMORY_SYMBOL}[];\n"
             )
-        # The host needs the dynamic shared memory of a block to size a persistent kernel
-        for _, _, kernel in gpu_helpers.gpu_kernels(sdfg):
-            dynamic_bytes = getattr(kernel, "_cuda_dynamic_shared_memory", 0)
-            if kernel.map.schedule != dtypes.ScheduleType.GPU_Persistent or dynamic_bytes == 0:
+        # The host needs the threads and the dynamic shared memory of a block to size a persistent kernel
+        for _, kernel_state, kernel in gpu_helpers.gpu_kernels(sdfg):
+            if kernel.map.schedule != dtypes.ScheduleType.GPU_Persistent:
                 continue
+            dynamic_bytes = getattr(kernel, "_cuda_dynamic_shared_memory", 0)
+            threads = prod(gpu_helpers.kernel_dimensions(kernel, kernel_state.scope_subgraph(kernel)).block_size)
             tasklet, state = next(
                 (node, state)
                 for node, state in sdfg.all_nodes_recursive()
                 if isinstance(node, nodes.Tasklet) and is_sizing_code(node.code.as_string, kernel.map.label)
             )
             known = state.symbols_defined_at(tasklet).keys() | state.sdfg.constants.keys()
-            unknown = sorted({str(s) for s in symbolic.symlist(dynamic_bytes)} - known)
+            unknown = sorted({str(s) for s in symbolic.symlist([threads, dynamic_bytes])} - known)
             if unknown:
                 raise CodegenError(
-                    f"The shared memory of persistent kernel {kernel.map.label} depends on {unknown}, which are not "
+                    f"The thread block of persistent kernel {kernel.map.label} depends on {unknown}, which are not "
                     "defined in the state before it, where the host sizes the kernel"
                 )
-            tasklet.code = CodeBlock(sizing_code(kernel.map.label, sym2cpp(dynamic_bytes)), dtypes.Language.CPP)
+            code = sizing_code(kernel.map.label, sym2cpp(threads), sym2cpp(dynamic_bytes))
+            tasklet.code = CodeBlock(code, dtypes.Language.CPP)
 
     def _compute_pool_release(self, top_sdfg: SDFG):
         """
@@ -2439,7 +2441,7 @@ void __dace_runkernel_{fname}({fargs})
         # Close the runkernel function
         self._localcode.write("}")
         if is_persistent:
-            self.write_persistent_blocks_function(kernel_name, scope_entry, block_dims, cfg, state_id, function_stream)
+            self.write_persistent_blocks_function(kernel_name, scope_entry, cfg, state_id, function_stream)
         #######################
         # Add invocation to calling code (in another file)
         function_stream.write(
@@ -2620,7 +2622,6 @@ gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), d
         self,
         kernel_name: str,
         kernel_entry: nodes.MapEntry,
-        block_dims: list,
         cfg: ControlFlowRegion,
         state_id: int,
         function_stream: CodeIOStream,
@@ -2629,16 +2630,14 @@ gpuError_t __err = {self.backend}{launch}((void*){kernel_name}, dim3({gdims}), d
 
         All counted blocks can be resident at once, as grid barriers need. The function throws if no block fits.
         """
-        threads = prod(block_dims)
-        if symbolic.issymbolic(threads):
-            raise CodegenError(f"Persistent kernel {kernel_name}: the block size {block_dims} must be a constant")
         sm_attribute = (
             "hipDeviceAttributeMultiprocessorCount" if self.backend == "hip" else "cudaDevAttrMultiProcessorCount"
         )
         schedule = kernel_entry.map.schedule
         occupancy = "dace_blocks_per_SM" if schedule.blocks_per_sm is None else schedule.blocks_per_sm
         name = persistent_blocks_name(kernel_entry.map.label)
-        parameters = f"{mangle_dace_state_struct_name(self._global_sdfg)} *__state, size_t dynamic_shared_bytes"
+        state_type = mangle_dace_state_struct_name(self._global_sdfg)
+        parameters = f"{state_type} *__state, int block_threads, size_t dynamic_shared_bytes"
         self._localcode.write(f"""
 DACE_EXPORTED int {name}({parameters});
 int {name}({parameters})
@@ -2648,7 +2647,7 @@ int {name}({parameters})
     int dace_number_SMs;
     DACE_GPU_CHECK({self.backend}DeviceGetAttribute(&dace_number_SMs, {sm_attribute}, device));
     int dace_blocks_per_SM = 0;
-    gpuError_t query = {self.backend}OccupancyMaxActiveBlocksPerMultiprocessor(&dace_blocks_per_SM, {kernel_name}, {_topy(threads)}, dynamic_shared_bytes);
+    gpuError_t query = {self.backend}OccupancyMaxActiveBlocksPerMultiprocessor(&dace_blocks_per_SM, {kernel_name}, block_threads, dynamic_shared_bytes);
     if (query != (gpuError_t)0) {{
         throw std::runtime_error(std::string("Persistent kernel {kernel_name}: occupancy query failed: ") + gpuGetErrorString(query));
     }}

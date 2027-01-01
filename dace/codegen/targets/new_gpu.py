@@ -141,7 +141,7 @@ class NewGPUCodeGen(CUDACodeGen):
             self.generate_kernel_launcher(sdfg, cfg, state_id, kernel_spec, function_stream, callsite_stream)
             if schedule == dtypes.ScheduleType.GPU_Persistent:
                 self.write_persistent_blocks_function(
-                    kernel_spec.kernel_name, scope_entry, kernel_spec.block_dims, cfg, state_id, function_stream
+                    kernel_spec.kernel_name, scope_entry, cfg, state_id, function_stream
                 )
 
             self._dispatcher.defined_vars.exit_scope(scope_entry)
