@@ -225,6 +225,9 @@ class PatternTransformation(TransformationBase):
             for value in subgraph.values():
                 if not isinstance(value, int):
                     raise TypeError("All values of subgraph dictionary must be instances of int.")
+            if any(k not in node_ids for k in subgraph):  # The class has new pattern nodes since its first use
+                expr = self.expressions()[expr_index]
+                node_ids = {k: expr.node_id(k) for k in subgraph}
             self._subgraph = {node_ids[k]: v for k, v in subgraph.items()}
         else:
             self._subgraph = {-1: -1}

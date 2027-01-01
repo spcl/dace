@@ -6,6 +6,7 @@ import pytest
 
 import dace
 from dace.sdfg import utils as sdutil
+from dace.transformation import transformation as xf
 from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.passes.pattern_matching import enumerate_matches
 from dace.transformation.subgraph import SubgraphFusion
@@ -128,9 +129,36 @@ def test_applyto_subgraph_2():
         SubgraphFusion.apply_to(sdfg, state.nodes())
 
 
+def test_applyto_replaced_pattern_node():
+    """The pattern node of a transformation class can be replaced after the class was used."""
+
+    class Rename(xf.SingleStateTransformation):
+        tasklet = xf.PatternNode(dace.nodes.Tasklet)
+
+        @classmethod
+        def expressions(cls):
+            return [sdutil.node_path_graph(cls.tasklet)]
+
+        def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+            return True
+
+        def apply(self, graph, sdfg):
+            self.tasklet.label = "renamed"
+
+    sdfg = dace.SDFG("replaced_pattern_node")
+    state = sdfg.add_state()
+    first = state.add_tasklet("first", {}, {}, "")
+    second = state.add_tasklet("second", {}, {}, "")
+    Rename.apply_to(sdfg, tasklet=first)
+    Rename.tasklet = xf.PatternNode(dace.nodes.Tasklet)
+    Rename.apply_to(sdfg, tasklet=second)
+    assert first.label == second.label == "renamed"
+
+
 if __name__ == "__main__":
     test_applyto_enumerate()
     test_applyto_pattern()
     test_applyto_pattern_2()
     test_applyto_subgraph()
     test_applyto_subgraph_2()
+    test_applyto_replaced_pattern_node()
