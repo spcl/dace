@@ -186,25 +186,10 @@ def _sanitize_by_index(indices: set[int], subset: subsets.Subset) -> subsets.Ran
     return subsets.Range([t for i, t in enumerate(subset.ndrange()) if i in indices])
 
 
-def _affine_coeffs(
-    expr: IndexExpr, itersym: symbolic.symbol
-) -> tuple[symbolic.SymbolicType, symbolic.SymbolicType] | None:
-    """``(a, b)`` with ``expr == a*itersym + b``, or ``None`` if not affine. Derivative and
-    value at zero, since ``expand`` + ``coeff`` hung on tiled indices; a derivative still naming
-    ``itersym`` is the degree test."""
-    e, itersym = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(expr), itersym)
-    if not e.is_polynomial(itersym):
-        return None
-    a = sp.diff(e, itersym)
-    if itersym in a.free_symbols:  # degree >= 2 -> not affine
-        return None
-    return a, e.subs(itersym, 0)
-
-
 def _same_injective_index(idx1: IndexExpr, idx2: IndexExpr, itersym: symbolic.symbol) -> bool:
     """True iff ``idx1`` and ``idx2`` are the same injective affine ``a*i+b`` (``a != 0``) of ``itersym``."""
     e1, e2 = symbolic.equalize_symbols(symbolic.pystr_to_symbolic(idx1), symbolic.pystr_to_symbolic(idx2))
-    coeffs = _affine_coeffs(e1, itersym)
+    coeffs = symbolic.affine_coefficients(e1, itersym)
     return coeffs is not None and coeffs[0] != 0 and sp.simplify(e1 - e2) == 0
 
 
@@ -214,8 +199,8 @@ def _dim_provably_disjoint(
     """True iff ``idx1`` at any iteration can never equal ``idx2`` at any iteration. Over the
     counter ``t`` (``i == start + step*t``), ``A1*t1 + B1 == A2*t2 + B2`` is solvable iff
     ``gcd(A1, A2)`` divides ``B2 - B1``; ranging ``t`` over all integers is conservative."""
-    f1 = _affine_coeffs(idx1, itersym)
-    f2 = _affine_coeffs(idx2, itersym)
+    f1 = symbolic.affine_coefficients(idx1, itersym)
+    f2 = symbolic.affine_coefficients(idx2, itersym)
     if f1 is None or f2 is None:
         return False
     a1, b1 = f1

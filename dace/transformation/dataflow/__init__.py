@@ -8,6 +8,7 @@ from .map_collapse import MapCollapse
 from .map_for_loop import MapToForLoop
 from .map_interchange import MapInterchange
 from .map_dim_shuffle import MapDimShuffle
+from .map_flattening import MapFlattening
 from .map_fusion_vertical import MapFusionVertical
 from .map_fusion_horizontal import MapFusionHorizontal
 from .map_fusion import MapFusion
