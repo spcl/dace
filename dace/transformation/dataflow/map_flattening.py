@@ -14,6 +14,7 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
 from dace.transformation import gpu_helpers, helpers, transformation
 from dace.transformation.passes.analysis import map_flattening_plan as planner
+from dace.transformation.refusal import Refusal
 from dace.utils import find_new_name
 
 # Schedules whose dimensions have no meaning beyond the iterations they enumerate
@@ -68,10 +69,16 @@ class MapFlattening(transformation.SingleStateTransformation):
         # Memlets outside of the map do not change, and those inside are restated exactly
         return True
 
-    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool:
-        if self.map_entry.map.get_param_num() < 2 or not _is_schedule_supported(graph, self.map_entry):
-            return False
-        return bool(planner.plan_map_flattening(sdfg, graph, self.map_entry, self.allow_index_recovery).groups)
+    def can_be_applied(self, graph: SDFGState, expr_index: int, sdfg: SDFG, permissive: bool = False) -> bool | Refusal:
+        if self.map_entry.map.get_param_num() < 2:
+            return Refusal("The map has only one dimension", self.map_entry)
+        supported = _is_schedule_supported(graph, self.map_entry)
+        if not supported:
+            return supported
+        plan = planner.plan_map_flattening(sdfg, graph, self.map_entry, self.allow_index_recovery)
+        if not plan.groups:
+            return Refusal("No dimensions of the map can be merged", self.map_entry, plan.refusals)
+        return True
 
     def apply(self, graph: SDFGState, sdfg: SDFG) -> nodes.MapEntry:
         """
@@ -223,25 +230,31 @@ def _flatten_map(state: SDFGState, entry: nodes.MapEntry, groups: list[planner.D
     entry.map.range = subsets.Range(new_ranges)
 
 
-def _is_schedule_supported(state: SDFGState, entry: nodes.MapEntry) -> bool:
+def _is_schedule_supported(state: SDFGState, entry: nodes.MapEntry) -> bool | Refusal:
     """Whether the schedule of a map allows changing its dimensions."""
     schedule = entry.map.schedule
     if schedule not in _SUPPORTED_SCHEDULES:
-        return False
+        return Refusal("The dimensions of maps with this schedule have a meaning of their own", entry, schedule)
     if schedule not in dtypes.GPU_SCHEDULES:
         return True
     kernel = helpers.get_parent_map(state, entry, dtypes.GPU_KERNEL_SCHEDULES)
     if kernel is None:
         return True
     if schedule == dtypes.ScheduleType.GPU_Device:
-        return False  # Device maps nested in a kernel share grid dimensions
+        return Refusal("The map shares the grid dimensions of the kernel that contains it", entry, kernel[0])
     # The thread block is the maximum over the thread-block maps and the block size of the kernel in each dimension, so
     # the map is only free to change its shape if it alone defines the thread block. The dimensions of a strided map
     # refer to those of the thread block.
-    if schedule.dynamic or schedule.strided or kernel[0].map.schedule.block_size is not None:
-        return False
-    scope_maps = gpu_helpers.gpu_scope_maps(kernel[1].scope_subgraph(kernel[0]))
-    return all(m is entry.map or m is kernel[0].map for m, _ in scope_maps)
+    if schedule.dynamic:
+        return Refusal("The thread-block map is scheduled dynamically", entry)
+    if schedule.strided:
+        return Refusal("The dimensions of the strided map refer to those of the thread block", entry)
+    if kernel[0].map.schedule.block_size is not None:
+        return Refusal("The kernel that contains the map sets the thread-block size", entry, kernel[0])
+    for other, _ in gpu_helpers.gpu_scope_maps(kernel[1].scope_subgraph(kernel[0])):
+        if other is not entry.map and other is not kernel[0].map:
+            return Refusal("Another map in the kernel also defines the thread block", entry, other)
+    return True
 
 
 def _restate_schedule(state: SDFGState, entry: nodes.MapEntry, members: list[list[str]]):
