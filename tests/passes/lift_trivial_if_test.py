@@ -5,7 +5,8 @@ import pytest
 
 import dace
 from dace import ControlFlowRegion, InterstateEdge
-from dace.sdfg.sdfg import CodeBlock, ConditionalBlock
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock
 from dace.transformation.passes.lift_trivial_if import LiftTrivialIf
 
 # Conditions the pass must recognize as constant ``True``.

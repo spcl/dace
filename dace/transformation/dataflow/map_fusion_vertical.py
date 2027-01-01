@@ -1298,9 +1298,11 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                 }
             )
             # If the resolved and unresolved names do not have the same length.
-            #  Then different views point to the same location, which we forbid
+            #  Then different views point to the same location, which we forbid:
+            #  the checks below compare names, and would not see that the two are
+            #  the same data.
             if len(unresolved_set) != len(resolved_sets[-1]):
-                return False
+                return True
         real_read_map_1, real_write_map_1, real_read_map_2, real_write_map_2 = resolved_sets
 
         # We do not allow that the first and second Map each write to the same data.
@@ -1561,17 +1563,10 @@ class MapFusionVertical(transformation.SingleStateTransformation):
                     if dnode is not data:
                         return True
 
-        # Test if the data is referenced in the interstate edges.
-        for edge in sdfg.edges():
-            if data_name in edge.data.free_symbols:
-                # The data is used in the inter state edges. So it is shared.
-                return True
-
-        # Test if the data is referenced inside a control flow, such as a conditional
-        #  block or loop condition.
-        for cfr in sdfg.all_control_flow_regions():
-            if data_name in cfr.used_symbols(all_symbols=True, with_contents=False):
-                return True
+        # Test if the data is referenced by an interstate edge (of any control flow region), by a
+        #  condition or loop statement of a control flow block, or by a symbol mapping.
+        if data_name in sdfg.data_read_without_access_nodes():
+            return True
 
         # The `data` is not used anywhere else, thus `data` is not shared.
         return False
