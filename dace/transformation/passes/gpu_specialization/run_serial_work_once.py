@@ -92,7 +92,8 @@ def writer_level(state: SDFGState, name: str) -> Level | None:
     """Which threads must write ``name``: each thread, one per block, or one per grid. ``None`` for other storage."""
     desc = state.sdfg.arrays[name]
     if desc.storage == dtypes.StorageType.Register:
-        return Level.THREAD
+        # MoveArrayOutOfKernel gives a large register array to each block
+        return Level.THREAD if fits_registers(desc, MoveArrayOutOfKernel().register_limit) else Level.BLOCK
     if desc.storage == dtypes.StorageType.GPU_Shared:
         return Level.BLOCK
     if desc.storage not in GRID_STORAGES:

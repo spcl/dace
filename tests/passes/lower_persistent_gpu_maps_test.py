@@ -281,6 +281,26 @@ def test_an_array_in_global_memory_allocated_by_a_persistent_kernel_is_refused()
         lower(sdfg)
 
 
+# Reproducer (never remove): a small temporary that no map writes was refused (#2259 review 12)
+def test_a_small_temporary_of_a_persistent_kernel_that_no_map_writes_is_allowed():
+    sdfg = persistent_kernel(tiled=False, name="small_temporary")
+    sdfg.add_transient("factor", [1], dace.float64, storage=GPU_GLOBAL)
+    state = sdfg.start_state
+    device = strided_map(sdfg)
+    double = next(n for n in state.nodes() if isinstance(n, dace.nodes.Tasklet))
+    double.add_in_connector("c")
+    double.code = CodeBlock("b = c * a")
+    define = state.add_tasklet("define", {}, {"f"}, "f = 2")
+    factor = state.add_access("factor")
+    state.add_nedge(kernel_of(sdfg), define, dace.Memlet())
+    state.add_edge(define, "f", factor, None, dace.Memlet("factor[0]"))
+    state.add_memlet_path(factor, device, double, dst_conn="c", memlet=dace.Memlet("factor[0]"))
+
+    assert lower(sdfg) == 2
+    code = next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
+    assert "double factor[1]" in code
+
+
 # Reproducer (never remove): a second lowering sized a kernel with shared memory again (#2259 review 6, 7)
 def test_a_kernel_with_shared_memory_is_sized_once():
     sdfg = fill_in_persistent_kernel("N")
@@ -480,6 +500,7 @@ if __name__ == "__main__":
         test_a_persistent_kernel_with_a_symbolic_block_size_is_sized(implementation)
         test_a_sum_over_the_grid_into_shared_memory_is_atomic(implementation)
     test_an_array_in_global_memory_allocated_by_a_persistent_kernel_is_refused()
+    test_a_small_temporary_of_a_persistent_kernel_that_no_map_writes_is_allowed()
     for shared_size in (None, "N"):
         test_a_persistent_kernel_with_a_library_node_or_shared_memory_runs(shared_size)
     test_a_device_map_mixing_static_and_dynamic_thread_block_maps_is_refused()

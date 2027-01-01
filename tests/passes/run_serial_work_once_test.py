@@ -497,6 +497,27 @@ def test_a_counted_pop_into_shared_memory_is_refused():
         RunSerialWorkOnce().apply_pass(persistent_kernel("counted", build), {})
 
 
+# Reproducer (never remove): all threads of a block updated a large register array (#2259 review 12)
+def test_an_update_of_a_large_register_array_runs_once_per_block():
+    def build(body):
+        body.add_array("t", [1000], dace.int32, storage=dtypes.StorageType.Register, transient=True)
+        first = body.add_state(is_start_block=True)
+        zero = first.add_tasklet("zero", {}, {"o"}, "o = 0")
+        first.add_edge(zero, "o", first.add_write("t"), None, dace.Memlet("t[0]"))
+        second = body.add_state_after(first)
+        update = second.add_tasklet("update", {"i"}, {"o"}, "o = i + 1")
+        second.add_edge(second.add_read("t"), None, update, "i", dace.Memlet("t[0]"))
+        second.add_edge(update, "o", second.add_write("t"), None, dace.Memlet("t[0]"))
+        third = body.add_state_after(second)
+        third.add_read("t")
+        threads_map(third, THREADS, "o = v", {"v": "t[0]"}, "A[t]")
+
+    sdfg = persistent_kernel("large_register_array", build)
+    RunSerialWorkOnce().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert runs_once(sdfg, "update")
+
+
 def guards(region) -> list:
     is_branch = isinstance(region, dace.sdfg.state.ConditionalBlock)
     return [condition.as_string for condition, _ in region.branches if condition is not None] if is_branch else []
@@ -504,6 +525,7 @@ def guards(region) -> list:
 
 if __name__ == "__main__":
     test_a_counted_pop_into_shared_memory_is_refused()
+    test_an_update_of_a_large_register_array_runs_once_per_block()
     for memory in (dtypes.StorageType.Register, SHARED):
         test_an_update_through_memory_of_its_own_runs_once(memory)
         test_an_update_beside_a_value_that_other_threads_need_is_refused(memory)
