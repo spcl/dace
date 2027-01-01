@@ -727,7 +727,7 @@ def test_an_array_that_a_kernel_writes_inside_its_map_is_no_constant_argument():
     with cuda_backend():
         code = "\n".join(source.clean_code for source in sdfg.generate_code())
     kernels = [line for line in code.splitlines() if "__global__" in line]
-    assert kernels and not any("const double * __restrict__ A" in line for line in kernels), kernels
+    assert kernels and not any("const double* __restrict__ A" in line for line in kernels), kernels
 
 
 def test_an_array_that_wrapped_code_writes_is_no_constant_argument():
@@ -735,7 +735,7 @@ def test_an_array_that_wrapped_code_writes_is_no_constant_argument():
     with cuda_backend():
         code = "\n".join(source.clean_code for source in sdfg.generate_code())
     wrappers = [line for line in code.splitlines() if "__global__" in line and "size1_wrap" in line]
-    assert wrappers and not any("const double * __restrict__ gpu_A" in line for line in wrappers), wrappers
+    assert wrappers and not any("const double* __restrict__ gpu_A" in line for line in wrappers), wrappers
     assert any(writes_container(state, "A") for state in sdfg.states())
 
 
