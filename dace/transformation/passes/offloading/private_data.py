@@ -34,6 +34,8 @@ def is_private(kernel: nodes.MapEntry, state: SDFGState, name: str) -> bool:
     first. A kernel with one iteration does not count, because later code may read its value."""
     if kernel.map.range.num_elements() == 1:
         return False
+    if any(edge.data.data == name for edge in [*state.in_edges(kernel), *state.out_edges(state.exit_node(kernel))]):
+        return False
     whole = subsets.Range.from_array(state.sdfg.arrays[name])
     accesses = [node for node in state.scope_subgraph(kernel).data_nodes() if node.data == name]
     writes = [(node, edge) for node in accesses for edge in state.in_edges(node) if not edge.data.is_empty()]

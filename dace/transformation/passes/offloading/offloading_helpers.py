@@ -6,7 +6,7 @@ from collections.abc import Iterable
 
 from ordered_set import OrderedSet
 
-from dace import data, dtypes, symbolic
+from dace import Memlet, data, dtypes, symbolic
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
@@ -141,6 +141,21 @@ def kernels_touching(sdfg: SDFG) -> dict[str, OrderedSet[Scope | None]]:
     for name in control_flow_reads(sdfg):
         touching.setdefault(name, OrderedSet()).add(None)
     return touching
+
+
+def separate_output_nodes(state: SDFGState, end: nodes.Node) -> None:
+    """Gives ``end`` its own node for each container that other code writes through the same node. A state can only be
+    split around code that does not share its output nodes."""
+    for node in OrderedSet(state.successors(end)):
+        if not isinstance(node, nodes.AccessNode) or isinstance(node.desc(state), (data.View, data.Reference)):
+            continue
+        if all(edge.src is end for edge in state.in_edges(node)):
+            continue
+        own = state.add_access(node.data)
+        for edge in state.edges_between(end, node):
+            state.remove_edge(edge)
+            state.add_edge(edge.src, edge.src_conn, own, edge.dst_conn, edge.data)
+        state.add_nedge(own, node, Memlet())  # later readers still wait for this write
 
 
 def with_views(state: SDFGState, names: OrderedSet[str]) -> OrderedSet[str]:

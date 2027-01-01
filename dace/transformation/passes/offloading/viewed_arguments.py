@@ -5,6 +5,7 @@ from copy import deepcopy
 
 from ordered_set import OrderedSet
 
+import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import data, subsets, symbolic
 from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
@@ -48,6 +49,12 @@ def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector:
         return False
     if any(s.entry_node(node) is not None for s in inner.states() for node in s.data_nodes() if node.data == connector):
         return False
+    if connector in helpers.control_flow_reads(inner) and not any(
+        node.data == connector for s in inner.states() for node in s.data_nodes()
+    ):
+        raise NotImplementedError(
+            f"only control flow of {nested.label} reads the view {connector!r}: copy the value to a scalar"
+        )
 
     viewed = [found.src if edge.dst is nested else found.dst for edge, found in zip(edges, view_edges)]
     container = viewed[0].data

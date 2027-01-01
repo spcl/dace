@@ -214,6 +214,39 @@ def overwritten_in_a_loop_that_may_not_run(A: dace.float64[N], c: dace.int64):
             A[i] = 2.0 * k
 
 
+@dace.program
+def small_maps_writing_parts_of_one_array(A: dace.float64[8, N], B: dace.float64[8, N]):
+    for i in dace.map[0:4]:
+        for j in dace.map[0:N]:
+            B[i, j] = A[i, j]
+    for i in dace.map[4:8]:
+        for j in dace.map[0:N]:
+            B[i, j] = 2.0 * A[i, j]
+
+
+@dace.program
+def map_reusing_the_name_of_a_loop_variable(A: dace.float64[N], B: dace.float64[N]):
+    for i in range(4):
+        s = A[i]
+        for i in dace.map[0:N]:
+            B[i] += s
+
+
+def kernel_overwriting_the_element_it_reads_through_a_view() -> dace.SDFG:
+    """``s = V[0]``, where ``V`` is a view of ``A``. A kernel then computes ``A[i] = s + 1``."""
+    sdfg = dace.SDFG("kernel_overwriting_the_element_it_reads_through_a_view")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_view("V", [N], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state()
+    view, scalar = state.add_access("V"), state.add_access("s")
+    state.add_edge(state.add_read("A"), None, view, "views", Memlet("A[0:N]"))
+    state.add_nedge(view, scalar, Memlet("V[0]"))
+    add_kernel(state, "fill", "0:N", {"x": "s[0]"}, "o = x + 1", {"o": "A[i]"}, input_nodes={"s": scalar})
+    sdfg.validate()
+    return sdfg
+
+
 def loop_with_a_continue() -> dace.SDFG:
     """``continue_before_a_host_read``. Full simplification would replace its ``continue`` with a condition."""
     sdfg = continue_before_a_host_read.to_sdfg(simplify=False)
@@ -292,6 +325,13 @@ PROGRAMS = {
     "loop_until_a_sum_is_small": loop_until_a_sum_is_small,
     # Reproducer (never remove): the read of ``A[0]`` moved into the kernel that overwrites it (#2553)
     "kernel_overwriting_the_element_it_divides_by": kernel_overwriting_the_element_it_divides_by,
+    # Reproducers (never remove): the read of one element moved into a kernel that overwrites it through another name or
+    # that redefines its index (review of #2553)
+    "kernel_overwriting_the_element_it_reads_through_a_view": kernel_overwriting_the_element_it_reads_through_a_view,
+    "map_reusing_the_name_of_a_loop_variable": lambda: map_reusing_the_name_of_a_loop_variable.to_sdfg(simplify=True),
+    # Reproducer (never remove): a small map could not become a loop if another map wrote through the same node (review
+    # of #2553)
+    "small_maps_writing_parts_of_one_array": lambda: small_maps_writing_parts_of_one_array.to_sdfg(simplify=True),
     # Reproducers (never remove): after a loop or an arm, the pass did not know the side of a transient that was first
     # used there (#2553)
     "transient_filled_by_copies_in_a_loop": transient_filled_by_copies_in_a_loop,

@@ -34,6 +34,8 @@ def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_si
             found, *inner = MapExpansion.apply_to(sdfg, map_entry=found)
             if named:
                 host_maps.update(entry.guid for entry in inner)
+        (state,) = (state for state in sdfg.states() if found in state.nodes())
+        helpers.separate_output_nodes(state, state.exit_node(found))
         MapToForLoop.apply_to(sdfg, map_entry=found)
         inline_nested_sdfgs(sdfg)
         loops += 1

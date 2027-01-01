@@ -59,7 +59,8 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
 
     * The range of the map uses ``s``.
     * The memlet into ``s`` is empty and copies nothing.
-    * The state writes ``A`` in another node. The map could read the new value.
+    * The state writes ``A`` or a view of it in another node. The map could read the new value.
+    * The index of the element uses a name that the map redefines.
     * Other code uses ``s``. A map without iterations would not write it.
     """
     single_use = FindSingleUseData().apply_pass(sdfg, {})[sdfg]
@@ -70,21 +71,25 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
             if access.data not in single_use or not access.desc(sdfg).transient:
                 continue
             (copy,), (read,) = state.in_edges(access), state.out_edges(access)
+            source = copy.data.get_src_subset(copy, state)
             if (
                 not isinstance(copy.src, nodes.AccessNode)
                 or isinstance(copy.src.desc(sdfg), data.Stream)  # each iteration would pop
-                or copy.data.get_src_subset(copy, state) is None
+                or source is None
                 or not isinstance(read.dst, nodes.MapEntry)
                 or not (read.dst_conn or "").startswith("IN_")
                 or isinstance(access.desc(sdfg), data.View)
-                or any(
-                    node.data == copy.src.data and node is not copy.src and node.has_writes(state)
-                    for node in state.data_nodes()
-                )
+                or source.free_symbols & OrderedSet(read.dst.map.params)
+            ):
+                continue
+            origin = sdutil.get_last_view_node(state, copy.src) or copy.src
+            aliases = helpers.with_views(state, OrderedSet([origin.data]))
+            if any(
+                node.data in aliases and node is not copy.src and node.has_writes(state) for node in state.data_nodes()
             ):
                 continue
             entry, out_conn = read.dst, "OUT_" + read.dst_conn[len("IN_") :]
-            element = Memlet(data=copy.src.data, subset=copy.data.get_src_subset(copy, state))
+            element = Memlet(data=copy.src.data, subset=source)
             readers = list(state.out_edges_by_connector(entry, out_conn))
             for edge in (copy, read, *readers):
                 state.remove_edge(edge)

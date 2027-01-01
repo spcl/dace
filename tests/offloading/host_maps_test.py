@@ -275,6 +275,25 @@ def test_unknown_host_maps_and_host_data_are_refused():
             zekinh_sdfg().apply_gpu_transformations(**options)
 
 
+def test_a_host_map_inside_a_kernel_is_refused():
+    sdfg = map_around_a_map("NB", "NLEV")
+    with pytest.raises(ValueError, match="names inner, but not outer"):
+        sdfg.apply_gpu_transformations(host_maps=map_guids(sdfg, "inner"), simplify=False)
+
+
+# Reproducer (never remove): a host map and a kernel that write through one node could not be separated (review of #2553)
+def test_a_host_map_and_a_kernel_write_parts_of_one_array():
+    sdfg = dace.SDFG("host_map_and_kernel_write_parts")
+    sdfg.add_array("B", [NB], dace.float64)
+    state = sdfg.add_state()
+    written = state.add_write("B")
+    add_kernel(state, "host", "0:4", {}, "o = i", {"o": "B[i]"}, output_nodes={"B": written})
+    add_kernel(state, "device", "4:NB", {}, "o = i", {"o": "B[i]"}, output_nodes={"B": written})
+    sdfg.apply_gpu_transformations(host_maps=map_guids(sdfg, "host_map"), simplify=False)
+    schedules = map_schedules(sdfg)
+    assert schedules["device_map"] == dace.ScheduleType.GPU_Device != schedules["host_map"]
+
+
 def test_a_frontend_callback_after_a_kernel_stays_on_the_host():
     @dace_inhibitor
     def host_only(x):
@@ -405,6 +424,8 @@ if __name__ == "__main__":
     test_host_data_holds_for_scalars_and_behind_views()
     test_a_host_map_ordered_after_a_kernel_without_data_is_refused()
     test_unknown_host_maps_and_host_data_are_refused()
+    test_a_host_map_inside_a_kernel_is_refused()
+    test_a_host_map_and_a_kernel_write_parts_of_one_array()
     test_a_frontend_callback_after_a_kernel_stays_on_the_host()
     test_a_map_around_a_callback_becomes_a_loop()
     test_a_callback_beside_kernels_reads_and_writes_host_memory()

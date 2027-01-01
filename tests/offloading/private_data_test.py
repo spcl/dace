@@ -110,6 +110,23 @@ def test_a_condition_reads_the_value_that_a_kernel_leaves(kernels: int):
     assert branch.branches[0][0].as_string == "(host_tmp[0] > 0)"
 
 
+# Reproducer (never remove): the kernel renamed a temporary that it also reads from outside (review of #2553)
+def test_a_temporary_that_enters_the_kernel_is_not_private():
+    sdfg = with_temporary("enters_the_kernel")
+    first = sdfg.add_state(is_start_block=True)
+    first.add_edge(
+        first.add_tasklet("fill", {}, {"o"}, "o = 3"), "o", first.add_write("tmp"), None, dace.Memlet("tmp[0]")
+    )
+    add_kernel(sdfg, "tmp", "B")
+    kernel = sdfg.sink_nodes()[0]
+    (read,) = [edge for edge in kernel.edges() if edge.dst_conn == "a"]
+    for edge in kernel.memlet_path(read):
+        edge.data = dace.Memlet("tmp[0]")
+    sdfg.validate()
+    assert temporaries_in_kernels(sdfg) == ["gpu_tmp"]
+    sdfg.validate()
+
+
 def test_a_sum_of_all_iterations_is_no_private_data():
     sdfg = with_temporary("sum_of_all")
     for source in "AB":
@@ -164,6 +181,7 @@ if __name__ == "__main__":
         test_a_kernel_of_one_iteration_hands_its_value_on(case)
     for count in (1, 2):
         test_a_condition_reads_the_value_that_a_kernel_leaves(count)
+    test_a_temporary_that_enters_the_kernel_is_not_private()
     test_a_sum_of_all_iterations_is_no_private_data()
     test_two_writes_with_a_gap_keep_the_elements_between_them()
     for test in ("(A is not None) and (A[0] > 0)", "A is not None"):

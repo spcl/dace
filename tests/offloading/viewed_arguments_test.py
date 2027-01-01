@@ -107,6 +107,25 @@ def check_values(program: dace.frontend.python.parser.DaceProgram, sdfg: dace.SD
     np.testing.assert_allclose(out, want_out)
 
 
+@dace.program
+def fill_if_large(x: dace.float64[N], y: dace.float64[N]):
+    for t in range(3):
+        if x[t] > 1.0:
+            for i in dace.map[0:N]:
+                y[i] = y[i] + 1
+
+
+@dace.program
+def of_a_column_in_a_condition(A: dace.float64[N, N], B: dace.float64[N, N]):
+    for c in range(3):
+        fill_if_large(A[:, c], B[:, c])
+
+
+def test_a_view_that_only_a_condition_reads_is_refused():
+    with pytest.raises(NotImplementedError, match="copy the value to a scalar"):
+        of_a_column_in_a_condition.to_sdfg(simplify=True).apply_gpu_transformations(simplify=False)
+
+
 def test_a_view_that_is_written_and_read_in_one_node_is_formed_twice():
     inner = dace.SDFG("inner")
     inner.add_array("a", [N], dace.float64, strides=[2])
@@ -140,6 +159,7 @@ if __name__ == "__main__":
         for simplify in (True, False):
             test_a_program_called_with_a_view_becomes_a_kernel_in_its_loop(program, simplify)
         test_inlining_through_a_view_keeps_the_values(program)
+    test_a_view_that_only_a_condition_reads_is_refused()
     test_a_view_that_is_written_and_read_in_one_node_is_formed_twice()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         for program in PROGRAMS:

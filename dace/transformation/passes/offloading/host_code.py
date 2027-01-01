@@ -80,6 +80,7 @@ def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
             isinstance(node, (nodes.EntryNode, nodes.LibraryNode)) and node not in host_nodes for node in top_level
         ):
             continue
+        helpers.separate_output_nodes(state, state.exit_node(kept) if isinstance(kept, nodes.MapEntry) else kept)
         if isinstance(kept, nodes.MapEntry):
             kept = nest_state_subgraph(sdfg, state, state.scope_subgraph(kept))
         if not isolate_nested_sdfg(state, kept, test_if_applicable=True):

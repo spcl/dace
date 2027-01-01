@@ -92,7 +92,7 @@ class PrepareForOffloading(ppl.Pass):
         accumulating_copies_to_code(sdfg)
 
         host_nodes = nodes_kept_on_host(sdfg, host_maps, host_data)
-        schedule_kernels(sdfg, host_nodes)
+        schedule_kernels(sdfg, host_nodes, host_maps)
         isolate_host_nodes(sdfg, host_nodes)
         wrapped = wrap_host_tasklets(sdfg, host_nodes)
         read_elements_in_kernels(sdfg)
@@ -133,7 +133,7 @@ def refuse_unsupported_control_flow(sdfg: SDFG) -> None:
         )
 
 
-def schedule_kernels(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
+def schedule_kernels(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node], host_maps: OrderedSet[str]) -> None:
     """Schedules the outermost maps and library nodes as ``GPU_Device``, except ``host_nodes``. The nodes inside a map
     become sequential, except thread-block maps."""
     if scheduled := [node.label for node in host_nodes if helpers.is_kernel(node)]:
@@ -144,6 +144,8 @@ def schedule_kernels(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
                 node.schedule = dtypes.ScheduleType.GPU_Device
             if isinstance(node, nodes.MapEntry):
                 for inner, _ in state.scope_subgraph(node, False, False).all_nodes_recursive():
+                    if node not in host_nodes and isinstance(inner, nodes.MapEntry) and inner.guid in host_maps:
+                        raise ValueError(f"host_maps names {inner.label}, but not {node.label} around it")
                     if (
                         isinstance(inner, (nodes.MapEntry, nodes.LibraryNode))
                         and inner.schedule not in dtypes.GPU_THREAD_SCHEDULES
