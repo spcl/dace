@@ -238,6 +238,16 @@ def test_ufunc_heaviside_uu(A: dace.uint32[10], B: dace.uint32[10]):
     return np.heaviside(A, B)
 
 
+def test_ufunc_heaviside_nan():
+    @dace.program
+    def heaviside(A: dace.float64[7], B: dace.float64[7]):
+        return np.heaviside(A, B)
+
+    x = np.array([np.nan, 1.0, -1.0, 0.0, -0.0, np.inf, -np.inf])
+    at_zero = np.array([0.5, np.nan, np.nan, 0.5, np.nan, 0.5, 0.5])
+    np.testing.assert_array_equal(heaviside(x, at_zero), np.heaviside(x, at_zero))
+
+
 @compare_numpy_output(check_dtype=True)
 def test_ufunc_conj_c(A: dace.complex64[10]):
     return np.conj(A)
@@ -1296,6 +1306,7 @@ if __name__ == "__main__":
     test_ufunc_heaviside_cc()
     test_ufunc_heaviside_ff()
     test_ufunc_heaviside_uu()
+    test_ufunc_heaviside_nan()
     test_ufunc_conj_c()
     test_ufunc_conj_f()
     test_ufunc_conj_u()
