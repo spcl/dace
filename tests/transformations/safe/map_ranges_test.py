@@ -7,7 +7,7 @@ import numpy
 import pytest
 
 import dace
-from dace import SDFG, Memlet, SDFGState, serialize
+from dace import SDFG, Memlet, SDFGState, serialize, symbolic
 from dace.sdfg import nodes
 from dace.transformation.safe.composition import can_be_applied
 from dace.transformation.safe.map_ranges import (
@@ -170,6 +170,13 @@ def check_strided_result(sdfg: SDFG, sizes: tuple[int, ...] = (10, 11, 3, 2)) ->
         assert numpy.allclose(B, expected), size
 
 
+def count_points(map_entry: nodes.MapEntry, size: int) -> int:
+    """Counts the points of the first dimension of a map for a given value of ``N`` and 7 for ``position``."""
+    values = {symbolic.pystr_to_symbolic("N"): size, symbolic.pystr_to_symbolic("position"): 7}
+    begin, end, step = (int(symbolic.pystr_to_symbolic(bound).subs(values)) for bound in map_entry.map.range.ranges[0])
+    return len(range(begin, end + 1, step))
+
+
 def test_reparametrize_to_count_from_zero():
     sdfg, state, map_entry = make_strided_program("count_from_zero")
     check_strided_result(sdfg)
@@ -178,6 +185,8 @@ def test_reparametrize_to_count_from_zero():
     assert map_entry.map.params == [new_parameter]
     begin, _, step = map_entry.map.range.ranges[0]
     assert (begin, step) == (0, 1)
+    # Also a range without points keeps its number of points: none
+    assert [count_points(map_entry, size) for size in range(12)] == [len(range(3, size, 2)) for size in range(12)]
     check_strided_result(sdfg)
 
 
@@ -186,6 +195,7 @@ def test_reparametrize_shifts_a_range():
     new_parameter = reparametrize_map_dimension(state, map_entry, "i", offset="position - 1", new_parameter="shifted")
     assert new_parameter == "shifted"
     assert str(map_entry.map.range) == "4 - position:N - position + 1:2"
+    assert [count_points(map_entry, size) for size in range(12)] == [len(range(3, size, 2)) for size in range(12)]
     check_strided_result(sdfg)
 
 

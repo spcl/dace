@@ -420,7 +420,8 @@ def reparametrize_map_dimension(
     parameters[dimension] = new_parameter
     map_entry.map.params = parameters
     # scale * new_parameter + offset <= end holds up to the last whole number that is not above (end - offset) / scale
-    last = end - shift if scale == 1 else symbolic.int_floor(end - shift, scale)
+    # The division must round down also below zero, where the range has no point
+    last = end - shift if scale == 1 else symbolic.py_floor(end - shift, scale)
     map_entry.map.range[dimension] = (sympy.simplify((begin - shift) / scale), last, sympy.simplify(step / scale))
     return new_parameter
 
