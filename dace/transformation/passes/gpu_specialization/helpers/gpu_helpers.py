@@ -23,11 +23,6 @@ STREAM_CONNECTOR = CURRENT_STREAM_NAME
 GPU_STREAM_ARRAY = "gpu_streams"
 
 
-def is_stream_wiring_applied(sdfg: SDFG) -> bool:
-    """Whether ``sdfg`` has ``gpu_streams``, which :class:`GPUStreamWiring` adds."""
-    return GPU_STREAM_ARRAY in sdfg.arrays
-
-
 def is_gpu_copy_or_fill_libnode(node, sdfg: SDFG, state: SDFGState) -> bool:
     """``CopyLibraryNode`` / ``FillLibraryNode`` whose storage involves GPU memory."""
 

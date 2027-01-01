@@ -244,12 +244,11 @@ def add_wait(state: SDFGState, scope: nodes.EntryNode | None = None) -> Sync:
     """Adds a node that waits for the stream, in ``state`` or in a host scope of it."""
     sync = Sync("gpu_stream_synchronization", scope=SyncScope.STREAM)
     state.add_node(sync)
-    connector = f"{STREAM_CONNECTOR}_0"
-    sync.add_in_connector(connector, GPU_STREAM)
+    sync.add_in_connector(STREAM_CONNECTOR, GPU_STREAM)
     source, source_connector = (
         (state.add_access(GPU_STREAM_ARRAY), None) if scope is None else (scope, f"OUT_{SCOPE_CONNECTOR}")
     )
-    state.add_edge(source, source_connector, sync, connector, Memlet(f"{GPU_STREAM_ARRAY}[0]"))
+    state.add_edge(source, source_connector, sync, STREAM_CONNECTOR, Memlet(f"{GPU_STREAM_ARRAY}[0]"))
     return sync
 
 

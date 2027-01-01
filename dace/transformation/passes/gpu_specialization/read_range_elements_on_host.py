@@ -4,12 +4,12 @@
 from typing import Any
 
 from dace import SDFG, Memlet, data, dtypes, properties, symbolic
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation import gpu_helpers
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import Side, operand_users
 
 
 def rename_range_connector(kernel: nodes.MapEntry, edge: MultiConnectorEdge[Memlet], name: str) -> None:
@@ -47,7 +47,7 @@ class ReadRangeElementsOnHost(ppl.Pass):
                 desc = owner.arrays[edge.data.data]
                 if desc.dtype == dtypes.gpuStream_t:
                     continue
-                if not isinstance(desc, data.Scalar) or Side.HOST not in operand_users(kernel, desc, None):
+                if not isinstance(desc, data.Scalar) or desc.storage in GPU_RESIDENT_STORAGES:
                     self.read_before_launch(state, kernel, edge)
                     read += 1
         return read or None

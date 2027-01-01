@@ -18,6 +18,7 @@ from dace.codegen.targets.cuda import (
     index_definitions,
     kernel_launch_qualifiers,
     mark_device_queues,
+    prod,
     shared_to_global_1d,
 )
 from dace.libraries.standard.environments.cuda import CooperativeLaunch
@@ -28,16 +29,9 @@ from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation import gpu_helpers
-from dace.transformation.dataflow.add_threadblock_map import product
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import copy_site
 from dace.transformation.passes.gpu_specialization.insert_kernel_barriers import InsertKernelBarriers
-
-UNSUPPORTED_GPU_SCHEDULES = [
-    schedule
-    for schedule in dtypes.GPU_SCHEDULES
-    if schedule not in (*dtypes.GPU_KERNEL_SCHEDULES, dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_Warp)
-]
 
 GPU_STREAM_EXPR = common.gpu_stream_expr(0)
 
@@ -57,14 +51,13 @@ class NewGPUCodeGen(CUDACodeGen):
 
     def preprocess(self, sdfg: SDFG):
         self.create_code_object(sdfg)
-        self._frame.statestruct.append("dace::cuda::Context *gpu_context;")
         self._dispatcher._used_targets.add(self)
 
         for node, _ in sdfg.all_nodes_recursive():
             if not isinstance(node, nodes.MapEntry):
                 continue
             schedule = node.map.schedule
-            if schedule in UNSUPPORTED_GPU_SCHEDULES:
+            if schedule in dtypes.GPU_SCHEDULES_WITHOUT_CODEGEN and schedule != dtypes.ScheduleType.GPU_Warp:
                 raise NotImplementedError(
                     f"The new GPU code generator does not implement {schedule.name} maps ({node.map.label}) yet"
                 )
@@ -84,7 +77,6 @@ class NewGPUCodeGen(CUDACodeGen):
         sdfg.expand_library_nodes(recursive=True)
 
         self._compute_pool_release(sdfg)
-        self.pool_released_early = set(self.pool_release)
 
         self.collect_kernel_arguments(sdfg)
         for kernel_sdfg, state, kernel in gpu_helpers.gpu_kernels(sdfg):
@@ -216,18 +208,18 @@ class NewGPUCodeGen(CUDACodeGen):
         state = cfg.state(state_id)
         entry = dfg_scope.source_nodes()[0]
         warp_size = common.gpu_warp_size()
-        threads = product(self._block_dims)
+        threads = prod(self._block_dims)
         # The last parameter varies fastest. Sizes and bounds may be symbolic.
         dimensions = list(zip(entry.map.params, entry.map.range))[::-1]
         bounds = [end + 1 for _, (_, end, _) in dimensions]
-        warps = product(bounds)
+        warps = prod(bounds)
         check_warp_map(sdfg, state, entry, warps, threads, warp_size)
 
         id_type = common.gpu_thread_id_type()
         warp = f"ThreadId_{entry.map.label}_{cfg.cfg_id}_{state.block_id}_{state.node_id(entry)}"
         definitions = [(warp, f"({self._get_thread_id()}) / {warp_size}")]
         for i, (param, _) in enumerate(dimensions):
-            definitions.append((param, f"(({warp} / ({sym2cpp(product(bounds[:i]))})) % ({sym2cpp(bounds[i])}))"))
+            definitions.append((param, f"(({warp} / ({sym2cpp(prod(bounds[:i]))})) % ({sym2cpp(bounds[i])}))"))
         callsite_stream.write("{", cfg, state_id, entry)
         for name, expression in definitions:
             callsite_stream.write(f"{id_type.ctype} {name} = {expression};", cfg, state_id, entry)

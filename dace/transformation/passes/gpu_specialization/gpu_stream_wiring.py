@@ -16,7 +16,6 @@ from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     STREAM_CONNECTOR,
     has_stream_connector,
     is_gpu_stream_consumer,
-    is_stream_wiring_applied,
 )
 from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
@@ -51,15 +50,14 @@ class GPUStreamWiring(ppl.Pass):
                 f"All GPU work runs on stream 0, but `gpu_stream_id` asks for another one: {', '.join(elsewhere)}"
             )
         consumers = [(state, node) for state, node in host_level_consumers(sdfg) if not has_stream_connector(node)]
-        if is_stream_wiring_applied(sdfg) and sdfg.arrays[GPU_STREAM_ARRAY].dtype == dtypes.gpuStream_t:
-            if consumers:
-                raise ValueError(
-                    f"GPU work was added to SDFG {sdfg.name} after its stream was wired, so the host would not wait for "
-                    f"it: {', '.join(node.label for _, node in consumers)}. Run GPUStreamWiring after the last change"
-                )
-            return None
         if not consumers:
             return None
+        wired = sdfg.arrays.get(GPU_STREAM_ARRAY)
+        if wired is not None and wired.dtype == dtypes.gpuStream_t:
+            raise ValueError(
+                f"GPU work was added to SDFG {sdfg.name} after its stream was wired, so the host would not wait for "
+                f"it: {', '.join(node.label for _, node in consumers)}. Run GPUStreamWiring after the last change"
+            )
 
         allocate_stream_array(sdfg)
         # The stream access node that the last consumer of each state wrote. It orders the consumers.

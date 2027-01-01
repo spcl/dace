@@ -295,6 +295,14 @@ class CUDACodeGen(TargetCodeGenerator):
             sdfg.name + "_" + "cuda", "", self.language, type(self), "CUDA", target_type=target_type
         )
 
+        # Write GPU context to state structure
+        # Deliberately declared WITHOUT an initializer: CompiledSDFG.get_state_struct() recovers
+        # the layout by parsing these declarations, and its field regex is anchored at the end of
+        # the declaration, so a `= nullptr` suffix stops the parse dead and silently drops every
+        # field after this one. The pointer is zeroed by value-initializing the whole state
+        # (`new T()` in framecode) instead, which DACE_GPU_CHECK relies on.
+        self._frame.statestruct.append("dace::cuda::Context *gpu_context;")
+
     def preprocess(self, sdfg: SDFG) -> None:
         self.create_code_object(sdfg)
 
@@ -402,15 +410,6 @@ class CUDACodeGen(TargetCodeGenerator):
 
         # Find points where memory should be released to the memory pool
         self._compute_pool_release(sdfg)
-        self.pool_released_early = set(self.pool_release)
-
-        # Write GPU context to state structure
-        # Deliberately declared WITHOUT an initializer: CompiledSDFG.get_state_struct() recovers
-        # the layout by parsing these declarations, and its field regex is anchored at the end of
-        # the declaration, so a `= nullptr` suffix stops the parse dead and silently drops every
-        # field after this one. The pointer is zeroed by value-initializing the whole state
-        # (`new T()` in framecode) instead, which DACE_GPU_CHECK relies on.
-        self._frame.statestruct.append("dace::cuda::Context *gpu_context;")
 
         self.collect_kernel_arguments(sdfg)
 
@@ -536,6 +535,7 @@ class CUDACodeGen(TargetCodeGenerator):
                             # will be released
 
                     self.pool_release[(sdfg, aname)] = (state, terminators)
+                    self.pool_released_early.add((sdfg, aname))
 
     # Generate final code
     def get_generated_codeobjects(self):
