@@ -5,6 +5,7 @@ import copy
 import inspect
 import numbers
 import re
+from collections.abc import Iterator
 
 import astunparse
 import sympy as sp
@@ -17,6 +18,8 @@ from dace import dtypes, symbolic
 # Autodiff imports
 from dace.autodiff.base_abc import AutoDiffException, BackwardContext, BackwardResult
 from dace.frontend.python.parser import DaceProgram
+from dace.frontend.python.preprocessing import AugAssignExpander
+from dace.properties import CodeBlock
 from dace.sdfg import SDFG, SDFGState, utils
 from dace.sdfg import graph as dgraph
 from dace.sdfg import nodes as nd
@@ -620,7 +623,7 @@ def shape_has_symbols_to_replace(sdfg: SDFG, shape: str | sp.Symbol | sp.Expr) -
     return dace.symbolic.issymbolic(shape, defined_symbols)
 
 
-def get_loop_end(start: str, end: str, loop: LoopRegion) -> str:
+def get_loop_end(start: str, end: str, loop: LoopRegion) -> tuple[int | str, int | str]:
     """
     Get the smallest and largest index of a loop given the start and end values.
     This is an attempt at estimating the number of iterations of the loop.
@@ -638,54 +641,12 @@ def get_loop_end(start: str, end: str, loop: LoopRegion) -> str:
             # Since the start will be the first index there are start+1 iterations
             largest_index = int_start + 1
             smallest_index = int_end
+    elif get_stride_sign(loop) > 0:
+        smallest_index, largest_index = start, end
     else:
-        # We check using the update statement
-        change = analyze_loop_change(loop.update_statement.as_string, loop.loop_variable)
-        if change == "increase":
-            # Increasing loop
-            largest_index = end
-            smallest_index = start
-        else:
-            # Decreasing loop
-            # Since the start will be the first index there are start+1 iterations
-            largest_index = start + "+1"
-            smallest_index = end
+        smallest_index, largest_index = end, start + "+1"
 
     return smallest_index, largest_index
-
-
-def analyze_loop_change(code: str, loop_variable: str) -> str:
-    """Analyze if the given loop variable in the provided code increases or decreases.
-
-    :param code: The Python code to analyze.
-    :param loop_variable: The name of the loop variable to analyze.
-    :return: ``'increase'``, ``'decrease'``, or ``'unknown'``.
-    """
-    tree = ast.parse(code)
-    change_type = "unknown"
-
-    for node in ast.walk(tree):
-        # Look for assignment statements
-        if isinstance(node, ast.Assign):
-            # Ensure the assignment targets the loop variable
-            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                target = node.targets[0].id
-                if target == loop_variable and isinstance(node.value, ast.BinOp):
-                    # Check for `loop_variable = loop_variable + ...`
-                    if isinstance(node.value.left, ast.Name) and node.value.left.id == loop_variable:
-                        # Analyze the right-hand side for increase or decrease
-                        rhs = node.value.right
-                        if isinstance(rhs, ast.UnaryOp) and isinstance(rhs.op, ast.USub):  # Unary negative
-                            if isinstance(rhs.operand, ast.Constant) and isinstance(rhs.operand.value, (int, float)):
-                                change_type = "decrease"
-                        elif isinstance(rhs, ast.UnaryOp) and isinstance(rhs.op, ast.UAdd):  # Unary positive
-                            if isinstance(rhs.operand, ast.Constant) and isinstance(rhs.operand.value, (int, float)):
-                                change_type = "increase"
-                        elif isinstance(rhs, ast.Constant) and isinstance(rhs.value, (int, float)):
-                            change_type = "increase" if rhs.value > 0 else "decrease"
-    if change_type == "unknown":
-        raise AutoDiffException(f"Could not determine loop variable change in code: {code}")
-    return change_type
 
 
 def get_map_nest_information(
@@ -884,6 +845,15 @@ def check_edges_type_in_state(subgraph: dstate.StateSubgraphView) -> None:
                 )
 
 
+def enclosing_loops(block: dstate.ControlFlowBlock) -> Iterator[LoopRegion]:
+    """Yield the loops enclosing a control-flow block, innermost first."""
+    parent = block.parent_graph
+    while parent is not None:
+        if isinstance(parent, LoopRegion):
+            yield parent
+        parent = parent.parent_graph
+
+
 def state_within_loop(forward_state: SDFGState) -> tuple[bool, LoopRegion | None]:
     """Check if this state is enclosed within one or more loop regions.
 
@@ -891,11 +861,8 @@ def state_within_loop(forward_state: SDFGState) -> tuple[bool, LoopRegion | None
     :class:`LoopRegion`, otherwise ``(False, None)``.
     """
     outermost_loop = None
-    parent = forward_state.parent_graph
-    while parent is not None:
-        if isinstance(parent, LoopRegion):
-            outermost_loop = parent
-        parent = parent.parent_graph
+    for loop in enclosing_loops(forward_state):
+        outermost_loop = loop
     return outermost_loop is not None, outermost_loop
 
 
@@ -942,6 +909,20 @@ def extract_loop_region_info(loop: LoopRegion) -> tuple[str, str]:
     return str(start), str(end)
 
 
+def expand_loop_updates(loop: LoopRegion) -> None:
+    """Write scalar updates such as ``i += 1`` as explicit assignments for autodiff."""
+    update = loop.update_statement
+    if update is None or update.language != dtypes.Language.Python:
+        return
+    statements = update.code if isinstance(update.code, list) else [update.code]
+    expanded = list(statements)
+    for i, stmt in enumerate(statements):
+        if isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+            expanded[i] = AugAssignExpander().visit(copy.deepcopy(stmt))
+    if expanded != statements:
+        loop.update_statement = CodeBlock(expanded)
+
+
 def get_stride_sign(loop: LoopRegion) -> int:
     """Check if the stride for this loop is positive or negative.
 
@@ -953,19 +934,27 @@ def get_stride_sign(loop: LoopRegion) -> int:
         raise AutoDiffException("While loops are not yet supported in DaCe AD")
 
     stride = loop_analysis.get_loop_stride(loop)
+    if stride is None:
+        # Standalone queries must leave the caller's loop unchanged.
+        loop = copy.copy(loop)
+        expand_loop_updates(loop)
+        stride = loop_analysis.get_loop_stride(loop)
     if stride is not None:
         if stride.is_positive or (stride.is_number and stride > 0):
             return 1
         if stride.is_negative or (stride.is_number and stride < 0):
             return -1
+        # A terminating counted loop with a symbolic step advances towards its bound.
+        # Tape sizing still requires a proven stride sign in loop_analysis.loop_range.
+        if stride.free_symbols and loop.loop_condition is not None:
+            iterator = symbolic.pystr_to_symbolic(loop.loop_variable)
+            condition = symbolic.pystr_to_symbolic(loop.loop_condition.as_string)
+            if iterator not in stride.free_symbols and isinstance(condition, (sp.Lt, sp.Le, sp.Gt, sp.Ge)):
+                if condition.lts == iterator:
+                    return 1
+                if condition.gts == iterator:
+                    return -1
 
-    update_statement = loop.update_statement.as_string
-    if "-" in update_statement:
-        return -1
-    if "+" in update_statement:
-        return 1
-
-    # unsupported loop structure
     raise AutoDiffException(
-        f"Expected the loop region {loop.label} to have a regular update statement. Instead got: {update_statement}"
+        f"Cannot determine stride direction for loop '{loop.label}': {loop.update_statement.as_string}"
     )
