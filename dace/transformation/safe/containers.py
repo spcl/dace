@@ -947,6 +947,10 @@ def insert_copy(
     * An edge that *reads* a region of a container: the region is copied into the transient, and the computation
       reads the transient. If the edge enters a scope, the memlets inside the scope that continue it are translated
       as well. The copy is made where the read was, so it holds what the read would have seen.
+    * An edge that reads a region *inside of a scope*, from the entry node of the scope: the copy is made inside
+      of the scope, once for each of its iterations. The transient must have the same size in all of them, and
+      nothing inside of the scope may write the container: the copy is made when an iteration begins, which is
+      earlier than the read.
     * An edge that *writes* one element from a tasklet: the tasklet writes the transient, which is copied to the
       element. A write of more than one element is refused: the copy would also overwrite the elements that the
       computation leaves alone, with values that the transient never got.
@@ -954,25 +958,36 @@ def insert_copy(
     This is the way back from :func:`eliminate_container`.
 
     :param state: The state.
-    :param edge: The edge. One of its ends is an access node of a plain array or scalar outside of scopes, the
-                 other end is not an access node.
+    :param edge: The edge. One of its ends is an access node of a plain array or scalar outside of scopes, or the
+                 entry node of a scope that the data of such a container enters; the other end is not an access
+                 node.
     :param name: A name for the transient; it is changed if it is in use.
     :return: The access node of the transient, or the reason for which no copy is inserted.
     """
     sdfg = state.sdfg
     memlet = edge.data
-    reads = isinstance(edge.src, nodes.AccessNode)
+    in_scope = isinstance(edge.src, nodes.EntryNode) and not isinstance(edge.dst, nodes.ExitNode)
+    reads = in_scope or isinstance(edge.src, nodes.AccessNode)
     node = edge.src if reads else edge.dst
     other = edge.dst if reads else edge.src
-    if not isinstance(node, nodes.AccessNode) or isinstance(other, nodes.AccessNode):
-        return Refusal("The edge does not connect an access node with a computation", edge)
-    if state.entry_node(node) is not None:
-        return Refusal("The access node is inside of a scope", node)
-    refusal = plain_array_refusal(sdfg, node.data)
+    if in_scope:
+        if memlet.is_empty() or memlet.data is None or isinstance(other, nodes.AccessNode):
+            return Refusal("The edge does not carry data from the entry node of a scope to a computation", edge)
+        origin = state.memlet_path(edge)[0].src
+        if not isinstance(origin, nodes.AccessNode) or origin.data != memlet.data:
+            return Refusal("The data of the edge does not come from an access node of its container", edge, origin)
+        container = memlet.data
+    else:
+        if not isinstance(node, nodes.AccessNode) or isinstance(other, nodes.AccessNode):
+            return Refusal("The edge does not connect an access node with a computation", edge)
+        if state.entry_node(node) is not None:
+            return Refusal("The access node is inside of a scope", node)
+        container = node.data
+    refusal = plain_array_refusal(sdfg, container)
     if refusal is not None:
         return refusal
-    descriptor = sdfg.arrays[node.data]
-    if memlet.is_empty() or memlet.data != node.data or memlet.other_subset is not None or memlet.wcr is not None:
+    descriptor = sdfg.arrays[container]
+    if memlet.is_empty() or memlet.data != container or memlet.other_subset is not None or memlet.wcr is not None:
         return Refusal("The memlet is not a plain read or write of a region of the container", edge)
     region = memlet.subset
     if not isinstance(region, subsets.Range) or any(tile_size != 1 for tile_size in region.tile_sizes):
@@ -980,10 +995,34 @@ def insert_copy(
     if any(not same_value(step, 1) for _, _, step in region.ranges):
         return Refusal("The region has a step other than one", region)
 
+    if in_scope:
+        refusal = may_share_memory(state, container)
+        if refusal is not None:
+            return refusal
+        local_names: set[str] = set()
+        scope_entry = node
+        while scope_entry is not None:
+            local_names.update(scope_entry.map.params if isinstance(scope_entry, nodes.MapEntry) else [])
+            local_names.update([scope_entry.consume.pe_index] if isinstance(scope_entry, nodes.ConsumeEntry) else [])
+            local_names.update(inner.dst_conn for inner in sdutil.dynamic_map_inputs(state, scope_entry))
+            scope_entry = state.entry_node(scope_entry)
+        size_names = {
+            str(symbol) for extent in region.size() for symbol in symbolic.pystr_to_symbolic(extent).free_symbols
+        }
+        if size_names & local_names:
+            return Refusal("The size of the region differs between the iterations of the scope", region, node)
+        body = state.scope_subgraph(node)
+        for inner in body.edges():
+            written = inner.dst if isinstance(inner.dst, nodes.AccessNode) else None
+            if inner.dst is state.exit_node(node) or written is not None:
+                if not inner.data.is_empty() and inner.data.data.split(".")[0] == container:
+                    return Refusal("The scope writes the container that it would read a copy of", container, inner)
+                if written is not None and written.data.split(".")[0] == container:
+                    return Refusal("The scope writes the container that it would read a copy of", container, inner)
     if reads:
         continued = [inner for inner in state.memlet_tree(edge) if inner is not edge]
         for inner in continued:
-            if inner.data.data != node.data or inner.data.other_subset is not None or inner.data.wcr is not None:
+            if inner.data.data != container or inner.data.other_subset is not None or inner.data.wcr is not None:
                 return Refusal(
                     "A memlet that continues the edge in a scope is not a plain read of the container", inner
                 )
@@ -995,10 +1034,10 @@ def insert_copy(
         continued = []
 
     new_name, _ = sdfg.add_transient(
-        name or f"{node.data}_copy",
+        name or f"{container}_copy",
         region.size(),
         descriptor.dtype,
-        storage=descriptor.storage,
+        storage=dtypes.StorageType.Default if in_scope else descriptor.storage,
         find_new_name=True,
     )
     whole = subsets.Range.from_array(sdfg.arrays[new_name])
@@ -1011,7 +1050,7 @@ def insert_copy(
         inner.data.subset = translated
     state.remove_edge(edge)
     moved = Memlet(data=new_name, subset=copy.deepcopy(whole), dynamic=memlet.dynamic, volume=memlet.volume)
-    copied = Memlet(data=node.data, subset=copy.deepcopy(region), other_subset=copy.deepcopy(whole))
+    copied = Memlet(data=container, subset=copy.deepcopy(region), other_subset=copy.deepcopy(whole))
     if reads:
         state.add_edge(node, edge.src_conn, copy_node, None, copied)
         state.add_edge(copy_node, None, other, edge.dst_conn, moved)

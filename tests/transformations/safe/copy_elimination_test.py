@@ -484,13 +484,90 @@ def test_insert_copy_and_eliminate_it_again():
     assert not any(descriptor.transient for descriptor in sdfg.arrays.values())
 
 
+def make_nested_maps_program(name: str, columns: str = "0:4", output: str = "C") -> tuple[SDFG, SDFGState]:
+    """
+    Builds an SDFG with a map over the rows of ``A`` that contains a map over the columns:
+    ``output[i, j] = 2 * A[i, 3 - j]``.
+
+    :param name: The name of the SDFG.
+    :param columns: The range of the inner map.
+    :param output: The container to write.
+    :return: The SDFG and its state.
+    """
+    sdfg = SDFG(name)
+    sdfg.add_array("A", [N, 4], dace.float64)
+    sdfg.add_array("C", [N, 4], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    outer_entry, outer_exit = state.add_map("rows", {"i": "0:N"})
+    inner_entry, inner_exit = state.add_map("columns", {"j": columns})
+    tasklet = state.add_tasklet("double", {"value"}, {"result"}, "result = 2 * value")
+    state.add_memlet_path(
+        state.add_read("A"), outer_entry, inner_entry, tasklet, dst_conn="value", memlet=Memlet("A[i, 3 - j]")
+    )
+    state.add_memlet_path(
+        tasklet, inner_exit, outer_exit, state.add_write(output), src_conn="result", memlet=Memlet(f"{output}[i, j]")
+    )
+    sdfg.validate()
+    return sdfg, state
+
+
+def test_insert_copy_inside_of_a_scope():
+    """The row that an inner map reads is copied into a transient inside of the outer map, once per iteration."""
+    sdfg, state = make_nested_maps_program("insert_copy_in_scope")
+    A = numpy.random.default_rng(5).random((5, 4))
+
+    def run() -> numpy.ndarray:
+        sdfg.validate()
+        C = numpy.zeros((5, 4))
+        sdfg(A=A.copy(), C=C, N=5)
+        return C
+
+    assert numpy.allclose(run(), 2 * A[:, ::-1])
+    edge = next(
+        edge for edge in state.edges() if isinstance(edge.src, nodes.MapEntry) and isinstance(edge.dst, nodes.MapEntry)
+    )
+    before = serialize.dumps(sdfg.to_json())
+    with safe.Transaction(sdfg, check_rollback=True) as transaction:
+        assert isinstance(insert_copy(state, edge), nodes.AccessNode)
+        transaction.rollback()
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    node = insert_copy(state, edge, "row")
+    assert isinstance(node, nodes.AccessNode) and state.entry_node(node) is edge.src
+    assert tuple(sdfg.arrays[node.data].shape) == (1, 4)
+    assert [str(inner.data) for inner in state.in_edges(node)] == ["A[i, 0:4] -> [0, 0:4]"]
+    read = next(inner for inner in state.edges() if isinstance(inner.dst, nodes.Tasklet))
+    assert str(read.data) == f"{node.data}[0, 3 - j]"
+    assert numpy.allclose(run(), 2 * A[:, ::-1])
+
+
+def test_insert_copy_inside_of_a_scope_refuses():
+    # A region whose size depends on the iteration: the transient has one size
+    sdfg, state = make_nested_maps_program("insert_copy_in_scope_of_changing_size", "0:i + 1")
+    edge = next(
+        edge for edge in state.edges() if isinstance(edge.src, nodes.MapEntry) and isinstance(edge.dst, nodes.MapEntry)
+    )
+    before = serialize.dumps(sdfg.to_json())
+    assert "The size of the region differs between the iterations of the scope" in str(insert_copy(state, edge))
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    # A scope that writes what it reads: the copy is made before the writes, the reads were not
+    sdfg, state = make_nested_maps_program("insert_copy_in_scope_in_place", output="A")
+    edge = next(
+        edge for edge in state.edges() if isinstance(edge.src, nodes.MapEntry) and isinstance(edge.dst, nodes.MapEntry)
+    )
+    before = serialize.dumps(sdfg.to_json())
+    assert "The scope writes the container that it would read a copy of" in str(insert_copy(state, edge))
+    assert serialize.dumps(sdfg.to_json()) == before
+
+
 def test_insert_copy_refusals():
     sdfg, state = make_direct_program("insert_copy_refusals")
     before = serialize.dumps(sdfg.to_json())
     map_write = next(edge for edge in state.edges() if isinstance(edge.src, nodes.MapExit))
     assert "Only a write that a tasklet always makes" in str(insert_copy(state, map_write))
-    inner = next(edge for edge in state.edges() if isinstance(edge.src, nodes.MapEntry))
-    assert "does not connect an access node with a computation" in str(insert_copy(state, inner))
+    inner_write = next(edge for edge in state.edges() if isinstance(edge.dst, nodes.MapExit))
+    assert "does not connect an access node with a computation" in str(insert_copy(state, inner_write))
     assert serialize.dumps(sdfg.to_json()) == before
 
     sdfg, state = make_copy_in_program("insert_copy_between_access_nodes")
@@ -523,5 +600,7 @@ if __name__ == "__main__":
     test_column_handed_to_a_nested_sdfg_is_not_made_a_view()
     test_inline_view_of_the_frontend()
     test_insert_copy_and_eliminate_it_again()
+    test_insert_copy_inside_of_a_scope()
+    test_insert_copy_inside_of_a_scope_refuses()
     test_insert_copy_refusals()
     test_inline_view_refuses_other_containers()
