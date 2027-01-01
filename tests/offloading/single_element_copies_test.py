@@ -5,12 +5,15 @@ import sys
 
 import numpy as np
 import pytest
-from shared_graphs import copy_that_adds_to_an_array, dots_added_up_by_a_host_map, kernel_range_read_from_an_array
+from shared_graphs import (
+    copy_that_adds_to_an_array,
+    dots_added_up_by_a_host_map,
+    kernel_range_read_from_an_array,
+    offloaded,
+)
 
 import dace
 from dace import Memlet
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToGPU
 from dace.transformation.passes.offloading.single_element import read_elements_in_kernels
 
 LENGTH = 16
@@ -68,8 +71,7 @@ def test_a_copy_feeding_a_dynamic_map_input_stays_where_it_is():
 
 # Reproducer (never remove): an empty memlet into a scalar moved to a connector that needs data (ac20c6ffd0)
 def test_an_ordering_edge_into_a_scalar_is_not_a_copy():
-    """The empty memlet from ``L`` to ``s`` copies nothing. Moving it into the map would break type inference (ICON
-    velocity tendencies)."""
+    """The empty memlet from ``L`` to ``s`` copies nothing, so nothing moves into the map (ICON velocity tendencies)."""
     sdfg, entry = copy_into_map(dynamic_range=False)
     state = sdfg.start_state
     (copy,) = [e for e in state.edges() if isinstance(e.src, dace.nodes.AccessNode) and e.src.data == "L"]
@@ -86,9 +88,7 @@ def test_an_ordering_edge_into_a_scalar_is_not_a_copy():
 # Reproducer (never remove): a copy to device or host memory had a WCR, which code generation refuses (#2553)
 @pytest.mark.parametrize("build", [copy_that_adds_to_an_array, dots_added_up_by_a_host_map])
 def test_no_copy_accumulates(build):
-    sdfg = build()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(build())
     accumulating = [
         edge
         for nested in sdfg.all_sdfgs_recursive()
@@ -106,9 +106,7 @@ def test_no_copy_accumulates(build):
 # Reproducer (never remove): the host read the range of a kernel through a device pointer (#2553)
 @pytest.mark.parametrize("written_by_a_kernel", [False, True])
 def test_the_host_reads_a_kernel_range_from_host_memory(written_by_a_kernel):
-    sdfg = kernel_range_read_from_an_array(written_by_a_kernel)
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(kernel_range_read_from_an_array(written_by_a_kernel))
     ((entry, state),) = [
         (node, state)
         for node, state in sdfg.all_nodes_recursive()

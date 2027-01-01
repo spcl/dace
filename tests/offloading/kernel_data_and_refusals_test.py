@@ -1,15 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Kernels and host code never read memory that nothing filled or that other threads overwrite."""
+"""Private data of kernels, the twins that copies fill, and the programs that offloading refuses."""
 
 import ast
+import sys
 
 import numpy as np
 import pytest
-from shared_graphs import copies, count_then_fill, cuda_backend, fill_then_maybe_a_kernel
+from shared_graphs import add_branch, add_kernel, copies, count_then_fill, cuda_backend, fill_then_maybe_a_kernel
 
 import dace
 from dace import nodes
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock
 from dace.transformation.dataflow import GPUTransformMap
 from dace.transformation.passes.offloading import PrepareForOffloading
 
@@ -127,14 +128,8 @@ def test_a_none_test_reads_the_pointer_of_the_caller():
     sdfg.arrays["A"].optional = True
     sdfg.add_array("B", [256], dace.float64)
     before = sdfg.add_state(is_start_block=True)
-    branch = ConditionalBlock("given")
-    sdfg.add_node(branch)
-    sdfg.add_edge(before, branch, dace.InterstateEdge())
-    arm = ControlFlowRegion("arm", sdfg=sdfg)
-    branch.add_branch(dace.properties.CodeBlock("A is not None"), arm)
-    arm.add_state(is_start_block=True).add_mapped_tasklet(
-        "kernel", {"i": "0:256"}, {"a": dace.Memlet("A[i]")}, "o = a", {"o": dace.Memlet("B[i]")}, external_edges=True
-    )
+    branch, arm = add_branch(sdfg, before, "A is not None")
+    add_kernel(arm.add_state(is_start_block=True), "kernel", "0:256", {"a": "A[i]"}, "o = a", {"o": "B[i]"})
     sdfg.apply_gpu_transformations(simplify=False)
     (branch,) = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
     names = {node.id for part in branch.branches[0][0].code for node in ast.walk(part) if isinstance(node, ast.Name)}
@@ -148,16 +143,12 @@ def test_a_condition_on_a_view_of_device_data_is_refused():
     sdfg.add_view("v", [10], dace.float64)
     sdfg.add_scalar("s", dace.float64, transient=True)
     kernel = sdfg.add_state(is_start_block=True)
-    kernel.add_mapped_tasklet("kernel", {"i": "0:256"}, {}, "o = 1.0", {"o": dace.Memlet("A[i]")}, external_edges=True)
+    add_kernel(kernel, "kernel", "0:256", {}, "o = 1.0", {"o": "A[i]"})
     look = sdfg.add_state_after(kernel)
     view = look.add_access("v")
     look.add_edge(look.add_read("A"), None, view, "views", dace.Memlet("A[10:20]"))
     look.add_nedge(view, look.add_write("s"), dace.Memlet("v[0]"))
-    branch = ConditionalBlock("positive")
-    sdfg.add_node(branch)
-    sdfg.add_edge(look, branch, dace.InterstateEdge())
-    arm = ControlFlowRegion("arm", sdfg=sdfg)
-    branch.add_branch(dace.properties.CodeBlock("v[0] > 0"), arm)
+    branch, arm = add_branch(sdfg, look, "v[0] > 0")
     arm.add_state(is_start_block=True)
     with pytest.raises(NotImplementedError, match="view 'v'"):
         sdfg.apply_gpu_transformations(simplify=False)
@@ -176,7 +167,7 @@ def test_the_twin_of_external_memory_is_no_external_memory():
     sdfg.add_array("A", [1], dace.float64)
     sdfg.add_transient("T", [256], dace.float64, lifetime=dace.dtypes.AllocationLifetime.External)
     kernel = sdfg.add_state(is_start_block=True)
-    kernel.add_mapped_tasklet("kernel", {"i": "0:256"}, {}, "o = 1.0", {"o": dace.Memlet("T[i]")}, external_edges=True)
+    add_kernel(kernel, "kernel", "0:256", {}, "o = 1.0", {"o": "T[i]"})
     host = sdfg.add_state_after(kernel)
     read = host.add_tasklet("read", {"a"}, {"o"}, "o = a")
     host.add_edge(host.add_read("T"), None, read, "a", dace.Memlet("T[0]"))
@@ -280,9 +271,7 @@ def test_a_consume_scope_is_refused_before_anything_changes():
 def test_a_nested_sdfg_that_cannot_be_inlined_is_refused():
     inner = dace.SDFG("inner")
     inner.add_array("a", [256], dace.float64)
-    inner.add_state().add_mapped_tasklet(
-        "kernel", {"i": "0:256"}, {}, "o = 1.0", {"o": dace.Memlet("a[i]")}, external_edges=True
-    )
+    add_kernel(inner.add_state(), "kernel", "0:256", {}, "o = 1.0", {"o": "a[i]"})
     sdfg = dace.SDFG("outer")
     sdfg.add_array("A", [256], dace.float64)
     state = sdfg.add_state()
@@ -296,10 +285,8 @@ def test_a_nested_sdfg_that_cannot_be_inlined_is_refused():
 if __name__ == "__main__":
     for scalar in (True, False):
         test_each_kernel_has_its_own_private_temporary(scalar)
-        # test_kernels_with_private_temporaries_compute_their_values(scalar)  # needs a GPU
     test_a_temporary_with_an_element_per_iteration_stays_one_array()
     test_the_path_without_a_kernel_fills_what_the_host_reads_next()
-    # test_a_branch_with_a_kernel_leaves_the_value_the_host_reads(0)  # needs a GPU, and (2)
     test_a_partial_write_keeps_the_elements_it_skips(True)
     test_a_partial_write_keeps_the_elements_it_skips(False)
     test_a_none_test_reads_the_pointer_of_the_caller()
@@ -307,9 +294,14 @@ if __name__ == "__main__":
     test_host_maps_keep_a_thread_local_array_thread_local()
     test_the_twin_of_external_memory_is_no_external_memory()
     test_an_integer_sum_that_starts_on_the_host_is_still_valid_after_simplify()
-    # test_an_integer_sum_that_starts_on_the_host_has_its_value()  # needs a GPU
     test_a_table_that_a_kernel_reads_through_a_view_is_in_device_memory()
     test_host_data_names_a_table_that_becomes_a_constant()
     test_the_matched_map_is_the_kernel_even_if_it_is_small()
     test_a_consume_scope_is_refused_before_anything_changes()
     test_a_nested_sdfg_that_cannot_be_inlined_is_refused()
+    if len(sys.argv) > 1 and sys.argv[1] == "gpu":
+        for scalar in (True, False):
+            test_kernels_with_private_temporaries_compute_their_values(scalar)
+        for c in (0, 2):
+            test_a_branch_with_a_kernel_leaves_the_value_the_host_reads(c)
+        test_an_integer_sum_that_starts_on_the_host_has_its_value()

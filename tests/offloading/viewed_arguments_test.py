@@ -1,13 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Offloading supports programs that pass a slice or a reshaped array to a nested program. The argument is a view."""
 
+import sys
+
 import numpy as np
 import pytest
-from shared_graphs import cuda_backend
+from shared_graphs import add_kernel, cuda_backend
 
 import dace
 from dace import nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation.passes.offloading.offloading_helpers import is_kernel
 from dace.transformation.passes.offloading.viewed_arguments import inline_nested_sdfgs
 
 N = dace.symbol("N")
@@ -60,11 +63,6 @@ def expected(program: dace.frontend.python.parser.DaceProgram, a: np.ndarray, ou
         a += 3
 
 
-def is_kernel(node: nodes.Node) -> bool:
-    return isinstance(node, nodes.MapEntry) and node.schedule == dace.ScheduleType.GPU_Device
-
-
-# Reproducer (never remove): offloading refused every nested program that takes a slice (review of #2553)
 @pytest.mark.parametrize("simplify", (True, False))
 @pytest.mark.parametrize("program", PROGRAMS, ids=lambda program: program.name)
 def test_a_program_called_with_a_view_becomes_a_kernel_in_its_loop(
@@ -115,21 +113,9 @@ def test_a_view_that_is_written_and_read_in_one_node_is_formed_twice():
     inner.add_array("b", [N], dace.float64)
     first = inner.add_state(is_start_block=True)
     both = first.add_access("a")
-    first.add_mapped_tasklet(
-        "fill", {"i": "0:N"}, {}, "o = 1.0", {"o": dace.Memlet("a[i]")}, output_nodes={"a": both}, external_edges=True
-    )
-    first.add_mapped_tasklet(
-        "use",
-        {"i": "0:N"},
-        {"v": dace.Memlet("a[i]")},
-        "o = v",
-        {"o": dace.Memlet("b[i]")},
-        input_nodes={"a": both},
-        external_edges=True,
-    )
-    inner.add_state_after(first).add_mapped_tasklet(
-        "again", {"i": "0:N"}, {"v": dace.Memlet("b[i]")}, "o = v + 1", {"o": dace.Memlet("b[i]")}, external_edges=True
-    )
+    add_kernel(first, "fill", "0:N", {}, "o = 1.0", {"o": "a[i]"}, output_nodes={"a": both})
+    add_kernel(first, "use", "0:N", {"v": "a[i]"}, "o = v", {"o": "b[i]"}, input_nodes={"a": both})
+    add_kernel(inner.add_state_after(first), "again", "0:N", {"v": "b[i]"}, "o = v + 1", {"o": "b[i]"})
     sdfg = dace.SDFG("written_and_read")
     sdfg.add_array("A", [N, 2], dace.float64)
     sdfg.add_array("B", [N], dace.float64)
@@ -154,5 +140,7 @@ if __name__ == "__main__":
         for simplify in (True, False):
             test_a_program_called_with_a_view_becomes_a_kernel_in_its_loop(program, simplify)
         test_inlining_through_a_view_keeps_the_values(program)
-        # test_a_program_called_with_a_view_computes_the_same_on_the_gpu(program)  # needs a GPU
     test_a_view_that_is_written_and_read_in_one_node_is_formed_twice()
+    if len(sys.argv) > 1 and sys.argv[1] == "gpu":
+        for program in PROGRAMS:
+            test_a_program_called_with_a_view_computes_the_same_on_the_gpu(program)

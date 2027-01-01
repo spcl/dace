@@ -1,16 +1,17 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Offloading keeps the values of a program or refuses it. The programs use names like those of twins, early returns,
-persistent containers, streams, references and containers that a nested SDFG gets twice."""
+"""Offloading keeps the values of a program or refuses it.
+
+The programs cover names that clash with twins, early returns, persistent containers, streams, references and containers
+that a nested SDFG takes twice."""
 
 import pytest
-from shared_graphs import copies, cuda_backend, offloaded
+from shared_graphs import add_branch, add_kernel, copies, cuda_backend, offloaded
 
 import dace
 from dace import Memlet, dtypes
 from dace.libraries import blas
-from dace.properties import CodeBlock
 from dace.sdfg import infer_types, nodes
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
+from dace.sdfg.state import ReturnBlock
 
 N = dace.symbol("N")
 
@@ -22,26 +23,12 @@ def program(*arrays: str) -> dace.SDFG:
     return sdfg
 
 
-def add_kernel(state: dace.SDFGState, code: str, reads: dict[str, str], write: str) -> nodes.MapEntry:
-    ends = {connector: Memlet(memlet) for connector, memlet in reads.items()}
-    return state.add_mapped_tasklet("kernel", {"i": "0:N"}, ends, code, {"o": Memlet(write)}, external_edges=True)[1]
-
-
 def add_host_copy(state: dace.SDFGState, read: str, write: str) -> None:
     """Adds a tasklet outside every map that computes ``write = read``. ``read`` can be a literal."""
     tasklet = state.add_tasklet("host", {"x"} if "[" in read else {}, {"y"}, "y = x" if "[" in read else f"y = {read}")
     if "[" in read:
         state.add_edge(state.add_read(read.split("[")[0]), None, tasklet, "x", Memlet(read))
     state.add_edge(tasklet, "y", state.add_write(write.split("[")[0]), None, Memlet(write))
-
-
-def add_branch(sdfg: dace.SDFG, after: dace.SDFGState) -> tuple[ConditionalBlock, ControlFlowRegion]:
-    sdfg.add_symbol("c", dace.int64)
-    branch, arm = ConditionalBlock("branch"), ControlFlowRegion("arm", sdfg=sdfg)
-    sdfg.add_node(branch)
-    sdfg.add_edge(after, branch, dace.InterstateEdge())
-    branch.add_branch(CodeBlock("c > 0"), arm)
-    return branch, arm
 
 
 def offload(sdfg: dace.SDFG) -> list[tuple[str, str]]:
@@ -54,7 +41,7 @@ def offload(sdfg: dace.SDFG) -> list[tuple[str, str]]:
 # (#2553)
 def test_an_argument_named_as_a_twin_is_left_alone():
     sdfg = program("x", "host_x", "gpu_x")
-    add_kernel(sdfg.add_state(), "o = a + b", {"a": "x[i]", "b": "host_x[i]"}, "gpu_x[i]")
+    add_kernel(sdfg.add_state(), "kernel", "0:N", {"a": "x[i]", "b": "host_x[i]"}, "o = a + b", {"o": "gpu_x[i]"})
     copies = offload(sdfg)
     assert ("x", "gpu_x") not in copies, copies
     assert len(copies) == 3 and all(
@@ -69,9 +56,10 @@ def test_a_return_keeps_a_length_one_result():
     sdfg.add_array("out", [1], dace.float64)
     first = sdfg.add_state("first", is_start_block=True)
     add_host_copy(first, "1.0", "out[0]")
-    branch, arm = add_branch(sdfg, first)
+    sdfg.add_symbol("c", dace.int64)
+    branch, arm = add_branch(sdfg, first, "c > 0")
     arm.add_node(ReturnBlock("leave"), is_start_block=True)
-    add_kernel(sdfg.add_state_after(branch), "o = 2 * a", {"a": "B[i]"}, "B[i]")
+    add_kernel(sdfg.add_state_after(branch), "kernel", "0:N", {"a": "B[i]"}, "o = 2 * a", {"o": "B[i]"})
     offload(sdfg)
     assert [node.data for node in first.sink_nodes()] == ["out"]
 
@@ -81,7 +69,8 @@ def test_an_optional_length_one_argument_is_read_behind_its_guard_only():
     sdfg = program("B")
     sdfg.add_array("maybe", [1], dace.float64)
     sdfg.arrays["maybe"].optional = True
-    _, arm = add_branch(sdfg, sdfg.add_state(is_start_block=True))
+    sdfg.add_symbol("c", dace.int64)
+    _, arm = add_branch(sdfg, sdfg.add_state(is_start_block=True), "c > 0")
     inside = arm.add_state(is_start_block=True)
     add_host_copy(inside, "maybe[0]", "B[0]")
     offload(sdfg)
@@ -94,7 +83,7 @@ def test_an_optional_length_one_argument_is_read_behind_its_guard_only():
 def test_a_callback_is_recognized_by_its_whole_name():
     sdfg = program("A", "B")
     sdfg.add_symbol("f", dtypes.callback(None, dace.float64))
-    entry = add_kernel(sdfg.add_state(), "o = float(a)", {"a": "A[i]"}, "B[i]")
+    _, entry, _ = add_kernel(sdfg.add_state(), "kernel", "0:N", {"a": "A[i]"}, "o = float(a)", {"o": "B[i]"})
     offload(sdfg)
     assert entry.map.schedule == dace.ScheduleType.GPU_Device
 
@@ -105,7 +94,7 @@ def test_a_persistent_container_ends_a_call_where_the_next_one_reads_it():
     sdfg = program("A")
     sdfg.add_transient("total", [N], dace.float64, lifetime=dace.AllocationLifetime.Persistent)
     kernel = sdfg.add_state(is_start_block=True)
-    add_kernel(kernel, "o = a", {"a": "total[i]"}, "A[i]")
+    add_kernel(kernel, "kernel", "0:N", {"a": "total[i]"}, "o = a", {"o": "A[i]"})
     host = sdfg.add_state_after(kernel)
     add_host_copy(host, "1.0 + 2.0", "total[0]")
     copies = offload(sdfg)
@@ -115,13 +104,8 @@ def test_a_persistent_container_ends_a_call_where_the_next_one_reads_it():
 
 # Reproducer (never remove): the only write of a scalar moved into a map, which may have no iteration (#2553)
 def test_a_scalar_that_is_read_again_is_not_written_in_a_kernel():
-    sdfg = program("A", "B", "C")
-    sdfg.add_scalar("s", dace.float64, transient=True)
-    state = sdfg.add_state(is_start_block=True)
-    scalar = state.add_access("s")
-    state.add_nedge(state.add_read("A"), scalar, Memlet("A[0]"))
-    ends = {"a": Memlet("s[0]")}, "o = a", {"o": Memlet("B[i]")}
-    state.add_mapped_tasklet("kernel", {"i": "0:N"}, *ends, input_nodes={"s": scalar}, external_edges=True)
+    sdfg, state, scalar = scalar_or_stream_read_by_a_kernel("A")
+    sdfg.add_array("C", [N], dace.float64)
     last = sdfg.add_state_after(state)
     last.add_nedge(last.add_read("s"), last.add_write("C"), Memlet("C[1]"))
     offload(sdfg)
@@ -133,7 +117,7 @@ def test_a_stream_that_a_kernel_fills_is_on_the_device():
     sdfg = program("A", "B")
     sdfg.add_stream("found", dace.float64, transient=True, buffer_size=N)
     push = sdfg.add_state(is_start_block=True)
-    add_kernel(push, "o = a", {"a": "A[i]"}, "found[0]")
+    add_kernel(push, "kernel", "0:N", {"a": "A[i]"}, "o = a", {"o": "found[0]"})
     drain = sdfg.add_state_after(push)
     drain.add_nedge(drain.add_read("found"), drain.add_write("B"), Memlet("B[0:N]"))
     offload(sdfg)
@@ -148,7 +132,7 @@ def test_a_reference_in_a_kernel_is_refused():
     sdfg.add_reference("r", [N], dace.float64)
     state = sdfg.add_state(is_start_block=True)
     state.add_edge(state.add_read("A"), None, state.add_write("r"), "set", Memlet("A[0:N]"))
-    add_kernel(sdfg.add_state_after(state), "o = 2.0", {}, "r[i]")
+    add_kernel(sdfg.add_state_after(state), "kernel", "0:N", {}, "o = 2.0", {"o": "r[i]"})
     with pytest.raises(NotImplementedError, match="reference 'r'"):
         offload(sdfg)
 
@@ -160,12 +144,12 @@ def body_with_a_kernel_beside_a_kernel(written: str) -> dace.SDFG:
     for name in ("a", written, "out"):
         body.add_array(name, [N], dace.float64)
     fill = body.add_state(is_start_block=True)
-    add_kernel(fill, "o = 5.0", {}, f"{written}[i]")
+    add_kernel(fill, "kernel", "0:N", {}, "o = 5.0", {"o": f"{written}[i]"})
     add_host_copy(body.add_state_after(fill), "a[0]", "out[0]")
     sdfg = program("A", "B", "C", "O")
     state = sdfg.add_state()
     if written == "c":
-        add_kernel(state, "o = a", {"a": "A[i]"}, "B[i]")
+        add_kernel(state, "kernel", "0:N", {"a": "A[i]"}, "o = a", {"o": "B[i]"})
     call = state.add_nested_sdfg(body, {"a": None}, {written: None, "out": None}, {"N": "N"})
     state.add_edge(state.add_read("A"), None, call, "a", Memlet("A[0:N]"))
     for connector, name in ((written, "A" if written == "b" else "C"), ("out", "O")):
@@ -195,8 +179,7 @@ def scalar_or_stream_read_by_a_kernel(source: str) -> tuple[dace.SDFG, dace.SDFG
     state = sdfg.add_state(is_start_block=True)
     scalar = state.add_access("s")
     state.add_nedge(state.add_read(source), scalar, Memlet(f"{source}[0]"))
-    ends = {"a": Memlet("s[0]")}, "o = a", {"o": Memlet("B[i]")}
-    state.add_mapped_tasklet("kernel", {"i": "0:N"}, *ends, input_nodes={"s": scalar}, external_edges=True)
+    add_kernel(state, "kernel", "0:N", {"a": "s[0]"}, "o = a", {"o": "B[i]"}, input_nodes={"s": scalar})
     return sdfg, state, scalar
 
 
@@ -204,11 +187,8 @@ def scalar_or_stream_read_by_a_kernel(source: str) -> tuple[dace.SDFG, dace.SDFG
 # (#2553)
 def test_a_scalar_that_a_branch_reads_is_not_written_in_a_kernel():
     sdfg, state, scalar = scalar_or_stream_read_by_a_kernel("A")
-    branch, arm = ConditionalBlock("branch"), ControlFlowRegion("arm", sdfg=sdfg)
-    sdfg.add_node(branch)
-    sdfg.add_edge(state, branch, dace.InterstateEdge())
-    branch.add_branch(CodeBlock("s > 0"), arm)
-    add_kernel(arm.add_state(is_start_block=True), "o = 1.0", {}, "B[i]")
+    _, arm = add_branch(sdfg, state, "s > 0")
+    add_kernel(arm.add_state(is_start_block=True), "kernel", "0:N", {}, "o = 1.0", {"o": "B[i]"})
     offload(sdfg)
     assert state.scope_dict()[scalar] is None
 
@@ -259,7 +239,7 @@ def test_a_reference_to_what_a_kernel_writes_is_refused(through_view):
     sdfg = program("A", "B")
     sdfg.add_reference("r", [N], dace.float64)
     state = sdfg.add_state(is_start_block=True)
-    add_kernel(state, "o = 2.0", {}, "A[i]")
+    add_kernel(state, "kernel", "0:N", {}, "o = 2.0", {"o": "A[i]"})
     point = sdfg.add_state_after(state)
     source = point.add_read("A")
     if through_view:
@@ -281,15 +261,7 @@ def test_a_structure_in_a_kernel_is_refused():
     state = sdfg.add_state()
     view = state.add_access("v")
     state.add_edge(state.add_read("s"), None, view, "views", Memlet("s.values[0:8]"))
-    state.add_mapped_tasklet(
-        "kernel",
-        {"i": "0:8"},
-        {"x": Memlet("v[i]")},
-        "o = x",
-        {"o": Memlet("B[i]")},
-        input_nodes={"v": view},
-        external_edges=True,
-    )
+    add_kernel(state, "kernel", "0:8", {"x": "v[i]"}, "o = x", {"o": "B[i]"}, input_nodes={"v": view})
     with pytest.raises(NotImplementedError, match="structure in host memory"):
         offload(sdfg)
 
@@ -349,9 +321,7 @@ def test_an_array_is_copied_if_a_memlet_covers_more_than_it_writes():
 def test_an_opaque_scalar_that_a_kernel_writes_is_refused():
     sdfg = dace.SDFG("opaque")
     sdfg.add_scalar("handle", dtypes.opaque("handle_t"), transient=True)
-    sdfg.add_state().add_mapped_tasklet(
-        "kernel", {"i": "0:4"}, {}, "o = 0", {"o": Memlet("handle[0]")}, external_edges=True
-    )
+    add_kernel(sdfg.add_state(), "kernel", "0:4", {}, "o = 0", {"o": "handle[0]"})
     with pytest.raises(NotImplementedError, match="handle"):
         offload(sdfg)
 

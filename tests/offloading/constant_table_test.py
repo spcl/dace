@@ -5,7 +5,7 @@ import sys
 
 import numpy as np
 import pytest
-from shared_graphs import Copy, copies, cuda_backend, offloaded
+from shared_graphs import Copy, add_kernel, copies, cuda_backend, offloaded
 
 import dace
 
@@ -37,13 +37,8 @@ def fill_then_kernel(host_read: str | None = None, scalar_entry: bool = False) -
         fill.add_edge(tasklet, "out", table, None, dace.Memlet(f"table[{index}]"))
 
     use = sdfg.add_state("use")
-    use.add_mapped_tasklet(
-        "scale",
-        {"i": f"0:{N}"},
-        {"x_in": dace.Memlet("x[i]"), "t_in": dace.Memlet(f"table[i % {len(TABLE)}]")},
-        "o = x_in * t_in",
-        {"o": dace.Memlet("y[i]")},
-        external_edges=True,
+    add_kernel(
+        use, "scale", f"0:{N}", {"x_in": "x[i]", "t_in": f"table[i % {len(TABLE)}]"}, "o = x_in * t_in", {"o": "y[i]"}
     )
     sdfg.add_edge(fill, use, dace.InterstateEdge(assignments={"k": "table[1]"} if host_read == "interstate" else {}))
     if host_read == "tasklet":
@@ -60,6 +55,7 @@ def table_copies(sdfg: dace.SDFG) -> list[Copy]:
 
 
 HOST_READS = ["interstate", "tasklet"]
+GPU_CASES = [("interstate", False), ("tasklet", False), (None, True)]
 
 
 @pytest.mark.parametrize("host_read", HOST_READS)
@@ -78,16 +74,17 @@ def test_a_table_filled_from_a_scalar_stays_an_array():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("host_read", HOST_READS)
-def test_a_constant_table_read_in_a_kernel_computes_what_numpy_computes(host_read):
-    sdfg = offloaded(fill_then_kernel(host_read))
-    x = np.random.default_rng(3).random(N)
-    y = np.zeros(N)
-    first = np.zeros(1)
-    sdfg(x=x, y=y, s=0.5, first=first)
-    np.testing.assert_array_equal(y, x * np.array(TABLE)[np.arange(N) % len(TABLE)])
+@pytest.mark.parametrize("host_read, scalar_entry", GPU_CASES)
+def test_a_table_read_in_a_kernel_computes_what_numpy_computes(host_read: str | None, scalar_entry: bool) -> None:
+    sdfg = offloaded(fill_then_kernel(host_read, scalar_entry))
+    x, y, first = np.random.default_rng(3).random(N), np.zeros(N), np.zeros(1)
+    sdfg(x=x, y=y, s=0.75, first=first)
+    table = np.array(TABLE)
+    if scalar_entry:
+        table[2] = 0.75
+    np.testing.assert_array_equal(y, x * table[np.arange(N) % len(TABLE)])
     if host_read == "tasklet":
-        np.testing.assert_array_equal(first, [TABLE[2]])
+        np.testing.assert_array_equal(first, table[2:3])
 
 
 def test_a_constant_table_is_declared_once_per_side_and_never_passed_to_a_kernel():
@@ -121,18 +118,8 @@ def test_a_table_in_a_nested_sdfg_at_the_host_level_is_folded():
     sdfg.validate()
 
     sdfg.apply_gpu_transformations(simplify=False)
-    assert list(inner.constants["const_table"]) == list(TABLE)
-    assert not table_copies(inner), table_copies(inner)
-
-
-@pytest.mark.gpu
-def test_a_table_filled_from_a_scalar_computes_what_numpy_computes():
-    sdfg = offloaded(fill_then_kernel(scalar_entry=True))
-    x = np.random.default_rng(3).random(N)
-    y = np.zeros(N)
-    sdfg(x=x, y=y, s=0.5, first=np.zeros(1))
-    table = np.array([0.5 if index == 2 else value for index, value in enumerate(TABLE)])
-    np.testing.assert_array_equal(y, x * table[np.arange(N) % len(TABLE)])
+    assert list(sdfg.constants["const_table"]) == list(TABLE)
+    assert not table_copies(sdfg), table_copies(sdfg)
 
 
 if __name__ == "__main__":
@@ -142,6 +129,5 @@ if __name__ == "__main__":
     test_a_constant_table_is_declared_once_per_side_and_never_passed_to_a_kernel()
     test_a_table_in_a_nested_sdfg_at_the_host_level_is_folded()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
-        for host_read in HOST_READS:
-            test_a_constant_table_read_in_a_kernel_computes_what_numpy_computes(host_read)
-        test_a_table_filled_from_a_scalar_computes_what_numpy_computes()
+        for case in GPU_CASES:
+            test_a_table_read_in_a_kernel_computes_what_numpy_computes(*case)

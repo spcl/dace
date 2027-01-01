@@ -49,7 +49,6 @@ def test_the_corpus_is_not_empty() -> None:
 
 @pytest.mark.parametrize("program", PROGRAMS.values(), ids=list(PROGRAMS))
 def test_the_offloaded_kernel_validates_and_emits(program: dace.frontend.python.parser.DaceProgram) -> None:
-    """The pipeline returns a valid SDFG that generates code."""
     with cuda_backend():
         sdfg = program.to_sdfg()
         parallel = any(

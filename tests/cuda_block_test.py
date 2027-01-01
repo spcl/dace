@@ -56,8 +56,7 @@ def test_gpu():
 
 
 def inner_maps_scheduled_by_the_kernel(sdfg: dace.SDFG) -> None:
-    """The offload makes every map inside a kernel Sequential; these tests want the code generator to pick
-    the thread-block level, so the inner maps, nested SDFGs included, go back to ``Default``."""
+    """Sets the sequential maps back to ``Default``, so that code generation picks the thread-block level."""
     for node, _ in sdfg.all_nodes_recursive():
         if isinstance(node, dace.nodes.MapEntry) and node.map.schedule == dace.ScheduleType.Sequential:
             node.map.schedule = dace.ScheduleType.Default

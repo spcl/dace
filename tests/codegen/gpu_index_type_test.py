@@ -301,7 +301,7 @@ def test_block_index_products_beyond_32_bits():
 def test_persistent_indices_beyond_32_bits():
     size, offset = 1000, 2**33 + 5
     sdfg = persistent_offset_indices.to_sdfg(simplify=False)
-    # The outer map of one iteration is meant to be a kernel, not a loop that launches the inner one
+    # ``small_map_size=0`` keeps the outer map of one iteration a kernel
     ppl.Pipeline([PrepareForOffloading(small_map_size=0), OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.simplify()
     _persistent(sdfg)

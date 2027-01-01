@@ -60,7 +60,7 @@ def test_write_subset():
 
 
 def test_write_full():
-    """An array nothing reads, that a map overwrites entirely, needs no host-to-device copy; the copy-out remains."""
+    """A map overwrites all of ``A``, so the pass only copies ``A`` back."""
     M, N = dace.symbol("M"), dace.symbol("N")
 
     @dace.program
@@ -84,14 +84,14 @@ def test_write_full():
     ), "the result never reaches the caller's array"
 
 
+@dace.program
+def write_subset_dynamic(A: dace.int32[20, 20], x: dace.int32[20], y: dace.int32[20]):
+    for i, j in dace.map[2:18, 2:18]:
+        A[x[i], y[j]] = i + j
+
+
 def test_an_indirect_write_keeps_its_copy_in():
     """``A[x[i], y[j]]`` has the whole array as its subset and writes 256 of the 400 elements."""
-
-    @dace.program
-    def write_subset_dynamic(A: dace.int32[20, 20], x: dace.int32[20], y: dace.int32[20]):
-        for i, j in dace.map[2:18, 2:18]:
-            A[x[i], y[j]] = i + j
-
     sdfg = write_subset_dynamic.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations(simplify=False)
     assert "A" in _copied_to_gpu(sdfg)
@@ -99,12 +99,6 @@ def test_an_indirect_write_keeps_its_copy_in():
 
 @pytest.mark.gpu
 def test_write_subset_dynamic():
-
-    @dace.program
-    def write_subset_dynamic(A: dace.int32[20, 20], x: dace.int32[20], y: dace.int32[20]):
-        for i, j in dace.map[2:18, 2:18]:
-            A[x[i], y[j]] = i + j
-
     sdfg = write_subset_dynamic.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations(simplify=False)
 
@@ -160,7 +154,7 @@ def test_write_through_view(write):
 
 
 def test_copy_view_to_output():
-    """A kernel that reads a copy of a view gets the viewed array; the copy is no view of it, and stays on the host."""
+    """The copy of a view is no view, so ``B`` stays on the host."""
     sdfg = dace.SDFG("copy_view_to_output")
     sdfg.add_array("A", [8], dace.float64)
     sdfg.add_array("B", [2, 2], dace.float64)

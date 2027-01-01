@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Graphs that ``device_emulation_test.py`` runs with emulated device memory."""
 
+from shared_graphs import add_branch, add_kernel
+
 import dace
 from dace import InterstateEdge, Memlet, SDFGState, nodes
 from dace.libraries.blas.nodes.dot import Dot
@@ -17,22 +19,14 @@ def host_write_then_kernel_arm() -> dace.SDFG:
         sdfg.add_array(name, [N], dace.float64)
     sdfg.add_symbol("c", dace.int64)
     start = sdfg.add_state("start", is_start_block=True)
-    guard = ConditionalBlock("guard")
-    sdfg.add_node(guard)
-    sdfg.add_edge(start, guard, InterstateEdge())
-    arm = ControlFlowRegion("arm", sdfg=sdfg)
-    guard.add_branch(CodeBlock("c > 0"), arm)
+    guard, arm = add_branch(sdfg, start, "c > 0")
     write = arm.add_state("host_write", is_start_block=True)
     five = write.add_tasklet("five", {}, {"o"}, "o = 5.0")
     write.add_edge(five, "o", write.add_write("A"), None, Memlet("A[0]"))
-    arm.add_state_after(write, "kernel_b").add_mapped_tasklet(
-        "b", {"i": "0:N"}, {"a": Memlet("A[i]")}, "o = a + 1", {"o": Memlet("B[i]")}, external_edges=True
-    )
+    add_kernel(arm.add_state_after(write, "kernel_b"), "b", "0:N", {"a": "A[i]"}, "o = a + 1", {"o": "B[i]"})
     after = sdfg.add_state("kernel_c")
     sdfg.add_edge(guard, after, InterstateEdge())
-    after.add_mapped_tasklet(
-        "c", {"i": "0:N"}, {"a": Memlet("A[i]")}, "o = a * 2", {"o": Memlet("C[i]")}, external_edges=True
-    )
+    add_kernel(after, "c", "0:N", {"a": "A[i]"}, "o = a * 2", {"o": "C[i]"})
     sdfg.validate()
     return sdfg
 
@@ -85,7 +79,7 @@ def two_host_regions_crossed_by_two_dots() -> dace.SDFG:
         sdfg.add_transient(name, [size], dace.float64)
     start = sdfg.add_state("start", is_start_block=True)
     for name in "xy":
-        start.add_mapped_tasklet(name, {"i": "0:2"}, {}, "o = i", {"o": Memlet(f"{name}[i]")}, external_edges=True)
+        add_kernel(start, name, "0:2", {}, "o = i", {"o": f"{name}[i]"})
     state = sdfg.add_state_after(start, "main")
     first, second = state.add_access("A"), state.add_access("B")
     dot_x = add_dot(state, add_host_sum(state, [first], "x[0]"), "dot_x")
@@ -119,17 +113,13 @@ def nested_kernel_reading_a_host_value() -> dace.SDFG:
     body = dace.SDFG("body")
     body.add_array("x", [1], dace.float64)
     body.add_array("C", [N], dace.float64)
-    body.add_state().add_mapped_tasklet(
-        "spread", {"i": "0:N"}, {"a": Memlet("x[0]")}, "o = a", {"o": Memlet("C[i]")}, external_edges=True
-    )
+    add_kernel(body.add_state(), "spread", "0:N", {"a": "x[0]"}, "o = a", {"o": "C[i]"})
     sdfg = dace.SDFG("nested_kernel_reading_a_host_value")
     for name in "ABC":
         sdfg.add_array(name, [N], dace.float64)
     sdfg.add_transient("x", [1], dace.float64)
     state = sdfg.add_state()
-    *_, exit_node = state.add_mapped_tasklet(
-        "fill", {"i": "0:N"}, {}, "o = i", {"o": Memlet("A[i]")}, external_edges=True
-    )
+    *_, exit_node = add_kernel(state, "fill", "0:N", {}, "o = i", {"o": "A[i]"})
     value = add_host_sum(state, [state.successors(exit_node)[0]], "x[0]")
     add_host_sum(state, [value], "B[0]")
     call = state.add_nested_sdfg(body, {"x"}, {"C"}, symbol_mapping={"N": "N"})
@@ -196,22 +186,18 @@ def block_bound_read_on_the_host(in_condition: bool) -> dace.SDFG:
         body.add_array(name, [N], dace.float64)
     head = body.add_state("head", is_start_block=True)
     if in_condition:
-        guard = ConditionalBlock("guard")
-        body.add_node(guard)
-        body.add_edge(head, guard, InterstateEdge())
-        arm = ControlFlowRegion("arm", sdfg=body)
-        guard.add_branch(CodeBlock("h + 2 < e"), arm)
+        guard, arm = add_branch(body, head, "h + 2 < e")
         work = arm.add_state("work", is_start_block=True)
     else:
         body.add_symbol("end", dace.int32)
         work = body.add_state_after(head, "work", assignments={"end": "e"})
-    work.add_mapped_tasklet(
+    add_kernel(
+        work,
         "scale",
-        {"i": "0:4" if in_condition else "0:end"},
-        {"a": Memlet("A[4 * h + i]"), "t": Memlet("table[0]")},
+        "0:4" if in_condition else "0:end",
+        {"a": "A[4 * h + i]", "t": "table[0]"},
         "o = a * t",
-        {"o": Memlet("B[4 * h + i]")},
-        external_edges=True,
+        {"o": "B[4 * h + i]"},
     )
 
     sdfg = dace.SDFG("block_bound_read_on_the_host")
@@ -220,7 +206,7 @@ def block_bound_read_on_the_host(in_condition: bool) -> dace.SDFG:
     sdfg.add_transient("table", [4], dace.int32)
     sdfg.add_scalar("e", dace.int32, transient=True)
     start = sdfg.add_state("start", is_start_block=True)
-    start.add_mapped_tasklet("table", {"i": "0:4"}, {}, "o = i + 1", {"o": Memlet("table[i]")}, external_edges=True)
+    add_kernel(start, "table", "0:4", {}, "o = i + 1", {"o": "table[i]"})
     state = sdfg.add_state_after(start, "main")
     table, bound = state.add_read("table"), state.add_access("e")
     load = state.add_tasklet("load", ["t"], ["o"], "o = t")
@@ -267,9 +253,7 @@ def loop_until_a_sum_is_small() -> dace.SDFG:
     sdfg.add_node(loop)
     sdfg.add_edge(start, loop, InterstateEdge(assignments={"k": "0"}))
     halve = loop.add_state("halve", is_start_block=True)
-    halve.add_mapped_tasklet(
-        "halve", {"i": "0:N"}, {"a": Memlet("A[i]")}, "o = a / 2", {"o": Memlet("A[i]")}, external_edges=True
-    )
+    add_kernel(halve, "halve", "0:N", {"a": "A[i]"}, "o = a / 2", {"o": "A[i]"})
     add_up = loop.add_state_after(halve, "add_up", assignments={"k": "k + 1"})
     reduce = add_up.add_reduce("lambda x, y: x + y", None, 0)
     add_up.add_edge(add_up.add_read("A"), None, reduce, None, Memlet("A[0:N]"))
@@ -306,9 +290,7 @@ def transient_filled_by_copies_in_a_loop() -> dace.SDFG:
     sdfg.add_node(loop, is_start_block=True)
     copy = loop.add_state("copy", is_start_block=True)
     copy.add_nedge(copy.add_read("A"), copy.add_write("T"), Memlet("A[i] -> [i]"))
-    sdfg.add_state_after(loop, "double").add_mapped_tasklet(
-        "double", {"i": "0:N"}, {"t": Memlet("T[i]")}, "o = 2 * t", {"o": Memlet("B[i]")}, external_edges=True
-    )
+    add_kernel(sdfg.add_state_after(loop, "double"), "double", "0:N", {"t": "T[i]"}, "o = 2 * t", {"o": "B[i]"})
     sdfg.validate()
     return sdfg
 
@@ -333,11 +315,7 @@ def transient_of_an_arm_that_returns() -> dace.SDFG:
     arm.add_node(leave)
     arm.add_edge(copy, leave, InterstateEdge())
     fill = sdfg.add_state_after(guard, "fill")
-    fill.add_mapped_tasklet(
-        "fill", {"i": "0:N"}, {"a": Memlet("A[i]")}, "o = a", {"o": Memlet("T[i]")}, external_edges=True
-    )
-    sdfg.add_state_after(fill, "double").add_mapped_tasklet(
-        "double", {"i": "0:N"}, {"t": Memlet("T[i]")}, "o = 2 * t", {"o": Memlet("B[i]")}, external_edges=True
-    )
+    add_kernel(fill, "fill", "0:N", {"a": "A[i]"}, "o = a", {"o": "T[i]"})
+    add_kernel(sdfg.add_state_after(fill, "double"), "double", "0:N", {"t": "T[i]"}, "o = 2 * t", {"o": "B[i]"})
     sdfg.validate()
     return sdfg

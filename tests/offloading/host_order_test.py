@@ -2,7 +2,7 @@
 """Host code runs in the order of the program, and the pass removes code that no path reaches."""
 
 import pytest
-from shared_graphs import map_guids
+from shared_graphs import add_kernel, map_guids
 
 import dace
 from dace import nodes
@@ -20,15 +20,7 @@ def test_host_code_waits_for_the_kernel_that_an_ordering_edge_puts_first(small: 
         sdfg.add_array(name, [4, N], dace.float64)
     state = sdfg.add_state()
     first, second = state.add_access("A"), state.add_access("A")
-    state.add_mapped_tasklet(
-        "first",
-        {"i": "0:N"},
-        {"a": dace.Memlet("B[0, i]")},
-        "o = a",
-        {"o": dace.Memlet("A[0, i]")},
-        output_nodes={"A": first},
-        external_edges=True,
-    )
+    add_kernel(state, "first", "0:N", {"a": "B[0, i]"}, "o = a", {"o": "A[0, i]"}, output_nodes={"A": first})
     entry, exit_node = state.add_map("second", {"k": "0:4"} if small else {"k": "0:4", "i": "0:N"})
     copy = state.add_tasklet("copy", {"a"}, {"o"}, "o = a")
     entries, exits = [entry], [exit_node]
@@ -64,9 +56,7 @@ def test_states_that_no_path_reaches_are_removed():
         arm = ControlFlowRegion(f"arm_{index}", sdfg=sdfg)
         branch.add_branch(CodeBlock(condition) if condition else None, arm)
         kernel = arm.add_state(is_start_block=True)
-        kernel.add_mapped_tasklet(
-            "kernel", {"i": "0:N"}, {"a": dace.Memlet("B[i]")}, "o = a", {"o": dace.Memlet("T[i]")}, external_edges=True
-        )
+        add_kernel(kernel, "kernel", "0:N", {"a": "B[i]"}, "o = a", {"o": "T[i]"})
         leave = ReturnBlock(f"return_{index}")
         arm.add_node(leave)
         arm.add_edge(kernel, leave, dace.InterstateEdge())

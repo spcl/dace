@@ -110,8 +110,7 @@ def loop_ending_in_host_branches(A: dace.float64[N], B: dace.float64[N], X: dace
 
 # Reproducer (never remove): a loop that ended in a branch got one copy per arm (CloudSC)
 def test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once():
-    """``host_data`` keeps ``X`` on the host, so every arm writes ``A`` there. The first copy of ``A`` is before the
-    loop."""
+    """``host_data`` keeps ``X`` on the host, so every arm writes ``A`` there."""
     sdfg = loop_ending_in_host_branches.to_sdfg(simplify=True)
     sdfg.apply_gpu_transformations(simplify=False, host_data=["X"])
     copied = [copy[:2] for copy in copies(sdfg) if in_a_loop(copy.region)]

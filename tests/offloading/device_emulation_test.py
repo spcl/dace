@@ -26,6 +26,7 @@ from emulated_graphs import (
     two_host_regions_crossed_by_two_dots,
 )
 from shared_graphs import (
+    add_kernel,
     copy_that_adds_to_an_array,
     count_then_fill,
     dots_added_up_by_a_host_map,
@@ -242,9 +243,7 @@ def nested_body_writing_a_part() -> dace.SDFG:
     """A nested SDFG that takes all of ``B`` and writes three elements."""
     body = dace.SDFG("body")
     body.add_array("B", [N], dace.float64)
-    body.add_state("fill").add_mapped_tasklet(
-        "fill", {"i": "0:3"}, {}, "o = i", {"o": Memlet("B[i]")}, external_edges=True
-    )
+    add_kernel(body.add_state("fill"), "fill", "0:3", {}, "o = i", {"o": "B[i]"})
     sdfg = dace.SDFG("nested_body_writing_a_part")
     sdfg.add_array("B", [N], dace.float64)
     state = sdfg.add_state("call")
@@ -271,8 +270,8 @@ PROGRAMS = {
     "overwritten_in_a_loop_that_may_not_run": lambda: overwritten_in_a_loop_that_may_not_run.to_sdfg(simplify=True),
     "reduce_onto_the_old_values": reduce_onto_the_old_values,
     "nested_body_writing_a_part": nested_body_writing_a_part,
-    # Reproducers (never remove): the kernels around host tasklets formed a cycle (#2877), or got a direct edge to a
-    # library node or a nested SDFG
+    # Reproducers (never remove): the kernels around host tasklets formed a cycle (#2877) or had a direct edge to a
+    # library node or nested SDFG
     "host_code_on_both_sides_of_a_dot": host_code_on_both_sides_of_a_dot,
     "two_host_regions_crossed_by_two_dots": two_host_regions_crossed_by_two_dots,
     "dot_over_a_value_the_host_reads_first": dot_over_a_value_the_host_reads_first,

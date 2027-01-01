@@ -1,16 +1,23 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Where ``OffloadToGPU`` places data and copies. Many graphs have a second test that compares the results on a GPU."""
+"""Where ``OffloadToGPU`` places data and copies. Some graphs have a second test that compares the results on a GPU."""
 
 import sys
 
 import numpy as np
 import pytest
-from shared_graphs import copies, cuda_backend, two_host_tasklets_beside_a_kernel_then_an_interstate_read
+from shared_graphs import (
+    add_branch,
+    add_kernel,
+    copies,
+    cuda_backend,
+    offloaded,
+    two_host_tasklets_beside_a_kernel_then_an_interstate_read,
+    writes_container,
+)
 
 import dace
 from dace import data, dtypes
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
-from dace.properties import CodeBlock
 from dace.sdfg import infer_types
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from dace.transformation import pass_pipeline as ppl
@@ -26,14 +33,7 @@ def host_tasklet_behind_an_interstate_read() -> dace.SDFG:
     sdfg.add_array("A", [256], dace.float64)
     sdfg.add_array("C", [256], dace.int64)
     first = sdfg.add_state("device_work")
-    first.add_mapped_tasklet(
-        "scale",
-        {"i": "0:256"},
-        {"inp": dace.Memlet("A[i]")},
-        "out = inp * 2.0",
-        {"out": dace.Memlet("A[i]")},
-        external_edges=True,
-    )
+    add_kernel(first, "scale", "0:256", {"inp": "A[i]"}, "out = inp * 2.0", {"out": "A[i]"})
     second = sdfg.add_state("host_work")
     tasklet = second.add_tasklet("bump", {"inp": None}, {"out": None}, "out = inp + 1.0")
     second.add_edge(second.add_read("A"), None, tasklet, "inp", dace.Memlet("A[0]"))
@@ -59,9 +59,7 @@ def test_an_interstate_read_does_not_hand_the_next_state_the_device_name():
 # Reproducer (never remove): the fusion of the wrapped tasklets validated the SDFG before it had copies (CloudSC pap)
 def test_fusing_the_wrappers_does_not_validate_before_the_copies_exist():
     """The interstate edge reads ``B`` in device memory until the pass inserts the copies."""
-    sdfg = two_host_tasklets_beside_a_kernel_then_an_interstate_read()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(two_host_tasklets_beside_a_kernel_then_an_interstate_read())
 
     mixed = next(state for state in sdfg.states() if state.label == "mixed")
     scopes = mixed.scope_dict()
@@ -80,8 +78,7 @@ def test_fusing_the_wrappers_does_not_validate_before_the_copies_exist():
 def test_the_fused_wrappers_compute_what_the_host_tasklets_computed():
     import cupy  # GPU-only dependency; a CPU collection of this file must not need it
 
-    sdfg = two_host_tasklets_beside_a_kernel_then_an_interstate_read()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
+    sdfg = offloaded(two_host_tasklets_beside_a_kernel_then_an_interstate_read())
     host_a = np.random.default_rng(7).random(16)
     arrays = {
         "A": cupy.asarray(host_a),
@@ -116,37 +113,23 @@ def fallback_arm_first_then_an_interstate_read() -> dace.SDFG:
     body.add_edge(bump, "out", body.add_write("B"), None, dace.Memlet("B[i]"))
     dispatch.add_branch(dace.properties.CodeBlock("N < 4"), fallback)
     parallel = ControlFlowRegion("parallel", sdfg=sdfg)
-    parallel.add_state("par", is_start_block=True).add_mapped_tasklet(
+    add_kernel(
+        parallel.add_state("par", is_start_block=True),
         "bump_all",
-        {"i": "0:16"},
-        {"inp": dace.Memlet("B[i]")},
+        "0:16",
+        {"inp": "B[i]"},
         "out = inp + 1.0",
-        {"out": dace.Memlet("B[i]")},
-        external_edges=True,
+        {"out": "B[i]"},
     )
     dispatch.add_branch(None, parallel)
     sdfg.add_node(dispatch)
     sdfg.add_edge(start, dispatch, dace.InterstateEdge())
 
     between = sdfg.add_state("between")
-    between.add_mapped_tasklet(
-        "double",
-        {"i": "0:16"},
-        {"inp": dace.Memlet("B[i]")},
-        "out = inp * 2.0",
-        {"out": dace.Memlet("B[i]")},
-        external_edges=True,
-    )
+    add_kernel(between, "double", "0:16", {"inp": "B[i]"}, "out = inp * 2.0", {"out": "B[i]"})
     sdfg.add_edge(dispatch, between, dace.InterstateEdge())
     after = sdfg.add_state("after")
-    after.add_mapped_tasklet(
-        "shift",
-        {"i": "0:16"},
-        {"inp": dace.Memlet("B[i]")},
-        "out = inp + k",
-        {"out": dace.Memlet("B[i]")},
-        external_edges=True,
-    )
+    add_kernel(after, "shift", "0:16", {"inp": "B[i]"}, "out = inp + k", {"out": "B[i]"})
     sdfg.add_edge(between, after, dace.InterstateEdge(assignments={"k": "A[0]"}))
     return sdfg
 
@@ -154,9 +137,7 @@ def fallback_arm_first_then_an_interstate_read() -> dace.SDFG:
 # Reproducer (never remove): the edge after a branch read an array whose side only the later arm knew (QE vexx_k)
 def test_a_join_hands_on_the_locations_its_later_arm_carries():
     """The edge after the conditional reads the twin of ``A`` on the host, and one copy fills it."""
-    sdfg = fallback_arm_first_then_an_interstate_read()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(fallback_arm_first_then_an_interstate_read())
 
     edge = next(edge for edge in sdfg.all_interstate_edges() if edge.dst.label == "after")
     assert set(edge.data.used_arrays(sdfg.arrays)) == {"host_A"}, edge.data.assignments
@@ -187,14 +168,7 @@ def free_computation_with_a_reading_and_a_sourceless_tasklet() -> dace.SDFG:
     sdfg.add_scalar("bias", dace.float64, transient=True)
     state = sdfg.add_state("mixed")
 
-    state.add_mapped_tasklet(
-        "device",
-        {"i": "0:256"},
-        {"inp": dace.Memlet("A[i]")},
-        "out = inp * 2.0",
-        {"out": dace.Memlet("B[i]")},
-        external_edges=True,
-    )
+    add_kernel(state, "device", "0:256", {"inp": "A[i]"}, "out = inp * 2.0", {"out": "B[i]"})
 
     scale = state.add_tasklet("scale", {"inp": None}, {"out": None}, "out = inp * 0.5")
     half = state.add_access("half")
@@ -226,23 +200,18 @@ def test_the_first_copy_of_an_argument_stands_at_the_entry(branch_first):
     init.add_edge(init.add_tasklet("init", {}, {"o"}, "o = 12.3"), "o", init.add_write("t"), None, dace.Memlet("t[0]"))
     before = init
     if branch_first:
-        before = ConditionalBlock("branch")
-        arm = ControlFlowRegion("arm", sdfg=sdfg)
-        sdfg.add_node(before)
-        sdfg.add_edge(init, before, dace.InterstateEdge())
-        before.add_branch(CodeBlock("c > 0"), arm)
+        before, arm = add_branch(sdfg, init, "c > 0")
         arm.add_node(ReturnBlock("leave"), is_start_block=True)
     kernel = sdfg.add_state("kernel")
     sdfg.add_edge(before, kernel, dace.InterstateEdge())
-    ends = {"a": dace.Memlet("A[i]"), "s": dace.Memlet("t[0]")}, "o = a + s", {"o": dace.Memlet("A[i]")}
-    kernel.add_mapped_tasklet("add", {"i": f"0:{LENGTH}"}, *ends, external_edges=True)
+    add_kernel(kernel, "add", f"0:{LENGTH}", {"a": "A[i]", "s": "t[0]"}, "o = a + s", {"o": "A[i]"})
     sdfg.validate()
     sdfg.apply_gpu_transformations(simplify=False)
     assert sdfg.start_block.label.startswith("copy_A_") != branch_first, sdfg.start_block.label
 
 
 def test_the_host_tasklets_that_touch_an_array_beside_a_kernel_are_wrapped():
-    """``seed`` uses no array and stays on the host. The kernel of ``combine`` takes its result by value."""
+    """``seed`` uses no array and stays on the host. The kernel of ``combine`` takes the result of ``seed`` by value."""
     sdfg = free_computation_with_a_reading_and_a_sourceless_tasklet()
     sdfg.apply_gpu_transformations(validate=False, simplify=False)
     sdfg.validate()
@@ -260,14 +229,8 @@ def kernel_then_host_staging_copy() -> dace.SDFG:
     sdfg.add_array("A", [8], dace.float64, storage=dtypes.StorageType.GPU_Global)
     sdfg.add_scalar("s", dace.float64, transient=True)
     state = sdfg.add_state("main", is_start_block=True)
-    _, _, exit_node = state.add_mapped_tasklet(
-        "fill",
-        {"i": "0:8"},
-        {},
-        "a = 1.0",
-        {"a": dace.Memlet("A[i]")},
-        schedule=dtypes.ScheduleType.GPU_Device,
-        external_edges=True,
+    _, _, exit_node = add_kernel(
+        state, "fill", "0:8", {}, "a = 1.0", {"a": "A[i]"}, schedule=dtypes.ScheduleType.GPU_Device
     )
     written = state.out_edges(exit_node)[0].dst
     state.add_edge(written, None, state.add_write("s"), None, dace.Memlet("A[0] -> [0]"))
@@ -278,9 +241,7 @@ def kernel_then_host_staging_copy() -> dace.SDFG:
 # (polybench durbin)
 def test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write():
     """The host issues the copy into ``s``, so ``s`` stays a scalar on the host."""
-    sdfg = kernel_then_host_staging_copy()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(kernel_then_host_staging_copy())
     assert isinstance(sdfg.arrays["s"], data.Scalar) and sdfg.arrays["s"].storage == dtypes.StorageType.Default
 
 
@@ -293,14 +254,7 @@ def kernel_writing_a_scalar_a_later_state_reads() -> dace.SDFG:
     sdfg.add_scalar("acc", dace.float64, transient=True)
 
     produce = sdfg.add_state("produce")
-    produce.add_mapped_tasklet(
-        "device",
-        {"i": "0:256"},
-        {"inp": dace.Memlet("A[i]")},
-        "out = inp * 2.0",
-        {"out": dace.Memlet("B[i]")},
-        external_edges=True,
-    )
+    add_kernel(produce, "device", "0:256", {"inp": "A[i]"}, "out = inp * 2.0", {"out": "B[i]"})
     pick = produce.add_tasklet("pick", {"inp": None}, {"out": None}, "out = inp + 1.0")
     acc = produce.add_access("acc")
     produce.add_edge(produce.add_read("B"), None, pick, "inp", dace.Memlet("B[0]"))
@@ -389,9 +343,7 @@ def read_on_both_sides_of_a_loop(A: dace.float64[N], B: dace.float64[N]):
 
 def test_an_array_that_nothing_writes_is_copied_once_when_its_reads_alternate_in_a_loop():
     """In every iteration, a kernel and a condition read ``A``."""
-    sdfg = read_on_both_sides_of_a_loop.to_sdfg(simplify=True)
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(read_on_both_sides_of_a_loop.to_sdfg(simplify=True))
     assert [copy for copy in copies(sdfg) if "A" in copy] == [("A", "gpu_A", sdfg)]
 
 
@@ -401,14 +353,7 @@ def cpu_heap_sdfg() -> dace.SDFG:
     for name in ("A", "B"):
         sdfg.add_array(name, [32], dace.float64, storage=dace.dtypes.StorageType.CPU_Heap)
     state = sdfg.add_state("compute")
-    state.add_mapped_tasklet(
-        "double",
-        {"i": "0:32"},
-        {"a": dace.Memlet("A[i]")},
-        "b = a * 2.0",
-        {"b": dace.Memlet("B[i]")},
-        external_edges=True,
-    )
+    add_kernel(state, "double", "0:32", {"a": "A[i]"}, "b = a * 2.0", {"b": "B[i]"})
     return sdfg
 
 
@@ -436,14 +381,7 @@ def empty_chain_then_kernel(length: int) -> dace.SDFG:
     for index in range(length - 1):
         previous = sdfg.add_state_after(previous, f"empty_{index}")
     last = sdfg.add_state_after(previous, "kernel")
-    last.add_mapped_tasklet(
-        "scale",
-        {"i": f"0:{LENGTH}"},
-        {"a": dace.Memlet("A[i]")},
-        "o = a * 2.0",
-        {"o": dace.Memlet("A[i]")},
-        external_edges=True,
-    )
+    add_kernel(last, "scale", f"0:{LENGTH}", {"a": "A[i]"}, "o = a * 2.0", {"o": "A[i]"})
     return sdfg
 
 
@@ -457,7 +395,6 @@ def test_the_placement_does_not_recurse_once_per_block():
 
 @pytest.mark.gpu
 def test_a_cpu_heap_array_survives_the_round_trip():
-    """The caller gets the result of the kernel."""
     sdfg = cpu_heap_sdfg()
     sdfg.apply_gpu_transformations()
 
@@ -475,18 +412,9 @@ def ordering_edge_after_a_kernel() -> dace.SDFG:
     sdfg.add_array("B", [LENGTH], dace.float64)
     sdfg.add_scalar("s", dace.float64)
     state = sdfg.add_state("ordered")
-    _, _, exit_a = state.add_mapped_tasklet(
-        "write_a", {"i": f"0:{LENGTH}"}, {}, "o = 1.0", {"o": dace.Memlet("A[i]")}, external_edges=True
-    )
+    _, _, exit_a = add_kernel(state, "write_a", f"0:{LENGTH}", {}, "o = 1.0", {"o": "A[i]"})
     written = state.out_edges(exit_a)[0].dst
-    _, entry_b, _ = state.add_mapped_tasklet(
-        "scale_b",
-        {"i": f"0:{LENGTH}"},
-        {"inp": dace.Memlet("s[0]")},
-        "o = inp * 2.0",
-        {"o": dace.Memlet("B[i]")},
-        external_edges=True,
-    )
+    _, entry_b, _ = add_kernel(state, "scale_b", f"0:{LENGTH}", {"inp": "s[0]"}, "o = inp * 2.0", {"o": "B[i]"})
     state.add_nedge(written, state.in_edges(entry_b)[0].src, dace.Memlet())
     sdfg.validate()
     return sdfg
@@ -495,9 +423,7 @@ def ordering_edge_after_a_kernel() -> dace.SDFG:
 # Reproducer (never remove): an empty memlet into a scalar moved the scalar to the device (CloudSC zpsupsatsrce)
 def test_an_ordering_edge_does_not_make_a_scalar_device_written():
     """No kernel writes ``s``, so the kernel takes it by value and it needs no copy."""
-    sdfg = ordering_edge_after_a_kernel()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(ordering_edge_after_a_kernel())
     assert isinstance(sdfg.arrays["s"], data.Scalar), sdfg.arrays["s"]
     assert not [name for name in sdfg.arrays if name != "s" and name.endswith("_s")], list(sdfg.arrays)
 
@@ -534,9 +460,7 @@ def one_element_read_by_two_maps() -> dace.SDFG:
 # Reproducer (never remove): the copy of an element that two maps read moved into the first map (#2553)
 def test_a_single_element_two_maps_read_stays_outside_both():
     """The second map cannot read a node inside the first map."""
-    sdfg = one_element_read_by_two_maps()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(one_element_read_by_two_maps())
     state = next(state for state in sdfg.states() if state.label == "main")
     scopes = state.scope_dict()
     tasklets = {node.label: scopes[node].map.label for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)}
@@ -570,8 +494,7 @@ def kernel_with_a_one_iteration_inner_map() -> dace.SDFG:
 
 @pytest.mark.gpu
 def test_a_length_one_local_of_a_one_iteration_map_computes_what_numpy_computes():
-    sdfg = kernel_with_a_one_iteration_inner_map()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
+    sdfg = offloaded(kernel_with_a_one_iteration_inner_map())
     A = np.random.default_rng(3).random(256)
     B = np.zeros(256)
     sdfg(A=A, B=B)
@@ -587,14 +510,7 @@ def host_accumulator_beside_a_kernel_in_a_loop() -> dace.SDFG:
     loop = LoopRegion("steps", "t < 10", "t", "t = 0", "t = t + 1")
     sdfg.add_node(loop, is_start_block=True)
     body = loop.add_state("body", is_start_block=True)
-    body.add_mapped_tasklet(
-        "scale",
-        {"i": "0:64"},
-        {"a": dace.Memlet("A[i]")},
-        "b = a * 0.5",
-        {"b": dace.Memlet("A[i]")},
-        external_edges=True,
-    )
+    add_kernel(body, "scale", "0:64", {"a": "A[i]"}, "b = a * 0.5", {"b": "A[i]"})
     bump = body.add_tasklet("bump", {"p": None}, {"q": None}, "q = p + 1.0")
     body.add_edge(body.add_read("PE"), None, bump, "p", dace.Memlet("PE[0]"))
     body.add_edge(bump, "q", body.add_write("PE"), None, dace.Memlet("PE[0]"))
@@ -607,9 +523,7 @@ def host_accumulator_beside_a_kernel_in_a_loop() -> dace.SDFG:
 # Reproducer (never remove): the host read an element directly from device memory (npbench nbody, d8d3052a82)
 def test_a_host_accumulator_is_copied_once_each_way_and_not_wrapped():
     """Only host code uses ``PE``, so the loop needs no copy of it and no extra kernel."""
-    sdfg = host_accumulator_beside_a_kernel_in_a_loop()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(host_accumulator_beside_a_kernel_in_a_loop())
     body = next(state for state in sdfg.states() if state.label == "body")
     (bump,) = [node for node in body.nodes() if isinstance(node, dace.nodes.Tasklet) and node.label == "bump"]
     assert body.entry_node(bump) is None, "the host accumulation was wrapped into a kernel"
@@ -620,8 +534,7 @@ def test_a_host_accumulator_is_copied_once_each_way_and_not_wrapped():
 def test_a_host_accumulator_beside_a_kernel_computes_what_numpy_computes():
     import cupy  # GPU-only dependency; a CPU collection of this file must not need it
 
-    sdfg = host_accumulator_beside_a_kernel_in_a_loop()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
+    sdfg = offloaded(host_accumulator_beside_a_kernel_in_a_loop())
     A = cupy.asarray(np.arange(64, dtype=np.float64))
     PE = cupy.zeros(1)
     sdfg(A=A, PE=PE)
@@ -657,9 +570,7 @@ def kernel_with_a_shared_tile() -> dace.SDFG:
 
 # Reproducer (never remove): a tile in shared memory became a register of each thread (1ae2f04579)
 def test_a_shared_memory_transient_keeps_its_storage():
-    sdfg = kernel_with_a_shared_tile()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(kernel_with_a_shared_tile())
     assert sdfg.arrays["tile"].storage == dtypes.StorageType.GPU_Shared
 
 
@@ -684,9 +595,7 @@ def column_major_input() -> dace.SDFG:
 # Reproducer (never remove): the twin of a column-major array was row-major and did not match the argument of a nested
 # SDFG (ICON velocity tendencies, ac20c6ffd0)
 def test_a_device_twin_keeps_the_layout_of_its_home():
-    sdfg = column_major_input()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(column_major_input())
     home, twin = sdfg.arrays["A"], sdfg.arrays["gpu_A"]
     assert (twin.strides, twin.total_size) == (home.strides, home.total_size), (twin.strides, home.strides)
 
@@ -700,40 +609,21 @@ def register_array_two_kernels_share() -> dace.SDFG:
     sdfg.add_transient("tmp", [LENGTH], dace.float64, storage=dtypes.StorageType.Register)
     state = sdfg.add_state("kernels")
     tmp = state.add_access("tmp")
-    state.add_mapped_tasklet(
-        "fill",
-        {"i": f"0:{LENGTH}"},
-        {"a": dace.Memlet("A[i]")},
-        "t = a + 1",
-        {"t": dace.Memlet("tmp[i]")},
-        output_nodes={"tmp": tmp},
-        external_edges=True,
-    )
-    state.add_mapped_tasklet(
-        "use",
-        {"i": f"0:{LENGTH}"},
-        {"t": dace.Memlet("tmp[i]")},
-        "b = 2 * t",
-        {"b": dace.Memlet("B[i]")},
-        input_nodes={"tmp": tmp},
-        external_edges=True,
-    )
+    add_kernel(state, "fill", f"0:{LENGTH}", {"a": "A[i]"}, "t = a + 1", {"t": "tmp[i]"}, output_nodes={"tmp": tmp})
+    add_kernel(state, "use", f"0:{LENGTH}", {"t": "tmp[i]"}, "b = 2 * t", {"b": "B[i]"}, input_nodes={"tmp": tmp})
     sdfg.validate()
     return sdfg
 
 
 # Reproducer (never remove): two kernels used a register array, which is on the stack of the host (ICON, ac20c6ffd0)
 def test_a_register_array_two_kernels_share_is_device_memory():
-    sdfg = register_array_two_kernels_share()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(register_array_two_kernels_share())
     assert sdfg.arrays["tmp"].storage == dtypes.StorageType.GPU_Global
 
 
 @pytest.mark.gpu
 def test_a_register_array_two_kernels_share_computes_what_numpy_computes():
-    sdfg = register_array_two_kernels_share()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
+    sdfg = offloaded(register_array_two_kernels_share())
     a = np.random.default_rng(0).random(LENGTH)
     b = np.zeros(LENGTH)
     sdfg(A=a, B=b)
@@ -762,8 +652,7 @@ def test_thread_block_maps_stay_and_share_their_buffer():
     )
     sdfg.validate()
 
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    offloaded(sdfg)
     assert [entry.map.schedule, first.map.schedule, second.map.schedule] == [
         dtypes.ScheduleType.GPU_Device,
         dtypes.ScheduleType.GPU_ThreadBlock,
@@ -793,8 +682,7 @@ def test_a_scalar_that_a_thread_block_map_writes_for_its_kernel_stays_a_scalar()
     state.add_memlet_path(keep, blocks_exit, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[b]"))
     sdfg.validate()
 
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    offloaded(sdfg)
     assert isinstance(sdfg.arrays["total"], data.Scalar)
 
 
@@ -819,20 +707,9 @@ def test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register():
     state.add_edge(state.add_read("A"), None, call, "A", dace.Memlet(f"A[0:{LENGTH}]"))
     state.add_edge(call, "A", state.add_write("A"), None, dace.Memlet(f"A[0:{LENGTH}]"))
 
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    offloaded(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg)
     assert body.arrays["scratch"].storage == dtypes.StorageType.Register
-
-
-def is_written(sdfg: dace.SDFG, name: str) -> bool:
-    return any(
-        not edge.data.is_empty()
-        for state in sdfg.states()
-        for node in state.data_nodes()
-        if node.data == name
-        for edge in state.in_edges(node)
-    )
 
 
 def host_code_beside_a_kernel(writes: bool) -> dace.SDFG:
@@ -853,35 +730,24 @@ def host_code_beside_a_kernel(writes: bool) -> dace.SDFG:
         state.add_nedge(first, middle, dace.Memlet())
     state.add_edge(middle, None, second, "a", dace.Memlet("A[1]"))
     state.add_edge(second, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
-    state.add_mapped_tasklet(
-        "kernel",
-        {"i": f"2:{LENGTH}"},
-        {"a": dace.Memlet("A[i]")},
-        "o = a",
-        {"o": dace.Memlet("C[i]")},
-        input_nodes={"A": source},
-        external_edges=True,
-    )
+    add_kernel(state, "kernel", f"2:{LENGTH}", {"a": "A[i]"}, "o = a", {"o": "C[i]"}, input_nodes={"A": source})
     sdfg.validate()
     return sdfg
 
 
 # Reproducer (never remove): the kernel around host code wrote back an array that it only read (#2553)
 def test_an_array_that_wrapped_code_only_reads_is_not_copied_back():
-    sdfg = host_code_beside_a_kernel(writes=False)
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
-    assert not is_written(sdfg, "A")
+    sdfg = offloaded(host_code_beside_a_kernel(writes=False))
+    assert not any(writes_container(state, "A") for state in sdfg.states())
 
 
 def test_an_array_that_wrapped_code_writes_is_no_constant_argument():
-    sdfg = host_code_beside_a_kernel(writes=True)
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
+    sdfg = offloaded(host_code_beside_a_kernel(writes=True))
     with cuda_backend():
         code = "\n".join(source.clean_code for source in sdfg.generate_code())
     wrappers = [line for line in code.splitlines() if "__global__" in line and "size1_wrap" in line]
     assert wrappers and not any("const double * __restrict__ gpu_A" in line for line in wrappers), wrappers
-    assert is_written(sdfg, "A")
+    assert any(writes_container(state, "A") for state in sdfg.states())
 
 
 # Reproducer (never remove): if a kernel wrote one scalar, the scalars of all nested SDFGs became arrays (#2553)
@@ -912,7 +778,7 @@ def test_the_scalars_in_the_body_of_a_kernel_stay_scalars():
     state.add_nedge(state.add_read("A"), reduce, dace.Memlet(f"A[0:{LENGTH}]"))
     state.add_nedge(reduce, state.add_write("total"), dace.Memlet("total[0]"))
 
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
+    offloaded(sdfg)
     assert isinstance(sdfg.arrays["total"], data.Array), "the kernel writes it"
     assert isinstance(body.arrays["local"], data.Scalar), "each thread has its own"
 
@@ -929,22 +795,13 @@ def test_a_view_of_two_arrays_does_not_mix_them_up():
     whole = f"0:{LENGTH}"
     read, write = state.add_access("v"), state.add_access("v")
     state.add_edge(state.add_read("A"), None, read, "views", dace.Memlet(f"A[{whole}]"))
-    state.add_mapped_tasklet(
-        "kernel",
-        {"i": whole},
-        {"a": dace.Memlet("v[i]")},
-        "o = a",
-        {"o": dace.Memlet("C[i]")},
-        input_nodes={"v": read},
-        external_edges=True,
-    )
+    add_kernel(state, "kernel", whole, {"a": "v[i]"}, "o = a", {"o": "C[i]"}, input_nodes={"v": read})
     one = state.add_tasklet("one", [], ["o"], "o = 1")
     state.add_edge(one, "o", write, None, dace.Memlet("v[0]"))
     state.add_edge(write, "views", state.add_write("B"), None, dace.Memlet(f"B[{whole}]"))
     sdfg.validate()
 
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    offloaded(sdfg)
     kernels = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
     assert [entry.map.label for entry in kernels] == ["kernel_map"], "the tasklet stays on the host"
 

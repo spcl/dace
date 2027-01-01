@@ -10,7 +10,7 @@ from dace import InterstateEdge, Memlet, dtypes, nodes
 from dace.codegen import common
 from dace.libraries.blas.nodes.dot import Dot
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToGPU
 
@@ -30,6 +30,33 @@ def offloaded(sdfg: dace.SDFG) -> dace.SDFG:
     ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.validate()
     return sdfg
+
+
+def add_kernel(
+    state: dace.SDFGState,
+    name: str,
+    iterations: str,
+    reads: dict[str, str],
+    code: str,
+    writes: dict[str, str],
+    **options: dict[str, nodes.AccessNode] | dace.ScheduleType,
+) -> tuple[nodes.Tasklet, nodes.MapEntry, nodes.MapExit]:
+    """Adds a tasklet in a map over ``i``. ``reads`` and ``writes`` give the memlet of each connector as text."""
+    inputs, outputs = ({connector: Memlet(text) for connector, text in ends.items()} for ends in (reads, writes))
+    return state.add_mapped_tasklet(name, {"i": iterations}, inputs, code, outputs, external_edges=True, **options)
+
+
+def add_branch(sdfg: dace.SDFG, after: ControlFlowBlock, condition: str) -> tuple[ConditionalBlock, ControlFlowRegion]:
+    """Adds ``if condition:`` with an empty arm after the block ``after``. Returns the conditional and its arm."""
+    branch, arm = ConditionalBlock("branch"), ControlFlowRegion("arm", sdfg=sdfg)
+    sdfg.add_node(branch)
+    sdfg.add_edge(after, branch, InterstateEdge())
+    branch.add_branch(CodeBlock(condition), arm)
+    return branch, arm
+
+
+def writes_container(state: dace.SDFGState, name: str) -> bool:
+    return any(node.data == name and node.has_writes(state) for node in state.data_nodes())
 
 
 @contextlib.contextmanager
@@ -86,9 +113,7 @@ def copy_that_adds_to_an_array() -> dace.SDFG:
         sdfg.add_array(name, [N], dace.float64)
     sdfg.add_transient("T", [N], dace.float64)
     state = sdfg.add_state()
-    *_, exit_node = state.add_mapped_tasklet(
-        "double", {"i": "0:N"}, {"a": Memlet("A[i]")}, "o = 2 * a", {"o": Memlet("T[i]")}, external_edges=True
-    )
+    *_, exit_node = add_kernel(state, "double", "0:N", {"a": "A[i]"}, "o = 2 * a", {"o": "T[i]"})
     (filled,) = state.successors(exit_node)
     state.add_nedge(filled, state.add_write("B"), Memlet("T[0:N] -> [0:N]", wcr="lambda x, y: x + y"))
     sdfg.validate()
@@ -124,19 +149,11 @@ def kernel_range_read_from_an_array(written_by_a_kernel: bool) -> dace.SDFG:
         sdfg.add_array(name, [N], dace.float64)
     sdfg.add_transient("n", [2], dace.int64)
     start = sdfg.add_state("start", is_start_block=True)
-    start.add_mapped_tasklet("sizes", {"i": "0:2"}, {}, "o = i + 3", {"o": Memlet("n[i]")}, external_edges=True)
+    add_kernel(start, "sizes", "0:2", {}, "o = i + 3", {"o": "n[i]"})
     state = sdfg.add_state_after(start, "main")
     sizes = state.add_access("n")
     if written_by_a_kernel:
-        state.add_mapped_tasklet(
-            "resize",
-            {"i": "0:1"},
-            {},
-            "o = 5",
-            {"o": Memlet("n[i]")},
-            output_nodes={"n": sizes},
-            external_edges=True,
-        )
+        add_kernel(state, "resize", "0:1", {}, "o = 5", {"o": "n[i]"}, output_nodes={"n": sizes})
     entry, exit_node = state.add_map("scale", {"i": "0:end"})
     entry.add_in_connector("end")
     state.add_edge(sizes, None, entry, "end", Memlet("n[0]"))
@@ -156,44 +173,25 @@ def nested_body_reading_a_device_scalar(in_condition: bool) -> dace.SDFG:
     body.add_array("B", [N], dace.float64)
     head = body.add_state("head", is_start_block=True)
     if in_condition:
-        guard = ConditionalBlock("guard")
-        body.add_node(guard)
-        body.add_edge(head, guard, InterstateEdge())
-        arm = ControlFlowRegion("arm", sdfg=body)
-        guard.add_branch(CodeBlock("e > 2"), arm)
+        guard, arm = add_branch(body, head, "e > 2")
         work = arm.add_state("work", is_start_block=True)
     else:
         body.add_symbol("value", dace.float64)
         work = body.add_state_after(head, "work", assignments={"value": "e"})
-    work.add_mapped_tasklet(
-        "fill",
-        {"i": "0:N"},
-        {},
-        "o = 1" if in_condition else "o = value",
-        {"o": Memlet("B[i]")},
-        external_edges=True,
-    )
+    add_kernel(work, "fill", "0:N", {}, "o = 1" if in_condition else "o = value", {"o": "B[i]"})
     sdfg = dace.SDFG(f"nested_body_reading_a_device_scalar_{in_condition}")
     for name in "BC":
         sdfg.add_array(name, [N], dace.float64)
     sdfg.add_transient("T", [N], dace.float64)
     sdfg.add_scalar("e", dace.float64, transient=True)
     start = sdfg.add_state("start", is_start_block=True)
-    start.add_mapped_tasklet("fill_t", {"i": "0:N"}, {}, "o = i", {"o": Memlet("T[i]")}, external_edges=True)
+    add_kernel(start, "fill_t", "0:N", {}, "o = i", {"o": "T[i]"})
     state = sdfg.add_state_after(start, "main")
     values, bound = state.add_read("T"), state.add_access("e")
     load = state.add_tasklet("load", ["t"], ["o"], "o = t")
     state.add_edge(values, None, load, "t", Memlet("T[3]"))
     state.add_edge(load, "o", bound, None, Memlet("e[0]"))
-    state.add_mapped_tasklet(
-        "copy",
-        {"i": "0:N"},
-        {"t": Memlet("T[i]")},
-        "o = t",
-        {"o": Memlet("C[i]")},
-        input_nodes={"T": values},
-        external_edges=True,
-    )
+    add_kernel(state, "copy", "0:N", {"t": "T[i]"}, "o = t", {"o": "C[i]"}, input_nodes={"T": values})
     call = state.add_nested_sdfg(body, {"e"}, {"B"}, symbol_mapping={"N": "N"})
     state.add_edge(bound, None, call, "e", Memlet("e[0]"))
     state.add_edge(call, "B", state.add_write("B"), None, Memlet("B[0:N]"))
@@ -226,18 +224,14 @@ def later_arm_writes_then_gap_then_host_read() -> dace.SDFG:
     sdfg.add_transient("T", [N], dace.float64)
     start = sdfg.add_state("start", is_start_block=True)
 
-    guard = ConditionalBlock("guard")
-    sdfg.add_node(guard)
-    sdfg.add_edge(start, guard, InterstateEdge())
-    host_arm = ControlFlowRegion("host_arm", sdfg=sdfg)
-    guard.add_branch(CodeBlock(f"N < {SMALL}"), host_arm)
+    guard, host_arm = add_branch(sdfg, start, f"N < {SMALL}")
     touch = host_arm.add_state("touch_x", is_start_block=True)
     one = touch.add_tasklet("one", {}, {"o"}, "o = 1.0")
     touch.add_edge(one, "o", touch.add_write("X"), None, Memlet("X[0]"))
     device_arm = ControlFlowRegion("device_arm", sdfg=sdfg)
     guard.add_branch(None, device_arm)
-    device_arm.add_state("write_T", is_start_block=True).add_mapped_tasklet(
-        "double", {"i": "0:N"}, {"a": Memlet("A[i]")}, "t = 2 * a", {"t": Memlet("T[i]")}, external_edges=True
+    add_kernel(
+        device_arm.add_state("write_T", is_start_block=True), "double", "0:N", {"a": "A[i]"}, "t = 2 * a", {"t": "T[i]"}
     )
 
     gap = sdfg.add_state("gap")
@@ -277,27 +271,13 @@ def two_host_tasklets_beside_a_kernel_then_an_interstate_read() -> dace.SDFG:
     for name, size in (("A", 16), ("B", 16), ("C", 1), ("D", 1), ("E", 16)):
         sdfg.add_array(name, [size], dace.float64)
     mixed = sdfg.add_state("mixed", is_start_block=True)
-    mixed.add_mapped_tasklet(
-        "double",
-        {"i": "0:16"},
-        {"inp": dace.Memlet("A[i]")},
-        "out = inp * 2.0",
-        {"out": dace.Memlet("B[i]")},
-        external_edges=True,
-    )
+    add_kernel(mixed, "double", "0:16", {"inp": "A[i]"}, "out = inp * 2.0", {"out": "B[i]"})
     for label, index, target, offset in (("first", 0, "C", 1.0), ("second", 1, "D", 2.0)):
         tasklet = mixed.add_tasklet(label, {"inp"}, {"out"}, f"out = inp + {offset}")
         mixed.add_edge(mixed.add_read("A"), None, tasklet, "inp", dace.Memlet(f"A[{index}]"))
         mixed.add_edge(tasklet, "out", mixed.add_write(target), None, dace.Memlet(f"{target}[0]"))
     after = sdfg.add_state("after")
-    after.add_mapped_tasklet(
-        "shift",
-        {"i": "0:16"},
-        {"inp": dace.Memlet("B[i]")},
-        "out = inp + k",
-        {"out": dace.Memlet("E[i]")},
-        external_edges=True,
-    )
+    add_kernel(after, "shift", "0:16", {"inp": "B[i]"}, "out = inp + k", {"out": "E[i]"})
     sdfg.add_edge(mixed, after, dace.InterstateEdge(assignments={"k": "B[0]"}))
     sdfg.validate()
     # Store all arguments on the device, like ``apply_gpu_storage``. The edge reads device memory until the pass inserts

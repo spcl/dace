@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import contextlib
+import sys
 from collections.abc import Iterator
 
 import numpy as np
@@ -78,7 +79,7 @@ def test_constant_array_elements_are_cpp_literals():
 
 @contextlib.contextmanager
 def cuda_backend() -> Iterator[None]:
-    """The backend whatever this machine has. It is cached, so the cache is cleared on both ends."""
+    """Selects the CUDA backend. Clears the cached backend before and after."""
     with dace.config.set_temporary("compiler", "cuda", "backend", value="cuda"):
         common.get_gpu_backend.cache_clear()
         try:
@@ -135,4 +136,5 @@ if __name__ == "__main__":
     test_a_column_major_constant_is_read_by_index()
     test_constant_array_elements_are_cpp_literals()
     test_constants_are_no_kernel_arguments()
-    # test_a_kernel_reads_constants()  # needs a GPU
+    if len(sys.argv) > 1 and sys.argv[1] == "gpu":
+        test_a_kernel_reads_constants()

@@ -2,10 +2,9 @@
 """A temporary that several kernels use under one name becomes private to each kernel if this is safe."""
 
 import pytest
+from shared_graphs import add_branch
 
 import dace
-from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
 
 GPU = dace.StorageType.GPU_Global
 
@@ -103,12 +102,8 @@ def test_a_condition_reads_the_value_that_a_kernel_leaves(kernels: int):
     sdfg = with_temporary(f"read_by_a_condition_{kernels}")
     for source, target in ("AB", "BC")[:kernels]:
         add_kernel(sdfg, source, target, iterations=1)
-    branch = ConditionalBlock("positive")
     last = sdfg.sink_nodes()[0]
-    sdfg.add_node(branch)
-    sdfg.add_edge(last, branch, dace.InterstateEdge())
-    arm = ControlFlowRegion("arm", sdfg=sdfg)
-    branch.add_branch(CodeBlock("tmp[0] > 0"), arm)
+    branch, arm = add_branch(sdfg, last, "tmp[0] > 0")
     arm.add_state(is_start_block=True)
     assert temporaries_in_kernels(sdfg) == ["tmp"] * kernels
     assert sdfg.arrays["tmp"].storage == GPU
@@ -156,11 +151,7 @@ def test_a_none_test_that_needs_a_copy_of_the_data_is_refused(condition: str):
     if condition == "A is not None":  # validation treats a test on an edge as a read
         sdfg.add_edge(first, sdfg.add_state(), dace.InterstateEdge(assignments={"given": condition}))
     else:
-        branch = ConditionalBlock("given_and_positive")
-        sdfg.add_node(branch)
-        sdfg.add_edge(first, branch, dace.InterstateEdge())
-        arm = ControlFlowRegion("arm", sdfg=sdfg)
-        branch.add_branch(CodeBlock(condition), arm)
+        branch, arm = add_branch(sdfg, first, condition)
         arm.add_state(is_start_block=True)
     with pytest.raises(NotImplementedError, match="against None"):
         sdfg.apply_gpu_transformations(simplify=False)

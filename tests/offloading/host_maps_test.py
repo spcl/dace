@@ -5,14 +5,12 @@ import sys
 
 import numpy as np
 import pytest
-from shared_graphs import map_guids
+from shared_graphs import add_kernel, map_guids, offloaded
 
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToGPU
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 
 NB = dace.symbol("NB")
@@ -74,7 +72,7 @@ def test_without_host_maps_the_outer_map_is_the_kernel():
     """Without options, the outer map becomes the kernel, and the maps inside it are sequential."""
     sdfg = zekinh_sdfg()
     outer = outer_map(sdfg).map.label
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
+    offloaded(sdfg)
 
     schedules = map_schedules(sdfg)
     assert schedules[outer] == dace.ScheduleType.GPU_Device
@@ -147,15 +145,15 @@ def host_map_between_kernels() -> dace.SDFG:
     state = sdfg.add_state()
     accesses = {name: state.add_access(name) for name in "ABCD"}
     for label, source, target in (("first", "A", "B"), ("middle", "B", "C"), ("last", "C", "D")):
-        state.add_mapped_tasklet(
+        add_kernel(
+            state,
             label,
-            {"i": "0:NLEV"},
-            {"x": dace.Memlet(f"{source}[i]")},
+            "0:NLEV",
+            {"x": f"{source}[i]"},
             "y = 2 * x",
-            {"y": dace.Memlet(f"{target}[i]")},
+            {"y": f"{target}[i]"},
             input_nodes=accesses,
             output_nodes=accesses,
-            external_edges=True,
         )
     sdfg.validate()
     return sdfg
@@ -265,12 +263,7 @@ def test_a_host_map_ordered_after_a_kernel_without_data_is_refused():
     for name in "AB":
         sdfg.add_array(name, [8], dace.float64)
     state = sdfg.add_state()
-    ends = [
-        state.add_mapped_tasklet(
-            f"write_{n}", {"i": "0:8"}, {}, "o = 1.0", {"o": dace.Memlet(f"{n}[i]")}, external_edges=True
-        )
-        for n in "AB"
-    ]
+    ends = [add_kernel(state, f"write_{n}", "0:8", {}, "o = 1.0", {"o": f"{n}[i]"}) for n in "AB"]
     state.add_nedge(ends[0][2], ends[1][1], dace.Memlet())
     with pytest.raises(NotImplementedError, match="cannot be split"):
         sdfg.apply_gpu_transformations(host_maps=[ends[1][1].guid])
@@ -296,8 +289,7 @@ def test_a_frontend_callback_after_a_kernel_stays_on_the_host():
 
     sdfg = calls_back.to_sdfg(simplify=False)
     names = callback_symbol_names(sdfg)
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    offloaded(sdfg)
 
     callbacks = [(node, state) for node, state in sdfg.all_nodes_recursive() if is_callback_tasklet(node, names)]
     assert callbacks and not any(is_devicelevel_gpu(state.sdfg, state, node) for node, state in callbacks)
@@ -329,9 +321,7 @@ def callback_in_a_map_sdfg() -> dace.SDFG:
 
 def test_a_map_around_a_callback_becomes_a_loop():
     """A kernel cannot issue a callback, so the map becomes a loop without any option."""
-    sdfg = callback_in_a_map_sdfg()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(callback_in_a_map_sdfg())
     assert not map_schedules(sdfg) and loop_variables(sdfg) == ["i"]
 
 
@@ -345,15 +335,15 @@ def callback_beside_kernels_sdfg() -> dace.SDFG:
     task = state.add_tasklet("call_host", ["__inp"], ["__out"], "__out = host_only(__inp)")
     for name, source, target in (("before", "A", "B"), ("after", "B", "A")):
         access = state.add_access("B")
-        state.add_mapped_tasklet(
+        add_kernel(
+            state,
             name,
-            {"i": "0:8"},
-            {"a": dace.Memlet(f"{source}[i]")},
+            "0:8",
+            {"a": f"{source}[i]"},
             "o = 2 * a",
-            {"o": dace.Memlet(f"{target}[i]")},
+            {"o": f"{target}[i]"},
             input_nodes={"B": access},
             output_nodes={"B": access},
-            external_edges=True,
         )
         if name == "before":
             state.add_edge(access, None, task, "__inp", dace.Memlet("B[0]"))
@@ -365,9 +355,7 @@ def callback_beside_kernels_sdfg() -> dace.SDFG:
 
 # Reproducer (never remove): the pass did not finish if a callback and a kernel used the same array (#2553)
 def test_a_callback_beside_kernels_reads_and_writes_host_memory():
-    sdfg = callback_beside_kernels_sdfg()
-    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg = offloaded(callback_beside_kernels_sdfg())
     ((task, state),) = [(n, s) for n, s in sdfg.all_nodes_recursive() if n.label == "call_host"]
     assert state.entry_node(task) is None
     assert all(sdfg.arrays[e.data.data].storage == dace.StorageType.Default for e in state.all_edges(task))

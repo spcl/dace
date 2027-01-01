@@ -64,7 +64,7 @@ def test_a_table_filled_once_with_literals_becomes_a_constant_of_the_same_bits(d
 
 
 def test_a_folded_table_keeps_its_layout():
-    """Fortran order with padding and a lower bound of one; persistent, so codegen must not look for its pointer."""
+    """The table has Fortran order, padding, a lower bound of one and a persistent lifetime."""
     values = np.arange(6, dtype=np.float64).reshape(2, 3) + 0.5
     sdfg = dace.SDFG("layout")
     sdfg.add_array("out", [2, 3], dace.float64)
