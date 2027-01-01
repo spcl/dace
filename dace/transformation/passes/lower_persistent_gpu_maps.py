@@ -22,6 +22,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import declares
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols
 from dace.transformation.passes.lower_nested_gpu_device_maps import has_device_map, is_gpu_device_map
+from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel, fits_registers
 from dace.utils import find_new_name
 
 #: C++ code for the linear thread index (``tid``) and the threads per block (``nthr``)
@@ -126,6 +127,14 @@ def size_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> None:
     kernel.map.range = subsets.Range([(0, symbolic.pystr_to_symbolic(blocks) - 1, 1)])
 
 
+def is_copied_per_thread(sdfg: SDFG, name: str) -> bool:
+    """Whether ``name`` is a small array that no map writes, so each thread can have a copy of it."""
+    edges = (edge for state in sdfg.states() for edge in state.edges())
+    if any(isinstance(edge.src, nodes.MapExit) and edge.data.data == name for edge in edges):
+        return False
+    return fits_registers(sdfg.arrays[name], MoveArrayOutOfKernel().register_limit)
+
+
 def lower_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> int:
     """Lowers the device maps of one persistent kernel and returns their number."""
     inside = list(state.all_nodes_between(kernel, state.exit_node(kernel)))
@@ -140,11 +149,12 @@ def lower_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> int:
     body = call.sdfg
     shared = [
         name
-        for _, name, desc in body.arrays_recursive()
+        for sd, name, desc in body.arrays_recursive()
         if desc.transient
         and desc.storage == dtypes.StorageType.GPU_Global
         and isinstance(desc, data.Array)
         and not isinstance(desc, (data.View, data.Reference))
+        and not is_copied_per_thread(sd, name)
     ]
     if shared:
         raise NotImplementedError(
