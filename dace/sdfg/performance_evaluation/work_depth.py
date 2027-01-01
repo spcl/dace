@@ -1197,6 +1197,10 @@ def scope_work_depth(
                 nsdfg_work.subs(nested_syms),
                 nsdfg_depth.subs(nested_syms),
             )  # We cannot use assumptions for nested sdfg analysis. It interfers with the global assumptions. We thus substitute afterwards
+            # Reductions on output edges execute in the parent graph.
+            for edge in state.out_edges(node):
+                if edge.data.wcr is not None:
+                    nsdfg_work += count_arithmetic_ops_code(edge.data.wcr) * edge.data.volume
             nsdfg_work, nsdfg_depth = do_initial_subs(nsdfg_work, nsdfg_depth, equality_subs, subs1)
 
             # add up work for whole state, but also save work for this nested SDFG in w_d_map
