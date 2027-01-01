@@ -10,6 +10,7 @@ from dace.transformation import safe
 from dace.transformation.safe.states import (
     computations,
     merge_states,
+    minimize_states,
     move_to_earliest_state,
     move_to_prior_state,
     remove_empty_state,
@@ -451,6 +452,34 @@ def test_computation_crosses_an_edge_that_assigns_symbols():
     assert sdfg.number_of_nodes() == 3
 
 
+def test_minimize_states():
+    """
+    Both test programs need two states: in each, one computation overwrites a container that an earlier computation
+    reads, and nothing that it depends on comes from that read.
+    """
+    sdfg, states = make_chain_program("minimize_states_chain")
+    assert minimize_states(sdfg) == 1
+    assert sdfg.number_of_nodes() == 2
+    assert [str(computation) for computation in computations(states[1])] == ["overwrite_map[i=0:N]"]
+    check_chain_result(sdfg)
+    assert minimize_states(sdfg) == 0
+
+    sdfg, states = make_program("minimize_states_five")
+    assert minimize_states(sdfg) == 3
+    assert sdfg.number_of_nodes() == 2
+    assert sorted(str(computation) for computation in computations(states[0])) == [
+        "double_map[i=0:N]",
+        "increment_map[i=0:N]",
+        "triple_map[i=0:N]",
+    ]
+    check_result(sdfg)
+
+    sdfg, states = make_update_program("minimize_states_update")
+    assert minimize_states(sdfg) == 2
+    assert sdfg.number_of_nodes() == 1
+    check_update_result(sdfg)
+
+
 def test_remove_empty_state():
     sdfg, states = make_program("remove_empty_state")
     assert "The state is not empty" in str(remove_empty_state(states[1]))
@@ -538,6 +567,7 @@ if __name__ == "__main__":
     test_move_to_earliest_state_passes_a_state()
     test_move_to_earliest_state_stops_after_a_conflict()
     test_computation_crosses_an_edge_that_assigns_symbols()
+    test_minimize_states()
     test_remove_empty_state()
     test_merge_states_refuses_other_control_flow()
     test_merge_states_refuses_side_effects_in_both_states()

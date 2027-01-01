@@ -10,7 +10,9 @@ a copy between two access nodes).
 * :func:`move_to_earliest_state` moves it as far towards the start of a chain of states as it can go;
 * :func:`remove_empty_state` takes a state without nodes out of its control flow region;
 * :func:`merge_states` makes one state of two that always run one after the other, by moving every computation of
-  the second state and removing what is left of it.
+  the second state and removing what is left of it;
+* :func:`minimize_states` moves every computation of a control flow region as early as it can go, and removes the
+  states that this empties.
 
 Order within a state
 --------------------
@@ -31,7 +33,7 @@ from dace import SDFGState, data
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import StateSubgraphView
+from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe.composition import transactional
 
@@ -684,6 +686,7 @@ def move_to_earliest_state(
         return Refusal("The computation cannot move to an earlier state", computation, cause=stopped)
     placed = place_computation(landing, move, known[landing])
     if placed is not True:
+        known.pop(landing, None)
         return Refusal("The computation has no place in a state that it has nothing to do with", landing, cause=placed)
     known.pop(state, None)
     return landing
@@ -750,3 +753,53 @@ def merge_states(first: SDFGState, second: SDFGState) -> bool | Refusal:
             return Refusal("A node of the second state belongs to no computation", node)
         second.remove_node(node)
     return remove_empty_state(second)
+
+
+def chains_of_states(region: ControlFlowRegion) -> list[list[SDFGState]]:
+    """
+    Finds the chains of states of a control flow region: states that always run one after the other, with only
+    unconditional edges between them.
+
+    :param region: The control flow region.
+    :return: The chains with more than one state, each from its first state to its last.
+    """
+    chains: list[list[SDFGState]] = []
+    for block in region.nodes():
+        if not isinstance(block, SDFGState) or not isinstance(edge_before(block), Refusal):
+            continue
+        chain = [block]
+        while region.out_degree(chain[-1]) == 1:
+            following = region.out_edges(chain[-1])[0].dst
+            if not isinstance(following, SDFGState) or isinstance(edge_before(following), Refusal):
+                break
+            chain.append(following)
+        if len(chain) > 1:
+            chains.append(chain)
+    return chains
+
+
+@transactional
+def minimize_states(region: ControlFlowRegion) -> int:
+    """
+    Moves every computation of the chains of states of a control flow region into the earliest state that it can
+    reach (:func:`move_to_earliest_state`), from the front of each chain to its end, and removes the states that
+    become empty (:func:`remove_empty_state`).
+
+    Within the rules of these moves, a chain whose edges assign no symbols ends up with the fewest states that it
+    can have: a computation is kept behind another only by a conflict between the two, and moving the earlier one
+    first never makes a later one stop sooner.
+
+    :param region: The control flow region. Regions inside of it are not entered.
+    :return: The number of states that were removed.
+    """
+    removed = 0
+    for chain in chains_of_states(region):
+        uses: dict[SDFGState, StateUses] = {}
+        for state in chain[1:]:
+            for computation in computations(state):
+                if computation.is_source():
+                    move_to_earliest_state(state, computation, uses)
+        for state in chain[1:]:
+            if state.number_of_nodes() == 0 and remove_empty_state(state) is True:
+                removed += 1
+    return removed
