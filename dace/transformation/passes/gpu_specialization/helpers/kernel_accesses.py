@@ -446,9 +446,7 @@ class KernelAccesses:
         """Returns the access of ``node`` to ``name``. Returns an empty set for private memory."""
         container = self.container(state.sdfg, name, state)
         desc = state.sdfg.arrays[name]
-        if not (self.with_private or self.is_common(container)) or (
-            container is UNKNOWN and desc.storage not in dtypes.GPU_KERNEL_ACCESSIBLE_STORAGES
-        ):
+        if not (self.with_private or self.is_common(container)):
             return OrderedSet()
         if isinstance(desc, data.Stream):
             counts = isinstance(node, nodes.AccessNode) and data.Stream.NUM_POPPED_CONNECTOR in node.out_connectors
