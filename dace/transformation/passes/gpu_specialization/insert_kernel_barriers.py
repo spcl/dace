@@ -167,7 +167,13 @@ class KernelWalk(ProgramWalk):
             needs = everything
             if enters:
                 needs = self.accesses.to_enter(state, node) | self.accesses.zeroed(state, node)
-                if isinstance(node, nodes.EntryNode) and self.accesses.map_level(state, node) < self.accesses.widest:
+                # Barriers cannot go inside if the threads part ways there. Then wait for everything before the node.
+                inside = (
+                    self.accesses.region_level(node.sdfg)
+                    if isinstance(node, nodes.NestedSDFG)
+                    else self.accesses.map_level(state, node)
+                )
+                if inside < self.accesses.widest:
                     needs = everything
             wait = self.conflict(needs, pending)
             if wait is not None:

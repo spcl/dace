@@ -654,7 +654,33 @@ def test_blocks_do_not_agree_on_their_shared_memory():
         InsertKernelBarriers().apply_pass(kernel("disagree", build, Schedule.GPU_Persistent), {})
 
 
+# Reproducer (never remove): a nested SDFG whose threads take different transitions was refused (#2259 review 11)
+def test_a_barrier_goes_before_a_nested_sdfg_whose_threads_part_ways():
+    def build(inner: dace.SDFG) -> None:
+        inner.add_symbol("d", dace.int32)
+        write = inner.add_state(is_start_block=True)
+        block_map(write, "A[t]", "S[t]")
+        assign(write, "A[0]", "v[0]", location={"gpu_thread": 0})
+        child = dace.SDFG("child")
+        child.add_array("S", [THREADS], dace.int32, storage=SHARED)
+        child.add_array("C", [THREADS], dace.int32, storage=GLOBAL)
+        child.add_symbol("d", dace.int32)
+        first, read = child.add_state(is_start_block=True), child.add_state()
+        assign(read, "S[3]", "C[0]")
+        child.add_edge(first, read, dace.InterstateEdge("d < 2"))
+        state = inner.add_state_after(write)
+        inner.out_edges(write)[0].data.assignments = {"d": "v"}
+        call = state.add_nested_sdfg(child, {"S"}, {"C"}, {"d": "d"})
+        state.add_edge(state.add_read("S"), None, call, "S", dace.Memlet(f"S[0:{THREADS}]"))
+        state.add_edge(call, "C", state.add_write("C"), None, dace.Memlet(f"C[0:{THREADS}]"))
+
+    sdfg = kernel("parting_nested_sdfg", build)
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert barriers(sdfg) == [SyncScope.BLOCK]
+
+
 if __name__ == "__main__":
+    test_a_barrier_goes_before_a_nested_sdfg_whose_threads_part_ways()
     test_a_pop_that_counts_waits_for_the_pushes_before_it(Schedule.GPU_Device, "BLOCK")
     test_a_pop_that_counts_waits_for_the_pushes_before_it(Schedule.GPU_Persistent, "GRID")
     test_shared_memory_is_cleared_after_the_last_iteration_has_read_it()
