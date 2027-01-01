@@ -674,8 +674,8 @@ class TransactionalTransformation:
     To be undone, a change must be reported to the journal. The methods of SDFGs, states, control flow regions,
     nodes and properties do so themselves; a value that is changed in place needs :func:`dace.journal.touch` first.
     The safe changes of :mod:`dace.transformation.safe` are reported, and cannot change what a program computes:
-    write ``apply`` from them wherever one exists. A class whose ``apply`` uses nothing else sets
-    ``certified = True``; this is checked every time the transformation is applied, and
+    write ``apply`` from them wherever one exists. A class whose ``apply`` uses nothing else, apart from setting
+    labels and schedules, sets ``certified = True``; this is checked every time the transformation is applied, and
     :func:`~dace.transformation.safe.composition.checking_direct_changes` shows what stands in the way.
     ``apply`` must not keep results on the transformation object, which a transaction does not undo.
 

@@ -32,6 +32,7 @@ ADDED = 1  # (ADDED, dictionary, key)
 REMOVED = 2  # (REMOVED, dictionary, key, value)
 ORDER = 3  # (ORDER, dictionary, keys in order)
 APPENDED = 4  # (APPENDED, list)
+AGAIN = 5  # (AGAIN, object, attributes or None, items or None): the state at a report after a vouched journal's
 
 
 class Journal:
@@ -51,7 +52,6 @@ class Journal:
         "vouched",
         "vouched_spans",
         "vouched_objects",
-        "reported_again",
     )
 
     def __init__(self, vouched: bool = False) -> None:
@@ -69,10 +69,8 @@ class Journal:
         #: The parts of the log (first index, index after the last) that vouched journals handed over when they
         #: closed, in the order of the log.
         self.vouched_spans: list[tuple[int, int]] = []
-        #: The identities of the objects whose state only vouched journals recorded.
+        #: The identities of the objects whose latest record is one of a vouched journal.
         self.vouched_objects: set[int] = set()
-        #: Objects that were reported to this journal after a vouched journal had recorded their state.
-        self.reported_again: list[Any] = []
 
     def touch(self, element: Any) -> None:
         """
@@ -85,22 +83,11 @@ class Journal:
         key = id(element)
         if key in self.recorded:
             if self.vouched_objects and key in self.vouched_objects:
+                # The object changes again outside of the vouched journal: what it is now tells the two apart
                 self.vouched_objects.discard(key)
-                self.reported_again.append(element)
+                self.log.append((AGAIN, element, *snapshot(element)))
             return
-        if isinstance(element, dict):
-            # A plain dictionary keeps the order of the items, and copying into one is the fastest way to record them
-            items = dict(element)
-        elif isinstance(element, list):
-            items = list(element)
-        elif isinstance(element, set):
-            items = set(element)
-        else:
-            items = None
-        try:
-            attributes = dict(vars(element))
-        except TypeError:
-            attributes = None
+        attributes, items = snapshot(element)
         if items is None and attributes is None:
             raise TypeError(f"An object of type {type(element).__name__} has no state that a journal can record")
         self.recorded.add(key)
@@ -149,24 +136,37 @@ class Journal:
         """
         return id(element) in self.recorded
 
-    def unvouched(self) -> list[Any]:
+    def unvouched(self) -> list[tuple[Any, tuple[Any, Any] | None, tuple[Any, Any] | None]]:
         """
-        Lists the objects and collections that were reported as changed outside of vouched journals, since this
-        journal was opened or last rolled back.
+        Lists what was reported as changed outside of vouched journals, since this journal was opened or last
+        rolled back.
 
-        :return: The objects, each once, in the order of their first such report.
+        :return: One entry for every stretch of time in which an object was reported outside of vouched journals:
+                 the object, its state (attributes, items) when the stretch began, and its state when a vouched
+                 journal recorded it next or, if none did, its state now. For a collection that gained or lost an
+                 item, the two states are None.
         """
-        found: dict[int, Any] = {}
-        position = 0
-        for begin, end in self.vouched_spans:
-            for entry in self.log[position:begin]:
-                found.setdefault(id(entry[1]), entry[1])
-            position = end
-        for entry in self.log[position:]:
-            found.setdefault(id(entry[1]), entry[1])
-        for element in self.reported_again:
-            found.setdefault(id(element), element)
-        return list(found.values())
+        result: list[tuple[Any, tuple[Any, Any] | None, tuple[Any, Any] | None]] = []
+        began: dict[int, tuple[Any, tuple[Any, Any]]] = {}
+        spans = iter(self.vouched_spans)
+        span = next(spans, None)
+        for index, entry in enumerate(self.log):
+            while span is not None and index >= span[1]:
+                span = next(spans, None)
+            in_vouched_span = span is not None and span[0] <= index
+            if entry[0] == STATE or entry[0] == AGAIN:
+                key = id(entry[1])
+                if in_vouched_span:
+                    if key in began:
+                        element, state_before = began.pop(key)
+                        result.append((element, state_before, (entry[2], entry[3])))
+                elif key not in began:
+                    began[key] = (entry[1], (entry[2], entry[3]))
+            elif not in_vouched_span:
+                result.append((entry[1], None, None))
+        for element, state_before in began.values():
+            result.append((element, state_before, snapshot(element)))
+        return result
 
     def touched(self) -> list[Any]:
         """
@@ -197,6 +197,9 @@ class Journal:
                     entry[1][entry[2]] = entry[3]
                 elif kind == ORDER:
                     restore_order(entry[1], entry[2])
+                elif kind == AGAIN:
+                    # The first record of the object, earlier in the log, holds the state to return to
+                    continue
                 else:
                     entry[1].pop()
         finally:
@@ -206,7 +209,6 @@ class Journal:
         self.ordered.clear()
         self.vouched_spans.clear()
         self.vouched_objects.clear()
-        self.reported_again.clear()
 
     def open(self) -> None:
         """Makes this journal the one that receives the reports of the current context."""
@@ -238,14 +240,13 @@ class Journal:
             # What a vouched journal recorded is vouched for in the parent; another journal passes on what the
             # vouched journals below it recorded.
             first = len(self.parent.log)
-            new_objects = self.recorded - self.parent.recorded
             if self.vouched:
                 self.parent.vouched_spans.append((first, first + len(self.log)))
-                self.parent.vouched_objects |= new_objects
+                self.parent.vouched_objects |= self.recorded
             else:
                 self.parent.vouched_spans.extend((first + begin, first + end) for begin, end in self.vouched_spans)
-                self.parent.vouched_objects |= self.vouched_objects & new_objects
-                self.parent.reported_again.extend(self.reported_again)
+                self.parent.vouched_objects -= self.recorded - self.vouched_objects
+                self.parent.vouched_objects |= self.vouched_objects
             self.parent.log.extend(self.log)
             self.parent.recorded |= self.recorded
             self.parent.ordered |= self.ordered
@@ -254,8 +255,30 @@ class Journal:
         self.ordered.clear()
         self.vouched_spans.clear()
         self.vouched_objects.clear()
-        self.reported_again.clear()
         self.parent = None
+
+
+def snapshot(element: Any) -> tuple[dict[str, Any] | None, Any]:
+    """
+    Copies the state of an object: its attributes and, for a dictionary, list or set, its items.
+
+    :param element: The object.
+    :return: The attributes, or None if the object has none, and the items, or None if it is not a collection.
+    """
+    if isinstance(element, dict):
+        # A plain dictionary keeps the order of the items, and copying into one is the fastest way to record them
+        items = dict(element)
+    elif isinstance(element, list):
+        items = list(element)
+    elif isinstance(element, set):
+        items = set(element)
+    else:
+        items = None
+    try:
+        attributes = dict(vars(element))
+    except TypeError:
+        attributes = None
+    return attributes, items
 
 
 def restore_state(element: Any, attributes: dict[str, Any] | None, items: Any) -> None:

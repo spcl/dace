@@ -113,7 +113,8 @@ Wherever possible, ``apply`` should change the program by calling the *safe chan
 :func:`~dace.transformation.safe.containers.eliminate_container` or
 :func:`~dace.transformation.safe.states.move_to_prior_state`, each of which either changes the program without
 changing what it computes, or refuses. A transformation that changes the program through safe changes only cannot
-change what a program computes either. Such a transformation sets ``certified = True``:
+change what a program computes either. Labels and schedules of nodes and scopes are not part of what a program
+computes, and may be set directly. Such a transformation sets ``certified = True``:
 
 .. code-block:: python
 

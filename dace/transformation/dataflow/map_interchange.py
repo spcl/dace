@@ -16,6 +16,8 @@ class MapInterchange(transformation.TransactionalSingleStateTransformation):
     The change itself is :func:`~dace.transformation.safe.maps.interchange_maps`.
     """
 
+    certified = True
+
     outer_map_entry = transformation.PatternNode(nodes.MapEntry)
     inner_map_entry = transformation.PatternNode(nodes.MapEntry)
 
@@ -32,8 +34,7 @@ class MapInterchange(transformation.TransactionalSingleStateTransformation):
         if isinstance(interchanged, Refusal):
             return interchanged
         new_outer_entry, new_inner_entry = interchanged
-        # Each map keeps its name and its schedule in its new place. These are direct changes: the transformation
-        # is not certified.
+        # Each map keeps its name and its schedule in its new place. Neither is part of what the program computes
         new_outer_entry.map.label, new_outer_entry.map.schedule = inner_properties
         new_inner_entry.map.label, new_inner_entry.map.schedule = outer_properties
 

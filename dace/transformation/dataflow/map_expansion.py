@@ -25,6 +25,8 @@ class MapExpansion(pm.TransactionalSingleStateTransformation):
       3. Edges for dynamic map ranges replicate until reaching range(s)
     """
 
+    certified = True
+
     map_entry = pm.PatternNode(nodes.MapEntry)
 
     inner_schedule = EnumProperty(
@@ -81,7 +83,7 @@ class MapExpansion(pm.TransactionalSingleStateTransformation):
         entries = safe_maps.expand_map_dimensions(graph, map_entry, self.dimensions_per_map(map_entry.map))
         if isinstance(entries, Refusal):
             return entries
-        # A direct change: the transformation is not certified
+        # A schedule is not part of what the program computes
         for entry in entries[1:]:
             entry.map.schedule = inner_schedule
         return entries

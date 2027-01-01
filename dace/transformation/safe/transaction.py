@@ -9,6 +9,57 @@ from typing import Any
 from typing_extensions import Self
 
 from dace import SDFG, journal, serialize
+from dace.sdfg import nodes
+
+#: The attributes of nodes and scopes that say how a program is named and run, not what it computes.
+FREE_ATTRIBUTES = frozenset({"_label", "_schedule"})
+
+#: Stands for an attribute that an object does not have.
+MISSING = object()
+
+
+def same_items(before: Any, after: Any) -> bool:
+    """
+    Tells whether a collection holds the same objects as before.
+
+    :param before: The items of a dictionary, list or set at one time.
+    :param after: Its items at a later time.
+    :return: True if no item was added, removed or replaced.
+    """
+    if len(before) != len(after):
+        return False
+    if isinstance(before, dict):
+        return all(key in after and after[key] is value for key, value in before.items())
+    if isinstance(before, list):
+        return all(one is other for one, other in zip(before, after))
+    return before == after
+
+
+def changes_computation(element: Any, before: tuple[Any, Any] | None, after: tuple[Any, Any] | None) -> bool:
+    """
+    Tells whether the difference between two states of an object can matter for what a program computes.
+
+    :param element: The object.
+    :param before: Its attributes and items at one time, or None for a collection that gained or lost an item.
+    :param after: Its attributes and items at a later time.
+    :return: False if nothing differs, or if the object is a node or scope of which only the label and the
+             schedule differ.
+    """
+    if before is None or after is None:
+        return True
+    (attributes_before, items_before), (attributes_after, items_after) = before, after
+    if items_before is not None and not same_items(items_before, items_after):
+        return True
+    if attributes_before is None or attributes_after is None:
+        return False
+    differing = {
+        name
+        for name in attributes_before.keys() | attributes_after.keys()
+        if attributes_before.get(name, MISSING) is not attributes_after.get(name, MISSING)
+    }
+    if isinstance(element, (nodes.Node, nodes.Map, nodes.Consume)):
+        differing -= FREE_ATTRIBUTES
+    return bool(differing)
 
 
 class RollbackError(Exception):
@@ -102,13 +153,18 @@ class Transaction:
 
     def direct_changes(self) -> list[Any]:
         """
-        Lists the objects that were reported as changed since the transaction began (or since its last rollback)
-        by code that is not a safe change: everything that was not changed inside of a transaction that vouches
-        for its changes.
+        Lists the objects that were changed since the transaction began (or since its last rollback) by code that
+        is not a safe change: everything that was not changed inside of a transaction that vouches for its
+        changes. The labels and the schedules of nodes and scopes do not count: they are not part of what a program
+        computes, and may be set directly.
 
-        :return: The objects, in the order of their first such report.
+        :return: The objects, each once, in the order of their first such change.
         """
-        return self.journal.unvouched()
+        changed: dict[int, Any] = {}
+        for element, before, after in self.journal.unvouched():
+            if changes_computation(element, before, after):
+                changed.setdefault(id(element), element)
+        return list(changed.values())
 
     def rollback(self) -> None:
         """
