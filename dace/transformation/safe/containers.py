@@ -38,7 +38,7 @@ import networkx
 import sympy
 
 from dace import SDFG, Memlet, SDFGState, data, dtypes, journal, subsets, symbolic
-from dace.sdfg import graph, nodes
+from dace.sdfg import graph, nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import occurrences, states
@@ -937,6 +937,49 @@ def shifted_to_origin(subset: subsets.Subset, region: subsets.Range) -> subsets.
     )
 
 
+def edges_that_continue(state: SDFGState, edge: graph.MultiConnectorEdge) -> list[graph.MultiConnectorEdge]:
+    """
+    Lists the edges that carry the data of an edge further into the scopes that it enters.
+
+    :param state: The state.
+    :param edge: An edge that reads from a container.
+    :return: The edges below the given one in its memlet tree, without the edge itself and without what leads to it.
+    """
+    found: list[graph.MultiConnectorEdge] = []
+    pending = list(state.memlet_tree(edge).children)
+    while pending:
+        tree_node = pending.pop()
+        found.append(tree_node.edge)
+        pending.extend(tree_node.children)
+    return found
+
+
+def memlet_that_may_leave_its_region(
+    state: SDFGState, edge: graph.MultiConnectorEdge
+) -> graph.MultiConnectorEdge | None:
+    """
+    Finds an edge, below a given one in its memlet tree, whose memlet is not known to stay inside of the region that
+    the memlet on the edge above it names. The memlet outside of a scope is meant to cover what the scope uses, but
+    nothing checks that it does.
+
+    :param state: The state.
+    :param edge: An edge that reads from a container.
+    :return: None if every memlet below the edge stays inside of the region of the one above it, else such an edge.
+    """
+    pending = [state.memlet_tree(edge)]
+    while pending:
+        tree_node = pending.pop()
+        above = tree_node.edge
+        for child in tree_node.children:
+            if not isinstance(above.dst, nodes.MapEntry) or above.data.subset is None:
+                return child.edge
+            used = propagation.propagate_memlet(state, child.edge.data, above.dst, union_inner_edges=False)
+            if used.subset is None or not above.data.subset.covers(used.subset):
+                return child.edge
+            pending.append(child)
+    return None
+
+
 @atom
 def insert_copy(
     state: SDFGState, edge: graph.MultiConnectorEdge, name: str | None = None
@@ -1020,7 +1063,12 @@ def insert_copy(
                 if written is not None and written.data.split(".")[0] == container:
                     return Refusal("The scope writes the container that it would read a copy of", container, inner)
     if reads:
-        continued = [inner for inner in state.memlet_tree(edge) if inner is not edge]
+        leaving = memlet_that_may_leave_its_region(state, edge)
+        if leaving is not None:
+            return Refusal(
+                "A memlet inside of the scope is not known to stay inside of the region that is copied", leaving
+            )
+        continued = edges_that_continue(state, edge)
         for inner in continued:
             if inner.data.data != container or inner.data.other_subset is not None or inner.data.wcr is not None:
                 return Refusal(

@@ -536,6 +536,8 @@ def test_insert_copy_inside_of_a_scope():
     assert isinstance(node, nodes.AccessNode) and state.entry_node(node) is edge.src
     assert tuple(sdfg.arrays[node.data].shape) == (1, 4)
     assert [str(inner.data) for inner in state.in_edges(node)] == ["A[i, 0:4] -> [0, 0:4]"]
+    # The edge that brings the container to the scope still names the container
+    assert [str(outer.data) for outer in state.in_edges(edge.src)] == ["A[0:N, 0:4]"]
     read = next(inner for inner in state.edges() if isinstance(inner.dst, nodes.Tasklet))
     assert str(read.data) == f"{node.data}[0, 3 - j]"
     assert numpy.allclose(run(), 2 * A[:, ::-1])
@@ -549,6 +551,16 @@ def test_insert_copy_inside_of_a_scope_refuses():
     )
     before = serialize.dumps(sdfg.to_json())
     assert "The size of the region differs between the iterations of the scope" in str(insert_copy(state, edge))
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    # A memlet outside of the inner scope that names less than the scope reads: the copy would be too small
+    sdfg, state = make_nested_maps_program("insert_copy_in_scope_of_too_small_a_region")
+    edge = next(
+        edge for edge in state.edges() if isinstance(edge.src, nodes.MapEntry) and isinstance(edge.dst, nodes.MapEntry)
+    )
+    edge.data = Memlet("A[i, 0:2]")
+    before = serialize.dumps(sdfg.to_json())
+    assert "not known to stay inside of the region that is copied" in str(insert_copy(state, edge))
     assert serialize.dumps(sdfg.to_json()) == before
 
     # A scope that writes what it reads: the copy is made before the writes, the reads were not
