@@ -10,6 +10,7 @@ import networkx
 from dace import SDFGState, data
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe.composition import transactional
 
@@ -17,14 +18,53 @@ from dace.transformation.safe.composition import transactional
 def accesses_by_container(state: SDFGState) -> dict[str, list[nodes.AccessNode]]:
     """
     Groups the access nodes of a state by the container they stand for. A member of a structure counts for the
-    structure.
+    structure. A view is not a container: what is read or written through it is read from or written to the
+    container that its access node is connected to.
 
     :param state: The state.
     :return: The access nodes of every container that the state uses.
     """
     result: dict[str, list[nodes.AccessNode]] = {}
     for node in state.data_nodes():
+        if isinstance(state.sdfg.arrays[node.data.split(".")[0]], data.View):
+            continue
         result.setdefault(node.data.split(".")[0], []).append(node)
+    return result
+
+
+def is_view_node(state: SDFGState, node: nodes.Node) -> bool:
+    """
+    Tells whether a node is an access node of a view.
+
+    :param state: The state that contains the node.
+    :param node: The node.
+    :return: True for an access node whose descriptor is a view.
+    """
+    return isinstance(node, nodes.AccessNode) and isinstance(state.sdfg.arrays[node.data.split(".")[0]], data.View)
+
+
+def views_by_name(state: SDFGState) -> dict[str, set[tuple[str, str, bool]]] | Refusal:
+    """
+    Describes what every view of a state stands for: the data that its access node is connected to, the memlet of
+    that connection, and whether the viewed data is on the input side.
+
+    :param state: The state.
+    :return: The descriptions of every view name, or the reason for which a view of the state is not understood.
+    """
+    result: dict[str, set[tuple[str, str, bool]]] = {}
+    for node in state.data_nodes():
+        if not is_view_node(state, node):
+            continue
+        edge = sdutil.get_view_edge(state, node)
+        if edge is None:
+            return Refusal("A view does not say which data it is a view of", node)
+        path = state.memlet_path(edge)
+        viewed = path[0].src if edge.dst is node else path[-1].dst
+        if not isinstance(viewed, nodes.AccessNode):
+            return Refusal("A view is not connected to an access node", node)
+        if state.entry_node(node) is None and viewed is not (edge.src if edge.dst is node else edge.dst):
+            return Refusal("A view outside of scopes is not directly connected to the data it views", node)
+        result.setdefault(node.data, set()).add((viewed.data, str(edge.data), edge.dst is node))
     return result
 
 
@@ -66,10 +106,47 @@ def start_of_write(state: SDFGState, edge: gr.MultiConnectorEdge) -> nodes.Node:
     return edge.src
 
 
+def read_ends(state: SDFGState, node: nodes.AccessNode) -> list[nodes.Node]:
+    """
+    Returns the nodes after which the reads from an access node are over. A view that is connected to the node reads
+    nothing by itself: the reads are those of the nodes that read from the view.
+
+    :param state: The state.
+    :param node: An access node at the top level of the state.
+    :return: One node for every read.
+    """
+    result: list[nodes.Node] = []
+    for edge in state.out_edges(node):
+        if is_view_node(state, edge.dst) and sdutil.get_view_edge(state, edge.dst) is edge:
+            result.extend(read_ends(state, edge.dst))
+        else:
+            result.append(end_of_read(state, edge))
+    return result
+
+
+def write_starts(state: SDFGState, node: nodes.AccessNode) -> list[nodes.Node]:
+    """
+    Returns the nodes before which the writes to an access node have not begun. A view that is connected to the node
+    writes nothing by itself: the writes are those of the nodes that write to the view.
+
+    :param state: The state.
+    :param node: An access node at the top level of the state.
+    :return: One node for every write.
+    """
+    result: list[nodes.Node] = []
+    for edge in state.in_edges(node):
+        if is_view_node(state, edge.src) and sdutil.get_view_edge(state, edge.src) is edge:
+            result.extend(write_starts(state, edge.src))
+        else:
+            result.append(start_of_write(state, edge))
+    return result
+
+
 class Accesses:
     """
     The reads and writes of one container in one state, each as the node at which it starts and the node after which
-    it is over. A read starts at its access node; a write is over at its access node.
+    it is over. A read starts at its access node; a write is over at its access node. Reads and writes through views
+    of the container are included.
 
     :param state: The state.
     :param access_nodes: The access nodes of the container, at the top level of the state.
@@ -81,11 +158,11 @@ class Accesses:
         self.write_starts: list[nodes.Node] = []
         self.write_ends: list[nodes.Node] = []
         for node in access_nodes:
-            for edge in state.out_edges(node):
+            for end in read_ends(state, node):
                 self.read_starts.append(node)
-                self.read_ends.append(end_of_read(state, edge))
-            for edge in state.in_edges(node):
-                self.write_starts.append(start_of_write(state, edge))
+                self.read_ends.append(end)
+            for begin in write_starts(state, node):
+                self.write_starts.append(begin)
                 self.write_ends.append(node)
 
 
@@ -123,6 +200,10 @@ def merge_states(first: SDFGState, second: SDFGState) -> bool | Refusal:
     state, and the merge is undone if a pair is not ordered. Subsets are not compared: uses of different elements
     of a container count as uses of the same data.
 
+    A view is another name for the data that its access node is connected to. A use through a view is a use of that
+    data, which starts or ends at the node that uses the view. A view name that both states use must stand for the
+    same data in both.
+
     :param first: The state that runs first.
     :param second: The state that runs second.
     :return: True, or the reason for which the states cannot be merged.
@@ -144,10 +225,19 @@ def merge_states(first: SDFGState, second: SDFGState) -> bool | Refusal:
     sdfg = first.sdfg
     first_accesses = accesses_by_container(first)
     second_accesses = accesses_by_container(second)
+    first_views = views_by_name(first)
+    if isinstance(first_views, Refusal):
+        return first_views
+    second_views = views_by_name(second)
+    if isinstance(second_views, Refusal):
+        return second_views
+    for name in sorted(set(first_views) & set(second_views)):
+        if first_views[name] != second_views[name] or len(first_views[name]) != 1:
+            return Refusal("A view of one name stands for different data in the two states", name)
     for name in sorted(set(first_accesses) | set(second_accesses)):
         descriptor = sdfg.arrays[name]
-        if isinstance(descriptor, (data.View, data.Reference)):
-            return Refusal("A state uses a view or a reference, which may share memory with a container", name)
+        if isinstance(descriptor, data.Reference):
+            return Refusal("A state uses a reference, which may share memory with a container", name)
         if isinstance(descriptor, data.Array) and descriptor.may_alias:
             return Refusal("A state uses a container that may share its memory with another container", name)
 

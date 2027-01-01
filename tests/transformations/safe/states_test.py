@@ -177,6 +177,103 @@ def test_merge_states_refuses_a_write_that_nothing_orders():
     assert "may share its memory" in str(merge_states(states[0], states[1]))
 
 
+def make_view_program(name: str, overwrite_from: str) -> tuple[SDFG, list[SDFGState]]:
+    """
+    Builds an SDFG with three states in a row: ``A = A + 1``; ``B = 2 * window`` where ``window`` is a view of
+    ``A[1:N + 1]``; and ``A = 3 * <overwrite_from>``.
+    """
+    sdfg = SDFG(name)
+    sdfg.add_array("A", [N + 2], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_array("C", [N + 2], dace.float64)
+    sdfg.add_view("window", [N], dace.float64)
+    states = [sdfg.add_state(label) for label in ("increment", "scale", "overwrite")]
+    states[0].add_mapped_tasklet(
+        "increment",
+        {"i": "0:N + 2"},
+        {"value": Memlet("A[i]")},
+        "result = value + 1",
+        {"result": Memlet("A[i]")},
+        external_edges=True,
+    )
+    window = states[1].add_access("window")
+    window.add_in_connector("views")
+    states[1].add_edge(states[1].add_read("A"), None, window, "views", Memlet("A[1:N + 1]"))
+    states[1].add_mapped_tasklet(
+        "scale",
+        {"i": "0:N"},
+        {"value": Memlet("window[i]")},
+        "result = 2 * value",
+        {"result": Memlet("B[i]")},
+        input_nodes={"window": window},
+        external_edges=True,
+    )
+    states[2].add_mapped_tasklet(
+        "overwrite",
+        {"i": "0:N"},
+        {"value": Memlet(f"{overwrite_from}[i]")},
+        "result = 3 * value",
+        {"result": Memlet("A[i]")},
+        external_edges=True,
+    )
+    for source, destination in zip(states, states[1:]):
+        sdfg.add_edge(source, destination, InterstateEdge())
+    sdfg.validate()
+    return sdfg, states
+
+
+def check_view_result(sdfg: SDFG, overwrite_from: str) -> None:
+    """Validates the SDFG of :func:`make_view_program`, runs it and compares the outputs with the reference."""
+    sdfg.validate()
+    generator = numpy.random.default_rng(31)
+    A, B, C = generator.random(8), numpy.zeros(6), generator.random(8)
+    incremented = A + 1
+    expected_B = 2 * incremented[1:7]
+    expected_A = incremented.copy()
+    expected_A[:6] = 3 * (expected_B if overwrite_from == "B" else C[:6])
+    sdfg(A=A, B=B, C=C, N=6)
+    assert numpy.allclose(B, expected_B)
+    assert numpy.allclose(A, expected_A)
+
+
+def test_merge_states_with_a_view():
+    """
+    A read through a view is a read of the viewed container: it comes after the write of the first state, because
+    the access node that the view is connected to becomes one with the written node, and it is over before the
+    third state overwrites the container with what was computed from it.
+    """
+    sdfg, states = make_view_program("merge_states_view", "B")
+    check_view_result(sdfg, "B")
+    assert merge_states(states[0], states[1]) is True
+    assert len([node for node in states[0].data_nodes() if node.data == "A"]) == 2
+    check_view_result(sdfg, "B")
+    assert merge_states(states[0], states[2]) is True
+    assert sdfg.number_of_nodes() == 1
+    check_view_result(sdfg, "B")
+
+
+def test_merge_states_orders_a_read_through_a_view():
+    """The third state overwrites the viewed container with unrelated data: nothing orders it after the read."""
+    sdfg, states = make_view_program("merge_states_view_unordered", "C")
+    before = serialize.dumps(sdfg.to_json())
+    refusal = merge_states(states[1], states[2])
+    assert "A use of a container in the first state is not ordered before a write of the second" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+    check_view_result(sdfg, "C")
+
+
+def test_merge_states_refuses_one_view_name_for_different_data():
+    sdfg, states = make_view_program("merge_states_view_twice", "B")
+    window = states[2].add_access("window")
+    window.add_in_connector("views")
+    states[2].add_edge(states[2].add_read("C"), None, window, "views", Memlet("C[0:N]"))
+    sdfg.add_array("D", [N], dace.float64)
+    states[2].add_edge(window, None, states[2].add_write("D"), None, Memlet("window[0:N]"))
+    sdfg.validate()
+    refusal = merge_states(states[1], states[2])
+    assert "A view of one name stands for different data in the two states" in str(refusal)
+
+
 def test_merge_states_refuses_other_control_flow():
     sdfg, states = make_program("merge_states_control_flow")
     assert "different states" in str(merge_states(states[0], states[0]))
@@ -245,6 +342,9 @@ if __name__ == "__main__":
     test_merge_states_keeps_a_read_before_a_later_write()
     test_merge_states_orders_a_write_after_the_read_it_depends_on()
     test_merge_states_refuses_a_write_that_nothing_orders()
+    test_merge_states_with_a_view()
+    test_merge_states_orders_a_read_through_a_view()
+    test_merge_states_refuses_one_view_name_for_different_data()
     test_merge_states_refuses_other_control_flow()
     test_merge_states_refuses_side_effects_in_both_states()
     test_merge_states_moves_nested_sdfgs()
