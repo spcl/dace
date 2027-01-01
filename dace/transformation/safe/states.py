@@ -332,6 +332,9 @@ class Computation:
             f"{edge.src} -> {edge.dst}" for edge in self.copies
         )
 
+    def __repr__(self) -> str:
+        return f"Computation ({self})"
+
 
 def computations(state: SDFGState) -> list[Computation]:
     """
