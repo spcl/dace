@@ -13,6 +13,7 @@ from .loop_local_memory_reduction import LoopLocalMemoryReduction
 from .loop_range_reduction import LoopRangeReduction
 from .memlet_access_policies import AssignLoopCursors
 from .memlet_access_policy_lowering import LowerMemletAccessPolicies
+from .minimize_states import MinimizeStates
 from .optional_arrays import OptionalArrayInference
 from .pattern_matching import PatternMatchAndApply, PatternMatchAndApplyRepeated, PatternApplyOnceEverywhere
 from .predicate_to_integer_array import PredicateToIntegerArray
