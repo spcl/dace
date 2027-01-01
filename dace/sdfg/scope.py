@@ -151,7 +151,7 @@ def scope_contains_scope(sdict: ScopeDictType, node: nd.Node, other_node: nd.Nod
     return False
 
 
-def _scope_path(sdict: ScopeDictType, scope: nd.Node) -> list[nd.Node]:
+def scope_path(sdict: ScopeDictType, scope: nd.Node) -> list[nd.Node]:
     """Returns the scopes from ``scope`` (inclusive) up to the outermost one that contains it."""
     result = []
     curnode = scope
@@ -176,8 +176,8 @@ def common_parent_scope(sdict: ScopeDictType, scope_a: nd.Node, scope_b: nd.Node
 
     # Walk both paths from the outermost scope inwards: the last scope they share is the innermost common one, which
     # is also one of the scopes if it contains the other
-    spath_a = _scope_path(sdict, scope_a)
-    spath_b = _scope_path(sdict, scope_b)
+    spath_a = scope_path(sdict, scope_a)
+    spath_b = scope_path(sdict, scope_b)
     common = None
     for spa, spb in zip(reversed(spath_a), reversed(spath_b)):
         if spa is spb:

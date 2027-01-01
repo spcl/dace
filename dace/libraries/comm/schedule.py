@@ -242,7 +242,7 @@ def _access(node: tn.ScheduleTreeNode, root: tn.ScheduleTreeRoot, aliases: dict[
     if isinstance(node, tn.AssignNode):  # Defines a symbol, from symbols and containers
         inputs = node.input_memlets(root)
         reads = {_resolve(m.data, root, aliases) for m in inputs if m.data is not None}
-        symbols = _symbols(node.edge.free_symbols) - {node.name}
+        symbols = _symbols(node.value.get_free_symbols()) - {node.name}
         return _Access(reads, set(), {m.data for m in inputs if m.data is not None}, symbols, {node.name}, False, False)
     try:
         inputs = node.input_memlets(root)

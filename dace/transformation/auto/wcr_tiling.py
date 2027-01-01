@@ -94,7 +94,7 @@ class TileWCRs(ppl.Pass):
 
         for _, map_entry in conflicted_edges:
             if map_entry not in transformed:
-                self._tile_map(parent, map_entry, tile_size)
+                self._tile_map(parent, map_entry, tile_size, self._conflicted_params(map_entry, conflicted_edges))
                 transformed.add(map_entry)
         return len(transformed)
 
@@ -127,17 +127,22 @@ class TileWCRs(ppl.Pass):
         reduction_type = operations.detect_reduction_type(memlet.wcr)
         return dtypes.reduction_identity(sdfg.arrays[memlet.data].dtype, reduction_type)
 
+    def _conflicted_params(self, map_entry: nodes.MapEntry, conflicted_edges: ConflictedEdges) -> set[str]:
+        """Returns the map parameters whose iterations write to the same location. This is empty if only different
+        memlets of the map conflict with each other."""
+        conflicts: set[str] = set()
+        for edge, me in conflicted_edges:
+            if me is map_entry:
+                conflicts |= set(cpp.write_conflicted_map_params(map_entry, edge))
+        return conflicts
+
     def _extract_parallel_dimensions(
         self, state: SDFGState, conflicted_edges: ConflictedEdges, tile_size: int
     ) -> set[nodes.MapEntry]:
         """Moves the dimensions without conflicts of partially conflicted maps to an outer parallel map."""
         transformed: set[nodes.MapEntry] = set()
         for map_entry in dict.fromkeys(me for _, me in conflicted_edges):
-            conflicts: set[str] = set()
-            for edge, me in conflicted_edges:
-                if me is map_entry:
-                    conflicts |= set(cpp.write_conflicted_map_params(map_entry, edge))
-
+            conflicts = self._conflicted_params(map_entry, conflicted_edges)
             dims = [i for i, p in enumerate(map_entry.params) if p not in conflicts]
             if not dims:
                 continue
@@ -149,8 +154,16 @@ class TileWCRs(ppl.Pass):
             transformed.add(map_entry)
         return transformed
 
-    def _tile_map(self, state: SDFGState, map_entry: nodes.MapEntry, tile_size: int):
-        """Tiles a map and accumulates its conflicted output, or makes the map sequential if it is small."""
+    def _tile_map(self, state: SDFGState, map_entry: nodes.MapEntry, tile_size: int, conflicts: set[str]):
+        """
+        Tiles a map and accumulates its conflicted output, or makes the map sequential if it is small.
+
+        :param state: The state that contains the map.
+        :param map_entry: The map to tile.
+        :param tile_size: The size of a tile in every tiled dimension.
+        :param conflicts: The write-conflicted map parameters. Only these are tiled, such that the accumulated transient
+                          has no other dimensions. If empty, all dimensions are tiled.
+        """
         # NOTE: The test "(x < y) == True" below is crafted for SymPy to be "definitely True"
         if all((s < tile_size) == True for s in map_entry.map.range.size()):
             map_entry.map.schedule = dtypes.ScheduleType.Sequential
@@ -158,7 +171,8 @@ class TileWCRs(ppl.Pass):
 
         # MapTiling -> AccumulateTransient / StreamTransient
         sdfg = state.sdfg
-        outer_map_entry = MapTiling.apply_to(sdfg, dict(tile_sizes=(tile_size,)), map_entry=map_entry)
+        tile_sizes = [tile_size if not conflicts or p in conflicts else 1 for p in map_entry.map.params]
+        outer_map_entry = MapTiling.apply_to(sdfg, dict(tile_sizes=tile_sizes), map_entry=map_entry)
         map_exit = state.exit_node(map_entry)
         outer_map_exit = state.exit_node(outer_map_entry)
 

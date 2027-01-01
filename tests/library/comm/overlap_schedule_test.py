@@ -17,7 +17,6 @@ from dace.libraries import comm
 from dace.libraries.comm.schedule import overlap_communication
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
-from dace.sdfg import InterstateEdge
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 
 
@@ -152,7 +151,7 @@ def test_overlap_keeps_the_order_of_starts():
 def test_overlap_respects_dependencies():
     """A start stays after the writer of its input and the definition of a symbol it uses; a wait stays before the
     readers of its buffer and the writers of the sent data."""
-    count = tn.AssignNode(name="m", value=CodeBlock("n"), edge=InterstateEdge(assignments={"m": "n"}))
+    count = tn.AssignNode(name="m", value=CodeBlock("n"))
     node = comm.Allreduce("allreduce")
     node.implementation = "MPI"
     node.nonblocking = True

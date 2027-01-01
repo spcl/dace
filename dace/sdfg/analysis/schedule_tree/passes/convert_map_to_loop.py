@@ -3,7 +3,6 @@
 
 from dace import data, symbolic
 from dace.properties import CodeBlock
-from dace.sdfg import InterstateEdge
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import LoopRegion
 
@@ -67,11 +66,7 @@ def _dynamic_inputs_to_assignments(
         else:
             value = f"{dscopy.memlet.data}[{dscopy.memlet.subset}]"
         root.symbols[dscopy.target] = desc.dtype
-        result.append(
-            tn.AssignNode(
-                name=dscopy.target, value=CodeBlock(value), edge=InterstateEdge(assignments={dscopy.target: value})
-            )
-        )
+        result.append(tn.AssignNode(name=dscopy.target, value=CodeBlock(value)))
     return result
 
 

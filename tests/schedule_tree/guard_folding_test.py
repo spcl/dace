@@ -189,7 +189,7 @@ def test_fold_does_not_use_symbol_assigned_in_body() -> None:
     stree = _tree(sdfg)
     loop = dace.sdfg.state.LoopRegion("loop", "i < 10", "i", "i = 0", "i = i + 1")
     guard = tn.IfScope(condition=dace.properties.CodeBlock("i < M"), children=[])
-    assign = tn.AssignNode(name="M", value=dace.properties.CodeBlock("i + 1"), edge=dace.InterstateEdge())
+    assign = tn.AssignNode(name="M", value=dace.properties.CodeBlock("i + 1"))
     stree.children = []
     stree.add_child(tn.ForScope(loop=loop, children=[guard, assign]))
     assert fold_guards(stree) == 0
@@ -795,7 +795,7 @@ def test_merge_not_applied(ranges: list[tuple[int, int]], second: float) -> None
 
 
 def test_merge_not_applied_when_first_body_changes_bound_of_second() -> None:
-    assign = tn.AssignNode(name="M", value=dace.properties.CodeBlock("8"), edge=dace.InterstateEdge())
+    assign = tn.AssignNode(name="M", value=dace.properties.CodeBlock("8"))
     stree = _loops_tree([(0, 3), (3, "M")], [[_scale_tasklet("k", 2.0), assign], [_scale_tasklet("k", 2.0), assign]])
     assert merge_contiguous_loops(stree) == 0
 

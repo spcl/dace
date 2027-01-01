@@ -1,4 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+import ast
+import copy
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Optional
@@ -10,7 +12,7 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg.memlet_utils import MemletSet
 from dace.sdfg.propagation import propagate_subset
-from dace.sdfg.sdfg import SDFG, InterstateEdge, memlets_in_ast
+from dace.sdfg.sdfg import SDFG, memlets_in_ast
 from dace.sdfg.state import ControlFlowBlock, LoopRegion, SDFGState
 
 if TYPE_CHECKING:
@@ -22,6 +24,41 @@ INDENTATION = "  "
 
 class UnsupportedScopeException(Exception):
     pass
+
+
+def _assigned_symbols(scope: "ScheduleTreeScope") -> set[str]:
+    """Returns the names of all symbols that are assigned in the given scope, at any depth."""
+    return {node.name for node in scope.preorder_traversal() if isinstance(node, AssignNode)}
+
+
+def _widen_scope_locals(memlet: Memlet, desc: data.Data, scope_locals: set[str]) -> Memlet:
+    """
+    Widens the dimensions of a memlet that use symbols local to a scope to the full extent of the container.
+
+    This over-approximates the accesses of scopes without a propagation range (e.g., ``while`` loops and branches), as
+    the values of the symbols are not known outside of the scope.
+
+    :param memlet: The memlet to widen.
+    :param desc: The data descriptor of the container that the memlet refers to.
+    :param scope_locals: The names of the symbols that are local to the scope.
+    :return: A dynamic memlet of unknown volume, or the given memlet if it does not use any of the symbols.
+    """
+    if memlet.subset is None or not (memlet.subset.free_symbols & scope_locals):
+        return memlet
+
+    result = copy.copy(memlet)
+    result.subset = subsets.Range.from_array(desc)
+    if isinstance(memlet.subset, subsets.Range):
+        result.subset = subsets.Range(
+            [
+                full if subsets.Range([dim]).free_symbols & scope_locals else dim
+                for dim, full in zip(memlet.subset.ranges, result.subset.ranges)
+            ]
+        )
+    result.other_subset = None
+    result.dynamic = True
+    result.volume = 0
+    return result
 
 
 @dataclass
@@ -147,6 +184,14 @@ class ScheduleTreeScope(ScheduleTreeNode):
         root = root if root is not None else self.get_root()
         return any(child.has_side_effects(root) for child in self.children)
 
+    def _changing_symbols(self) -> set[str]:
+        """
+        Returns the symbols whose value may change each time the contents of this scope run, other than symbols with a
+        propagation range. Subsets that use them have no meaning outside of the scope, even before the node that assigns
+        the symbol.
+        """
+        return set()
+
     def _gather_memlets_in_scope(
         self,
         inputs: bool,
@@ -154,12 +199,30 @@ class ScheduleTreeScope(ScheduleTreeNode):
         keep_locals: bool,
         propagate: dict[str, subsets.Range],
         disallow_propagation: set[str],
+        only_certain: bool = False,
         **kwargs,
     ) -> MemletSet:
+        """
+        Gathers the inputs or outputs of this scope from its children (see ``input_memlets`` and ``output_memlets``).
+
+        :param only_certain: If True, leaves out the memlets of scopes without a propagation range (e.g., branches and
+                             ``while`` loops), as these scopes may not run, and their memlets may be over-approximated.
+        """
+        # Without a propagation range, it is unknown whether the scope runs
+        if only_certain and not propagate:
+            return MemletSet()
+
+        # A view binding defines an alias but moves no data, so a scope does not write the views it defines
+        # (their reads and writes are reported by the nodes using the view, resolved to the viewed container by
+        # consumers such as the state-boundary analysis).
         gather = (
             (lambda n, root: n.input_memlets(root, **kwargs))
             if inputs
-            else (lambda n, root: n.output_memlets(root, **kwargs))
+            else (
+                lambda n, root: (
+                    MemletSet() if type(n) is ViewNode else n.output_memlets(root, only_certain=only_certain, **kwargs)
+                )
+            )
         )
 
         # Fast path, no propagation necessary
@@ -178,8 +241,8 @@ class ScheduleTreeScope(ScheduleTreeNode):
                     if read not in previously_written:
                         result.add(read)
 
-                # register writes
-                for c_write in child.output_memlets(root, **kwargs):
+                # register writes that hide later reads
+                for c_write in child.output_memlets(root, only_certain=True, **kwargs):
                     previously_written.add(c_write)
 
             return result
@@ -191,8 +254,7 @@ class ScheduleTreeScope(ScheduleTreeNode):
             propagate_keys = [a[0] for a in to_propagate]
             propagate_values = subsets.Range([a[1] for a in to_propagate])
 
-        current_locals = set()
-        current_locals |= disallow_propagation
+        current_locals = self._changing_symbols() | disallow_propagation
         result = MemletSet()
         previously_written = MemletSet()
 
@@ -206,10 +268,11 @@ class ScheduleTreeScope(ScheduleTreeNode):
                 current_locals.add(c.target)
 
             internal_memlets: MemletSet = gather(c, root)
-            if propagate:
-                for memlet in internal_memlets:
-                    if memlet in previously_written:
-                        continue
+            for memlet in internal_memlets:
+                if inputs and memlet in previously_written:
+                    continue
+                if propagate:
+                    # A propagation range is available: project the memlet onto it.
                     result.add(
                         propagate_subset(
                             [memlet],
@@ -220,10 +283,14 @@ class ScheduleTreeScope(ScheduleTreeNode):
                             use_dst=not inputs,
                         )
                     )
+                else:
+                    # No propagation range: keep memlets verbatim, but over-approximate any dimension that
+                    # mentions a scope-local symbol (which is not derivable outside of this scope).
+                    result.add(_widen_scope_locals(memlet, root.containers[memlet.data], current_locals))
 
             if inputs:
-                # register writes to keep track of read-after-write
-                for c_write in c.output_memlets(root, **kwargs):
+                # register writes that hide later reads, to keep track of read-after-write
+                for c_write in c.output_memlets(root, only_certain=True, **kwargs):
                     previously_written.add(c_write)
 
         return result
@@ -450,6 +517,9 @@ class GBlock(ControlFlowScope):
     def __init__(self, *, children: list[ScheduleTreeNode], parent: ScheduleTreeScope | None = None) -> None:
         super().__init__(children=children, parent=parent)
 
+    def _changing_symbols(self) -> set[str]:
+        return super()._changing_symbols() | _assigned_symbols(self)  # Gotos may jump backwards
+
     def as_string(self, indent: int = 0):
         result = indent * INDENTATION + "gblock:\n"
         return result + super().as_string(indent)
@@ -501,7 +571,6 @@ class AssignNode(ScheduleTreeNode):
 
     name: str
     value: CodeBlock
-    edge: InterstateEdge
 
     def as_string(self, indent: int = 0):
         return indent * INDENTATION + f"assign {self.name} = {self.value.as_string}"
@@ -516,7 +585,7 @@ class AssignNode(ScheduleTreeNode):
 
     def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         root = root if root is not None else self.get_root()
-        return MemletSet(self.edge.get_read_memlets(root.containers, include_scalars=True))
+        return MemletSet(memlets_in_ast(ast.parse(self.value.as_string), root.containers, include_scalars=True))
 
     def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         return MemletSet()
@@ -540,6 +609,9 @@ class LoopScope(ControlFlowScope):
     @property
     def own_code_blocks(self) -> list[CodeBlock]:
         return self.loop.get_meta_codeblocks()
+
+    def _changing_symbols(self) -> set[str]:
+        return super()._changing_symbols() | _assigned_symbols(self)
 
     def as_string(self, indent: int = 0):
         loop = self.loop
@@ -594,14 +666,15 @@ class ForScope(LoopScope):
         result = MemletSet()
         result.update(self.loop.get_meta_read_memlets(arrays=root.containers))
 
-        # If loop range is well-formed, use it in propagation
-        range = _loop_range(self.loop)
-        if range is not None:
-            propagate = {self.loop.loop_variable: range}
-        else:
-            propagate = None
-
-        result.update(super().input_memlets(root, propagate=propagate, **kwargs))
+        result.update(
+            super().input_memlets(
+                root,
+                keep_locals=keep_locals,
+                propagate=self._propagation_range(),
+                disallow_propagation=disallow_propagation,
+                **kwargs,
+            )
+        )
         return result
 
     def output_memlets(
@@ -612,15 +685,24 @@ class ForScope(LoopScope):
         disallow_propagation: set[str] | None = None,
         **kwargs,
     ) -> MemletSet:
+        return super().output_memlets(
+            root,
+            keep_locals=keep_locals,
+            propagate=self._propagation_range(),
+            disallow_propagation=disallow_propagation,
+            **kwargs,
+        )
 
-        # If loop range is well-formed, use it in propagation
-        range = _loop_range(self.loop)
-        if range is not None:
-            propagate = {self.loop.loop_variable: range}
-        else:
-            propagate = None
+    def _propagation_range(self) -> dict[str, subsets.Range] | None:
+        """Returns the range of the loop variable, or None if it cannot be determined."""
+        loop_range = _loop_range(self.loop)
+        return {self.loop.loop_variable: loop_range} if loop_range is not None else None
 
-        return super().output_memlets(root, propagate=propagate, **kwargs)
+    def _changing_symbols(self) -> set[str]:
+        result = super()._changing_symbols()
+        if self.loop.loop_variable and self._propagation_range() is None:
+            result.add(self.loop.loop_variable)
+        return result
 
 
 @dataclass
@@ -649,7 +731,9 @@ class WhileScope(LoopScope):
 
         result = MemletSet()
         result.update(self.loop.get_meta_read_memlets(arrays=root.containers))
-        result.update(super().input_memlets(root, **kwargs))
+        result.update(
+            super().input_memlets(root, keep_locals=keep_locals, disallow_propagation=disallow_propagation, **kwargs)
+        )
         return result
 
 
@@ -679,7 +763,9 @@ class DoWhileScope(LoopScope):
 
         result = MemletSet()
         result.update(self.loop.get_meta_read_memlets(arrays=root.containers))
-        result.update(super().input_memlets(root, **kwargs))
+        result.update(
+            super().input_memlets(root, keep_locals=keep_locals, disallow_propagation=disallow_propagation, **kwargs)
+        )
         return result
 
 
@@ -717,7 +803,11 @@ class IfScope(ControlFlowScope):
         root = root if root is not None else self.get_root()
         result = MemletSet()
         result.update(memlets_in_ast(self.condition.code[0], root.containers, include_scalars=True))
-        result.update(super().input_memlets(root, **kwargs))
+        result.update(
+            super().input_memlets(
+                root, keep_locals=keep_locals, propagate=propagate, disallow_propagation=disallow_propagation, **kwargs
+            )
+        )
         return result
 
 
@@ -803,7 +893,11 @@ class ElifScope(ControlFlowScope):
         root = root if root is not None else self.get_root()
         result = MemletSet()
         result.update(memlets_in_ast(self.condition.code[0], root.containers, include_scalars=True))
-        result.update(super().input_memlets(root, **kwargs))
+        result.update(
+            super().input_memlets(
+                root, keep_locals=keep_locals, propagate=propagate, disallow_propagation=disallow_propagation, **kwargs
+            )
+        )
         return result
 
 
@@ -852,7 +946,13 @@ class MapScope(DataflowScope):
         disallow_propagation: set[str] | None = None,
         **kwargs,
     ) -> MemletSet:
-        return super().input_memlets(root, propagate=dict(zip(self.node.map.params, self.node.map.range)), **kwargs)
+        return super().input_memlets(
+            root,
+            keep_locals=keep_locals,
+            propagate=dict(zip(self.node.map.params, self.node.map.range)),
+            disallow_propagation=disallow_propagation,
+            **kwargs,
+        )
 
     def output_memlets(
         self,
@@ -862,7 +962,13 @@ class MapScope(DataflowScope):
         disallow_propagation: set[str] | None = None,
         **kwargs,
     ) -> MemletSet:
-        return super().output_memlets(root, propagate=dict(zip(self.node.map.params, self.node.map.range)), **kwargs)
+        return super().output_memlets(
+            root,
+            keep_locals=keep_locals,
+            propagate=dict(zip(self.node.map.params, self.node.map.range)),
+            disallow_propagation=disallow_propagation,
+            **kwargs,
+        )
 
 
 @dataclass
@@ -882,6 +988,9 @@ class ConsumeScope(DataflowScope):
         state: SDFGState | None = None,
     ) -> None:
         super().__init__(node=node, state=state, children=children, parent=parent)
+
+    def _changing_symbols(self) -> set[str]:
+        return super()._changing_symbols() | {self.node.consume.pe_index}
 
     def as_string(self, indent: int = 0):
         node: nodes.ConsumeEntry = self.node
@@ -968,12 +1077,13 @@ class LibraryCall(ScheduleTreeNode):
         )
 
     def as_string(self, indent: int = 0):
+        # Sets are sorted, since their iteration order is not deterministic
         if isinstance(self.in_memlets, set):
-            in_memlets = ", ".join(f"{v}" for v in self.in_memlets)
+            in_memlets = ", ".join(sorted(f"{v}" for v in self.in_memlets))
         else:
             in_memlets = ", ".join(f"{v}" for v in self.in_memlets.values())
         if isinstance(self.out_memlets, set):
-            out_memlets = ", ".join(f"{v}" for v in self.out_memlets)
+            out_memlets = ", ".join(sorted(f"{v}" for v in self.out_memlets))
         else:
             out_memlets = ", ".join(f"{v}" for v in self.out_memlets.values())
         libname = type(self.node).__name__
@@ -1061,7 +1171,15 @@ class DynScopeCopyNode(ScheduleTreeNode):
         return indent * INDENTATION + f"{self.target} = dscopy {self.memlet.data}[{self.memlet.subset}]"
 
     def input_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
-        return MemletSet({self.memlet})
+        memlet = self.memlet
+        if memlet.subset is None:
+            # Whole-container access (e.g., a stream): give it an explicit subset so that it can participate in
+            # memlet-set unions and coverage checks (a ``None`` subset cannot).
+            root = root if root is not None else self.get_root()
+            desc = root.containers.get(memlet.data)
+            if desc is not None:
+                memlet = Memlet.from_array(memlet.data, desc)
+        return MemletSet({memlet})
 
     def output_memlets(self, root: ScheduleTreeRoot | None = None, **kwargs) -> MemletSet:
         return MemletSet()

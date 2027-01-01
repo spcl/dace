@@ -557,6 +557,97 @@ def _validate_memlet_tree_roots(state: "dace.sdfg.SDFGState", state_id: int):
             )
 
 
+def _writes_distinct_elements(subset: subsets.Subset, params: set[str], inner_symbols: set[str]) -> bool:
+    """
+    Returns whether every iteration of a map certainly accesses other elements of a container than all other iterations.
+
+    :param subset: The subset that one iteration accesses.
+    :param params: The parameters of the map.
+    :param inner_symbols: Symbols that are defined within the map and change during an iteration.
+    :return: True if every parameter has a dimension of its own that is indexed with a nonzero multiple of it.
+    """
+    if not isinstance(subset, subsets.Range):
+        return False
+    separated = set()
+    for begin, end, _ in subset.ranges:
+        if begin != end or not isinstance(begin, sympy.Basic):
+            continue
+        local_symbols = [sym for sym in begin.free_symbols if sym.name in params or sym.name in inner_symbols]
+        if len(local_symbols) == 1:
+            factor = begin.diff(local_symbols[0])
+            if factor.is_nonzero and not factor.has(local_symbols[0]):
+                separated.add(local_symbols[0].name)
+    return params <= separated
+
+
+def _warn_wcr_read_in_parallel_scope(state: "dace.sdfg.SDFGState", scope: dict) -> None:
+    """
+    Warns about code nodes that read data after their own iteration of a parallel scope contributed to it through a
+    write-conflict resolution (WCR), e.g., ``map { tasklet --(wcr)--> C[0] --> tasklet }``.
+
+    Such a read is an ordinary load. If other iterations contribute to the same location, it is a data race that observes
+    a partially reduced value. Every map is a parallel scope regardless of its schedule, as a ``Sequential`` schedule is
+    only one of the legal execution orders.
+
+    There is no warning if the data is private to an iteration, if the read and the reduced subsets are disjoint, or if
+    every iteration certainly contributes to elements of its own, which it then reads.
+
+    :param state: The state to check.
+    :param scope: The scope dictionary of ``state`` (see ``SDFGState.scope_dict``).
+    """
+    from dace.sdfg import nodes as nd  # Avoid import loops
+    from dace.sdfg.scope import scope_path
+
+    sdfg = state.sdfg
+    for node in state.data_nodes():
+        wcr_subsets = [e.data.dst_subset for e in state.in_edges(node) if e.data.wcr is not None]
+        entries = scope_path(scope, scope[node]) if wcr_subsets else []
+        if not entries:
+            continue
+
+        # Find a code node that may read what was reduced
+        reader = None
+        for out_edge in state.out_edges(node):
+            if out_edge.data.is_empty():
+                continue
+            read = out_edge.data.src_subset
+            if read is not None and all(w is not None and subsets.intersects(w, read) is False for w in wcr_subsets):
+                continue
+            leaves = state.memlet_tree(out_edge).leaves()
+            reader = next((leaf.dst for leaf in leaves if isinstance(leaf.dst, nd.CodeNode)), None)
+            if reader is not None:
+                break
+        if reader is None:
+            continue
+
+        # Data that is allocated in every iteration is private to all scopes around (and including) that scope
+        lifetime = sdfg.arrays[node.data].lifetime
+        if sdfg.arrays[node.data].transient and (
+            lifetime.is_automatic or (lifetime.is_scope and lifetime.levels_up == 0)
+        ):
+            accesses = [(st, n) for st in sdfg.states() for n in st.data_nodes() if n.data == node.data]
+            if all(st is state for st, _ in accesses):
+                common = set(entries).intersection(*(scope_path(scope, scope[n]) for _, n in accesses))
+                entries = [entry for entry in entries if entry not in common]
+
+        inner_symbols: set[str] = set()
+        for entry in entries:
+            if isinstance(entry, nd.MapEntry):
+                params = set(entry.map.params)
+                own_elements = all(
+                    w is not None and _writes_distinct_elements(w, params, inner_symbols) for w in wcr_subsets
+                )
+                if own_elements and read is not None and len(wcr_subsets) == 1 and wcr_subsets[0].covers(read):
+                    inner_symbols |= params
+                    continue
+            warnings.warn(
+                f'Potential data race in state "{state.label}": "{reader}" reads "{node.data}" after a write-conflict '
+                f'resolution into it inside parallel scope "{entry}". Other iterations may contribute to the same '
+                "location, so the read can observe a partially reduced value"
+            )
+            break
+
+
 def _consume_condition_scope_symbols(sdfg: "SDFG", state: "SDFGState", entry: "ConsumeEntry") -> set[str]:
     """Find stop-condition symbols originating in this or an enclosing dataflow scope."""
     from dace.sdfg import nodes as nd
@@ -752,6 +843,8 @@ def validate_state(
                     and state.out_degree(node) > 0
                     # Streams do not need to be initialized
                     and not isinstance(arr, dt.Stream)
+                    # Contents from previous calls or from the caller
+                    and not arr.lifetime.outlives_call
                 ):
                     if node.setzero == False:
                         warnings.warn(f'WARNING: Use of uninitialized transient "{node.data}" in state "{state.label}"')
@@ -1233,6 +1326,8 @@ def validate_state(
                 if e.dst_conn == "set":
                     continue
                 raise error
+
+    _warn_wcr_read_in_parallel_scope(state, scope)
 
     if Config.get_bool("experimental.check_race_conditions"):
         node_labels = []

@@ -74,7 +74,7 @@ _PURE = {
     "tasklet": lambda: _tasklet("b = a + 1", {"a": "A[0]"}, {"b": "t[0]"}),
     "copy": lambda: tn.CopyNode(target="t", memlet=dace.Memlet("A[0]")),
     "dynamic scope copy": lambda: tn.DynScopeCopyNode(target="bound", memlet=dace.Memlet("t[0]")),
-    "assignment": lambda: tn.AssignNode("s", CodeBlock("3"), dace.InterstateEdge(assignments={"s": "3"})),
+    "assignment": lambda: tn.AssignNode("s", CodeBlock("3")),
     "break": lambda: tn.BreakNode(),
 }
 

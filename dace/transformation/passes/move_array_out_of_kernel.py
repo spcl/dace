@@ -26,7 +26,7 @@ from dace.sdfg import dealias, is_devicelevel_gpu, nodes, propagation
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.scope import allocating_scope_level, common_parent_scope
-from dace.sdfg.state import LoopRegion
+from dace.sdfg.utils import assigns_symbol
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.length_one_array_scalar_conversion import rewrite_code_slots
 
@@ -322,13 +322,6 @@ def plan_owner_edits(plan: LiftPlan, sdicts: dict[SDFGState, ScopeDict], stop: n
             if isinstance(node, nodes.Tasklet) and needs_prefix(node, name):
                 chain = slicing(enclosing_entries(sdict, sdict[node], stop))
                 plan.tasklets.append((node, single_point(level_prefix(plan.levels, chain), node.label, name)))
-
-
-def assigns_symbol(sdfg: SDFG, name: str) -> bool:
-    """Whether ``sdfg`` gives ``name`` its own value rather than reading one from its caller."""
-    if any(isinstance(cfr, LoopRegion) and cfr.loop_variable == name for cfr in sdfg.all_control_flow_regions()):
-        return True
-    return any(name in edge.data.assignments for edge in sdfg.all_interstate_edges())
 
 
 def size_known_at_launch(desc: dt.Array, kernel: Scope) -> bool:

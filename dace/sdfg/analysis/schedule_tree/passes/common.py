@@ -90,7 +90,6 @@ def clone_subtree(node: tn.ScheduleTreeNode) -> tn.ScheduleTreeNode:
     elif isinstance(new, (tn.CopyNode, tn.DynScopeCopyNode, tn.ViewNode, tn.RefSetNode)):
         new.memlet = copy.deepcopy(new.memlet)
     elif isinstance(new, tn.AssignNode):
-        new.edge = copy.deepcopy(new.edge)
         new.value = copy.deepcopy(new.value)
     elif isinstance(new, (tn.IfScope, tn.ElifScope)):
         new.condition = copy.deepcopy(new.condition)
@@ -309,7 +308,6 @@ def clone_body(
             node.source = renames.get(node.source, node.source)
         elif isinstance(node, tn.AssignNode):
             node.value = rename_in_code(node.value, renames)
-            node.edge.replace_dict(renames)
         elif isinstance(node, (tn.IfScope, tn.ElifScope)):
             node.condition = rename_in_code(node.condition, renames)
         elif isinstance(node, tn.LoopScope) and names_read(node) & renames.keys():

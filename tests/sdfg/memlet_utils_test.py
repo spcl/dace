@@ -243,6 +243,19 @@ def test_memlet_set() -> None:
     assert internal_memlet.subset == dace.subsets.Range.from_string("0:10")
 
 
+def test_memlet_set_union() -> None:
+    first = mu.MemletSet([dace.Memlet("A[0:5]")])
+    second = mu.MemletSet([dace.Memlet("A[3:8]"), dace.Memlet("B[0]")])
+
+    # Arguments may be memlet sets, other iterables of memlets, and single memlets
+    result = first.union(second, [dace.Memlet("C[1]")], dace.Memlet("D[2]"))
+    assert {(m.data, str(m.subset)) for m in result} == {("A", "0:8"), ("B", "0"), ("C", "1"), ("D", "2")}
+
+    # The original sets do not change
+    assert [str(m.subset) for m in first] == ["0:5"]
+    assert len(first.union()) == 1
+
+
 def test_memlet_dict() -> None:
     A_01 = dace.Memlet("A[0:1]")
     A_02 = dace.Memlet("A[0:2]")
@@ -284,4 +297,5 @@ if __name__ == "__main__":
     test_non_lin_delin_8()
 
     test_memlet_set()
+    test_memlet_set_union()
     test_memlet_dict()

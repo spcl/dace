@@ -11,6 +11,7 @@ import dace
 from dace import library
 from dace.properties import CodeBlock
 from dace.sdfg import dealias
+from dace.sdfg.analysis.schedule_tree import sdfg_to_tree
 from dace.sdfg.analysis.schedule_tree import tree_to_sdfg as t2s
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.state import BreakBlock, ConditionalBlock, LoopRegion, NamedRegion, ReturnBlock
@@ -516,7 +517,7 @@ def test_conditional_edge_exit():
     _write_tasklet(second, "out = 2", {}, "A[1]")
     sdfg.add_edge(first, second, dace.InterstateEdge("N > 0"))
 
-    _roundtrip_and_compare(sdfg, tn.StateIfScope, dict(A=np.zeros(2), N=1), dict(A=np.zeros(2), N=0))
+    _roundtrip_and_compare(sdfg, tn.IfScope, dict(A=np.zeros(2), N=1), dict(A=np.zeros(2), N=0))
 
 
 def _nested_return_sdfg(in_map: bool, in_loop: bool) -> dace.SDFG:
@@ -641,6 +642,29 @@ def test_state_machine_loop():
         dace.sdfg.utils.inline_control_flow_regions(new_sdfg)
         FixedPointPipeline([ControlFlowRaising()]).apply_pass(new_sdfg, {})
         assert any(isinstance(block, LoopRegion) for block in new_sdfg.all_control_flow_blocks(recursive=True))
+
+
+def test_general_block_ends_if_no_edge_is_taken():
+    """
+    A block jumps to the end of a general block only if it is possible that none of its outgoing edges is taken.
+    """
+    for last_condition, may_end in (("N <= 0", False), ("not (N > 0)", False), ("N < 0", True)):
+        sdfg = dace.SDFG("gblock_no_edge_taken")
+        sdfg.add_symbol("N", dace.int32)
+        sdfg.add_array("A", [1], dace.float64)
+        start = sdfg.add_state("start", is_start_block=True)
+        for value, condition in ((1, "N > 0"), (2, last_condition)):
+            state = sdfg.add_state(f"write_{value}")
+            _write_tasklet(state, f"out = {value}", {}, "A[0]")
+            sdfg.add_edge(start, state, dace.InterstateEdge(condition))
+
+        (gblock,) = sdfg.as_schedule_tree().children
+        labels = [i for i, c in enumerate(gblock.children) if isinstance(c, tn.StateLabel)]
+        start_nodes = gblock.children[: labels[1]]
+        assert any(isinstance(c, tn.GotoNode) for c in start_nodes) == may_end
+
+        inputs = [dict(A=np.zeros(1), N=n) for n in (4, 0, -1)]
+        _roundtrip_and_compare(sdfg, tn.GBlock, *inputs)
 
 
 def test_state_machine_in_loop():
@@ -1269,6 +1293,136 @@ def test_roundtrip_empty_memlet_boundaries(name: str):
     )
 
 
+def test_conditional_write_before_read_in_map():
+    """
+    A map body that reads an element after writing it in a branch still reads the original contents of the array.
+    """
+
+    @dace.program
+    def conditional_write_before_read(A: dace.float64[20], B: dace.float64[20], C: dace.float64[20]):
+        for i in dace.map[0:20]:
+            if C[i] > 0:
+                A[i] = C[i] * 2
+            B[i] = A[i] + 1
+
+    rng = np.random.default_rng(0)
+    args = dict(A=rng.random(20), B=np.zeros(20), C=rng.random(20) - 0.5)
+    _roundtrip_and_compare(conditional_write_before_read.to_sdfg(simplify=True), tn.IfScope, args)
+
+
+def test_conditional_single_edge_ends_only_the_enclosing_region():
+    """
+    A state in a loop body whose only out-edge is conditional ends the iteration, not the program, if the condition
+    does not hold.
+    """
+    sdfg = dace.SDFG("loop_conditional_edge")
+    sdfg.add_symbol("N", dace.int32)
+    N = dace.symbol("N", positive=True)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_array("done", [1], dace.float64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    first = loop.add_state("first", is_start_block=True)
+    second = loop.add_state("second")
+    _write_tasklet(first, "out = 1", {}, "A[i]")
+    _write_tasklet(second, "out = 1", {}, "B[i]")
+    loop.add_edge(first, second, dace.InterstateEdge("i % 2 == 0"))
+    after = sdfg.add_state("after")
+    _write_tasklet(after, "out = 1", {}, "done[0]")
+    sdfg.add_edge(loop, after, dace.InterstateEdge())
+
+    stree = sdfg.as_schedule_tree()
+    assert not any(isinstance(n, tn.GotoNode) and n.target is None for n in stree.preorder_traversal())
+
+    args = dict(A=np.zeros(6), B=np.zeros(6), done=np.zeros(1), N=6)
+    expected = {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in args.items()}
+    sdfg.compile()(**expected)
+    assert np.allclose(expected["A"], 1) and np.allclose(expected["B"], [1, 0, 1, 0, 1, 0]) and expected["done"][0] == 1
+    _roundtrip_and_compare(sdfg, tn.IfScope, args)
+
+
+def test_edge_assignments_are_inside_the_condition():
+    """
+    In a general block, the assignments of a conditional edge only apply if the edge is taken, and its condition uses
+    the values from before the assignments. (The conversion of whole SDFGs splits such edges in advance.)
+    """
+    sdfg = dace.SDFG("edge_assignments")
+    sdfg.add_symbol("i", dace.int32)
+    sdfg.add_symbol("N", dace.int32)
+    src = sdfg.add_state("src", is_start_block=True)
+    dst = sdfg.add_state("dst")
+    conditional = sdfg.add_edge(src, dst, dace.InterstateEdge("i < N", {"i": "i + 1"}))
+    unconditional = sdfg.add_edge(dst, src, dace.InterstateEdge(assignments={"i": "0"}))
+
+    (state_if,) = sdfg_to_tree._isedge_schedule_tree(conditional)
+    assert isinstance(state_if, tn.StateIfScope)
+    assert [type(n) for n in state_if.children] == [tn.AssignNode, tn.GotoNode]
+    assert state_if.children[1].target == "dst"
+
+    assert [type(n) for n in sdfg_to_tree._isedge_schedule_tree(unconditional)] == [tn.AssignNode, tn.GotoNode]
+
+
+def _add_exclusive_states(sdfg: dace.SDFG) -> None:
+    """
+    Adds a start state with conditional edges to two terminal states that write 1 and 2 to ``A[0]``.
+    """
+    start = sdfg.add_state("start", is_start_block=True)
+    for value, condition in ((1, "N > 0"), (2, "N <= 0")):
+        state = sdfg.add_state(f"write_{value}")
+        _write_tasklet(state, f"out = {value}", {}, "A[0]")
+        sdfg.add_edge(start, state, dace.InterstateEdge(condition))
+
+
+def test_general_block_sink_states_do_not_fall_through():
+    """
+    A terminal state in a general block ends the block instead of falling through to the next label.
+    """
+    sdfg = dace.SDFG("gblock_sink_states")
+    sdfg.add_symbol("N", dace.int32)
+    sdfg.add_array("A", [1], dace.float64)
+    _add_exclusive_states(sdfg)
+
+    (gblock,) = sdfg.as_schedule_tree().children
+    assert isinstance(gblock, tn.GBlock)
+    end_label = gblock.children[-1]
+    assert isinstance(end_label, tn.StateLabel) and end_label.name not in ("start", "write_1", "write_2")
+    # Only the first terminal state jumps to the end label: The start state always takes one of its edges, and the last
+    # block is already at the end
+    assert sum(isinstance(c, tn.GotoNode) and c.target == end_label.name for c in gblock.children) == 1
+
+    _roundtrip_and_compare(sdfg, tn.GBlock, dict(A=np.zeros(1), N=4), dict(A=np.zeros(1), N=-1))
+
+
+def test_general_blocks_in_equally_named_nested_sdfgs():
+    """
+    The end labels of general blocks are unique, even if the nested SDFGs that contain them have the same name.
+    """
+    sdfg = dace.SDFG("gblock_nested_sink_states")
+    sdfg.add_symbol("N", dace.int32)
+    for name in ("first", "second"):
+        sdfg.add_array(name, [1], dace.float64)
+        nested = dace.SDFG("nested")
+        nested.add_symbol("N", dace.int32)
+        nested.add_array("A", [1], dace.float64)
+        _add_exclusive_states(nested)
+        state = sdfg.add_state_after(sdfg.sink_nodes()[0], name) if sdfg.nodes() else sdfg.add_state(name)
+        # The second nested SDFG takes the opposite branch
+        mapping = {"N": "N" if name == "first" else "-N"}
+        node = state.add_nested_sdfg(nested, {}, {"A"}, mapping)
+        state.add_edge(node, "A", state.add_write(name), None, dace.Memlet(f"{name}[0]"))
+
+    labels = [n.name for n in sdfg.as_schedule_tree().preorder_traversal() if isinstance(n, tn.StateLabel)]
+    assert len(labels) == len(set(labels))
+    _roundtrip_and_compare(
+        sdfg,
+        tn.GBlock,
+        dict(first=np.zeros(1), second=np.zeros(1), N=4),
+        dict(first=np.zeros(1), second=np.zeros(1), N=-4),
+        simplify=False,
+    )
+
+
 if __name__ == "__main__":
     test_implicit_inline_and_constants()
     test_name_propagation()
@@ -1292,6 +1446,7 @@ if __name__ == "__main__":
     test_break_in_conditional()
     test_state_machine_if_else()
     test_state_machine_loop()
+    test_general_block_ends_if_no_edge_is_taken()
     test_state_machine_in_loop()
     test_consume_fibonacci(False)
     test_consume_fibonacci(True)
@@ -1319,3 +1474,8 @@ if __name__ == "__main__":
     test_sdfg_metadata()
     for name in _EMPTY_MEMLET_ROUNDTRIPS:
         test_roundtrip_empty_memlet_boundaries(name)
+    test_conditional_write_before_read_in_map()
+    test_conditional_single_edge_ends_only_the_enclosing_region()
+    test_edge_assignments_are_inside_the_condition()
+    test_general_block_sink_states_do_not_fall_through()
+    test_general_blocks_in_equally_named_nested_sdfgs()
