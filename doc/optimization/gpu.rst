@@ -24,8 +24,8 @@ program. The method runs two passes. Then it simplifies and validates the SDFG.
 
     1. :class:`~dace.transformation.passes.offloading.prepare_for_offloading.PrepareForOffloading` makes the kernels.
        Top-level maps and library nodes become kernels. Maps inside a kernel run sequentially, except thread-block maps.
-       A tasklet outside every map becomes a kernel with one iteration if it shares data with a kernel in its state. If
-       the state has no kernel, the kernels of the innermost loop around it count.
+       A tasklet outside every map becomes a kernel with one iteration if it shares data with a kernel in its state. In
+       a loop, the kernels of the outermost loop count too.
     2. :class:`~dace.transformation.passes.offloading.offload_to_gpu.OffloadToGPU` places the data. It follows the whole
        control flow. It inserts a copy where the program needs an array on the other side. The copies that only one branch
        needs stay inside that branch.

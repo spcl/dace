@@ -37,8 +37,8 @@ class PrepareForOffloading(ppl.Pass):
 
     * Each outermost map and library node becomes a kernel, unless an option or a callback keeps it on the host.
     * A map that only launches kernels becomes a loop.
-    * A tasklet that shares data with a kernel of its state becomes a kernel with one iteration. If the state has no
-      kernels, those of the innermost loop around it count.
+    * A tasklet that shares data with a kernel of its state becomes a kernel with one iteration. In a loop, the kernels
+      of the outermost loop count too.
     """
 
     host_maps = properties.ListProperty(element_type=str, default=[], desc="GUIDs of maps that stay on the host.")

@@ -40,7 +40,16 @@ def host_map_after_a_kernel(A: dace.float64[N], B: dace.float64[N], steps: dace.
             A[i] += B[i]
 
 
-PROGRAMS = (copy_between_kernels, boundary_between_kernels)
+@dace.program
+def boundary_loop_after_kernels(A: dace.float64[N], B: dace.float64[N], steps: dace.int64):
+    for t in range(steps):
+        B[1:-1] = A[:-2] + A[2:]
+        A[:] = B * 0.5
+        for k in range(2):
+            A[k * (N - 1)] = 0.0
+
+
+PROGRAMS = (copy_between_kernels, boundary_between_kernels, boundary_loop_after_kernels)
 
 
 # Reproducer (never remove): a copy or a tasklet between kernels moved whole arrays in each iteration (npbench

@@ -92,8 +92,8 @@ def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
 def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
     """Wraps each tasklet that shares data with a kernel of its state in a map with one iteration.
 
-    A state without kernels uses the kernels of its innermost loop instead, unless it contains one of ``host_nodes``.
-    Host code between the kernels of a loop would move whole arrays in every iteration.
+    In a loop, the kernels of the outermost loop count too, unless the state contains one of ``host_nodes``. Host code
+    between the kernels of a loop would move whole arrays in every iteration.
 
     :return: True if the function wrapped a tasklet.
     """
@@ -109,13 +109,11 @@ def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
         for state in sdfg.states()
     }
     for state, used in in_kernels.items():
-        if not helpers.kernels_of(state):
-            loops = enclosing_loops(state)
-            if not loops or any(node in host_nodes for node in state.nodes()):
-                continue
-            used = OrderedSet(name for other in loops[0].states() for name in in_kernels[other])
-            if not used:
-                continue
+        loops = enclosing_loops(state)
+        if loops and not any(node in host_nodes for node in state.nodes()):
+            used = OrderedSet(name for other in loops[-1].states() for name in in_kernels[other])
+        if not used and not helpers.kernels_of(state):
+            continue
         on_device[state] = OrderedSet(used)
         for node in state.scope_children()[None]:
             if isinstance(node, nodes.Tasklet):
