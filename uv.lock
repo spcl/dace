@@ -752,8 +752,6 @@ ml = [
     { name = "onnx" },
     { name = "onnxruntime", version = "1.23.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "onnxruntime", version = "1.29.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "onnxscript" },
-    { name = "onnxsim" },
     { name = "protobuf" },
     { name = "torch" },
 ]
@@ -849,8 +847,6 @@ requires-dist = [
     { name = "numpy" },
     { name = "onnx", marker = "extra == 'ml'" },
     { name = "onnxruntime", marker = "extra == 'ml'" },
-    { name = "onnxscript", marker = "extra == 'ml'" },
-    { name = "onnxsim", marker = "extra == 'ml'" },
     { name = "openai", marker = "extra == 'agent'", specifier = ">=1.66" },
     { name = "openai", marker = "extra == 'agent-openai'", specifier = ">=1.66" },
     { name = "ordered-set", specifier = ">=4.0.0" },
@@ -2340,24 +2336,6 @@ wheels = [
 ]
 
 [[package]]
-name = "onnx-ir"
-version = "1.0.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "ml-dtypes" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
-    { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "onnx" },
-    { name = "sympy" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/d6/c2/61194cec0dbc5622273c0ebd592d37cc1dca0d7f1a744f02edd45ac905a3/onnx_ir-1.0.0.tar.gz", hash = "sha256:9e261f25fde8da9612ae5cb43b3b374d5ff469c04af0363cad588b2bb000b812", size = 163121, upload-time = "2026-08-11T14:49:46.895Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/91/cd/6d1637172eb59c7b18ac90ed089d1f599a11fe0e63b4db2d017f3bb38a32/onnx_ir-1.0.0-py3-none-any.whl", hash = "sha256:e578f0d608d3062866b48223616eb2d10a6d6d01f8b8faac596129034f483cc7", size = 185849, upload-time = "2026-08-11T14:49:45.524Z" },
-]
-
-[[package]]
 name = "onnxruntime"
 version = "1.23.2"
 source = { registry = "https://pypi.org/simple" }
@@ -2439,50 +2417,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/0a/0f/c338cb5500a522c7e671a3bb1276f4562404fbecce8a0e274565aa968484/onnxruntime-1.29.0-cp314-cp314-win_arm64.whl", hash = "sha256:e417ef8628dcce310d2d53023e750ea298ec14d4341ae6dc3a572bfd9bc7fa97", size = 14124294, upload-time = "2026-08-17T22:54:31.015Z" },
     { url = "https://files.pythonhosted.org/packages/b8/e7/61064289a9a1301b25c1f0f574fe98aba31c2d388db3c1dbec664f78621f/onnxruntime-1.29.0-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:11264bb58f7b7cf6af835ab10d36838d73680580820fd6f51d90124a1ca8f449", size = 20826174, upload-time = "2026-08-17T22:54:34.283Z" },
     { url = "https://files.pythonhosted.org/packages/60/21/d0c04b561b46e9bff89b5f500fb7415b8ca0669f7902204f76ab06bb0c7e/onnxruntime-1.29.0-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:1ea91cef3b971506e51ae9c37c16d027774ec64994a524ec1bdfb027d68a9832", size = 23138547, upload-time = "2026-08-17T22:54:37.491Z" },
-]
-
-[[package]]
-name = "onnxscript"
-version = "0.7.2"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "ml-dtypes" },
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
-    { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "onnx" },
-    { name = "onnx-ir" },
-    { name = "packaging" },
-    { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/0a/01/3e3fab8d643ca097ea4aa9e51246643699dfaaa0650589744fe44bc46651/onnxscript-0.7.2.tar.gz", hash = "sha256:2c664f6383d10f332a4d47b2876dcab16dba84909fe703656b19abc281fda165", size = 646719, upload-time = "2026-09-09T17:06:44.567Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b9/3b/06260997cdc41138e58718588a6c87d0eb342bbe0dda8a6aae91d163c384/onnxscript-0.7.2-py3-none-any.whl", hash = "sha256:d0e7121c6a1eefd608058928e111cbdb76709f70d269ff0d07aee493bd1d13c9", size = 754215, upload-time = "2026-09-09T17:06:46.442Z" },
-]
-
-[[package]]
-name = "onnxsim"
-version = "0.7.3"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "onnx" },
-    { name = "rich" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/25/ff/4e1729128c9b97914e446011903ce76bc8df81d27456ef7161f7713455a7/onnxsim-0.7.3.tar.gz", hash = "sha256:be0f2563d12ec4320b1f4e5866c14507039ed607a83982b12da531faa7405493", size = 3221256, upload-time = "2026-08-12T12:53:42.474Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/f7/4c/bf6c05f909ee2cf662d68eccfa8e8997bbd41931c9c6a33cdc9529eb7314/onnxsim-0.7.3-cp310-cp310-macosx_13_0_arm64.whl", hash = "sha256:ca8cf5ed6a4320a9a83238a087d3f840abb9a10d1b9224a4bdc323bc07e948f1", size = 2937943, upload-time = "2026-08-12T12:53:22.73Z" },
-    { url = "https://files.pythonhosted.org/packages/6e/67/4e83a672c624c199d2f26cc38768f89202e6c973270e041401cff6ac5ee4/onnxsim-0.7.3-cp310-cp310-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:aab8f250bac6ccd8e1d92cca61cc0f25b5a200cf4d6db70da215f2a3b3d8eda7", size = 2850870, upload-time = "2026-08-12T12:53:24.667Z" },
-    { url = "https://files.pythonhosted.org/packages/e9/4b/55e2b0ebac81c906c2f74bce7ef26754679a4ea523f778c8a38c3b04d22d/onnxsim-0.7.3-cp310-cp310-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:b652be967b2f9088f669b8305a9cca13fe7f50ae2d5d3e618593d6fdf652d83f", size = 3178797, upload-time = "2026-08-12T12:53:26.017Z" },
-    { url = "https://files.pythonhosted.org/packages/7f/5b/7ae51241fab5043033124eba0649efb4d23268778e43f904095d331168b7/onnxsim-0.7.3-cp310-cp310-win_amd64.whl", hash = "sha256:10493ad82cd2837c65e83c69a829076daa8b9f30616124871117153562419954", size = 3434165, upload-time = "2026-08-12T12:53:27.392Z" },
-    { url = "https://files.pythonhosted.org/packages/14/7c/2a9a7e17563e1aa774d92c067eee7a888cc5aef69e593f47f85c7af3fd26/onnxsim-0.7.3-cp311-cp311-macosx_13_0_arm64.whl", hash = "sha256:cb5cdc819b02ca3f33cf95642db19e33cf25057580f9649e37fc64adec1f27dc", size = 2937915, upload-time = "2026-08-12T12:53:28.89Z" },
-    { url = "https://files.pythonhosted.org/packages/9c/2a/194ad72be3f83455aed729b298aaf83af6b179ab359d9ee28bc21db9a165/onnxsim-0.7.3-cp311-cp311-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:ddafbf9c9414a67d16ac9ae5bdb3a1c6883577d120bfd7f08acdab41360fc886", size = 2851090, upload-time = "2026-08-12T12:53:30.243Z" },
-    { url = "https://files.pythonhosted.org/packages/d7/e8/c49c79c0d9f5487a07fba25f9dbbac535eacd79208b7a0710ad63cd4a3c5/onnxsim-0.7.3-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:231b14bad548b1fcc1c9d6ab234f2964d74321aed2226cc279a91dcea98b9ced", size = 3178633, upload-time = "2026-08-12T12:53:31.863Z" },
-    { url = "https://files.pythonhosted.org/packages/e3/9c/0fcc00310fea6ca0b0a1deed00fecdc8574bd399a170af5bb5602bd76b8b/onnxsim-0.7.3-cp311-cp311-win_amd64.whl", hash = "sha256:644c8a3cb5557729a9f29efa4993530173a523a99cc2c5b8796b8db40b94d8b2", size = 3433646, upload-time = "2026-08-12T12:53:33.385Z" },
-    { url = "https://files.pythonhosted.org/packages/21/a3/61211903e677f0f4d1d137db6c5cb1f836fd5363bd07be7bfc00304c724e/onnxsim-0.7.3-cp312-abi3-macosx_13_0_arm64.whl", hash = "sha256:a0ed6594974b7d69a52c3b21d8b6dc8290c68ee7826bfda498f30b63ba7c3260", size = 2935387, upload-time = "2026-08-12T12:53:35.063Z" },
-    { url = "https://files.pythonhosted.org/packages/51/d7/0137a4cde5165b1085e285965f19b3b9d0208236c196a754787b8cf8288a/onnxsim-0.7.3-cp312-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:5132571a323c07605a6d867c5a517f383b5bcc117d461afc5fceefdba0ef1a34", size = 2846204, upload-time = "2026-08-12T12:53:36.691Z" },
-    { url = "https://files.pythonhosted.org/packages/12/ce/3bd161619ba6829d8059af3a99e2ca5f2feb2684415b91be72d825e86969/onnxsim-0.7.3-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:88f40b0d3f434c19bf0629c17eb5aa3c8f788085b201c6ae8cda9d41b83ed7e3", size = 3175807, upload-time = "2026-08-12T12:53:38.065Z" },
-    { url = "https://files.pythonhosted.org/packages/06/5d/38a7c678e63fe727ec979e5579898b71ab153e7db187883d8d13be95da37/onnxsim-0.7.3-cp312-abi3-win_amd64.whl", hash = "sha256:7a911a3ce47bb8038a03ef5beae51c078f31ffafc21b48d4075b06735eabf9a3", size = 3431897, upload-time = "2026-08-12T12:53:39.708Z" },
-    { url = "https://files.pythonhosted.org/packages/56/c4/5288d896d92ab858a122504df02db7554aad70119f0415f98b78062a2be2/onnxsim-0.7.3-cp314-cp314t-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ce619a66d07a65c1ef250879571ba6bbb74a0d9c221d8eef2bb421e95c8c4f68", size = 3178725, upload-time = "2026-08-12T12:53:41.089Z" },
 ]
 
 [[package]]

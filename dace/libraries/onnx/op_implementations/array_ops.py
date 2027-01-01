@@ -7,7 +7,7 @@ operations. These operations handle shape manipulation, slicing, and other array
 
 The module contains:
 - Shape manipulation operations (Reshape, Flatten, Squeeze, Unsqueeze, Expand)
-- Slicing and indexing operations (Slice, SliceAllConstant, Gather)
+- Padding, slicing and indexing operations (Pad, Slice, SliceAllConstant, Gather)
 - Concatenation and splitting operations (Concat, Split)
 - Transposition operations (Transpose, EinsumTranspose)
 - Shape query operations (Shape)
@@ -34,6 +34,7 @@ from dace.libraries.onnx.op_implementations.utils import (
     program_for_node,
     python_pure_op_implementation,
 )
+from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.sdfg.nodes import Node
 from dace.sdfg.utils import in_desc_with_name, in_edge_with_name, out_desc_with_name
 from dace.transformation.onnx import constant_folding
@@ -275,6 +276,51 @@ def Reshape(data, reshaped):
 )
 def Flatten(input, output):
     output[:] = input.reshape(shape)
+
+
+@op_implementation(op="Pad", name="pure")
+class PurePad(ONNXForward):
+    """Constant padding with known, nonnegative widths on all dimensions."""
+
+    @staticmethod
+    def forward_can_be_applied(node: onnx_op.ONNXOp, state: SDFGState, sdfg: SDFG) -> bool:
+        if node.mode != "constant" or "axes" in node.in_connectors or "pads" not in node.in_connectors:
+            return False
+        if not hasattr(sdfg, "_parent_onnx_model"):
+            return False
+        pads = onnx_constant_or_none(sdfg, in_edge_with_name(node, state, "pads").src)
+        rank = len(in_desc_with_name(node, state, sdfg, "data").shape)
+        return isinstance(pads, list) and len(pads) == 2 * rank and all(p >= 0 for p in pads)
+
+    @staticmethod
+    def forward(node: onnx_op.ONNXOp, state: SDFGState, sdfg: SDFG) -> SDFG:
+        pads = onnx_constant_or_none(sdfg, in_edge_with_name(node, state, "pads").src)
+        constant_folding.remove_node_and_computation(sdfg, state, node, "pads")
+        nsdfg, fill_state, _, _ = empty_sdfg_for_node(sdfg, state, node, add_access_nodes=False)
+
+        fill = FillLibraryNode("pad_fill", value=0)
+        if "constant_value" in node.in_connectors:
+            fill_state.add_edge(
+                fill_state.add_read("constant_value"),
+                None,
+                fill,
+                fill.VALUE_CONNECTOR_NAME,
+                nsdfg.make_array_memlet("constant_value"),
+            )
+        fill_state.add_edge(
+            fill, fill.OUTPUT_CONNECTOR_NAME, fill_state.add_write("output"), None, nsdfg.make_array_memlet("output")
+        )
+
+        # ONNX stores all leading widths first, followed by all trailing widths.
+        copy_state = nsdfg.add_state_after(fill_state)
+        data = nsdfg.arrays["data"]
+        interior = subsets.Range([(p, p + size - 1, 1) for p, size in zip(pads, data.shape)])
+        copy_state.add_nedge(
+            copy_state.add_read("data"),
+            copy_state.add_write("output"),
+            dace.Memlet(data="data", subset=subsets.Range.from_array(data), other_subset=interior),
+        )
+        return nsdfg
 
 
 # ==============================================================================
