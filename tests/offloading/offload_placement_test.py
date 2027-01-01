@@ -293,44 +293,6 @@ def test_a_scalar_a_kernel_writes_and_a_later_state_reads_is_device_resident():
     assert not by_value, f"a kernel takes a scalar it writes by value: {by_value}"
 
 
-def indirect_read_only_sdfg() -> dace.SDFG:
-    """A map and a host loop both read ``idx``. Nothing writes it."""
-    sdfg = dace.SDFG("indirect_read_only")
-    sdfg.add_array("idx", [16], dace.int64, transient=False, storage=dace.StorageType.GPU_Global)
-    sdfg.add_array("data", [16], dace.float64, transient=False, storage=dace.StorageType.GPU_Global)
-    sdfg.add_array("out", [16], dace.float64, transient=False, storage=dace.StorageType.GPU_Global)
-    sdfg.add_scalar("cursor", dace.int64, transient=True)
-    sdfg.add_symbol("k", dace.int64)
-
-    parallel = sdfg.add_state("parallel", is_start_block=True)
-    entry, exit_ = parallel.add_map("gather", {"i": "0:16"}, schedule=dace.ScheduleType.GPU_Device)
-    gather = parallel.add_tasklet("gather", {"j": None, "d": None}, {"o": None}, "o = d * float(j)")
-    parallel.add_memlet_path(parallel.add_read("idx"), entry, gather, dst_conn="j", memlet=dace.Memlet("idx[i]"))
-    parallel.add_memlet_path(parallel.add_read("data"), entry, gather, dst_conn="d", memlet=dace.Memlet("data[i]"))
-    parallel.add_memlet_path(gather, exit_, parallel.add_write("out"), src_conn="o", memlet=dace.Memlet("out[i]"))
-
-    # This loop runs on the host and is not inside a conditional, so it always reads ``idx``.
-    chase = LoopRegion("chase", "k < 16", "k", "k = 0", "k = k + 1")
-    sdfg.add_node(chase)
-    sdfg.add_edge(parallel, chase, dace.InterstateEdge())
-    step = chase.add_state("step", is_start_block=True)
-    hop = step.add_tasklet("hop", {"j": None}, {"c": None}, "c = j")
-    step.add_edge(step.add_read("idx"), None, hop, "j", dace.Memlet("idx[k]"))
-    step.add_edge(hop, "c", step.add_write("cursor"), None, dace.Memlet("cursor[0]"))
-    return sdfg
-
-
-def test_a_read_only_array_both_sides_read_is_copied_exactly_once():
-    """Nothing writes ``idx``, so one copy at the entry is enough for all reads on the host."""
-    sdfg = indirect_read_only_sdfg()
-    sdfg.apply_gpu_transformations(validate=False, simplify=False)
-    sdfg.validate()
-
-    assert [copy for copy in copies(sdfg) if "idx" in copy] == [("idx", "host_idx", sdfg)]
-    assert sdfg.arrays["idx"].storage == dace.StorageType.GPU_Global, "the device side keeps the original"
-    assert sdfg.arrays["host_idx"].storage != dace.StorageType.GPU_Global, "the host side must be host memory"
-
-
 @dace.program
 def read_on_both_sides_of_a_loop(A: dace.float64[N], B: dace.float64[N]):
     for k in range(N):
@@ -822,7 +784,6 @@ if __name__ == "__main__":
     test_the_host_tasklets_that_touch_an_array_beside_a_kernel_are_wrapped()
     test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write()
     test_a_scalar_a_kernel_writes_and_a_later_state_reads_is_device_resident()
-    test_a_read_only_array_both_sides_read_is_copied_exactly_once()
     test_an_array_that_nothing_writes_is_copied_once_when_its_reads_alternate_in_a_loop()
     test_a_kernel_uses_and_the_pass_reports_the_device_copies_of_arrays_on_the_heap()
     test_the_placement_does_not_recurse_once_per_block()

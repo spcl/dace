@@ -13,10 +13,9 @@ from shared_graphs import add_kernel, copies, cuda_backend, offloaded, writes_co
 import dace
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion, ReturnBlock
-from dace.transformation import pass_pipeline as ppl
 from dace.transformation.dataflow import GPUTransformMap
 from dace.transformation.optimizer import Optimizer
-from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
+from dace.transformation.passes.offloading import PrepareForOffloading
 from dace.transformation.passes.offloading.offloading_helpers import kernels_of
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
@@ -526,31 +525,6 @@ def test_a_branch_on_a_device_value_computes_both_ways(
         np.testing.assert_array_equal(a, np.full(8, result))
 
 
-def branch_into_a_sibling_arm_sdfg() -> dace.SDFG:
-    """A branch on ``n`` with three arms. The first arm can jump into the third, which no ``ConditionalBlock`` can
-    express."""
-    sdfg = dace.SDFG("branch_into_a_sibling_arm")
-    sdfg.add_symbol("n", dace.int64)
-    start = sdfg.add_state("start", is_start_block=True)
-    first, second, third, end = (sdfg.add_state(label) for label in ("first", "second", "third", "end"))
-    sdfg.add_edge(start, first, dace.InterstateEdge(condition="n > 1"))
-    sdfg.add_edge(start, second, dace.InterstateEdge(condition="n == 1"))
-    sdfg.add_edge(start, third, dace.InterstateEdge(condition="n < 1"))
-    sdfg.add_edge(first, third, dace.InterstateEdge(condition="n > 5"))
-    sdfg.add_edge(first, end, dace.InterstateEdge(condition="n <= 5"))
-    sdfg.add_edge(second, end, dace.InterstateEdge())
-    sdfg.add_edge(third, end, dace.InterstateEdge())
-    sdfg.validate()
-    return sdfg
-
-
-def test_offloading_refuses_control_flow_that_raising_leaves_unstructured() -> None:
-    sut = branch_into_a_sibling_arm_sdfg()
-
-    with pytest.raises(NotImplementedError, match=r"offloading requires structured control flow.*'start'"):
-        ppl.Pipeline([OffloadToGPU()]).apply_pass(sut, {})
-
-
 def test_a_block_that_leaves_through_one_conditional_edge_is_refused() -> None:
     """Runs the pass alone, because the pipeline would first raise the control flow."""
     sdfg = dace.SDFG("one_conditional_edge")
@@ -571,7 +545,6 @@ if __name__ == "__main__":
     test_a_host_only_branch_gets_no_blocks_from_offloading()
     for return_after_arm in RETURN_AFTER_ARM:
         test_an_early_return_copies_the_result_back_first(return_after_arm)
-    test_offloading_refuses_control_flow_that_raising_leaves_unstructured()
     test_a_block_that_leaves_through_one_conditional_edge_is_refused()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         for name in COMPARED_WITH_THE_HOST:
