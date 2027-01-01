@@ -213,6 +213,15 @@ def test_ufunc_sign_c(A: dace.complex64[10]):
     return np.sign(A)
 
 
+def test_ufunc_sign_complex_axes():
+    @dace.program
+    def complex_sign(A: dace.complex64[7]):
+        return np.sign(A)
+
+    values = np.array([1, -1, 2j, -2j, 0, 3 + 4j, -3 - 4j], dtype=np.complex64)
+    np.testing.assert_allclose(complex_sign(values), np.sign(values))
+
+
 @compare_numpy_output(check_dtype=True)
 def test_ufunc_sign_f(A: dace.float32[10]):
     return np.sign(A)
@@ -1291,6 +1300,7 @@ if __name__ == "__main__":
     test_ufunc_rint_f()
     test_ufunc_rint_u()
     test_ufunc_sign_c()
+    test_ufunc_sign_complex_axes()
     test_ufunc_sign_f()
     test_ufunc_sign_u()
     test_ufunc_heaviside_cc()
