@@ -34,9 +34,9 @@ from dace.sdfg.state import (
     ReturnBlock,
     SDFGState,
     UnstructuredControlFlow,
+    last_condition_negates_the_others,
 )
 from dace.transformation.passes.analysis import StateReachability
-from dace.transformation.passes.simplification.control_flow_raising import negates_conditions
 
 NODE_TO_SCOPE_TYPE = {
     dace.nodes.MapEntry: tn.MapScope,
@@ -662,8 +662,7 @@ def _always_takes_an_edge(edges: list[gr.Edge[InterstateEdge]]) -> bool:
     """
     if any(edge.data.is_unconditional() for edge in edges):
         return True
-    conditions = [edge.data.condition_sympy() for edge in edges]
-    return len(conditions) > 1 and negates_conditions(conditions[-1], conditions[:-1])
+    return last_condition_negates_the_others(tuple(edge.data.condition.as_string for edge in edges))
 
 
 def _edge_assignments(edge: gr.Edge[InterstateEdge]) -> list[tn.ScheduleTreeNode]:

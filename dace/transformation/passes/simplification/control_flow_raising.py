@@ -18,7 +18,7 @@ from dace.transformation import pass_pipeline as ppl
 from dace.transformation.interstate.loop_lifting import LoopLifting
 
 
-def negates_conditions(condition: sympy.Basic, previous: list[sympy.Basic]) -> bool:
+def _negates(condition: sympy.Basic, previous: list[sympy.Basic]) -> bool:
     """Whether ``condition`` is the negation of the disjunction of the ``previous`` branch conditions (an else
     branch). Conditions that are not sympy Booleans (e.g., ``AND`` from a Python ``and``) never are."""
     if not previous or not all(isinstance(c, sympy.logic.boolalg.Boolean) for c in [condition, *previous]):
@@ -170,9 +170,7 @@ class ControlFlowRaising(ppl.Pass):
                         branch = ControlFlowRegion(branch_name, sdfg)
 
                         if not oe.data.is_unconditional():
-                            if i == len(oedges) - 1 and negates_conditions(
-                                oe.data.condition_sympy(), previous_conditions
-                            ):
+                            if i == len(oedges) - 1 and _negates(oe.data.condition_sympy(), previous_conditions):
                                 if uncond_generated:
                                     warnings.warn(
                                         f"Control flow raising: Found multiple unconditional branches in {block.label}"
