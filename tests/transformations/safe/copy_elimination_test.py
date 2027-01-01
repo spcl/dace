@@ -157,6 +157,44 @@ def test_copy_into_a_strided_destination_is_eliminated():
     assert numpy.allclose(run_copy_out(sdfg)[1], reference)
 
 
+@pytest.mark.parametrize("shape, index", [((1, N), "0, i"), ((N, 1), "i, 0"), ((1, N, 1), "0, i, 0")])
+def test_copy_with_dimensions_of_size_one_is_eliminated(shape: tuple, index: str):
+    """
+    A transient that has dimensions of a single element which the copied region does not have holds the same
+    elements in the same order: it gives way to the region.
+    """
+    sdfg = SDFG("copy_with_unit_dimensions_" + str(len(shape)) + str(shape.index(N)))
+    sdfg.add_array("A", [N + 4], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_transient("window", list(shape), dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    window = state.add_access("window")
+    state.add_edge(state.add_read("A"), None, window, None, Memlet("A[2:N + 2]"))
+    state.add_mapped_tasklet(
+        "scale",
+        {"i": "0:N"},
+        {"value": Memlet(f"window[{index}]")},
+        "scaled = 3 * value + i",
+        {"scaled": Memlet("B[i]")},
+        input_nodes={"window": window},
+        external_edges=True,
+    )
+    sdfg.validate()
+
+    def check() -> None:
+        sdfg.validate()
+        A = numpy.random.default_rng(4).random(9)
+        B = numpy.zeros(5)
+        sdfg(A=A, B=B, N=5)
+        assert numpy.allclose(B, 3 * A[2:7] + numpy.arange(5))
+
+    check()
+    assert eliminate_container(sdfg, "window") is True
+    assert "window" not in sdfg.arrays
+    assert [str(edge.data) for edge in state.edges() if isinstance(edge.dst, nodes.Tasklet)] == ["A[i + 2]"]
+    check()
+
+
 def test_source_written_after_the_copy_is_refused():
     """``A`` is overwritten in the same state, in no order with the readers of the copy."""
     sdfg, state = make_copy_in_program("copy_in_source_overwritten")
@@ -473,6 +511,9 @@ if __name__ == "__main__":
     test_copy_of_a_row_is_eliminated()
     test_copy_into_a_destination_becomes_a_view_and_is_inlined()
     test_copy_into_a_strided_destination_is_eliminated()
+    test_copy_with_dimensions_of_size_one_is_eliminated((1, N), "0, i")
+    test_copy_with_dimensions_of_size_one_is_eliminated((N, 1), "i, 0")
+    test_copy_with_dimensions_of_size_one_is_eliminated((1, N, 1), "0, i, 0")
     test_source_written_after_the_copy_is_refused()
     test_destination_read_by_the_writers_is_refused()
     test_container_used_elsewhere_is_refused()

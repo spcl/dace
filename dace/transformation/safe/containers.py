@@ -247,12 +247,15 @@ class Region:
     :param subset: The region.
     :param dimensions: For every dimension of the region, the dimension of the other container that runs along it,
                        or None for a dimension of the region with a single element.
+    :param rank: The number of dimensions of the other container. Those that run along no dimension of the region
+                 have a single element.
     """
 
-    def __init__(self, container: str, subset: subsets.Range, dimensions: list[int | None]) -> None:
+    def __init__(self, container: str, subset: subsets.Range, dimensions: list[int | None], rank: int) -> None:
         self.container = container
         self.subset = subset
         self.dimensions = dimensions
+        self.rank = rank
 
     def translate(self, subset: subsets.Subset) -> subsets.Range | Refusal:
         """
@@ -263,7 +266,7 @@ class Region:
         """
         if not isinstance(subset, subsets.Range) or any(tile_size != 1 for tile_size in subset.tile_sizes):
             return Refusal("The subset is not a plain range", subset)
-        if len(subset.ranges) != sum(1 for dimension in self.dimensions if dimension is not None):
+        if len(subset.ranges) != self.rank:
             return Refusal("The subset does not have the dimensions of its container", subset)
         translated = []
         for (begin, _, step), dimension in zip(self.subset.ranges, self.dimensions):
@@ -286,7 +289,8 @@ class Region:
         for position, dimension in enumerate(self.dimensions):
             if dimension is not None:
                 strides[dimension] = descriptor.strides[position] * self.subset.ranges[position][2]
-        return [strides[dimension] for dimension in sorted(strides)]
+        # A dimension with a single element is never stepped along: any stride does
+        return [strides.get(dimension, 1) for dimension in range(self.rank)]
 
     def has_layout_of(self, replaced: data.Data, descriptor: data.Data) -> bool:
         """
@@ -315,10 +319,14 @@ def region_for(replaced: data.Data, container: str, subset: subsets.Subset) -> R
     """
     if not isinstance(subset, subsets.Range) or any(tile_size != 1 for tile_size in subset.tile_sizes):
         return Refusal("The region is not a plain range", subset)
+    # The dimensions with more than one element must agree in their order. A dimension with a single element may
+    # be on either side only: it does not change which element comes after which.
     shape = list(replaced.shape)
     dimensions: list[int | None] = []
     matched = 0
     for size in subset.size():
+        while matched < len(shape) and not same_value(size, shape[matched]) and same_value(shape[matched], 1):
+            matched += 1
         if matched < len(shape) and same_value(size, shape[matched]):
             dimensions.append(matched)
             matched += 1
@@ -326,9 +334,9 @@ def region_for(replaced: data.Data, container: str, subset: subsets.Subset) -> R
             dimensions.append(None)
         else:
             return Refusal("The region is not known to have the shape of the container", subset, shape)
-    if matched != len(shape):
+    if not all(same_value(size, 1) for size in shape[matched:]):
         return Refusal("The region is not known to have the shape of the container", subset, shape)
-    return Region(container, subset, dimensions)
+    return Region(container, subset, dimensions, len(shape))
 
 
 def single_access_node(sdfg: SDFG, name: str) -> tuple[SDFGState, nodes.AccessNode] | Refusal:
