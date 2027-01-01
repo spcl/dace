@@ -9,7 +9,7 @@ import numpy
 import pytest
 
 import dace
-from dace import SDFG, Memlet, SDFGState, serialize
+from dace import SDFG, Memlet, SDFGState, serialize, subsets
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation import pass_pipeline as ppl
@@ -37,7 +37,7 @@ class SplitOffFirstDimension(transformation.TransactionalSingleStateTransformati
         return safe_maps.split_map(graph, self.map_entry, 1)
 
 
-class UnrollThenSplit(transformation.TransactionalSingleStateTransformation):
+class NarrowThenSplit(transformation.TransactionalSingleStateTransformation):
     """A transformation that changes the program directly before it finds out whether it applies."""
 
     map_entry = transformation.PatternNode(nodes.MapEntry)
@@ -47,17 +47,17 @@ class UnrollThenSplit(transformation.TransactionalSingleStateTransformation):
         return [sdutil.node_path_graph(cls.map_entry)]
 
     def apply(self, graph: SDFGState, sdfg: SDFG) -> Any:
-        self.map_entry.map.unroll = True
+        self.map_entry.map.range = subsets.Range([(1, end, step) for _, end, step in self.map_entry.map.range.ranges])
         return safe_maps.split_map(graph, self.map_entry, 1)
 
 
-class ClaimsToBeCertified(UnrollThenSplit):
+class ClaimsToBeCertified(NarrowThenSplit):
     """The same transformation, with a claim that it does not keep."""
 
     certified = True
 
 
-class UnrollAfterSplit(transformation.TransactionalSingleStateTransformation):
+class NarrowAfterSplit(transformation.TransactionalSingleStateTransformation):
     """A certified transformation that changes an object directly after a safe change has changed it."""
 
     certified = True
@@ -72,12 +72,15 @@ class UnrollAfterSplit(transformation.TransactionalSingleStateTransformation):
         split = safe_maps.split_map(graph, self.map_entry, 1)
         if isinstance(split, Refusal):
             return split
-        self.map_entry.map.unroll = True
+        self.map_entry.map.range = subsets.Range([(1, end, step) for _, end, step in self.map_entry.map.range.ranges])
         return split
 
 
 class NameAndScheduleAroundSplit(transformation.TransactionalSingleStateTransformation):
-    """A certified transformation that sets labels and schedules itself, before and after a safe change."""
+    """
+    A certified transformation that sets attributes which are not part of what the program computes itself, before
+    and after a safe change: labels, schedules, diagnostics and hints for code generation.
+    """
 
     certified = True
 
@@ -89,12 +92,15 @@ class NameAndScheduleAroundSplit(transformation.TransactionalSingleStateTransfor
 
     def apply(self, graph: SDFGState, sdfg: SDFG) -> Any:
         self.map_entry.map.label = "outer"
+        self.map_entry.map.unroll_factor = 2
+        self.map_entry.map.instrument = dace.InstrumentationType.Timer
         split = safe_maps.split_map(graph, self.map_entry, 1)
         if isinstance(split, Refusal):
             return split
         outer_entry, inner_entry = split
         outer_entry.map.schedule = dace.ScheduleType.Sequential
         inner_entry.map.label = "inner"
+        inner_entry.map.debuginfo = None
         return split
 
 
@@ -182,10 +188,10 @@ def test_refusal_reaches_the_caller():
 def test_changes_before_a_refusal_or_an_error_are_undone():
     sdfg, state, map_entry = make_program("undone_changes", dimensions=1)
     before = serialize.dumps(sdfg.to_json())
-    assert not UnrollThenSplit.can_be_applied_to(sdfg, map_entry=map_entry)
+    assert not NarrowThenSplit.can_be_applied_to(sdfg, map_entry=map_entry)
     with pytest.raises(safe.RefusedError):
-        UnrollThenSplit.apply_to(sdfg, verify=False, map_entry=map_entry)
-    assert map_entry.map.unroll is False
+        NarrowThenSplit.apply_to(sdfg, verify=False, map_entry=map_entry)
+    assert str(map_entry.map.range) == "0:N"
     with pytest.raises(KeyError):
         FailsHalfway.apply_to(sdfg, verify=False, map_entry=map_entry)
     assert serialize.dumps(sdfg.to_json()) == before
@@ -195,12 +201,12 @@ def test_certified_transformation_must_not_change_the_program_directly():
     sdfg, state, map_entry = make_program("certified_claim")
     before = serialize.dumps(sdfg.to_json())
     # Without the claim, the transformation applies; asking does not change the program
-    assert UnrollThenSplit.can_be_applied_to(sdfg, map_entry=map_entry)
+    assert NarrowThenSplit.can_be_applied_to(sdfg, map_entry=map_entry)
     with pytest.raises(safe.UncertifiedChangeError, match="ClaimsToBeCertified changed the program outside of safe"):
         ClaimsToBeCertified.apply_to(sdfg, verify=False, map_entry=map_entry)
     # Also where a safe change has changed the same object before
-    with pytest.raises(safe.UncertifiedChangeError, match="UnrollAfterSplit"):
-        UnrollAfterSplit.apply_to(sdfg, verify=False, map_entry=map_entry)
+    with pytest.raises(safe.UncertifiedChangeError, match="NarrowAfterSplit"):
+        NarrowAfterSplit.apply_to(sdfg, verify=False, map_entry=map_entry)
     assert serialize.dumps(sdfg.to_json()) == before
 
 
@@ -211,13 +217,13 @@ def test_checking_direct_changes():
     assert direct_changes == []
 
     with safe.checking_direct_changes() as direct_changes:
-        assert UnrollThenSplit.can_be_applied_to(sdfg, map_entry=map_entry)
-    assert [(name, changed) for name, changed in direct_changes] == [("UnrollThenSplit", map_entry.map)]
+        assert NarrowThenSplit.can_be_applied_to(sdfg, map_entry=map_entry)
+    assert [(name, changed) for name, changed in direct_changes] == [("NarrowThenSplit", map_entry.map)]
 
     before = serialize.dumps(sdfg.to_json())
     with safe.checking_direct_changes(strict=True):
         with pytest.raises(safe.UncertifiedChangeError):
-            UnrollThenSplit.apply_to(sdfg, verify=False, map_entry=map_entry)
+            NarrowThenSplit.apply_to(sdfg, verify=False, map_entry=map_entry)
     assert serialize.dumps(sdfg.to_json()) == before
 
     # Labels and schedules are not part of what a program computes: setting them is not a direct change

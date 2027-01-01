@@ -8,11 +8,32 @@ from typing import Any
 
 from typing_extensions import Self
 
-from dace import SDFG, journal, serialize
+from dace import SDFG, data, journal, serialize
 from dace.sdfg import nodes
+from dace.sdfg.state import ControlFlowBlock, LoopRegion
 
-#: The attributes of nodes and scopes that say how a program is named and run, not what it computes.
-FREE_ATTRIBUTES = frozenset({"_label", "_schedule"})
+#: Attributes of any object that identify it or serve diagnostics. They are not part of what a program computes.
+FREE_ATTRIBUTES_OF_ANY_OBJECT = frozenset(
+    {
+        "_debuginfo",
+        "_guid",
+        "_instrument",
+        "_instrument_condition",
+        "_symbol_instrument",
+        "_symbol_instrument_condition",
+        "_is_collapsed",
+    }
+)
+
+#: Attributes of certain objects that say how a program is named and run, not what it computes: by the types of
+#: the objects that have them.
+FREE_ATTRIBUTES: tuple[tuple[tuple[type, ...], frozenset[str]], ...] = (
+    ((nodes.Node, nodes.Map, nodes.Consume), frozenset({"_label", "_schedule", "_location", "_gpu_stream_id"})),
+    ((nodes.Map, LoopRegion), frozenset({"_unroll", "_unroll_factor"})),
+    ((nodes.NestedSDFG,), frozenset({"_no_inline"})),
+    ((data.Array,), frozenset({"_alignment"})),
+    ((data.Data, ControlFlowBlock), frozenset({"_location"})),
+)
 
 #: Stands for an attribute that an object does not have.
 MISSING = object()
@@ -42,8 +63,8 @@ def changes_computation(element: Any, before: tuple[Any, Any] | None, after: tup
     :param element: The object.
     :param before: Its attributes and items at one time, or None for a collection that gained or lost an item.
     :param after: Its attributes and items at a later time.
-    :return: False if nothing differs, or if the object is a node or scope of which only the label and the
-             schedule differ.
+    :return: False if nothing differs, or only attributes that are not part of what a program computes
+             (:data:`FREE_ATTRIBUTES_OF_ANY_OBJECT`, :data:`FREE_ATTRIBUTES`).
     """
     if before is None or after is None:
         return True
@@ -57,8 +78,10 @@ def changes_computation(element: Any, before: tuple[Any, Any] | None, after: tup
         for name in attributes_before.keys() | attributes_after.keys()
         if attributes_before.get(name, MISSING) is not attributes_after.get(name, MISSING)
     }
-    if isinstance(element, (nodes.Node, nodes.Map, nodes.Consume)):
-        differing -= FREE_ATTRIBUTES
+    differing -= FREE_ATTRIBUTES_OF_ANY_OBJECT
+    for types, names in FREE_ATTRIBUTES:
+        if isinstance(element, types):
+            differing -= names
     return bool(differing)
 
 
@@ -155,8 +178,9 @@ class Transaction:
         """
         Lists the objects that were changed since the transaction began (or since its last rollback) by code that
         is not a safe change: everything that was not changed inside of a transaction that vouches for its
-        changes. The labels and the schedules of nodes and scopes do not count: they are not part of what a program
-        computes, and may be set directly.
+        changes. Attributes that are not part of what a program computes do not count, and may be set directly:
+        the labels and schedules of nodes and scopes, what serves diagnostics, and what only says how code is run
+        (:data:`FREE_ATTRIBUTES_OF_ANY_OBJECT`, :data:`FREE_ATTRIBUTES`).
 
         :return: The objects, each once, in the order of their first such change.
         """

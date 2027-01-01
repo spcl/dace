@@ -112,8 +112,8 @@ def checking_direct_changes(strict: bool = False) -> Iterator[list[tuple[str, An
     """
     Collects the changes that transactional code makes to a program outside of safe changes, inside the ``with``
     block: direct calls of the methods of SDFGs, states, nodes and properties, instead of calls of safe changes.
-    Code without such changes is as safe as the safe changes that it calls. Setting the label or the schedule of a
-    node or scope is not such a change: neither is part of what a program computes.
+    Code without such changes is as safe as the safe changes that it calls. Setting an attribute that is not part of
+    what a program computes, such as a label, a schedule or an instrumentation, is not such a change.
 
     A change is listed for every transactional function around it that is not itself a safe change. A change that
     is not reported to the journal at all cannot be seen here; ``Transaction(check_rollback=True)`` finds those.

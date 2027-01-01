@@ -81,7 +81,8 @@ class Pass:
     """
 
     #: True if the pass or transformation changes programs through safe changes only (the functions of
-    #: :mod:`dace.transformation.safe`; labels and schedules may be set directly), so that it cannot change what a
+    #: :mod:`dace.transformation.safe`; attributes that are not part of what a program computes may be set
+    #: directly), so that it cannot change what a
     #: program computes. A class that says so
     #: must extend :class:`TransactionalPass` or a transactional transformation class, which enforce it. Every
     #: other pass and transformation is uncertified: it may be correct, but nothing checks that it is.
