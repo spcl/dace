@@ -139,6 +139,82 @@ def split_read_access_node(
     return new_node
 
 
+def is_state_level_write(state: SDFGState, node: nodes.Node) -> bool:
+    """
+    Tells whether a node is an access node at the top level of a state that the state only writes to.
+
+    :param state: The state that contains the node.
+    :param node: The node.
+    :return: True if the node is an access node outside of every scope, with incoming edges that carry data into
+             the container (not edges that set a reference or connect a view) and without outgoing edges.
+    """
+    return (
+        isinstance(node, nodes.AccessNode)
+        and state.out_degree(node) == 0
+        and state.entry_node(node) is None
+        and all(edge.dst_conn is None and not edge.data.is_empty() for edge in state.in_edges(node))
+    )
+
+
+@atom
+def merge_write_access_nodes(state: SDFGState, kept: nodes.AccessNode, merged: nodes.AccessNode) -> bool | Refusal:
+    """
+    Makes one access node of two that stand for the same container, where the state only writes to both.
+
+    An access node without outgoing edges orders nothing after itself: it says where the data of its incoming
+    memlets goes. Which nodes run before which others is the same with one such node as with two, and so is what
+    each of them writes.
+
+    :param state: The state that contains the two nodes.
+    :param kept: The access node that takes over the incoming edges.
+    :param merged: The access node that is removed.
+    :return: True, or the reason for which the nodes cannot be merged.
+    """
+    if kept is merged:
+        return Refusal("The two access nodes are the same node", kept)
+    for node in (kept, merged):
+        if not is_state_level_write(state, node):
+            return Refusal("The node is not an access node that the state only writes to, outside of any scope", node)
+    if kept.data != merged.data:
+        return Refusal("The two access nodes stand for different containers", kept, merged)
+    if kept.setzero != merged.setzero:
+        return Refusal("Only one of the two access nodes sets the container to zero", kept, merged)
+    for edge in state.in_edges(merged):
+        state.remove_edge(edge)
+        state.add_edge(edge.src, edge.src_conn, kept, edge.dst_conn, edge.data)
+    state.remove_node(merged)
+    return True
+
+
+@atom
+def split_write_access_node(
+    state: SDFGState, node: nodes.AccessNode, edges: Sequence[graph.MultiConnectorEdge]
+) -> nodes.AccessNode | Refusal:
+    """
+    Gives some of the incoming edges of an access node that the state only writes to an access node of their own.
+    The reverse of :func:`merge_write_access_nodes`.
+
+    :param state: The state that contains the node.
+    :param node: The access node.
+    :param edges: The incoming edges of the node that move to the new access node.
+    :return: The new access node, or the reason for which the node cannot be split.
+    """
+    if not is_state_level_write(state, node):
+        return Refusal("The node is not an access node that the state only writes to, outside of any scope", node)
+    incoming = state.in_edges(node)
+    for edge in edges:
+        if not any(edge is candidate for candidate in incoming):
+            return Refusal("The edge does not enter the access node", edge, node)
+    if len({id(edge) for edge in edges}) != len(edges):
+        return Refusal("An edge is given twice", *edges)
+    new_node = state.add_access(node.data)
+    new_node.setzero = node.setzero
+    for edge in edges:
+        state.remove_edge(edge)
+        state.add_edge(edge.src, edge.src_conn, new_node, edge.dst_conn, edge.data)
+    return new_node
+
+
 def same_value(first: symbolic.SymbolicType, second: symbolic.SymbolicType) -> bool:
     """
     Tells whether two expressions are known to have the same value.

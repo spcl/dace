@@ -7,10 +7,14 @@ import dace
 from dace import SDFG, InterstateEdge, Memlet, SDFGState, serialize, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
+from dace.transformation.dataflow import MergeSourceSinkArrays
+from dace.transformation.safe.composition import checking_direct_changes
 from dace.transformation.safe.containers import (
     merge_read_access_nodes,
+    merge_write_access_nodes,
     remove_unused_container,
     split_read_access_node,
+    split_write_access_node,
 )
 from dace.transformation.safe.names import rename_container, rename_symbol, substitute_definition
 
@@ -179,6 +183,85 @@ def test_merge_and_split_read_access_nodes_refuse():
     take.add_in_connector("unused_value")
     state.add_edge(read_of_other_container, None, take, "unused_value", Memlet("C[0]"))
     assert "different containers" in str(merge_read_access_nodes(state, kept, read_of_other_container))
+
+
+def make_program_with_two_writes(name: str) -> tuple[SDFG, SDFGState, list[nodes.AccessNode]]:
+    """Builds an SDFG whose state writes ``B[1:N]`` in a map and ``B[0]`` in a tasklet, through two access nodes."""
+    sdfg = SDFG(name)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    source = state.add_read("A")
+    state.add_mapped_tasklet(
+        "triple",
+        {"i": "1:N"},
+        {"value": Memlet("A[i]")},
+        "result = 3 * value",
+        {"result": Memlet("B[i]")},
+        input_nodes={"A": source},
+        external_edges=True,
+    )
+    negate = state.add_tasklet("negate", {"value"}, {"result"}, "result = -value")
+    state.add_edge(source, None, negate, "value", Memlet("A[0]"))
+    state.add_edge(negate, "result", state.add_write("B"), None, Memlet("B[0]"))
+    sdfg.validate()
+    writes = [node for node in state.nodes() if isinstance(node, nodes.AccessNode) and node.data == "B"]
+    return sdfg, state, writes
+
+
+def check_two_writes_result(sdfg: SDFG) -> None:
+    sdfg.validate()
+    A = numpy.random.default_rng(6).random(7)
+    B = numpy.zeros(7)
+    sdfg(A=A, B=B, N=7)
+    assert numpy.allclose(B[1:], 3 * A[1:])
+    assert B[0] == -A[0]
+
+
+def test_merge_and_split_write_access_nodes():
+    sdfg, state, (kept, merged) = make_program_with_two_writes("merge_and_split_writes")
+    check_two_writes_result(sdfg)
+    assert merge_write_access_nodes(state, kept, merged) is True
+    assert merged not in state.nodes()
+    assert state.in_degree(kept) == 2
+    check_two_writes_result(sdfg)
+
+    moved = [edge for edge in state.in_edges(kept) if isinstance(edge.src, nodes.Tasklet)]
+    new_node = split_write_access_node(state, kept, moved)
+    assert new_node.data == "B"
+    assert state.in_degree(kept) == 1 and state.in_degree(new_node) == 1
+    check_two_writes_result(sdfg)
+
+
+def test_merge_and_split_write_access_nodes_refuse():
+    sdfg, state, (kept, merged) = make_program_with_two_writes("merge_and_split_writes_refuse")
+    read = next(node for node in state.nodes() if isinstance(node, nodes.AccessNode) and node.data == "A")
+    before = serialize.dumps(sdfg.to_json())
+    assert "the same node" in str(merge_write_access_nodes(state, kept, kept))
+    assert "only writes to" in str(merge_write_access_nodes(state, kept, read))
+    assert "only writes to" in str(split_write_access_node(state, read, []))
+    assert "does not enter the access node" in str(split_write_access_node(state, kept, state.in_edges(merged)))
+    merged.setzero = True
+    assert "sets the container to zero" in str(merge_write_access_nodes(state, kept, merged))
+    merged.setzero = False
+    assert serialize.dumps(sdfg.to_json()) == before
+
+
+def test_merge_source_sink_arrays_is_certified():
+    """The transformation merges all read nodes and all write nodes of a container, through safe changes only."""
+    sdfg, state, _ = make_program_with_two_writes("merge_source_sink_writes")
+    assert MergeSourceSinkArrays.certified
+    with checking_direct_changes() as direct_changes:
+        assert sdfg.apply_transformations_repeated(MergeSourceSinkArrays) == 1
+    assert direct_changes == []
+    assert sum(1 for node in state.data_nodes() if node.data == "B") == 1
+    check_two_writes_result(sdfg)
+
+    sdfg, state, _ = make_program_with_two_reads("merge_source_sink_reads")
+    assert sdfg.apply_transformations_repeated(MergeSourceSinkArrays) == 1
+    assert sum(1 for node in state.data_nodes() if node.data == "A") == 1
+    check_two_reads_result(sdfg)
+    assert sdfg.apply_transformations_repeated(MergeSourceSinkArrays) == 0
 
 
 def test_rename_container():
@@ -369,6 +452,9 @@ if __name__ == "__main__":
     test_remove_unused_container_refuses_used_containers()
     test_merge_and_split_read_access_nodes()
     test_merge_and_split_read_access_nodes_refuse()
+    test_merge_and_split_write_access_nodes()
+    test_merge_and_split_write_access_nodes_refuse()
+    test_merge_source_sink_arrays_is_certified()
     test_rename_container()
     test_rename_container_refuses()
     test_rename_refuses_name_in_code_of_another_language()
