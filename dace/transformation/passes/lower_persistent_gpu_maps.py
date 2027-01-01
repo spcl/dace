@@ -157,6 +157,7 @@ def lower_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> int:
         for _, name, desc in body.arrays_recursive()
         if desc.transient
         and desc.storage == dtypes.StorageType.GPU_Global
+        and isinstance(desc, data.Array)
         and not isinstance(desc, (data.View, data.Reference))
     ]
     if shared:
