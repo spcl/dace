@@ -7,7 +7,9 @@ from ordered_set import OrderedSet
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, data, dtypes, subsets
 from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.memlet_utils import memlet_to_map
+from dace.sdfg.state import LoopRegion
 from dace.transformation.helpers import isolate_nested_sdfg, nest_state_subgraph, reconnect_edge_through_map
 from dace.transformation.passes.fusion_inline import InlineSDFGs
 from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
@@ -62,8 +64,7 @@ def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: Ordere
                 used, end = locations.used_by_node(state, node), node
             else:
                 continue
-            edges = [*state.in_edges(node), *state.out_edges(end)]
-            used |= OrderedSet(edge.data.data for edge in edges if not edge.data.is_empty())
+            used |= data_of([*state.in_edges(node), *state.out_edges(end)])
             if used & names or helpers.is_callback_tasklet(node, callbacks) or node.guid in host_maps:
                 kept.add(node)
     return kept
@@ -93,45 +94,78 @@ def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
 def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
     """Wraps each tasklet that shares data with a kernel of its state in a map with one iteration.
 
-    In a loop, the kernels of the outermost loop count too, unless the state contains one of ``host_nodes``. Host code
-    between the kernels of a loop would move whole arrays in every iteration.
+    In a loop, a tasklet also becomes a kernel if it shares an array that the loop writes with a kernel anywhere in the
+    outermost loop. On the host, it would move the whole array in every iteration. This does not apply to states with
+    one of ``host_nodes``.
 
     :return: True if the function wrapped a tasklet.
     """
     locations = Locations(sdfg)
-    # A scalar that a kernel writes is on the device in every state. The kernel cannot return it to the host by value.
+    # A kernel cannot return a scalar by value, so tasklets that use such a scalar become kernels too.
     written = helpers.scalars_written_by_kernels(sdfg)
-    on_device: dict[SDFGState, OrderedSet[str]] = {}
-    pending: list[tuple[SDFGState, nodes.Tasklet, OrderedSet[str]]] = []
     in_kernels = {
         state: OrderedSet(
             name for kernel in helpers.kernels_of(state) for name in locations.used_by_kernel(state, kernel)
         )
         for state in sdfg.states()
     }
-    for state, used in in_kernels.items():
-        loops = enclosing_loops(state)
-        if loops and not any(node in host_nodes for node in state.nodes()):
-            used = OrderedSet(name for other in loops[-1].states() for name in in_kernels[other])
-        if not used and not helpers.kernels_of(state):
-            continue
-        on_device[state] = OrderedSet(used)
-        for node in state.scope_children()[None]:
-            if isinstance(node, nodes.Tasklet):
-                names = OrderedSet(edge.data.data for edge in state.all_edges(node) if not edge.data.is_empty())
-                pending.append((state, node, names | locations.used_by_node(state, node)))
+    on_host = helpers.control_flow_reads(sdfg)
+    outermost: dict[SDFGState, LoopRegion] = {}
+    for state in in_kernels:
+        if any(node in host_nodes for node in state.nodes()):
+            on_host |= OrderedSet(node.data for node in state.data_nodes())
+        elif loops := enclosing_loops(state):
+            outermost[state] = loops[-1]
+    changed = {
+        loop: OrderedSet(node.data for state in loop.states() for node in state.data_nodes() if node.has_writes(state))
+        for loop in OrderedSet(outermost.values())
+    }
+    shared = {
+        loop: OrderedSet(name for state in loop.states() for name in in_kernels[state]) & names
+        for loop, names in changed.items()
+    }
+    copied = [
+        (loop, names & changed[loop])
+        for state, loop in outermost.items()
+        for names in locations.copied_pairs(state)
+        if not names & on_host
+    ]
+    pending = [
+        (state, node, locations.used_by_node(state, node) | data_of(state.all_edges(node)))
+        for state in in_kernels
+        if any(helpers.kernels_of(other) for other in (outermost[state].states() if state in outermost else [state]))
+        for node in state.scope_children()[None]
+        if isinstance(node, nodes.Tasklet)
+    ]
+    # Each new kernel and each copy can bring more tasklets to the device.
     wrapped = False
-    # A wrapped tasklet is a kernel, so the tasklets that share data with it follow.
-    while found := next((item for item in pending if item[2] & (on_device[item[0]] | written)), None):
-        pending.remove(found)
-        state, node, used = found
-        on_device[state] |= OrderedSet(name for name in used if helpers.is_array(name, sdfg))
-        written |= OrderedSet(
-            edge.data.data for edge in state.out_edges(node) if isinstance(sdfg.arrays.get(edge.data.data), data.Scalar)
-        )
-        wrap_in_size1_map(state, node)
-        wrapped = True
+    progress = True
+    while progress:
+        progress = False
+        for loop, names in copied:
+            if names & shared[loop] and names - shared[loop]:
+                shared[loop] |= names
+                progress = True
+        for item in list(pending):
+            state, node, used = item
+            loop = outermost.get(state)
+            if not used & (in_kernels[state] | written | (shared[loop] if loop is not None else OrderedSet())):
+                continue
+            pending.remove(item)
+            arrays = OrderedSet(name for name in used if helpers.is_array(name, sdfg))
+            in_kernels[state] |= arrays
+            if loop is not None:
+                shared[loop] |= arrays & changed[loop]
+            written |= OrderedSet(
+                name for name in data_of(state.out_edges(node)) if isinstance(sdfg.arrays[name], data.Scalar)
+            )
+            wrap_in_size1_map(state, node)
+            wrapped = progress = True
     return wrapped
+
+
+def data_of(edges: list[MultiConnectorEdge[Memlet]]) -> OrderedSet[str]:
+    return OrderedSet(edge.data.data for edge in edges if not edge.data.is_empty())
 
 
 def wrap_in_size1_map(state: SDFGState, node: nodes.CodeNode) -> None:

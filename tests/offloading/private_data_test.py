@@ -1,10 +1,14 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A temporary that several kernels use under one name becomes private to each kernel if this is safe."""
 
+import sys
+
+import numpy as np
 import pytest
 from shared_graphs import add_branch
 
 import dace
+from dace import nodes
 
 GPU = dace.StorageType.GPU_Global
 
@@ -59,13 +63,81 @@ def temporaries_in_kernels(sdfg: dace.SDFG) -> list[str]:
     return names
 
 
-# Reproducer (never remove): all threads shared one buffer for a sum in a private temporary (review of #2553)
-def test_a_private_sum_gets_a_name_per_kernel():
+def two_kernels_with_a_temporary(scalar: bool, per_thread: bool = True) -> dace.SDFG:
+    """``B = A + 1``, then ``A = B + 1``. Each map goes through ``tmp[0]``, or through ``tmp[i]`` without
+    ``per_thread``."""
+    sdfg = dace.SDFG(f"kernels_with_a_temporary_{int(scalar)}{int(per_thread)}")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [256], dace.float64)
+    if scalar:
+        sdfg.add_scalar("tmp", dace.float64, transient=True)
+    else:
+        sdfg.add_transient("tmp", [2 if per_thread else 256], dace.float64)
+    element = "tmp[0]" if per_thread else "tmp[i]"
+    state = None
+    for source, target in (("A", "B"), ("B", "A")):
+        state = sdfg.add_state(is_start_block=True) if state is None else sdfg.add_state_after(state)
+        entry, exit_node = state.add_map("kernel", {"i": "0:256"})
+        add = state.add_tasklet("add", {"a"}, {"o"}, "o = a + 1")
+        write = state.add_tasklet("write", {"a"}, {"o"}, "o = a")
+        tmp = state.add_access("tmp")
+        state.add_memlet_path(state.add_read(source), entry, add, dst_conn="a", memlet=dace.Memlet(f"{source}[i]"))
+        state.add_edge(add, "o", tmp, None, dace.Memlet(element))
+        state.add_edge(tmp, None, write, "a", dace.Memlet(element))
+        state.add_memlet_path(
+            write, exit_node, state.add_write(target), src_conn="o", memlet=dace.Memlet(f"{target}[i]")
+        )
+    return sdfg
+
+
+def two_kernels_with_a_private_sum() -> dace.SDFG:
     sdfg = with_temporary("private_sum")
     add_kernel(sdfg, "A", "B", accumulate=True)
     add_kernel(sdfg, "B", "C", accumulate=True)
+    return sdfg
+
+
+#: Two kernels that use ``tmp`` as a private scalar, array or sum.
+PRIVATE_TEMPORARIES = {
+    "scalar": lambda: two_kernels_with_a_temporary(scalar=True),
+    "array": lambda: two_kernels_with_a_temporary(scalar=False),
+    "sum": two_kernels_with_a_private_sum,
+}
+
+
+# Reproducers (never remove): two kernels with a private temporary of the same name shared one buffer, and so did all
+# threads for a sum in such a temporary (review of #2553)
+@pytest.mark.parametrize("kind", PRIVATE_TEMPORARIES)
+def test_each_kernel_has_its_own_private_temporary(kind: str):
+    sdfg = PRIVATE_TEMPORARIES[kind]()
     first, second = temporaries_in_kernels(sdfg)
     assert first != second and GPU not in (sdfg.arrays[first].storage, sdfg.arrays[second].storage)
+
+
+def test_a_temporary_with_an_element_per_iteration_stays_one_array():
+    sdfg = two_kernels_with_a_temporary(scalar=False, per_thread=False)
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert sdfg.arrays["tmp"].storage == GPU
+    assert {n.data for s in sdfg.states() for n in s.data_nodes() if s.entry_node(n) is not None} == {"tmp"}
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("scalar", (True, False))
+def test_kernels_with_private_temporaries_compute_their_values(scalar: bool):
+    sdfg = two_kernels_with_a_temporary(scalar)
+    sdfg.apply_gpu_transformations()
+    a, b = np.arange(256.0), np.zeros(256)
+    sdfg(A=a, B=b)
+    np.testing.assert_array_equal(b, np.arange(256.0) + 1)
+    np.testing.assert_array_equal(a, np.arange(256.0) + 2)
+
+
+def test_host_maps_keep_a_thread_local_array_thread_local():
+    sdfg = two_kernels_with_a_temporary(scalar=False)
+    sdfg.arrays["tmp"].storage = dace.StorageType.CPU_ThreadLocal
+    guids = [n.guid for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
+    sdfg.apply_gpu_transformations(simplify=False, host_maps=guids)
+    assert sdfg.arrays["tmp"].storage == dace.StorageType.CPU_ThreadLocal
 
 
 # Reproducer (never remove): the temporary of a kernel became shared, because host code used the same name (review of
@@ -139,6 +211,7 @@ def test_a_sum_of_all_iterations_is_no_private_data():
         state.add_edge(add, "o", tmp, None, dace.Memlet("tmp[0]", wcr="lambda a, b: a + b"))
         state.add_nedge(tmp, exit_node, dace.Memlet())
     assert temporaries_in_kernels(sdfg) == ["tmp", "tmp"]
+    assert sdfg.arrays["tmp"].storage == GPU
 
 
 # Reproducer (never remove): two writes with a gap between them counted as a full overwrite (review of #2553)
@@ -158,24 +231,11 @@ def test_two_writes_with_a_gap_keep_the_elements_between_them():
     assert any(node.data == "A" and s.out_degree(node) for s in sdfg.states() for node in s.data_nodes())
 
 
-@pytest.mark.parametrize("condition", ("(A is not None) and (A[0] > 0)", "A is not None"))
-def test_a_none_test_that_needs_a_copy_of_the_data_is_refused(condition: str):
-    sdfg = dace.SDFG("none_test_and_read")
-    sdfg.add_array("A", [256], dace.float64, storage=GPU)
-    sdfg.arrays["A"].optional = True
-    sdfg.add_symbol("given", dace.bool_)
-    first = sdfg.add_state(is_start_block=True)
-    if condition == "A is not None":  # validation treats a test on an edge as a read
-        sdfg.add_edge(first, sdfg.add_state(), dace.InterstateEdge(assignments={"given": condition}))
-    else:
-        branch, arm = add_branch(sdfg, first, condition)
-        arm.add_state(is_start_block=True)
-    with pytest.raises(NotImplementedError, match="against None"):
-        sdfg.apply_gpu_transformations(simplify=False)
-
-
 if __name__ == "__main__":
-    test_a_private_sum_gets_a_name_per_kernel()
+    for kind in PRIVATE_TEMPORARIES:
+        test_each_kernel_has_its_own_private_temporary(kind)
+    test_a_temporary_with_an_element_per_iteration_stays_one_array()
+    test_host_maps_keep_a_thread_local_array_thread_local()
     test_a_private_temporary_is_separate_from_host_code_with_the_same_name()
     for case in (True, False):
         test_a_kernel_of_one_iteration_hands_its_value_on(case)
@@ -184,5 +244,6 @@ if __name__ == "__main__":
     test_a_temporary_that_enters_the_kernel_is_not_private()
     test_a_sum_of_all_iterations_is_no_private_data()
     test_two_writes_with_a_gap_keep_the_elements_between_them()
-    for test in ("(A is not None) and (A[0] > 0)", "A is not None"):
-        test_a_none_test_that_needs_a_copy_of_the_data_is_refused(test)
+    if len(sys.argv) > 1 and sys.argv[1] == "gpu":
+        for scalar in (True, False):
+            test_kernels_with_private_temporaries_compute_their_values(scalar)

@@ -36,9 +36,10 @@ class PrepareForOffloading(ppl.Pass):
     """Creates the kernels and separates them from host code. ``OffloadToGPU`` can then place the data.
 
     * Each outermost map and library node becomes a kernel, unless an option or a callback keeps it on the host.
-    * A map that only launches kernels becomes a loop.
-    * A tasklet that shares data with a kernel of its state becomes a kernel with one iteration. In a loop, the kernels
-      of the outermost loop count too.
+    * A launching map becomes a loop, see ``launching_maps.py``.
+    * A tasklet that shares data with a kernel of its state becomes a kernel with one iteration. In a loop, sharing
+      an array that the loop writes with any kernel of the outermost loop is enough. A tasklet that uses a scalar written
+      by a kernel also becomes a kernel.
     """
 
     host_maps = properties.ListProperty(element_type=str, default=[], desc="GUIDs of maps that stay on the host.")
@@ -76,7 +77,7 @@ class PrepareForOffloading(ppl.Pass):
         """
         guids = OrderedSet(node.guid for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.MapEntry))
         if unknown := [guid for guid in self.host_maps if guid not in guids]:
-            raise ValueError(f"host_maps takes the GUIDs of maps, and no map has {unknown}")
+            raise ValueError(f"no map has these GUIDs of host_maps: {unknown}")
         if unknown := [name for name in self.host_data if name not in sdfg.arrays]:
             raise ValueError(f"host_data names {unknown}, which {sdfg.label} does not have")
         if consumes := [node.label for node, _ in sdfg.all_nodes_recursive() if isinstance(node, nodes.ConsumeEntry)]:
@@ -128,8 +129,7 @@ def refuse_unsupported_control_flow(sdfg: SDFG) -> None:
     ]
     if offending:
         raise NotImplementedError(
-            "offloading requires structured control flow, which ControlFlowRaising could not produce: these blocks "
-            f"branch through interstate edges: {offending}"
+            f"offloading needs loops and conditionals: ControlFlowRaising left unstructured control flow at {offending}"
         )
 
 

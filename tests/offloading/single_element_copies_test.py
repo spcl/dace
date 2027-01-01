@@ -36,14 +36,8 @@ def copy_into_map(dynamic_range: bool) -> tuple[dace.SDFG, dace.nodes.MapEntry]:
         state.add_edge(entry, None, tasklet, None, Memlet())
     else:
         tasklet = state.add_tasklet("t", {"v"}, {"o"}, "o = v")
-        entry.add_in_connector("IN_s")
-        entry.add_out_connector("OUT_s")
-        state.add_edge(scalar, None, entry, "IN_s", Memlet("s[0]"))
-        state.add_edge(entry, "OUT_s", tasklet, "v", Memlet("s[0]"))
-    exit_.add_in_connector("IN_out")
-    exit_.add_out_connector("OUT_out")
-    state.add_edge(tasklet, "o", exit_, "IN_out", Memlet("out[i]"))
-    state.add_edge(exit_, "OUT_out", state.add_write("out"), None, Memlet(f"out[0:{LENGTH}]"))
+        state.add_memlet_path(scalar, entry, tasklet, dst_conn="v", memlet=Memlet("s[0]"))
+    state.add_memlet_path(tasklet, exit_, state.add_write("out"), src_conn="o", memlet=Memlet("out[i]"))
     sdfg.validate()
     return sdfg, entry
 
@@ -112,6 +106,7 @@ def test_the_host_reads_a_kernel_range_from_host_memory(written_by_a_kernel):
         for node, state in sdfg.all_nodes_recursive()
         if isinstance(node, dace.nodes.MapEntry) and node.map.label == "scale"
     ]
+    assert entry.map.schedule == dace.ScheduleType.GPU_Device
     (edge,) = [edge for edge in state.in_edges(entry) if edge.dst_conn == "end"]
     assert sdfg.arrays[edge.data.data].storage == dace.StorageType.Default
 

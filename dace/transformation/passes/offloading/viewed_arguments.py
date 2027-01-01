@@ -15,7 +15,7 @@ from dace.transformation.passes.fusion_inline import InlineSDFGs
 
 
 def inline_nested_sdfgs(sdfg: SDFG) -> int:
-    """Inlines the nested SDFGs outside every map and returns their number.
+    """Inlines nested SDFGs and returns their number.
 
     ``InlineSDFGs`` refuses a nested SDFG with several states if it takes a view. This function first passes the whole
     container and creates the view inside.

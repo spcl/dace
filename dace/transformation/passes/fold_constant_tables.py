@@ -23,12 +23,12 @@ class FoldConstantTables(ppl.Pass):
     * A table is a transient array of constant shape with boolean, integer, ``float32`` or ``float64`` elements. Its
       lifetime is not ``External``, because the caller owns such memory.
     * Python tasklets without inputs assign one literal to each element, in one state outside every loop and branch.
-    * No other code writes the table or can take it as a mutable pointer. Library nodes, tasklets in other languages,
-      references and views outside every map could.
+    * No other code writes the table or can take it as a mutable pointer. Such code is a library node, a tasklet in
+      another language, a reference or a view outside every map.
 
     A read before the fill has an undefined value, so the constant is correct there too. The pass skips nested SDFGs.
-    The generated code declares ``const_<table>`` at file scope, where a name like ``exp`` would clash with the C
-    library.
+    The constant is called ``const_<table>``. The generated code declares it at file scope, where a name like ``exp``
+    would clash with the C library.
     """
 
     def modifies(self) -> ppl.Modifies:
@@ -39,7 +39,7 @@ class FoldConstantTables(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> dict[str, str] | None:
         """
-        :return: The constant for each folded table, by name, or None if there are none.
+        :return: The name of the constant for each folded table, or None if the pass folded none.
         """
         folded: dict[str, str] = {}
         for name, (state, writes) in literal_fills(sdfg).items():
@@ -55,7 +55,7 @@ class FoldConstantTables(ppl.Pass):
             taken = sdfg.arrays.keys() | sdfg.symbols.keys() | sdfg.constants_prop.keys()
             constant = utils.find_new_name(f"const_{name}", taken)
             sdfg.replace_dict({name: constant})
-            # The code would look for a persistent constant in the state struct, but a constant has no memory there
+            # Generated code looks for persistent data in the state struct, which holds no constants
             desc.lifetime = dtypes.AllocationLifetime.Scope
             sdfg.add_constant(constant, values, desc)
             folded[name] = constant

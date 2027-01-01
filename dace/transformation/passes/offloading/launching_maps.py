@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Turns maps that only launch work into loops on the host."""
+"""Turns launching maps into loops on the host. The maps in their bodies can then become kernels."""
 
 from ordered_set import OrderedSet
 
@@ -16,12 +16,12 @@ IN_KERNEL_IMPLEMENTATIONS = frozenset({"auto", "pure", "pure-seq", "CUDA (block)
 
 
 def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_size: int) -> int:
-    """Turns each outermost map that only launches work into a loop. The maps in its body can then become kernels.
+    """Turns each outermost launching map into a loop. A map is a launching map in these cases:
 
-    * A map of ``host_maps`` launches a map that is not in ``host_maps``.
-    * A map with fewer than ``small_map_size`` iterations launches a map with at least as many or a symbolic number, if
-      none of them has a GPU schedule.
-    * Every map around a callback or around a library call that only the host can issue launches work.
+    * It is in ``host_maps`` and contains a map that is not.
+    * It has fewer than ``small_map_size`` iterations and contains a map with at least ``small_map_size`` or a symbolic
+      number. None of these maps has a GPU schedule.
+    * It contains a callback or a library node that only the host can run.
 
     :return: The number of new loops.
     """
@@ -45,7 +45,7 @@ def launching_maps_to_loops(sdfg: SDFG, host_maps: OrderedSet[str], small_map_si
 def launching_map(
     sdfg: SDFG, host_maps: OrderedSet[str], callbacks: OrderedSet[str], small_map_size: int
 ) -> nodes.MapEntry | None:
-    """Finds an outermost map that must become a loop."""
+    """Finds an outermost launching map."""
     for state in sdfg.states():
         for entry in state.scope_children()[None]:
             if not isinstance(entry, nodes.MapEntry):

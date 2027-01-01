@@ -1,22 +1,19 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Decides where each container is stored and where the program copies it.
 
-A *side* is the host or the device. A *container* is an array with storage of its own. Its *home* is the side where it
-is stored, and its *twin* is its copy on the other side. A *kernel* is a map or a library node that runs on the device.
-All other code is *host code*, including conditions and interstate edges.
-
 The pass visits the blocks in program order and tracks which side holds the current value of each container. If a block
 needs a container on the other side, the pass inserts a copy before it. These rules apply:
 
 * State: kernels need their containers on the device. Host code needs them on the host.
-* Loop: the copies for the first use of each container run once, before the loop. Every iteration ends with each
-  container on the side where the loop started, or at its home if it had no side yet.
-* Conditional: all arms end with a container on the same side. If there is an ``else``, the first arm that reaches the
-  end decides. Otherwise the side from before the conditional counts.
-* Optional container: a conditional does not change its side, because it may be None outside the arm.
+* Loop: the copies for first uses run once, before the loop. Each iteration, also one that ends in ``break`` or
+  ``continue``, leaves a container on the side where the loop started. A container without a side goes to its home.
+* Conditional: all branches leave a container on the same side. With an ``else``, the first branch that reaches the end
+  picks the side. Without an ``else``, the container stays on the side from before the conditional.
+* Optional container: a conditional does not change its side, because it may be None outside the branch.
 * Return and end of the SDFG: each container that outlives the call goes back to its home.
 
-For example, ``A`` is stored on the host, and a loop runs a kernel and a Python callback. The pass inserts four copies::
+For example, ``A`` is stored on the host. A loop runs a kernel and a Python callback, and both write ``A``. The pass
+inserts four copies::
 
     copy A -> gpu_A
     for t in range(T):
@@ -104,8 +101,12 @@ class Placement:
         place_views_and_streams(self.sdfg)
 
     def walk(self, region: ControlFlowRegion, where: Where, loop_entry: Where) -> tuple[Where | None, ControlFlowBlock]:
-        """Visits the blocks of ``region``. ``where`` holds the sides at its start, ``loop_entry`` those at the start of
-        the loop around it. Returns the sides at the end and the last block. The sides are None if no path reaches the end."""
+        """Visits the blocks of ``region`` and plans their copies.
+
+        :param where: The sides at the start of ``region``.
+        :param loop_entry: The sides at the start of the loop around ``region``.
+        :return: The sides at the end, or None if no path reaches it, and the last block.
+        """
         blocks = list(region.bfs_nodes())
         current: Where | None = where
         for index, block in enumerate(blocks):
@@ -141,7 +142,7 @@ class Placement:
             accesses = [node for node in state.data_nodes() if node.data == name]
             if where.get(name) is False and len(accesses) == 1 and state.out_degree(accesses[0]) == 0:
                 if overwrites_all_elements(state, accesses[0]):
-                    where[name] = True  # the kernel needs no old values, so no copy
+                    where[name] = True  # the state overwrites all elements, so no copy
         self.move(where, wants.sides(), region, state, before=True)
         self.seen |= OrderedSet(node.data for node in state.data_nodes())
         self.twins.rename_in_state(state, where)
@@ -163,10 +164,10 @@ class Placement:
         self.move(where, dict.fromkeys(reads, False), region, block, before=True)
         block.replace_meta_accesses(self.twins.host_names(reads))
         exits = []
-        for _, arm in block.branches:
-            end, last = self.walk(arm, dict(where), loop_entry)
+        for _, branch in block.branches:
+            end, last = self.walk(branch, dict(where), loop_entry)
             if end is not None:
-                exits.append((arm, end, last))
+                exits.append((branch, end, last))
         exhaustive = block.branches[-1][0] is None
         if exhaustive and not exits:
             return None
@@ -175,13 +176,13 @@ class Placement:
         for _, end, _ in exits:
             for name, on_gpu in self.homes(end).items():
                 meeting.setdefault(name, on_gpu)
-        # A container that an arm never used is at home. It may hold data there, so it moves to where the others meet.
-        for arm, end, last in exits:
-            self.restore({**self.homes(meeting), **end}, meeting, arm, last, before=False)
+        # A container that a branch never used is still at home and may hold data there.
+        for branch, end, last in exits:
+            self.restore({**self.homes(meeting), **end}, meeting, branch, last, before=False)
         return meeting
 
     def first_uses(self, region: ControlFlowRegion, entry: Where) -> None:
-        """Adds to ``entry`` the side of the first use of each container. Skips optional containers in arms."""
+        """Adds to ``entry`` the side of the first use of each container. Skips optional containers in branches."""
         for block in region.bfs_nodes():
             for name in self.edge_reads(region, block):
                 entry.setdefault(name, False)
@@ -192,10 +193,10 @@ class Placement:
             for name in helpers.header_reads(self.sdfg, block):
                 entry.setdefault(name, False)
             if isinstance(block, ConditionalBlock):
-                in_arms: Where = {}
-                for _, arm in block.branches:
-                    self.first_uses(arm, in_arms)
-                for name, on_gpu in in_arms.items():
+                in_branches: Where = {}
+                for _, branch in block.branches:
+                    self.first_uses(branch, in_branches)
+                for name, on_gpu in in_branches.items():
                     if not self.sdfg.arrays[name].optional:
                         entry.setdefault(name, on_gpu)
             elif isinstance(block, ControlFlowRegion):
@@ -204,8 +205,8 @@ class Placement:
     def move(
         self, where: Where, targets: Where, region: ControlFlowRegion, block: ControlFlowBlock, before: bool
     ) -> None:
-        """Copies each container of ``targets`` that is on the other side, next to ``block``. A container without a side
-        needs no copy: a transient is stored on the side of its first use."""
+        """Plans a copy next to ``block`` for each container of ``targets`` that is on the other side. A transient
+        without a side needs no copy. This use decides its home."""
         moved: dict[tuple[bool, bool], OrderedSet[str]] = {}
         for name, on_gpu in targets.items():
             if name in self.scope_local:
@@ -213,7 +214,7 @@ class Placement:
             current = where.get(name)
             first = before and region is self.sdfg and self.at_entry and name in self.initial and name not in self.seen
             self.seen.add(name)
-            if current is None and name in self.fixed_storage:  # another path placed it and left it at home
+            if current is None and name in self.fixed_storage:  # another branch placed it, so here it is at home
                 current = helpers.is_array_stored_on_GPU(self.sdfg, name)
             where[name] = on_gpu
             if current is None:
@@ -229,7 +230,7 @@ class Placement:
     def restore(
         self, where: Where, reference: Where, region: ControlFlowRegion, block: ControlFlowBlock, before: bool
     ) -> None:
-        """Copies each container of ``where`` back to its side in ``reference``."""
+        """Plans the copies of each container of ``where`` back to its side in ``reference``."""
         targets = {name: on_gpu for name, on_gpu in reference.items() if name in where}
         self.move(where, targets, region, block, before)
 

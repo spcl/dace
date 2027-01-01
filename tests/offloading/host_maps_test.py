@@ -5,12 +5,14 @@ import sys
 
 import numpy as np
 import pytest
-from shared_graphs import add_kernel, map_guids, offloaded
+from shared_graphs import add_kernel, copies, map_guids, offloaded
 
 import dace
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import LoopRegion
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 from dace.transformation.passes.offloading.offloading_helpers import callback_symbol_names, is_callback_tasklet
 
 NB = dace.symbol("NB")
@@ -112,29 +114,56 @@ def map_around_a_map(outer: str, inner: str) -> dace.SDFG:
     return sdfg
 
 
-@pytest.mark.parametrize(
-    ("outer", "inner", "kernel"),
-    [
-        ("4", "NLEV", "inner"),
-        ("4", "128", "inner"),
-        ("4", "8", "outer"),
-        ("128", "NLEV", "outer"),
-        ("NB", "NLEV", "outer"),
-    ],
-)
-def test_a_small_map_around_a_larger_one_is_no_kernel(outer, inner, kernel):
-    sdfg = map_around_a_map(outer, inner)
-    sdfg.apply_gpu_transformations(simplify=False)
-    assert [label for label, s in map_schedules(sdfg).items() if s == dace.ScheduleType.GPU_Device] == [kernel]
+SMALL_MAP_CASES = [
+    ("4", "NLEV", False, "inner"),
+    ("4", "128", False, "inner"),
+    ("4", "8", False, "outer"),
+    ("128", "NLEV", False, "outer"),
+    ("NB", "NLEV", False, "outer"),
+    ("4", "NLEV", True, "outer"),
+]
+
+
+def check_the_kernel(sdfg: dace.SDFG, kernel: str) -> None:
+    """Checks that ``kernel`` is the only kernel of ``map_around_a_map``. If it is the inner map, the outer map is a
+    loop."""
+    device, sequential = dace.ScheduleType.GPU_Device, dace.ScheduleType.Sequential
+    assert map_schedules(sdfg) == ({"inner": device} if kernel == "inner" else {"outer": device, "inner": sequential})
     assert loop_variables(sdfg) == (["i"] if kernel == "inner" else [])
 
 
-def test_a_small_map_that_is_scheduled_on_the_device_stays_the_kernel():
-    sdfg = map_around_a_map("4", "NLEV")
-    map_nodes = {n.map.label: n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)}
-    map_nodes["outer"].map.schedule = dace.ScheduleType.GPU_Device
+@pytest.mark.parametrize(("outer", "inner", "scheduled", "kernel"), SMALL_MAP_CASES)
+def test_a_small_map_around_a_larger_one_is_no_kernel_unless_it_is_scheduled(outer, inner, scheduled, kernel):
+    """With ``scheduled``, the outer map already has a GPU schedule."""
+    sdfg = map_around_a_map(outer, inner)
+    if scheduled:
+        (entry,) = [n for n, s in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry) and not s.entry_node(n)]
+        entry.map.schedule = dace.ScheduleType.GPU_Device
     sdfg.apply_gpu_transformations(simplify=False)
-    assert map_schedules(sdfg)["outer"] == dace.ScheduleType.GPU_Device
+    check_the_kernel(sdfg, kernel)
+
+
+@pytest.mark.parametrize(("small_map_size", "kernel"), [(4, "outer"), (5, "inner")])
+def test_small_map_size_sets_which_map_is_small(small_map_size, kernel):
+    sdfg = map_around_a_map("4", "NLEV")
+    ppl.Pipeline([PrepareForOffloading(small_map_size=small_map_size), OffloadToGPU()]).apply_pass(sdfg, {})
+    check_the_kernel(sdfg, kernel)
+
+
+def test_a_map_with_a_small_constant_extent_is_small():
+    sdfg = map_around_a_map("NB", "NLEV")
+    sdfg.add_constant("NB", 4)
+    sdfg.apply_gpu_transformations(simplify=False)
+    check_the_kernel(sdfg, "inner")
+
+
+def test_a_host_map_inside_a_host_map_stays_on_the_host():
+    """``host_maps`` names both maps, so neither becomes a loop or a kernel."""
+    sdfg = map_around_a_map("4", "NLEV")
+    sdfg.apply_gpu_transformations(host_maps=map_guids(sdfg, "outer") + map_guids(sdfg, "inner"), simplify=False)
+    schedules = map_schedules(sdfg)
+    assert schedules.keys() == {"outer", "inner"} and dace.ScheduleType.GPU_Device not in schedules.values()
+    assert not loop_variables(sdfg) and not copies(sdfg)
 
 
 def host_map_between_kernels() -> dace.SDFG:
@@ -169,6 +198,7 @@ def test_a_host_map_between_kernels_uses_host_memory(option):
     else:
         sdfg.apply_gpu_transformations(host_data=["C"])
         on_host = {"middle_map", "last_map"}
+    assert map_schedules(sdfg).keys() == {"first_map", "middle_map", "last_map"}
     for node, state in sdfg.all_nodes_recursive():
         if not isinstance(node, nodes.MapEntry):
             continue
@@ -232,6 +262,7 @@ def test_host_code_in_a_nested_sdfg_beside_a_kernel_stays_on_the_host(option):
         (n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, nodes.Tasklet) and n.label == "host"
     ]
     assert not is_devicelevel_gpu(state.sdfg, state, task)
+    assert map_schedules(sdfg)["kernel_map"] == dace.ScheduleType.GPU_Device
 
 
 # Reproducer (never remove): ``host_data`` did not work for scalars or for an array that a nested SDFG takes through a
@@ -411,10 +442,12 @@ def test_a_named_host_map_computes_what_numpy_computes():
 if __name__ == "__main__":
     test_without_host_maps_the_outer_map_is_the_kernel()
     test_a_named_map_becomes_a_loop_and_its_body_becomes_kernels_on_device_memory()
-    for case in (("4", "NLEV", "inner"), ("4", "128", "inner"), ("4", "8", "outer"), ("128", "NLEV", "outer")):
-        test_a_small_map_around_a_larger_one_is_no_kernel(*case)
-    test_a_small_map_around_a_larger_one_is_no_kernel("NB", "NLEV", "outer")
-    test_a_small_map_that_is_scheduled_on_the_device_stays_the_kernel()
+    for case in SMALL_MAP_CASES:
+        test_a_small_map_around_a_larger_one_is_no_kernel_unless_it_is_scheduled(*case)
+    for case in ((4, "outer"), (5, "inner")):
+        test_small_map_size_sets_which_map_is_small(*case)
+    test_a_map_with_a_small_constant_extent_is_small()
+    test_a_host_map_inside_a_host_map_stays_on_the_host()
     test_a_host_map_between_kernels_uses_host_memory("host_maps")
     test_a_host_map_between_kernels_uses_host_memory("host_data")
     for option in ("host_maps", "host_data"):

@@ -225,6 +225,8 @@ def test_last_arriver_sees_all_writes_gpu():
 
 
 if __name__ == "__main__":
+    for read_destination in (False, True):
+        test_indexed_destination_read_codegen(read_destination)
     test_chained_assignment()
     test_read_after_assignment()
     test_chained_subscript()

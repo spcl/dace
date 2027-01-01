@@ -7,6 +7,7 @@ import pytest
 
 import dace
 from dace.transformation.dataflow import GPUTransformLocalStorage, GPUTransformMap
+from dace.transformation.passes.offloading.offloading_helpers import control_flow_reads
 
 
 @pytest.mark.gpu
@@ -82,6 +83,7 @@ def test_write_full():
         for state in sdfg.states()
         for node in state.nodes()
     ), "the result never reaches the caller's array"
+    assert "gpu_A" in sdfg.arrays
 
 
 @dace.program
@@ -150,30 +152,31 @@ def test_write_through_view(write):
     """An array is only not copied to the GPU if the map overwrites all of its elements, also through a view."""
     sdfg = _sdfg_with_view_in_map(write)
     sdfg.apply_gpu_transformations(simplify=False)
+    assert "gpu_A" in sdfg.arrays
     assert _copied_to_gpu(sdfg) == (set() if write == "full" else {"A"})
 
 
 def test_copy_view_to_output():
-    """The copy of a view is no view, so ``B`` stays on the host."""
+    """``V`` is a view of ``A``, so its copy overwrites all of ``B``. ``B`` therefore needs no copy to the device."""
     sdfg = dace.SDFG("copy_view_to_output")
     sdfg.add_array("A", [8], dace.float64)
     sdfg.add_array("B", [2, 2], dace.float64)
     sdfg.add_view("V", [2, 2], dace.float64)
     state = sdfg.add_state()
-    view = state.add_access("V")
-    state.add_edge(state.add_read("A"), None, view, "views", dace.Memlet("A[0:4]"))
-    state.add_nedge(view, state.add_write("B"), dace.Memlet("V[0:2, 0:2] -> [0:2, 0:2]"))
-    sdfg.add_array("C", [256], dace.float64)
-    sdfg.add_state_after(state).add_mapped_tasklet(
+    view, source = state.add_access("V"), state.add_access("A")
+    state.add_mapped_tasklet(
         "kernel",
-        {"i": "0:256"},
-        {"a": dace.Memlet("A[i % 8]")},
-        "c = a",
-        {"c": dace.Memlet("C[i]")},
+        {"i": "0:4"},
+        {},
+        "o = 1.0",
+        {"o": dace.Memlet("A[i]")},
+        output_nodes={"A": source},
         external_edges=True,
     )
+    state.add_edge(source, None, view, "views", dace.Memlet("A[0:4]"))
+    state.add_nedge(view, state.add_write("B"), dace.Memlet("V[0:2, 0:2] -> [0:2, 0:2]"))
     sdfg.apply_gpu_transformations(simplify=False)
-    assert _copied_to_gpu(sdfg) == {"A"}
+    assert _copied_to_gpu(sdfg) == {"A"} and "gpu_B" in sdfg.arrays
 
 
 @pytest.mark.gpu
@@ -181,6 +184,7 @@ def test_reduction_through_view():
     sdfg = _sdfg_with_view_in_map("reduction")
     sdfg.name = "reduction_through_view"
     sdfg.apply_gpu_transformations(simplify=False)
+    assert "gpu_A" in sdfg.arrays
     result = np.arange(8, dtype=np.float64)
     sdfg(A=result)
     assert np.array_equal(result, np.arange(8) + 1)
@@ -285,6 +289,38 @@ def test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output():
     sdfg.add_edge(first, sdfg.add_state("second"), dace.InterstateEdge("flag[0] > 0"))
     sdfg.apply_gpu_transformations(simplify=False)
     sdfg.validate()
+    assert set(control_flow_reads(sdfg)) == {"host_flag"}
+
+
+@dace.program
+def filter_through_a_stream(
+    A: dace.float32[256], out: dace.float32[256], count: dace.uint32[1], threshold: dace.float32
+):
+    """The program of ``samples/explicit/filter.py``. Each iteration may push one value."""
+    found = dace.define_stream(dace.float32, 256)
+    for i in dace.map[0:256]:
+        with dace.tasklet:
+            a << A[i]
+            t << threshold
+            keep = a > t
+            if keep:
+                b = a
+            n = keep
+            b >> found(-1)
+            n >> count(-1, lambda x, y: x + y, 0)
+    found >> out
+
+
+@pytest.mark.gpu
+def test_a_kernel_filters_an_array_through_a_stream():
+    sdfg = filter_through_a_stream.to_sdfg()
+    sdfg.apply_gpu_transformations()
+    values = np.random.default_rng(0).random(256).astype(np.float32)
+    out, count = np.zeros_like(values), np.zeros(1, dtype=np.uint32)
+    sdfg(A=values, out=out, count=count, threshold=np.float32(0.5))
+    want = np.sort(values[values > 0.5])
+    assert count[0] == len(want)
+    np.testing.assert_array_equal(np.sort(out[: len(want)]), want)
 
 
 # Reproducer (never remove): each thread took a tile of its own in memory the block shares (test_gpu_2shared_for, #2553)
@@ -338,3 +374,4 @@ if __name__ == "__main__":
     test_the_maps_in_a_transformed_map_run_on_the_threads_of_a_block()
     test_gpu_local_storage_of_a_nested_sdfg_row()
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()
+    test_a_kernel_filters_an_array_through_a_stream()

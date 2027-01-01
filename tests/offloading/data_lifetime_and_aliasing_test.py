@@ -5,15 +5,13 @@ The programs cover names that clash with twins, early returns, persistent contai
 that a nested SDFG takes twice."""
 
 import pytest
-from shared_graphs import add_branch, add_kernel, copies, cuda_backend, offloaded
+from shared_graphs import N, add_branch, add_kernel, copies, cuda_backend, offloaded
 
 import dace
 from dace import Memlet, dtypes
 from dace.libraries import blas
 from dace.sdfg import infer_types, nodes
 from dace.sdfg.state import ReturnBlock
-
-N = dace.symbol("N")
 
 
 def program(*arrays: str) -> dace.SDFG:
@@ -65,17 +63,23 @@ def test_a_return_keeps_a_length_one_result():
 
 
 # Reproducer (never remove): an optional length-1 argument was read before the test for None, which crashed (#2553)
-def test_an_optional_length_one_argument_is_read_behind_its_guard_only():
+@pytest.mark.parametrize("in_kernel", [False, True])
+def test_an_optional_length_one_argument_is_read_behind_its_guard_only(in_kernel):
+    """A tasklet or a kernel reads the argument. Without a kernel, the pass adds no copy."""
     sdfg = program("B")
     sdfg.add_array("maybe", [1], dace.float64)
     sdfg.arrays["maybe"].optional = True
     sdfg.add_symbol("c", dace.int64)
     _, arm = add_branch(sdfg, sdfg.add_state(is_start_block=True), "c > 0")
     inside = arm.add_state(is_start_block=True)
-    add_host_copy(inside, "maybe[0]", "B[0]")
+    if in_kernel:
+        add_kernel(inside, "kernel", "0:N", {"a": "maybe[0]"}, "o = a", {"o": "B[i]"})
+    else:
+        add_host_copy(inside, "maybe[0]", "B[0]")
     offload(sdfg)
     readers = [state for state in sdfg.states() for node in state.data_nodes() if node.data == "maybe"]
-    assert readers == [inside]
+    assert readers and all(state.parent_graph is arm for state in readers), readers
+    assert in_kernel or readers == [inside]
 
 
 # Reproducer (never remove): a map with ``float(a)`` became a loop, because the program has a callback named ``f``
@@ -100,16 +104,6 @@ def test_a_persistent_container_ends_a_call_where_the_next_one_reads_it():
     copies = offload(sdfg)
     (read,), (written,) = ([node.data for node in ends] for ends in (kernel.source_nodes(), host.sink_nodes()))
     assert read != written and copies.count((written, read)) == 1, copies
-
-
-# Reproducer (never remove): the only write of a scalar moved into a map, which may have no iteration (#2553)
-def test_a_scalar_that_is_read_again_is_not_written_in_a_kernel():
-    sdfg, state, scalar = scalar_or_stream_read_by_a_kernel("A")
-    sdfg.add_array("C", [N], dace.float64)
-    last = sdfg.add_state_after(state)
-    last.add_nedge(last.add_read("s"), last.add_write("C"), Memlet("C[1]"))
-    offload(sdfg)
-    assert state.scope_dict()[scalar] is None
 
 
 # Reproducer (never remove): a stream that a kernel fills stayed on the host, and code generation failed (#2553)
@@ -183,19 +177,24 @@ def scalar_or_stream_read_by_a_kernel(source: str) -> tuple[dace.SDFG, dace.SDFG
     return sdfg, state, scalar
 
 
-# Reproducer (never remove): the write of a scalar moved into a kernel, so a later branch read an undefined value
-# (#2553)
-def test_a_scalar_that_a_branch_reads_is_not_written_in_a_kernel():
-    sdfg, state, scalar = scalar_or_stream_read_by_a_kernel("A")
-    _, arm = add_branch(sdfg, state, "s > 0")
-    add_kernel(arm.add_state(is_start_block=True), "kernel", "0:N", {}, "o = 1.0", {"o": "B[i]"})
-    offload(sdfg)
-    assert state.scope_dict()[scalar] is None
+#: The container with the element, and what reads the element again after the kernel.
+ELEMENTS_IN_FRONT_OF_A_KERNEL = [("A", "copy"), ("A", "branch"), ("S", None)]
 
 
-# Reproducer (never remove): the pop of a stream moved into a kernel and ran once per iteration (#2553)
-def test_a_stream_is_popped_once_in_front_of_a_kernel():
-    sdfg, state, scalar = scalar_or_stream_read_by_a_kernel("S")
+# Reproducers (never remove): the read of an element moved into a map (#2553)
+# * copy: the map may have no iteration. The scalar then had no value.
+# * branch: the later branch read an undefined value.
+# * stream: each iteration popped an element.
+@pytest.mark.parametrize(("source", "later"), ELEMENTS_IN_FRONT_OF_A_KERNEL)
+def test_an_element_is_read_once_in_front_of_a_kernel(source, later):
+    sdfg, state, scalar = scalar_or_stream_read_by_a_kernel(source)
+    if later == "copy":
+        sdfg.add_array("C", [N], dace.float64)
+        last = sdfg.add_state_after(state)
+        last.add_nedge(last.add_read("s"), last.add_write("C"), Memlet("C[1]"))
+    elif later == "branch":
+        _, arm = add_branch(sdfg, state, "s > 0")
+        add_kernel(arm.add_state(is_start_block=True), "kernel", "0:N", {}, "o = 1.0", {"o": "B[i]"})
     offload(sdfg)
     assert state.scope_dict()[scalar] is None
 
@@ -230,7 +229,7 @@ def test_a_tile_shared_by_the_blocks_in_two_nested_sdfgs_is_no_register():
             state.add_memlet_path(call, exit_node, state.add_write("B"), src_conn="B", memlet=Memlet("B[0:N]"))
     offload(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg)
-    assert sdfg.arrays["tile"].storage != dace.StorageType.Register
+    assert sdfg.arrays["tile"].storage == dace.StorageType.GPU_Shared
 
 
 # Reproducer (never remove): the host read device memory through a reference to an array that a kernel wrote (#2553)
@@ -262,7 +261,7 @@ def test_a_structure_in_a_kernel_is_refused():
     view = state.add_access("v")
     state.add_edge(state.add_read("s"), None, view, "views", Memlet("s.values[0:8]"))
     add_kernel(state, "kernel", "0:8", {"x": "v[i]"}, "o = x", {"o": "B[i]"}, input_nodes={"v": view})
-    with pytest.raises(NotImplementedError, match="structure in host memory"):
+    with pytest.raises(NotImplementedError, match="structure or container array in host memory"):
         offload(sdfg)
 
 
@@ -285,7 +284,6 @@ def test_host_tasklets_on_both_sides_of_device_work_stay_apart():
     state.add_edge(d, None, after, "s", Memlet("d[0]"))
     state.add_edge(after, "o", state.add_write("Y"), None, Memlet("Y[0]"))
     offload(sdfg)
-    sdfg.validate()
 
 
 # Reproducer (never remove): a map that skips elements counted as a full overwrite, so the skipped elements were garbage
@@ -318,6 +316,17 @@ def test_an_array_is_copied_if_a_memlet_covers_more_than_it_writes():
     assert ("A", "gpu_A") in offload(sdfg)
 
 
+# Reproducer (never remove): the inner map may have no iteration, but the pass skipped the copy to the device (spcl/dace
+# main and #2553)
+def test_an_array_is_copied_if_an_inner_map_may_not_run():
+    sdfg = dace.SDFG("inner_map_without_iterations")
+    sdfg.add_array("A", [16], dace.float64)
+    sdfg.add_symbol("M", dace.int64)
+    ranges = {"i": "0:16", "j": "0:M - 1"}
+    sdfg.add_state().add_mapped_tasklet("kernel", ranges, {}, "o = 1.0", {"o": Memlet("A[i]")}, external_edges=True)
+    assert ("A", "gpu_A") in offload(sdfg)
+
+
 def test_an_opaque_scalar_that_a_kernel_writes_is_refused():
     sdfg = dace.SDFG("opaque")
     sdfg.add_scalar("handle", dtypes.opaque("handle_t"), transient=True)
@@ -327,18 +336,19 @@ def test_an_opaque_scalar_that_a_kernel_writes_is_refused():
 
 
 if __name__ == "__main__":
+    test_an_array_is_copied_if_an_inner_map_may_not_run()
     test_an_argument_named_as_a_twin_is_left_alone()
     test_a_return_keeps_a_length_one_result()
-    test_an_optional_length_one_argument_is_read_behind_its_guard_only()
+    for in_kernel in (False, True):
+        test_an_optional_length_one_argument_is_read_behind_its_guard_only(in_kernel)
     test_a_callback_is_recognized_by_its_whole_name()
     test_a_persistent_container_ends_a_call_where_the_next_one_reads_it()
-    test_a_scalar_that_is_read_again_is_not_written_in_a_kernel()
     test_a_stream_that_a_kernel_fills_is_on_the_device()
     test_a_reference_in_a_kernel_is_refused()
     test_a_container_bound_twice_is_copied_before_the_host_reads_it()
     test_a_nested_sdfg_beside_a_kernel_on_the_same_array_is_offloaded()
-    test_a_scalar_that_a_branch_reads_is_not_written_in_a_kernel()
-    test_a_stream_is_popped_once_in_front_of_a_kernel()
+    for source, later in ELEMENTS_IN_FRONT_OF_A_KERNEL:
+        test_an_element_is_read_once_in_front_of_a_kernel(source, later)
     test_a_tile_shared_by_the_blocks_in_two_nested_sdfgs_is_no_register()
     test_a_reference_to_what_a_kernel_writes_is_refused(through_view=False)
     test_a_reference_to_what_a_kernel_writes_is_refused(through_view=True)

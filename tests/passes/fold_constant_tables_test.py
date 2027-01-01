@@ -146,6 +146,14 @@ def accumulating_fill(sdfg: dace.SDFG):
     list(sdfg.states())[0].edges()[0].data.wcr = "lambda a, b: a + b"
 
 
+def symbol_fill(sdfg: dace.SDFG):
+    list(sdfg.states())[0].source_nodes()[0].code.as_string = "o = s"
+
+
+def fill_with_two_statements(sdfg: dace.SDFG):
+    list(sdfg.states())[0].source_nodes()[0].code.as_string = "t = 1.0\no = t"
+
+
 def external_lifetime(sdfg: dace.SDFG):
     sdfg.arrays["table"].lifetime = dace.AllocationLifetime.External
 
@@ -172,10 +180,12 @@ def cpp_reader(sdfg: dace.SDFG):
 def cpp_reader_of_a_view(sdfg: dace.SDFG):
     sdfg.add_view("view", [2], dace.float64)
     use = list(sdfg.states())[-1]
+    entry, exit_node = use.add_map("map", {"i": "0:1"})  # the pass refuses every view outside a map
     view = use.add_access("view")
-    use.add_edge(use.add_read("table"), None, view, "views", dace.Memlet("table[0:2]"))
+    use.add_memlet_path(use.add_read("table"), entry, view, dst_conn="views", memlet=dace.Memlet("table[0:2]"))
     tasklet = use.add_tasklet("cpp", {"p": dace.pointer(dace.float64)}, {}, "p[0] = 3;", language=dace.Language.CPP)
     use.add_edge(view, None, tasklet, "p", dace.Memlet("view[0:2]"))
+    use.add_nedge(tasklet, exit_node, dace.Memlet())
 
 
 def cpp_reader_in_a_nested_sdfg(sdfg: dace.SDFG):
@@ -200,6 +210,8 @@ REFUSED = [
     (top_level, partial_fill),
     (top_level, second_write),
     (top_level, accumulating_fill),
+    (top_level, symbol_fill),
+    (top_level, fill_with_two_statements),
     (top_level, external_lifetime),
     (top_level, half_precision),
     (top_level, reference_to_it),
@@ -208,6 +220,10 @@ REFUSED = [
     (top_level, cpp_reader_in_a_nested_sdfg),
     (top_level, library_node),
 ]
+
+
+def test_the_table_of_the_refused_cases_folds_without_their_change():
+    assert FoldConstantTables().apply_pass(filled_in(top_level), {}) == {"table": "const_table"}
 
 
 # Reproducer (never remove): a table filled in a branch or written through a reference or a C++ tasklet became a
@@ -260,6 +276,7 @@ if __name__ == "__main__":
     for case in VALUES:
         test_a_table_filled_once_with_literals_becomes_a_constant_of_the_same_bits(*case)
     test_a_folded_table_keeps_its_layout()
+    test_the_table_of_the_refused_cases_folds_without_their_change()
     for case in REFUSED:
         test_a_table_that_may_hold_other_values_is_left_alone(*case)
     test_an_array_of_symbolic_size_is_no_constant_table()

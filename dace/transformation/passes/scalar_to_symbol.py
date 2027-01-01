@@ -21,6 +21,7 @@ from dace.sdfg import SDFG
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutils
 from dace.sdfg.replace import replace_properties_dict
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import InterstateEdge
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
@@ -161,6 +162,7 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
                         isinstance(e.dst, nodes.AccessNode)
                         and e.dst.desc(sdfg).storage in GPU_RESIDENT_STORAGES
                         and sdfg.arrays[candidate].storage not in GPU_RESIDENT_STORAGES
+                        and not is_devicelevel_gpu(sdfg, state, e.dst)
                     ):
                         candidates.remove(candidate)
                         removed = True

@@ -6,6 +6,7 @@ import sys
 import numpy as np
 import pytest
 from shared_graphs import (
+    N,
     add_branch,
     add_kernel,
     copies,
@@ -23,7 +24,6 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, Ret
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.offloading import OffloadToGPU
 
-N = dace.symbol("N")
 LENGTH = 16
 
 
@@ -99,8 +99,8 @@ def fallback_arm_first_then_an_interstate_read() -> dace.SDFG:
     nothing else uses ``A``."""
     sdfg = dace.SDFG("fallback_arm_first_then_an_interstate_read")
     sdfg.add_symbol("N", dace.int64)
-    sdfg.add_array("A", [4], dace.int64, storage=dtypes.StorageType.GPU_Global)
-    sdfg.add_array("B", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("A", [4], dace.int64)
+    sdfg.add_array("B", [16], dace.float64)
     start = sdfg.add_state("start", is_start_block=True)
 
     dispatch = ConditionalBlock("dispatch")
@@ -131,12 +131,17 @@ def fallback_arm_first_then_an_interstate_read() -> dace.SDFG:
     after = sdfg.add_state("after")
     add_kernel(after, "shift", "0:16", {"inp": "B[i]"}, "out = inp + k", {"out": "B[i]"})
     sdfg.add_edge(between, after, dace.InterstateEdge(assignments={"k": "A[0]"}))
+    sdfg.validate()
+    # The caller passes both arrays in device memory. Host code reads them until the pass inserts copies.
+    for desc in sdfg.arrays.values():
+        desc.storage = dtypes.StorageType.GPU_Global
     return sdfg
 
 
-# Reproducer (never remove): the edge after a branch read an array whose side only the later arm knew (QE vexx_k)
-def test_a_join_hands_on_the_locations_its_later_arm_carries():
-    """The edge after the conditional reads the twin of ``A`` on the host, and one copy fills it."""
+# Reproducer (never remove): the pass lost the side of an array in a branch, so the next edge read device memory (QE
+# vexx_k)
+def test_an_edge_after_a_conditional_reads_the_twin_of_an_argument():
+    """No arm uses ``A``. The edge reads its twin on the host, and one copy fills the twin."""
     sdfg = offloaded(fallback_arm_first_then_an_interstate_read())
 
     edge = next(edge for edge in sdfg.all_interstate_edges() if edge.dst.label == "after")
@@ -145,7 +150,7 @@ def test_a_join_hands_on_the_locations_its_later_arm_carries():
 
 
 @pytest.mark.gpu
-def test_a_join_hands_on_the_locations_its_later_arm_carries_and_computes():
+def test_an_edge_after_a_conditional_reads_the_twin_of_an_argument_and_computes():
     import cupy  # GPU-only dependency; a CPU collection of this file must not need it
 
     b = np.arange(16, dtype=np.float64)
@@ -208,6 +213,8 @@ def test_the_first_copy_of_an_argument_stands_at_the_entry(branch_first):
     sdfg.validate()
     sdfg.apply_gpu_transformations(simplify=False)
     assert sdfg.start_block.label.startswith("copy_A_") != branch_first, sdfg.start_block.label
+    (copied,) = [state for state in sdfg.states() if state.label.startswith("copy_A_to_gpu")]
+    assert (sdfg.in_degree(copied) == 0) != branch_first
 
 
 def test_the_host_tasklets_that_touch_an_array_beside_a_kernel_are_wrapped():
@@ -671,7 +678,7 @@ def test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register():
 
     offloaded(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg)
-    assert body.arrays["scratch"].storage == dtypes.StorageType.Register
+    assert sdfg.arrays["scratch"].storage == dtypes.StorageType.Register
 
 
 def host_code_beside_a_kernel(writes: bool) -> dace.SDFG:
@@ -701,6 +708,26 @@ def host_code_beside_a_kernel(writes: bool) -> dace.SDFG:
 def test_an_array_that_wrapped_code_only_reads_is_not_copied_back():
     sdfg = offloaded(host_code_beside_a_kernel(writes=False))
     assert not any(writes_container(state, "A") for state in sdfg.states())
+
+
+def test_an_array_that_a_kernel_writes_inside_its_map_is_no_constant_argument():
+    """The access node of the write is inside the map, so no edge leaves the map with ``A``."""
+    sdfg = dace.SDFG("written_inside_the_map")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    double = state.add_tasklet("double", {"a"}, {"o"}, "o = 2 * a")
+    shift = state.add_tasklet("shift", {"a"}, {"o"}, "o = a + 1")
+    inside = state.add_access("A")
+    state.add_memlet_path(state.add_read("A"), entry, double, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(double, "o", inside, None, dace.Memlet("A[i]"))
+    state.add_edge(inside, None, shift, "a", dace.Memlet("A[i]"))
+    state.add_memlet_path(shift, exit_node, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
+    with cuda_backend():
+        code = "\n".join(source.clean_code for source in sdfg.generate_code())
+    kernels = [line for line in code.splitlines() if "__global__" in line]
+    assert kernels and not any("const double * __restrict__ A" in line for line in kernels), kernels
 
 
 def test_an_array_that_wrapped_code_writes_is_no_constant_argument():
@@ -773,13 +800,14 @@ if __name__ == "__main__":
     test_a_view_of_two_arrays_does_not_mix_them_up()
     test_the_scalars_in_the_body_of_a_kernel_stay_scalars()
     test_an_array_that_wrapped_code_only_reads_is_not_copied_back()
+    test_an_array_that_a_kernel_writes_inside_its_map_is_no_constant_argument()
     test_an_array_that_wrapped_code_writes_is_no_constant_argument()
     test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register()
     test_thread_block_maps_stay_and_share_their_buffer()
     test_a_scalar_that_a_thread_block_map_writes_for_its_kernel_stays_a_scalar()
     test_an_interstate_read_does_not_hand_the_next_state_the_device_name()
     test_fusing_the_wrappers_does_not_validate_before_the_copies_exist()
-    test_a_join_hands_on_the_locations_its_later_arm_carries()
+    test_an_edge_after_a_conditional_reads_the_twin_of_an_argument()
     test_the_first_copy_of_an_argument_stands_at_the_entry(False)
     test_the_first_copy_of_an_argument_stands_at_the_entry(True)
     test_the_host_tasklets_that_touch_an_array_beside_a_kernel_are_wrapped()
@@ -797,7 +825,7 @@ if __name__ == "__main__":
     test_a_register_array_two_kernels_share_is_device_memory()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         test_the_fused_wrappers_compute_what_the_host_tasklets_computed()
-        test_a_join_hands_on_the_locations_its_later_arm_carries_and_computes()
+        test_an_edge_after_a_conditional_reads_the_twin_of_an_argument_and_computes()
         test_a_cpu_heap_array_survives_the_round_trip()
         test_a_length_one_local_of_a_one_iteration_map_computes_what_numpy_computes()
         test_a_host_accumulator_beside_a_kernel_computes_what_numpy_computes()

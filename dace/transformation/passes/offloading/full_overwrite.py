@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Checks whether a kernel overwrites a whole container. The old contents then need no copy."""
+"""Checks whether a state overwrites a whole container. The old contents then need no copy."""
 
 import sympy
 
@@ -46,13 +46,16 @@ def overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
 
 
 def writes_without_gaps(state: SDFGState, write: MultiConnectorEdge, target: nodes.AccessNode) -> bool:
-    """Checks that the maps around ``write`` skip no element of ``target``. Each index may depend on one map parameter,
-    and each parameter may move one index. A step may not be longer than what one iteration writes."""
+    """Checks that the maps around ``write`` skip no element of ``target``. Each index uses at most one map parameter,
+    and each parameter moves at most one index. No step is longer than what one iteration writes.
+    A parameter that moves no index needs at least one iteration."""
     scopes = state.scope_dict()
     steps: dict[str, symbolic.SymbolicType] = {}
+    iterations: dict[str, symbolic.SymbolicType] = {}
     scope = scopes[write.src]
     while scope is not scopes[target]:
         steps.update({param: step for param, (_, _, step) in zip(scope.map.params, scope.map.range.ndrange())})
+        iterations.update(zip(scope.map.params, scope.map.range.size()))
         scope = scopes[scope]
     moved: list[str] = []
     written = write.data.get_dst_subset(write, state)
@@ -70,4 +73,6 @@ def writes_without_gaps(state: SDFGState, write: MultiConnectorEdge, target: nod
             if slope.has(used[0]) or (abs(slope * steps[str(used[0])]) <= length) != True:
                 return False
             moved.append(str(used[0]))
+    if any((count > 0) != True for param, count in iterations.items() if param not in moved):
+        return False
     return len(set(moved)) == len(moved)

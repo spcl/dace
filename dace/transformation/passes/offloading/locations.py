@@ -38,7 +38,7 @@ class Locations:
             elif isinstance(node, nodes.Tasklet):
                 side.update(self.used_by_node(state, node))
             elif not isinstance(node, nodes.AccessNode):
-                raise NotImplementedError(f"cannot offload {node} in state {state}: a {type(node).__name__}")
+                raise NotImplementedError(f"cannot offload the {type(node).__name__} {node} in state {state}")
         if wants.gpu & wants.cpu:
             raise RuntimeError(
                 f"state {state} uses {list(wants.gpu & wants.cpu)} on the host and in a kernel: "
@@ -66,8 +66,16 @@ class Locations:
 
         A copy in a loop runs on the device if a kernel uses one of its arrays and host code uses neither. On the host,
         it would need two transfers in every iteration.
+
+        The host launches the kernels, so an array that only gives their ranges stays there.
         """
         wants = {state: self.of_state(state) for state in self.sdfg.states()}
+        ranges = {state: self.only_in_kernel_ranges(state) for state in wants}
+        in_kernels = OrderedSet(name for state, needed in wants.items() for name in needed.gpu - ranges[state])
+        for state, names in ranges.items():
+            for name in names - in_kernels:
+                wants[state].gpu.remove(name)
+                wants[state].cpu.add(name)
         gpu = OrderedSet(name for state in wants.values() for name in state.gpu)
         cpu = OrderedSet(name for state in wants.values() for name in state.cpu)
         cpu |= helpers.control_flow_reads(self.sdfg)
@@ -85,6 +93,20 @@ class Locations:
             wants[state].gpu.update(names)
             gpu |= names
         return wants
+
+    def only_in_kernel_ranges(self, state: SDFGState) -> OrderedSet[str]:
+        """The arrays in host memory that ``state`` only uses for the ranges of its kernels."""
+        ranges = OrderedSet(
+            edge
+            for kernel in helpers.kernels_of(state)
+            if isinstance(kernel, nodes.MapEntry)
+            for edge in sdutil.dynamic_map_inputs(state, kernel)
+        )
+        names = OrderedSet(edge.data.data for edge in ranges if helpers.is_array(edge.data.data, self.sdfg))
+        others = OrderedSet(
+            node.data for node in state.data_nodes() if any(edge not in ranges for edge in state.all_edges(node))
+        )
+        return OrderedSet(name for name in names - others if not helpers.is_array_stored_on_GPU(self.sdfg, name))
 
     def copied_pairs(self, state: SDFGState) -> list[OrderedSet[str]]:
         """The two arrays of each copy outside every map. A view counts as its container."""

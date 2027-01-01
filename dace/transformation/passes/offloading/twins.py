@@ -44,7 +44,7 @@ class Twins:
         return self.names[name]
 
     def host_names(self, names: Iterable[str]) -> dict[str, str]:
-        """Maps each container of ``names`` with its home on the device to its twin on the host."""
+        """Maps each of ``names`` that has its home on the device to its twin on the host."""
         return {name: self.of(name) for name in names if helpers.is_array_stored_on_GPU(self.sdfg, name)}
 
     def rename_in_state(self, state: SDFGState, where: dict[str, bool]) -> None:
@@ -78,9 +78,9 @@ class Twins:
         """Inserts a state for each planned copy that the program needs.
 
         Skips a copy to the home if nothing writes the twin. If nothing writes the container at its home, the twin never
-        gets old, and one copy to it at the entry of the SDFG is enough. This replaces the other copies to the twin if
-        one of them is in a loop or if nothing writes the twin either. An optional container may be None at the entry,
-        so its copies stay where the program uses it.
+        gets old, and one copy to it at the entry of the SDFG is enough. It replaces the other copies to the twin if one
+        of them is in a loop or if nothing writes the twin either. An optional container may be None at the entry,
+        so its copies stay where the program uses it. A transient that nothing writes at its home has no data to copy.
         """
         written = OrderedSet(
             node.data for state in self.sdfg.states() for node in state.data_nodes() if node.has_writes(state)
@@ -96,9 +96,12 @@ class Twins:
         for copy in copies:
             needed: OrderedSet[str] = OrderedSet()
             for name in copy.names:
+                desc = self.sdfg.arrays[name]
                 away = helpers.is_array_stored_on_GPU(self.sdfg, name) != copy.to_gpu
+                if away and name not in written and desc.transient and not desc.lifetime.outlives_sdfg:
+                    continue
                 twin_written = self.names.get(name) in written
-                once = name not in written and not self.sdfg.arrays[name].optional
+                once = name not in written and not desc.optional
                 if away and once and (not twin_written or name in in_loops):
                     fills[copy.to_gpu].add(name)
                 elif away or twin_written:

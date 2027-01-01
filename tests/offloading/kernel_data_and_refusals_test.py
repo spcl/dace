@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Private data of kernels, the twins that copies fill, and the programs that offloading refuses."""
+"""The twins that copies fill, constant tables, and the programs that offloading refuses."""
 
 import ast
 import sys
@@ -12,65 +12,15 @@ import dace
 from dace import nodes
 from dace.sdfg.state import ConditionalBlock
 from dace.transformation.dataflow import GPUTransformMap
-from dace.transformation.passes.offloading import PrepareForOffloading
+from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 
 N = dace.symbol("N")
 GPU = dace.StorageType.GPU_Global
 
 
-def two_kernels_with_a_temporary(scalar: bool, per_thread: bool = True) -> dace.SDFG:
-    """``B = A + 1``, then ``A = B + 1``. Each map goes through ``tmp[0]``, or through ``tmp[i]`` without
-    ``per_thread``."""
-    sdfg = dace.SDFG(f"kernels_with_a_temporary_{int(scalar)}{int(per_thread)}")
-    for name in ("A", "B"):
-        sdfg.add_array(name, [256], dace.float64)
-    if scalar:
-        sdfg.add_scalar("tmp", dace.float64, transient=True)
-    else:
-        sdfg.add_transient("tmp", [2 if per_thread else 256], dace.float64)
-    element = "tmp[0]" if per_thread else "tmp[i]"
-    state = None
-    for source, target in (("A", "B"), ("B", "A")):
-        state = sdfg.add_state(is_start_block=True) if state is None else sdfg.add_state_after(state)
-        entry, exit_node = state.add_map("kernel", {"i": "0:256"})
-        add = state.add_tasklet("add", {"a"}, {"o"}, "o = a + 1")
-        write = state.add_tasklet("write", {"a"}, {"o"}, "o = a")
-        tmp = state.add_access("tmp")
-        state.add_memlet_path(state.add_read(source), entry, add, dst_conn="a", memlet=dace.Memlet(f"{source}[i]"))
-        state.add_edge(add, "o", tmp, None, dace.Memlet(element))
-        state.add_edge(tmp, None, write, "a", dace.Memlet(element))
-        state.add_memlet_path(
-            write, exit_node, state.add_write(target), src_conn="o", memlet=dace.Memlet(f"{target}[i]")
-        )
-    return sdfg
-
-
-# Reproducer (never remove): two kernels with a private temporary of the same name shared one buffer (review of #2553)
-@pytest.mark.parametrize("scalar", (True, False))
-def test_each_kernel_has_its_own_private_temporary(scalar: bool):
-    sdfg = two_kernels_with_a_temporary(scalar)
-    sdfg.apply_gpu_transformations(simplify=False)
-    held = [node.data for state in sdfg.states() for node in state.data_nodes() if state.entry_node(node) is not None]
-    assert len(held) == 2 and len(set(held)) == 2
-    assert all(sdfg.arrays[name].storage != GPU for name in held)
-
-
-def test_a_temporary_with_an_element_per_iteration_stays_one_array():
-    sdfg = two_kernels_with_a_temporary(scalar=False, per_thread=False)
-    sdfg.apply_gpu_transformations(simplify=False)
-    assert sdfg.arrays["tmp"].storage == GPU
-    assert {n.data for s in sdfg.states() for n in s.data_nodes() if s.entry_node(n) is not None} == {"tmp"}
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("scalar", (True, False))
-def test_kernels_with_private_temporaries_compute_their_values(scalar: bool):
-    sdfg = two_kernels_with_a_temporary(scalar)
-    sdfg.apply_gpu_transformations()
-    a, b = np.arange(256.0), np.zeros(256)
-    sdfg(A=a, B=b)
-    np.testing.assert_array_equal(b, np.arange(256.0) + 1)
-    np.testing.assert_array_equal(a, np.arange(256.0) + 2)
+def map_schedules(sdfg: dace.SDFG) -> list[dace.ScheduleType]:
+    """The schedule of every map in ``sdfg``."""
+    return [n.schedule for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
 
 
 # Reproducer (never remove): the path that skips the branch did not fill the twin that the host reads next (review of
@@ -134,6 +84,7 @@ def test_a_none_test_reads_the_pointer_of_the_caller():
     (branch,) = [b for b in sdfg.all_control_flow_blocks() if isinstance(b, ConditionalBlock)]
     names = {node.id for part in branch.branches[0][0].code for node in ast.walk(part) if isinstance(node, ast.Name)}
     assert names == {"A"} and "host_A" not in sdfg.arrays
+    assert map_schedules(sdfg) == [dace.ScheduleType.GPU_Device]
 
 
 # Reproducer (never remove): a condition read a view that the generated code did not declare (review of #2553)
@@ -152,14 +103,6 @@ def test_a_condition_on_a_view_of_device_data_is_refused():
     arm.add_state(is_start_block=True)
     with pytest.raises(NotImplementedError, match="view 'v'"):
         sdfg.apply_gpu_transformations(simplify=False)
-
-
-def test_host_maps_keep_a_thread_local_array_thread_local():
-    sdfg = two_kernels_with_a_temporary(scalar=False)
-    sdfg.arrays["tmp"].storage = dace.StorageType.CPU_ThreadLocal
-    guids = [n.guid for n, _ in sdfg.all_nodes_recursive() if isinstance(n, nodes.MapEntry)]
-    sdfg.apply_gpu_transformations(simplify=False, host_maps=guids)
-    assert sdfg.arrays["tmp"].storage == dace.StorageType.CPU_ThreadLocal
 
 
 def test_the_twin_of_external_memory_is_no_external_memory():
@@ -181,6 +124,7 @@ def test_the_twin_of_external_memory_is_no_external_memory():
 def test_an_integer_sum_that_starts_on_the_host_is_still_valid_after_simplify():
     sdfg = count_then_fill.to_sdfg()
     sdfg.apply_gpu_transformations()
+    assert map_schedules(sdfg) == [dace.ScheduleType.GPU_Device] * 2
     with cuda_backend():
         assert sdfg.generate_code()
 
@@ -250,10 +194,29 @@ def test_the_matched_map_is_the_kernel_even_if_it_is_small():
     assert schedules == {"outer": dace.ScheduleType.GPU_Device, "inner": dace.ScheduleType.Sequential}
 
 
+@pytest.mark.parametrize("condition", ("(A is not None) and (A[0] > 0)", "A is not None"))
+def test_a_none_test_that_needs_a_copy_of_the_data_is_refused(condition: str):
+    sdfg = dace.SDFG("none_test_and_read")
+    sdfg.add_array("A", [256], dace.float64, storage=GPU)
+    sdfg.arrays["A"].optional = True
+    sdfg.add_symbol("given", dace.bool_)
+    first = sdfg.add_state(is_start_block=True)
+    if condition == "A is not None":  # validation treats a test on an edge as a read
+        sdfg.add_edge(first, sdfg.add_state(), dace.InterstateEdge(assignments={"given": condition}))
+    else:
+        branch, arm = add_branch(sdfg, first, condition)
+        arm.add_state(is_start_block=True)
+    with pytest.raises(NotImplementedError, match="against None"):
+        sdfg.apply_gpu_transformations(simplify=False)
+
+
 def test_a_consume_scope_is_refused_before_anything_changes():
-    sdfg = two_kernels_with_a_temporary(scalar=True)
+    sdfg = dace.SDFG("kernel_then_consume")
+    sdfg.add_array("A", [256], dace.float64)
     sdfg.add_stream("S", dace.int32, transient=True)
-    state = sdfg.add_state_after(sdfg.sink_nodes()[0])
+    kernel = sdfg.add_state(is_start_block=True)
+    add_kernel(kernel, "kernel", "0:256", {}, "o = 1.0", {"o": "A[i]"})
+    state = sdfg.add_state_after(kernel)
     entry, exit_node = state.add_consume("consume", ("p", 4))
     task = state.add_tasklet("task", {"s"}, {}, "pass")
     state.add_edge(state.add_read("S"), None, entry, "IN_stream", dace.Memlet("S[0]", dynamic=True))
@@ -282,26 +245,37 @@ def test_a_nested_sdfg_that_cannot_be_inlined_is_refused():
         PrepareForOffloading().apply_pass(sdfg, {})
 
 
+def test_offloading_without_a_prepared_state_is_refused():
+    """A kernel and a host tasklet read ``A`` in one state. ``PrepareForOffloading`` would separate or join them."""
+    sdfg = dace.SDFG("not_prepared")
+    for name in "AB":
+        sdfg.add_array(name, [256], dace.float64)
+    state = sdfg.add_state()
+    add_kernel(state, "kernel", "0:256", {"a": "A[i]"}, "o = a", {"o": "B[i]"}, schedule=dace.ScheduleType.GPU_Device)
+    host = state.add_tasklet("host", {"a"}, {"o"}, "o = a")
+    state.add_edge(state.add_read("A"), None, host, "a", dace.Memlet("A[0]"))
+    state.add_edge(host, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
+    with pytest.raises(RuntimeError, match="right after PrepareForOffloading"):
+        OffloadToGPU().apply_pass(sdfg, {})
+
+
 if __name__ == "__main__":
-    for scalar in (True, False):
-        test_each_kernel_has_its_own_private_temporary(scalar)
-    test_a_temporary_with_an_element_per_iteration_stays_one_array()
     test_the_path_without_a_kernel_fills_what_the_host_reads_next()
     test_a_partial_write_keeps_the_elements_it_skips(True)
     test_a_partial_write_keeps_the_elements_it_skips(False)
     test_a_none_test_reads_the_pointer_of_the_caller()
     test_a_condition_on_a_view_of_device_data_is_refused()
-    test_host_maps_keep_a_thread_local_array_thread_local()
     test_the_twin_of_external_memory_is_no_external_memory()
     test_an_integer_sum_that_starts_on_the_host_is_still_valid_after_simplify()
     test_a_table_that_a_kernel_reads_through_a_view_is_in_device_memory()
     test_host_data_names_a_table_that_becomes_a_constant()
     test_the_matched_map_is_the_kernel_even_if_it_is_small()
+    for test in ("(A is not None) and (A[0] > 0)", "A is not None"):
+        test_a_none_test_that_needs_a_copy_of_the_data_is_refused(test)
     test_a_consume_scope_is_refused_before_anything_changes()
+    test_offloading_without_a_prepared_state_is_refused()
     test_a_nested_sdfg_that_cannot_be_inlined_is_refused()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
-        for scalar in (True, False):
-            test_kernels_with_private_temporaries_compute_their_values(scalar)
         for c in (0, 2):
             test_a_branch_with_a_kernel_leaves_the_value_the_host_reads(c)
         test_an_integer_sum_that_starts_on_the_host_has_its_value()

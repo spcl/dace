@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Helper functions about containers and nodes for offloading."""
+"""Questions about containers and nodes that several steps of offloading ask."""
 
 import ast
 from collections.abc import Iterable
@@ -52,7 +52,7 @@ def interstate_code(edge: Edge) -> list[ast.AST]:
 
 
 def interstate_reads(sdfg: SDFG, edges: Iterable[Edge]) -> OrderedSet[str]:
-    """The containers whose data ``edges`` read. A test for None reads no data."""
+    """The data that ``edges`` read. A test for None reads no data."""
     reads: OrderedSet[str] = OrderedSet()
     for edge in edges:
         reads |= OrderedSet(edge.data.used_arrays(sdfg.arrays)) - only_tested_for_none(interstate_code(edge))
@@ -60,7 +60,7 @@ def interstate_reads(sdfg: SDFG, edges: Iterable[Edge]) -> OrderedSet[str]:
 
 
 def header_reads(sdfg: SDFG, block: ControlFlowBlock) -> OrderedSet[str]:
-    """The containers whose data the header of a loop or a conditional reads."""
+    """The data that the header of a loop or a conditional reads."""
     if not isinstance(block, (ConditionalBlock, LoopRegion)):
         return OrderedSet()
     reads = OrderedSet(memlet.data for memlet in block.get_meta_read_memlets() if memlet.data in sdfg.arrays)
@@ -68,7 +68,7 @@ def header_reads(sdfg: SDFG, block: ControlFlowBlock) -> OrderedSet[str]:
 
 
 def control_flow_reads(sdfg: SDFG) -> OrderedSet[str]:
-    """The containers whose data any condition, loop header or interstate edge reads."""
+    """The data that any condition, loop header or interstate edge reads."""
     reads: OrderedSet[str] = OrderedSet()
     for region in sdfg.all_control_flow_regions():
         reads |= interstate_reads(sdfg, region.edges()) | header_reads(sdfg, region)
@@ -101,8 +101,8 @@ def is_array_stored_on_GPU(sdfg: SDFG, array_name: str) -> bool:
 
 
 def is_array(data_name: str, sdfg: SDFG) -> bool:
-    """Checks for an array with storage of its own. Views, structures, constants and containers of containers do not
-    count."""
+    """Checks for an array with storage of its own. Scalars, streams, views, structures, constants and container
+    arrays do not count."""
     desc = sdfg.arrays[data_name]
     return (
         isinstance(desc, data.Array)

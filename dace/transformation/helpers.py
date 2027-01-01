@@ -929,14 +929,17 @@ def isolate_nested_sdfg(
                     copy.deepcopy(old_oedge.data),
                 )
 
+    # An access node that only an empty memlet connected has no edges left
+    for new_state in (pre_state, post_state):
+        for node in new_state.data_nodes():
+            if not new_state.all_edges(node):
+                new_state.remove_node(node)
+
     # Remove all nodes from the middle state that are not classified as middle nodes,
     #  this will also remove all the edges that are no longer needed.
     for node in list(state.nodes()):
         if node not in middle_nodes:
             state.remove_node(node)
-    for edge in state.all_edges(nsdfg_node):
-        if edge.data.is_empty():
-            state.remove_edge(edge)
 
     return (pre_state, state, post_state)
 

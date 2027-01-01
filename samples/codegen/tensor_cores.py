@@ -284,7 +284,7 @@ N = dace.symbol("N", positive=True)
 @dace.program
 def hgemm(A: dace.float16[N, N], B: dace.float16[N, N], C: dace.float32[N, N]):
     for i, j in dace.map[0:N:16, 0:N:16]:  # Thread-block map
-        for _ in dace.map[0:32]:  # Warp map
+        for _ in dace.map[0:32] @ dace.ScheduleType.GPU_ThreadBlock:  # Warp map
             ctile = dace.ndarray([16, 16], dtype=dace.float32, storage=dace.StorageType.TensorCore_Accumulator)
             frag_fill(ctile, 0.0)
             for k in range(0, N, 16):
@@ -315,12 +315,8 @@ if __name__ == "__main__":
 
     sdfg: dace.SDFG = hgemm.to_sdfg()
 
-    # Transform the code to run on the GPU, while ensuring that the warp map
-    # in the example runs within a single thread-block.
+    # Transform the code to run on the GPU
     sdfg.apply_gpu_transformations()
-    for node, _ in sdfg.all_nodes_recursive():
-        if isinstance(node, nodes.MapEntry) and node.map.schedule == dace.ScheduleType.Sequential:
-            node.map.schedule = dace.ScheduleType.GPU_ThreadBlock
 
     sdfg(A=A, B=B, C=C, N=1024)
 

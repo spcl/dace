@@ -8,7 +8,7 @@ from copy import deepcopy
 import networkx as nx
 import numpy as np
 import pytest
-from shared_graphs import add_kernel, copies, cuda_backend, offloaded, writes_container
+from shared_graphs import N, add_kernel, copies, cuda_backend, offloaded, writes_container
 
 import dace
 from dace.sdfg import utils as sdutil
@@ -166,63 +166,55 @@ def single_element_copy_sdfg():
     return sdfg
 
 
-def check_against_the_host(
-    sdfg: dace.SDFG, inputs: dict[str, np.ndarray | np.number], result: str, initial: np.ndarray
-) -> None:
-    """Runs ``sdfg`` before and after offloading. ``initial`` is the value of the argument ``result`` before each run."""
-    on_host, on_device = initial.copy(), initial.copy()
-    sdfg(**deepcopy(inputs), **{result: on_host})
+def check_against_the_host(sdfg: dace.SDFG, arguments: dict[str, np.ndarray | np.number]) -> None:
+    """Runs ``sdfg`` before and after offloading and compares every array argument."""
+    on_host, on_device = deepcopy(arguments), deepcopy(arguments)
+    sdfg(**on_host)
     offloaded(sdfg)
     sdfg._recompile = True
-    sdfg(**inputs, **{result: on_device})
-    assert np.allclose(on_host, on_device), f"{on_host} != {on_device}"
+    sdfg(**on_device)
+    for name, want in on_host.items():
+        np.testing.assert_allclose(on_device[name], want, err_msg=name)
 
 
 SQUARE = np.arange(10000, dtype=np.float64).reshape(100, 100)
-#: The builder, the inputs, the name of the result and its value before the run.
+#: The builder and the arguments.
 COMPARED_WITH_THE_HOST = {
     "host_state_and_kernel_in_a_loop": (
         host_state_then_kernel_in_a_loop,
-        {"in": np.array([4321.1234]), "A": np.zeros(1)},
-        "out",
-        np.zeros(1),
+        {"in": np.array([4321.1234]), "A": np.zeros(1), "out": np.zeros(1)},
     ),
-    "control_flow_in_a_kernel": (nested_sdfg, {"inp": np.arange(5.0)}, "out", np.zeros(5)),
+    "control_flow_in_a_kernel": (nested_sdfg, {"inp": np.arange(5.0), "out": np.zeros(5)}),
     "kernels_and_a_host_recurrence_in_loops": (
         kernel_sdfg,
         {
             "A": SQUARE / 1000.0,
             "B": (SQUARE % 97) / 97.0,
             "C": np.zeros((100, 100)),
+            "D": np.zeros((100, 100)),
             "E": np.arange(100.0, 200.0),
             "TS": np.int32(3),
         },
-        "D",
-        np.zeros((100, 100)),
     ),
     "host_tasklets_wrapped_in_size1_maps": (
         tasklet_map_wrapper_sdfg,
-        {"A": np.arange(16.0).reshape(4, 4) / 10.0, "B": np.zeros((4, 4))},
-        "out",
-        np.zeros((4, 4)),
+        {"A": np.arange(16.0).reshape(4, 4) / 10.0, "B": np.zeros((4, 4)), "out": np.zeros((4, 4))},
     ),
-    "fill_from_a_scalar": (scalar_init_sdfg, {"alpha": np.float64(3.5), "A": np.zeros(16)}, "out", np.zeros(16)),
+    "fill_from_a_scalar": (scalar_init_sdfg, {"alpha": np.float64(3.5), "A": np.zeros(16), "out": np.zeros(16)}),
     "fill_from_a_length_one_array": (
         len1_array_init_sdfg,
-        {"alpha": np.ones(1), "A": np.zeros(16)},
-        "out",
-        np.zeros(16),
+        {"alpha": np.ones(1), "A": np.zeros(16), "out": np.zeros(16)},
     ),
-    "reduction_into_a_scalar": (reduce_to_scalar_sdfg, {"inp": np.arange(16.0) + 1.0}, "out", np.zeros(1)),
-    "single_element_copy": (single_element_copy_sdfg, {"B": np.arange(16.0) + 5.0}, "A", np.arange(16.0)),
+    "reduction_into_a_scalar": (reduce_to_scalar_sdfg, {"inp": np.arange(16.0) + 1.0, "out": np.zeros(1)}),
+    "single_element_copy": (single_element_copy_sdfg, {"B": np.arange(16.0) + 5.0, "A": np.arange(16.0)}),
 }
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("program", COMPARED_WITH_THE_HOST)
 def test_the_offloaded_program_computes_what_the_host_computes(program: str) -> None:
-    build, inputs, result, initial = COMPARED_WITH_THE_HOST[program]
-    check_against_the_host(build(), inputs, result, initial)
+    build, arguments = COMPARED_WITH_THE_HOST[program]
+    check_against_the_host(build(), arguments)
 
 
 def device_map_state_sdfg() -> dace.SDFG:
@@ -233,22 +225,11 @@ def device_map_state_sdfg() -> dace.SDFG:
     sdfg.add_array("B", [20], dace.float64)
 
     first = sdfg.add_state("scale_a", is_start_block=True)
-    entry, exit_ = first.add_map("scale", dict(i="0:20"))
-    scale = first.add_tasklet("scale", {"x"}, {"y"}, "y = x * 2.0")
-    first.add_memlet_path(first.add_read("A"), entry, scale, dst_conn="x", memlet=dace.Memlet("A[i]"))
-    first.add_memlet_path(scale, exit_, first.add_write("A"), src_conn="y", memlet=dace.Memlet("A[i]"))
-
+    add_kernel(first, "scale", "0:20", {"x": "A[i]"}, "y = x * 2.0", {"y": "A[i]"})
     seed = sdfg.add_state_after(first, "seed_b")
     one = seed.add_tasklet("one", {}, {"y"}, "y = 1.0")
     seed.add_edge(one, "y", seed.add_write("B"), None, dace.Memlet("B[0]"))
-
-    second = sdfg.add_state_after(seed, "fill_b")
-    entry, exit_ = second.add_map("fill", dict(i="1:20"))
-    fill = second.add_tasklet("fill", {"x"}, {"y"}, "y = x + 1.0")
-    second.add_memlet_path(second.add_read("A"), entry, fill, dst_conn="x", memlet=dace.Memlet("A[i]"))
-    second.add_memlet_path(fill, exit_, second.add_write("B"), src_conn="y", memlet=dace.Memlet("B[i]"))
-
-    sdfg.fill_scope_connectors()
+    add_kernel(sdfg.add_state_after(seed, "fill_b"), "fill", "1:20", {"x": "A[i]"}, "y = x + 1.0", {"y": "B[i]"})
     sdfg.validate()
     return sdfg
 
@@ -256,32 +237,8 @@ def device_map_state_sdfg() -> dace.SDFG:
 def test_a_device_copy_stays_below_a_host_state_that_writes_the_array():
     sdfg = offloaded(device_map_state_sdfg())
 
-    order = list(sdfg.bfs_nodes())
-    labels = [state.label for state in order]
-    seeded_at = next(index for index, state in enumerate(order) if state.label == "seed_b")
-    copied_at = next(index for index, state in enumerate(order) if writes_container(state, "gpu_B"))
-    assert copied_at > seeded_at, f"B was copied to the device before the host wrote it: {labels}"
-
-
-def read_only_input_sdfg() -> dace.SDFG:
-    """The kernel reads ``A`` and writes ``B``. Nothing uses ``C``."""
-    sdfg = dace.SDFG("read_only_input")
-    sdfg.add_array("A", [20], dace.float64)
-    sdfg.add_array("B", [20], dace.float64)
-    sdfg.add_array("C", [20], dace.float64)
-
-    state = sdfg.add_state("scale", is_start_block=True)
-    entry, exit_ = state.add_map("scale", dict(i="0:20"))
-    scale = state.add_tasklet("scale", {"x"}, {"y"}, "y = x * 2.0")
-    state.add_memlet_path(state.add_read("A"), entry, scale, dst_conn="x", memlet=dace.Memlet("A[i]"))
-    state.add_memlet_path(scale, exit_, state.add_write("B"), src_conn="y", memlet=dace.Memlet("B[i]"))
-
-    sdfg.fill_scope_connectors()
-    sdfg.validate()
-    return sdfg
-
-
-N = dace.symbol("N")
+    labels = [state.label for state in sdfg.bfs_nodes()]
+    assert labels.index("seed_b") < labels.index("copy_B_to_gpu"), labels
 
 
 @dace.program
@@ -296,16 +253,15 @@ def laplace_program(A: dace.float64[N], T: dace.int64):
 
 def test_only_what_a_kernel_writes_is_copied_back_and_only_what_it_uses_is_placed():
     """``A`` is only read, so it needs no copy back. ``C`` is unused, so it gets no twin."""
-    sdfg = offloaded(read_only_input_sdfg())
+    sdfg = dace.SDFG("read_only_input")
+    for name in "ABC":
+        sdfg.add_array(name, [20], dace.float64)
+    add_kernel(sdfg.add_state(), "scale", "0:20", {"x": "A[i]"}, "y = x * 2.0", {"y": "B[i]"})
+    sdfg.validate()
 
-    states = list(sdfg.states())
-    labels = [state.label for state in states]
-    assert any(writes_container(state, "gpu_A") for state in states), (
-        f"the read-only array was not staged onto the device at all: {labels}"
-    )
-    assert any(writes_container(state, "B") for state in states), f"the written array was not copied back: {labels}"
-    assert not any(writes_container(state, "A") for state in states), f"the read-only array was copied back: {labels}"
-    assert "gpu_C" not in sdfg.arrays, f"an untouched array was given a device twin: {sorted(sdfg.arrays)}"
+    offloaded(sdfg)
+    assert sorted(copy[:2] for copy in copies(sdfg)) == [("A", "gpu_A"), ("gpu_B", "B")]
+    assert set(sdfg.arrays) == {"A", "B", "C", "gpu_A", "gpu_B"}
     assert sdfg.arrays["C"].storage == dace.StorageType.Default
 
 
@@ -424,6 +380,7 @@ def test_every_exit_of_a_device_branch_copies_the_written_array_back(arms_meet: 
     assert len(arms) == 2 and all(kernels_of(arm) for arm in arms), f"an arm was not offloaded: {labels}"
     branch = next(block for block in sdfg.nodes() if isinstance(block, ConditionalBlock))
     stale_exits = exits_not_writing_after(sdfg, branch, "A")
+    assert branch.branches[0][0].as_string == "(host_t[0] > 5.0)", "the host must not read device memory"
     assert not stale_exits, f"these exits never copy A back to the host after the branch: {stale_exits}"
     assert all(state.nodes() for state in sdfg.states() if state.label.startswith("copy_")), f"an empty copy: {labels}"
 
@@ -500,6 +457,8 @@ def test_an_early_return_copies_the_result_back_first(return_after_arm: bool) ->
     for block in returns:
         (before,) = block.parent_graph.predecessors(block)
         assert ("gpu_A", "A") in [copy[:2] for copy in copies(before)], before.label
+    (branch,) = [block for block in sdfg.nodes() if isinstance(block, ConditionalBlock)]
+    assert branch.branches[0][0].as_string == "(host_t[0] > 5.0)", "the host must not read device memory"
     with cuda_backend():
         assert sdfg.generate_code()
 

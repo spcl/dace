@@ -25,18 +25,19 @@ program. The method runs two passes. Then it simplifies and validates the SDFG.
     1. :class:`~dace.transformation.passes.offloading.prepare_for_offloading.PrepareForOffloading` makes the kernels.
        Top-level maps and library nodes become kernels. Maps inside a kernel run sequentially, except thread-block maps.
        A tasklet outside every map becomes a kernel with one iteration if it shares data with a kernel in its state. In
-       a loop, the kernels of the outermost loop count too.
+       a loop, it is enough to share an array that the loop writes with any kernel of the outermost loop. A tasklet that
+       uses a scalar written by a kernel also becomes a kernel.
     2. :class:`~dace.transformation.passes.offloading.offload_to_gpu.OffloadToGPU` places the data. It follows the whole
-       control flow. It inserts a copy where the program needs an array on the other side. The copies that only one branch
-       needs stay inside that branch.
+       control flow. It inserts a copy where the program needs an array on the other side. An array that nothing writes is
+       copied once, at the start.
 
 **Arguments**: You choose the storage of each argument. An argument in host memory gets a copy on the device if a kernel
 uses it. The copy of ``A`` is called ``gpu_A``, with a number at the end if the program already uses that name. Kernels
 use an argument in ``GPU_Global`` storage directly. You can call a nested program with a slice or a reshaped array.
 
 **Work on the host**: Two options keep work on the host. ``host_maps`` takes the GUIDs of maps. ``host_data`` takes the
-names of data, and all code that uses this data stays on the host too. The maps inside a map of ``host_maps`` become
-kernels, unless you name them too.
+names of data, and all code that uses this data stays on the host too. Data that the program only copies can still get a
+copy on the device. The maps inside a map of ``host_maps`` become kernels, unless you name them too.
 
 .. code-block:: python
 
@@ -56,7 +57,7 @@ kernels, unless you name them too.
     maps = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
     sdfg.apply_gpu_transformations(host_maps=[entry.guid for entry in maps if len(entry.map.params) == 1])
 
-**Maps that launch kernels**: Some maps only launch kernels. They become loops on the host:
+**Launching maps**: These maps become loops on the host, so that the maps inside them can become kernels:
 
     * a map of ``host_maps`` around a map that you do not name;
     * a map with fewer than 128 iterations around a map with 128 or more, or with a symbolic number. The outer map stays
@@ -73,23 +74,12 @@ kernels, unless you name them too.
     Pipeline([PrepareForOffloading(small_map_size=16), OffloadToGPU()]).apply_pass(sdfg, {})
     sdfg.simplify()
 
-**Errors**: Offloading raises ``ValueError`` for wrong options:
+**Errors**: Offloading raises ``ValueError`` for wrong options. It raises ``NotImplementedError`` for programs that it
+does not support, such as consume scopes, unstructured control flow, and references or host structures in kernels. The
+message names the node or the container.
 
-    * No map has a GUID of ``host_maps``, or the SDFG has no data with a name of ``host_data``.
-    * A map that an option keeps on the host has a GPU schedule. Remove the schedule or the option.
-
-It raises ``NotImplementedError`` for programs that it does not support:
-
-    * The program has a consume scope.
-    * ``InlineSDFGs`` cannot inline a nested SDFG outside every map. Check its ``no_inline`` attribute.
-    * ``ControlFlowRaising`` cannot raise the control flow to loops and conditionals. Use structured control flow.
-    * A kernel uses a reference, or the container it points to. Use the container instead.
-    * A kernel uses a structure in host memory. Pass its arrays as arguments of their own.
-    * A condition, a loop header or an interstate edge reads a view of device data. Copy the value to a scalar first.
-    * A condition tests an array on the device for ``None`` and also reads it, or an interstate edge tests it. Test for
-      ``None`` in a condition of its own.
-    * A kernel writes a scalar with an opaque type.
-    * An empty memlet leads directly from a kernel to a map on the host. Put the map in a state of its own.
+**Older options**: ``sequential_innermaps=False`` is gone. Give the inner map the ``GPU_ThreadBlock`` schedule instead.
+``states``, ``register_transients``, ``validate_all`` and ``permissive`` are gone without a replacement.
 
 **Threads**: Each Map scope that has a ``GPU_Device`` schedule will create a GPU kernel call. The number of blocks,
 and threads in each block, are determined by the Map's parameters. The number of elements in a ``GPU_Device`` map will

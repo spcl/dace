@@ -3251,6 +3251,7 @@ class SDFG(ControlFlowRegion):
 
     def apply_gpu_transformations(
         self,
+        *,
         validate: bool = True,
         simplify: bool = True,
         host_maps: Sequence[str] | None = None,
@@ -3269,8 +3270,8 @@ class SDFG(ControlFlowRegion):
 
         ppl.Pipeline([PrepareForOffloading(host_maps, host_data), OffloadToGPU()]).apply_pass(self, {})
         if simplify:
-            self.simplify()
-        if validate:
+            self.simplify(validate=validate)
+        elif validate:
             self.validate()
 
     def expand_library_nodes(self, recursive=True):

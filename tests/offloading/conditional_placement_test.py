@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 from shared_graphs import (
     SMALL,
+    N,
     copies,
     in_a_loop,
     later_arm_writes_then_gap_then_host_read,
@@ -25,7 +26,6 @@ from shared_graphs import (
 import dace
 from dace.sdfg.state import ConditionalBlock
 
-N = dace.symbol("N")
 IN_A_ROW = 48
 STEPS = 3
 

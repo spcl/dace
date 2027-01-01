@@ -12,25 +12,6 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, Ret
 N = dace.symbol("N")
 
 
-def host_write_then_kernel_arm() -> dace.SDFG:
-    """``if c > 0: A[0] = 5; B = A + 1``, then ``C = 2 * A``. The host writes ``A[0]``, and kernels compute the rest."""
-    sdfg = dace.SDFG("host_write_then_kernel_arm")
-    for name in "ABC":
-        sdfg.add_array(name, [N], dace.float64)
-    sdfg.add_symbol("c", dace.int64)
-    start = sdfg.add_state("start", is_start_block=True)
-    guard, arm = add_branch(sdfg, start, "c > 0")
-    write = arm.add_state("host_write", is_start_block=True)
-    five = write.add_tasklet("five", {}, {"o"}, "o = 5.0")
-    write.add_edge(five, "o", write.add_write("A"), None, Memlet("A[0]"))
-    add_kernel(arm.add_state_after(write, "kernel_b"), "b", "0:N", {"a": "A[i]"}, "o = a + 1", {"o": "B[i]"})
-    after = sdfg.add_state("kernel_c")
-    sdfg.add_edge(guard, after, InterstateEdge())
-    add_kernel(after, "c", "0:N", {"a": "A[i]"}, "o = a * 2", {"o": "C[i]"})
-    sdfg.validate()
-    return sdfg
-
-
 def add_dot(state: SDFGState, vector: nodes.AccessNode, result: str) -> nodes.AccessNode:
     """Adds the library node ``result[0] = dot(vector[0:2], vector[0:2])`` and returns the node of the result. The sum
     of two terms has the same bits in either order."""

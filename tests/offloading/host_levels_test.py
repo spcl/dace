@@ -5,15 +5,13 @@ import sys
 
 import numpy as np
 import pytest
-from shared_graphs import map_guids, nested_body_reading_a_device_scalar, offloaded
+from shared_graphs import copies, map_guids, nested_body_reading_a_device_scalar, offloaded
 
 import dace
 from dace import dtypes
 from dace.sdfg import nodes
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import ConditionalBlock
-from dace.transformation import pass_pipeline as ppl
-from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 
 N = dace.symbol("N")
 
@@ -172,16 +170,16 @@ def device_scalar_bound_through_a_host_map() -> dace.SDFG:
 # Reproducer (never remove): a nested SDFG in a host map took a scalar. The copy of the scalar read a node outside its
 # scope (0262dfdc40)
 def test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_memory():
-    """The map becomes a loop, so its tasklet runs on the host and reads the twin of ``A``."""
+    """The map stays on the host, and its tasklet reads a copy of ``A`` in host memory."""
     sdfg = device_scalar_bound_through_a_host_map()
-    ppl.Pipeline([PrepareForOffloading(host_maps=map_guids(sdfg, "blocks")), OffloadToGPU()]).apply_pass(sdfg, {})
-    sdfg.validate()
+    sdfg.apply_gpu_transformations(host_maps=map_guids(sdfg, "blocks"), simplify=False)
     ((bump, state),) = [
         (node, state) for node, state in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.Tasklet)
     ]
     assert not is_devicelevel_gpu(state.sdfg, state, bump), "one host read needs no kernel"
     (read,) = state.in_edges(bump)
     assert state.sdfg.arrays[read.data.data].storage != dtypes.StorageType.GPU_Global, read.data
+    assert ("A", read.data.data) in [copy[:2] for copy in copies(sdfg)]
 
 
 # Reproducer (never remove): a condition in a nested SDFG read a device pointer, and the pass did not finish for a read

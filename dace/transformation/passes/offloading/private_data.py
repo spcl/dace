@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Gives each kernel its own copy of a transient that it uses as private memory."""
+"""Gives each kernel its own transient for private memory."""
 
 import networkx as nx
 from ordered_set import OrderedSet
@@ -23,7 +23,7 @@ def separate_private_data(sdfg: SDFG) -> None:
             continue
         private = [user for user in users if user is not None and is_private(*user, name)]
         if len(private) == len(users):
-            private = private[1:]  # the first keeps the name
+            private = private[1:]  # the first kernel keeps the name
         for kernel, state in private:
             own = sdfg.add_datadesc(name, desc.clone(), find_new_name=True)
             state.scope_subgraph(kernel).replace(name, own)
@@ -48,7 +48,7 @@ def is_private(kernel: nodes.MapEntry, state: SDFGState, name: str) -> bool:
     params = OrderedSet(kernel.map.params)
     if any(params & subset.free_symbols for _, subset in [*plain, *accumulated, *read]):
         return False
-    # An accumulation reads the old value. A write into the same node has no order relative to it.
+    # An accumulation reads the old value, so the write must go to an earlier node. Writes to one node have no order.
     uses = [(node, subset, True) for node, subset in read] + [(node, subset, False) for node, subset in accumulated]
     return bool(plain) and all(
         any(

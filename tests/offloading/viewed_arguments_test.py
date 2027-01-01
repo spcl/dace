@@ -5,7 +5,7 @@ import sys
 
 import numpy as np
 import pytest
-from shared_graphs import add_kernel, cuda_backend
+from shared_graphs import add_kernel, copies, cuda_backend, in_a_loop
 
 import dace
 from dace import nodes
@@ -72,7 +72,10 @@ def test_a_program_called_with_a_view_becomes_a_kernel_in_its_loop(
     sdfg.apply_gpu_transformations(simplify=False)
     assert [node for node, _ in sdfg.all_nodes_recursive() if is_kernel(node)]
     loops = [region for region in sdfg.all_control_flow_regions() if isinstance(region, LoopRegion)]
-    assert loops and not [state.label for loop in loops for state in loop.states() if state.label.startswith("copy_")]
+    assert loops
+    for copy in copies(sdfg):  # includes the edges that form views
+        if in_a_loop(copy.region):
+            assert sdfg.arrays[copy.source].storage == sdfg.arrays[copy.target].storage, copy
     with cuda_backend():
         assert sdfg.generate_code()
 

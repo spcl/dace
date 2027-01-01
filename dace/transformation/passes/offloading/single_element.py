@@ -25,13 +25,13 @@ def device_scalars_to_arrays(sdfg: SDFG) -> None:
         if isinstance(desc, data.Scalar) and (name in written or helpers.is_array_stored_on_GPU(sdfg, name))
     )
     if opaque := [name for name in names if isinstance(sdfg.arrays[name].dtype, dtypes.opaque)]:
-        raise NotImplementedError(f"kernels cannot write the opaque scalars {opaque}")
+        raise NotImplementedError(f"the opaque scalars {opaque} cannot be on the device")
     if names:
         ConvertScalarsToLengthOneArrays(recursive=False, preserve_abi=True, filter=names).apply_pass(sdfg, {})
 
 
 def stage_kernel_ranges_on_host(sdfg: SDFG) -> None:
-    """Copies the range of each kernel to the host if it is stored on the device. The host needs it for the launch."""
+    """Copies the range of each kernel to the host if it is stored on the device. The host needs the range to launch."""
     for state in sdfg.states():
         for node in state.scope_children()[None]:
             if not isinstance(node, nodes.MapEntry):
@@ -61,7 +61,7 @@ def read_elements_in_kernels(sdfg: SDFG) -> None:
     * The memlet into ``s`` is empty and copies nothing.
     * The state writes ``A`` or a view of it in another node. The map could read the new value.
     * The index of the element uses a name that the map redefines.
-    * Other code uses ``s``. A map without iterations would not write it.
+    * ``s`` is an argument or other code uses it. A map without iterations would not write it.
     """
     single_use = FindSingleUseData().apply_pass(sdfg, {})[sdfg]
     for state in sdfg.states():

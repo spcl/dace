@@ -31,14 +31,15 @@ def test_host_code_waits_for_the_kernel_that_an_ordering_edge_puts_first(small: 
     state.add_memlet_path(copy, *exits, second, src_conn="o", memlet=dace.Memlet("A[k, i]"))
     state.add_nedge(first, entry, dace.Memlet())
     sdfg.apply_gpu_transformations(simplify=False, host_maps=None if small else map_guids(sdfg, "second"))
-    order = [
-        node.map.label
+    maps = [
+        node.map
         for block in sdfg.bfs_nodes()
         for inside in ([block] if isinstance(block, dace.SDFGState) else block.states())
         for node in inside.nodes()
         if isinstance(node, nodes.MapEntry)
     ]
-    assert order == ["first_map", "inner" if small else "second"]
+    assert [entry.label for entry in maps] == ["first_map", "inner" if small else "second"]
+    assert maps[0].schedule == dace.ScheduleType.GPU_Device
 
 
 # Reproducer (never remove): all arms of a branch return. The state after them still used data on the device (fuzzing of

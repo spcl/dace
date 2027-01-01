@@ -74,7 +74,7 @@ def refuse_references(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
                 for edge in state.in_edges_by_connector(node, "set")
             ):
                 raise NotImplementedError(
-                    f"kernels cannot access the reference {node.data!r} or what it is set to: use the container instead"
+                    f"kernels cannot use the reference {node.data!r} or its target: use the container directly"
                 )
 
 
@@ -89,13 +89,13 @@ def refuse_none_tests_beside_reads(sdfg: SDFG) -> None:
             both |= OrderedSet(helpers.none_tests(helpers.interstate_code(edge))) & sdfg.arrays.keys()
         if both := [name for name in both if helpers.is_array_stored_on_GPU(sdfg, name)]:
             raise NotImplementedError(
-                f"{region} tests {both}, which is on the device, against None on an interstate edge or together with a "
-                "read of the data: use a condition that only tests"
+                f"{region} tests {both}, stored on the device, against None on an interstate edge or beside a read: "
+                "test in a condition of its own"
             )
 
 
 def refuse_views_in_control_flow(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
-    """Raises if a condition or an interstate edge reads a view of data that a kernel uses."""
+    """Raises if a condition, a loop header or an interstate edge reads a view of data that a kernel uses."""
     reads = helpers.control_flow_reads(sdfg)
     for state in sdfg.states():
         for node in state.data_nodes():
@@ -120,4 +120,6 @@ def refuse_structures(sdfg: SDFG) -> None:
                 and not helpers.is_array_stored_on_GPU(sdfg, origin.data)
                 and any(helpers.is_kernel(neighbor) for neighbor in state.neighbors(node))
             ):
-                raise NotImplementedError(f"kernels cannot access {origin.data!r}, a structure in host memory")
+                raise NotImplementedError(
+                    f"kernels cannot access {origin.data!r}, a structure or container array in host memory"
+                )
