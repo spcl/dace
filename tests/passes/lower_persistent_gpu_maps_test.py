@@ -301,6 +301,56 @@ def test_a_small_temporary_of_a_persistent_kernel_that_no_map_writes_is_allowed(
     assert "double factor[1]" in code
 
 
+def small_array_filled_through(through: str) -> dace.SDFG:
+    """A device map fills ``t`` through a nested SDFG or a view, and a second device map reads it reversed."""
+    sdfg, body = dace.SDFG(f"filled_through_{through}"), dace.SDFG("body")
+    for owner in (sdfg, body):
+        for name in ("A", "B"):
+            owner.add_array(name, [4], dace.float64, storage=GPU_GLOBAL)
+    body.add_transient("t", [4], dace.float64, storage=GPU_GLOBAL)
+    fill = body.add_state(is_start_block=True)
+    filled = body
+    if through == "nested":
+        filled = dace.SDFG("fill")
+        for name in ("A", "t"):
+            filled.add_array(name, [4], dace.float64, storage=GPU_GLOBAL)
+        inner = filled.add_state()
+        call = fill.add_nested_sdfg(filled, {"A"}, {"t"})
+        fill.add_edge(fill.add_read("A"), None, call, "A", dace.Memlet("A[0:4]"))
+        fill.add_edge(call, "t", fill.add_write("t"), None, dace.Memlet("t[0:4]"))
+        target = "t"
+    else:
+        body.add_view("v", [4], dace.float64, storage=GPU_GLOBAL)
+        inner, target = fill, "v"
+    inner.add_mapped_tasklet(
+        "fill", {"j": "0:4"}, {"a": dace.Memlet("A[j]")}, "o = a", {"o": dace.Memlet(f"{target}[j]")},
+        schedule=GPU_DEVICE, external_edges=True,
+    )  # fmt: skip
+    if through == "view":
+        (view,) = (node for node in fill.data_nodes() if node.data == "v")
+        view.add_out_connector("views")
+        fill.add_edge(view, "views", fill.add_write("t"), None, dace.Memlet("t[0:4]"))
+    body.add_state_after(fill).add_mapped_tasklet(
+        "use", {"i": "0:4"}, {"a": dace.Memlet("t[3 - i]")}, "o = a", {"o": dace.Memlet("B[i]")},
+        schedule=GPU_DEVICE, external_edges=True,
+    )  # fmt: skip
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"ignore": "0:1"}, schedule=GPU_PERSISTENT)
+    call = state.add_nested_sdfg(body, {"A"}, {"B"})
+    state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="A", memlet=dace.Memlet("A[0:4]"))
+    state.add_memlet_path(call, exit_node, state.add_write("B"), src_conn="B", memlet=dace.Memlet("B[0:4]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): each thread had its own copy of a small array that the threads fill together through a
+# nested SDFG or a view (#2259 review 13)
+@pytest.mark.parametrize("through", ("nested", "view"))
+def test_a_small_array_that_a_device_map_fills_indirectly_is_refused(through: str):
+    with pytest.raises(NotImplementedError, match="global memory that its blocks share"):
+        lower(small_array_filled_through(through))
+
+
 # Reproducer (never remove): a second lowering sized a kernel with shared memory again (#2259 review 6, 7)
 def test_a_kernel_with_shared_memory_is_sized_once():
     sdfg = fill_in_persistent_kernel("N")
@@ -485,6 +535,8 @@ if __name__ == "__main__":
     for generator in ("old", "new"):
         test_a_device_map_in_a_sequential_map_runs(generator)
     test_a_kernel_with_shared_memory_is_sized_once()
+    for through in ("nested", "view"):
+        test_a_small_array_that_a_device_map_fills_indirectly_is_refused(through)
     for tiled in [False, True]:
         test_a_device_map_of_a_persistent_kernel_becomes_a_grid_stride_loop(tiled)
     test_a_persistent_kernel_writes_global_memory_outside_its_maps_from_one_thread()

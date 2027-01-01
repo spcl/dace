@@ -394,10 +394,12 @@ def sum_into_shared_memory(
     schedule: dtypes.ScheduleType = dtypes.ScheduleType.GPU_Device,
     nested: bool = False,
     copy: bool = False,
+    scaled: bool = False,
 ) -> Callable[[dace.SDFG], None]:
     """Sums ``A`` into shared memory with a map of ``schedule``, then adds (``update``) or writes the sum to ``count``.
 
     ``nested`` puts the map into a nested SDFG. ``copy`` adds the sum with a copy in place of a tasklet.
+    ``scaled`` makes the tasklet multiply the sum by ``A[0]``.
     """
 
     def build(body: dace.SDFG) -> None:
@@ -427,6 +429,10 @@ def sum_into_shared_memory(
             return
         tasklet = combine.add_tasklet("combine", {"i"}, {"o"}, "o = i")
         combine.add_edge(combine.add_read("part"), None, tasklet, "i", dace.Memlet("part[0]"))
+        if scaled:
+            tasklet.add_in_connector("s")
+            tasklet.code = dace.properties.CodeBlock("o = i * s")
+            combine.add_edge(combine.add_read("A"), None, tasklet, "s", dace.Memlet("A[0]"))
         combine.add_edge(tasklet, "o", combine.add_write("count"), None, dace.Memlet("count[0]", wcr=wcr))
 
     return build
@@ -450,6 +456,19 @@ def test_every_block_adds_its_part_of_a_sum_into_shared_memory(shape, every_bloc
     sdfg.validate()
     conditions = [str(c) for r in sdfg.all_control_flow_regions(recursive=True) for c in guards(r)]
     assert any("__dace_blk == 0" in condition for condition in conditions) != every_block
+
+
+# Reproducer (never remove): the pass took a global input of the combine step for a write and refused it
+# (#2259 review 13)
+def test_a_combine_that_reads_global_memory_runs_in_one_thread_of_each_block():
+    sdfg = persistent_kernel("scaled_parts", sum_into_shared_memory(scaled=True))
+    LowerPersistentGPUMaps().apply_pass(sdfg, {})
+    RunSerialWorkOnce().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert runs_once(sdfg, "combine")
+    assert not any(
+        "__dace_blk == 0" in str(c) for r in sdfg.all_control_flow_regions(recursive=True) for c in guards(r)
+    )
 
 
 def test_a_plain_write_of_the_part_of_a_block_to_global_memory_is_refused():
@@ -518,6 +537,21 @@ def test_an_update_of_a_large_register_array_runs_once_per_block():
     assert runs_once(sdfg, "update")
 
 
+# Reproducer (never remove): one thread of each block set a large register reference, which stayed unset
+# (#2259 review 13)
+def test_each_thread_sets_its_register_reference():
+    def build(body):
+        body.add_transient("large", [1000], dace.int32, storage=SHARED)
+        body.add_reference("r", [1000], dace.int32, storage=dtypes.StorageType.Register)
+        first = body.add_state(is_start_block=True)
+        first.add_edge(first.add_read("large"), None, first.add_write("r"), "set", dace.Memlet("large[0:1000]"))
+        threads_map(body.add_state_after(first), THREADS, "o = i", {"i": "r[t]"}, "A[t]")
+
+    sdfg = persistent_kernel("register_reference", build)
+    assert RunSerialWorkOnce().apply_pass(sdfg, {}) is None
+    sdfg.validate()
+
+
 def guards(region) -> list:
     is_branch = isinstance(region, dace.sdfg.state.ConditionalBlock)
     return [condition.as_string for condition, _ in region.branches if condition is not None] if is_branch else []
@@ -526,6 +560,8 @@ def guards(region) -> list:
 if __name__ == "__main__":
     test_a_counted_pop_into_shared_memory_is_refused()
     test_an_update_of_a_large_register_array_runs_once_per_block()
+    test_each_thread_sets_its_register_reference()
+    test_a_combine_that_reads_global_memory_runs_in_one_thread_of_each_block()
     for memory in (dtypes.StorageType.Register, SHARED):
         test_an_update_through_memory_of_its_own_runs_once(memory)
         test_an_update_beside_a_value_that_other_threads_need_is_refused(memory)

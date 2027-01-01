@@ -20,6 +20,7 @@ from dace.sdfg.state import StateSubgraphView
 from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import declares
+from dace.transformation.passes.gpu_specialization.helpers.program_walk import UNKNOWN, Containers
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols
 from dace.transformation.passes.lower_nested_gpu_device_maps import has_device_map, is_gpu_device_map
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel, fits_registers
@@ -137,12 +138,16 @@ def size_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> None:
     kernel.map.range = subsets.Range([(0, symbolic.pystr_to_symbolic(blocks) - 1, 1)])
 
 
-def is_copied_per_thread(sdfg: SDFG, name: str) -> bool:
-    """Whether ``name`` is a small array that no map writes, so each thread can have a copy of it."""
-    edges = (edge for state in sdfg.states() for edge in state.edges())
-    if any(isinstance(edge.src, nodes.MapExit) and edge.data.data == name for edge in edges):
-        return False
-    return fits_registers(sdfg.arrays[name], MoveArrayOutOfKernel().register_limit)
+def filled_by_threads(body: SDFG) -> OrderedSet:
+    """The containers that threads fill together in spread maps, also through a view or a nested SDFG."""
+    container = Containers()
+    return OrderedSet(
+        container(state.sdfg, edge.data.data, state)
+        for node, state in body.all_nodes_recursive()
+        if isinstance(node, nodes.MapExit) and is_spread(node.map)
+        for edge in state.out_edges(node)
+        if not edge.data.is_empty()
+    )
 
 
 def lower_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> int:
@@ -157,6 +162,7 @@ def lower_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> int:
             state.sdfg, state, StateSubgraphView(state, inside), name=f"{kernel.map.label}_body"
         )
     body = call.sdfg
+    filled = filled_by_threads(body)
     shared = [
         name
         for sd, name, desc in body.arrays_recursive()
@@ -164,7 +170,12 @@ def lower_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> int:
         and desc.storage == dtypes.StorageType.GPU_Global
         and isinstance(desc, data.Array)
         and not isinstance(desc, (data.View, data.Reference))
-        and not is_copied_per_thread(sd, name)
+        # Each thread can have a copy of a small array that the threads do not fill together
+        and not (
+            UNKNOWN not in filled
+            and (sd, name) not in filled
+            and fits_registers(desc, MoveArrayOutOfKernel().register_limit)
+        )
     ]
     if shared:
         raise NotImplementedError(

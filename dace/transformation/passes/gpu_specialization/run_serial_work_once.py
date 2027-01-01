@@ -92,8 +92,9 @@ def writer_level(state: SDFGState, name: str) -> Level | None:
     """Which threads must write ``name``: each thread, one per block, or one per grid. ``None`` for other storage."""
     desc = state.sdfg.arrays[name]
     if desc.storage == dtypes.StorageType.Register:
-        # MoveArrayOutOfKernel gives a large register array to each block
-        return Level.THREAD if fits_registers(desc, MoveArrayOutOfKernel().register_limit) else Level.BLOCK
+        # Each thread sets its own pointer. MoveArrayOutOfKernel gives a large register array to each block
+        is_own = isinstance(desc, data.Reference) or fits_registers(desc, MoveArrayOutOfKernel().register_limit)
+        return Level.THREAD if is_own else Level.BLOCK
     if desc.storage == dtypes.StorageType.GPU_Shared:
         return Level.BLOCK
     if desc.storage not in GRID_STORAGES:
@@ -135,7 +136,11 @@ def combines_block_parts(state: SDFGState, component: OrderedSet) -> bool:
     parts = sorted(name for name in reads if is_block_part(state.sdfg, name))
     if not parts:
         return False
-    written = [e for e in edges if e.src in component and writer_level(state, end_data(e.dst, e.data)) == Level.GRID]
+    written = [
+        e
+        for e in edges
+        if e.src in component and isinstance(e.dst, nodes.AccessNode) and writer_level(state, e.dst.data) == Level.GRID
+    ]
     if any(edge.data.wcr is None for edge in written):
         raise NotImplementedError(
             f"State {state.label} of a persistent kernel writes global memory from {parts[0]}. A map over the grid "
