@@ -20,6 +20,7 @@ from dace.frontend.python.nextgen.common import UnsupportedFeatureError, symboli
 from dace.frontend.python.nextgen.lowering import fallback, normalize
 from dace.frontend.python.nextgen.lowering.access import (
     DataAccess,
+    promote_index_reads,
     resolve_access,
     resolve_condition_names,
     resolve_symbol_names,
@@ -450,7 +451,7 @@ def _bound(node, default, state: LoweringState, dynamic_inputs: list[tn.DynScope
         inferred = state.inference.infer(node)
         if inferred.kind == "symbolic":
             return inferred.value
-        access = resolve_access(node, state)
+        access = _bound_access(node, state)
         if access is not None:
             return _dynamic_bound(node, access, state, dynamic_inputs)
     node = _fold_symbolic_temporaries(node, state)
@@ -523,7 +524,7 @@ def _promote_bound_reads(node: ast.expr, state: LoweringState, dynamic_inputs: l
             if state.inference.infer(node).kind == "symbolic":
                 return node
             try:
-                access = resolve_access(node, state)
+                access = _bound_access(node, state)
             except UnsupportedFeatureError:
                 return node
             if access is None:
@@ -532,6 +533,16 @@ def _promote_bound_reads(node: ast.expr, state: LoweringState, dynamic_inputs: l
             return ast.copy_location(ast.Name(id=symbol.name, ctx=ast.Load()), node)
 
     return _Promoter().visit(astutils.copy_tree(node))
+
+
+def _bound_access(node: ast.expr, state: LoweringState) -> DataAccess | None:
+    """
+    Resolves a read in a ``dace.map`` bound. The position of an element becomes a part of a memlet, which cannot name
+    data, so that the indices that are read from data become symbols first (``u`` in ``row[u]``).
+    """
+    if isinstance(node, ast.Subscript):
+        node = promote_index_reads(node, state, force_elements=True)
+    return resolve_access(node, state)
 
 
 def _dynamic_bound(

@@ -246,9 +246,45 @@ def test_dynamic_map_mapscope_execution():
     assert np.allclose(b, reference, atol=1e-5)
 
 
+def test_dynamic_bound_at_position_read_from_data():
+    """
+    The position of a bound is a part of a memlet, which cannot name data: a row number that an iteration computes
+    becomes a symbol first.
+    """
+
+    @dace.program
+    def sums_of_chosen_rows(
+        chosen: dace.int32[H], A_row: dace.int32[H + 1], A_val: dace.float32[nnz], b: dace.float32[H]
+    ):
+        for i in dace.map[0:H]:
+            row = chosen[i]
+            if row < 0:
+                row = 0
+            for j in dace.map[A_row[row] : A_row[row + 1]]:
+                b[i] += A_val[j]
+
+    sdfg = sums_of_chosen_rows.to_sdfg()
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry):
+            bounds = [
+                edge.data for edge in state.in_edges(node) if edge.dst_conn and not edge.dst_conn.startswith("IN_")
+            ]
+            assert all(state.sdfg.arrays.keys().isdisjoint(map(str, bound.subset.free_symbols)) for bound in bounds)
+
+    rng = np.random.default_rng(1234)
+    num_rows = 7
+    matrix = sp.random(num_rows, num_rows, density=0.3, format="csr", dtype=np.float32, random_state=rng)
+    A_row, A_val = matrix.indptr.astype(np.int32), matrix.data.astype(np.float32)
+    chosen = rng.permutation(num_rows).astype(np.int32) - 2
+    b = np.zeros(num_rows, dtype=np.float32)
+    sdfg(chosen=chosen, A_row=A_row, A_val=A_val, b=b, H=num_rows, nnz=len(A_val))
+    assert np.allclose(b, _csr_reference(A_row, A_val, num_rows)[np.maximum(chosen, 0)], atol=1e-5)
+
+
 if __name__ == "__main__":
     test_dynamic_map_structure()
     test_dynamic_map_execution()
     test_dynamic_map_plain_python_loop()
     test_dynamic_bound_unsupported_form()
     test_dynamic_map_mapscope_execution()
+    test_dynamic_bound_at_position_read_from_data()
