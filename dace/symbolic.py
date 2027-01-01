@@ -413,7 +413,8 @@ class TypedConstant(sympy.AtomicExpr):
         return self
 
     def _hashable_content(self):
-        return (self.value, self.dtype)
+        # SymPy orders the terms of sums and products by this content, and types have no order
+        return (self.value, self.dtype.ctype)
 
     def _sympystr(self, printer):
         if hasattr(printer, "_print_TypedConstant"):
