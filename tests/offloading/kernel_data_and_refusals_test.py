@@ -2,7 +2,6 @@
 """The twins that copies fill, constant tables, and the programs that offloading refuses."""
 
 import ast
-import sys
 
 import numpy as np
 import pytest
@@ -36,17 +35,6 @@ def test_the_path_without_a_kernel_fills_what_the_host_reads_next():
     # The path that skips the branch runs exactly these states.
     outside = [block for block in blocks[: blocks.index(readers[0])] if isinstance(block, dace.SDFGState)]
     assert ("T", "host_T") in [copy[:2] for state in outside for copy in copies(state)]
-
-
-@pytest.mark.gpu
-@pytest.mark.parametrize("c", (0, 2))
-def test_a_branch_with_a_kernel_leaves_the_value_the_host_reads(c: int):
-    sdfg = fill_then_maybe_a_kernel.to_sdfg(simplify=True)
-    sdfg.name = f"fill_then_maybe_a_kernel_{c}"
-    sdfg.apply_gpu_transformations()
-    b = np.zeros(256)
-    sdfg(A=np.arange(256.0) + 3, B=b, c=c)
-    assert b[0] == (5.0 if c > 1 else 3.0)
 
 
 # Reproducer (never remove): the pass took a partial write for a full overwrite and skipped the copy to the device. The
@@ -127,15 +115,6 @@ def test_an_integer_sum_that_starts_on_the_host_is_still_valid_after_simplify():
     assert map_schedules(sdfg) == [dace.ScheduleType.GPU_Device] * 2
     with cuda_backend():
         assert sdfg.generate_code()
-
-
-@pytest.mark.gpu
-def test_an_integer_sum_that_starts_on_the_host_has_its_value():
-    sdfg = count_then_fill.to_sdfg()
-    sdfg.apply_gpu_transformations()
-    a = np.zeros(2000)
-    sdfg(A=a, B=np.ones(2000, dtype=np.int64), k=4)
-    np.testing.assert_array_equal(a, np.full(2000, 2005.0))
 
 
 @dace.program
@@ -275,7 +254,3 @@ if __name__ == "__main__":
     test_a_consume_scope_is_refused_before_anything_changes()
     test_offloading_without_a_prepared_state_is_refused()
     test_a_nested_sdfg_that_cannot_be_inlined_is_refused()
-    if len(sys.argv) > 1 and sys.argv[1] == "gpu":
-        for c in (0, 2):
-            test_a_branch_with_a_kernel_leaves_the_value_the_host_reads(c)
-        test_an_integer_sum_that_starts_on_the_host_has_its_value()

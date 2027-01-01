@@ -285,3 +285,37 @@ def two_host_tasklets_beside_a_kernel_then_an_interstate_read() -> dace.SDFG:
     for desc in sdfg.arrays.values():
         desc.storage = dtypes.StorageType.GPU_Global
     return sdfg
+
+
+def host_accumulator_beside_a_kernel_in_a_loop() -> dace.SDFG:
+    """In every iteration of a loop, a kernel updates ``A`` and a host tasklet updates ``PE``, as in npbench nbody. Both
+    arrays are stored on the device."""
+    sdfg = dace.SDFG("host_accumulator_beside_a_kernel_in_a_loop")
+    sdfg.add_array("A", [64], dace.float64)
+    sdfg.add_array("PE", [1], dace.float64)
+    loop = LoopRegion("steps", "t < 10", "t", "t = 0", "t = t + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    add_kernel(body, "scale", "0:64", {"a": "A[i]"}, "b = a * 0.5", {"b": "A[i]"})
+    bump = body.add_tasklet("bump", {"p": None}, {"q": None}, "q = p + 1.0")
+    body.add_edge(body.add_read("PE"), None, bump, "p", dace.Memlet("PE[0]"))
+    body.add_edge(bump, "q", body.add_write("PE"), None, dace.Memlet("PE[0]"))
+    sdfg.validate()
+    for desc in sdfg.arrays.values():
+        desc.storage = dtypes.StorageType.GPU_Global
+    return sdfg
+
+
+def register_array_two_kernels_share() -> dace.SDFG:
+    """One map fills the ``Register`` array ``tmp``, and a second map reads it. dace-fortran creates such arrays for
+    ICON."""
+    sdfg = dace.SDFG("register_array_two_kernels_share")
+    sdfg.add_array("A", [16], dace.float64)
+    sdfg.add_array("B", [16], dace.float64)
+    sdfg.add_transient("tmp", [16], dace.float64, storage=dtypes.StorageType.Register)
+    state = sdfg.add_state("kernels")
+    tmp = state.add_access("tmp")
+    add_kernel(state, "fill", f"0:{16}", {"a": "A[i]"}, "t = a + 1", {"t": "tmp[i]"}, output_nodes={"tmp": tmp})
+    add_kernel(state, "use", f"0:{16}", {"t": "tmp[i]"}, "b = 2 * t", {"b": "B[i]"}, input_nodes={"tmp": tmp})
+    sdfg.validate()
+    return sdfg

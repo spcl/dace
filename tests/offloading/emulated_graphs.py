@@ -300,3 +300,27 @@ def transient_of_an_arm_that_returns() -> dace.SDFG:
     add_kernel(sdfg.add_state_after(fill, "double"), "double", "0:N", {"t": "T[i]"}, "o = 2 * t", {"o": "B[i]"})
     sdfg.validate()
     return sdfg
+
+
+def kernel_with_a_one_iteration_inner_map() -> dace.SDFG:
+    """A map around a map with one iteration. The inner map writes and reads the length-1 transient ``acc``."""
+    sdfg = dace.SDFG("kernel_with_a_one_iteration_inner_map")
+    sdfg.add_array("A", [256], dace.float64)
+    sdfg.add_array("B", [256], dace.float64)
+    sdfg.add_array("acc", [1], dace.float64, transient=True)
+    state = sdfg.add_state("kernel")
+    outer_entry, outer_exit = state.add_map("device", {"i": "0:256"})
+    inner_entry, inner_exit = state.add_map("once", {"k": "0:1"})
+    double = state.add_tasklet("double", {"inp": None}, {"out": None}, "out = inp * 2.0")
+    acc = state.add_access("acc")
+    bump = state.add_tasklet("bump", {"inp": None}, {"out": None}, "out = inp + 1.0")
+    state.add_memlet_path(
+        state.add_read("A"), outer_entry, inner_entry, double, dst_conn="inp", memlet=dace.Memlet("A[i]")
+    )
+    state.add_edge(double, "out", acc, None, dace.Memlet("acc[0]"))
+    state.add_edge(acc, None, bump, "inp", dace.Memlet("acc[0]"))
+    state.add_memlet_path(
+        bump, inner_exit, outer_exit, state.add_write("B"), src_conn="out", memlet=dace.Memlet("B[i]")
+    )
+    sdfg.validate()
+    return sdfg

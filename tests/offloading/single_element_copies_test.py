@@ -1,9 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The copy of a single element moves into the map that reads it, if the map only uses it as data."""
 
-import sys
-
-import numpy as np
 import pytest
 from shared_graphs import (
     copy_that_adds_to_an_array,
@@ -111,17 +108,6 @@ def test_the_host_reads_a_kernel_range_from_host_memory(written_by_a_kernel):
     assert sdfg.arrays[edge.data.data].storage == dace.StorageType.Default
 
 
-@pytest.mark.gpu
-@pytest.mark.parametrize("written_by_a_kernel", [False, True])
-def test_a_kernel_range_read_from_an_array_computes_what_numpy_computes(written_by_a_kernel):
-    sdfg = kernel_range_read_from_an_array(written_by_a_kernel)
-    sdfg.apply_gpu_transformations()
-    A, B = np.random.default_rng(0).random(8), np.zeros(8)
-    sdfg(A=A, B=B, N=8)
-    extent = 5 if written_by_a_kernel else 3
-    np.testing.assert_array_equal(B, np.where(np.arange(8) < extent, 4 * A, 0))
-
-
 if __name__ == "__main__":
     test_a_copy_read_through_a_pass_through_connector_moves_into_the_map()
     test_a_copy_feeding_a_dynamic_map_input_stays_where_it_is()
@@ -130,6 +116,3 @@ if __name__ == "__main__":
     test_no_copy_accumulates(dots_added_up_by_a_host_map)
     for written_by_a_kernel in (False, True):
         test_the_host_reads_a_kernel_range_from_host_memory(written_by_a_kernel)
-    if len(sys.argv) > 1 and sys.argv[1] == "gpu":
-        for written_by_a_kernel in (False, True):
-            test_a_kernel_range_read_from_an_array_computes_what_numpy_computes(written_by_a_kernel)

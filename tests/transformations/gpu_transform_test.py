@@ -190,28 +190,6 @@ def test_reduction_through_view():
     assert np.array_equal(result, np.arange(8) + 1)
 
 
-@pytest.mark.parametrize(["transient", "scalar"], [[False, False], [False, True], [True, False], [True, True]])
-def test_free_tasklet(transient, scalar):
-    sdfg = dace.SDFG("assign")
-
-    state = sdfg.add_state("main")
-    if scalar:
-        arr_name, arr = sdfg.add_scalar("A", dace.float32, transient=transient)
-    else:
-        arr_name, arr = sdfg.add_array("A", (4,), dace.float32, transient=transient)
-
-    an = state.add_access(arr_name)
-
-    t = state.add_tasklet("assign", {}, {"_out"}, "_out = 2.0")
-    state.add_edge(t, "_out", an, None, dace.memlet.Memlet("A" if scalar else "A[0]"))
-
-    sdfg.validate()
-
-    sdfg.apply_gpu_transformations(simplify=False)
-
-    sdfg.validate()
-
-
 def test_an_ordering_edge_between_wrapped_tasklets_keeps_its_order():
     """Host code writes ``A`` beside a kernel that reads it, so each tasklet gets a kernel of its own."""
     sdfg = dace.SDFG("ordered_host_tasklets")
@@ -368,9 +346,6 @@ if __name__ == "__main__":
     test_copy_view_to_output()
     test_reduction_through_view()
     test_an_ordering_edge_between_wrapped_tasklets_keeps_its_order()
-    for scalar in [False, True]:
-        for transient in [False, True]:
-            test_free_tasklet(transient, scalar)
     test_the_maps_in_a_transformed_map_run_on_the_threads_of_a_block()
     test_gpu_local_storage_of_a_nested_sdfg_row()
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()

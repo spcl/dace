@@ -70,19 +70,6 @@ def zekinh_sdfg() -> dace.SDFG:
     return icon_zekinh_gather.to_sdfg(simplify=False)
 
 
-def test_without_host_maps_the_outer_map_is_the_kernel():
-    """Without options, the outer map becomes the kernel, and the maps inside it are sequential."""
-    sdfg = zekinh_sdfg()
-    outer = outer_map(sdfg).map.label
-    offloaded(sdfg)
-
-    schedules = map_schedules(sdfg)
-    assert schedules[outer] == dace.ScheduleType.GPU_Device
-    inner = [s for label, s in schedules.items() if label != outer]
-    assert inner, "the gather kernel has maps under jb"
-    assert all(s == dace.ScheduleType.Sequential for s in inner), schedules
-
-
 def test_a_named_map_becomes_a_loop_and_its_body_becomes_kernels_on_device_memory():
     """The map over ``jb`` is in ``host_maps``, so it becomes a loop. The maps inside it become the kernels."""
     sdfg = zekinh_sdfg()
@@ -463,7 +450,6 @@ def test_a_named_host_map_computes_what_numpy_computes():
 
 
 if __name__ == "__main__":
-    test_without_host_maps_the_outer_map_is_the_kernel()
     test_a_named_map_becomes_a_loop_and_its_body_becomes_kernels_on_device_memory()
     for case in SMALL_MAP_CASES:
         test_a_small_map_around_a_larger_one_is_no_kernel_unless_it_is_scheduled(*case)

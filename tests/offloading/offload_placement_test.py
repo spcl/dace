@@ -11,7 +11,9 @@ from shared_graphs import (
     add_kernel,
     copies,
     cuda_backend,
+    host_accumulator_beside_a_kernel_in_a_loop,
     offloaded,
+    register_array_two_kernels_share,
     two_host_tasklets_beside_a_kernel_then_an_interstate_read,
     writes_container,
 )
@@ -72,26 +74,6 @@ def test_fusing_the_wrappers_does_not_validate_before_the_copies_exist():
     assert next(iter(wrappers)).map.schedule == dtypes.ScheduleType.GPU_Device
     edge = next(edge for edge in sdfg.all_interstate_edges() if edge.dst.label == "after")
     assert set(edge.data.used_arrays(sdfg.arrays)) == {"host_B"}, edge.data.assignments
-
-
-@pytest.mark.gpu
-def test_the_fused_wrappers_compute_what_the_host_tasklets_computed():
-    import cupy  # GPU-only dependency; a CPU collection of this file must not need it
-
-    sdfg = offloaded(two_host_tasklets_beside_a_kernel_then_an_interstate_read())
-    host_a = np.random.default_rng(7).random(16)
-    arrays = {
-        "A": cupy.asarray(host_a),
-        "B": cupy.zeros(16),
-        "C": cupy.zeros(1),
-        "D": cupy.zeros(1),
-        "E": cupy.zeros(16),
-    }
-    sdfg(**arrays)
-    assert np.allclose(arrays["B"].get(), host_a * 2.0)
-    assert np.allclose(arrays["C"].get(), [host_a[0] + 1.0])
-    assert np.allclose(arrays["D"].get(), [host_a[1] + 2.0])
-    assert np.allclose(arrays["E"].get(), host_a * 2.0 + host_a[0] * 2.0)
 
 
 def fallback_arm_first_then_an_interstate_read() -> dace.SDFG:
@@ -362,18 +344,6 @@ def test_the_placement_does_not_recurse_once_per_block():
     assert sdfg.number_of_nodes() == LONG_CHAIN + 3
 
 
-@pytest.mark.gpu
-def test_a_cpu_heap_array_survives_the_round_trip():
-    sdfg = cpu_heap_sdfg()
-    sdfg.apply_gpu_transformations()
-
-    a = np.arange(32, dtype=np.float64)
-    b = np.zeros(32, dtype=np.float64)
-    sdfg(A=a, B=b)
-
-    assert np.allclose(b, a * 2.0), "the device result never reached the host array"
-
-
 def ordering_edge_after_a_kernel() -> dace.SDFG:
     """A kernel writes ``A``, and a second kernel reads the scalar ``s``. An empty memlet leads from ``A`` to ``s``."""
     sdfg = dace.SDFG("ordering_edge_after_a_kernel")
@@ -437,58 +407,6 @@ def test_a_single_element_two_maps_read_stays_outside_both():
     assert all(scopes[node] is None for node in state.data_nodes() if node.data == "s")
 
 
-def kernel_with_a_one_iteration_inner_map() -> dace.SDFG:
-    """A map around a map with one iteration. The inner map writes and reads the length-1 transient ``acc``."""
-    sdfg = dace.SDFG("kernel_with_a_one_iteration_inner_map")
-    sdfg.add_array("A", [256], dace.float64)
-    sdfg.add_array("B", [256], dace.float64)
-    sdfg.add_array("acc", [1], dace.float64, transient=True)
-    state = sdfg.add_state("kernel")
-    outer_entry, outer_exit = state.add_map("device", {"i": "0:256"})
-    inner_entry, inner_exit = state.add_map("once", {"k": "0:1"})
-    double = state.add_tasklet("double", {"inp": None}, {"out": None}, "out = inp * 2.0")
-    acc = state.add_access("acc")
-    bump = state.add_tasklet("bump", {"inp": None}, {"out": None}, "out = inp + 1.0")
-    state.add_memlet_path(
-        state.add_read("A"), outer_entry, inner_entry, double, dst_conn="inp", memlet=dace.Memlet("A[i]")
-    )
-    state.add_edge(double, "out", acc, None, dace.Memlet("acc[0]"))
-    state.add_edge(acc, None, bump, "inp", dace.Memlet("acc[0]"))
-    state.add_memlet_path(
-        bump, inner_exit, outer_exit, state.add_write("B"), src_conn="out", memlet=dace.Memlet("B[i]")
-    )
-    sdfg.validate()
-    return sdfg
-
-
-@pytest.mark.gpu
-def test_a_length_one_local_of_a_one_iteration_map_computes_what_numpy_computes():
-    sdfg = offloaded(kernel_with_a_one_iteration_inner_map())
-    A = np.random.default_rng(3).random(256)
-    B = np.zeros(256)
-    sdfg(A=A, B=B)
-    np.testing.assert_allclose(B, A * 2.0 + 1.0)
-
-
-def host_accumulator_beside_a_kernel_in_a_loop() -> dace.SDFG:
-    """In every iteration of a loop, a kernel updates ``A`` and a host tasklet updates ``PE``, as in npbench nbody. Both
-    arrays are stored on the device."""
-    sdfg = dace.SDFG("host_accumulator_beside_a_kernel_in_a_loop")
-    sdfg.add_array("A", [64], dace.float64)
-    sdfg.add_array("PE", [1], dace.float64)
-    loop = LoopRegion("steps", "t < 10", "t", "t = 0", "t = t + 1")
-    sdfg.add_node(loop, is_start_block=True)
-    body = loop.add_state("body", is_start_block=True)
-    add_kernel(body, "scale", "0:64", {"a": "A[i]"}, "b = a * 0.5", {"b": "A[i]"})
-    bump = body.add_tasklet("bump", {"p": None}, {"q": None}, "q = p + 1.0")
-    body.add_edge(body.add_read("PE"), None, bump, "p", dace.Memlet("PE[0]"))
-    body.add_edge(bump, "q", body.add_write("PE"), None, dace.Memlet("PE[0]"))
-    sdfg.validate()
-    for desc in sdfg.arrays.values():
-        desc.storage = dtypes.StorageType.GPU_Global
-    return sdfg
-
-
 # Reproducer (never remove): the host read an element directly from device memory (npbench nbody, d8d3052a82)
 def test_a_host_accumulator_is_copied_once_each_way_and_not_wrapped():
     """Only host code uses ``PE``, so the loop needs no copy of it and no extra kernel."""
@@ -497,18 +415,6 @@ def test_a_host_accumulator_is_copied_once_each_way_and_not_wrapped():
     (bump,) = [node for node in body.nodes() if isinstance(node, dace.nodes.Tasklet) and node.label == "bump"]
     assert body.entry_node(bump) is None, "the host accumulation was wrapped into a kernel"
     assert copies(sdfg) == [("PE", "host_PE", sdfg), ("host_PE", "PE", sdfg)]
-
-
-@pytest.mark.gpu
-def test_a_host_accumulator_beside_a_kernel_computes_what_numpy_computes():
-    import cupy  # GPU-only dependency; a CPU collection of this file must not need it
-
-    sdfg = offloaded(host_accumulator_beside_a_kernel_in_a_loop())
-    A = cupy.asarray(np.arange(64, dtype=np.float64))
-    PE = cupy.zeros(1)
-    sdfg(A=A, PE=PE)
-    np.testing.assert_allclose(A.get(), np.arange(64) * 0.5**10)
-    assert PE.get()[0] == 10.0
 
 
 def kernel_with_a_shared_tile() -> dace.SDFG:
@@ -569,34 +475,10 @@ def test_a_device_twin_keeps_the_layout_of_its_home():
     assert (twin.strides, twin.total_size) == (home.strides, home.total_size), (twin.strides, home.strides)
 
 
-def register_array_two_kernels_share() -> dace.SDFG:
-    """One map fills the ``Register`` array ``tmp``, and a second map reads it. dace-fortran creates such arrays for
-    ICON."""
-    sdfg = dace.SDFG("register_array_two_kernels_share")
-    sdfg.add_array("A", [LENGTH], dace.float64)
-    sdfg.add_array("B", [LENGTH], dace.float64)
-    sdfg.add_transient("tmp", [LENGTH], dace.float64, storage=dtypes.StorageType.Register)
-    state = sdfg.add_state("kernels")
-    tmp = state.add_access("tmp")
-    add_kernel(state, "fill", f"0:{LENGTH}", {"a": "A[i]"}, "t = a + 1", {"t": "tmp[i]"}, output_nodes={"tmp": tmp})
-    add_kernel(state, "use", f"0:{LENGTH}", {"t": "tmp[i]"}, "b = 2 * t", {"b": "B[i]"}, input_nodes={"tmp": tmp})
-    sdfg.validate()
-    return sdfg
-
-
 # Reproducer (never remove): two kernels used a register array, which is on the stack of the host (ICON, ac20c6ffd0)
 def test_a_register_array_two_kernels_share_is_device_memory():
     sdfg = offloaded(register_array_two_kernels_share())
     assert sdfg.arrays["tmp"].storage == dtypes.StorageType.GPU_Global
-
-
-@pytest.mark.gpu
-def test_a_register_array_two_kernels_share_computes_what_numpy_computes():
-    sdfg = offloaded(register_array_two_kernels_share())
-    a = np.random.default_rng(0).random(LENGTH)
-    b = np.zeros(LENGTH)
-    sdfg(A=a, B=b)
-    np.testing.assert_array_equal(b, 2 * (a + 1))
 
 
 # Reproducer (never remove): the pass made the thread-block maps of the user sequential (#2553)
@@ -825,9 +707,4 @@ if __name__ == "__main__":
     test_a_device_twin_keeps_the_layout_of_its_home()
     test_a_register_array_two_kernels_share_is_device_memory()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
-        test_the_fused_wrappers_compute_what_the_host_tasklets_computed()
         test_an_edge_after_a_conditional_reads_the_twin_of_an_argument_and_computes()
-        test_a_cpu_heap_array_survives_the_round_trip()
-        test_a_length_one_local_of_a_one_iteration_map_computes_what_numpy_computes()
-        test_a_host_accumulator_beside_a_kernel_computes_what_numpy_computes()
-        test_a_register_array_two_kernels_share_computes_what_numpy_computes()

@@ -20,6 +20,7 @@ from emulated_graphs import (
     host_work_between_the_kernels_of_a_host_map,
     kernel_in_a_host_map_summing_into_a_scalar,
     kernel_overwriting_the_element_it_divides_by,
+    kernel_with_a_one_iteration_inner_map,
     loop_until_a_sum_is_small,
     nested_kernel_reading_a_host_value,
     transient_filled_by_copies_in_a_loop,
@@ -32,12 +33,14 @@ from shared_graphs import (
     count_then_fill,
     dots_added_up_by_a_host_map,
     fill_then_maybe_a_kernel,
+    host_accumulator_beside_a_kernel_in_a_loop,
     kernel_range_read_from_an_array,
     later_arm_writes_then_gap_then_host_read,
     loop_ending_in_branches,
     loop_then_host_read,
     map_guids,
     nested_body_reading_a_device_scalar,
+    register_array_two_kernels_share,
     two_host_tasklets_beside_a_kernel_then_an_interstate_read,
 )
 
@@ -363,6 +366,9 @@ PROGRAMS = {
     "count_then_fill": lambda: count_then_fill.to_sdfg(simplify=True),
     "loop_ending_in_branches": lambda: loop_ending_in_branches.to_sdfg(simplify=True),
     "later_arm_writes_then_gap_then_host_read": later_arm_writes_then_gap_then_host_read,
+    "kernel_with_a_one_iteration_inner_map": kernel_with_a_one_iteration_inner_map,
+    "host_accumulator_beside_a_kernel_in_a_loop": host_accumulator_beside_a_kernel_in_a_loop,
+    "register_array_two_kernels_share": register_array_two_kernels_share,
     "two_host_tasklets_then_an_interstate_read": two_host_tasklets_beside_a_kernel_then_an_interstate_read,
 }
 

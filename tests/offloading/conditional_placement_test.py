@@ -13,13 +13,10 @@ import sys
 import numpy as np
 import pytest
 from shared_graphs import (
-    SMALL,
     N,
     copies,
     in_a_loop,
     later_arm_writes_then_gap_then_host_read,
-    loop_ending_in_branches,
-    loop_then_host_read,
     offloaded,
 )
 
@@ -70,29 +67,6 @@ def test_the_blocks_after_a_conditional_know_where_its_later_arm_left_the_data()
     assert ("T", read_T.data) in [copy[:2] for copy in copies(sdfg)], copies(sdfg)
 
 
-@pytest.mark.gpu
-def test_the_host_read_after_the_conditional_sees_the_device_result():
-    sdfg = offloaded(later_arm_writes_then_gap_then_host_read())
-    A = np.arange(1, 2 * SMALL + 1, dtype=np.float64)
-    X = np.zeros(1)
-    out = np.zeros(1)
-    sdfg(A=A, X=X, out=out, N=2 * SMALL)
-    np.testing.assert_array_equal(out, [2 * A[0]])
-
-
-def loop_ending_in_branches_reference(A: np.ndarray, B: np.ndarray, c: int) -> None:
-    for _ in range(4):
-        B[:] = A + 1.0
-        if c > 2:
-            A[0] = A[0] + 1.0
-        elif c > 1:
-            A[1] = 2.0
-        elif c > 0:
-            A[2] = 3.0
-        else:
-            A[3] = 4.0
-
-
 @dace.program
 def loop_ending_in_host_branches(A: dace.float64[N], B: dace.float64[N], X: dace.float64[4], c: dace.int64):
     for k in range(4):
@@ -115,29 +89,6 @@ def test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once():
     sdfg.apply_gpu_transformations(simplify=False, host_data=["X"])
     copied = [copy[:2] for copy in copies(sdfg) if in_a_loop(copy.region)]
     assert [pair for pair in copied if "gpu_A" in pair] == [("A", "gpu_A")], copied
-
-
-@pytest.mark.gpu
-def test_the_loop_ending_in_a_conditional_computes_what_numpy_computes():
-    compiled = launch_128_wide(offloaded(loop_ending_in_branches.to_sdfg(simplify=True))).compile()
-    for c in range(4):
-        A = np.arange(8, dtype=np.float64)
-        B = np.zeros(8)
-        want_A, want_B = A.copy(), B.copy()
-        loop_ending_in_branches_reference(want_A, want_B, c)
-        compiled(A=A, B=B, c=c, N=8)
-        np.testing.assert_array_equal(A, want_A, err_msg=f"c = {c}")
-        np.testing.assert_array_equal(B, want_B, err_msg=f"c = {c}")
-
-
-@pytest.mark.gpu
-def test_the_host_read_after_the_loop_sees_the_device_result():
-    sdfg = launch_128_wide(offloaded(loop_then_host_read.to_sdfg(simplify=True)))
-    A = np.arange(8, dtype=np.float64)
-    B = np.zeros(8)
-    sdfg(A=A, B=B, N=8)
-    np.testing.assert_array_equal(A, np.arange(8) + 3.0)
-    np.testing.assert_array_equal(B, [3.0] + [0.0] * 7)
 
 
 @dace.program
@@ -187,7 +138,4 @@ if __name__ == "__main__":
     test_a_loop_ending_in_a_conditional_copies_back_to_the_device_once()
     test_conditionals_in_a_row_are_offloaded_and_keep_the_data_on_the_device()
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
-        test_the_host_read_after_the_conditional_sees_the_device_result()
-        test_the_loop_ending_in_a_conditional_computes_what_numpy_computes()
-        test_the_host_read_after_the_loop_sees_the_device_result()
         test_the_offloaded_conditionals_compute_what_numpy_computes()

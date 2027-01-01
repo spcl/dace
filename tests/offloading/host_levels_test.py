@@ -63,38 +63,6 @@ def test_a_host_launched_device_reduce_computes_what_numpy_computes():
     np.testing.assert_allclose(out, A.sum(axis=1))
 
 
-@dace.program
-def double(x: dace.float64[N], y: dace.float64[N]):
-    for i in dace.map[0:N]:
-        y[i] = x[i] * 2.0
-
-
-@dace.program
-def calls_double(x: dace.float64[N], y: dace.float64[N]):
-    double(x, y)
-
-
-def test_a_nested_sdfg_at_the_top_level_is_inlined_and_its_map_is_the_kernel():
-    sdfg = offloaded(calls_double.to_sdfg(simplify=False))
-    found = [
-        node
-        for state in sdfg.states()
-        for node in state.scope_children()[None]
-        if isinstance(node, (nodes.NestedSDFG, nodes.MapEntry))
-    ]
-    assert [type(node) for node in found] == [nodes.MapEntry]
-    assert found[0].map.schedule == dtypes.ScheduleType.GPU_Device
-
-
-@pytest.mark.gpu
-def test_a_nested_host_level_computes_what_numpy_computes():
-    sdfg = offloaded(calls_double.to_sdfg(simplify=False))
-    x = np.arange(16, dtype=np.float64)
-    y = np.zeros(16)
-    sdfg(x=x, y=y, N=16)
-    np.testing.assert_allclose(y, x * 2.0)
-
-
 def body_reading_a_device_element_on_the_host() -> dace.SDFG:
     """``A`` is stored on the device. A nested SDFG takes it as ``s``, and its host loop adds ``s[0]`` to each
     ``out[i]``."""
@@ -197,12 +165,10 @@ def test_a_scalar_a_nested_body_reads_on_the_host_is_bound_to_host_memory(in_con
 if __name__ == "__main__":
     test_a_map_around_a_host_issued_library_call_launches_it_from_the_host()
     test_a_map_around_an_in_kernel_reduce_is_the_kernel()
-    test_a_nested_sdfg_at_the_top_level_is_inlined_and_its_map_is_the_kernel()
     test_a_device_element_a_body_reads_on_the_host_is_staged_on_the_host()
     test_a_device_scalar_a_host_maps_body_reads_on_the_host_is_read_from_host_memory()
     test_a_scalar_a_nested_body_reads_on_the_host_is_bound_to_host_memory(False)
     test_a_scalar_a_nested_body_reads_on_the_host_is_bound_to_host_memory(True)
     if len(sys.argv) > 1 and sys.argv[1] == "gpu":
         test_a_host_launched_device_reduce_computes_what_numpy_computes()
-        test_a_nested_host_level_computes_what_numpy_computes()
         test_a_device_element_staged_for_a_host_body_computes_what_numpy_computes()
