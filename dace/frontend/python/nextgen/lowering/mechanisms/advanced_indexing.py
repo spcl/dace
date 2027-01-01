@@ -29,7 +29,12 @@ from dace.config import Config
 from dace.frontend.python import astutils
 from dace.frontend.python.memlet_parser import MemletExpr
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
-from dace.frontend.python.nextgen.lowering.access import DataAccess, indexed_subset, resolve_access
+from dace.frontend.python.nextgen.lowering.access import (
+    DataAccess,
+    indexed_subset,
+    promote_index_reads,
+    resolve_access,
+)
 from dace.frontend.python.nextgen.lowering.mechanisms import elementwise, overlap, runtime_checks, slice_bounds
 from dace.frontend.python.nextgen.lowering.mechanisms.conflict import WCR_OPERATORS
 from dace.frontend.python.nextgen.lowering.registry import LoweringState
@@ -138,6 +143,8 @@ def analyze(node: ast.Subscript, base: DataAccess, state: LoweringState) -> Adva
     :raises UnsupportedFeatureError: If an index array is a boolean mask, or cannot be resolved to a container.
     """
     context, inference, container = state.context, state.inference, base.container
+    # The ranges of the map and the memlets can only name symbols, so that bounds of slices that are data become symbols
+    node = promote_index_reads(node, state, ndim=len(base.descriptor.shape))
     node, reversed_axes = reverse_normalized(
         node, base.descriptor.shape, inference.constant_int, inference.is_nonnegative
     )
