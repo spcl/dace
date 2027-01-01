@@ -9,7 +9,6 @@ import numpy as np
 
 import dace
 from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR, Sync, SyncScope
-from dace.transformation.auto.auto_optimize import auto_optimize
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 from dace.transformation.passes.gpu_specialization.insert_host_waits import InsertHostWaits
@@ -100,11 +99,3 @@ def wire_gpu_stream(sdfg: dace.SDFG) -> None:
     Pipeline([ReadRangeElementsOnHost(), InsertExplicitCopies(), GPUStreamWiring(), InsertHostWaits()]).apply_pass(
         sdfg, {}
     )
-
-
-def gpu_stream_sdfg(program) -> dace.SDFG:
-    """``program`` optimized for the GPU, with its streams scheduled and wired."""
-
-    sdfg = auto_optimize(program.to_sdfg(), dace.dtypes.DeviceType.GPU)
-    wire_gpu_stream(sdfg)
-    return sdfg

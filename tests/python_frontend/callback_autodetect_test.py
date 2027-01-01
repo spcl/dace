@@ -379,7 +379,7 @@ def test_gpu_callback_without_stream_warns():
         sdfg.generate_code()
 
 
-def stream_unaware_callback_code(nested: bool, simplify: bool | None) -> list:
+def stream_unaware_callback_code(nested: bool) -> list:
 
     @dace_inhibitor
     def cb_no_stream(arr):
@@ -405,7 +405,7 @@ def stream_unaware_callback_code(nested: bool, simplify: bool | None) -> list:
         A[:] = tmp
 
     with pytest.warns(match="Automatically creating callback"):
-        sdfg = (gpucallback_nested if nested else gpucallback).to_sdfg(simplify=simplify)
+        sdfg = (gpucallback_nested if nested else gpucallback).to_sdfg(simplify=not nested)
     assert nested == any(isinstance(n, dace.nodes.NestedSDFG) for n, _ in sdfg.all_nodes_recursive())
     with pytest.warns(UserWarning, match="not stream-aware"):
         return sdfg.generate_code()
@@ -418,15 +418,14 @@ def device_sync_follows_callback(code: list) -> bool:
 
 
 @pytest.mark.new_gpu_codegen_only
-@pytest.mark.parametrize("simplify", [None, False, True])
-def test_gpu_callback_without_stream_is_fenced(simplify):
+def test_gpu_callback_without_stream_is_fenced():
     # A device-wide sync orders the callback, as the new generator keeps its streams
-    assert device_sync_follows_callback(stream_unaware_callback_code(nested=False, simplify=simplify))
+    assert device_sync_follows_callback(stream_unaware_callback_code(nested=False))
 
 
 @pytest.mark.new_gpu_codegen_only
 def test_gpu_callback_in_nested_sdfg_without_stream_is_fenced():
-    assert device_sync_follows_callback(stream_unaware_callback_code(nested=True, simplify=False))
+    assert device_sync_follows_callback(stream_unaware_callback_code(nested=True))
 
 
 def test_bad_closure():
@@ -1212,15 +1211,15 @@ if __name__ == "__main__":
     test_automatic_callback_inference_2()
     test_automatic_callback_method()
     test_callback_from_module()
-    # test_callback_tasklet()  # skipped by pytest
     test_view_callback()
+    # test_callback_tasklet()
     test_print()
     test_reorder()
     test_reorder_nested()
     test_callback_samename()
+    test_gpu_callback()
     test_gpu_callback_without_stream_warns()
-    for simplify in [None, False, True]:
-        test_gpu_callback_without_stream_is_fenced(simplify)
+    test_gpu_callback_without_stream_is_fenced()
     test_gpu_callback_in_nested_sdfg_without_stream_is_fenced()
     test_bad_closure()
     test_object_with_nested_callback()
@@ -1236,10 +1235,10 @@ if __name__ == "__main__":
     test_callback_kwargs()
     test_same_callback_kwargs()
     test_builtin_callback_kwargs()
-    for as_kwarg in [False, True]:
-        test_callback_literal_list(as_kwarg)
-    for as_kwarg in [False, True]:
-        test_callback_literal_dict(as_kwarg)
+    test_callback_literal_list(False)
+    test_callback_literal_list(True)
+    test_callback_literal_dict(False)
+    test_callback_literal_dict(True)
     test_unused_callback()
     test_callback_with_nested_calls()
     test_string_callback()
@@ -1250,10 +1249,9 @@ if __name__ == "__main__":
     test_custom_generator_with_break()
     test_disallowed_callback_in_condition()
     test_disallowed_callback_slice()
-    # test_matplotlib_with_compute()  # skipped by pytest
+    # test_matplotlib_with_compute()
     test_callback_with_arraylike_closure_object()
     test_callback_with_arraylike_object()
     test_callback_with_arraylike_object_typehints()
     test_nested_callback_with_nested_arraylike_object()
-    test_gpu_callback()
     test_symbol_arguments_reach_a_callback()

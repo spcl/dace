@@ -12,6 +12,7 @@ from dace import dtypes
 from dace.codegen import common
 from dace.codegen.exceptions import CodegenError
 from dace.transformation.passes import insert_explicit_copies
+from tests.utils import generated
 
 
 def kernel_and_copy_into_one_array_sdfg() -> dace.SDFG:
@@ -54,16 +55,11 @@ def one_source_copied_into_two_arrays_sdfg() -> dace.SDFG:
     return sdfg
 
 
-def generate_code_helper(sdfg: dace.SDFG):
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        return sdfg.generate_code()
-
-
 @pytest.mark.parametrize(
     "build, copies", ((kernel_and_copy_into_one_array_sdfg, 1), (one_source_copied_into_two_arrays_sdfg, 2))
 )
 def test_a_device_copy_with_an_undecidable_competing_write_is_not_emitted_on_the_host(build, copies):
-    (frame,) = (code.clean_code for code in generate_code_helper(build()) if code.title == "Frame")
+    frame, _ = generated(build(), "new")
     assert "CopyND" not in frame, "a device-to-device copy was emitted as a host copy"
     assert frame.count(f"{common.get_gpu_backend()}MemcpyAsync") == copies
 
@@ -74,7 +70,7 @@ def test_a_device_copy_left_implicit_is_an_error_rather_than_a_host_copy():
         insert_explicit_copies.InsertExplicitCopies, "_replace_direct_copies", autospec=True, return_value=0
     ):
         with pytest.raises(CodegenError, match="involves GPU memory"):
-            generate_code_helper(kernel_and_copy_into_one_array_sdfg())
+            generated(kernel_and_copy_into_one_array_sdfg(), "new")
 
 
 if __name__ == "__main__":

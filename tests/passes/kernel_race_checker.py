@@ -13,14 +13,15 @@ from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.sdfg.state import ConditionalBlock, LoopRegion
 
 PRIVATE = (dtypes.StorageType.Register, dtypes.StorageType.CPU_Heap, dtypes.StorageType.Default)
+WARP_SIZE = 32
 
 
 class Thread:
     """The accesses of one thread, each with the block and warp barriers before it."""
 
-    def __init__(self, number: int, count: int, warp_size: int, seed: int):
+    def __init__(self, number: int, count: int, seed: int):
         self.number, self.count, self.seed = number, count, seed
-        self.warp = number // warp_size
+        self.warp = number // WARP_SIZE
         self.block_barriers = self.warp_barriers = self.choices = 0
         self.log: list[tuple] = []
 
@@ -127,7 +128,7 @@ class Thread:
         return itertools.product(*(range(begin, end + 1, step) for begin, end, step in bounds))
 
 
-def races(sdfg: dace.SDFG, threads: int = 4, warp_size: int = 32, seeds: int = 3) -> set[str]:
+def races(sdfg: dace.SDFG, threads: int = 4, seeds: int = 3) -> set[str]:
     """The containers with a race in the only kernel of ``sdfg``, over some node orders."""
     ((state, kernel),) = [
         (s, n) for s in sdfg.states() for n in s.nodes() if isinstance(n, nodes.MapEntry) and s.entry_node(n) is None
@@ -136,7 +137,7 @@ def races(sdfg: dace.SDFG, threads: int = 4, warp_size: int = 32, seeds: int = 3
     found = set()
     for seed in range(seeds):
         log = defaultdict(list)
-        block = [Thread(number, threads, warp_size, seed) for number in range(threads)]
+        block = [Thread(number, threads, seed) for number in range(threads)]
         for thread in block:
             thread.scope(state, kernel, names, dict.fromkeys(kernel.map.params, 0))
             for container, element, *access in thread.log:

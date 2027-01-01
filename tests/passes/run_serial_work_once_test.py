@@ -225,8 +225,7 @@ def test_an_update_below_a_sequential_map_computes(nested):
     import cupy as cp
 
     A, count = cp.zeros((4, 100), cp.int32), cp.zeros(4, cp.int32)
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        below_sequential_map(nested)(A=A, count=count)
+    below_sequential_map(nested)(A=A, count=count)
     assert (A.get().ravel() % 100 == list(range(100)) * 4).all() and (count.get() == 1).all()
 
 

@@ -16,14 +16,14 @@ cp = pytest.importorskip("cupy")
 rng = cp.random.default_rng(42)
 
 
-def count_node(sdfg: dace.SDFG, node_type, ignore_gpustream_nodes=True):
+def count_node(sdfg: dace.SDFG, node_type):
     """Count the nodes of ``node_type``, also in nested SDFGs.
 
     Skips access nodes of streams, as only the new generator adds ``gpu_streams``.
     """
     nb_nodes = 0
     for node, _ in sdfg.all_nodes_recursive():
-        if ignore_gpustream_nodes and isinstance(node, dace_nodes.AccessNode) and "stream" in node.data.lower():
+        if isinstance(node, dace_nodes.AccessNode) and "stream" in node.data.lower():
             continue
         if isinstance(node, node_type):
             nb_nodes += 1
@@ -78,7 +78,7 @@ def test_2d_gpu_copy(c_order: bool):
     # Now generate the code.
     csdfg = sdfg.compile()
 
-    # Ensure that the copy was not turned into a Map.
+    # Ensure that the copy was not turned into a Map
     assert count_node(csdfg.sdfg, dace_nodes.AccessNode) == 2
     assert count_node(csdfg.sdfg, dace_nodes.MapEntry) == 0
 
@@ -155,7 +155,7 @@ def test_1d_gpu_copy(
     # Now generate the code.
     csdfg = sdfg.compile()
 
-    # Ensure that the copy was not turned into a Map.
+    # Ensure that the copy was not turned into a Map
     assert count_node(csdfg.sdfg, dace_nodes.AccessNode) == 2
     assert count_node(csdfg.sdfg, dace_nodes.MapEntry) == 0
 
@@ -228,7 +228,7 @@ def test_pseudo_1d_copy_test(c_order: bool):
     # Now generate the code.
     csdfg = sdfg.compile()
 
-    # Ensure that the copy was not turned into a Map.
+    # Ensure that the copy was not turned into a Map
     assert count_node(csdfg.sdfg, dace_nodes.AccessNode) == 2
     assert count_node(csdfg.sdfg, dace_nodes.MapEntry) == 0
 

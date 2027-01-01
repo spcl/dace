@@ -12,7 +12,7 @@ from dace.libraries.standard.nodes.fill import FillLibraryNode
 from dace.properties import CodeBlock
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from tests.gpu_specialization.host_wait_checker import HostWaitChecker
-from tests.utils import stream_syncs, stream_waits, wire_gpu_stream
+from tests.utils import generated, stream_syncs, stream_waits, wire_gpu_stream
 
 GLOBAL = dace.StorageType.GPU_Global
 PINNED = dace.StorageType.CPU_Pinned
@@ -193,8 +193,7 @@ def test_the_host_waits_only_in_the_branch_that_reads():
 
 
 def program_code(sdfg: dace.SDFG) -> str:
-    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
-        frame = next(obj.clean_code for obj in sdfg.generate_code() if obj.title == "Frame")
+    frame, _ = generated(sdfg, "new")
     return frame[frame.index("_internal(") : frame.rindex("__dace_init_")]
 
 

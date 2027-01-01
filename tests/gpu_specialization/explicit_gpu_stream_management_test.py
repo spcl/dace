@@ -128,6 +128,7 @@ def test_rerun_after_sync_expansion_keeps_streams_and_syncs():
     expanded = stream_layout(sdfg)
     assert not any(stream_syncs(state) for state in sdfg.states())
 
+    sdfg = dace.SDFG.from_json(sdfg.to_json())
     wire_gpu_stream(sdfg)
 
     assert stream_layout(sdfg) == expanded
