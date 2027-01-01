@@ -528,5 +528,20 @@ def test_parameter_with_the_name_of_a_builtin():
         assert np.allclose(program(A), 3.0)
 
 
+def test_function_of_generated_code_keeps_values():
+    """A name without a value in Python is a function of the generated code, which cannot assign any value."""
+
+    def create(offset):
+        def program(A: dace.float64[4]):
+            return dace.elementwise(lambda x: 1.0 / sqrt(x + offset), A)
+
+        return dace.program(program)
+
+    program = create(0.5)
+    assert not program.to_sdfg().callback_mapping
+    A = np.random.rand(4)
+    assert np.allclose(program(A), 1.0 / np.sqrt(A + 0.5))
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

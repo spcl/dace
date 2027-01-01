@@ -448,6 +448,15 @@ def _belongs_to_library(value: Any, libraries: frozenset[str] = _LIBRARIES) -> b
     return _module_of(type(value)) in libraries
 
 
+def _local_names(code: types.CodeType) -> set[str]:
+    """The names of variables and parameters of a compiled function and of the functions that it contains."""
+    result = {*code.co_varnames, *code.co_cellvars, *code.co_freevars}
+    for constant in code.co_consts:
+        if isinstance(constant, types.CodeType):
+            result |= _local_names(constant)
+    return result
+
+
 @dataclass
 class Source:
     """What the source code of a function contains, regardless of the objects that it refers to."""
@@ -807,6 +816,18 @@ class Scope:
             return (UNKNOWN,)
         # Nothing, if a variable has no value yet (see :meth:`_variable`)
         return tuple({id(value): value for value in result}.values())
+
+    def is_defined(self, node: ast.Name) -> bool:
+        """
+        Whether a name is a variable or parameter of the function or of a function in it, or a value of an outer scope
+        or of the compiler. Python cannot evaluate any other name.
+        """
+        name = node.id
+        if hasattr(node, "oldnode") or name in self.source.assigned or name in self.source.parameters:
+            return True
+        if name in self.source.outer_names or name in self.values or name in self.cells:
+            return True
+        return name in self.globals or hasattr(builtins, name) or name in _local_names(self.function.__code__)
 
     def _objects_of_name(self, node: ast.Name) -> tuple[Any, ...]:
         original = getattr(node, "oldnode", None)  # Preprocessing renames functions that run in Python
@@ -2046,6 +2067,8 @@ class CallAnalysis:
     def _add_call(self, node: ast.Call, scope: Scope, result: Uses) -> None:
         if hasattr(node.func, "rebound_value"):
             return  # The frontend added this call
+        if isinstance(node.func, ast.Name) and not scope.is_defined(node.func):
+            return  # Not a Python function: the generated code calls a function of this name, such as ``sqrt``
         for function in scope.objects(node.func):
             self._add_function(function, node, scope, result)
         # The function can call the functions that it receives, and use the arrays
