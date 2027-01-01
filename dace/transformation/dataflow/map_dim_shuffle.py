@@ -5,13 +5,13 @@ from dace.properties import ListProperty, make_properties
 from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import SDFGState
-from dace.transformation import safe, transformation
+from dace.transformation import transformation
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import maps as safe_maps
 
 
 @make_properties
-class MapDimShuffle(transformation.SingleStateTransformation):
+class MapDimShuffle(transformation.TransactionalSingleStateTransformation):
     """Implements the map-dim shuffle transformation.
 
     MapDimShuffle takes a map and a list of params.
@@ -19,6 +19,8 @@ class MapDimShuffle(transformation.SingleStateTransformation):
 
     The change itself is :func:`~dace.transformation.safe.maps.permute_map_dimensions`.
     """
+
+    certified = True
 
     map_entry = transformation.PatternNode(nodes.MapEntry)
 
@@ -31,11 +33,9 @@ class MapDimShuffle(transformation.SingleStateTransformation):
     def expressions(cls):
         return [sdutil.node_path_graph(cls.map_entry)]
 
-    def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+    def apply(self, graph: SDFGState, sdfg: SDFG):
         map_entry: nodes.MapEntry = self.map_entry
         if self.parameters is None:
             return Refusal("No new order of the map parameters was given", map_entry)
-        return safe.can_be_applied(safe_maps.permute_map_dimensions, graph, map_entry, list(self.parameters))
-
-    def apply(self, graph: SDFGState, sdfg: SDFG):
-        safe.apply_or_raise(safe_maps.permute_map_dimensions, graph, self.map_entry, list(self.parameters))
+        permuted = safe_maps.permute_map_dimensions(graph, map_entry, list(self.parameters))
+        return permuted if isinstance(permuted, Refusal) else None

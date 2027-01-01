@@ -3,6 +3,7 @@
 API for SDFG analysis and manipulation Passes, as well as Pipelines that contain multiple dependent passes.
 """
 
+import functools
 import inspect
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -14,6 +15,8 @@ from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.transformation.refusal import Refusal
+from dace.transformation.safe import composition
 
 
 def unique_dependencies(passes: Iterable["Pass"]) -> list[Union[type["Pass"], "Pass"]]:
@@ -76,6 +79,12 @@ class Pass:
 
     :seealso: Pipeline
     """
+
+    #: True if the pass or transformation changes programs through safe changes only (the functions of
+    #: :mod:`dace.transformation.safe`), so that it cannot change what a program computes. A class that says so
+    #: must extend :class:`TransactionalPass` or a transactional transformation class, which enforce it. Every
+    #: other pass and transformation is uncertified: it may be correct, but nothing checks that it is.
+    certified = False
 
     CATEGORY: str = "Helper"
 
@@ -167,6 +176,33 @@ class Pass:
                 f"Tried to set attribute '{attr_name}' on a '{self.__class__.__name__}' instance, but that option is unknown."
             )
             setattr(self, attr_name, opts[opt_name])
+
+
+class TransactionalPass(Pass):
+    """
+    A pass that changes an SDFG as a whole or not at all: ``apply_pass`` runs in a transaction. If it raises an
+    exception or returns a :class:`~dace.transformation.refusal.Refusal`, everything that it changed is undone; a
+    refusal then counts as "nothing changed" (the pass returns None).
+
+    The pass is written like any other. To be undone, a change must be reported to the journal: the methods of
+    SDFGs, states, nodes and properties do so themselves, and so do the safe changes of
+    :mod:`dace.transformation.safe`. A class that sets ``certified = True`` may use the latter only, which is
+    checked every time the pass runs.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        own_apply_pass = cls.__dict__.get("apply_pass")
+        if own_apply_pass is None:
+            return
+        in_transaction = composition.transactional_method(own_apply_pass)
+
+        @functools.wraps(own_apply_pass)
+        def apply_pass(self: "TransactionalPass", sdfg: SDFG, pipeline_results: dict[str, Any]) -> Any | None:
+            result = in_transaction(self, sdfg, pipeline_results)
+            return None if isinstance(result, Refusal) else result
+
+        cls.apply_pass = apply_pass
 
 
 @properties.make_properties

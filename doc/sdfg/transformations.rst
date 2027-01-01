@@ -85,6 +85,90 @@ label to match the name of that access node:
 
 
 
+.. _transactional_transformations:
+
+Transactional and Certified Transformations
+-------------------------------------------
+
+The recommended way to write a new pattern-matching transformation is as one method. Extend
+:class:`~dace.transformation.transformation.TransactionalSingleStateTransformation` or
+:class:`~dace.transformation.transformation.TransactionalMultiStateTransformation` and implement ``expressions`` and
+``apply``. There is no ``can_be_applied`` to write, and so no second copy of the conditions that can disagree with the
+first:
+
+  * ``apply`` checks its conditions as it goes. Where it cannot proceed, it returns a
+    :class:`~dace.transformation.refusal.Refusal` with the reason and the graph elements that it concerns.
+  * ``apply`` runs in a transaction. If it returns a refusal or raises an exception, everything that it had changed by
+    then is undone: a transformation either applies as a whole or leaves the SDFG as it was.
+  * ``can_be_applied`` is derived: it applies the transformation and undoes it. Pattern matching, ``apply_to``,
+    ``can_be_applied_to`` and ``apply_transformations`` work as for any other transformation.
+
+Changes can be undone because the methods of SDFGs, states, control flow regions, nodes and properties report what they
+change to a journal (:mod:`dace.journal`). A value that is changed in place, such as an item of a list that a property
+holds, must be reported with :func:`dace.journal.touch` before the change.
+
+Wherever possible, ``apply`` should change the program by calling the *safe changes* of
+:mod:`dace.transformation.safe`: small functions such as
+:func:`~dace.transformation.safe.maps.split_map`,
+:func:`~dace.transformation.safe.containers.eliminate_container` or
+:func:`~dace.transformation.safe.states.move_to_prior_state`, each of which either changes the program without
+changing what it computes, or refuses. A transformation that changes the program through safe changes only cannot
+change what a program computes either. Such a transformation sets ``certified = True``:
+
+.. code-block:: python
+
+    from dace.sdfg import nodes, SDFG, SDFGState
+    from dace.sdfg.utils import node_path_graph
+    from dace.transformation import transformation as xf
+    from dace.transformation.refusal import Refusal
+    from dace.transformation.safe import maps as safe_maps
+
+    class PeelOuterDimension(xf.TransactionalSingleStateTransformation):
+        # Every change goes through a safe change, which is checked whenever
+        # the transformation is applied
+        certified = True
+
+        map_entry = xf.PatternNode(nodes.MapEntry)
+
+        @classmethod
+        def expressions(cls):
+            return [node_path_graph(cls.map_entry)]
+
+        def apply(self, state: SDFGState, sdfg: SDFG):
+            # A condition that is a matter of choice is an ordinary check
+            if self.map_entry.map.label.startswith('keep_'):
+                return Refusal('The map is marked to be kept as it is', self.map_entry)
+
+            # The safe change checks everything that correctness depends on,
+            # and returns a refusal if the map cannot be split
+            return safe_maps.split_map(state, self.map_entry, 1)
+
+A certified transformation that changes the program in any other way raises
+:class:`~dace.transformation.safe.composition.UncertifiedChangeError` when it is applied, and the change is undone.
+A transformation without the claim may mix safe changes with direct ones; it is transactional, but *uncertified*, like
+every transformation that defines its own ``can_be_applied``. To see which direct changes keep a transformation from
+being certified, apply it inside :func:`~dace.transformation.safe.composition.checking_direct_changes`:
+
+.. code-block:: python
+
+    from dace.transformation import safe
+
+    with safe.checking_direct_changes() as direct_changes:
+        MyTransformation.apply_to(sdfg, map_entry=some_map_entry)
+    for transformation_name, changed_object in direct_changes:
+        print(transformation_name, 'changed', changed_object, 'directly')
+
+Two more tools help while writing a transformation. ``safe.Transaction(sdfg, check_rollback=True)`` raises an error if
+a rollback does not restore the SDFG, which finds changes that were not reported to the journal.
+:func:`~dace.transformation.safe.composition.checking_intermediate_validity` validates the SDFG after every safe change
+and lists the ones that left it invalid.
+
+Other code composes a transactional transformation with ``apply_or_refuse``, which returns the refusal instead of
+raising :class:`~dace.transformation.safe.composition.RefusedError`. Passes have the same option:
+:class:`~dace.transformation.pass_pipeline.TransactionalPass` runs ``apply_pass`` in a transaction and checks the
+``certified`` claim in the same way.
+
+
 Subgraph Transformations
 ------------------------
 

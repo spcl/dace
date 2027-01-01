@@ -12,7 +12,7 @@ from dace.transformation.safe import maps as safe_maps
 
 
 @make_properties
-class MapExpansion(pm.SingleStateTransformation):
+class MapExpansion(pm.TransactionalSingleStateTransformation):
     """Implements the map-expansion pattern.
 
     Map-expansion takes an N-dimensional map and expands it.
@@ -51,13 +51,6 @@ class MapExpansion(pm.SingleStateTransformation):
         # ``apply`` propagates the expanded scope itself; the union an outer memlet holds is unchanged
         return True
 
-    def can_be_applied(self, graph: dace.SDFGState, expr_index: int, sdfg: dace.SDFG, permissive: bool = False):
-        # A candidate subgraph matches the map-expansion pattern when it
-        # includes an N-dimensional map, with N greater than one.
-        if not self.map_entry.map.get_param_num() > 1:
-            return Refusal("The map does not have more than one dimension", self.map_entry)
-        return True
-
     def dimensions_per_map(self, current_map: nodes.Map) -> list[int]:
         """
         Returns the number of dimensions of each of the nested maps that the expansion makes of a map, from the
@@ -78,14 +71,17 @@ class MapExpansion(pm.SingleStateTransformation):
 
     def apply(self, graph: dace.SDFGState, sdfg: dace.SDFG):
         map_entry = self.map_entry
-        dimensions_per_map = self.dimensions_per_map(map_entry.map)
-        if len(dimensions_per_map) < 2:
-            return None
+        # A candidate subgraph matches the map-expansion pattern when it
+        # includes an N-dimensional map, with N greater than one.
+        if not map_entry.map.get_param_num() > 1:
+            return Refusal("The map does not have more than one dimension", map_entry)
+
         # The inner maps take the kind of schedule only: the attributes configure the original (outermost) map
         inner_schedule = self.inner_schedule or dtypes.ScheduleType[map_entry.map.schedule.name]
-        entries = safe_maps.expand_map_dimensions(graph, map_entry, dimensions_per_map)
-        if not entries:
-            raise ValueError(f"The map cannot be expanded: {entries}")
+        entries = safe_maps.expand_map_dimensions(graph, map_entry, self.dimensions_per_map(map_entry.map))
+        if isinstance(entries, Refusal):
+            return entries
+        # A direct change: the transformation is not certified
         for entry in entries[1:]:
             entry.map.schedule = inner_schedule
         return entries

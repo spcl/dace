@@ -13,7 +13,7 @@ from dace.transformation.safe import states
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-class MinimizeStates(ppl.Pass):
+class MinimizeStates(ppl.TransactionalPass):
     """
     Runs every computation of an SDFG (and all sub-SDFGs) in the earliest state that it can run in, and removes the
     states that are left without nodes.
@@ -25,6 +25,8 @@ class MinimizeStates(ppl.Pass):
     """
 
     CATEGORY: str = "Simplification"
+
+    certified = True
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return bool(modified & (ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Memlets))

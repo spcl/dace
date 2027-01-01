@@ -5,13 +5,13 @@ import dace
 from dace.properties import make_properties
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.transformation import safe, transformation
+from dace.transformation import transformation
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import maps as safe_maps
 
 
 @make_properties
-class TrivialMapElimination(transformation.SingleStateTransformation):
+class TrivialMapElimination(transformation.TransactionalSingleStateTransformation):
     """Implements the Trivial-Map Elimination pattern.
 
     Trivial-Map Elimination removes all dimensions containing only one
@@ -27,13 +27,15 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
     The change itself is :func:`~dace.transformation.safe.maps.remove_all_singleton_map_dimensions`.
     """
 
+    certified = True
+
     map_entry = transformation.PatternNode(nodes.MapEntry)
 
     @classmethod
     def expressions(cls):
         return [sdutil.node_path_graph(cls.map_entry)]
 
-    def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+    def apply(self, graph, sdfg):
         map_entry = self.map_entry
 
         if map_entry.map.schedule in dace.dtypes.GPU_SCHEDULES:
@@ -47,7 +49,5 @@ class TrivialMapElimination(transformation.SingleStateTransformation):
             return Refusal(
                 "The only dimension of the map cannot be removed because its range depends on dynamic inputs", map_entry
             )
-        return safe.can_be_applied(safe_maps.remove_all_singleton_map_dimensions, graph, map_entry)
-
-    def apply(self, graph, sdfg):
-        safe.apply_or_raise(safe_maps.remove_all_singleton_map_dimensions, graph, self.map_entry)
+        removed = safe_maps.remove_all_singleton_map_dimensions(graph, map_entry)
+        return removed if isinstance(removed, Refusal) else None

@@ -6,21 +6,23 @@ from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState
-from dace.transformation import safe, transformation
+from dace.transformation import transformation
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import maps as safe_maps
 
 
 @make_properties
-class MapCollapse(transformation.SingleStateTransformation):
+class MapCollapse(transformation.TransactionalSingleStateTransformation):
     """Implements the Map Collapse pattern.
 
     Map-collapse takes two nested maps with M and N dimensions respectively,
     and collapses them to a single M+N dimensional map.
 
     The change itself is :func:`~dace.transformation.safe.maps.merge_nested_maps`. This class adds that the two maps
-    must have the same schedule, unless the transformation is permissive.
+    must have the same schedule, unless the transformation is permissive: a choice, not a condition of the change.
     """
+
+    certified = True
 
     outer_map_entry = transformation.PatternNode(nodes.MapEntry)
     inner_map_entry = transformation.PatternNode(nodes.MapEntry)
@@ -40,7 +42,7 @@ class MapCollapse(transformation.SingleStateTransformation):
                     outer_map_entry.map.schedule,
                 )
 
-        return safe.can_be_applied(safe_maps.merge_nested_maps, graph, outer_map_entry, inner_map_entry)
+        return super().can_be_applied(graph, expr_index, sdfg, permissive)
 
     def match_to_str(self, graph):
         outer_map_entry = self.outer_map_entry
@@ -57,7 +59,7 @@ class MapCollapse(transformation.SingleStateTransformation):
         :param sdfg: The SDFG to apply the transformation to.
         :return: A 2-tuple of the new map entry and exit nodes.
         """
-        merged_entry = safe.apply_or_raise(
-            safe_maps.merge_nested_maps, graph, self.outer_map_entry, self.inner_map_entry
-        )
+        merged_entry = safe_maps.merge_nested_maps(graph, self.outer_map_entry, self.inner_map_entry)
+        if isinstance(merged_entry, Refusal):
+            return merged_entry
         return merged_entry, graph.exit_node(merged_entry)
