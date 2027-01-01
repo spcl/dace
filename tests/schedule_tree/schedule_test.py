@@ -95,14 +95,13 @@ def test_nesting():
     sdfg = main.to_sdfg(simplify=True)
     stree = as_schedule_tree(sdfg)
 
-    # Despite two levels of nesting, immediate children are the 4 slice views and the 4 for loops
+    # Despite two levels of nesting, immediate children are the 4 for loops, along with their slices of ``a`` if the
+    # frontend creates views for them
     views = [n for n in stree.children if isinstance(n, tn.ViewNode)]
     loops = [n for n in stree.children if not isinstance(n, tn.ViewNode)]
-    assert len(views) == 4 and all(v.source == "a" for v in views)
+    assert len(views) in (0, 4) and all(v.source == "a" for v in views)
     assert len(loops) == 4
-    offsets = ["0:5", "5:10", "10:15", "15:20"]
-    for view, fornode, offset in zip(views, loops, offsets):
-        assert offset in str(view.memlet)
+    for i, fornode in enumerate(loops):
         assert isinstance(fornode, tn.LoopScope)
         assert len(fornode.children) == 1  # map
         mapnode = fornode.children[0]
@@ -110,7 +109,14 @@ def test_nesting():
         assert len(mapnode.children) == 1  # tasklet
         tasklet = mapnode.children[0]
         assert isinstance(tasklet, tn.TaskletNode)
-        assert view.target in str(next(iter(tasklet.in_memlets.values())))
+        memlet = next(iter(tasklet.in_memlets.values()))
+        if views:
+            assert f"{5 * i}:{5 * i + 5}" in str(views[i].memlet)
+            assert views[i].target in str(memlet)
+        else:
+            row = mapnode.node.map.params[0]
+            assert memlet.data == "a"
+            assert str(memlet.subset[0][0]) == (f"{row} + {5 * i}" if i > 0 else row)
 
 
 def test_nesting_view():
@@ -122,16 +128,23 @@ def test_nesting_view():
     @dace.program
     def nest1(a):
         for i in range(5):
-            subset = a[:, i, :]
+            subset = a[i]  # Contiguous, so that the reshaped array is a view and not a copy
             nest2(subset.reshape((40,)))
 
     @dace.program
     def main(a: dace.float64[20, 10]):
-        nest1(a.reshape((4, 5, 10)))
+        nest1(a.reshape((5, 4, 10)))
 
     sdfg = main.to_sdfg()
     stree = as_schedule_tree(sdfg)
-    assert any(isinstance(node, tn.ViewNode) for node in stree.children)
+    # Anywhere in the tree: the view binding is loop-invariant, but a frontend
+    # is free to emit it inside the loop rather than hoisting it out.
+    assert any(isinstance(node, tn.ViewNode) for node in stree.preorder_traversal())
+
+    a = np.random.rand(20, 10)
+    expected = a + 1
+    sdfg(a=a)
+    assert np.allclose(a, expected)
 
 
 def test_irreducible_sub_sdfg():

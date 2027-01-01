@@ -26,6 +26,7 @@ def make_ctypes_argument(
     symbols: dict[str, Any] | None = None,
     callback_retval_references: list[Any] | None = None,
     argument_to_pyobject: dict[Any, Any] | None = None,
+    callback_errors: list[BaseException] | None = None,
 ) -> Any:
     """
     Converts a given argument to the expected ``ctypes`` type for passing to compiled SDFG functions.
@@ -43,10 +44,12 @@ def make_ctypes_argument(
                                        SDFG call is complete.
     :param argument_to_pyobject: A dictionary to map ctypes arguments back to their original Python objects.
                                  If given, this function will update the dictionary with the mapping for the current argument.
+    :param callback_errors: A list that receives the exception that a callback raises, which the caller has to raise
+                            when the SDFG call is complete. If not given, such exceptions are only printed.
     :return: The argument converted to the appropriate ctypes type.
     """
     # Import here to avoid circular imports
-    from dace.data.core import Array, ContainerArray, Structure
+    from dace.data.core import Array, ContainerArray, Scalar, Structure
 
     if allow_views is None:
         no_view_arguments = not config.Config.get_bool("compiler", "allow_view_arguments")
@@ -55,12 +58,14 @@ def make_ctypes_argument(
     a = name or "<unknown>"
 
     result = arg
-    is_array = dtypes.is_array(arg)
+    # Callbacks receive the array itself, whose elements can be anything. Return values are pointers to objects
+    is_object = isinstance(argtype, Scalar) and isinstance(argtype.dtype, dtypes.pyobject) and "__return" not in a
+    is_array = dtypes.is_array(arg) and not is_object
     is_ndarray = isinstance(arg, np.ndarray)
     is_dtArray = isinstance(argtype, Array)
     if not is_array and is_dtArray:
-        if isinstance(arg, list):
-            print(f'WARNING: Casting list argument "{a}" to ndarray')
+        if isinstance(arg, (list, tuple)):
+            print(f'WARNING: Casting {type(arg).__name__} argument "{a}" to ndarray')
         elif arg is None:
             if argtype.optional is False:  # If array cannot be None
                 raise TypeError(f'Passing a None value to a non-optional array in argument "{a}"')
@@ -98,7 +103,7 @@ def make_ctypes_argument(
         )
     elif (
         not isinstance(argtype, (Array, Structure))
-        and not isinstance(argtype.dtype, dtypes.callback)
+        and not isinstance(argtype.dtype, (dtypes.callback, dtypes.pyobject))
         and not isinstance(arg, (argtype.dtype.type, sp.Basic))
         and not (isinstance(arg, symbolic.symbol) and arg.dtype == argtype.dtype)
     ):
@@ -125,9 +130,11 @@ def make_ctypes_argument(
 
     # Call a wrapper function to make NumPy arrays from pointers.
     if isinstance(argtype.dtype, dtypes.callback):
-        result = argtype.dtype.get_trampoline(result, symbols or {}, callback_retval_references, argument_to_pyobject)
+        result = argtype.dtype.get_trampoline(
+            result, symbols or {}, callback_retval_references, argument_to_pyobject, callback_errors
+        )
     # List to array
-    elif isinstance(result, list) and isinstance(argtype, Array):
+    elif isinstance(result, (list, tuple)) and isinstance(argtype, Array):
         result = np.array(result, dtype=argtype.dtype.type)
     # Null pointer
     elif result is None and isinstance(argtype, Array):
@@ -137,8 +144,11 @@ def make_ctypes_argument(
     actype = argtype.dtype.as_ctypes()
 
     try:
-        if dtypes.is_array(result):  # `c_void_p` is subclass of `ctypes._SimpleCData`.
-            result = ctypes.c_void_p(dtypes.array_interface_ptr(result, argtype.storage))
+        if dtypes.is_array(result) and not is_object:  # `c_void_p` is subclass of `ctypes._SimpleCData`.
+            array = result
+            result = ctypes.c_void_p(dtypes.array_interface_ptr(array, argtype.storage))
+            if array is not arg:
+                result.array = array  # The argument has to keep the memory of the converted list
         elif not isinstance(result, (ctypes._SimpleCData, ctypes._Pointer)):
             result = actype(result)
         else:
@@ -146,8 +156,8 @@ def make_ctypes_argument(
     except TypeError as ex:
         raise TypeError(f'Invalid type for scalar argument "{a}": {ex}')
 
-    # Map the ctypes argument back to the original Python object
-    if argument_to_pyobject is not None:
+    # Map the ctypes argument back to the original Python object. Handles of objects refer to the object themselves
+    if argument_to_pyobject is not None and not isinstance(result, ctypes.py_object):
         try:
             addr = result.value
         except AttributeError:

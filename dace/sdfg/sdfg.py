@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import ast
 import collections
+import contextlib
 import copy
 import ctypes
 import functools
@@ -12,8 +13,9 @@ import random
 import re
 import shutil
 import sys
+import threading
 import warnings
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from hashlib import md5, sha256
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, AnyStr, BinaryIO, Optional, Union
@@ -576,6 +578,28 @@ class InterstateEdge:
         return ret
 
 
+@contextlib.contextmanager
+def _complete_file(filename: str) -> Iterator[str]:
+    """
+    Provides the name of a temporary file that replaces a file at the end, such that other processes never read a file
+    that is not complete.
+    """
+    filename = os.path.realpath(filename)
+    if os.path.exists(filename) and not os.path.isfile(filename):  # For example, a pipe
+        yield filename
+        return
+    temporary = f"{filename}.{os.getpid()}_{threading.get_ident()}.tmp"
+    try:
+        yield temporary
+        if os.path.exists(filename):
+            shutil.copymode(filename, temporary)
+        os.replace(temporary, filename)
+    except BaseException:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+        raise
+
+
 class _UsedNames:
     """Membership view over the names an SDFG already uses.
 
@@ -671,6 +695,15 @@ class SDFG(ControlFlowRegion):
         "(for when the same callback is used with a different signature)",
     )
 
+    callback_sources = DictProperty(
+        str,
+        str,
+        desc="Python source of each callback a frontend SYNTHESIZED (rather than "
+        "detected in the calling program), keyed by callback symbol name. Unlike the "
+        'live objects in "callback_objects" this is serializable, so an SDFG read back '
+        "from a file can rebuild the callables it needs",
+    )
+
     build_folder = Property(
         dtype=str,
         default=None,
@@ -722,6 +755,8 @@ class SDFG(ControlFlowRegion):
         self.orig_sdfg = None
         self.transformation_hist = []
         self.callback_mapping = {}
+        self.callback_sources = {}
+        self._callback_objects: dict[str, Any] = {}
         # Counter to make it easy to create temp transients
         self._temp_transients = 0
 
@@ -751,9 +786,14 @@ class SDFG(ControlFlowRegion):
                 "_cfg_list",
                 "_transformation_hist",
                 "guid",
+                "_callback_objects",
             ):
                 continue
             setattr(result, k, copy.deepcopy(v, memo))
+        # Callbacks are live Python objects (functions, bound methods, modules):
+        # they are shared with the copy, not duplicated -- some are not even
+        # deep-copyable, and a copied SDFG calls the same Python code.
+        result._callback_objects = dict(self._callback_objects)
         # Copy edges and nodes
         result._edges = copy.deepcopy(self._edges, memo)
         result._nodes = copy.deepcopy(self._nodes, memo)
@@ -784,6 +824,34 @@ class SDFG(ControlFlowRegion):
         :note: ``sdfg_id`` is deprecated, please use ``cfg_id`` instead.
         """
         return self.cfg_id
+
+    @property
+    def callback_objects(self) -> dict[str, Any]:
+        """
+        Live Python objects implementing this SDFG's callbacks, keyed by
+        callback symbol name (the same names as in ``callback_mapping``).
+
+        Each entry is the default value of the corresponding call argument, so
+        an SDFG whose callbacks were *synthesized* by a frontend -- rather than
+        detected in the calling program's closure, where the caller supplies
+        them -- is directly callable. An argument passed explicitly at call time
+        still takes precedence.
+
+        :note: These are runtime objects and deliberately not a serialized
+               property. An SDFG read back from a file has none; its
+               synthesized callbacks are rebuilt from :attr:`callback_sources`
+               at call time (see
+               :meth:`~dace.frontend.python.parser.DaceProgram._create_sdfg_args`),
+               where the calling program's closure is available to supply the
+               live objects those sources reference.
+        """
+        if not hasattr(self, "_callback_objects"):  # An SDFG restored without running __init__
+            self._callback_objects: dict[str, Any] = {}
+        return self._callback_objects
+
+    @callback_objects.setter
+    def callback_objects(self, value: dict[str, Any]) -> None:
+        self._callback_objects = dict(value)
 
     def compute_debuginfo_files(self) -> list[str]:
         """
@@ -1700,6 +1768,14 @@ class SDFG(ControlFlowRegion):
 
         return read_set, write_set
 
+    def is_deferred_callback(self, name: str) -> bool:
+        """
+        Whether a symbol is a callback that runs after the program returns, to raise an exception (see
+        :class:`dace.dtypes.callback`). These symbols are not arguments of the generated code.
+        """
+        symbol_type = self.symbols.get(name)
+        return isinstance(symbol_type, dtypes.callback) and symbol_type.deferred
+
     def arglist(self, scalars_only=False, free_symbols=None) -> dict[str, dt.Data]:
         """
         Returns an ordered dictionary of arguments (names and types) required
@@ -1730,7 +1806,13 @@ class SDFG(ControlFlowRegion):
 
         # Add global free symbols used in the generated code to scalar arguments
         free_symbols = free_symbols if free_symbols is not None else self.used_symbols(all_symbols=False)
-        scalar_args.update({k: dt.Scalar(self.symbols[k]) for k in free_symbols if not k.startswith("__dace")})
+        scalar_args.update(
+            {
+                k: dt.Scalar(self.symbols[k])
+                for k in free_symbols
+                if not k.startswith("__dace") and not self.is_deferred_callback(k)
+            }
+        )
 
         # Fill up ordered dictionary
         result = collections.OrderedDict()
@@ -1750,7 +1832,7 @@ class SDFG(ControlFlowRegion):
         return ", ".join(
             dt.Scalar(self.symbols[k]).as_arg(name=k, with_types=not for_call, for_call=for_call)
             for k in sorted(free_symbols)
-            if not k.startswith("__dace")
+            if not k.startswith("__dace") and not self.is_deferred_callback(k)
         )
 
     def signature_arglist(self, with_types=True, for_call=False, with_arrays=True, arglist=None) -> list[str]:
@@ -1955,13 +2037,13 @@ class SDFG(ControlFlowRegion):
             pass
 
         if use_pickle:
-            with fileopen(filename, "wb") as fp:
+            with _complete_file(filename) as target, fileopen(target, "wb") as fp:
                 symbolic.SympyAwarePickler(fp).dump(self)
             if hash is True:
                 return self.hash_sdfg()
         else:
             hash = True if hash is None else hash
-            with fileopen(filename, "w") as fp:
+            with _complete_file(filename) as target, fileopen(target, "w") as fp:
                 json_output = self.to_json(hash=hash, include_transformation_history=include_transformation_history)
                 if exception:
                     json_output["error"] = exception.to_json()
@@ -2361,10 +2443,13 @@ class SDFG(ControlFlowRegion):
 
     def add_temp_transient_like(self, desc: dt.Array | dt.Scalar, dtype=None, debuginfo=None, name=None):
         """Convenience function to add a transient array with a temporary name to the data
-        descriptor store."""
+        descriptor store. If the given descriptor is a view, the new array has the shape of the view, but not the
+        strides, which describe the viewed container."""
         debuginfo = debuginfo or desc.debuginfo
         dtype = dtype or desc.dtype
-        newdesc = desc.clone()
+        newdesc = dt.view_as_container(desc.clone())
+        if isinstance(desc, dt.ArrayView):
+            newdesc.set_shape(desc.shape)
         newdesc.dtype = dtype
         newdesc.transient = True
         newdesc.debuginfo = debuginfo
@@ -2844,7 +2929,7 @@ class SDFG(ControlFlowRegion):
             except Exception:
                 fpath = os.path.join("_dacegraphs", "failing.sdfgz")
                 self.save(fpath, compress=True)
-                print(f"Failing SDFG saved for inspection in {os.path.abspath(fpath)}")
+                print(f"Failing SDFG saved for inspection in {os.path.abspath(fpath)}", file=sys.stderr)
                 raise
 
             # Generate the program folder and write the source files
@@ -3306,7 +3391,13 @@ class SDFG(ControlFlowRegion):
                 if isinstance(node, nd.NestedSDFG):
                     node.sdfg.expand_library_nodes(recursive=recursive)  # Call recursively
                 elif isinstance(node, nd.LibraryNode):
-                    impl_name = node.expand(state)
+                    try:
+                        impl_name = node.expand(state)
+                    except Exception as error:
+                        # Python frontends can create a callback for the statement instead
+                        if not hasattr(error, "program_location"):
+                            error.program_location = node.debuginfo
+                        raise
                     if Config.get_bool("debugprint"):
                         print(f'Automatically expanded library node "{str(node)}" with implementation "{impl_name}".')
                     # We made a copy of the original list of nodes, so we keep

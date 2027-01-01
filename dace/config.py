@@ -1,5 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import contextlib
+import contextvars
+import copy
 import io
 import os
 import platform
@@ -63,6 +65,29 @@ def _env2bool(envval):
     return str(envval).lower() in ["true", "1", "y", "yes", "on", "verbose"]
 
 
+#: The configuration that new threads start with, instead of the default one
+_inherited: contextvars.ContextVar["dict[str, Any] | None"] = contextvars.ContextVar("inherited", default=None)
+
+
+@contextlib.contextmanager
+def inherited_by_threads():
+    """
+    Creates a context in which copies of the context variables contain the current configuration. Threads that run with
+    such a copy start with this configuration. They can change it without an effect on other threads.
+
+    Example::
+
+        with inherited_by_threads():
+            context = contextvars.copy_context()
+        threading.Thread(target=context.run, args=(foo,)).start()
+    """
+    token = _inherited.set(copy.deepcopy(vars(Config._data)))
+    try:
+        yield
+    finally:
+        _inherited.reset(token)
+
+
 class _ConfigData(threading.local):
     """Thread local data storage for the configuration scheme.
 
@@ -71,6 +96,12 @@ class _ConfigData(threading.local):
     """
 
     def __init__(self) -> None:
+        inherited = _inherited.get()
+        if inherited is not None:
+            vars(self).update(inherited)
+            self._config = copy.deepcopy(self._config)
+            self._config_metadata = copy.deepcopy(self._config_metadata)
+            return
         self.default_filename = ".dace.conf"
         self._config = {}
         self._config_metadata = {}
@@ -421,7 +452,8 @@ class Config:
 
     :note: The data is stored inside a thread local, aka. `threading.local`,
         variable. This means that in the beginning every thread is initialized
-        with the _default_ setting.
+        with the _default_ setting, unless it was started with the
+        configuration of another thread (see :func:`inherited_by_threads`).
     """
 
     _data = _ConfigData()

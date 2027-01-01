@@ -52,7 +52,7 @@ def test_nested_map_with_indirection():
     b = np.zeros(50)
     ind = np.array([0, 5, 10, 15, 20, 25, 30, 35, 40, 45], dtype=np.int32)
     sdfg = indirect_to_indirect.to_sdfg(simplify=False)
-    sdfg(a, ind, b)
+    sdfg(a, ind, b, N=50)
 
     ref = np.zeros(50)
     for i in range(9):
@@ -90,7 +90,7 @@ def test_nested_map_with_indirection_view(scope_type, scope_use_type):
     b = np.zeros(50)
     ind = np.array([0, 5, 10, 15, 20, 25, 30, 35, 40, 45], dtype=np.int32)
     sdfg = indirect_to_indirectv.to_sdfg(simplify=False)
-    sdfg(a, ind, b)
+    sdfg(a, ind, b, N=50)
 
     ref = np.zeros(50)
     for i in range(9):
@@ -106,20 +106,24 @@ def test_dynamic_map_range_scalar():
     """
 
     @dace.program
-    def test(A: dace.float64[20], B: dace.float64[20]):
+    def test(A: dace.float64[20], B: dace.float64[20, 20]):
         N = dace.define_local_scalar(dace.int32)
         N = 5
         for i in dace.map[0:N] @ dace.ScheduleType.Sequential:
             for j in dace.map[0:N] @ dace.ScheduleType.CPU_Multicore:
                 with dace.tasklet:
                     a << A[i]
-                    b >> B[j]
+                    b >> B[i, j]
                     b = a + 1
 
     A = np.random.rand(20)
-    B = np.zeros(20)
+    B = np.zeros((20, 20))
     test(A, B)
-    assert np.allclose(B[:5], A[4] + 1)
+    ref = np.zeros((20, 20))
+    for i in range(5):
+        for j in range(5):
+            ref[i, j] = A[i] + 1
+    assert np.allclose(B, ref)
 
 
 if __name__ == "__main__":

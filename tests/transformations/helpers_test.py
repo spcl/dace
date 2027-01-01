@@ -2,7 +2,8 @@
 
 import dace
 from dace import dtypes
-from dace.transformation.helpers import all_isedges_between, get_parent_map
+from dace.sdfg.state import LoopRegion
+from dace.transformation.helpers import all_isedges_between, constant_symbols, get_parent_map
 
 
 def _make_consecutive_loops_sdfg():
@@ -98,6 +99,17 @@ def test_all_isedges_between_nested_loops():
     }
 
 
+def test_loop_variables_are_not_constant_symbols():
+    sdfg = dace.SDFG("loop_symbols")
+    for name in ("N", "i", "assigned"):
+        sdfg.add_symbol(name, dace.int64)
+    loop = LoopRegion("loop", "i < N", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    loop.add_state(is_start_block=True)
+    sdfg.add_state_after(loop, assignments={"assigned": "N + 1"})
+    assert constant_symbols(sdfg) == {"N"}
+
+
 def test_get_parent_map_with_schedules():
     """Maps with other schedules are skipped, in the same state and across nested SDFGs."""
     nested = dace.SDFG("nested")
@@ -122,6 +134,7 @@ def test_get_parent_map_with_schedules():
 
 
 if __name__ == "__main__":
+    test_loop_variables_are_not_constant_symbols()
     test_all_isedges_between_consecutive_loops()
     test_all_isedges_between_nested_loops()
     test_get_parent_map_with_schedules()

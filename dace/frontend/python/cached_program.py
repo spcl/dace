@@ -2,14 +2,17 @@
 """Precompiled DaCe program/method cache."""
 
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Hashable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import dace
 from dace import config, hooks
 from dace import data as dt
 from dace.sdfg.sdfg import SDFG
+
+if TYPE_CHECKING:
+    from dace.frontend.python.common import SDFGClosure
 
 # Type hints
 ArgTypes = dict[str, dt.Data]
@@ -35,12 +38,14 @@ class LimitedSizeDict(OrderedDict):
                 self.popitem(last=False)
 
 
-def _make_hashable(obj):
+def _identify(value: Any) -> Hashable:
+    from dace.frontend.python.folding import fingerprint  # Avoid import loop
+
     try:
-        hash(obj)
-        return obj
+        hash(value)
     except TypeError:
-        return repr(obj)
+        return repr(value)
+    return fingerprint(value)
 
 
 def _make_sortable(obj):
@@ -51,6 +56,24 @@ def _make_sortable(obj):
         return repr(obj)
 
 
+#: Options of the frontend that only change how fast it is, or what it prints
+_OPTIONS_WITHOUT_EFFECT = frozenset({"cache_size", "verbose_errors", "parse_jobs", "parse_workers"})
+
+
+def frontend_options() -> tuple[tuple[str, Any], ...]:
+    """The configuration entries that change the program that the frontend creates."""
+    options = config.Config.get("frontend")
+    return tuple((name, repr(value)) for name, value in options.items() if name not in _OPTIONS_WITHOUT_EFFECT)
+
+
+def is_python_number(descriptor: dt.Data) -> bool:
+    """
+    Whether a descriptor was created for a Python number instead of a NumPy scalar of the same type, whose operators
+    differ. Descriptors do not store this, so that only the arguments of a program have the information.
+    """
+    return getattr(descriptor, "is_python_number", False)
+
+
 @dataclass
 class ProgramCacheKey:
     """A key object representing a single instance of a DaCe program."""
@@ -59,6 +82,7 @@ class ProgramCacheKey:
     closure_types: ArgTypes
     closure_constants: ConstantTypes
     specified_args: SpecifiedArgs
+    folded_values: tuple[Hashable, ...] = ()
 
     def __init__(
         self,
@@ -66,18 +90,26 @@ class ProgramCacheKey:
         closure_types: ArgTypes,
         closure_constants: ConstantTypes,
         specified_args: SpecifiedArgs,
+        folded_values: tuple[Hashable, ...] = (),
     ) -> None:
+        """
+        :param folded_values: The other expressions that were evaluated to parse the program, and the fingerprints of
+                              their values (see :mod:`dace.frontend.python.folding`).
+        """
         self.arg_types = arg_types
         self.closure_types = closure_types
         self.closure_constants = closure_constants
         self.specified_args = specified_args
+        self.folded_values = folded_values
         # Freeze entry
         self._tuple = (
-            tuple((k, str(v.to_json())) for k, v in sorted(arg_types.items())),
+            tuple((k, str(v.to_json()), is_python_number(v)) for k, v in sorted(arg_types.items())),
             tuple((k, str(v.to_json())) for k, v in sorted(closure_types.items())),
-            tuple((k, _make_hashable(v)) for k, v in sorted(closure_constants.items())),
+            tuple((k, _identify(v)) for k, v in sorted(closure_constants.items())),
             tuple(sorted(_make_sortable(a) for a in specified_args)),
             tuple(id(hook) for hook in hooks._SDFG_CALL_HOOKS),
+            folded_values,
+            frontend_options(),
         )
 
     def __hash__(self) -> int:
@@ -96,20 +128,30 @@ class ProgramCacheEntry:
 
     sdfg: SDFG
     compiled_sdfg: "dace.codegen.compiled_sdfg.CompiledSDFG"
+    #: The closure with which the program was parsed, and the arguments that are not part of it. It contains the
+    #: callbacks of the program, and the names of the closure constants and arrays in its key.
+    closure: "tuple[SDFGClosure, set[str]] | None" = None
 
 
 class DaceProgramCache:
-    def __init__(self, evaluate: EvalCallback, size: int | None = None) -> None:
+    def __init__(
+        self,
+        evaluate: EvalCallback,
+        size: int | None = None,
+        evaluate_folded: "Callable[[ConstantTypes | None], tuple[Hashable, ...]] | None" = None,
+    ) -> None:
         """
         Initializes a DaCe program cache.
 
         :param evaluate: A callback that can evaluate constants at call time.
         :param size: The cache size (if not given, uses the default value from
                      the configuration).
+        :param evaluate_folded: Returns the fingerprints of all other values that parsing the program evaluated.
         """
+        self.evaluate_folded = evaluate_folded or (lambda constants: ())
         self.eval_callback = evaluate
         self.size = size or config.Config.get("frontend", "cache_size")
-        self.cache: OrderedDict[ProgramCacheKey, ProgramCacheEntry] = LimitedSizeDict(size_limit=size)
+        self.cache: OrderedDict[ProgramCacheKey, ProgramCacheEntry] = LimitedSizeDict(size_limit=self.size)
 
     def clear(self):
         """Clears the program cache."""
@@ -117,11 +159,23 @@ class DaceProgramCache:
 
     def _evaluate_constants(self, constants: set[str], extra_constants: dict[str, Any] = None) -> ConstantTypes:
         # Evaluate closure constants at call time
-        return {k: self.eval_callback(k, extra_constants) for k in constants}
+        result = {}
+        for name in constants:
+            try:
+                result[name] = self.eval_callback(name, extra_constants)
+            except Exception as error:  # An item or attribute that does not exist anymore, for example
+                result[name] = type(error)
+        return result
 
     def _evaluate_descriptors(self, arrays: set[str], extra_constants: dict[str, Any] = None) -> ConstantTypes:
         # Evaluate closure array types at call time
-        return {k: dt.create_datadescriptor(self.eval_callback(k, extra_constants)) for k in arrays}
+        result = {}
+        for name in arrays:
+            try:
+                result[name] = dt.create_datadescriptor(self.eval_callback(name, extra_constants))
+            except Exception:  # Not an array anymore. The key of a program with this array always has a descriptor
+                pass
+        return result
 
     def make_key(
         self,
@@ -136,12 +190,19 @@ class DaceProgramCache:
         cvals = self._evaluate_constants(closure_constants, extra_constants)
         # Filter out default arguments that were unspecified (for unique cache keys)
         argtypes = {k: v for k, v in argtypes.items() if k in specified_args}
-        key = ProgramCacheKey(argtypes, adescs, cvals, specified_args)
+        folded = self.evaluate_folded(extra_constants)
+        key = ProgramCacheKey(argtypes, adescs, cvals, specified_args, folded)
         return key
 
-    def add(self, key: ProgramCacheKey, sdfg: SDFG, compiled_sdfg: "dace.codegen.compiled_sdfg.CompiledSDFG") -> None:
+    def add(
+        self,
+        key: ProgramCacheKey,
+        sdfg: SDFG,
+        compiled_sdfg: "dace.codegen.compiled_sdfg.CompiledSDFG",
+        closure: "tuple[SDFGClosure, set[str]] | None" = None,
+    ) -> None:
         """Adds a new entry to the program cache."""
-        self.cache[key] = ProgramCacheEntry(sdfg, compiled_sdfg)
+        self.cache[key] = ProgramCacheEntry(sdfg, compiled_sdfg, closure)
 
     def get(self, key: ProgramCacheKey) -> ProgramCacheEntry:
         """

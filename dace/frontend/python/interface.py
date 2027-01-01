@@ -1,6 +1,7 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 """Python interface for DaCe functions."""
 
+import functools
 import inspect
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator
@@ -39,6 +40,8 @@ def program(
     regenerate_code: bool = True,
     recompile: bool = True,
     constant_functions=False,
+    inline: bool = True,
+    no_callbacks: bool = False,
     **kwargs,
 ) -> Callable[..., parser.DaceProgram]: ...
 
@@ -55,6 +58,8 @@ def program(
     distributed_compilation: bool = False,
     constant_functions=False,
     use_explicit_cf=True,
+    inline: bool = True,
+    no_callbacks: bool = False,
     **kwargs,
 ) -> Callable[..., parser.DaceProgram]:
     """
@@ -76,6 +81,13 @@ def program(
     :param distributed_compilation: Whether to compile the code from rank 0, and broadcast it to all the other ranks.
                                     If False, every rank performs the compilation. In this case, make sure to check the ``cache`` configuration entry
                                     such that no caching or clashes can happen between different MPI processes.
+    :param inline: If False, a call to this program from another ``@dace.program`` stays a real
+                   NestedSDFG instead of being inlined into the caller. Use it when a
+                   transformation or analysis needs the nesting to operate on, or when the
+                   callee's declared argument shapes should be enforced at the call boundary.
+    :param no_callbacks: If True, parsing raises an exception if any part of the program, including the functions
+                         that it calls, would run in the Python interpreter. Otherwise, such code becomes a
+                         callback with a warning.
     :param constant_functions: If True, assumes all external functions that do
                                not depend on internal variables are constant.
                                This will hardcode their return values into the
@@ -102,6 +114,8 @@ def program(
         recompile=recompile,
         distributed_compilation=distributed_compilation,
         use_explicit_cf=use_explicit_cf,
+        inline=inline,
+        no_callbacks=no_callbacks,
     )
 
 
@@ -114,7 +128,13 @@ def method(f: F) -> parser.DaceProgram: ...
 
 @overload
 def method(
-    *args, auto_optimize=False, device=dtypes.DeviceType.CPU, constant_functions=False, **kwargs
+    *args,
+    auto_optimize=False,
+    device=dtypes.DeviceType.CPU,
+    constant_functions=False,
+    inline: bool = True,
+    no_callbacks: bool = False,
+    **kwargs,
 ) -> parser.DaceProgram: ...
 
 
@@ -128,6 +148,8 @@ def method(
     regenerate_code: bool = True,
     recompile: bool = True,
     constant_functions=False,
+    inline: bool = True,
+    no_callbacks: bool = False,
     **kwargs,
 ) -> parser.DaceProgram:
     """
@@ -145,6 +167,13 @@ def method(
                             it.
     :param recompile: Whether to recompile the code. If False, the library in the build folder will be used if it exists,
                       without recompiling it.
+    :param inline: If False, a call to this program from another ``@dace.program`` stays a real
+                   NestedSDFG instead of being inlined into the caller. Use it when a
+                   transformation or analysis needs the nesting to operate on, or when the
+                   callee's declared argument shapes should be enforced at the call boundary.
+    :param no_callbacks: If True, parsing raises an exception if any part of the program, including the functions
+                         that it calls, would run in the Python interpreter. Otherwise, such code becomes a
+                         callback with a warning.
     :param constant_functions: If True, assumes all external functions that do
                                not depend on internal variables are constant.
                                This will hardcode their return values into the
@@ -175,6 +204,8 @@ def method(
                 regenerate_code=regenerate_code,
                 recompile=recompile,
                 method=True,
+                inline=inline,
+                no_callbacks=no_callbacks,
             )
             prog.methodobj = obj
             self.wrapped[objid] = prog
@@ -194,6 +225,8 @@ def method(
                     regenerate_code=regenerate_code,
                     recompile=recompile,
                     method=False,
+                    inline=inline,
+                    no_callbacks=no_callbacks,
                 )
                 self.wrapped[None] = prog
             else:
@@ -216,8 +249,10 @@ class MapGenerator(Iterable[_MapT], Generic[_MapT]):
     for syntactic sugar.
     """
 
-    def __init__(self, rng: slice | tuple[slice, ...]):
+    def __init__(self, rng: slice | tuple[slice, ...], schedule: dtypes.ScheduleType | None = None):
         self.rng = rng
+        #: Schedule the map was annotated with, or None for the default schedule.
+        self.schedule = schedule
 
     def __matmul__(self, schedule: dtypes.ScheduleType) -> Self:
         """
@@ -228,9 +263,14 @@ class MapGenerator(Iterable[_MapT], Generic[_MapT]):
 
             for i, j in dace.map[0:N, 0:M] @ ScheduleType.GPU_Global:
                 b[i, j] = a[i, j] + 1
+
+        :return: A generator over the same range, carrying the given schedule.
+                 The schedule has no effect in Python mode; the DaCe frontends
+                 read it off this object.
         """
-        # Ignored in Python mode
-        return self
+        if not isinstance(schedule, dtypes.ScheduleType):
+            raise TypeError(f"Map schedule must be a ScheduleType, got {type(schedule).__name__}")
+        return MapGenerator(self.rng, schedule)
 
     def __iter__(self) -> Iterator[_MapT]:
         return ndloop.ndrange(self.rng)
@@ -394,11 +434,23 @@ class tasklet(metaclass=TaskletMetaclass):
     The DaCe framework cannot analyze these tasklets for optimization.
     """
 
-    def __init__(self, language: str | dtypes.Language = dtypes.Language.Python, side_effects: bool = False):
+    def __init__(
+        self,
+        language: str | dtypes.Language = dtypes.Language.Python,
+        side_effects: bool = False,
+        code_global: str = "",
+        code_init: str = "",
+        code_exit: str = "",
+    ):
         if isinstance(language, str):
             language = dtypes.Language[language]
         self.language = language
         self.side_effects = side_effects
+        #: Global-scope, initialization, and finalization code emitted with
+        #: the tasklet (used by parsing frontends; ignored in pure Python).
+        self.code_global = code_global
+        self.code_init = code_init
+        self.code_exit = code_exit
 
     def __enter__(self):
         if self.language != dtypes.Language.Python:
@@ -498,6 +550,73 @@ def is_always_inline(value: Any) -> bool:
     except Exception:
         pass
     return getattr(getattr(type(value), "__call__", None), ALWAYS_INLINE_ATTRIBUTE, False) is True
+
+
+#: Attribute set by :func:`readonly` on the callables it marks.
+READONLY_ATTRIBUTE = "__dace_readonly__"
+
+
+class _ReadonlyFunction:
+    """A callable that :func:`readonly` returns for functions that cannot be marked, such as built-in functions."""
+
+    def __init__(self, func: Callable[..., Any]) -> None:
+        functools.update_wrapper(self, func, updated=())
+        setattr(self, READONLY_ATTRIBUTE, True)
+
+    def __call__(self, *args, **kwargs):
+        return self.__wrapped__(*args, **kwargs)
+
+    def __repr__(self) -> str:
+        return f"dace.readonly({self.__wrapped__!r})"
+
+
+def readonly(func: F) -> F:
+    """
+    Declares that a callable only uses its arguments while it runs: it neither modifies them, nor keeps a reference to
+    them after it returned.
+
+    A ``@dace.program`` runs functions that it cannot parse in the Python interpreter. If nothing is known about such a
+    function, the program assumes that
+
+    - it modifies every array that it receives, so that the computations before and after the call cannot be optimized
+      together, and
+    - it keeps every array that it receives, for example in a global list. The program must then not use the memory of the
+      array for anything else, so a loop that creates the array again in each iteration runs in the interpreter.
+
+    There are three ways to use this function:
+
+    - As a decorator (``@dace.readonly``), or as a function (``dace.readonly(log)``), it marks the callable itself.
+    - ``log = dace.readonly(library.log)`` also supports callables without attributes, such as built-in functions and
+      functions in C. It returns an object that calls them.
+    - ``dace.readonly(log)(x)`` in a ``@dace.program`` only applies to this call. The compiled program does not mark
+      ``log``. If Python runs the program instead, it calls this function, which does.
+
+    The result of the function may refer to an argument (``return array[1:]``), as the program knows where the result is
+    used. DaCe does not check the declaration: if the function does modify an array, the program may use the previous
+    values, and if it does keep one, the contents of the kept array may change later.
+
+    :param func: The callable to mark.
+    :return: The same callable, or an object that calls it if it does not support attributes.
+    """
+    try:
+        setattr(func, READONLY_ATTRIBUTE, True)
+    except (AttributeError, TypeError):
+        return _ReadonlyFunction(func)
+    return func
+
+
+def is_readonly(value: Any) -> bool:
+    """
+    Tests whether a value is a callable marked with :func:`readonly`.
+
+    :param value: The value to test.
+    :return: True if the value is marked.
+    """
+    # As in ``is_always_inline``, the value may be an arbitrary object
+    try:
+        return getattr(value, READONLY_ATTRIBUTE, False) is True
+    except Exception:
+        return False
 
 
 def in_program() -> bool:

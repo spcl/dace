@@ -157,6 +157,11 @@ def test_multiple_types_unsupported(hint):
     def tester(a: hint, b: dace.float64[20]):
         b[:] = 1
 
+    if dace.Config.get_bool("frontend", "use_nextgen"):
+        descriptor = tester.to_sdfg(simplify=False).arrays["a"]
+        assert isinstance(descriptor.dtype, dace.pyobject)
+        return
+
     with pytest.raises(SyntaxError, match="Union type hints"):
         tester.to_sdfg(simplify=False)
 

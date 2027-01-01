@@ -722,6 +722,26 @@ def write_conflicted_map_params(map, edge):
     return result
 
 
+def _leaves_scope(dfg, node):
+    """Whether the container of an access node in a scope is also written outside of the scope."""
+    return any(
+        isinstance(edge.dst, nodes.ExitNode)
+        and isinstance(dfg.memlet_path(edge)[-1].dst, nodes.AccessNode)
+        and dfg.memlet_path(edge)[-1].dst.data == node.data
+        for edge in dfg.out_edges(node)
+    )
+
+
+def _scopes(dfg, node):
+    """The entry nodes of the scopes that contain a node, from the innermost one."""
+    result = []
+    scope = dfg.entry_node(node)
+    while scope is not None:
+        result.append(scope)
+        scope = dfg.entry_node(scope)
+    return result
+
+
 def is_write_conflicted(dfg, edge, datanode=None, sdfg_schedule=None):
     """
     Detects whether a write-conflict-resolving edge can be emitted without
@@ -790,6 +810,7 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
             return dst
 
         # Writes through views conflict on the viewed container
+        view = dst
         dst = sdutil.get_last_view_node(dfg, dst) or dst
 
         if dfg.in_degree(dst) > 0:
@@ -797,6 +818,18 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
                 x, y = x.data.subset, y.data.subset
                 if subsets.intersects(x, y):
                     return dst
+
+        # The access node may be in a scope as well, for example if an iteration reads the element after updating it. All
+        # iterations of the surrounding scopes use the same memory, unless the container is local to the scope.
+        scope = dfg.entry_node(dst)
+        is_shared = scope is not None and (not sdfg.arrays[dst.data].transient or _leaves_scope(dfg, dst))
+        scopes = _scopes(dfg, dst) if is_shared else []
+        # A view in a scope refers to the memory of a container outside of it, which all iterations of the scope use
+        scopes.extend(each for each in _scopes(dfg, view) if each not in _scopes(dfg, dst))
+        for scope in scopes:
+            if scope.map.schedule not in (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Snitch):
+                if not _check_map_conflicts(scope.map, path[0]):
+                    return scope
 
         # If this is a nested SDFG and the access leads outside
         if not sdfg.arrays[dst.data].transient:
@@ -865,6 +898,12 @@ def connected_to_gpu_memory(node: nodes.Node, state: SDFGState, sdfg: SDFG):
             if isinstance(endpoint, nodes.AccessNode) and endpoint.desc(sdfg).storage == dtypes.StorageType.GPU_Global:
                 return True
     return False
+
+
+def _string_literal(text: str) -> str:
+    """Returns a C++ literal for any text."""
+    plain = (chr(byte) if 32 <= byte < 127 and chr(byte) not in '"\\?' else f"\\{byte:03o}" for byte in text.encode())
+    return f'"{"".join(plain)}"'
 
 
 def unparse_tasklet(
@@ -1360,9 +1399,29 @@ class DaCeKeywordRemover(ExtNodeTransformer):
             self.allow_casts = False
             result = self.generic_visit(node)
             self.allow_casts = True
+            if self.sdfg.symbols[funcname].deferred:
+                return self._record_exception(result)
             return result
         else:
             return self.generic_visit(node)
+
+    def _record_exception(self, call: ast.Call) -> ast.Call:
+        """Converts the call of a deferred callback, whose arguments were already visited."""
+        name, sdfg = call.func.id, self.sdfg
+        arguments = [
+            ast.Call(func=ast.Name(id=f"static_cast<{each.dtype.ctype}>"), args=[value], keywords=[])
+            for each, value in zip(sdfg.symbols[name].input_types, call.args)
+        ]
+        # The top-level SDFG contains the functions
+        while sdfg.parent_sdfg is not None:
+            name = str(sdfg.parent_nsdfg_node.symbol_mapping.get(name, name))
+            sdfg = sdfg.parent_sdfg
+        # The documentation of the function contains the statement that raises the exception
+        source = ast.parse(sdfg.callback_sources.get(name, ""))
+        description = (ast.get_docstring(source.body[0]) if source.body else None) or name
+        texts = [ast.Name(id=_string_literal(each)) for each in (name, description)]
+        call = ast.Call(func=ast.Name(id="__state->exception.record"), args=[*texts, *arguments], keywords=[])
+        return ast.fix_missing_locations(call)
 
     def visit_Name(self, node: ast.Name):
         name = rname(node)

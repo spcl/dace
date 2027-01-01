@@ -80,6 +80,17 @@ class ExpandReducePure(pm.ExpandTransformation):
         if len(axes) == 0:
             # Degenerate reduction, do nothing
             nstate = nsdfg.add_state()
+            if input_data.dtype != output_data.dtype:  # Copies do not convert the elements
+                params = {f"_i{i}": f"0:{symstr(size)}" for i, size in enumerate(insubset.size())}
+                nstate.add_mapped_tasklet(
+                    "convert",
+                    params,
+                    {"__inp": dace.Memlet(data="_in", subset=",".join(params))},
+                    "__out = __inp",
+                    {"__out": dace.Memlet(data="_out", subset=",".join(params))},
+                    external_edges=True,
+                )
+                return nsdfg
             r = nstate.add_read("_in")
             w = nstate.add_write("_out")
             nstate.add_edge(

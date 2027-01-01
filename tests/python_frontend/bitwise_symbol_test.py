@@ -5,6 +5,7 @@ expressions of symbols and constants."""
 import math
 
 import numpy as np
+import pytest
 
 import dace
 from dace import symbolic
@@ -83,10 +84,31 @@ def tagged(values: dace.int32[N], out: dace.int64[N]):
 
 
 def test_wide_constant_with_narrow_scalar():
-    """A Python integer that does not fit the other operand's type widens the result (it is not cast down)."""
+    """
+    A Python integer that does not fit the other operand's type is an error in NumPy. In the classic frontend, it widens
+    the result. It is never cast down.
+    """
     values = np.arange(1, 9, dtype=np.int32)
     out = np.zeros(8, dtype=np.int64)
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # As in NumPy
+        with pytest.raises(OverflowError, match="out of bounds for int32"):
+            tagged(values=values, out=out, N=8)
+        return
     tagged(values=values, out=out, N=8)
+    assert np.array_equal(out, KIND | values.astype(np.int64) << 4)
+
+
+@dace.program
+def tagged_wide(values: dace.int32[N], out: dace.int64[N]):
+    for i in dace.map[0:N]:
+        v = np.int64(values[i])
+        out[i] = KIND | v << 4
+
+
+def test_wide_constant_with_converted_scalar():
+    values = np.arange(1, 9, dtype=np.int32)
+    out = np.zeros(8, dtype=np.int64)
+    tagged_wide(values=values, out=out, N=8)
     assert np.array_equal(out, KIND | values.astype(np.int64) << 4)
 
 
@@ -109,4 +131,5 @@ if __name__ == "__main__":
     test_bitwise_functions_fold_and_print_as_operators()
     test_integer_division_in_symbolic_condition()
     test_wide_constant_with_narrow_scalar()
+    test_wide_constant_with_converted_scalar()
     test_math_tanh()

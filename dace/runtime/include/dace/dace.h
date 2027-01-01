@@ -24,10 +24,13 @@
 #include "copy.h"
 #include "alloc.h"
 #include "stream.h"
+#include "exception.h"
+#include "shared_arrays.h"
 #include "os.h"
 #include "perf/reporting.h"
 #include "comm.h"
 #include "serialization.h"
+#include "str.h"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #include "cuda/cudacommon.cuh"

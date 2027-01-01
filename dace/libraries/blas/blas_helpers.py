@@ -310,6 +310,20 @@ def blas_prefix(dtype: dtypes.typeclass) -> str | None:
     return None if func == "H" else func
 
 
+def share_blas_type(*descriptors: data.Data, allow_half: bool = False) -> bool:
+    """
+    Whether BLAS has routines for the operands: they have the same element type, which is one that BLAS supports.
+
+    :param descriptors: The descriptors of the operands.
+    :param allow_half: Whether the routine also supports half precision, as ``gemm`` does on GPUs.
+    """
+    element_types = {descriptor.dtype.base_type for descriptor in descriptors}
+    if len(element_types) != 1:
+        return False
+    element_type = element_types.pop()
+    return blas_prefix(element_type) is not None or (allow_half and element_type == dtypes.float16)
+
+
 #: The optional scalar inputs of a BLAS node: a scale that is no real literal is data, and reaches the node here.
 SCALE_CONNECTORS = ("_alpha", "_beta")
 

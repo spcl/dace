@@ -9,8 +9,8 @@ from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils
 from dace.frontend.python.common import StringLiteral
 from dace.frontend.python.replacements.utils import ProgramVisitor
-from dace import Memlet, SDFG, SDFGState, dtypes, symbolic
-from dace.frontend.python.common import DaceSyntaxError
+from dace import Memlet, SDFG, SDFGState, data, dtypes, symbolic
+from dace.frontend.python.common import DaceUsageError
 
 import ast
 import copy
@@ -29,14 +29,14 @@ def _stream_append(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, stream: str
     """``S.append(value)`` pushes one element (a scalar, a constant or a symbolic expression) onto stream ``S``."""
     if isinstance(value, str) and value in sdfg.arrays:
         if sdfg.arrays[value].total_size != 1:
-            raise DaceSyntaxError(pv, None, f"{stream}.append takes one element, got {value}")
+            raise DaceUsageError(pv, None, f"{stream}.append takes one element, got {value}")
         inputs = {"__inp": Memlet(data=value, subset="0")}
         code = "__out = __inp"
     elif isinstance(value, (Number, symbolic.SymExpr)) or symbolic.issymbolic(value):
         inputs = {}
         code = f"__out = {symbolic.symstr(value)}"
     else:
-        raise DaceSyntaxError(pv, None, f"Unsupported argument {value} for {stream}.append")
+        raise DaceUsageError(pv, None, f"Unsupported argument {value} for {stream}.append")
     # A push publishes what was written before it (the consumer may read it): it is not moved or fused with the writes
     tasklet = state.add_tasklet(
         f"{stream}_append",
@@ -95,7 +95,7 @@ def _atomic_custom(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, op, array: 
     except SyntaxError:
         function = None
     if not isinstance(function, ast.Lambda) or len(function.args.args) != 2:
-        raise DaceSyntaxError(pv, None, f"dace.atomic.custom updates with a lambda of two arguments, got {op}")
+        raise DaceUsageError(pv, None, f"dace.atomic.custom updates with a lambda of two arguments, got {op}")
     return _atomic_update(pv, sdfg, state, "dace.atomic.custom", op, array, index, value)
 
 
@@ -118,18 +118,18 @@ def _atomic_update(
     :return: The name of the scalar that holds the old value.
     """
     if not isinstance(array, str) or array not in sdfg.arrays:
-        raise DaceSyntaxError(pv, None, f"{function} updates an array, got {array}")
+        raise DaceUsageError(pv, None, f"{function} updates an array, got {array}")
     inputs = {}
 
     def operand(name: str, operand) -> str:
         if isinstance(operand, str) and operand in sdfg.arrays:
             if sdfg.arrays[operand].total_size != 1:
-                raise DaceSyntaxError(pv, None, f"{function} takes scalar indices and values, got {operand}")
+                raise DaceUsageError(pv, None, f"{function} takes scalar indices and values, got {operand}")
             inputs[name] = Memlet(data=operand, subset="0")
             return name
         if isinstance(operand, (Number, symbolic.SymExpr)) or symbolic.issymbolic(operand):
             return symbolic.symstr(operand)
-        raise DaceSyntaxError(pv, None, f"Unsupported operand {operand} for {function}")
+        raise DaceUsageError(pv, None, f"Unsupported operand {operand} for {function}")
 
     indices = index if isinstance(index, (tuple, list)) else (index,)
     # The elements of a tuple of expressions are the values of the expressions (lists of one result)
@@ -185,7 +185,11 @@ def elementwise(
     restype = sdfg.arrays[in_array].dtype
 
     if out_array is None:
-        out_array, outarr = pv.add_temp_transient(inparr.shape, restype, inparr.storage)
+        if isinstance(inparr, data.Scalar):
+            name = pv.get_target_name()
+            out_array, outarr = sdfg.add_scalar(name, restype, inparr.storage, transient=True, find_new_name=True)
+        else:
+            out_array, outarr = pv.add_temp_transient(inparr.shape, restype, inparr.storage)
     else:
         outarr = sdfg.arrays[out_array]
 

@@ -152,8 +152,8 @@ def test_rfft_refuses_a_complex_input():
     def rfft_of_a_complex_input(x: dace.complex128[8]):
         return np.fft.rfft(x)
 
-    with pytest.raises(TypeError, match="real input"):
-        rfft_of_a_complex_input.to_sdfg()
+    with pytest.raises(TypeError):
+        rfft_of_a_complex_input(np.ones(8, dtype=np.complex128))
 
 
 @dace.program

@@ -5,7 +5,8 @@ Contains replacements for N-dimensional array transformations.
 
 import dace  # noqa
 from dace.frontend.common import op_repository as oprepo
-from dace.frontend.python.common import StringLiteral
+from dace.frontend.python.common import InvalidArgumentValues, InvalidProgram, StringLiteral
+from dace.frontend.python.replacements.array_creation_dace import promote_size_scalars_in_shape
 from dace.frontend.python.replacements.utils import ProgramVisitor, UfuncInput, UfuncOutput
 import dace.frontend.python.memlet_parser as mem_parser
 from dace import data, dtypes, subsets, symbolic
@@ -139,13 +140,13 @@ def _numpy_rot90(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, k=1
     ndim = len(desc.shape)
     axes = tuple(axes)
     if len(axes) != 2:
-        raise ValueError("len(axes) must be 2.")
+        raise InvalidArgumentValues("len(axes) must be 2.")
 
     if axes[0] == axes[1] or abs(axes[0] - axes[1]) == ndim:
-        raise ValueError("Axes must be different.")
+        raise InvalidArgumentValues("Axes must be different.")
 
     if axes[0] >= ndim or axes[0] < -ndim or axes[1] >= ndim or axes[1] < -ndim:
-        raise ValueError(f"Axes={axes} out of range for array of ndim={ndim}.")
+        raise InvalidArgumentValues(f"Axes={axes} out of range for array of ndim={ndim}.")
 
     k %= 4
 
@@ -210,7 +211,7 @@ def _transpose(
         axes = tuple(range(len(arr1.shape) - 1, -1, -1))
     else:
         if len(axes) != len(arr1.shape) or sorted(axes) != list(range(len(arr1.shape))):
-            raise ValueError("axes don't match array")
+            raise InvalidArgumentValues("axes don't match array")
         axes = tuple(axes)
 
     if axes == (0,):  # Special (degenerate) case for 1D "transposition"
@@ -289,6 +290,57 @@ def broadcast_to(
     return out
 
 
+def _reshaped_strides(
+    desc: data.Data, shape: Sequence[symbolic.SymbolicType], fortran_order: bool
+) -> list[symbolic.SymbolicType] | None:
+    """
+    Computes the strides with which another shape refers to the same elements of a container.
+
+    :param desc: The descriptor of the container.
+    :param shape: The new shape, which has the same number of elements.
+    :param fortran_order: Whether the first dimension of both shapes changes fastest, instead of the last one.
+    :return: The strides, or None if there are none, or if they are not known because of symbolic sizes.
+    """
+    if not isinstance(desc, data.Array):
+        return [1] * len(shape)
+    old = [(size, stride) for size, stride in zip(desc.shape, desc.strides) if size != 1]
+    new = list(shape)
+    if fortran_order:
+        old.reverse()
+        new.reverse()
+
+    strides = []
+    if not old or all(
+        _equal(stride, data._prod(size for size, _ in old[i + 1 :])) for i, (_, stride) in enumerate(old)
+    ):
+        strides = [data._prod(new[i + 1 :]) for i in range(len(new))]
+    else:
+        # Each group of dimensions that has as many elements as a group of new ones must be contiguous
+        while len(strides) < len(new):
+            begin = len(strides)
+            end = begin + 1
+            group, old = old[:1], old[1:]
+            while not _equal(data._prod(new[begin:end]), data._prod(size for size, _ in group)):
+                difference = symbolic.simplify(data._prod(size for size, _ in group) - data._prod(new[begin:end]))
+                if (difference > 0) == True and end < len(new):
+                    end += 1
+                elif (difference < 0) == True and old:
+                    group, old = [*group, old[0]], old[1:]
+                else:
+                    return None
+            if any(not _equal(outer[1], inner[0] * inner[1]) for outer, inner in zip(group, group[1:])):
+                return None
+            stride = group[-1][1] if group else 1
+            strides.extend(stride * data._prod(new[i + 1 : end]) for i in range(begin, end))
+    if fortran_order:
+        strides.reverse()
+    return strides
+
+
+def _equal(first: symbolic.SymbolicType, second: symbolic.SymbolicType) -> bool:
+    return symbolic.simplify(first - second) == 0
+
+
 @oprepo.replaces("numpy.reshape")
 def reshape(
     pv: ProgramVisitor,
@@ -301,6 +353,7 @@ def reshape(
 ) -> str:
     if isinstance(arr, (list, tuple)) and len(arr) == 1:
         arr = arr[0]
+    source = arr
     desc = sdfg.arrays[arr]
 
     # "order" determines stride orders
@@ -311,12 +364,41 @@ def reshape(
         fortran_strides = True
 
     # New shape and strides as symbolic expressions
+    if not isinstance(newshape, (list, tuple)):
+        newshape = [newshape]
+    newshape = promote_size_scalars_in_shape(pv, sdfg, newshape)
     newshape = [symbolic.pystr_to_symbolic(s) for s in newshape]
+    known_size, total_size = data._prod(s for s in newshape if s != -1), data._prod(desc.shape)
+    if -1 in newshape:
+        if newshape.count(-1) > 1 or known_size == 0:
+            raise ValueError(f"Cannot infer the missing dimension of shape {newshape}")
+        newshape[newshape.index(-1)] = symbolic.int_floor(total_size, known_size)
+        known_size = data._prod(newshape)
+    difference = symbolic.simplify(known_size - total_size)
+    if difference.is_number and difference != 0:
+        raise InvalidProgram(f"Cannot reshape an array of shape {desc.shape} to {newshape}")
     if strides is None:
-        if fortran_strides:
-            strides = [data._prod(newshape[:i]) for i in range(len(newshape))]
-        else:
-            strides = [data._prod(newshape[i + 1 :]) for i in range(len(newshape))]
+        strides = _reshaped_strides(desc, newshape, fortran_strides)
+    if strides is None:
+        # The elements are not in the order of the new shape, so that NumPy returns a copy as well
+        arr, packed = sdfg.add_transient(
+            f"{arr}_packed",
+            desc.shape,
+            desc.dtype,
+            storage=desc.storage,
+            strides=desc._get_packed_fortran_strides() if fortran_strides else None,
+            find_new_name=True,
+        )
+        whole = subsets.Range.from_array(desc)
+        state.add_edge(
+            state.add_read(source),
+            None,
+            state.add_write(arr),
+            None,
+            Memlet(data=source, subset=whole, other_subset=copy.deepcopy(whole)),
+        )
+        desc = packed
+        strides = _reshaped_strides(desc, newshape, fortran_strides)
 
     newarr, newdesc = sdfg.add_view(
         arr,
@@ -363,8 +445,11 @@ def _ndarray_flatten(
     pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, order: StringLiteral = StringLiteral("C")
 ) -> str:
     new_arr = flat(pv, sdfg, state, arr, order)
-    # `flatten` always returns a copy
-    if isinstance(new_arr, data.View):
+    # `flatten` always returns a copy. ``flat`` returns a NAME, so the
+    # view-ness test has to go through the descriptor: testing the name itself
+    # against ``data.View`` never matched, which made ``flatten()`` alias its
+    # source whenever ``flat`` took its view branch (a contiguous input).
+    if isinstance(sdfg.arrays[new_arr], data.View):
         from dace.frontend.python.replacements.array_creation import _ndarray_copy  # Avoid circular import
 
         return _ndarray_copy(pv, sdfg, state, new_arr)
@@ -394,7 +479,9 @@ def view(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, dtype, type
     view_bytes = dtype.bytes
 
     if view_bytes < orig_bytes and orig_bytes % view_bytes != 0:
-        raise ValueError("When changing to a smaller dtype, its size must be a divisor of the size of original dtype")
+        raise InvalidArgumentValues(
+            "When changing to a smaller dtype, its size must be a divisor of the size of original dtype"
+        )
 
     contigdim = next(i for i, s in enumerate(desc.strides) if s == 1)
 
@@ -405,7 +492,7 @@ def view(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str, dtype, type
         and orig_bytes < view_bytes
         and not symbolic.is_multiple(desc.shape[contigdim] * orig_bytes, view_bytes)
     ):
-        raise ValueError(
+        raise InvalidArgumentValues(
             "When changing to a larger dtype, its size must be a divisor of "
             "the total size in bytes of the last axis of the array."
         )
@@ -521,15 +608,18 @@ def _ndarray_T(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, arr: str) -> st
 ###############################################################################
 
 
-def _make_datatype_converter(typeclass: str):
+def _resolve_converter_dtype(typeclass: str) -> dtypes.typeclass:
     if typeclass == "bool":
-        dtype = dtypes.bool
-    elif typeclass in {"int", "float", "complex"}:
-        dtype = dtypes.dtype_to_typeclass(eval(typeclass))
-    else:
-        # np.dtype resolves numpy names and the ml_dtypes-registered low-precision
-        # names (bfloat16 / float8_e4m3fn / float8_e5m2) alike.
-        dtype = dtypes.dtype_to_typeclass(np.dtype(typeclass).type)
+        return dtypes.bool
+    if typeclass in {"int", "float", "complex"}:
+        return dtypes.dtype_to_typeclass(eval(typeclass))
+    # np.dtype resolves numpy names and the ml_dtypes-registered low-precision
+    # names (bfloat16 / float8_e4m3fn / float8_e5m2) alike.
+    return dtypes.dtype_to_typeclass(np.dtype(typeclass).type)
+
+
+def _make_datatype_converter(typeclass: str):
+    dtype = _resolve_converter_dtype(typeclass)
 
     @oprepo.replaces(typeclass)
     @oprepo.replaces(f"dace.{typeclass}")
@@ -617,7 +707,7 @@ def _concat(
     casting: str = "same_kind",
 ):
     if dtype is not None and out is not None:
-        raise ValueError("Arguments dtype and out cannot be given together")
+        raise InvalidArgumentValues("Arguments dtype and out cannot be given together")
     if casting != "same_kind":
         raise NotImplementedError("The casting argument is currently unsupported")
     if not isinstance(arrays, (tuple, list)):
@@ -650,7 +740,7 @@ def _concat(
             other_shape = list(d.shape)
             other_shape[axis] = 0
             if other_shape != first_shape:
-                raise ValueError(f"Array shapes do not match at index {i}")
+                raise InvalidArgumentValues(f"Array shapes do not match at index {i}")
 
     shape[axis] = sum(desc.shape[axis] for desc in descs)
     if out is None:
@@ -695,7 +785,7 @@ def _stack(
     casting: str = "same_kind",
 ):
     if dtype is not None and out is not None:
-        raise ValueError("Arguments dtype and out cannot be given together")
+        raise InvalidArgumentValues("Arguments dtype and out cannot be given together")
     if casting != "same_kind":
         raise NotImplementedError("The casting argument is currently unsupported")
     if not isinstance(arrays, (tuple, list)):
@@ -711,14 +801,14 @@ def _stack(
     shape = descs[0].shape
     for i, d in enumerate(descs[1:]):
         if d.shape != shape:
-            raise ValueError(f"Array shapes are not equal ({shape} != {d.shape} at index {i})")
+            raise InvalidArgumentValues(f"Array shapes are not equal ({shape} != {d.shape} at index {i})")
 
     if axis > len(shape):
-        raise ValueError(f"axis {axis} is out of bounds for array of dimension {len(shape)}")
+        raise InvalidArgumentValues(f"axis {axis} is out of bounds for array of dimension {len(shape)}")
     if axis < 0:
         naxis = len(shape) + 1 + axis
         if naxis < 0 or naxis > len(shape):
-            raise ValueError(f"axis {axis} is out of bounds for array of dimension {len(shape)}")
+            raise InvalidArgumentValues(f"axis {axis} is out of bounds for array of dimension {len(shape)}")
         axis = naxis
 
     # Stacking is implemented as a reshape followed by concatenation
@@ -761,8 +851,24 @@ def _vstack(
     return _concat(visitor, sdfg, state, tup, axis=0, out=None, dtype=dtype, casting=casting)
 
 
-@oprepo.replaces("numpy.hstack")
 @oprepo.replaces("numpy.column_stack")
+def _column_stack(visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, tup: tuple[Any]):
+    if not isinstance(tup, (tuple, list)):
+        raise ValueError("List of arrays is not iterable, cannot compile stack call")
+    for i, array in enumerate(tup):
+        if array not in sdfg.arrays:
+            raise TypeError(f"Index {i} is not an array")
+    # One-dimensional arrays are columns
+    columns = [
+        reshape(visitor, sdfg, state, array, [sdfg.arrays[array].shape[0], 1])
+        if len(sdfg.arrays[array].shape) == 1
+        else array
+        for array in tup
+    ]
+    return _concat(visitor, sdfg, state, columns, axis=1)
+
+
+@oprepo.replaces("numpy.hstack")
 def _hstack(
     visitor: ProgramVisitor, sdfg: SDFG, state: SDFGState, tup: tuple[Any], *, dtype=None, casting: str = "same_kind"
 ):
@@ -814,7 +920,7 @@ def _split_core(
     if axis < 0:
         axis = len(desc.shape) + axis
     if axis < 0 or axis >= len(desc.shape):
-        raise ValueError(f"axis {orig_axis} is out of bounds for array of dimension {len(desc.shape)}")
+        raise InvalidArgumentValues(f"axis {orig_axis} is out of bounds for array of dimension {len(desc.shape)}")
 
     # indices_or_sections may only be an integer (not symbolic), list of integers, list of symbols, or an array
     if isinstance(indices_or_sections, str):
@@ -965,3 +1071,75 @@ def _vsplit(
     indices_or_sections: symbolic.SymbolicType | list[symbolic.SymbolicType] | str,
 ):
     return _split_core(visitor, sdfg, state, ary, indices_or_sections, axis=0, allow_uneven=False)
+
+
+def _keep_triangle(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, m: str, condition: str) -> str:
+    """
+    Copies the elements of matrices that fulfill a condition, and sets all others to zero.
+
+    :param m: The array, whose last two dimensions contain the matrices.
+    :param condition: The condition, in terms of the indices ``__row`` and ``__column``.
+    """
+    descriptor = sdfg.arrays[m]
+    if len(descriptor.shape) < 2:
+        raise NotImplementedError("Triangles of arrays with less than two dimensions are not supported")
+    indices = [f"__i{i}" for i in range(len(descriptor.shape) - 2)] + ["__row", "__column"]
+    result, _ = sdfg.add_transient(
+        pv.get_target_name(), descriptor.shape, descriptor.dtype, storage=descriptor.storage, find_new_name=True
+    )
+    element = ", ".join(indices)
+    state.add_mapped_tasklet(
+        "triangle",
+        {index: f"0:{symbolic.symstr(size)}" for index, size in zip(indices, descriptor.shape)},
+        {"__in": Memlet(f"{m}[{element}]")},
+        f"__out = __in if {condition} else 0",
+        {"__out": Memlet(f"{result}[{element}]")},
+        external_edges=True,
+    )
+    return result
+
+
+@oprepo.replaces("numpy.triu")
+def _triu(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, m: str, k=0) -> str:
+    return _keep_triangle(pv, sdfg, state, m, f"__column >= __row + ({k})")
+
+
+@oprepo.replaces("numpy.tril")
+def _tril(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, m: str, k=0) -> str:
+    return _keep_triangle(pv, sdfg, state, m, f"__column <= __row + ({k})")
+
+
+@oprepo.replaces("numpy.repeat")
+@oprepo.replaces_method("Array", "repeat")
+@oprepo.replaces_method("View", "repeat")
+def _repeat(pv: ProgramVisitor, sdfg: SDFG, state: SDFGState, a: str, repeats, axis=None) -> str:
+    """Repeats each element ``repeats`` times along an axis, or in the flattened array."""
+    if not isinstance(repeats, Integral) and not symbolic.issymbolic(repeats):
+        raise NotImplementedError("numpy.repeat requires the same number of repetitions for all elements")
+    descriptor = sdfg.arrays[a]
+    shape = descriptor.shape
+    indices = [symbolic.symbol(f"__i{i}") for i in range(len(shape))]
+    copy_index = symbolic.symbol("__copy")
+    if axis is None:
+        position = indices[0]
+        for index, size in zip(indices[1:], shape[1:]):
+            position = position * size + index
+        result_shape, element = [data._prod(shape) * repeats], [position * repeats + copy_index]
+    else:
+        axis = axis + len(shape) if axis < 0 else axis
+        result_shape, element = list(shape), list(indices)
+        result_shape[axis] = shape[axis] * repeats
+        element[axis] = indices[axis] * repeats + copy_index
+    result, _ = sdfg.add_transient(
+        pv.get_target_name(), result_shape, descriptor.dtype, storage=descriptor.storage, find_new_name=True
+    )
+    ranges = {str(index): f"0:{symbolic.symstr(size)}" for index, size in zip(indices, shape)}
+    state.add_mapped_tasklet(
+        "repeat",
+        {**ranges, str(copy_index): f"0:{symbolic.symstr(repeats)}"},
+        {"__in": Memlet(data=a, subset=subsets.Range([(index, index, 1) for index in indices]))},
+        "__out = __in",
+        {"__out": Memlet(data=result, subset=subsets.Range([(index, index, 1) for index in element]))},
+        external_edges=True,
+    )
+    return result

@@ -1,8 +1,12 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import itertools
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from numbers import Number
 from typing import Any
 
+import numpy as np
+
+from dace import symbolic
 from dace.dtypes import paramdec
 
 MethodType = Callable[..., tuple[str]]
@@ -86,6 +90,142 @@ class Replacements:
         return None
 
 
+#: Marker separating a data-descriptor classname from an attribute name in a
+#: :class:`~dace.sdfg.analysis.schedule_tree.treenodes.ReplacementCallNode`
+#: qualname when the deferred call targets the ATTRIBUTE family
+#: (:meth:`Replacements.get_attribute`) rather than the free-function family
+#: (:meth:`Replacements.get`). Chosen to be unambiguous against real
+#: qualnames, which are dotted Python identifiers and never contain ``@``.
+ATTRIBUTE_QUALNAME_MARKER = ".@"
+
+
+def attribute_qualname(classname: str, attr_name: str) -> str:
+    """
+    The :class:`~dace.sdfg.analysis.schedule_tree.treenodes.ReplacementCallNode`
+    qualname encoding an ATTRIBUTE-family replacement (e.g. ``Array.@T``),
+    decoded back by ``frontend_nodes.FrontendNodeConverter.visit_ReplacementCallNode``.
+    """
+    return f"{classname}{ATTRIBUTE_QUALNAME_MARKER}{attr_name}"
+
+
+#: Marker introducing an OPERATOR-family deferred call
+#: (:meth:`Replacements.getop`) in a
+#: :class:`~dace.sdfg.analysis.schedule_tree.treenodes.ReplacementCallNode`
+#: qualname, e.g. ``@op:MatMult``. Like :data:`ATTRIBUTE_QUALNAME_MARKER`,
+#: chosen to be unambiguous against real qualnames, which are dotted Python
+#: identifiers and never contain ``@``.
+#:
+#: Only the AST operator name is encoded: the operand classes are read off the
+#: operands themselves at expansion time (:func:`operand_lookup_key`), so the
+#: lookup keeps the class-hierarchy resolution :meth:`Replacements.getop`
+#: performs instead of freezing one class name into the tree.
+OPERATOR_QUALNAME_MARKER = "@op:"
+
+
+def operator_qualname(optype: str) -> str:
+    """
+    The :class:`~dace.sdfg.analysis.schedule_tree.treenodes.ReplacementCallNode`
+    qualname encoding an OPERATOR-family replacement (e.g. ``A @ B``), decoded
+    back by ``frontend_nodes.FrontendNodeConverter.visit_ReplacementCallNode``.
+    """
+    return f"{OPERATOR_QUALNAME_MARKER}{optype}"
+
+
+def decode_operator_qualname(qualname: str) -> str:
+    """The AST operator name an OPERATOR-family qualname encodes."""
+    return qualname[len(OPERATOR_QUALNAME_MARKER) :]
+
+
+#: Attribute marking an operator implementation as the plain ELEMENTWISE one:
+#: a result of the broadcast shape, computed per element. Set by
+#: :func:`elementwise_operator` on the implementations generated in
+#: ``replacements/operators.py``, and read by frontends that have their own
+#: (cheaper) elementwise lowering and need to know when it applies.
+#:
+#: Unmarked is the conservative answer. An operator registered for a type
+#: without this marker is an OVERRIDE with its own semantics — it may contract
+#: (``@``), change the storage (``A @ StorageType.GPU_Global``), or do anything
+#: else a dunder method can — so its result must be typed by the registry's own
+#: inference and computed by the registry's own implementation.
+ELEMENTWISE_OPERATOR_ATTRIBUTE = "__dace_elementwise_operator__"
+
+
+def elementwise_operator(func: Callable) -> Callable:
+    """Mark an operator implementation as plain elementwise (see
+    :data:`ELEMENTWISE_OPERATOR_ATTRIBUTE`)."""
+    setattr(func, ELEMENTWISE_OPERATOR_ATTRIBUTE, True)
+    return func
+
+
+def is_elementwise_operator(implementation: Callable | None) -> bool:
+    """Whether an operator implementation is the plain elementwise one. False
+    for anything unregistered or unmarked — see
+    :data:`ELEMENTWISE_OPERATOR_ATTRIBUTE` for why that is the safe default."""
+    return bool(getattr(implementation, ELEMENTWISE_OPERATOR_ATTRIBUTE, False))
+
+
+#: Attribute of a replacement that holds the function that infers its result. See :func:`infers_result`.
+RESULT_INFERENCE_ATTRIBUTE = "__dace_infer_result__"
+
+
+def infers_result(infer_result: Callable) -> Callable:
+    """
+    Decorator that gives a replacement a function to infer its result without running it.
+
+    Frontends normally find out what a replacement returns by running it on a temporary SDFG that contains only its
+    arguments. This is not possible if the replacement uses other parts of the program, e.g., if it differentiates
+    everything that was parsed so far.
+
+    :param infer_result: A function that receives a dictionary of the data descriptors of the arguments, followed by the
+                         same arguments as the replacement. Returns the data descriptor of the result, a tuple of
+                         descriptors, or None if the arguments are not supported.
+    """
+
+    def decorator(func: Callable) -> Callable:
+        setattr(func, RESULT_INFERENCE_ATTRIBUTE, infer_result)
+        return func
+
+    return decorator
+
+
+def result_inference(implementation: Callable | None) -> Callable | None:
+    """Returns the function that infers the result of a replacement, if it has one. See :func:`infers_result`."""
+    return getattr(implementation, RESULT_INFERENCE_ATTRIBUTE, None)
+
+
+def operand_lookup_key(operand: Any) -> str | type:
+    """
+    The key to look an operator implementation up with
+    (:meth:`Replacements.getop`) for one operand.
+
+    Compile-time values (numbers, booleans, symbols, sequence and string
+    literals) have synthetic class names in the registry and answer with those.
+    Everything else — a data descriptor, a ``StorageType``, an MPI
+    communicator — answers with its TYPE, so the lookup walks the class
+    hierarchy and an ``ArrayView`` still matches a rule registered for
+    ``View``.
+    """
+    if isinstance(operand, (bool, np.bool_, Number, list, tuple, str)) or symbolic.issymbolic(operand):
+        return _get_operand_types(operand)[0]
+    return type(operand)
+
+
+def _get_operand_types(operand: Any) -> list[str | None]:
+    if isinstance(operand, (bool, np.bool_)):
+        return ["BoolConstant"]
+    if isinstance(operand, Number):
+        return ["NumConstant"]
+    if symbolic.issymbolic(operand):
+        return ["symbol"]
+    if isinstance(operand, list):
+        return ["ListLiteral"]
+    if isinstance(operand, tuple):
+        return ["TupleLiteral"]
+    if isinstance(operand, str):
+        return ["StringLiteral"]
+    return _get_all_bases(type(operand))
+
+
 @paramdec
 def replaces(func: Callable[..., tuple[str]], name: str):
     """Registers a replacement sub-SDFG generator for a function.
@@ -163,3 +303,15 @@ def replaces_attribute(func: Callable[..., tuple[str]], classname: str, attr_nam
     """
     Replacements._attr_rep[(classname, attr_name)] = func
     return func
+
+
+def operator_lookup_arguments(optype: str, operands: Sequence[Any]) -> tuple[Any, ...]:
+    """
+    Returns the arguments of :meth:`Replacements.getop` for an operator with the given operands.
+
+    :param optype: The name of the AST operator class.
+    :param operands: The one or two operands, as data descriptors or compile-time values.
+    :return: The registry key, as (left class, operator[, right class]).
+    """
+    left, *right = (operand_lookup_key(operand) for operand in operands)
+    return (left, optype, *right)

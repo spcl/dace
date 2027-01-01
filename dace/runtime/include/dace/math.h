@@ -341,10 +341,10 @@ static DACE_CONSTEXPR DACE_HDFI T int_floor_ni(const T &numerator, const T &deno
     return quotient - corr;
 }
 
-// Computes Python floor division
+// Computes Python floor division. The quotient and remainder of an integer and zero are zero, as in NumPy.
 template <typename T, std::enable_if_t<std::is_integral<T>::value> * = nullptr>
 static DACE_CONSTEXPR DACE_HDFI T py_floor(const T &numerator, const T &denominator) {
-    return int_floor_ni(numerator, denominator);
+    return denominator == 0 ? (T)0 : int_floor_ni(numerator, denominator);
 }
 template <typename T, std::enable_if_t<!std::is_integral<T>::value && std::is_floating_point<T>::value> * = nullptr>
 static DACE_CONSTEXPR DACE_HDFI T py_floor(const T &numerator, const T &denominator) {
@@ -355,6 +355,12 @@ static DACE_CONSTEXPR DACE_HDFI auto py_floor(const T1 &numerator, const T2 &den
     -> decltype(numerator + denominator) {
     using T = decltype(numerator + denominator);
     return py_floor<T>((T)numerator, (T)denominator);
+}
+
+// The position of a Python index, which counts from the end of the array if it is negative
+template <typename T1, typename T2>
+static DACE_CONSTEXPR DACE_HDFI auto pyindex(const T1 &index, const T2 &size) -> decltype(index + size) {
+    return index < 0 ? index + size : index;
 }
 #ifndef DACE_SYNTHESIS
 
@@ -384,6 +390,8 @@ static DACE_CONSTEXPR DACE_HDFI std::complex<double> np_float_pow(const std::com
 // which are equivalent to the IEEE remainder: num - round(num / den) * den
 template <typename T, std::enable_if_t<!std::is_floating_point<T>::value> * = nullptr>
 static DACE_CONSTEXPR DACE_HDFI T py_mod(const T &numerator, const T &denominator) {
+    if (denominator == (T)0)
+        return (T)0;
     T quotient = py_floor(numerator, denominator);
     return (T)(numerator - quotient * denominator);
 }
@@ -486,6 +494,11 @@ static DACE_CONSTEXPR DACE_HDFI T abs(const T &a) {
 template <typename T>
 static DACE_CONSTEXPR DACE_HDFI std::complex<T> round(const std::complex<T> &a) {
     return std::complex<T>(round(a.real()), round(a.imag()));
+}
+
+template <typename T>
+static DACE_CONSTEXPR DACE_HDFI std::complex<T> rint(const std::complex<T> &a) {
+    return std::complex<T>(rint(a.real()), rint(a.imag()));
 }
 
 // Returns an indication of the sign of a number
@@ -700,9 +713,19 @@ namespace dace {
 #endif
         // ``a ** b`` by multiplication. A scalar seeds at ``T(1)``, so ``ipow(a, 0) == 1``. A vector type has no
         // scalar constructor and seeds at ``a``, so it needs ``b >= 1`` (codegen emits a literal 1 for exponent 0).
+        // Integers use repeated squaring in unsigned arithmetic, in which overflows wrap around as in NumPy.
         template <typename T>
         DACE_HDFI T ipow(const T a, const unsigned int b) {
-            if constexpr (std::is_constructible<T, int>::value) {
+            if constexpr (std::is_integral<T>::value) {
+                unsigned long long result = 1;
+                unsigned long long factor = static_cast<unsigned long long>(a);
+                for (unsigned int i = b; i > 0; i >>= 1) {
+                    if (i & 1)
+                        result *= factor;
+                    factor *= factor;
+                }
+                return static_cast<T>(result);
+            } else if constexpr (std::is_constructible<T, int>::value) {
                 T result = T(1);
                 for (unsigned int i = 0; i < b; ++i)
                     result *= a;

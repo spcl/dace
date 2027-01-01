@@ -12,6 +12,7 @@ from dace import memlet as mmlt
 from dace.codegen import compiler_family, cppunparse
 from dace.codegen import exceptions as cgx
 from dace.codegen.common import codeblock_to_cpp, sym2cpp, update_persistent_desc
+from dace.codegen.control_flow import EXCEPTION_OCCURRED
 from dace.codegen.dispatcher import DefinedType, TargetDispatcher, VariableType
 from dace.codegen.prettycode import CodeIOStream
 from dace.codegen.target import TargetCodeGenerator, make_absolute
@@ -34,6 +35,14 @@ from dace.sdfg.validation import validate_memlet_data
 
 if TYPE_CHECKING:
     from dace.codegen.targets.framecode import DaCeCodeGenerator
+
+
+#: Schedules of maps that are generated as C++ loops, whose iterations end with ``continue``
+_LOOP_SCHEDULES = (
+    dtypes.ScheduleType.Default,
+    dtypes.ScheduleType.Sequential,
+    dtypes.ScheduleType.CPU_Multicore,
+)
 
 
 def register_array_on_stack(sdfg: SDFG, nodedesc: data.Data, arrsize, lifetime, declared: bool) -> bool:
@@ -236,10 +245,36 @@ class CPUCodeGen(TargetCodeGenerator):
             raise
 
         gen(sdfg, cfg, dfg, state_id, node, function_stream, callsite_stream)
+        self._leave_iteration_on_exception(sdfg, cfg, state_id, node, function_stream, callsite_stream)
 
         # Mark node as "generated"
         self._generated_nodes.add(node)
         self._locals.clear_scope(self._ldepth + 1)
+
+    def _leave_iteration_on_exception(
+        self,
+        sdfg: SDFG,
+        cfg: ControlFlowRegion,
+        state_id: int,
+        node: nodes.Node,
+        function_stream: CodeIOStream,
+        callsite_stream: CodeIOStream,
+    ) -> None:
+        """
+        Skips the rest of a map iteration if a node in it raised an exception. Outside of maps, the program ends after
+        the state (see :func:`~dace.codegen.control_flow.control_flow_region_to_code`).
+        """
+        state = cfg.state(state_id)
+        if isinstance(node, nodes.MapExit):
+            if not self._frame.scope_may_raise(state, state.entry_node(node)):
+                return
+            entry = state.entry_node(state.entry_node(node))
+        elif self._frame.may_raise(sdfg, node):
+            entry = state.entry_node(node)
+        else:
+            return
+        if isinstance(entry, nodes.MapEntry) and entry.map.schedule in _LOOP_SCHEDULES:
+            self._frame.generate_iteration_exit(sdfg, cfg, entry, function_stream, callsite_stream)
 
     def _viewed_data_is_const(self, sdfg: SDFG, viewed_dnode: nodes.AccessNode) -> bool:
         """Whether the viewed data is already declared read-only. It is allocated before the view,
@@ -616,6 +651,9 @@ class CPUCodeGen(TargetCodeGenerator):
             if _use_aligned_operator_new(nodedesc):
                 align_value = _alignment_in_bytes(nodedesc)
                 allocation = f"dace::aligned_new_array<{nodedesc.dtype.ctype}>({cpp.sym2cpp(arrsize)}, {align_value})"
+            if (sdfg, node.data) in self._frame.shared_arrays:
+                alignment = align_value if _use_aligned_operator_new(nodedesc) else 0
+                allocation = f"__state->shared_arrays.add({allocation}, {cpp.sym2cpp(arrsize)}, {alignment})"
             allocation_stream.write(f"{alloc_name} = {allocation};\n", cfg, state_id, node)
             define_var(name, DefinedType.Pointer, ctypedef)
 
@@ -746,7 +784,9 @@ class CPUCodeGen(TargetCodeGenerator):
             nodedesc.storage == dtypes.StorageType.Register
             and not register_array_on_stack(sdfg, nodedesc, arrsize, nodedesc.lifetime, declared)
         ):
-            if isinstance(nodedesc, data.Array):
+            if (sdfg, node.data) in self._frame.shared_arrays:
+                callsite_stream.write(f"__state->shared_arrays.release({alloc_name});\n", cfg, state_id, node)
+            elif isinstance(nodedesc, data.Array):
                 if _use_aligned_operator_new(nodedesc):
                     align_value = _alignment_in_bytes(nodedesc)
                     callsite_stream.write(
@@ -912,15 +952,25 @@ class CPUCodeGen(TargetCodeGenerator):
             ):
                 return
 
-            # Writing from/to a stream
-            if isinstance(sdfg.arrays[memlet.data], data.Stream) or (
-                isinstance(src_node, nodes.AccessNode) and isinstance(src_nodedesc, data.Stream)
+            # Writing from/to a stream. The memlet may be anchored at either end, so both descriptors decide
+            if (
+                isinstance(sdfg.arrays[memlet.data], data.Stream)
+                or (isinstance(src_node, nodes.AccessNode) and isinstance(src_nodedesc, data.Stream))
+                or (isinstance(dst_node, nodes.AccessNode) and isinstance(dst_nodedesc, data.Stream))
             ):
                 # Identify whether a stream is writing to an array
                 if isinstance(dst_nodedesc, (data.Scalar, data.Array)) and isinstance(src_nodedesc, data.Stream):
                     # Stream -> Array - pop bulk
-                    if is_array_stream_view(sdfg, dfg, src_node):
-                        return  # Do nothing (handled by ArrayStreamView)
+                    if getattr(src_nodedesc, "sink", None) == dst_node.data:
+                        # Do nothing: the pushes wrote the array directly
+                        # through the view ``allocate_array`` declared. That
+                        # decision is the one that counts, so this reads its
+                        # record (``sink``, set by ``is_array_stream_view``)
+                        # rather than re-deciding: the check is per access
+                        # NODE, and a stream that is also an input of the
+                        # scope writing it has two of them, so asking again
+                        # here could skip a copy no view was ever emitted for.
+                        return
 
                     array_subset = memlet.subset if memlet.data == dst_node.data else memlet.other_subset
                     if array_subset is None:  # Need to use entire array
@@ -1815,7 +1865,13 @@ class CPUCodeGen(TargetCodeGenerator):
             sdfg, cfg, dfg, state_id, node, function_stream, inner_stream, after_memlets_stream
         )
 
-        # Process outgoing memlets
+        # Process outgoing memlets. If a callback raises an exception, it has no results
+        outputs = {edge.data.data for edge in state_dfg.out_edges(node)} - {None, "__pystate"}
+        may_raise = bool(outputs) and self._frame.may_raise(sdfg, node)
+        if may_raise and self._frame.has_exit_after_exception(state_dfg, node):
+            may_raise = False  # The SDFG does not use the results
+        if may_raise:
+            inner_stream.write(f"if (!{EXCEPTION_OCCURRED}) {{", cfg, state_id, node)
         codegen.process_out_memlets(
             sdfg,
             cfg,
@@ -1827,6 +1883,8 @@ class CPUCodeGen(TargetCodeGenerator):
             True,
             function_stream,
         )
+        if may_raise:
+            inner_stream.write("}", cfg, state_id, node)
 
         # Instrumentation: Post-tasklet
         if instr is not None:
@@ -2412,6 +2470,9 @@ class CPUCodeGen(TargetCodeGenerator):
                     state_id,
                     node,
                 )
+
+            if node.map.schedule in _LOOP_SCHEDULES and self._frame.scope_may_raise(state_dfg, node):
+                result.write(f"if ({EXCEPTION_OCCURRED}) continue;\n", cfg, state_id, node)
 
         callsite_stream.write(inner_stream.getvalue())
 

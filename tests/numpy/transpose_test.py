@@ -60,7 +60,23 @@ def test_hptt():
         test_transpose_none()
 
 
+def test_copy_uses_library_node():
+    """Copies of entire transposed arrays use the library node, which has implementations for each device."""
+
+    @dace.program
+    def transposed_copies(A: dace.float64[4, 3], B: dace.float64[3, 4]):
+        B[:] = A.T
+        return np.transpose(A)
+
+    sdfg = transposed_copies.to_sdfg()
+    assert sum(type(node).__name__ == "Transpose" for node, _ in sdfg.all_nodes_recursive()) == 2
+    A, B = np.random.rand(4, 3), np.zeros((3, 4))
+    assert np.array_equal(sdfg(A=A, B=B), A.T)
+    assert np.array_equal(B, A.T)
+
+
 if __name__ == "__main__":
+    test_copy_uses_library_node()
     test_transpose_axes0()
     test_transpose_axes1()
     test_transpose_axes2()

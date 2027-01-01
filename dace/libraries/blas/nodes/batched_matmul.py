@@ -14,6 +14,7 @@ from dace.libraries.blas.blas_helpers import (
     check_access,
     check_one_device,
     dtype_to_cudadatatype,
+    share_blas_type,
     to_blastype,
     to_cublas_computetype,
 )
@@ -116,7 +117,7 @@ class ExpandBatchedMatMulPure(ExpandTransformation):
             "_BatchedMatMult_",
             map_params,
             {"__a": dace.Memlet.simple("_a", memlet_a), "__b": dace.Memlet.simple("_b", memlet_b)},
-            "__c = __a * __b",
+            "__c = __a * __b" if node.alpha == 1 else f"__c = {node.alpha} * __a * __b",
             {"__c": dace.Memlet.simple("_c", c_indices, wcr_str="lambda x, y: x + y")},
             external_edges=True,
         )
@@ -141,6 +142,8 @@ class ExpandBatchedMatMulMKL(ExpandTransformation):
         )
         cdesc: dt.Array = sdfg.arrays[state.out_edges(node)[0].data.data]
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
+        if not share_blas_type(adesc, bdesc, cdesc):
+            return ExpandBatchedMatMulPure.make_sdfg(node, state, sdfg)
         dtype = cdesc.dtype.base_type
         func = to_blastype(dtype.type).lower() + "gemm"
         if dtype == dace.float32:
@@ -214,6 +217,8 @@ class ExpandBatchedMatMulOpenBLAS(ExpandTransformation):
         )
         cdesc = sdfg.arrays[state.out_edges(node)[0].data.data]
         check_access(dtypes.ScheduleType.CPU_Multicore, adesc, bdesc, cdesc)
+        if not share_blas_type(adesc, bdesc, cdesc):
+            return ExpandBatchedMatMulPure.make_sdfg(node, state, sdfg)
         dtype = cdesc.dtype.base_type
         func = to_blastype(dtype.type).lower() + "gemm"
         if dtype == dace.float32:
@@ -277,6 +282,8 @@ class ExpandBatchedMatMulCuBLAS(ExpandTransformation):
                     cdesc: dt.Array = sdfg.arrays[cnode.data]
         if not adesc or not bdesc or not cdesc:
             raise ValueError("Unsupported input/output arrays")
+        if not share_blas_type(adesc, bdesc, cdesc, allow_half=True):
+            return ExpandBatchedMatMulPure.make_sdfg(node, state, sdfg)
 
         needs_copy = any(
             desc.storage not in (dace.StorageType.GPU_Global, dace.StorageType.CPU_Pinned)

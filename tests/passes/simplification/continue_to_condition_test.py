@@ -36,6 +36,26 @@ def test_regular_loop():
     assert len(cont_nodes) == 0
 
 
+def test_last_block_with_predecessor():
+    sdfg = dace.SDFG("continue_in_last_block")
+    loop = LoopRegion("loop", "i < 20", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    first = loop.add_state("first", is_start_block=True)
+    condition = ConditionalBlock("condition")
+    loop.add_node(condition)
+    loop.add_edge(first, condition, dace.InterstateEdge(assignments={"j": "i"}))
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    branch.add_node(ContinueBlock("continue"), is_start_block=True)
+    condition.add_branch(CodeBlock("j > 5"), branch)
+    sdfg.reset_cfg_list()
+
+    ContinueToCondition().apply_pass(sdfg, {})
+
+    assert not any(isinstance(node, ContinueBlock) for node, _ in sdfg.all_nodes_recursive())
+    assert loop.start_block is first
+    assert [edge.data.assignments for edge in loop.edges()] == [{"j": "i"}]
+
+
 def test_flipped():
 
     @dace.program
@@ -345,6 +365,7 @@ def test_nested_loops():
 
 if __name__ == "__main__":
     test_regular_loop()
+    test_last_block_with_predecessor()
     test_flipped()
     test_no_condition()
     test_prev_operation()

@@ -25,9 +25,12 @@ from dace.frontend.common import op_repository as oprepo
 from dace.frontend.python import astutils, nested_call, preprocessing, replacements
 from dace.frontend.python.astutils import ExtNodeTransformer, ExtNodeVisitor, rname
 from dace.frontend.python.common import (
+    CallbackNotAllowedError,
+    ListLiteral,
     SDFGClosure,
     SDFGConvertible,
     StringLiteral,
+    TupleLiteral,
     inverse_dict_lookup,
 )
 from dace.frontend.python.memlet_parser import DaceSyntaxError, MemletExpr, ParseMemlet, inner_eval_ast, parse_memlet
@@ -186,12 +189,32 @@ def _add_transient_data(pv: "ProgramVisitor", sdfg: SDFG, sample_data: data.Data
     """Adds to the sdfg transient data of the same dtype, shape and other
     parameters as sample_data."""
     func = AddTransientMethods.get(type(sample_data))
+    if func is None and isinstance(sample_data, data.View):
+        # Only the base View class is registered, so concrete view descriptors
+        # (ArrayView, ContainerView, StructureView) find no exact-type entry.
+        # They allocate like the base class: a compact transient of the view's
+        # own shape, which is what copying out of a view (``A.flatten()``)
+        # needs.
+        func = AddTransientMethods.get(data.View)
     if func is None:
         raise NotImplementedError
     if dtype is None:
         return func(pv, sdfg, sample_data, sample_data.dtype)
     else:
         return func(pv, sdfg, sample_data, dtype)
+
+
+def _is_whole_container_slice(slice_node: ast.expr) -> bool:
+    """
+    Whether a subscript index covers its container entirely: ``A[:]`` (which
+    takes every element of an array of any rank) or an all-bare-slice tuple
+    such as ``A[:, :]``.
+    """
+    elements = slice_node.elts if isinstance(slice_node, ast.Tuple) else [slice_node]
+    return all(
+        isinstance(element, ast.Slice) and element.lower is None and element.upper is None and element.step is None
+        for element in elements
+    )
 
 
 def _is_equivalent(first: data.Data, second: data.Data):
@@ -204,18 +227,6 @@ def _is_equivalent(first: data.Data, second: data.Data):
     return True
 
 
-class _LambdaSource(str):
-    """Lambda source for existing replacements, with the preprocessed AST for graph consumers."""
-
-    def __new__(cls, node: ast.Lambda):
-        obj = super().__new__(cls, astutils.unparse(node))
-        obj.node = node
-        return obj
-
-    def __reduce__(self):
-        return type(self), (self.node,)
-
-
 def parse_dace_program(
     name: str,
     preprocessed_ast: ast.AST,
@@ -225,6 +236,7 @@ def parse_dace_program(
     simplify: bool | None = None,
     save: bool = True,
     progress: bool | None = None,
+    no_callbacks: bool = False,
 ) -> SDFG:
     """
     Parses a ``@dace.program`` function into an SDFG.
@@ -238,8 +250,11 @@ def parse_dace_program(
     :param progress: If True, prints a progress bar of the parsing process.
                         If None (default), prints after 5 seconds of parsing.
                         If False, never prints progress.
+    :param no_callbacks: If True, raises an exception instead of creating callbacks to the Python interpreter.
     :return: A 2-tuple of SDFG and its reduced (used) closure.
     """
+    preprocessed_ast.preprocessed_ast = preprocessing.ModuloConverter().visit(preprocessed_ast.preprocessed_ast)
+
     # Progress bar handling (pre-parse)
     teardown_progress = False
     if progress is None and not Config.get_bool("progress"):
@@ -278,6 +293,7 @@ def parse_dace_program(
         scope_vars={},
         closure=closure,
         simplify=simplify,
+        no_callbacks=no_callbacks,
     )
 
     try:
@@ -1082,6 +1098,7 @@ class ProgramVisitor(ExtNodeVisitor):
         annotated_types: dict[str, data.Data] = None,
         closure: SDFGClosure = None,
         simplify: bool | None = None,
+        no_callbacks: bool = False,
     ):
         """ProgramVisitor init method
 
@@ -1096,6 +1113,7 @@ class ProgramVisitor(ExtNodeVisitor):
             scope_vars {Dict[str, str]} -- Scope variables
             closure {SDFGClosure} -- The closure of this program
             simplify {bool} -- Whether to apply simplification pass after parsing nested dace programs
+            no_callbacks {bool} -- Whether to raise an exception instead of creating callbacks to Python
         """
 
         self.filename = filename
@@ -1107,6 +1125,7 @@ class ProgramVisitor(ExtNodeVisitor):
         self.globals = global_vars
         self.closure = closure
         self.simplify = simplify
+        self.no_callbacks = no_callbacks
 
         # Keeps track of scope arrays, numbers, variables and accesses
         self.scope_arrays = OrderedDict()
@@ -1375,8 +1394,19 @@ class ProgramVisitor(ExtNodeVisitor):
         # return the name of the left-hand side of the assignment.
         if len(self.current_ast_stack) > 1 and isinstance(self.current_ast_stack[-2], ast.Assign):
             target = self.current_ast_stack[-2].targets[0]
-            if isinstance(target, ast.Tuple) and len(target.elts) > output_index:
-                candidate = self._get_name_from_node(target.elts[output_index])
+            candidate = None
+            if isinstance(target, (ast.Tuple, ast.List)):
+                flat_targets = []
+                pending_targets = list(target.elts)
+                while pending_targets:
+                    current_target = pending_targets.pop(0)
+                    if isinstance(current_target, (ast.Tuple, ast.List)):
+                        pending_targets = list(current_target.elts) + pending_targets
+                    else:
+                        flat_targets.append(current_target)
+
+                if len(flat_targets) > output_index:
+                    candidate = self._get_name_from_node(flat_targets[output_index])
             elif isinstance(target, (ast.Name, ast.Subscript, ast.Attribute)):
                 candidate = self._get_name_from_node(target)
 
@@ -1466,6 +1496,37 @@ class ProgramVisitor(ExtNodeVisitor):
             except:
                 pass
             return "expr"
+
+    def get_assignment_destination(self) -> str | None:
+        """
+        The existing container that the expression currently being parsed is
+        assigned into IN FULL (``out[:] = stream.pop()``), or None when its
+        result needs a container of its own.
+
+        Unlike :meth:`get_target_name`, which names a container to CREATE,
+        this reports one to write: a replacement that can produce its result
+        directly in the destination uses it to skip the intermediate buffer
+        and the copy out of it. Only the whole-container subscript form
+        qualifies -- a bare name is a rebinding rather than a write, and a
+        partial subscript is not the same write at all.
+
+        THIS METHOD IS ONLY VALID WHEN CALLED DURING PARSING.
+        """
+        if len(self.current_ast_stack) < 2:
+            return None
+        assignment = self.current_ast_stack[-2]
+        # The expression must be the whole right-hand side: a nested call
+        # (``out[:] = f(s.pop())``) produces a value for its caller, not for
+        # the assignment.
+        if not isinstance(assignment, ast.Assign) or self.current_ast_stack[-1] is not assignment.value:
+            return None
+        if len(assignment.targets) != 1 or not isinstance(assignment.targets[0], ast.Subscript):
+            return None
+        target = assignment.targets[0]
+        if not _is_whole_container_slice(target.slice) or not isinstance(target.value, ast.Name):
+            return None
+        name = {**self.variables, **self.scope_vars}.get(target.value.id)
+        return name if name in self.sdfg.arrays else None
 
     def add_temp_transient(self, *args, output_index=None, **kwargs) -> tuple[str, data.Data]:
         """
@@ -1579,6 +1640,7 @@ class ProgramVisitor(ExtNodeVisitor):
             map_symbols=map_symbols,
             annotated_types=self.annotated_types,
             closure=self.closure,
+            no_callbacks=self.no_callbacks,
         )
         # A container reaching a subprogram is the caller's, so it is not the subprogram's to allocate.
         # A view has nothing to view in there, so it stands for the container it addresses.
@@ -3559,7 +3621,8 @@ class ProgramVisitor(ExtNodeVisitor):
         # Get targets (elts) and results
         elts = None
         results = None
-        if isinstance(node_target, (ast.Tuple, ast.List)):
+        unpack_target = isinstance(node_target, (ast.Tuple, ast.List))
+        if unpack_target:
             elts = list(node_target.elts)
         else:
             elts = [node_target]
@@ -3575,11 +3638,27 @@ class ProgramVisitor(ExtNodeVisitor):
                     tuple_found = True
                     break
 
+        assignment_output_index = 0
+
+        def _collect_assignment_results(value: ast.AST) -> list[tuple[str, str]]:
+            nonlocal assignment_output_index
+            if isinstance(value, (ast.Tuple, ast.List)):
+                unpacked = []
+                for element in value.elts:
+                    unpacked.extend(_collect_assignment_results(element))
+                return unpacked
+
+            old_output_index = self.default_output_index
+            self.default_output_index = assignment_output_index
+            assignment_output_index += 1
+            try:
+                return self._gettype(value)
+            finally:
+                self.default_output_index = old_output_index
+
         results = []
-        if isinstance(node.value, (ast.Tuple, ast.List)):
-            for i, n in enumerate(node.value.elts):
-                self.default_output_index = i
-                results.extend(self._gettype(n))
+        if unpack_target and isinstance(node.value, (ast.Tuple, ast.List)):
+            results.extend(_collect_assignment_results(node.value))
             self.default_output_index = 0
         else:
             rval = self._gettype(node.value)
@@ -4126,7 +4205,7 @@ class ProgramVisitor(ExtNodeVisitor):
         """
         from dace.frontend.python.parser import DaceProgram  # parser imports newast
 
-        if isinstance(callback, _LambdaSource):
+        if isinstance(callback, astutils.LambdaSource):
             callback = astutils.lambda_to_function(callback.node, "lambda_callback")
         captures = {}
         if isinstance(callback, ast.FunctionDef):
@@ -4289,6 +4368,8 @@ class ProgramVisitor(ExtNodeVisitor):
             closure_arrays.update({k: closure_arrays[v] for k, v in sdfg.callback_mapping.items()})
             for aname, arr in closure_arrays.items():
                 if aname in sdfg.symbols:
+                    if isinstance(sdfg.symbols[aname], dtypes.callback):
+                        self._check_callback_allowed(node, aname)
                     outer_name = self.sdfg.find_new_symbol(aname)
                     self.sdfg.add_symbol(outer_name, sdfg.symbols[aname])
                     args.append((aname, outer_name))
@@ -4659,6 +4740,19 @@ class ProgramVisitor(ExtNodeVisitor):
             return rets[0], args
         return rets, args
 
+    def _check_callback_allowed(self, node: ast.Call, funcname: str) -> None:
+        """
+        Checks whether the program can call a function in the Python interpreter.
+
+        :raises CallbackNotAllowedError: If the program was created with ``no_callbacks=True``.
+        """
+        if self.no_callbacks:
+            raise CallbackNotAllowedError(
+                f'Program "{self.name}" was created with no_callbacks=True, but needs a callback to the Python '
+                f'interpreter from function "{funcname}"\n'
+                f'  in File "{self.filename}", line {node.lineno}'
+            )
+
     def create_callback(self, node: ast.Call, create_graph=True):
         funcname = astutils.rname(node)
         if funcname not in self.closure.callbacks:
@@ -4845,7 +4939,8 @@ class ProgramVisitor(ExtNodeVisitor):
         # Create a matching callback symbol from function type
         if not isinstance(return_type, (list, tuple)) and return_type == dtypes.typeclass(None):
             return_type = None
-        callback_type = dace.callback(return_type, *argtypes)
+        # Assignments to a container and to its elements (``A[:] = f()``) look the same in the SDFG
+        callback_type = dace.callback(return_type, *argtypes, repeats_numbers=True)
 
         if funcname not in self.sdfg.symbols:
             self.sdfg.add_symbol(funcname, callback_type)
@@ -5012,6 +5107,8 @@ class ProgramVisitor(ExtNodeVisitor):
                 # to create callbacks instead
                 try:
                     return self.visit_Call(node.func.oldnode, create_callbacks=True)
+                except CallbackNotAllowedError:
+                    raise
                 except Exception:  # Anything could happen here
                     # Raise original exception instead
                     raise ex.__context__
@@ -5044,6 +5141,7 @@ class ProgramVisitor(ExtNodeVisitor):
             if func is None:
                 nm = rname(node)
                 if create_callbacks and nm in self.closure.callbacks:
+                    self._check_callback_allowed(node, funcname)
                     warnings.warn(
                         "Performance warning: Automatically creating "
                         f'callback to Python interpreter from method "{funcname}" '
@@ -5069,9 +5167,11 @@ class ProgramVisitor(ExtNodeVisitor):
         # Otherwise, try to find a default implementation for the SDFG
         elif not found_ufunc:
             func = oprepo.Replacements.get(funcname)
-            if func is None:
-                nm = rname(node)
+            nm = rname(node)
+            # A function of the user can have the name of a replacement, such as ``log``
+            if func is None or nm in self.closure.callbacks:
                 if nm in self.closure.callbacks:
+                    self._check_callback_allowed(node, funcname)
                     warnings.warn(
                         "Performance warning: Automatically creating "
                         f'callback to Python interpreter from method "{funcname}". '
@@ -5402,7 +5502,7 @@ class ProgramVisitor(ExtNodeVisitor):
 
     def visit_Lambda(self, node: ast.Lambda):
         # Return a string representation of the function
-        return _LambdaSource(node)
+        return astutils.LambdaSource(node)
 
     def visit_TypeAlias(self, node: TypeAlias):
         raise NotImplementedError("Type aliases are not supported in DaCe")
@@ -5411,6 +5511,11 @@ class ProgramVisitor(ExtNodeVisitor):
 
     def _gettype(self, opnode: ast.AST) -> list[tuple[str, str]]:
         """Returns an operand and its type as a 2-tuple of strings."""
+        if isinstance(opnode, ast.List):
+            return [(ListLiteral(tuple(self.visit(opnode))), ListLiteral)]
+        if isinstance(opnode, ast.Tuple):
+            return [(TupleLiteral(tuple(self.visit(opnode))), TupleLiteral)]
+
         if isinstance(opnode, ast.AST):
             operands = self.visit(opnode)
         else:
@@ -5454,6 +5559,7 @@ class ProgramVisitor(ExtNodeVisitor):
         if len(op1_parsed) > 1:
             raise DaceSyntaxError(self, op1, "Operand cannot be a tuple")
         operand1, op1type = op1_parsed[0]
+
         if op2 is not None:
             op2_parsed = self._gettype(op2)
             if len(op2_parsed) > 1:

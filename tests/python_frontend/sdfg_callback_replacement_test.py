@@ -221,6 +221,11 @@ def test_python_closure_and_cache_specialization():
 
 
 def test_reject_non_callable():
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # Python runs the call, and raises the error
+        with pytest.raises(TypeError, match="not callable"):
+            apply_program(np.arange(3, dtype=np.float64), 5)
+        return
+
     with pytest.raises(DaceSyntaxError, match="expected a Python function, lambda, SDFG or SDFGConvertible"):
         apply_program.to_sdfg(callback=5)
 
@@ -231,6 +236,11 @@ def test_reject_python_interpreter_callback():
         values[0] = x
         result: dace.float64 = np.median(values)
         return result
+
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # Python runs the call to the library function
+        values = np.arange(3, dtype=np.float64)
+        np.testing.assert_allclose(apply_program(values, median), values)
+        return
 
     with pytest.warns(match="Automatically creating callback"):
         with pytest.raises(DaceSyntaxError, match="requires a call to the Python interpreter"):
@@ -340,6 +350,12 @@ def test_reject_dynamic_function_binding():
         if select:
             operation = lambda x: x + x
         return apply_callback(operation, values)
+
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # Python runs the call to the library function
+        values = np.arange(3, dtype=np.float64)
+        np.testing.assert_allclose(choose(values, False), values * values)
+        np.testing.assert_allclose(choose(values, True), values + values)
+        return
 
     with pytest.raises(DaceSyntaxError, match="single static binding"):
         choose.to_sdfg(simplify=False)
@@ -462,10 +478,11 @@ def test_distinct_lambdas_on_same_line():
         return apply_callback(add, values) - apply_callback(subtract, values)
 
     values = np.arange(4, dtype=np.float64)
-    if not hasattr(add.__code__, "co_positions"):
+    if not hasattr(add.__code__, "co_positions") and not dace.Config.get_bool("frontend", "use_nextgen"):
         with pytest.raises(TypeError, match="Cannot identify the source"):
             both.to_sdfg()
     else:
+        # Before Python 3.11, the lambdas cannot be told apart in the source code, and are called in Python
         np.testing.assert_allclose(both(values), np.full_like(values, 4))
 
 

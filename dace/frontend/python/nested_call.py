@@ -58,7 +58,14 @@ class NestedCall:
 
     def add_state(self, label=None):
         self.count += 1
-        state = self.sdfg.add_state(label=label)
-        self.sdfg.add_edge(self.last_state, state, dace.InterstateEdge())
+        # The new state belongs to whatever control flow region already holds the
+        # one we are continuing from, which is not always the SDFG itself -- a
+        # replacement can be lowered inside a loop or an inlined call. Adding it
+        # to the SDFG instead would make `add_edge` register the region's state
+        # as an SDFG node as well (networkx creates missing endpoints silently),
+        # leaving one block owned by two graphs.
+        cfg = self.last_state.parent_graph or self.sdfg
+        state = cfg.add_state(label=label)
+        cfg.add_edge(self.last_state, state, dace.InterstateEdge())
         self.last_state = state
         return state

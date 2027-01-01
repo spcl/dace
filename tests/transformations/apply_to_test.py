@@ -6,6 +6,7 @@ import pytest
 
 import dace
 from dace.sdfg import utils as sdutil
+from dace.transformation import transformation as xf
 from dace.transformation.dataflow import MapFusionVertical
 from dace.transformation.passes.pattern_matching import enumerate_matches
 from dace.transformation.subgraph import SubgraphFusion
@@ -52,15 +53,18 @@ def test_applyto_pattern():
 
     state = sdfg.node(0)
 
-    # The multiplication map is called "_Mult__map" (see above graph), we can
-    # query it
-    mult_exit = next(n for n in state.nodes() if isinstance(n, dace.nodes.MapExit) and n.label == "_Mult__map")
-    # Same goes for the addition entry
-    add_entry = next(n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry) and n.label == "_Add__map")
     # Since all redundant arrays have been removed by simplification pass,
     # we can get the only transient array that remains in the graph
     transient = next(aname for aname, desc in sdfg.arrays.items() if desc.transient)
     access_node = next(n for n in state.nodes() if isinstance(n, dace.nodes.AccessNode) and n.data == transient)
+
+    # That transient carries the multiplication's result into the addition, so
+    # the two maps are the ones on either side of it. Identifying them
+    # structurally rather than by label keeps the test independent of how a
+    # frontend happens to name a map.
+    assert state.in_degree(access_node) == 1 and state.out_degree(access_node) == 1
+    mult_exit = next(e.src for e in state.in_edges(access_node) if isinstance(e.src, dace.nodes.MapExit))
+    add_entry = next(e.dst for e in state.out_edges(access_node) if isinstance(e.dst, dace.nodes.MapEntry))
 
     assert MapFusionVertical.can_be_applied_to(
         sdfg, first_map_exit=mult_exit, array=access_node, second_map_entry=add_entry
@@ -125,9 +129,36 @@ def test_applyto_subgraph_2():
         SubgraphFusion.apply_to(sdfg, state.nodes())
 
 
+def test_applyto_replaced_pattern_node():
+    """The pattern node of a transformation class can be replaced after the class was used."""
+
+    class Rename(xf.SingleStateTransformation):
+        tasklet = xf.PatternNode(dace.nodes.Tasklet)
+
+        @classmethod
+        def expressions(cls):
+            return [sdutil.node_path_graph(cls.tasklet)]
+
+        def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+            return True
+
+        def apply(self, graph, sdfg):
+            self.tasklet.label = "renamed"
+
+    sdfg = dace.SDFG("replaced_pattern_node")
+    state = sdfg.add_state()
+    first = state.add_tasklet("first", {}, {}, "")
+    second = state.add_tasklet("second", {}, {}, "")
+    Rename.apply_to(sdfg, tasklet=first)
+    Rename.tasklet = xf.PatternNode(dace.nodes.Tasklet)
+    Rename.apply_to(sdfg, tasklet=second)
+    assert first.label == second.label == "renamed"
+
+
 if __name__ == "__main__":
     test_applyto_enumerate()
     test_applyto_pattern()
     test_applyto_pattern_2()
     test_applyto_subgraph()
     test_applyto_subgraph_2()
+    test_applyto_replaced_pattern_node()

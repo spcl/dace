@@ -10,7 +10,8 @@ Prerequisites
 Scope
 -----
 
-This document describes DaCe's core Python language parser, implemented by the :class:`~dace.frontend.python.newast.ProgramVisitor` class.
+This document describes the parser of the classic Python frontend, which is used if the :ref:`configuration entry <config>`
+``frontend.use_nextgen`` is set to ``False``. See :doc:`pipeline` for the default frontend. The parser is implemented by the :class:`~dace.frontend.python.newast.ProgramVisitor` class.
 The :class:`~dace.frontend.python.newast.ProgramVisitor` supports a restricted subset of Python's features that can be expressed directly as SDFG elements.
 A larger subset of the Python language is supported either through code preprocessing and/or in JIT mode.
 
@@ -29,8 +30,8 @@ Main Limitations
 - Python native containers (tuples, lists, sets, and dictionaries) are not supported **directly** as :class:`~dace.data.Data`. Specific instances of them may be **indirectly** supported through code preprocessing. There is also limited support for specific uses, e.g., as arguments to some methods.
 - Only the `range <https://docs.python.org/3/library/stdtypes.html#range>`_, :func:`parrange`, and :func:`~dace.frontend.python.interface.map` iterators are **directly** supported. Other iterators, e.g., `zip <https://docs.python.org/3/library/functions.html#zip>`_ may be **indirectly** supported through code preprocessing.
 - Recursion is not supported.
-- Using NumPy arrays with negative indices (at runtime) to wrap around the array is not allowed. Compile-time negative
-  values (such as -1) are supported.
+- Indices outside of an array do not raise an ``IndexError``. Negative indices count from the end of the array, also if
+  their sign is only known at run time (see :doc:`pysupport`).
 
 Parsing Flow
 ------------

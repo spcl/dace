@@ -34,7 +34,9 @@ You can use :func:`~dace.frontend.python.interface.program` either as a decorato
 
 
 The Python frontend will then try to parse the entire function, including internal function calls, so you only need to
-annotate the top-level function. What it can parse is converted to our :ref:`data-centric intermediate representation <sdfg>`,
+annotate the top-level function. The SDFG contains a function call region for each internal call, which simplification
+inlines. Set the :ref:`configuration entry <config>` ``frontend.function_call_regions`` to ``False`` to create nested
+SDFGs instead. What it can parse is converted to our :ref:`data-centric intermediate representation <sdfg>`,
 and what it cannot parse will be encapsulated (best-effort) as callbacks to the Python interpreter. Callbacks are useful
 because they allow programs to use the full power of the Python ecosystem. For example, if you wish to read a file,
 compute something expensive and plot the result during computation, you can!
@@ -56,7 +58,89 @@ compute something expensive and plot the result during computation, you can!
         ...
 
 
-A warning is issued for any such unintended callback, just in case you wanted to compile that function too.
+A warning is issued for any such unintended callback, just in case you wanted to compile that function too. It contains
+the code that runs in Python, the reason, and what you can do to compile it. The following
+:ref:`configuration entries <config>` control callbacks:
+
+* ``frontend.force_callbacks``: A list of functions that run in Python even though DaCe can compile them, for example
+  ``numpy.linalg.inv,numpy.fft.*``. The entry ``undecorated`` selects all functions that DaCe would otherwise parse
+  automatically. This is useful to find out which function causes a problem.
+* ``frontend.typed_callbacks_only``: Raises an error if the return type of a callback is not known.
+* ``frontend.dont_fuse_callbacks``: Keeps every callback separate from the surrounding computations.
+* ``frontend.conservative_callbacks``: Assumes that every callback may read and write all arguments and global arrays,
+  and all arrays that any callback received or returned (enabled by default). If it is disabled, a callback only accesses
+  the arrays that it uses, which allows more optimizations. Only disable this if your functions do not keep references to
+  arrays, and if you do not use the arrays after an exception.
+* ``frontend.callbacks_may_keep_arrays``: Assumes that functions keep references to the arrays that they receive (enabled
+  by default), see :ref:`kept-arrays`.
+
+A function that neither modifies nor keeps its arguments can be marked with ``@dace.readonly``, which allows more
+optimizations around the callback. Without this decorator, this is only known of built-in functions, functions of
+``math``, and most functions of NumPy.
+
+If a function raises an exception, the program ends at this point.
+
+The return type hint of the function (``-> float``) or an annotation with a DaCe type (``x: dace.float64 = f()``) defines
+the type of a result, so that computations with it are compiled. If the value does not fit, the program raises a
+``TypeError``. Annotations of variables with other types, such as ``int``, are ignored as in Python.
+
+.. _kept-arrays:
+
+Arrays that Python keeps
+^^^^^^^^^^^^^^^^^^^^^^^^
+
+The arrays that a function in a callback receives share the memory of the program. The function can keep them, for example
+in a global list, and use them later. DaCe assumes this of every function about which it knows nothing, so that kept
+arrays have the same contents as in Python:
+
+- The program frees a local array only when no Python object uses it anymore (except on GPUs).
+- A new value of the same variable uses other memory, and changes of the array in place are always computed, even if the
+  program does not use them.
+- **A loop that creates the array again in each iteration runs entirely in the Python interpreter**, because the compiled
+  loop would use the same memory every time.
+
+This can be slow, so each of these cases causes a ``KeptArrayWarning`` (in ``dace.frontend.python.common``), which names
+the function, the array, and the consequences:
+
+.. code-block:: python
+
+    @dace.program
+    def simulate(x: dace.float64[20], steps: dace.int64):
+        for i in range(steps):
+            y = x * i
+            log(y)  # The function may keep ``y``, so the loop runs in Python
+
+If the function neither modifies nor keeps its arguments, there are three ways to declare this, in this order of
+preference:
+
+1. Place the decorator ``@dace.readonly`` on the function.
+2. If you cannot change the function, declare it where the program calls it: ``dace.readonly(log)(y)``. This only applies
+   to this call. ``log = dace.readonly(library.log)`` outside of the program applies to all calls, and supports built-in
+   functions as well.
+3. Set the configuration entry ``frontend.callbacks_may_keep_arrays`` to ``False``, which applies to all functions.
+
+DaCe does not check these declarations. If a function does keep an array, its contents may change later. Arrays that the
+program itself stores in Python lists or other objects are not affected by them.
+
+.. _no-callbacks:
+
+Programs without callbacks
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+To ensure that a program never uses the Python interpreter, create it with ``no_callbacks=True``. Everything that would
+become a callback then raises a ``CallbackNotAllowedError`` during parsing, which lists the code and the reasons:
+
+.. code-block:: python
+
+    @dace.program(no_callbacks=True)
+    def compiled_only(a: dace.float64[20]):
+        a += 1
+        print(a)  # Error: needs a callback
+
+This also applies to the functions that the program calls, and to calls of the program from other programs that allow
+callbacks. ``@dace.method`` supports the same argument. ``raise`` and ``assert`` statements are allowed, as they do not
+need a callback unless the exception contains an entire array or a Python object. Functions that the program declares explicitly, as symbols with
+the type :class:`~dace.dtypes.callback`, are still allowed.
 
 If you are using classes, methods need to use the ``@dace.method`` decorator (due to how Python function binding works).
 Fields and globals work directly in the Python frontend:
@@ -302,6 +386,72 @@ The following example demonstrates how it all works together:
     # ``b`` is treated as a compile-time constant
 
 
+.. _rebound-values:
+
+Attributes that change while a program runs
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+A function that a program calls can assign attributes and global variables. The program then uses the new value of
+numbers:
+
+.. code-block:: python
+
+    class Model:
+        def __init__(self):
+            self.scale: float = 1
+            self.weights = np.ones(20)
+
+        def update(self, value):
+            self.scale = value * 10
+
+        @dace.method
+        def run(self, value, array):
+            self.update(value)
+            array[:] *= self.scale  # Uses value * 10
+
+DaCe reads the source code of the called functions, including the functions that they call, to find out what they assign:
+
+    * If nothing can assign a number before the program uses it, the number is a compile-time constant.
+    * Otherwise, the program reads the number again after the call. Its type is the type hint in the class or constructor,
+      as above, or the type of the value when the program is compiled. A value that does not fit this type is an error.
+      If functions assign numbers of different types, statements that use the attribute run in the Python interpreter.
+    * If a called function assigns another value, such as an array (``self.weights = np.zeros(20)``), an object or a
+      string, the statements that use it afterwards run in the Python interpreter. Modifying the contents of an array
+      instead (``self.weights[:] = 0``) keeps them compiled.
+    * Attributes that the program does not use after the call, for example for debugging, have no effect.
+
+Sometimes, the source code does not show what a function does: if it uses ``setattr``, ``globals()``, ``locals()``,
+``vars()``, ``__dict__``, ``eval`` or ``exec``, if it calls or assigns an attribute of an object that is only known at run
+time, if it calls an installed package other than NumPy and similar ones, or if there is no Python source code. DaCe then assumes that the function can change everything. The program reads numbers again after the
+call, does not move computations with visible arrays across it, and raises an error if the call replaced one of the other
+values that the program uses afterwards. Functions of the Python standard library, NumPy, and similar packages are assumed
+not to assign attributes themselves, but they can call the methods of objects that they receive. Special methods, such as
+those of overloaded operators, are taken into account. Type hints of parameters (``name: str``, ``field: np.ndarray``) help DaCe to understand a function.
+
+Numbers that decide branches and sizes, such as those of a configuration, usually do not change. They remain compile-time
+constants after such a call, and the program raises an error if the call changed one of them:
+
+    * Attributes of frozen dataclasses and named tuples, and those with the type hint ``typing.Final``
+    * Attributes that a class only assigns in its constructor, and global variables that are not named in a ``global``
+      statement
+    * Attributes with the type hint ``dace.compiletime``, and everything that is reached through them
+
+.. code-block:: python
+
+    class Model:
+        def __init__(self, config):
+            self.config: dace.compiletime = config  # Applies to self.config.size as well
+            # Keeps the type for other tools
+            self.grid: Annotated[Grid, dace.compiletime] = Grid()
+
+To find conditions that remain in a program because a value could change, set the configuration entry ``debugprint``. DaCe
+then prints each of them, with the function call that is the reason.
+
+Values that change between two calls of a program do not need any declaration. The program is compiled again if a global
+variable, an attribute, the length of a list, a condition, a called function, or anything else that was evaluated to
+compile it has another value.
+
+
 Compile-Time Arguments
 ~~~~~~~~~~~~~~~~~~~~~~
 
@@ -312,8 +462,16 @@ This is useful for two reasons:
     * Telling the DaCe framework to not try to create a data container for an input argument, but to treat it
       as part of the closure of the function
 
-In Just-In-Time (JIT) compilation, compile-time argument annotation does not matter, as all types and values are resolved
-during compilation. However, in AOT mode it is necessary.
+In AOT mode, the annotation is necessary. In Just-In-Time (JIT) compilation, the types of numbers and arrays are taken
+from the arguments. Other Python objects without an annotation can change between calls, so their contents are not part of
+the compiled program: only callbacks to the Python interpreter can use them, and a warning is issued
+when the program is parsed. Annotate the parameter with
+
+    * ``dace.compiletime`` to compile the statements that use the object. The program is compiled again if the value of
+      an attribute that it uses changes.
+    * ``dace.pyobject()`` if callbacks are intended, which hides the warning.
+
+The same type hint marks attributes as constant while a program runs (see :ref:`rebound-values`).
 
 An example use of :class:`~dace.dtypes.compiletime` for the second aforementioned reason is carrying over a state object,
 a pattern that is common in scientific computing applications:
@@ -357,13 +515,18 @@ Memlets
 ~~~~~~~
 
 :ref:`sdfg-memlet` are a unit of data movement. We can explicitly define them in Python code using a shift operator
-between a local variable (left-hand side) and an array, or between two arbitrary arrays. The full syntax is as follows
-(gray elements are optional):
+between a local variable of a tasklet (left-hand side) and an array. The full syntax is as follows (gray elements are
+optional):
 
 .. figure:: images/explicit-memlet.png
     :width: 500
     :align: center
     :alt: Syntax of a memlet definition in explicit dataflow mode.
+
+Outside of tasklets, ``a << b`` and ``a >> b`` are the shift operators of Python: they shift integers, call the methods
+of objects that define them (such as ``__lshift__``), and otherwise raise a ``TypeError``. To copy arrays, use an
+assignment (``b[:] = a``), which can also update the values (``b[:] += a``). Streams have methods: ``stream.push(a[i])``
+and ``stream.append(a[i])`` add elements, and ``b[:] = stream.pop()`` removes them.
 
 Tasklets
 ~~~~~~~~
@@ -420,6 +583,44 @@ and a write-conflicted memlet:
 
                 # One output, at index "i,j", write-conflict resolution is summation
                 c >> C(1, lambda a, b: a + b)[i, j]
+
+.. _updates-in-maps:
+
+Updates in Maps
+~~~~~~~~~~~~~~~
+
+The iterations of a map can run at the same time. If several of them update the same element, the update must be atomic.
+The frontend turns the following forms into a write-conflict resolution, where ``T`` is an element or a slice of an
+array, such as ``total[0]`` or ``histogram[bins[i]]``:
+
+- Augmented assignments: ``T += x``, also with ``-``, ``*``, ``/``, ``|``, ``^``, and ``&``. The results of other
+  operators, such as ``//`` and ``%``, depend on the order of the iterations.
+- The same updates in other words: ``T = T + x``, ``T = x + T``, or ``T = x + y * z + T - w``. The element can be at any
+  position in a sum, a product, or a chain of ``|``, ``^``, or ``&``.
+- Minimum and maximum: ``T = max(T, x)``, ``T = min(x, T, y)``, ``T = np.maximum(T, x)``, as a branch
+  ``if x > T: T = x``, or as an expression ``T = x if x > T else T``.
+
+The iterations apply the updates in any order, so sums of floating-point numbers can have other rounding errors than in
+Python.
+
+.. code-block:: python
+
+    @dace.program
+    def statistics(values: dace.float64[N], bins: dace.int64[N], sums: dace.float64[K], largest: dace.float64[K]):
+        for i in dace.map[0:N]:
+            sums[bins[i]] += values[i]
+            if values[i] > largest[bins[i]]:
+                largest[bins[i]] = values[i]
+
+In all other cases, the result depends on the order of the iterations: updates such as ``T = T * x + y``, different
+updates of one element, an update of an element that the map also reads elsewhere, a branch that also stores the index of
+the maximum, or an element that several iterations overwrite. The innermost map with such a conflict then runs
+sequentially, like a ``for`` loop over a ``range``, and a warning ("Possible write conflict") tells which write is the
+reason. To run such a map in parallel, use one of the functions in the next section.
+
+Two cases are the responsibility of the program. There is no warning if an iteration only reads an element that another
+one writes, as in ``a[i] = a[i + 1]``, or if it overwrites an element that depends on data, as in ``a[k[i]] = b[i]``.
+
 
 Atomic Updates
 ~~~~~~~~~~~~~~

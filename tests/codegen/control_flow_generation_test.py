@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 import dace
-from dace.sdfg.state import ConditionalBlock
+from dace.sdfg.state import ConditionalBlock, LoopRegion
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
@@ -117,6 +117,13 @@ def test_extraneous_goto():
     assert "goto" not in sdfg.generate_code()[0].code
 
 
+def test_pyindex_codegen_prints_conditional_expression():
+    i = dace.symbol("i", dtype=dace.int32)
+    n = dace.symbol("N", dtype=dace.int32)
+
+    assert dace.symbolic.symstr(dace.symbolic.pyindex(i, n), cpp_mode=True) == "((((i) < 0) ? ((i) + (N)) : (i)))"
+
+
 def test_extraneous_goto_nested():
 
     @dace.program
@@ -186,6 +193,25 @@ def test_do_while_if_while(detect_control_flow):
         assert np.allclose(a, 6 * 6)
 
 
+@pytest.mark.parametrize("step", (-2, 3))
+def test_loop_with_direction_of_step(step):
+    """The end of a loop is not known if its condition is not a comparison with the loop variable."""
+    sdfg = dace.SDFG("loop_with_direction_of_step")
+    sdfg.add_array("A", [10], dace.int64)
+    sdfg.add_symbol("step", dace.int64)
+    loop = LoopRegion("loop", "(i < 8) if (step > 0) else (i > 1)", "i", "i = 5", "i = i + step")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state(is_start_block=True)
+    tasklet = state.add_tasklet("write", {}, {"out"}, "out = i")
+    state.add_edge(tasklet, "out", state.add_write("A"), None, dace.Memlet("A[i]"))
+
+    A, expected = np.zeros(10, dtype=np.int64), np.zeros(10, dtype=np.int64)
+    for i in range(5, 8 if step > 0 else 1, step):
+        expected[i] = i
+    sdfg(A=A, step=step)
+    assert np.array_equal(A, expected)
+
+
 if __name__ == "__main__":
     test_for_loop_generation()
     test_edge_split_loop_generation()
@@ -197,3 +223,5 @@ if __name__ == "__main__":
     test_extraneous_goto_nested()
     test_do_while_if_while(False)
     test_do_while_if_while(True)
+    test_loop_with_direction_of_step(-2)
+    test_loop_with_direction_of_step(3)

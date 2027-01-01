@@ -410,5 +410,5 @@ class LiftTrivialIf(ppl.Pass):
         # Refresh the global CFG-list index once, only when regions actually changed. Parent references
         # were already repaired incrementally per splice (scoped to the moved subtree) -- no whole-SDFG
         # walk, and nothing to do when the pass removed nothing.
-        sdfg.reset_cfg_list()
+        sdfg.invalidate_cfg_list()
         return {"lifted_conditionals": rmed_count}

@@ -225,7 +225,47 @@ def test_reinterpret_symbolic_stride_uses_int_floor():
     assert not any("floor" in e.replace("int_floor", "") for e in exprs), exprs
 
 
+@pytest.mark.parametrize(
+    "reshaped",
+    (
+        lambda A: A[:, 1:3].reshape(8),
+        lambda A: A[:, 1:5].reshape(4, 2, 2),
+        lambda A: A[:, 0:4].reshape(2, 2, 2, 2),
+        lambda A: np.reshape(A[::2, :], (3, 4)),
+        lambda A: A[:, 1:3].ravel(),
+        lambda A: A[:, 2].reshape(2, 2),
+        lambda A: A[1:3].reshape(12),
+        lambda A: A.reshape((6, 4), order="F"),
+    ),
+)
+def test_reshape_with_strides(reshaped):
+
+    def program(A: dace.float64[4, 6]):
+        return reshaped(A)
+
+    A = np.random.rand(4, 6)
+    result, expected = dace.program(program)(A), reshaped(A)
+    assert result.shape == expected.shape
+    assert np.array_equal(result, expected)
+
+
+def test_write_to_reshaped_part():
+    """The elements of each row are contiguous, so that the result is a view."""
+
+    @dace.program
+    def program(A: dace.float64[4, 6]):
+        parts = A[:, 1:5].reshape(4, 2, 2)
+        parts[1, 0, 1] = 99
+
+    A = np.random.rand(4, 6)
+    expected = A.copy()
+    program(A)
+    program.f(expected)
+    assert np.array_equal(A, expected)
+
+
 if __name__ == "__main__":
+    test_write_to_reshaped_part()
     test_reshape()
     test_reshape_dst()
     test_reshape_dst_explicit()

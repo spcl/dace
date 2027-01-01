@@ -94,6 +94,23 @@ _py2c_nameconst = {True: "true", False: "false", None: "nullptr"}
 _py2c_reserved = {"True": "true", "False": "false", "None": "nullptr", "inf": "INFINITY", "nan": "NAN"}
 
 
+def _integer_constant(node: ast.AST) -> int | None:
+    """Returns the value of an expression of integer constants, or None if it is something else."""
+    if isinstance(node, ast.Constant):
+        return node.value if type(node.value) is int else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        value = _integer_constant(node.operand)
+        return -value if value is not None else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+        left, right = _integer_constant(node.left), _integer_constant(node.right)
+        if left is None or right is None:
+            return None
+        if isinstance(node.op, ast.Mult):
+            return left * right
+        return left + right if isinstance(node.op, ast.Add) else left - right
+    return None
+
+
 def interleave(inter, f, seq, **kwargs):
     """
     Call f on each item in seq, calling inter() in between.
@@ -148,6 +165,10 @@ class CPPLocals(LocalScheme):
 
         for var in toremove:
             del self.locals[var]
+
+
+def _is_string(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
 
 
 class CPPUnparser:
@@ -681,33 +702,28 @@ class CPPUnparser:
         result = tree.s
         self._write_constant(result)
 
-    format_conversions = {97: "a", 114: "r", 115: "s"}
+    def _JoinedStr(self, t):
+        """Generates a formatted string, whose memory is valid until the end of the statement that contains it."""
+        self.write('(std::string("")')
+        for part in t.values:
+            self.write(" + ")
+            if _is_string(part):
+                self._write_constant(part.value)
+            elif isinstance(part, ast.FormattedValue):
+                self.dispatch(part)
+            else:
+                raise NotImplementedError(f"Invalid part of a formatted string: {ast.dump(part)}")
+        self.write(").c_str()")
 
     def _FormattedValue(self, t):
-        # FormattedValue(expr value, int? conversion, expr? format_spec)
-        self.write("{")
+        if t.format_spec is not None or t.conversion not in (-1, None):
+            raise NotImplementedError("Format specifications of strings are not supported in tasklets")
+        if isinstance(t.value, ast.Constant):
+            self._write_constant(str(t.value.value))
+            return
+        self.write("dace::str(")
         self.dispatch(t.value)
-        if t.conversion is not None and t.conversion != -1:
-            self.write("!")
-            self.write(self.format_conversions[t.conversion])
-            # raise NotImplementedError(ast.dump(t, True, True))
-        if t.format_spec is not None:
-            self.write(":")
-            if isinstance(t.format_spec, ast.Str):
-                self.write(t.format_spec.s)
-            else:
-                self.dispatch(t.format_spec)
-        self.write("}")
-
-    def _JoinedStr(self, t):
-        # JoinedStr(expr* values)
-        self.write("f'''")
-        for value in t.values:
-            if isinstance(value, ast.Str):
-                self.write(value.s)
-            else:
-                self.dispatch(value)
-        self.write("'''")
+        self.write(")")
 
     def _Name(self, t):
         if t.id in _py2c_reserved:
@@ -729,12 +745,7 @@ class CPPUnparser:
         # Handle large integer values
         if isinstance(t_n, int):
             bits = t_n.bit_length()
-            if bits == 32:  # Integer, potentially unsigned
-                if t_n >= 0:  # unsigned
-                    repr_n += "U"
-                else:  # signed, 64-bit
-                    repr_n += "LL"
-            elif 32 < bits <= 63:
+            if 32 <= bits <= 63:
                 repr_n += "LL"
             elif bits == 64 and t_n >= 0:
                 repr_n += "ULL"
@@ -869,6 +880,16 @@ class CPPUnparser:
     funcops = {"FloorDiv": (",", "py_floor"), "MatMult": (",", "dace::gemm")}
 
     def _BinOp(self, t):
+        # The value of an operation on constants may not fit into their type in C++
+        constant = _integer_constant(t)
+        if constant is not None and constant.bit_length() > 31:
+            self.dispatch(ast.Constant(value=constant))
+            return
+        # A complex constant (``1 + 2j``). C++ cannot add an integer to a complex number
+        if isinstance(t.op, (ast.Add, ast.Sub)) and isinstance(t.right, ast.Constant):
+            if isinstance(t.right.value, complex) and isinstance(t.left, (ast.Constant, ast.UnaryOp)):
+                self.dispatch(ast.Constant(value=ast.literal_eval(t)))
+                return
         # Operations that require a function call
         if t.op.__class__.__name__ in self.funcops:
             separator, func = self.funcops[t.op.__class__.__name__]
@@ -890,6 +911,8 @@ class CPPUnparser:
                     if isinstance(t.right.operand, ast.Constant):
                         power = -(t.right.operand.value)
 
+                if isinstance(power, complex):
+                    power = None
                 if power is not None and int(power) == power:
                     negative = power < 0
                     power = int(-power if negative else power)
@@ -905,7 +928,9 @@ class CPPUnparser:
                         self.write(f", {power})")
                     self.write(")")
                     return
-                elif power is not None and float(power) == 0.5 or float(power) == -0.5:  # Square root
+                # The parentheses matter: without them the `or` arm runs float(None)
+                # for every non-constant exponent.
+                elif power is not None and float(power) in (0.5, -0.5):  # Square root
                     if float(power) == -0.5:
                         # rsqrt
                         self.write("reciprocal(")

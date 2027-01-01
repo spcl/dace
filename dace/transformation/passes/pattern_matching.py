@@ -587,6 +587,7 @@ def match_patterns(
     metadata: PatternMetadataType | None = None,
     states: list[SDFGState] | None = None,
     options: list[dict[str, Any]] | None = None,
+    regions: Iterable[ControlFlowRegion] | None = None,
 ):
     """Returns a generator of Transformations that match the input SDFG.
     Ordered by SDFG ID.
@@ -601,6 +602,8 @@ def match_patterns(
                    transformations on this list.
     :param options: An optional iterable of transformation parameter
                     dictionaries.
+    :param regions: If given, only searches in these control flow regions, instead of in all regions of the SDFG and its
+                    nested SDFGs.
     :return: A list of PatternTransformation objects that match.
     """
 
@@ -618,17 +621,30 @@ def match_patterns(
         (interstate_transformations, singlestate_transformations) = get_transformation_metadata(patterns, options)
 
     # Collect SDFG and nested SDFGs
-    cfrs = sdfg.all_control_flow_regions(recursive=True)
+    cfrs = regions if regions is not None else sdfg.all_control_flow_regions(recursive=True)
+
+    cyclic_patterns = {
+        id(nxpattern)
+        for _, _, nxpattern, _, _ in interstate_transformations
+        if not nx.is_directed_acyclic_graph(nxpattern)
+    }
 
     # Try to find transformations on each SDFG
     for cfr in cfrs:
         ###################################
         # Match inter-state transformations
-        if len(interstate_transformations) > 0:
+        # A pattern with a cycle, such as a loop, does not match an acyclic graph
+        is_acyclic = len(cyclic_patterns) > 0 and nx.is_directed_acyclic_graph(cfr.nx)
+        possible = [
+            each
+            for each in interstate_transformations
+            if len(each[2]) <= cfr.number_of_nodes() and not (is_acyclic and id(each[2]) in cyclic_patterns)
+        ]
+        if possible:
             # Collapse multigraph into directed graph in order to use VF2
             digraph = collapse_multigraph_to_nx(cfr)
 
-        for xform, expr_idx, nxpattern, matcher, opts in interstate_transformations:
+        for xform, expr_idx, nxpattern, matcher, opts in possible:
             for subgraph in matcher(digraph, nxpattern, node_match, edge_match):
                 match = _try_to_match_transformation(
                     cfr, digraph, subgraph, cfr.sdfg, xform, expr_idx, nxpattern, -1, permissive, opts

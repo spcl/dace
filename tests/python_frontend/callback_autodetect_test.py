@@ -1,6 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests automatic detection and baking of callbacks in the Python frontend."""
 
+import asyncio
+import sys
 import time
 
 import numpy as np
@@ -142,6 +144,62 @@ def test_automatic_callback_method():
     assert np.allclose(out, nd.q * A)
 
 
+def test_async_dace_program_is_rejected():
+
+    @dace.program
+    async def async_prog(A: dace.float64[N]):
+        return A
+
+    with pytest.raises(SyntaxError, match="Async @dace.program functions are unsupported"):
+        async_prog.to_sdfg()
+
+
+def test_async_callback_without_running_loop():
+
+    async def async_scale(a):
+        await asyncio.sleep(0)
+        return 2.0 * a
+
+    @dace.program
+    def autocallback_async(A: dace.float64[N], B: dace.float64[N]):
+        tmp: dace.float64[N] = async_scale(A)
+        B[:] = tmp
+
+    A = np.random.rand(24)
+    B = np.zeros_like(A)
+
+    # As in Python, the call returns a coroutine in the default frontend (see nextgen/function_fallback_test.py)
+    with config.set_temporary("frontend", "use_nextgen", value=False):
+        with pytest.warns(match="Automatically creating callback"):
+            autocallback_async(A, B)
+
+    assert np.allclose(B, 2.0 * A)
+
+
+def test_async_callback_with_running_loop():
+
+    async def async_scale(a):
+        await asyncio.sleep(0)
+        return 2.0 * a
+
+    @dace.program
+    def autocallback_async(A: dace.float64[N], B: dace.float64[N]):
+        tmp: dace.float64[N] = async_scale(A)
+        B[:] = tmp
+
+    A = np.random.rand(24)
+    B = np.zeros_like(A)
+
+    async def invoke():
+        with config.set_temporary("frontend", "use_nextgen", value=False):
+            with pytest.warns(match="Automatically creating callback"):
+                autocallback_async(A, B)
+
+    asyncio.run(invoke())
+
+    assert np.allclose(B, 2.0 * A)
+
+
 @dace.program
 def modcallback(A: dace.float64[N, N], B: dace.float64[N]):
     tmp: dace.float64[N] = np.median(A, axis=1)
@@ -171,7 +229,7 @@ def tasklet_callback(A: dace.float64[N, N], B: dace.float64[N, N]):
             b = sq(a)
 
 
-@pytest.mark.skip("Syntax is not yet supported")
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 def test_callback_tasklet():
     A = np.random.rand(24, 24)
     B = np.random.rand(24, 24)
@@ -235,7 +293,9 @@ def test_reorder():
 
     with pytest.warns(match="Automatically creating callback"):
         sdfg = do_not_reorder.to_sdfg()
-    assert list(sdfg.arrays.keys()) == ["__pystate"]
+    # The new frontend leaves the program explicitly after an exception in a callback
+    new_frontend = dace.Config.get_bool("frontend", "use_nextgen")
+    assert list(sdfg.arrays.keys()) == (["__pystate", "__exception"] if new_frontend else ["__pystate"])
 
     with pytest.warns(match="Automatically creating callback"):
         do_not_reorder()
@@ -275,7 +335,9 @@ def test_reorder_nested():
 
     with pytest.warns(match="Automatically creating callback"):
         sdfg = do_not_reorder_nested.to_sdfg()
-    assert list(sdfg.arrays.keys()) == ["__pystate"]
+    # The new frontend leaves the program explicitly after an exception in a callback
+    new_frontend = dace.Config.get_bool("frontend", "use_nextgen")
+    assert list(sdfg.arrays.keys()) == (["__pystate", "__exception"] if new_frontend else ["__pystate"])
 
     with pytest.warns(match="Automatically creating callback"):
         do_not_reorder_nested()
@@ -326,7 +388,9 @@ def test_callback_samename():
 
     with pytest.warns(match="Automatically creating callback"):
         sdfg = same_name_nested.to_sdfg(simplify=False)
-    assert list(sdfg.arrays.keys()) == ["__pystate"]
+    # The new frontend leaves the program explicitly after an exception in a callback
+    new_frontend = dace.Config.get_bool("frontend", "use_nextgen")
+    assert list(sdfg.arrays.keys()) == (["__pystate", "__exception"] if new_frontend else ["__pystate"])
 
     with pytest.warns(match="Automatically creating callback"):
         same_name_nested()
@@ -335,6 +399,7 @@ def test_callback_samename():
 
 
 # Cannot run test without cupy
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
 @pytest.mark.gpu
 def test_gpu_callback():
     import cupy as cp
@@ -479,7 +544,7 @@ def test_inhibit_state_fusion():
     with config.set_temporary("frontend", "dont_fuse_callbacks", value=False):
         with pytest.warns(match="Automatically creating callback"):
             sdfg = calladd.to_sdfg(simplify=True)
-        assert sdfg.number_of_nodes() == 1
+        assert len(list(sdfg.states())) == 1  # The other block leaves the program after an exception in the callback
 
 
 def test_two_callbacks():
@@ -819,6 +884,31 @@ def test_string_callback():
     assert result == ("hello", "world")
 
 
+def test_complex_array_callback():
+    """A complex array DaCe allocated itself must reach a callback intact."""
+    seen = []
+
+    @dace_inhibitor
+    def cb(source, target):
+        seen.append(np.asarray(source).copy())
+        target[:] = source * 2
+
+    @dace.program
+    def complexcb(A: dace.complex128[4], B: dace.complex128[4]):
+        # A transient, so the callback gets a reference DaCe builds from the
+        # descriptor rather than the caller's own array object.
+        tmp = A + 1
+        cb(tmp, B)
+
+    A = np.array([1 + 2j, 3 + 4j, 5 + 6j, 7 + 8j], dtype=np.complex128)
+    B = np.zeros(4, dtype=np.complex128)
+    complexcb(A=A, B=B)
+
+    assert len(seen) == 1
+    assert np.allclose(seen[0], A + 1)
+    assert np.allclose(B, (A + 1) * 2)
+
+
 def test_unknown_pyobject():
     counter = 1334
     last_seen = counter
@@ -882,6 +972,27 @@ def test_pyobject_return():
     assert obj.q == 2
 
 
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
+def test_pyobject_return_reference():
+    """Results are Python objects that must not be deleted while the program still uses them."""
+    value = object()
+
+    @dace_inhibitor
+    def get_value():
+        return value
+
+    @dace
+    def tester():
+        return get_value()
+
+    with pytest.warns(match="Automatically creating callback"):
+        program = tester.compile()
+    count = sys.getrefcount(value)
+    for _ in range(10):
+        assert program() is value
+    assert sys.getrefcount(value) >= count
+
+
 def test_pyobject_return_tuple():
     counter = 1
 
@@ -940,7 +1051,7 @@ def test_custom_generator_with_break():
             cur -= 1
 
     @dace_inhibitor
-    def my_next(generator):
+    def my_next(generator) -> tuple[int, bool]:
         try:
             return next(generator), False
         except StopIteration:
@@ -962,11 +1073,13 @@ def test_custom_generator_with_break():
     expected[:20] = np.arange(20, 0, -1)
 
     with pytest.warns(
-        UserWarning, match='Automatically creating callback to Python interpreter from method "reverse_range"'
+        UserWarning,
+        match=r'Automatically creating callback to (the )?Python interpreter from (function|method) "reverse_range"',
     ):
         with pytest.warns(UserWarning, match='Cannot infer return type of function call "reverse_range"'):
             with pytest.warns(
-                UserWarning, match='Automatically creating callback to Python interpreter from method "my_next"'
+                UserWarning,
+                match=r'Automatically creating callback to (the )?Python interpreter from (function|method) "my_next"',
             ):
                 tester(aa)
     assert np.allclose(aa, expected)
@@ -985,6 +1098,11 @@ def test_disallowed_callback_in_condition():
         else:
             return arr
 
+    if dace.Config.get_bool("frontend", "use_nextgen"):
+        assert np.allclose(callback_in_condition(np.full(20, 41.0)), 42.0)
+        assert np.allclose(callback_in_condition(np.full(20, 42.0)), 42.0)
+        return
+
     with pytest.raises(DaceSyntaxError, match="Trying to operate on a callback"):
         with pytest.warns(match="Automatically creating callback"):
             callback_in_condition.to_sdfg()
@@ -1001,10 +1119,71 @@ def test_disallowed_callback_slice():
         a = callbackfunc(arr)
         return arr + a[:20]
 
+    if dace.Config.get_bool("frontend", "use_nextgen"):
+        with pytest.raises(TypeError, match="not subscriptable"):  # As in Python
+            callback_in_condition(np.ones(20))
+        return
+
     with pytest.raises(DaceSyntaxError, match="cannot be sliced"):
         with pytest.warns(match="Automatically creating callback"):
             with pytest.warns(match="Cannot infer return type"):
                 callback_in_condition.to_sdfg()
+
+
+def test_annotated_callback_result_in_condition():
+    """An annotation on the binding gives the callback result a type, so the
+    condition that reads it is expressible in the compiled program."""
+
+    @dace_inhibitor
+    def callbackfunc(arr):
+        return 42.0
+
+    @dace.program
+    def callback_in_condition(arr: dace.float64[20]):
+        c: dace.float64 = callbackfunc(arr)
+        if arr[0] < c:
+            return arr + 1
+        else:
+            return arr
+
+    arr = np.full(20, 3.0)
+    assert np.allclose(callback_in_condition(arr.copy()), arr + 1)
+
+
+def test_annotated_callback_result_slice():
+    """The same annotation gives the result a shape, so it can be sliced."""
+
+    @dace_inhibitor
+    def callbackfunc(arr):
+        return arr * 2
+
+    @dace.program
+    def callback_slice(arr: dace.float64[20]):
+        a: dace.float64[20] = callbackfunc(arr)
+        return arr + a[:20]
+
+    arr = np.ones(20)
+    assert np.allclose(callback_slice(arr.copy()), arr * 3)
+
+
+@pytest.mark.skipif(not dace.Config.get_bool("frontend", "use_nextgen"), reason="Not supported by the classic frontend")
+def test_callback_return_hint_in_condition():
+    """A return type hint on the callee elucidates the result just as well as
+    an annotation on the binding, and needs no change at the call site."""
+
+    @dace_inhibitor
+    def callbackfunc(arr) -> dace.float64:
+        return 42.0
+
+    @dace.program
+    def callback_in_condition(arr: dace.float64[20]):
+        if arr[0] < callbackfunc(arr):
+            return arr + 1
+        else:
+            return arr
+
+    arr = np.full(20, 3.0)
+    assert np.allclose(callback_in_condition(arr.copy()), arr + 1)
 
 
 @pytest.mark.skip("Test requires GUI")
@@ -1162,7 +1341,7 @@ if __name__ == "__main__":
     test_automatic_callback_method()
     test_callback_from_module()
     test_view_callback()
-    # test_callback_tasklet()
+    test_callback_tasklet()
     test_print()
     test_reorder()
     test_reorder_nested()
@@ -1190,13 +1369,18 @@ if __name__ == "__main__":
     test_unused_callback()
     test_callback_with_nested_calls()
     test_string_callback()
+    test_complex_array_callback()
     test_unknown_pyobject()
     test_pyobject_return()
+    test_pyobject_return_reference()
     test_pyobject_return_tuple()
     test_custom_generator()
     test_custom_generator_with_break()
     test_disallowed_callback_in_condition()
     test_disallowed_callback_slice()
+    test_annotated_callback_result_in_condition()
+    test_annotated_callback_result_slice()
+    test_callback_return_hint_in_condition()
     # test_matplotlib_with_compute()
     test_callback_with_arraylike_closure_object()
     test_callback_with_arraylike_object()

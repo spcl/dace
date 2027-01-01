@@ -173,7 +173,7 @@ class InlineControlFlowRegions(ppl.Pass):
             inlined += inlined_in_iteration
 
         if inlined:
-            sdfg.reset_cfg_list()
+            sdfg.invalidate_cfg_list()
             return inlined
         return None
 

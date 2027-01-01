@@ -4,7 +4,7 @@ Contains utility functions and types for replacements in the DaCe Python fronten
 """
 
 import itertools
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from numbers import Integral, Number
 from typing import TYPE_CHECKING
 
@@ -39,7 +39,7 @@ def simple_call(
     state: SDFGState,
     inpname: str,
     func: str,
-    restype: dtypes.typeclass = None,
+    restype: dtypes.typeclass | Callable[[dtypes.typeclass], dtypes.typeclass] | None = None,
     expr: str | None = None,
 ):
     """
@@ -50,7 +50,8 @@ def simple_call(
     :param state: The SDFG state to add the call to.
     :param inpname: Input data name, symbolic expression, or constant value.
     :param func: Name of the function (used for the tasklet/map label and default expression).
-    :param restype: Output element type, defaulting to the input's dtype.
+    :param restype: Output element type, or a function that returns it for the input's dtype. By default, the input's
+                    dtype.
     :param expr: Python expression template for the result with ``{}`` for the input, if not ``func({})``.
     :return: Name of the output transient container.
     """
@@ -76,6 +77,8 @@ def simple_call(
 
     if restype is None:
         restype = inparr.dtype
+    elif not isinstance(restype, dtypes.typeclass):
+        restype = restype(inparr.dtype)
     outname, outarr = sdfg.add_temp_transient_like(inparr, name=pv.get_target_name())
     outarr.dtype = restype
     num_elements = data._prod(inparr.shape)

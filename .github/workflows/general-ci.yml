@@ -117,6 +117,66 @@ jobs:
         token: ${{ secrets.CODECOV_TOKEN }}
         verbose: true
 
+  callback-report:
+    # Prints every difference between the numbers of Python callbacks that the two Python frontends generate
+    if: "!contains(github.event.pull_request.labels.*.name, 'no-ci')"
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      NOSTATUSBAR: 1
+      DACE_testing_deserialize_exception: 1
+      DACE_cache: unique
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: 'recursive'
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v7
+      with:
+        python-version: '3.14'
+        enable-cache: true
+    - name: Install dependencies
+      run: |
+        # Make dependency setup faster
+        echo 'set man-db/auto-update false' | sudo debconf-communicate >/dev/null
+        sudo dpkg-reconfigure man-db
+        # Install dependencies
+        sudo apt-get update
+        sudo apt-get install -y cmake libblas-dev libopenblas-dev liblapacke-dev
+        mkdir callback-report
+
+    - name: Run tests with both frontends
+      run: |
+        for frontend in classic nextgen; do
+          export DACE_frontend_use_nextgen=$([ $frontend = nextgen ] && echo 1 || echo 0)
+          export DACE_TESTING_CALLBACK_REPORT=callback-report/tests-$frontend.jsonl
+          # Failed tests (exit code 1) are part of the report. The "test" job checks the default frontend.
+          uv run --group testing --extra agent pytest -n auto --tb=no -q -W ignore --timeout_method thread --timeout=300 --ignore=tests/python_frontend/nextgen -m "not gpu and not autodiff and not torch and not onnx and not tensorflow and not mkl and not sve and not papi and not mlir and not lapack and not mpi and not scalapack and not datainstrument and not long and not sequential and not ai" tests/numpy tests/python_frontend || [ $? -eq 1 ]
+        done
+
+    - name: Run probes with both frontends
+      run: |
+        probes="probes_python probes_numpy probes_callbacks probes_edge_cases probes_regressions probes_split_python probes_split_numpy probes_split_callbacks probes_combined"
+        run="uv run --group testing --extra agent python tests/python_frontend/nextgen/differential/run_probes.py $probes -j $(nproc)"
+        $run --classic -o callback-report/probes-classic.jsonl > /dev/null
+        $run -o callback-report/probes-nextgen.jsonl > /dev/null
+
+    - name: Report of the tests
+      run: |
+        set -o pipefail
+        uv run --group testing --extra agent python tests/callback_report.py callback-report/tests-classic.jsonl callback-report/tests-nextgen.jsonl --markdown "$GITHUB_STEP_SUMMARY" | tee callback-report/tests.txt
+
+    - name: Report of the probes
+      run: |
+        set -o pipefail
+        uv run --group testing --extra agent python tests/callback_report.py callback-report/probes-classic.jsonl callback-report/probes-nextgen.jsonl --markdown "$GITHUB_STEP_SUMMARY" | tee callback-report/probes.txt
+
+    - uses: actions/upload-artifact@v7
+      if: always()
+      with:
+        name: callback-report
+        path: callback-report
+
   fortran:
     if: "!contains(github.event.pull_request.labels.*.name, 'no-ci')"
     runs-on: ubuntu-24.04

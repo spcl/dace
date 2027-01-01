@@ -1,6 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import copy
-import warnings
 
 import dace.library
 import dace.properties
@@ -29,9 +28,9 @@ class ExpandDotPure(ExpandTransformation):
 
         n = n or node.n or sz
 
-        dtype_x = desc_x.dtype.type
-        dtype_y = desc_y.dtype.type
-        dtype_result = desc_res.dtype.type
+        dtype_x = desc_x.dtype
+        dtype_y = desc_y.dtype
+        dtype_result = desc_res.dtype
         sdfg = dace.SDFG(node.label + "_sdfg")
 
         if desc_x.dtype.veclen > 1 or desc_y.dtype.veclen > 1:
@@ -79,15 +78,11 @@ class ExpandDotOpenBLAS(ExpandTransformation):
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
 
-        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
-        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
+        # There is no ?dot for complex data, which returns through ?dotu and ?dotc
+        if desc_x.dtype.is_complex() or not blas_helpers.share_blas_type(desc_x, desc_y, desc_res):
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
 
-        try:
-            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+        func, _, _ = blas_helpers.cublas_type_metadata(dtype)
 
         func = func.lower() + "dot"
 
@@ -123,15 +118,11 @@ class ExpandDotCuBLAS(ExpandTransformation):
         dtype = desc_x.dtype.base_type
         veclen = desc_x.dtype.veclen
 
-        # There is no ?dot for complex data, which returns through ?dotu and ?dotc, nor for half precision
-        if desc_x.dtype.is_complex() or dtype == dace.dtypes.float16:
+        # There is no ?dot for complex data, which returns through ?dotu and ?dotc
+        if desc_x.dtype.is_complex() or not blas_helpers.share_blas_type(desc_x, desc_y, desc_res):
             return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
 
-        try:
-            func, _, _ = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandDotPure.expansion(node, parent_state, parent_sdfg, n, **kwargs)
+        func, _, _ = blas_helpers.cublas_type_metadata(dtype)
         func = func + "dot"
 
         n = n or node.n or sz
@@ -229,11 +220,6 @@ class Dot(dace.sdfg.nodes.LibraryNode):
         for e in state.out_edges(self):
             if e.src_conn == "_result":
                 desc_res = sdfg.arrays[e.data.data]
-
-        if desc_x.dtype != desc_y.dtype:
-            raise TypeError(f"Data types of input operands must be equal: {desc_x.dtype}, {desc_y.dtype}")
-        if desc_x.dtype.base_type != desc_res.dtype.base_type:
-            raise TypeError(f"Data types of input and output must be equal: {desc_x.dtype}, {desc_res.dtype}")
 
         # Squeeze input memlets
         squeezed1 = copy.deepcopy(in_memlets[0].subset)

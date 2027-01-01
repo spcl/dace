@@ -798,7 +798,9 @@ def test_fuse_indirect_accesses():
 
     indirect_access_tasklet = next(iter(state.in_edges(last_map_exit))).src
     assert isinstance(indirect_access_tasklet, nodes.Tasklet)
-    assert indirect_access_tasklet.code == "__out = __arr[__idx]"  # TODO: Regex with connectors
+    # The index may contain a check of its sign
+    assert indirect_access_tasklet.code.as_string.startswith("__out = __arr[")
+    assert "__idx" in indirect_access_tasklet.in_connectors
 
     # The tasklet can only be connected to a map entry.
     assert all(in_edge.src is last_map_entry for in_edge in state.in_edges(indirect_access_tasklet))

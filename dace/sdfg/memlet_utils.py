@@ -3,7 +3,7 @@ import ast
 import copy
 import itertools
 from collections import defaultdict
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, KeysView
 from typing import Any, TypeVar
 
 from dace import Memlet, data, dtypes, subsets, symbolic
@@ -242,6 +242,10 @@ class MemletDict(dict[Memlet, T]):
     def clear(self) -> None:
         self.internal_dict.clear()
 
+    def containers(self) -> KeysView[str]:
+        """Returns the names of the data containers of all memlets."""
+        return self.internal_dict.keys()
+
     def update(self, mapping: dict[Memlet, T]) -> None:
         for key, value in mapping.items():
             actual_key = self._getkey(key)
@@ -249,6 +253,19 @@ class MemletDict(dict[Memlet, T]):
                 self._setkey(key, value)
             else:
                 self._setkey(actual_key, value)
+
+    def get(self, key: Memlet, default: T | None = None) -> T | None:
+        """Returns the value of the memlet or a range superset thereof, or the default value if there is none."""
+        actual_key = self._getkey(key)
+        return default if actual_key is None else self.internal_dict[key.data][actual_key]
+
+    def setdefault(self, key: Memlet, default: T | None = None) -> T | None:
+        """Returns the value of the memlet or a range superset thereof, or adds the memlet with the default value."""
+        actual_key = self._getkey(key)
+        if actual_key is None:
+            self._setkey(key, default)
+            return default
+        return self.internal_dict[key.data][actual_key]
 
     def __contains__(self, elem: Memlet) -> bool:
         """

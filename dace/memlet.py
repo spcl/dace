@@ -517,10 +517,18 @@ class Memlet:
         :param repl_dict: A dict of string symbol names to symbols with
                           which to replace them.
         """
+        used_names: set[str] = set()
+        for expression in (self.volume, self.subset, self.other_subset):
+            if isinstance(expression, subsets.Subset):
+                used_names |= expression.substitutable_names()
+            elif expression is not None and symbolic.issymbolic(expression):
+                used_names |= symbolic.substitutable_names(expression)
+
         repl_to_intermediate = {}
         repl_to_final = {}
         for symbol in repl_dict:
-            if str(symbol) != str(repl_dict[symbol]):
+            # Symbol mappings can be much larger than the few symbols in a memlet
+            if str(symbol) in used_names and str(symbol) != str(repl_dict[symbol]):
                 intermediate = symbolic.symbol("__dacesym_" + str(symbol))
                 repl_to_intermediate[symbolic.symbol(symbol)] = intermediate
                 repl_to_final[intermediate] = repl_dict[symbol]

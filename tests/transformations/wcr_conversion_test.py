@@ -222,8 +222,13 @@ def test_aug_assign_state_fission_map():
     sdfg = sdfg_aug_assign_state_fission.to_sdfg()
     sdfg.simplify()
 
+    # Every iteration of the last two maps updates A[0], so these are true write conflicts. The new frontend resolves
+    # them itself, leaving nothing to do for AugAssignToWCR.
+    resolved_by_frontend = dace.Config.get_bool("frontend", "use_nextgen")
     applied = sdfg.apply_transformations_repeated(AugAssignToWCR)
-    assert applied == 2
+    assert applied == (0 if resolved_by_frontend else 2)
+    writes = [edge for state in sdfg.states() for edge in state.edges() if edge.data.data == "A" and edge.data.wcr]
+    assert len(writes) == 4  # tasklet -> map exit -> access node, twice
 
 
 def test_free_map_permissive():

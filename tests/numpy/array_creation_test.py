@@ -117,6 +117,74 @@ def test_array_literal():
     return np.array([[1, 2], [3, 4]], dtype=np.float32)
 
 
+def test_array_literal_inside_expression():
+
+    @dace.program
+    def literal_expr(A: dace.float64[3]):
+        return A + np.array([1.0, 2.0, 3.0], dtype=np.float64)
+
+    A = np.random.rand(3)
+    result = literal_expr(A)
+    expected = A + np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    assert np.allclose(result, expected)
+
+
+def test_array_literal_from_dynamic_scalar_elements():
+
+    @dace.program
+    def dynamic_literal(A: dace.float64[1], B: dace.float64[4], i: dace.int32):
+        return np.array([A[0], B[i]], dtype=np.float64)
+
+    A = np.random.rand(1)
+    B = np.random.rand(4)
+    i = np.int32(2)
+    result = dynamic_literal(A, B, i)
+    expected = np.array([A[0], B[i]], dtype=np.float64)
+    assert np.allclose(result, expected)
+
+
+def test_list_literal_inside_array_expression():
+
+    @dace.program
+    def literal_expr(A: dace.float64[3]):
+        return A * [1.0, 2.0, 3.0]
+
+    A = np.random.rand(3)
+    result = literal_expr(A)
+    expected = A * np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    assert np.allclose(result, expected)
+
+
+def test_constant_list_literal_inside_array_expression_materializes_as_one_constant_array():
+
+    @dace.program
+    def literal_expr(A: dace.float64[3]):
+        return A * [1.0, 2.0, 3.0]
+
+    sdfg = literal_expr.to_sdfg(simplify=False)
+    constant_arrays = [value for _, (_, value) in sdfg.constants_prop.items() if isinstance(value, np.ndarray)]
+    assert any(np.array_equal(value, np.array([1.0, 2.0, 3.0], dtype=np.float64)) for value in constant_arrays)
+
+    literal_tasklets = [
+        node
+        for state in sdfg.states()
+        for node in state.nodes()
+        if isinstance(node, dace.sdfg.nodes.Tasklet) and "_literal_" in node.label
+    ]
+    assert not literal_tasklets
+
+
+def test_broadcast_mixed_tuple_and_list_literals_inside_expression():
+
+    @dace.program
+    def literal_expr():
+        return np.array([1, 2, 3]) * ((4, 5, 6), [1, 2, 3])
+
+    result = literal_expr()
+    expected = np.array([1, 2, 3]) * ((4, 5, 6), [1, 2, 3])
+    assert np.allclose(result, expected)
+
+
 @compare_numpy_output()
 def test_arange_0():
     return np.arange(10, dtype=np.int32)
@@ -150,6 +218,54 @@ def test_arange_5():
 @compare_numpy_output()
 def test_arange_6():
     return np.arange(2.5, 10, 3)
+
+
+def test_arange_symbolic_stop():
+    K = dace.symbol("K")
+
+    @dace.program
+    def arange_symbolic(A: dace.int32[K]):
+        A[:] = np.arange(K, dtype=np.int32)
+
+    A = np.zeros(7, dtype=np.int32)
+    arange_symbolic(A)
+    assert np.array_equal(A, np.arange(7))
+
+
+def test_arange_scalar_stop():
+    @dace.program
+    def arange_scalar(n: dace.int32):
+        return np.sum(np.arange(n, dtype=np.int32))
+
+    result = arange_scalar(np.int32(7))
+    expected = np.sum(np.arange(7, dtype=np.int32))
+    assert result == expected
+
+
+def test_arange_data_scalar_stop():
+    @dace.program
+    def arange_data_scalar(A: dace.int32[1]):
+        return np.sum(np.arange(A[0], dtype=np.int32))
+
+    A = np.array([7], dtype=np.int32)
+    result = arange_data_scalar(A)
+    expected = np.sum(np.arange(A[0], dtype=np.int32))
+    assert result == expected
+
+
+def test_arange_data_scalar_stop_repromotes_after_write():
+
+    @dace.program
+    def arange_data_scalar_twice(A: dace.int32[1]):
+        first = np.sum(np.arange(A[0], dtype=np.int32))
+        A[0] += 1
+        second = np.sum(np.arange(A[0], dtype=np.int32))
+        return first, second
+
+    A = np.array([7], dtype=np.int32)
+    first, second = arange_data_scalar_twice(A)
+    assert first == np.sum(np.arange(7, dtype=np.int32))
+    assert second == np.sum(np.arange(8, dtype=np.int32))
 
 
 @compare_numpy_output()
@@ -186,6 +302,16 @@ def test_linspace_5():
 @compare_numpy_output()
 def test_linspace_6():
     return np.linspace(-5, 5.5, dtype=np.float32)
+
+
+@compare_numpy_output()
+def test_linspace_scalar_arguments(a: dace.float64, b: dace.float64):
+    return np.linspace(a, b, 7)
+
+
+@compare_numpy_output()
+def test_linspace_integers():
+    return np.linspace(0, 10, 7, dtype=np.int64)
 
 
 @dace.program
@@ -270,6 +396,7 @@ def test_ones_scalar_size_scalar():
 
 
 def test_ones_scalar_size():
+    """Two-dimensional counterpart of :func:`test_ones_scalar_size_scalar`."""
 
     @dace.program
     def ones_scalar_size_2d(k: dace.int32):
@@ -303,12 +430,17 @@ if __name__ == "__main__":
     test_arange_4()
     test_arange_5()
     test_arange_6()
+    test_arange_symbolic_stop()
+    test_arange_scalar_stop()
+    test_arange_data_scalar_stop()
     test_linspace_1()
     test_linspace_2()
     test_linspace_3()
     test_linspace_4()
     test_linspace_5()
     test_linspace_6()
+    test_linspace_scalar_arguments()
+    test_linspace_integers()
     test_strides_0()
     test_strides_1()
     test_strides_2()
@@ -316,3 +448,8 @@ if __name__ == "__main__":
     test_zeros_symbolic_size_scalar()
     test_ones_scalar_size_scalar()
     test_ones_scalar_size()
+    test_array_literal_inside_expression()
+    test_array_literal_from_dynamic_scalar_elements()
+    test_list_literal_inside_array_expression()
+    test_constant_list_literal_inside_array_expression_materializes_as_one_constant_array()
+    test_broadcast_mixed_tuple_and_list_literals_inside_expression()

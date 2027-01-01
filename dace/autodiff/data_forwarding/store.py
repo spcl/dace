@@ -398,6 +398,19 @@ def _store_data(
     return new_store_node, memlets_stack
 
 
+def _pass_whole_container(memlet: Memlet, node: nodes.Node, connector: str | None) -> None:
+    """
+    Nested SDFGs address the elements of the containers that are passed to them, as opposed to those of the memlet. If
+    the target is a nested SDFG, the memlet therefore has to contain all dimensions that its container has. The stored
+    data has additional dimensions for the iterations of loops at the front.
+    """
+    if not isinstance(node, nodes.NestedSDFG):
+        return
+    shape = node.sdfg.arrays[connector].shape
+    if len(shape) <= len(memlet.subset):
+        memlet.subset.ranges[-len(shape) :] = [(0, size - 1, 1) for size in shape]
+
+
 def _connect_stored_data_to_target(
     bwd_generator: "BackwardPassGenerator",
     forward_state: SDFGState,
@@ -459,6 +472,7 @@ def _connect_stored_data_to_target(
             assert added
 
             memlet_data = copy.deepcopy(memlets.pop(0))
+            _pass_whole_container(memlet_data, child_node, child_node_in_connector)
 
             # Add the edge with the corresponding memlet
             backward_state.add_edge(
@@ -479,6 +493,7 @@ def _connect_stored_data_to_target(
 
             # Change the memlet data to read from the stored data and not the original data
             memlet_data.data = replicated_source_node.data
+            _pass_whole_container(memlet_data, child_node, child_node_in_connector)
 
             # Add the final connection to the source node
             backward_state.add_edge(replicated_source_node, None, child_node, child_node_in_connector, memlet_data)

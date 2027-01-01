@@ -228,7 +228,8 @@ def test_transitions_read_after_thread_block_maps():
         if isinstance(node, dace.nodes.MapEntry) and node.map.params == ["i"]:
             node.map.schedule = dace.ScheduleType.GPU_Device
     code = next(c for c in sdfg.generate_code() if c.language == "cu").clean_code
-    write, read = code.index("flags[i] = "), code.index("= flags[i];")
+    write = code.index("flags[i] = ")
+    read = code.index("flags[i]", write + 1)
     assert "__syncthreads();" in code[write:read]
 
     import cupy as cp  # Only GPU tests use CuPy

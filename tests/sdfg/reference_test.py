@@ -65,6 +65,39 @@ def test_frontend_reference():
     assert np.allclose(dat[8, :], 3) and np.allclose(dat[9, :], 3)
 
 
+@pytest.mark.parametrize("auto_optimize", [False, True])
+def test_order_of_writes_through_references(auto_optimize):
+    """The array and both references use the same memory, so that the order of the writes matters."""
+    N = dace.symbol("N")
+    descriptor = dace.data.Structure(
+        members={
+            "data": dace.data.Array(dace.float32, (N,)),
+            "first": dace.data.ArrayReference(dace.float32, (N,)),
+            "second": dace.data.ArrayReference(dace.float32, (N,)),
+        },
+        name="StructureWithReferences",
+    )
+
+    @dace.program(auto_optimize=auto_optimize)
+    def write_all(structure: descriptor) -> None:
+        structure.first = structure.data[:]
+        structure.second = structure.data[:]
+        structure.data[:] = 1
+        structure.first[:] = structure.first + 1
+        structure.data[:] = structure.data * 3
+        structure.second[:] = structure.first + 1
+
+    sdfg = write_all.to_sdfg()
+    names = {"structure.data", "structure.first", "structure.second"}
+    written = [{node.data for node in state.data_nodes() if state.in_degree(node)} for state in sdfg.states()]
+    assert sum(bool(each & names) for each in written) >= 4
+
+    values = np.zeros(10, dtype=np.float32)
+    argument = descriptor.dtype._typeclass.as_ctypes()(data=values.__array_interface__["data"][0])
+    write_all.compile()(structure=argument, N=10)
+    assert np.all(values == 7)
+
+
 def test_type_annotation_reference():
     N = dace.symbol("N")
 
@@ -456,6 +489,70 @@ def test_reference_tasklet_assignment_analysis():
     }
 
 
+def _create_reference_chain_sdfg(length: int) -> dace.SDFG:
+    """
+    An SDFG in which a chain of references is set from one another, the first
+    one from an array: ``ref0 = A``, ``ref1 = ref0``, ... Each set happens in
+    its own state, so the chain is only visible by following sources.
+    """
+    sdfg = dace.SDFG("refchain")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_array("out", [20], dace.float64)
+    for index in range(length):
+        sdfg.add_reference(f"ref{index}", [20], dace.float64)
+
+    state = sdfg.add_state("set0", is_start_block=True)
+    state.add_edge(state.add_read("A"), None, state.add_write("ref0"), "set", dace.Memlet("A"))
+    for index in range(1, length):
+        state = sdfg.add_state_after(state, f"set{index}")
+        state.add_edge(
+            state.add_read(f"ref{index - 1}"),
+            None,
+            state.add_write(f"ref{index}"),
+            "set",
+            dace.Memlet(f"ref{index - 1}"),
+        )
+
+    finish = sdfg.add_state_after(state, "finish")
+    finish.add_nedge(finish.add_read(f"ref{length - 1}"), finish.add_write("out"), dace.Memlet(f"ref{length - 1}"))
+    return sdfg
+
+
+def test_reference_sources_recursive_chain():
+    """
+    ``recursive`` must follow a chain of reference-to-reference sets all the
+    way down to the array that owns the memory, not one link of it.
+    """
+    length = 4
+    sdfg = _create_reference_chain_sdfg(length)
+
+    shallow = FindReferenceSources().apply_pass(sdfg, {})[0]
+    assert shallow[f"ref{length - 1}"] == {dace.Memlet(f"ref{length - 2}[0:20]", volume=1)}
+
+    recursive_pass = FindReferenceSources()
+    recursive_pass.recursive = True
+    deep = recursive_pass.apply_pass(sdfg, {})[0]
+    # Every intermediate reference AND the array at the end of the chain.
+    assert deep[f"ref{length - 1}"] == {dace.Memlet("A[0:20]", volume=1)} | {
+        dace.Memlet(f"ref{index}[0:20]", volume=1) for index in range(length - 1)
+    }
+
+
+def test_reference_sources_recursive_with_tasklet_source():
+    """
+    ``recursive`` must tolerate a reference set by a tasklet. Such a source is
+    a code node, which names no container to follow -- and has no ``data`` to
+    read in the first place.
+    """
+    sdfg = _create_tasklet_assignment_sdfg()
+    recursive_pass = FindReferenceSources()
+    recursive_pass.recursive = True
+    sources = recursive_pass.apply_pass(sdfg, {})[0]
+    assert sources["ref"] == {
+        next(n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.Tasklet) and n.label == "ptrset")
+    }
+
+
 def test_reference_tasklet_assignment_stree():
     from dace.sdfg.analysis.schedule_tree import sdfg_to_tree as s2t
     from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -803,12 +900,16 @@ def test_ref2view_reconnection():
 
 if __name__ == "__main__":
     test_frontend_reference()
+    test_order_of_writes_through_references(False)
+    test_order_of_writes_through_references(True)
     test_type_annotation_reference()
     test_unset_reference()
     test_reference_branch()
     test_reference_sources_pass()
     test_reference_tasklet_assignment()
     test_reference_tasklet_assignment_analysis()
+    test_reference_sources_recursive_chain()
+    test_reference_sources_recursive_with_tasklet_source()
     test_reference_tasklet_assignment_stree()
     test_reference_tasklet_assignment_reftoview()
     test_twostate(False)

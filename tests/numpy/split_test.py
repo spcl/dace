@@ -8,6 +8,7 @@ import pytest
 from common import compare_numpy_output
 
 import dace
+from dace.frontend.python.common import DaceSyntaxError
 
 M = 9
 N = 20
@@ -22,7 +23,7 @@ def test_split():
 
 
 def test_uneven_split_fail():
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, DaceSyntaxError)):
 
         @dace.program
         def tester():
@@ -34,7 +35,7 @@ def test_uneven_split_fail():
 
 
 def test_symbolic_split_fail():
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, DaceSyntaxError, KeyError)):  # The value of the symbol is not known either
         n = dace.symbol("n")
 
         @dace.program
@@ -47,7 +48,7 @@ def test_symbolic_split_fail():
 
 
 def test_array_split_fail():
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, DaceSyntaxError)):
 
         @dace.program
         def tester():

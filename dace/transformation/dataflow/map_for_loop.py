@@ -1,8 +1,9 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """This module contains classes that implement a map->for loop transformation."""
 
 import dace
-from dace import symbolic
+from dace import data, symbolic
+from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import LoopRegion
@@ -66,14 +67,18 @@ class MapToForLoop(transformation.SingleStateTransformation):
                 loop_to = loop_to.subs(repldict)
                 loop_step = loop_step.subs(repldict)
 
-        # Avoiding import loop
-        from dace.codegen.targets.cpp import cpp_array_expr
+        def read_element(memlet: Memlet) -> str:
+            """The Python expression that reads the element of a memlet in the properties of the loop."""
+            if isinstance(nsdfg.arrays[memlet.data], data.Scalar):
+                return memlet.data
+            indices = [symbolic.symstr(index, cpp_mode=False) for index in memlet.subset.min_element()]
+            return f"{memlet.data}[{', '.join(indices)}]"
 
         def replace_param(param):
             param = symbolic.symstr(param, cpp_mode=False)
             for p, pval in param_to_edge.items():
                 # TODO: Correct w.r.t. connector type
-                param = param.replace(p, cpp_array_expr(nsdfg, pval.data))
+                param = param.replace(p, read_element(pval.data))
             return param
 
         # End of dynamic input range

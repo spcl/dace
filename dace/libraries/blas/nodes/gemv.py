@@ -152,7 +152,9 @@ class ExpandGemvCuBLAS(ExpandTransformation):
             (edge_x, outer_array_x, _, _, shape_x, strides_x),
             (edge_y, outer_array_y, _, _, shape_y, strides_y),
         ) = gemv_operands(node, state, sdfg)
-        if binds_a_value(shape_x, shape_y):
+        if binds_a_value(shape_x, shape_y) or not blas_helpers.share_blas_type(
+            outer_array_a, outer_array_x, outer_array_y
+        ):
             return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
         dtype_a = outer_array_a.dtype.type
         dtype = outer_array_x.dtype.base_type
@@ -182,11 +184,7 @@ class ExpandGemvCuBLAS(ExpandTransformation):
             warnings.warn("Vector GEMV not supported, falling back to pure")
             return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
 
-        try:
-            func, ctype, runtimetype = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+        func, ctype, runtimetype = blas_helpers.cublas_type_metadata(dtype)
         func += "gemv"
         call_prefix = environments.cublas.cuBLAS.handle_setup_code(node)
         call_suffix = ""
@@ -250,7 +248,9 @@ class ExpandGemvOpenBLAS(ExpandTransformation):
             (edge_x, outer_array_x, _, _, shape_x, strides_x),
             (edge_y, outer_array_y, _, _, shape_y, strides_y),
         ) = gemv_operands(node, state, sdfg)
-        if binds_a_value(shape_x, shape_y):
+        if binds_a_value(shape_x, shape_y) or not blas_helpers.share_blas_type(
+            outer_array_a, outer_array_x, outer_array_y
+        ):
             return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
         dtype_a = outer_array_a.dtype.type
         dtype = outer_array_x.dtype.base_type
@@ -282,11 +282,7 @@ class ExpandGemvOpenBLAS(ExpandTransformation):
             warnings.warn("Vector GEMV not supported, falling back to pure.")
             return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
 
-        try:
-            func, ctype, runtimetype = blas_helpers.cublas_type_metadata(dtype)
-        except TypeError as ex:
-            warnings.warn(f"{ex}. Falling back to pure expansion")
-            return ExpandGemvPure.expansion(node, state, sdfg, m=m, n=n, **kwargs)
+        func, ctype, runtimetype = blas_helpers.cublas_type_metadata(dtype)
 
         func = func.lower() + "gemv"
 

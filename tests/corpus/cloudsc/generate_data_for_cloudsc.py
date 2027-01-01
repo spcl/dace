@@ -19,7 +19,8 @@ Data generation **follows the dwarf-p-cloudsc reference dataset**
 (``config-files/input.h5`` of the upstream ECMWF dwarf): the YDCST/YDTHF/YRECLDP
 physical constants in :data:`CLOUDSC_CONSTANTS` are the exact values from that
 file, and every input array is filled with random values inside the ``[min,
-max]`` range observed there (:data:`CLOUDSC_INPUT_RANGES`), with the dwarf's
+max]`` range observed there (:data:`CLOUDSC_INPUT_RANGES`; the half-level pressure
+additionally increases with the level), with the dwarf's
 ``ncldtop = 15`` so the vertical microphysics loop runs over a realistic depth.
 We do **not** load ``input.h5`` at runtime -- the harness is self-contained and
 only mirrors its values -- so it stays runnable without the external dataset.
@@ -32,6 +33,7 @@ harmless floating-point reassociation flips branches and masquerades as a bug.
 """
 
 import copy
+import types
 
 import numpy as np
 
@@ -166,6 +168,10 @@ CLOUDSC_CONSTANTS: dict[str, float] = {
     "yrecldp_rvsnow": 1.0,
 }
 
+#: Inputs that increase with the level, which is their first dimension. The difference of the pressure between two levels
+#: is the thickness of a layer. If it were negative, the kernel would compute powers of negative numbers, which are NaN.
+CLOUDSC_INCREASING_WITH_LEVEL: frozenset[str] = frozenset({"paph"})
+
 #: ``[min, max]`` range of each floating input array in the dwarf reference.
 #: Arrays absent here are kernel outputs (or have no reference value) and are
 #: zero-initialized. Several reference inputs are uniformly zero (``pmfd``,
@@ -284,12 +290,34 @@ def generate_cloudsc_inputs(sdfg: dace.SDFG, seed: int = 0) -> dict[str, np.ndar
             else:
                 lo, hi = value_range
                 arrays[name] = (lo + (hi - lo) * rng.random(dims)).astype(np.float64, order="F")
+                if name in CLOUDSC_INCREASING_WITH_LEVEL:
+                    # The SDFG reads the memory of the array in C order
+                    arrays[name].ravel(order="K").reshape(dims).sort(axis=0)
 
     inputs: dict[str, np.ndarray | int | float] = {
         name: (data.flat[0] if data.size == 1 else data) for name, data in arrays.items()
     }
     inputs.update(CLOUDSC_SYMBOLS)
     return inputs
+
+
+def run_cloudsc_in_python(inputs: dict[str, np.ndarray | int | float]) -> dict[str, np.ndarray | int | float]:
+    """
+    Runs the kernel as an ordinary Python function, without DaCe.
+
+    The SDFG reads the memory of the arrays in C order, although they are created in Fortran order. The arrays are
+    converted to C order without changing the memory, so that both compute the same.
+
+    :param inputs: The arguments, as returned by :func:`generate_cloudsc_inputs`. They are not modified.
+    :return: The arguments after the call. Compare the memory of the arrays (``ravel(order="K")``).
+    """
+    arguments = {
+        name: value.ravel(order="K").reshape(value.shape).copy() if isinstance(value, np.ndarray) else value
+        for name, value in inputs.items()
+    }
+    kernel = types.FunctionType(cloudsc_py.f.__code__, {**cloudsc_py.f.__globals__, **CLOUDSC_SYMBOLS})
+    kernel(*(arguments[name] for name in cloudsc_py.argnames))
+    return arguments
 
 
 def make_sequential(sdfg: dace.SDFG) -> tuple[int, int]:

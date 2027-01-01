@@ -105,6 +105,13 @@ def test_hstack_1d():
 
 
 @compare_numpy_output()
+def test_column_stack():
+    a = np.zeros([N], dtype=np.float32)
+    b = np.ones([N, M], dtype=np.float32)
+    return np.column_stack((a, b, a))
+
+
+@compare_numpy_output()
 def test_dstack():
     a = np.zeros([N, M, K], dtype=np.float32)
     b = np.ones([N, M, K], dtype=np.float32)
@@ -119,6 +126,7 @@ def test_dstack_4d():
 
 
 if __name__ == "__main__":
+    test_column_stack()
     test_concatenate()
     test_concatenate_four()
     test_concatenate_out()

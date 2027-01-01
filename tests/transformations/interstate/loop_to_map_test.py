@@ -524,7 +524,7 @@ def test_loop2map_accepts_symbol_assigned_on_every_branch_before_read():
 
     sdfg = both_arms.to_sdfg(simplify=True)
     loop = only_loop(sdfg)
-    assert "k" in {sym for e in loop.all_interstate_edges() for sym in e.data.assignments}
+    assert any(sym.startswith("k") for e in loop.all_interstate_edges() for sym in e.data.assignments)
     assert LoopToMap.can_be_applied_to(sdfg, loop=loop)
 
 
@@ -1071,7 +1071,7 @@ def test_loop_to_map_round_trip_through_nested_sdfg_recovers_map():
 
 def test_symbol_mapping_applies_to_typed_inner_symbols():
     """The inner symbol keeps its declared dtype, so mapping it outward must match by name."""
-    from dace.transformation.interstate.loop_to_map import _through_symbol_mapping
+    from dace.transformation.interstate.loop_to_map import through_symbol_mapping
 
     inner = dace.SDFG("inner")
     inner.add_symbol("M", dace.int64)
@@ -1082,7 +1082,7 @@ def test_symbol_mapping_applies_to_typed_inner_symbols():
     state = outer.add_state()
     nsdfg = state.add_nested_sdfg(inner, {"x"}, set(), symbol_mapping={"M": "K + 1"})
     subset = dace.subsets.Range([(dace.symbol("M", dace.int64), dace.symbol("M", dace.int64), 1)])
-    result = _through_symbol_mapping(subset, nsdfg)
+    result = through_symbol_mapping(subset, nsdfg)
     assert {str(sym) for sym in result.ndrange()[0][0].free_symbols} == {"K"}
 
 

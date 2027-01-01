@@ -1,7 +1,8 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+import contextvars
 import threading
 
-from dace.config import Config, set_temporary, temporary_config
+from dace.config import Config, inherited_by_threads, set_temporary, temporary_config
 
 
 def test_set_temporary():
@@ -144,9 +145,30 @@ def test_config_isolation_multi_thread():
     assert initial_value == Config.get(CONFIG_KEY)
 
 
+def test_threads_inherit_configuration():
+    values = []
+
+    def read_and_change():
+        values.append(Config.get("optimizer", "automatic_simplification"))
+        Config.set("optimizer", "automatic_simplification", value="changed")
+
+    previous = Config.get("optimizer", "automatic_simplification")
+    with set_temporary("optimizer", "automatic_simplification", value="parent"):
+        with inherited_by_threads():
+            context = contextvars.copy_context()
+        for _ in range(2):  # Threads do not change the configuration of each other, or of this thread
+            thread = threading.Thread(target=context.copy().run, args=(read_and_change,))
+            thread.start()
+            thread.join()
+        assert Config.get("optimizer", "automatic_simplification") == "parent"
+    assert values == ["parent", "parent"]
+    assert Config.get("optimizer", "automatic_simplification") == previous
+
+
 if __name__ == "__main__":
     test_set_temporary()
     test_temporary_config()
     test_temporary_config_exception()
     test_set_temporary_exception()
     test_config_isolation_multi_thread()
+    test_threads_inherit_configuration()

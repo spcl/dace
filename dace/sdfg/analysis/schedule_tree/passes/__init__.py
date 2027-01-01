@@ -23,6 +23,7 @@ from dace.sdfg.analysis.schedule_tree.passes.dead_code import remove_empty_scope
 from dace.sdfg.analysis.schedule_tree.passes.dead_code import remove_dead_stores
 from dace.sdfg.analysis.schedule_tree.passes.gotos import eliminate_forward_gotos
 from dace.sdfg.analysis.schedule_tree.passes.flattening import flatten_contiguous_nests
+from dace.sdfg.analysis.schedule_tree.passes.inline_views import inline_views_in_control_flow
 from dace.sdfg.analysis.schedule_tree.passes.loop_fusion import fuse_loops_for_reuse
 from dace.sdfg.analysis.schedule_tree.passes.transient_refinement import refine_loop_local_transients
 from dace.sdfg.analysis.schedule_tree.passes.transient_reuse import move_small_transients_to_stack

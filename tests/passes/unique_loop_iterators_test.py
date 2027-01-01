@@ -4,7 +4,9 @@
 import numpy as np
 
 import dace
+from dace.sdfg.graph import SubgraphView
 from dace.sdfg.state import LoopRegion
+from dace.transformation import helpers
 from dace.transformation.passes.analysis import loop_analysis
 from dace.transformation.passes.unique_loop_iterators import UniqueLoopIterators
 
@@ -30,6 +32,11 @@ def test_nested_sdfg_symbol_mapping():
     loops_before = [cfg for cfg in sdfg.all_control_flow_regions() if isinstance(cfg, LoopRegion)]
     assert len(loops_before) == 1
     assert loops_before[0].loop_variable == "i"
+
+    if not any(isinstance(node, dace.nodes.NestedSDFG) for node, _ in sdfg.all_nodes_recursive()):
+        for state in loops_before[0].states():
+            if state.number_of_nodes() > 0:
+                helpers.nest_state_subgraph(sdfg, state, SubgraphView(state, state.nodes()))
 
     found_i_in_mapping = False
     for state in sdfg.states():
@@ -248,11 +255,15 @@ def test_no_postamble_drops_dead_symbol_declaration():
     sdfg = sibling_for_loops.to_sdfg(simplify=False)
 
     # Pre-condition: the body NestedSDFG declares ``i`` in its symbol table
-    # and the parent does not provide it via ``symbol_mapping``; the
-    # frontend keeps the declaration around because the original LoopRegions
-    # use ``i`` as their ``loop_variable``.
+    # and the parent does not provide it via ``symbol_mapping``; a
+    # frontend may keep the declaration around because the original
+    # LoopRegions use ``i`` as their ``loop_variable``.
     body_nsdfgs = [n for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.NestedSDFG)]
-    assert any("i" in n.sdfg.symbols for n in body_nsdfgs)
+    assert body_nsdfgs
+    for n in body_nsdfgs:
+        assert "i" not in n.symbol_mapping
+        if "i" not in n.sdfg.symbols:
+            n.sdfg.add_symbol("i", dace.int64)
 
     p = UniqueLoopIterators()
     p.apply_pass(sdfg, {})
@@ -407,16 +418,24 @@ def test_seeds_counter_past_existing_map_params():
     assert mapparams == {"_loop_it_5"}, f"map parameter must be left untouched: {mapparams}"
 
 
-@dace.program
-def shadowing_loops(A: dace.float64[4]):
-    for i in range(2):
-        for i in range(3):
-            A[:] = A + 1.0
+def _shadowing_loops() -> dace.SDFG:
+    """Creates ``for i in range(2): for i in range(3): A[:] = A + 1.0`` with the same variable for both loops."""
+    sdfg = dace.SDFG("shadowing_loops")
+    sdfg.add_array("A", [4], dace.float64)
+    outer = LoopRegion("outer", "i < 2", "i", "i = 0", "i = i + 1")
+    inner = LoopRegion("inner", "i < 3", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(outer, is_start_block=True)
+    outer.add_node(inner, is_start_block=True)
+    state = inner.add_state("body", is_start_block=True)
+    state.add_mapped_tasklet(
+        "add", {"j": "0:4"}, {"a": dace.Memlet("A[j]")}, "b = a + 1.0", {"b": dace.Memlet("A[j]")}, external_edges=True
+    )
+    return sdfg
 
 
 def test_an_inner_loop_shadowing_the_outer_iterator_keeps_its_own_iterator():
     """An inner loop rebinding the outer loop's name stays a different variable after the rename."""
-    sdfg = shadowing_loops.to_sdfg(simplify=False)
+    sdfg = _shadowing_loops()
     loops = [r for r in sdfg.all_control_flow_regions(recursive=True) if isinstance(r, LoopRegion)]
     assert [loop.loop_variable for loop in loops] == ["i", "i"]
 

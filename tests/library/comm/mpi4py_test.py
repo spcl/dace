@@ -116,6 +116,34 @@ def test_process_grid_bcast():
 
 
 @pytest.mark.mpi
+def test_ranks_outside_of_grid():
+    """Ranks that do not belong to a grid skip the branch for its members, and run the one for others."""
+    from mpi4py import MPI
+
+    commworld = MPI.COMM_WORLD
+    rank = commworld.Get_rank()
+
+    @dace.program
+    def members(A: dace.int32[10]):
+        pgrid = MPI.COMM_WORLD.Create_cart([1, 1])
+        if pgrid != MPI.COMM_NULL:
+            A[0] = 1
+        if pgrid == MPI.COMM_NULL:
+            A[1] = 2
+        else:
+            A[2] = 3
+        if MPI.COMM_NULL is not pgrid and A[0] == 1:
+            A[3] = 4
+        A[4] = pgrid == MPI.COMM_NULL
+
+    func = utils.distributed_compile(members.to_sdfg() if rank == 0 else None, commworld)
+    A, reference = np.zeros(10, dtype=np.int32), np.zeros(10, dtype=np.int32)
+    func(A=A)
+    members.f(reference)
+    assert np.array_equal(A, reference)
+
+
+@pytest.mark.mpi
 def test_sub_grid_bcast():
 
     from mpi4py import MPI
@@ -383,3 +411,4 @@ if __name__ == "__main__":
     test_isend_irecv()
     test_send_recv()
     test_alltoall()
+    test_ranks_outside_of_grid()

@@ -7,6 +7,16 @@ import os
 
 import pytest
 
+from tests import callback_report
+
+# Errors in the Python frontend must fail a test instead of creating a callback, or running the program in the Python
+# interpreter. This is an environment variable, so that it also applies to processes that tests start.
+os.environ.setdefault("DACE_frontend_strict_fallback", "1")
+
+
+def pytest_configure(config):
+    callback_report.configure(config)
+
 
 @pytest.hookimpl()
 def pytest_terminal_summary(terminalreporter, exitstatus, config):

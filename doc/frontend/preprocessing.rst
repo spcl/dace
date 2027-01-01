@@ -54,6 +54,10 @@ checks that only validate the program.
        (``import``, ``try``, ``yield``, ``del``, ...). When disallowed
        statements are found, the function is converted into a Python callback
        instead of being parsed as an SDFG.
+   * - :class:`~dace.frontend.python.rebound_values.ReboundValueReader`
+     - Finds attributes and global variables that called functions may assign, using
+       :mod:`dace.frontend.python.call_analysis`. Reads values again after the call, or checks that they did not change
+       (see :ref:`rebound-values`). Runs before their values are substituted. Only used by the default frontend.
    * - :class:`~dace.frontend.python.preprocessing.GlobalResolver`
      - The largest pass. Resolves every free name to one of: a closure
        constant (substituted in-place), a captured array (registered in the

@@ -31,6 +31,9 @@ from dace.sdfg.state import (
 if TYPE_CHECKING:
     from dace.codegen.targets.framecode import DaCeCodeGenerator
 
+#: C++ expression that tells whether the program must end because of an exception (see ``exception.h``)
+EXCEPTION_OCCURRED = "__state->exception.occurred()"
+
 
 def _clean_loop_body(body: str) -> str:
     """Cleans loop body from extraneous continue statements."""
@@ -236,6 +239,13 @@ def deallocation_on_exit(region: AbstractControlFlowRegion, codegen: "DaCeCodeGe
     return stream.getvalue()
 
 
+def deallocation_on_jump(jump: ControlFlowBlock, codegen: "DaCeCodeGenerator") -> str:
+    """Generates the deallocation of the data that would be deallocated in the code that ``jump`` skips."""
+    stream = CodeIOStream()
+    codegen.deallocate_arrays_on_jump(jump, stream, stream)
+    return stream.getvalue()
+
+
 def control_flow_region_to_code(
     region: AbstractControlFlowRegion,
     dispatch_state: Callable[[SDFGState], str],
@@ -287,12 +297,21 @@ def control_flow_region_to_code(
             else:
                 # Dispatch empty state in any case in order to register that the state was dispatched.
                 expr += dispatch_state(node)
+            if codegen.needs_exit_after_exception(node):
+                expr += f"if ({EXCEPTION_OCCURRED}) {{\n"
+                expr += deallocation_on_jump(node, codegen)
+                expr += f"goto __state_exit_{node.sdfg.cfg_id};\n}}\n"
         elif isinstance(node, BreakBlock):
+            expr += deallocation_on_jump(node, codegen)
             expr += "break;\n"
         elif isinstance(node, ContinueBlock):
+            expr += deallocation_on_jump(node, codegen)
             expr += "continue;\n"
         elif isinstance(node, ReturnBlock):
-            expr += "return;\n"
+            # A C++ return would skip the code after the last block of the SDFG (e.g., deallocation), and leave the
+            # calling SDFG as well if the nested SDFG is inlined
+            expr += deallocation_on_jump(node, codegen)
+            expr += f"goto __state_exit_{node.sdfg.cfg_id};\n"
         elif isinstance(node, LoopRegion):
             expr += _loop_region_to_code(node, dispatch_state, codegen, symbols)
         elif isinstance(node, ConditionalBlock):

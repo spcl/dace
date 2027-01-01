@@ -5,6 +5,7 @@ from typing import Any
 
 from dace import SDFG, config, dtypes, properties, symbolic
 from dace import data as dt
+from dace.codegen import shared_arrays
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
@@ -201,8 +202,11 @@ class MakeTransientsPersistent(ppl.Pass):
         :return: A dictionary mapping SDFG IDs to a set of transient arrays that were made persistent.
         """
         result: dict[int, set[str]] = {}
+        # Python can still refer to an array that a callback received when the program is called again
+        shared = shared_arrays.find_shared_arrays(sdfg)
         for nsdfg in sdfg.all_sdfgs_recursive():
             persistent = self._find_persistent_data(nsdfg)
+            persistent -= {name for owner, name in shared if owner is nsdfg}
             for name in persistent:
                 nsdfg.arrays[name].lifetime = dtypes.AllocationLifetime.Persistent
             result[nsdfg.cfg_id] = persistent
@@ -224,6 +228,10 @@ class MakeTransientsPersistent(ppl.Pass):
         for state in sdfg.states():
             for dnode in state.data_nodes():
                 if dnode.data in not_persistent:
+                    continue
+                # The memory of persistent arrays is only allocated, and thus set to zero, before the first call
+                if dnode.setzero:
+                    not_persistent.add(dnode.data)
                     continue
                 desc = dnode.desc(sdfg)
                 # Skip members of a non-persistent struct, unless they are compile-time constants (see below)

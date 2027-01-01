@@ -16,6 +16,20 @@ from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
 from dace.transformation import transformation
 
 
+def _is_exit_of(graph: ControlFlowRegion, exit_state: ControlFlowBlock, loop_nodes: list[ControlFlowBlock]) -> bool:
+    """Whether every path from the blocks of a loop leads through its exit, which must post-dominate all of them."""
+    postdominators = sdutil.postdominators(graph)
+    if postdominators is None:
+        return False
+    for node in loop_nodes:
+        while node is not exit_state or node in loop_nodes:
+            parent = postdominators.get(node, node)
+            if parent is node:
+                return False
+            node = parent
+    return True
+
+
 # NOTE: This class extends PatternTransformation directly in order to not show up in the matches
 class DetectLoop(transformation.PatternTransformation):
     """Detects a for-loop construct from an SDFG."""
@@ -197,13 +211,11 @@ class DetectLoop(transformation.PatternTransformation):
 
         # All nodes inside loop must be dominated by loop guard
         dominators = sdutil.immediate_dominators(graph.nx, graph.start_block)
-        postdominators = sdutil.postdominators(graph, True)
         loop_nodes = self.loop_body()
         # If the exit state is in the loop nodes, this is not a valid loop
         if self.exit_state in loop_nodes:
             return None
-        elif any(self.exit_state not in postdominators[1][n] for n in loop_nodes):
-            # The loop exit must post-dominate all loop nodes
+        elif not _is_exit_of(graph, self.exit_state, loop_nodes):
             return None
         elif nx.has_path(graph.nx, self.exit_state, guard):
             # If there is a path from the exit state to the guard, this is not a valid loop
@@ -301,9 +313,7 @@ class DetectLoop(transformation.PatternTransformation):
         loop_nodes.append(latch)
         if ltest is not latch and ltest is not begin:
             loop_nodes.append(ltest)
-        postdominators = sdutil.postdominators(graph, True)
-        if any(self.exit_state not in postdominators[1][n] for n in loop_nodes):
-            # The loop exit must post-dominate all loop nodes
+        if not _is_exit_of(graph, self.exit_state, loop_nodes):
             return None
         backedge = None
         for node in loop_nodes:

@@ -281,6 +281,27 @@ def _remove_name_collisions(sdfg: SDFG) -> None:
             nsdfg.replace_dict(replacements)
 
 
+def _viewed_container(state: SDFGState, edge: gr.MultiConnectorEdge[Memlet], view: dace.nodes.AccessNode) -> str:
+    """
+    The name of the container a viewing edge aliases.
+
+    Usually the access node on the other end of the edge, but a view bound
+    inside a dataflow scope is fed through the scope's entry (or writes back
+    through its exit), and a scope node holds no container. The memlet names
+    the viewed container in that case -- it has to, since it is what the edge
+    carries across the scope boundary.
+
+    :param state: The state the view resides in.
+    :param edge: The viewing edge, as returned by ``sdutil.get_view_edge``.
+    :param view: The view access node.
+    :return: The viewed container's name.
+    """
+    viewed_node = sdutil.get_view_node(state, view)
+    if isinstance(viewed_node, dace.nodes.AccessNode):
+        return viewed_node.data
+    return edge.data.data
+
+
 def _make_view_node(
     state: SDFGState, edge: gr.MultiConnectorEdge[Memlet], view_name: str, viewed_name: str
 ) -> tn.ViewNode:
@@ -350,7 +371,8 @@ def _prepare_schedule_tree_edges(
         # Part of a memlet path - only consider innermost memlets
         mtree = state.memlet_tree(edge)
         all_edges = set(mtree)
-        leaves = set(mtree.leaves())
+        # Iterating the tree yields all of it, but ``leaves`` descends from the queried edge
+        leaves = set(mtree.root().leaves())
         edges_to_ignore.update(all_edges - leaves)
 
         # For every tree leaf, create a copy/view/reference set node as necessary
@@ -364,8 +386,7 @@ def _prepare_schedule_tree_edges(
                 if isinstance(desc, dace.data.View):
                     vedge = sdutil.get_view_edge(state, e.src)
                     if e is vedge:
-                        viewed_node = sdutil.get_view_node(state, e.src)
-                        result[e] = _make_view_node(state, e, e.src.data, viewed_node.data)
+                        result[e] = _make_view_node(state, e, e.src.data, _viewed_container(state, e, e.src))
                         scope = state.entry_node(e.dst if mtree.downwards else e.src)
                         scope_to_edges[scope].append(e)
                         continue
@@ -374,8 +395,7 @@ def _prepare_schedule_tree_edges(
                 if isinstance(desc, dace.data.View):
                     vedge = sdutil.get_view_edge(state, e.dst)
                     if e is vedge:
-                        viewed_node = sdutil.get_view_node(state, e.dst)
-                        result[e] = _make_view_node(state, e, e.dst.data, viewed_node.data)
+                        result[e] = _make_view_node(state, e, e.dst.data, _viewed_container(state, e, e.dst))
                         scope = state.entry_node(e.dst if mtree.downwards else e.src)
                         scope_to_edges[scope].append(e)
                         continue
@@ -820,6 +840,8 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
     stree.symbols = sdfg.symbols
     stree.constants = sdfg.constants_prop
     stree.callback_mapping = dict(sdfg.callback_mapping)
+    stree.callback_objects = dict(sdfg.callback_objects)
+    stree.callback_sources = dict(sdfg.callback_sources)
     stree.arg_names = list(sdfg.arg_names)
 
     # Since the SDFG is assumed to be de-aliased and contain unique names, we union the contents of
@@ -831,8 +853,13 @@ def _create_unified_descriptor_repository(sdfg: SDFG, stree: tn.ScheduleTreeRoot
         stree.containers.update(transients)
         stree.symbols.update(symbols)
         stree.constants.update(constants)
-        for name, callback in nsdfg.callback_mapping.items():
-            stree.callback_mapping.setdefault(name, callback)
+        for merged, callbacks in (
+            (stree.callback_mapping, nsdfg.callback_mapping),
+            (stree.callback_objects, nsdfg.callback_objects),
+            (stree.callback_sources, nsdfg.callback_sources),
+        ):
+            for name, callback in callbacks.items():
+                merged.setdefault(name, callback)
 
         # Code blocks of all SDFGs are merged per code generation target, without duplicates
         for merged, code in (

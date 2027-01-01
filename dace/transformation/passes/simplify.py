@@ -139,7 +139,7 @@ class SimplifyPass(ppl.FixedPointPipeline):
         else:
             ret = p.apply_pass(sdfg, state)
         if ret is not None:
-            sdfg.reset_cfg_list()
+            sdfg.invalidate_cfg_list()
 
         if self.verbose:
             if ret is not None:

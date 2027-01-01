@@ -66,7 +66,7 @@ def stockham_fft_kernel(x: dc.complex128[R**K], y: dc.complex128[R**K]):
         tmpv[0] = np.exp(-2.0j * np.pi * ii_coord[:, : R**i] * jj_coord[:, : R**i] / R ** (i + 1))
         for k in range(R ** (K - i - 1)):
             # D[:, :, k] = tmp
-            Dv[:, :, k] = np.reshape(tmpv[0], (R, R**i, 1))
+            Dv[:, :, k] = np.reshape(tmpv[0], (R, R**i))
         # tmp_twid = np.reshape(tmp_perm, (N, )) * np.reshape(D, (N, ))
         tmp_twid = tmp_perm * D
         # Product with Butterfly

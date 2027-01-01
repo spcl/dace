@@ -784,7 +784,7 @@ def test_map_constant_scalar_input_guard() -> None:
 
 
 def test_map_constant_guard_unsimplified() -> None:
-    """Before simplification the guard is a dataflow-computed scalar (``__tmp0``) rather than a symbol: not reachable."""
+    """Before simplification the guard is not reachable if it is a scalar that the dataflow computes (``__tmp0``)."""
 
     @dace.program
     def prog(A: dace.float64[8], B: dace.float64[8], cstarr: dace.int32[8]):
@@ -794,7 +794,14 @@ def test_map_constant_guard_unsimplified() -> None:
 
     sdfg = prog.to_sdfg(simplify=False)
     sdfg.add_constant("cstarr", CSTARR)
-    assert _apply(sdfg) is None
+    if dace.Config.get_bool("frontend", "use_nextgen"):  # The guard reads the array itself
+        assert _apply(sdfg) == _ONE_MAP
+        assert len(_conditionals(sdfg)) == 0
+    else:
+        assert _apply(sdfg) is None
+    a, b = np.arange(8, dtype=np.float64), np.zeros(8)
+    sdfg(A=a, B=b, cstarr=CSTARR)
+    assert np.allclose(b, np.where(CSTARR > 0, a + 1.0, 0.0))
 
 
 def test_map_runtime_data_residual() -> None:

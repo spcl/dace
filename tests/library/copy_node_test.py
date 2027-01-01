@@ -1987,6 +1987,7 @@ def test_in_kernel_copy_does_not_emit_a_grid_barrier():
         for t in range(1, 10):
             if t < N:
                 A[:] = (A + B + a) / 2
+                B[:] = A
                 a += 1
 
     sdfg = gbar_prog.to_sdfg()

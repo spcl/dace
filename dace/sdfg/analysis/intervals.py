@@ -1,11 +1,16 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Integer intervals with symbolic bounds, and comparisons that hold for all values of their symbols."""
 
-from typing import NamedTuple
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, NamedTuple
 
 import sympy
 
-from dace import symbolic
+from dace import data, dtypes, symbolic
+
+if TYPE_CHECKING:
+    from dace.sdfg.sdfg import SDFG
 
 
 def _split_min_max(expr: sympy.Expr) -> tuple[sympy.Expr, sympy.Expr] | None:
@@ -89,3 +94,142 @@ class Interval(NamedTuple):
 
 #: The interval of all integers
 UNBOUNDED = Interval()
+
+
+#: Inclusive ``(low, high)`` of an iterator. ``None`` means that a bound is not known.
+Bounds = tuple[symbolic.SymbolicType | None, symbolic.SymbolicType | None]
+#: The live iteration ranges, by iterator name, from the outermost to the innermost.
+Ranges = dict[str, Bounds]
+
+#: Operations whose result is nonnegative if all of their operands are
+_SIGN_PRESERVING = (
+    sympy.Add,
+    sympy.Mul,
+    sympy.Min,
+    sympy.Max,
+    sympy.floor,
+    symbolic.int_floor,
+    symbolic.py_floor,
+    symbolic.int_ceil,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SignFacts:
+    """Names an SDFG declares positive, non-negative or integer, kept by name so that a same-named symbol that lost
+    its assumptions is still covered."""
+
+    positive: frozenset = frozenset()
+    nonnegative: frozenset = frozenset()
+    integer: frozenset = frozenset()
+
+    @staticmethod
+    def of_sdfg(sdfg: "SDFG") -> "SignFacts":
+        # TODO: Use the assumptions of the symbol repository once it exists.
+        # The assumptions live on the symbol objects in the descriptors; ``sdfg.free_symbols`` only has names.
+        syms = set()
+        for desc in sdfg.arrays.values():
+            if isinstance(desc, data.Array):
+                syms |= desc.free_symbols
+        # An unsigned dtype is a sign fact sympy's assumptions do not carry
+        unsigned = frozenset(
+            name
+            for name, dtype in sdfg.symbols.items()
+            if type(dtype) is dtypes.typeclass and dtype.as_numpy_dtype().kind == "u"
+        )
+        nonnegative = frozenset(s.name for s in syms if s.is_nonnegative and not s.is_positive)
+        return SignFacts(
+            positive=frozenset(s.name for s in syms if s.is_positive),
+            nonnegative=nonnegative | unsigned,
+            integer=frozenset(s.name for s in syms if s.is_integer) | unsigned,
+        )
+
+    def assumptions(self, symbols: Iterable[sympy.Symbol]) -> list[sympy.logic.boolalg.Boolean]:
+        facts = []
+        for sym in symbols:
+            if sym.is_integer or sym.name in self.integer:
+                facts.append(sympy.Q.integer(sym))
+            if sym.name in self.positive:
+                facts.append(sympy.Q.positive(sym))
+            elif sym.name in self.nonnegative:
+                facts.append(sympy.Q.nonnegative(sym))
+        return facts
+
+
+def proven_nonnegative(exp: sympy.Expr, ranges: Ranges, facts: SignFacts) -> bool:
+    """
+    Whether an integer expression is ``>= 0`` for all values of its symbols.
+
+    The analysis replaces an iterator that the expression is affine in by the bound that minimizes the expression. It
+    starts with the innermost iterator, since bounds can refer to the iterators around it, e.g., ``i - j`` is
+    nonnegative if ``j`` is in ``[0, i]``.
+
+    :param exp: The expression.
+    :param ranges: The live iteration ranges.
+    :param facts: What is known about other symbols.
+    :return: ``True`` if the expression is proven to be nonnegative, ``False`` if it may be negative.
+    """
+    known: dict[str, sympy.Symbol] = {}
+
+    def with_known_signs(value: symbolic.SymbolicType) -> sympy.Basic:
+        value = symbolic.pystr_to_symbolic(value.expr if isinstance(value, symbolic.SymExpr) else value)
+        for sym in value.free_symbols:
+            if sym.name not in known:
+                known[sym.name] = sympy.Symbol(
+                    sym.name,
+                    integer=sym.is_integer or sym.name in facts.integer or None,
+                    positive=sym.is_positive or sym.name in facts.positive or None,
+                    nonnegative=sym.is_nonnegative or sym.name in facts.nonnegative or None,
+                )
+        return symbolic.replace_symbols(value, known)
+
+    def is_nonnegative(value: sympy.Expr, iterators: list[str]) -> bool:
+        if value.is_nonnegative:
+            return True
+        if value.is_number:
+            return False
+        names = {sym.name for sym in value.free_symbols}
+        used = [name for name in iterators if name in names]
+        if used:
+            sym, (low, high) = known[used[-1]], ranges[used[-1]]
+            enclosing = iterators[: iterators.index(used[-1])]
+            expanded = value.expand()
+            slope = expanded.coeff(sym)
+            constant = (expanded - slope * sym).expand()
+            if not slope.has(sym) and not constant.has(sym):
+                corner = None
+                if low is not None and is_nonnegative(slope, enclosing):
+                    corner = low
+                elif high is not None and is_nonnegative(-slope, enclosing):
+                    corner = high
+                if corner is not None and is_nonnegative(constant + slope * with_known_signs(corner), enclosing):
+                    return True
+        for division in value.atoms(sympy.floor, symbolic.int_floor, symbolic.py_floor):
+            # (x - y + 1) / y <= x // y <= x / y. Truncation only rounds down if x is nonnegative.
+            if isinstance(division, sympy.floor):
+                dividend, divisor = sympy.fraction(sympy.together(division.args[0]))
+            else:
+                dividend, divisor = division.args
+            expanded = value.expand()
+            factor = expanded.coeff(division)
+            if not divisor.is_positive or factor.has(division) or (expanded - factor * division).has(division):
+                continue
+            quotient = None
+            if is_nonnegative(factor, iterators):
+                quotient = (dividend - divisor + 1) / divisor
+            elif is_nonnegative(-factor, iterators):
+                if not isinstance(division, symbolic.int_floor) or is_nonnegative(dividend, iterators):
+                    quotient = dividend / divisor
+            if quotient is not None and is_nonnegative(
+                (expanded - factor * division + factor * quotient).expand(), iterators
+            ):
+                return True
+        return isinstance(value, _SIGN_PRESERVING) and all(is_nonnegative(each, iterators) for each in value.args)
+
+    # The signs of the iterators themselves decide those of products and divisions
+    iterators: list[str] = []
+    for name, (low, _) in ranges.items():
+        nonnegative = low is not None and is_nonnegative(with_known_signs(low), iterators)
+        known[name] = sympy.Symbol(name, integer=True, nonnegative=nonnegative or None)
+        iterators.append(name)
+    return is_nonnegative(with_known_signs(exp), iterators)
