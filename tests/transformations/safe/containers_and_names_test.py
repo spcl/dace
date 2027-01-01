@@ -315,7 +315,7 @@ def test_substitute_definition():
     sdfg, (first, second) = make_program_with_definition("substitute_definition")
     check_definition_result(sdfg)
     (edge,) = sdfg.edges()
-    assert substitute_definition(sdfg, edge, "offset") is True
+    assert substitute_definition(edge, "offset") is True
     # The state no longer mentions the symbol, and the edge still assigns it
     assert "offset" not in {str(symbol) for symbol in second.free_symbols}
     assert edge.data.assignments == {"offset": "2 * N + shift"}
@@ -328,28 +328,39 @@ def test_substitute_definition_refuses():
     sdfg, (first, second) = make_program_with_definition("substitute_definition_refusals")
     (edge,) = sdfg.edges()
     before = serialize.dumps(sdfg.to_json())
-    assert "does not assign the symbol" in str(substitute_definition(sdfg, edge, "shift"))
+    assert "does not assign the symbol" in str(substitute_definition(edge, "shift"))
 
     # Another way into the state: the symbol may hold another value there
     other = sdfg.add_state("other")
     sdfg.add_edge(other, second, InterstateEdge(assignments={"offset": "1"}))
-    assert "not the only way into the state" in str(substitute_definition(sdfg, edge, "offset"))
+    assert "not the only way into the state" in str(substitute_definition(edge, "offset"))
 
     # A value that an integer symbol does not hold as it is written
     sdfg, _ = make_program_with_definition("substitute_definition_of_a_quotient", "N / 2")
     (edge,) = sdfg.edges()
-    assert "not an integer polynomial" in str(substitute_definition(sdfg, edge, "offset"))
+    assert "not an integer polynomial" in str(substitute_definition(edge, "offset"))
 
     # A value that is computed from what the same edge changes
     sdfg, _ = make_program_with_definition("substitute_definition_of_itself", "offset + 1")
     (edge,) = sdfg.edges()
-    assert "depends on a symbol that the same edge assigns" in str(substitute_definition(sdfg, edge, "offset"))
+    assert "depends on a symbol that the same edge assigns" in str(substitute_definition(edge, "offset"))
+
+    # A map of the state that uses the name of the symbol for its own parameter
+    sdfg, (first, second) = make_program_with_definition("substitute_definition_shadowed")
+    (edge,) = sdfg.edges()
+    shadowing_entry, shadowing_exit = second.add_map("shadowing", {"offset": "0:2"})
+    tasklet = second.add_tasklet("write_parameter", {}, {"result"}, "result = offset")
+    second.add_edge(shadowing_entry, None, tasklet, None, Memlet())
+    second.add_memlet_path(tasklet, shadowing_exit, second.add_write("C"), src_conn="result", memlet=Memlet("C[0]"))
+    before = serialize.dumps(sdfg.to_json())
+    assert "A scope defines a name of the same spelling" in str(substitute_definition(edge, "offset"))
+    assert serialize.dumps(sdfg.to_json()) == before
 
     # A name of the value that means something else where the symbol is used
     sdfg, (first, second) = make_program_with_definition("substitute_definition_captured", "2 * i")
     (edge,) = sdfg.edges()
     before = serialize.dumps(sdfg.to_json())
-    assert "A scope defines a name of the same spelling" in str(substitute_definition(sdfg, edge, "offset"))
+    assert "A scope defines a name of the same spelling" in str(substitute_definition(edge, "offset"))
     assert serialize.dumps(sdfg.to_json()) == before
 
 

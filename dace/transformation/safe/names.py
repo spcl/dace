@@ -16,7 +16,7 @@ import sympy
 from dace import SDFG, SDFGState, dtypes, symbolic
 from dace.sdfg import graph, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
+from dace.sdfg.state import StateSubgraphView
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import occurrences
 from dace.transformation.safe.composition import transactional
@@ -205,18 +205,20 @@ def is_integer_polynomial(value: sympy.Basic) -> bool:
 
 
 @transactional
-def substitute_definition(region: ControlFlowRegion, edge: graph.Edge, name: str) -> bool | Refusal:
+def substitute_definition(edge: graph.Edge, name: str) -> bool | Refusal:
     """
     Puts the value that an edge between blocks assigns to a symbol in the place of the symbol, in the state that
     the edge leads to. The assignment stays: later blocks may use the symbol.
 
     In that state the symbol has the assigned value if the edge is the only way into the state. The expression of
     the value has that value there if nothing that it mentions changes in between: it mentions symbols only, none
-    of which the edge assigns itself. The symbol holds the value in its own type, so the expression must be one
+    of which the edge assigns itself. Inside of the state, a scope or a tasklet may give the name of the symbol, or a
+    name that the expression mentions, a meaning of its own (a map parameter, a connector, a local variable); the
+    change is refused then, also for the places of the state at which the names have their outer meaning. The symbol
+    holds the value in its own type, so the expression must be one
     that gives the same number in that type: an integer polynomial of symbols of the type of the symbol.
 
-    :param region: The control flow region that contains the edge.
-    :param edge: The edge, which assigns the symbol.
+    :param edge: The edge between two blocks, which assigns the symbol.
     :param name: The name of the symbol.
     :return: True, or the reason for which the value is not put in the place of the symbol.
     """
@@ -226,6 +228,7 @@ def substitute_definition(region: ControlFlowRegion, edge: graph.Edge, name: str
     state = edge.dst
     if not isinstance(state, SDFGState):
         return Refusal("The edge does not lead to a state", state)
+    region = state.parent_graph
     if region.in_degree(state) != 1 or region.start_block is state:
         return Refusal("The edge is not the only way into the state", state)
     sdfg = state.sdfg
