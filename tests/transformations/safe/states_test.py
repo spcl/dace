@@ -7,7 +7,12 @@ import dace
 from dace import SDFG, InterstateEdge, Memlet, SDFGState, serialize
 from dace.sdfg import nodes
 from dace.transformation import safe
-from dace.transformation.safe.states import merge_states
+from dace.transformation.safe.states import (
+    computations,
+    merge_states,
+    move_to_prior_state,
+    remove_empty_state,
+)
 
 N = dace.symbol("N")
 
@@ -93,7 +98,7 @@ def test_merge_states_keeps_a_read_before_a_later_write():
     # ``accumulate`` updates ``tmp`` in place. Nothing in one state would make this write wait for the read of
     # ``increment``, whose result goes elsewhere.
     refusal = merge_states(states[1], states[3])
-    assert "A use of a container in the first state is not ordered before a write of the second" in str(refusal)
+    assert "A use of a container in the prior state is not ordered before a write of it" in str(refusal)
     assert serialize.dumps(sdfg.to_json()) == before
     # ``accumulate`` has a read and a write access node of ``tmp``; ``copy`` reads from the one that comes last
     assert merge_states(states[3], states[4]) is True
@@ -169,7 +174,7 @@ def test_merge_states_refuses_a_write_that_nothing_orders():
     sdfg.validate()
     before = serialize.dumps(sdfg.to_json())
     refusal = merge_states(states[0], states[1])
-    assert "A use of a container in the first state is not ordered before a write of the second" in str(refusal)
+    assert "A use of a container in the prior state is not ordered before a write of it" in str(refusal)
     assert serialize.dumps(sdfg.to_json()) == before
 
     sdfg.arrays["B"].may_alias = True
@@ -257,7 +262,7 @@ def test_merge_states_orders_a_read_through_a_view():
     sdfg, states = make_view_program("merge_states_view_unordered", "C")
     before = serialize.dumps(sdfg.to_json())
     refusal = merge_states(states[1], states[2])
-    assert "A use of a container in the first state is not ordered before a write of the second" in str(refusal)
+    assert "A use of a container in the prior state is not ordered before a write of it" in str(refusal)
     assert serialize.dumps(sdfg.to_json()) == before
     check_view_result(sdfg, "C")
 
@@ -272,6 +277,90 @@ def test_merge_states_refuses_one_view_name_for_different_data():
     sdfg.validate()
     refusal = merge_states(states[1], states[2])
     assert "A view of one name stands for different data in the two states" in str(refusal)
+
+
+def make_mixed_program(name: str) -> tuple[SDFG, list[SDFGState]]:
+    """
+    Builds an SDFG with two states. The first computes ``B = A + 1``. The second has three computations: ``C = 2 * B``
+    (depends on the first state), a copy of ``C`` into ``D`` (depends on the computation before it), and ``A = 5``
+    (overwrites what the first state read, from nothing that the first state computed).
+    """
+    sdfg = SDFG(name)
+    for container in ("A", "B", "C", "D"):
+        sdfg.add_array(container, [N], dace.float64)
+    states = [sdfg.add_state(label) for label in ("increment", "mixed")]
+    add_elementwise(states[0], "increment", "A", "B", "value + 1")
+    doubled = states[1].add_access("C")
+    states[1].add_mapped_tasklet(
+        "double",
+        {"i": "0:N"},
+        {"value": Memlet("B[i]")},
+        "result = 2 * value",
+        {"result": Memlet("C[i]")},
+        output_nodes={"C": doubled},
+        external_edges=True,
+    )
+    states[1].add_edge(doubled, None, states[1].add_write("D"), None, Memlet("C[0:N]"))
+    states[1].add_mapped_tasklet(
+        "reset", {"i": "0:N"}, {}, "result = 5", {"result": Memlet("A[i]")}, external_edges=True
+    )
+    sdfg.add_edge(states[0], states[1], InterstateEdge())
+    sdfg.validate()
+    return sdfg, states
+
+
+def check_mixed_result(sdfg: SDFG) -> None:
+    """Validates the SDFG of :func:`make_mixed_program`, runs it and compares the outputs with the reference."""
+    sdfg.validate()
+    A = numpy.random.default_rng(37).random(8)
+    B, C, D = numpy.zeros(8), numpy.zeros(8), numpy.zeros(8)
+    original = A.copy()
+    sdfg(A=A, B=B, C=C, D=D, N=8)
+    assert numpy.allclose(B, original + 1)
+    assert numpy.allclose(C, 2 * (original + 1))
+    assert numpy.allclose(D, C)
+    assert numpy.allclose(A, 5)
+
+
+def test_move_to_prior_state_moves_what_can_move():
+    """
+    Two of the three computations of the second state move, one after the other; the third would overwrite what
+    the first state reads, with nothing to keep it after that read, and stays. The states cannot be merged.
+    """
+    sdfg, states = make_mixed_program("move_to_prior_state_partial")
+    before = serialize.dumps(sdfg.to_json())
+    assert not merge_states(states[0], states[1])
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    found = computations(states[1])
+    assert sorted(str(computation) for computation in found) == ["C -> D", "double_map[i=0:N]", "reset_map[i=0:N]"]
+    by_name = {str(computation): computation for computation in found}
+    refusal = move_to_prior_state(states[1], by_name["C -> D"])
+    assert "reads what another computation of its state writes" in str(refusal)
+    refusal = move_to_prior_state(states[1], by_name["reset_map[i=0:N]"])
+    assert "A use of a container in the prior state is not ordered before a write of it" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    assert move_to_prior_state(states[1], by_name["double_map[i=0:N]"]) is True
+    check_mixed_result(sdfg)
+    # The copy reads ``C`` from a node of its own state; after the move of the map, nothing there writes it
+    assert move_to_prior_state(states[1], by_name["C -> D"]) is True
+    assert [str(computation) for computation in computations(states[1])] == ["reset_map[i=0:N]"]
+    assert len([node for node in states[0].data_nodes() if node.data == "C"]) == 1
+    assert sdfg.number_of_nodes() == 2
+    check_mixed_result(sdfg)
+
+
+def test_remove_empty_state():
+    sdfg, states = make_program("remove_empty_state")
+    assert "The state is not empty" in str(remove_empty_state(states[1]))
+    empty = sdfg.add_state_after(states[1], "empty")
+    start = sdfg.add_state_before(states[0], "start", is_start_block=True)
+    assert "not reached by exactly one edge" in str(remove_empty_state(start))
+    assert remove_empty_state(empty) is True
+    assert sdfg.number_of_nodes() == 6
+    assert [edge.dst for edge in sdfg.out_edges(states[1])] == [states[2]]
+    check_result(sdfg)
 
 
 def test_merge_states_refuses_other_control_flow():
@@ -345,6 +434,8 @@ if __name__ == "__main__":
     test_merge_states_with_a_view()
     test_merge_states_orders_a_read_through_a_view()
     test_merge_states_refuses_one_view_name_for_different_data()
+    test_move_to_prior_state_moves_what_can_move()
+    test_remove_empty_state()
     test_merge_states_refuses_other_control_flow()
     test_merge_states_refuses_side_effects_in_both_states()
     test_merge_states_moves_nested_sdfgs()

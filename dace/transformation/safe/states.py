@@ -2,8 +2,27 @@
 """
 Safe changes to the states of a program.
 
-:func:`merge_states` makes one state of two that always run one after the other.
+The unit of these changes is a *computation*: a group of nodes of a state that exchanges data with the rest of the
+state only through containers (a tasklet, a library node, a nested SDFG or a whole scope, with the views it uses; or
+a copy between two access nodes).
+
+* :func:`move_to_prior_state` moves one computation of a state into the state that runs directly before it;
+* :func:`remove_empty_state` takes a state without nodes out of its control flow region;
+* :func:`merge_states` makes one state of two that always run one after the other, by moving every computation of
+  the second state and removing what is left of it.
+
+Order within a state
+--------------------
+
+In one state, a node runs before another only if there is a path from the one to the other. Two states run one
+after the other as a whole. A computation that moves into the prior state must therefore be kept, by paths, after
+every use in that state with which it conflicts: a use of a container that the computation writes, or a write of a
+container that it reads. Subsets are not compared: uses of different elements of a container count as uses of the
+same data. A view is another name for the data that its access node is connected to, so a use through a view is a
+use of that data.
 """
+
+import copy
 
 import networkx
 
@@ -180,29 +199,357 @@ def last_access_node(state: SDFGState, access_nodes: list[nodes.AccessNode]) -> 
     return None
 
 
+class Computation:
+    """
+    A group of nodes of a state that exchanges data with the rest of the state only through containers.
+
+    :param state: The state.
+    :param members: The nodes of the group that are outside of scopes, and are not access nodes of containers: code
+                    nodes, entry and exit nodes, access nodes of views.
+    :param copies: The edges of the group that lead from one access node of a container directly to another. A group
+                   has either members or one such edge.
+    """
+
+    def __init__(self, state: SDFGState, members: list[nodes.Node], copies: list[gr.MultiConnectorEdge]) -> None:
+        self.state = state
+        self.members = members
+        self.copies = copies
+
+    def all_nodes(self) -> list[nodes.Node]:
+        """
+        Returns every node of the computation, with the content of its scopes.
+
+        :return: The nodes, each once.
+        """
+        result: dict[nodes.Node, None] = {}
+        for node in self.members:
+            result[node] = None
+            if isinstance(node, nodes.EntryNode):
+                for inner in self.state.scope_subgraph(node).nodes():
+                    result[inner] = None
+        return list(result)
+
+    def reads(self) -> list[gr.MultiConnectorEdge]:
+        """
+        Returns the edges through which the computation reads from access nodes of containers.
+
+        :return: The edges.
+        """
+        inside = set(self.all_nodes())
+        edges = [edge for node in self.members for edge in self.state.in_edges(node) if edge.src not in inside]
+        return edges + self.copies
+
+    def writes(self) -> list[gr.MultiConnectorEdge]:
+        """
+        Returns the edges through which the computation writes to access nodes of containers.
+
+        :return: The edges.
+        """
+        inside = set(self.all_nodes())
+        edges = [edge for node in self.members for edge in self.state.out_edges(node) if edge.dst not in inside]
+        return edges + self.copies
+
+    def is_source(self) -> bool:
+        """
+        Tells whether nothing in the state has to run before the computation: every access node that it reads from is
+        one that the state does not write to.
+
+        :return: True if the computation may be the first to run in its state.
+        """
+        return all(self.state.in_degree(edge.src) == 0 for edge in self.reads())
+
+    def __str__(self) -> str:
+        return ", ".join(str(node) for node in self.members if not isinstance(node, nodes.ExitNode)) or ", ".join(
+            f"{edge.src} -> {edge.dst}" for edge in self.copies
+        )
+
+
+def computations(state: SDFGState) -> list[Computation]:
+    """
+    Divides a state into its computations. Every node of the state that is not an access node of a container
+    outside of scopes belongs to exactly one computation.
+
+    :param state: The state.
+    :return: The computations, in an order in which each comes after the computations it depends on, where the
+             order of the nodes of the state allows to tell.
+    """
+    top_level = state.scope_children()[None]
+    group: dict[nodes.Node, nodes.Node] = {}
+
+    def representative(node: nodes.Node) -> nodes.Node:
+        while group[node] is not node:
+            group[node] = group[group[node]]
+            node = group[node]
+        return node
+
+    for node in top_level:
+        if not isinstance(node, nodes.AccessNode) or is_view_node(state, node):
+            group[node] = node
+            if isinstance(node, nodes.EntryNode):
+                group[state.exit_node(node)] = node
+    for node in list(group):
+        if isinstance(node, nodes.EntryNode):
+            continue
+        for edge in state.out_edges(node):
+            if edge.dst in group:
+                group[representative(edge.dst)] = representative(node)
+
+    members: dict[nodes.Node, list[nodes.Node]] = {}
+    result: list[Computation] = []
+    for node in sdutil.dfs_topological_sort(state):
+        if node in group:
+            members.setdefault(representative(node), []).append(node)
+        elif node in top_level:
+            # An access node of a container: the copies into it come before everything that reads from it
+            result.extend(
+                Computation(state, [], [edge])
+                for edge in state.in_edges(node)
+                if edge.src not in group and isinstance(edge.src, nodes.AccessNode)
+            )
+            continue
+        if node in group and len(members[representative(node)]) == 1:
+            result.append(Computation(state, members[representative(node)], []))
+    return result
+
+
+class StateUses:
+    """
+    What a state uses, as far as a computation that moves into it has to know.
+
+    :param state: The state.
+    """
+
+    def __init__(self, state: SDFGState) -> None:
+        self.state = state
+        self.access_nodes = accesses_by_container(state)
+        self.views = views_by_name(state)
+        self.side_effects = has_side_effects(state)
+
+    def add(self, added: list[nodes.Node]) -> None:
+        """
+        Takes note of nodes that were added to the state.
+
+        :param added: The new nodes.
+        """
+        for node in added:
+            if isinstance(node, nodes.AccessNode) and not is_view_node(self.state, node):
+                self.access_nodes.setdefault(node.data.split(".")[0], []).append(node)
+            elif isinstance(node, nodes.CodeNode) and node.has_side_effects(self.state.sdfg):
+                self.side_effects = True
+
+
+def prior_state(state: SDFGState) -> SDFGState | Refusal:
+    """
+    Finds the state that always runs directly before a state, with nothing in between.
+
+    :param state: The state.
+    :return: The prior state, or the reason for which there is none.
+    """
+    graph = state.parent_graph
+    entering = graph.in_edges(state)
+    if len(entering) != 1:
+        return Refusal("The state is not reached by exactly one edge", state)
+    edge = entering[0]
+    first = edge.src
+    if not isinstance(first, SDFGState) or first is state:
+        return Refusal("The block before the state is not another state", state, first)
+    if graph.out_degree(first) != 1:
+        return Refusal("The state is not the only block after the one before it", first, state)
+    if not edge.data.is_unconditional():
+        return Refusal("The edge between the states has a condition", edge.data)
+    if edge.data.assignments:
+        return Refusal("The edge between the states assigns symbols", edge.data)
+    return first
+
+
+def container_refusal(state: SDFGState, name: str) -> Refusal | None:
+    """
+    Gives the reason for which the uses of a container cannot be told from its name.
+
+    :param state: A state that uses the container.
+    :param name: The name of the container.
+    :return: The reason, or None.
+    """
+    descriptor = state.sdfg.arrays[name]
+    if isinstance(descriptor, data.Reference):
+        return Refusal("A state uses a reference, which may share memory with a container", name)
+    if isinstance(descriptor, data.Array) and descriptor.may_alias:
+        return Refusal("A state uses a container that may share its memory with another container", name)
+    return None
+
+
+@transactional
+def move_to_prior_state(
+    state: SDFGState, computation: Computation, prior_uses: StateUses | None = None
+) -> bool | Refusal:
+    """
+    Moves a computation of a state into the state that always runs directly before it.
+
+    In its own state, the computation must be one that nothing has to run before. In the prior state, it has to run
+    after everything it conflicts with, which only paths ensure:
+
+    * where the prior state writes a container that the computation reads, the computation reads from the access
+      node that all other access nodes of the container in the prior state lead to;
+    * every use, in the prior state, of a container that the computation writes must have a path to the
+      computation. This is checked after the move, which is undone if a use has none.
+
+    The access nodes of the computation move with it. One that the rest of its state still needs stays there, and
+    the computation gets a new one.
+
+    :param state: The state that contains the computation.
+    :param computation: The computation, one of :func:`computations` of the state.
+    :param prior_uses: What the prior state uses, if the caller keeps track of it over several moves; it is updated.
+    :return: True, or the reason for which the computation stays.
+    """
+    first = prior_state(state)
+    if isinstance(first, Refusal):
+        return first
+    if computation.state is not state:
+        return Refusal("The computation is not part of the state", state)
+    if not computation.is_source():
+        return Refusal("The computation reads what another computation of its state writes", computation)
+    uses = prior_uses if prior_uses is not None else StateUses(first)
+    if isinstance(uses.views, Refusal):
+        return uses.views
+
+    moved = computation.all_nodes()
+    if uses.side_effects and any(
+        isinstance(node, nodes.CodeNode) and node.has_side_effects(state.sdfg) for node in moved
+    ):
+        return Refusal("The computation and the prior state have side effects, which one state would not keep in order")
+    reads, writes = computation.reads(), computation.writes()
+    read_nodes = list(dict.fromkeys(edge.src for edge in reads))
+    written_nodes = list(dict.fromkeys(edge.dst for edge in writes))
+    inner_containers = {
+        node.data.split(".")[0]
+        for node in moved
+        if isinstance(node, nodes.AccessNode) and not is_view_node(state, node)
+    }
+    read_containers = {node.data.split(".")[0] for node in read_nodes}
+    written_containers = {node.data.split(".")[0] for node in written_nodes}
+    for name in sorted(set(uses.access_nodes) | read_containers | written_containers | inner_containers):
+        refusal = container_refusal(state, name)
+        if refusal is not None:
+            return refusal
+
+    # A view name of the computation must stand for the same data where the prior state uses the name
+    for node in moved:
+        if is_view_node(state, node):
+            edge = sdutil.get_view_edge(state, node)
+            if edge is None:
+                return Refusal("A view does not say which data it is a view of", node)
+            path = state.memlet_path(edge)
+            viewed = path[0].src if edge.dst is node else path[-1].dst
+            if not isinstance(viewed, nodes.AccessNode):
+                return Refusal("A view is not connected to an access node", node)
+            description = {(viewed.data, str(edge.data), edge.dst is node)}
+            if uses.views.setdefault(node.data, description) != description:
+                return Refusal("A view of one name stands for different data in the two states", node.data)
+
+    # Where the computation attaches, and which uses of the prior state have to be over before it starts
+    attach: dict[nodes.AccessNode, nodes.AccessNode] = {}
+    earlier_ends: dict[str, list[nodes.Node]] = {}
+    for name in sorted((read_containers | written_containers | inner_containers) & set(uses.access_nodes)):
+        prior_nodes = uses.access_nodes[name]
+        prior_writes = any(first.in_degree(node) > 0 for node in prior_nodes)
+        if not prior_writes and name not in written_containers and name not in inner_containers:
+            continue
+        if name in inner_containers:
+            return Refusal("A container that both states use and one of them writes is used in a scope", name)
+        own_nodes = [node for node in read_nodes + written_nodes if node.data.split(".")[0] == name]
+        if any(node.data != name for node in prior_nodes + own_nodes):
+            return Refusal("The states share a member of a structure that one of them writes", name)
+        if any(first.entry_node(node) is not None for node in prior_nodes):
+            return Refusal("A container that both states use and one of them writes is used in a scope", name)
+        last = last_access_node(first, prior_nodes)
+        if name in read_containers:
+            if last is None and prior_writes:
+                return Refusal(
+                    "The prior state has no access node of a container that comes after all its writes", name
+                )
+            for node in read_nodes:
+                if node.data == name and last is not None:
+                    attach[node] = last
+        if name in written_containers:
+            accesses = Accesses(first, prior_nodes)
+            earlier_ends[name] = list(dict.fromkeys(accesses.read_ends + accesses.write_ends))
+
+    # Move the nodes. An access node that the rest of the state still uses stays, and the computation gets another.
+    own_edges: dict[gr.MultiConnectorEdge, None] = dict.fromkeys(reads + writes)
+    for node in moved:
+        for edge in state.out_edges(node):
+            own_edges[edge] = None
+    joined = set(attach.values())
+    for node in read_nodes + written_nodes:
+        if node in attach:
+            continue
+        remaining = [edge for edge in state.all_edges(node) if edge not in own_edges]
+        attach[node] = copy.deepcopy(node) if remaining else node
+    added = [node for node in dict.fromkeys(attach.values()) if node not in joined]
+    for node in moved + added:
+        if isinstance(node, nodes.NestedSDFG):
+            node.sdfg.parent = first
+        first.add_node(node)
+    for edge in own_edges:
+        first.add_edge(
+            attach.get(edge.src, edge.src), edge.src_conn, attach.get(edge.dst, edge.dst), edge.dst_conn, edge.data
+        )
+    for edge in own_edges:
+        state.remove_edge(edge)
+    for node in moved:
+        state.remove_node(node)
+    for node in dict.fromkeys(read_nodes + written_nodes):
+        if state.degree(node) == 0:
+            state.remove_node(node)
+    uses.add(moved + added)
+
+    # Every earlier use of a container that the computation writes must lead to the node that writes it
+    reaching: dict[nodes.Node, set[nodes.Node]] = {}
+    for edge in writes:
+        name = edge.dst.data.split(".")[0]
+        if name not in earlier_ends:
+            continue
+        begin = attach.get(edge.src, edge.src)
+        if isinstance(begin, nodes.ExitNode):
+            begin = first.entry_node(begin)
+        if begin not in reaching:
+            reaching[begin] = networkx.ancestors(first.nx, begin) | {begin}
+        for end in earlier_ends[name]:
+            if end not in reaching[begin]:
+                return Refusal(
+                    "A use of a container in the prior state is not ordered before a write of it", name, end, begin
+                )
+    return True
+
+
+@transactional
+def remove_empty_state(state: SDFGState) -> bool | Refusal:
+    """
+    Takes a state without nodes out of its control flow region. The state before it takes over its outgoing edges.
+
+    :param state: The state.
+    :return: True, or the reason for which the state stays.
+    """
+    if state.number_of_nodes() != 0:
+        return Refusal("The state is not empty", state)
+    first = prior_state(state)
+    if isinstance(first, Refusal):
+        return first
+    graph = state.parent_graph
+    for leaving in graph.out_edges(state):
+        if leaving.dst is state:
+            return Refusal("The state has an edge to itself", state)
+        graph.add_edge(first, leaving.dst, leaving.data)
+    graph.remove_node(state)
+    return True
+
+
 @transactional
 def merge_states(first: SDFGState, second: SDFGState) -> bool | Refusal:
     """
-    Makes one state of two states that always run one after the other. The first state takes over the content and
-    the outgoing edges of the second.
-
-    In one state, a node runs before another only if there is a path from the one to the other. Two states run one
-    after the other as a whole. The merged state must therefore keep, by its paths, the order of every pair of uses
-    of a container of which one is in the first state, the other in the second, and at least one is a write:
-
-    * every use of a container in the first state is over before a write of it from the second state starts;
-    * every write of a container in the first state is over before a read of it from the second state starts.
-
-    To this end, the access nodes from which the second state only reads a container become one with the last
-    access node of that container in the first state, so that these reads come after everything that leads to that
-    node. All other paths are the ones that the dataflow of the two states has anyway, for example from a value
-    that the first state computes to the place where the second state stores it. The order is checked on the merged
-    state, and the merge is undone if a pair is not ordered. Subsets are not compared: uses of different elements
-    of a container count as uses of the same data.
-
-    A view is another name for the data that its access node is connected to. A use through a view is a use of that
-    data, which starts or ends at the node that uses the view. A view name that both states use must stand for the
-    same data in both.
+    Makes one state of two states that always run one after the other: every computation of the second state moves
+    into the first (:func:`move_to_prior_state`), and the second state, then empty, is removed
+    (:func:`remove_empty_state`). If one computation cannot move, none does.
 
     :param first: The state that runs first.
     :param second: The state that runs second.
@@ -211,95 +558,28 @@ def merge_states(first: SDFGState, second: SDFGState) -> bool | Refusal:
     graph = first.parent_graph
     if first is second or second.parent_graph is not graph:
         return Refusal("The two states are not different states of one control flow region", first, second)
-    between = graph.edges_between(first, second)
-    if len(between) != 1 or graph.out_degree(first) != 1 or graph.in_degree(second) != 1:
+    if len(graph.edges_between(first, second)) != 1 or graph.out_degree(first) != 1 or graph.in_degree(second) != 1:
         return Refusal("The second state is not the only state after the first, reached by one edge", first, second)
-    edge = between[0]
-    if not edge.data.is_unconditional():
-        return Refusal("The edge between the states has a condition", edge.data)
-    if edge.data.assignments:
-        return Refusal("The edge between the states assigns symbols", edge.data)
-    if has_side_effects(first) and has_side_effects(second):
-        return Refusal("Both states have nodes with side effects, which one state would not keep in order")
-
-    sdfg = first.sdfg
-    first_accesses = accesses_by_container(first)
-    second_accesses = accesses_by_container(second)
-    first_views = views_by_name(first)
-    if isinstance(first_views, Refusal):
-        return first_views
-    second_views = views_by_name(second)
-    if isinstance(second_views, Refusal):
-        return second_views
-    for name in sorted(set(first_views) & set(second_views)):
-        if first_views[name] != second_views[name] or len(first_views[name]) != 1:
-            return Refusal("A view of one name stands for different data in the two states", name)
-    for name in sorted(set(first_accesses) | set(second_accesses)):
-        descriptor = sdfg.arrays[name]
-        if isinstance(descriptor, data.Reference):
-            return Refusal("A state uses a reference, which may share memory with a container", name)
-        if isinstance(descriptor, data.Array) and descriptor.may_alias:
-            return Refusal("A state uses a container that may share its memory with another container", name)
-
-    # The uses of the containers that need an order, and the access nodes that become one.
-    ordered: dict[str, tuple[Accesses, Accesses]] = {}
-    identified: dict[nodes.AccessNode, nodes.AccessNode] = {}
-    for name in sorted(set(first_accesses) & set(second_accesses)):
-        first_nodes = first_accesses[name]
-        second_nodes = second_accesses[name]
-        written_first = any(first.in_degree(node) > 0 for node in first_nodes)
-        written_second = any(second.in_degree(node) > 0 for node in second_nodes)
-        if not written_first and not written_second:
-            continue
-        if any(node.data != name for node in first_nodes + second_nodes):
-            return Refusal("The states share a member of a structure that one of them writes", name)
-        if any(first.entry_node(node) is not None for node in first_nodes) or any(
-            second.entry_node(node) is not None for node in second_nodes
-        ):
-            return Refusal("A container that both states use and one of them writes is used in a scope", name)
-        ordered[name] = (Accesses(first, first_nodes), Accesses(second, second_nodes))
-        last = last_access_node(first, first_nodes)
-        if last is not None:
-            for node in second_nodes:
-                if second.in_degree(node) == 0:
-                    identified[node] = last
-
+    before = prior_state(second)
+    if isinstance(before, Refusal):
+        return before
+    uses = StateUses(first)
+    pending = computations(second)
+    while pending:
+        waiting: list[Computation] = []
+        for computation in pending:
+            if not computation.is_source():
+                waiting.append(computation)
+                continue
+            moved = move_to_prior_state(second, computation, uses)
+            if not moved:
+                return Refusal("A computation of the second state cannot move into the first", computation, cause=moved)
+        if len(waiting) == len(pending):
+            return Refusal("No computation of the second state can run first", second, *waiting)
+        pending = waiting
     for node in second.nodes():
-        if isinstance(node, nodes.NestedSDFG):
-            node.sdfg.parent = first
-        first.add_node(node)
-    for moved in second.edges():
-        first.add_edge(moved.src, moved.src_conn, moved.dst, moved.dst_conn, moved.data)
-    for second_node, first_node in identified.items():
-        for moved in first.out_edges(second_node):
-            first.remove_edge(moved)
-            first.add_edge(first_node, moved.src_conn, moved.dst, moved.dst_conn, moved.data)
-        first.remove_node(second_node)
-    for leaving in graph.out_edges(second):
-        graph.add_edge(first, leaving.dst, leaving.data)
-    graph.remove_node(second)
-
-    reached: dict[nodes.Node, set[nodes.Node]] = {}
-
-    def unordered(ends: list[nodes.Node], starts: list[nodes.Node]) -> tuple[nodes.Node, nodes.Node] | None:
-        """Finds a use that is not over, by the paths of the merged state, before another one starts."""
-        for end in ends:
-            if end not in reached:
-                reached[end] = networkx.descendants(first.nx, end) | {end}
-            for begin in starts:
-                if identified.get(begin, begin) not in reached[end]:
-                    return end, begin
-        return None
-
-    for name, (before, after) in ordered.items():
-        pair = unordered(before.read_ends + before.write_ends, after.write_starts)
-        if pair is not None:
-            return Refusal(
-                "A use of a container in the first state is not ordered before a write of the second", name, *pair
-            )
-        pair = unordered(before.write_ends, after.read_starts)
-        if pair is not None:
-            return Refusal(
-                "A write of a container in the first state is not ordered before a read of the second", name, *pair
-            )
-    return True
+        # Access nodes that nothing uses
+        if second.degree(node) != 0:
+            return Refusal("A node of the second state belongs to no computation", node)
+        second.remove_node(node)
+    return remove_empty_state(second)
