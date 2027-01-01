@@ -689,7 +689,7 @@ ufuncs = dict(
         operator=None,
         inputs=["__in1", "__in2"],
         outputs=["__out"],
-        code="__out = max(__in1, __in2)",
+        code="__out = numpy_maximum(__in1, __in2)",
         reduce="lambda a, b: max(a, b)",
         initial=-np.inf,
     ),  # np.maximum.identity is None
