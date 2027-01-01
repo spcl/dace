@@ -18,6 +18,7 @@ from dace.sdfg.sdfg import SDFG
 from dace.sdfg.state import SDFGState, StateSubgraphView, SymbolResolver
 from dace.transformation.helpers import unsqueeze_memlet
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
+from dace.transformation.passes.prune_symbols import RemoveUnusedSymbols
 
 
 def names_in_subtree(graph: SDFG | SDFGState | StateSubgraphView) -> set[str]:
@@ -1506,8 +1507,8 @@ def integrate_nested_sdfg(sdfg: SDFG, symbols: SymbolResolver | None = None):
 
     # Add remaining symbols to symbol mapping using the symbols defined at the node, which integration did not change.
     # Only the ones the nested SDFG reads: a mapping entry is a read, so mapping a symbol the parent assigns further
-    # down would make it free in the parent.
-    needed = {str(s) for s in sdfg.free_symbols}
+    # down would make it free in the parent. A symbol that the nested SDFG only declares is free in it, but not read.
+    needed = {str(s) for s in sdfg.free_symbols} & RemoveUnusedSymbols().used_symbols(sdfg)
     for sym_name, sym_type in symbol_types.items():
         # Skip parent symbols that are shadowed by unrelated internal data containers or constants
         if sym_name not in needed or sym_name in sdfg.arrays or sym_name in sdfg.constants_prop:

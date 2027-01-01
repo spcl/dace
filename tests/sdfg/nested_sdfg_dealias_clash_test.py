@@ -569,6 +569,21 @@ def test_symbol_mapped_to_a_parent_container_is_kept():
     assert str(node.symbol_mapping["s"]) == "X"
 
 
+def test_declared_symbol_is_not_mapped():
+    """A nested SDFG does not read a symbol that it only declares, which the parent may assign further down."""
+    sdfg, state = _parent()
+    sdfg.add_symbol("later", dace.int64)
+    sdfg.add_state_after(state, assignments={"later": "5"})
+    inner = _inner_with_map(range_end="10")
+    inner.add_symbol("later", dace.int64)
+    node = state.add_nested_sdfg(inner, {"inA"}, {"outB"})
+    node.symbol_mapping.pop("later", None)
+    _connect(state, node)
+
+    assert "later" not in node.symbol_mapping
+    assert "later" not in sdfg.free_symbols
+
+
 def test_renamed_inner_container_avoids_scope_names():
     """
     An inner transient named like the parent container connected to the node is renamed, and the new name has to
@@ -668,5 +683,6 @@ if __name__ == "__main__":
     test_adopted_connector_follows_a_rename()
     test_symbol_mapped_to_a_parent_symbol_is_folded()
     test_symbol_mapped_to_a_parent_container_is_kept()
+    test_declared_symbol_is_not_mapped()
     test_renamed_inner_container_avoids_scope_names()
     test_rebase_descendants_adds_missing_symbols()
