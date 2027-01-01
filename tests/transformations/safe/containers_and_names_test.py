@@ -12,7 +12,7 @@ from dace.transformation.safe.containers import (
     remove_unused_container,
     split_read_access_node,
 )
-from dace.transformation.safe.names import rename_container, rename_symbol
+from dace.transformation.safe.names import rename_container, rename_symbol, substitute_definition
 
 N = dace.symbol("N")
 
@@ -267,6 +267,92 @@ def test_rename_is_undone_if_a_place_is_missed():
     assert serialize.dumps(sdfg.to_json()) == before
 
 
+def make_program_with_definition(name: str, value: str = "2 * N + shift") -> tuple[SDFG, list[SDFGState]]:
+    """
+    Builds an SDFG whose only edge assigns the symbol ``offset``; the state after it computes
+    ``B[i] = A[i + offset] + offset`` and hands ``offset`` to a nested SDFG that writes it to ``C``.
+    """
+    sdfg = SDFG(name)
+    sdfg.add_array("A", [4 * N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_array("C", [1], dace.int64)
+    for symbol in ("offset", "shift", "i"):
+        sdfg.add_symbol(symbol, sdfg.symbols["N"])
+    first = sdfg.add_state("first", is_start_block=True)
+    second = sdfg.add_state("second")
+    sdfg.add_edge(first, second, InterstateEdge(assignments={"offset": value}))
+    second.add_mapped_tasklet(
+        "shifted",
+        {"i": "0:N"},
+        {"value": Memlet("A[i + offset]")},
+        "result = value + offset",
+        {"result": Memlet("B[i]")},
+        external_edges=True,
+    )
+    inner = SDFG("inner")
+    inner.add_array("output", [1], dace.int64)
+    inner.add_symbol("given", dace.int64)
+    inner_state = inner.add_state("write", is_start_block=True)
+    tasklet = inner_state.add_tasklet("write", {}, {"result"}, "result = given")
+    inner_state.add_edge(tasklet, "result", inner_state.add_write("output"), None, Memlet("output[0]"))
+    nested = second.add_nested_sdfg(inner, {}, {"output"}, symbol_mapping={"given": "offset"})
+    second.add_edge(nested, "output", second.add_write("C"), None, Memlet("C[0]"))
+    sdfg.validate()
+    return sdfg, [first, second]
+
+
+def check_definition_result(sdfg: SDFG) -> None:
+    sdfg.validate()
+    A = numpy.random.default_rng(7).random(20)
+    B = numpy.zeros(5)
+    C = numpy.zeros(1, dtype=numpy.int64)
+    sdfg(A=A, B=B, C=C, N=5, shift=1)
+    assert numpy.allclose(B, A[11:16] + 11)
+    assert C[0] == 11
+
+
+def test_substitute_definition():
+    sdfg, (first, second) = make_program_with_definition("substitute_definition")
+    check_definition_result(sdfg)
+    (edge,) = sdfg.edges()
+    assert substitute_definition(sdfg, edge, "offset") is True
+    # The state no longer mentions the symbol, and the edge still assigns it
+    assert "offset" not in {str(symbol) for symbol in second.free_symbols}
+    assert edge.data.assignments == {"offset": "2 * N + shift"}
+    nested = next(node for node in second.nodes() if isinstance(node, nodes.NestedSDFG))
+    assert symbolic.pystr_to_symbolic(nested.symbol_mapping["given"]) == symbolic.pystr_to_symbolic("2 * N + shift")
+    check_definition_result(sdfg)
+
+
+def test_substitute_definition_refuses():
+    sdfg, (first, second) = make_program_with_definition("substitute_definition_refusals")
+    (edge,) = sdfg.edges()
+    before = serialize.dumps(sdfg.to_json())
+    assert "does not assign the symbol" in str(substitute_definition(sdfg, edge, "shift"))
+
+    # Another way into the state: the symbol may hold another value there
+    other = sdfg.add_state("other")
+    sdfg.add_edge(other, second, InterstateEdge(assignments={"offset": "1"}))
+    assert "not the only way into the state" in str(substitute_definition(sdfg, edge, "offset"))
+
+    # A value that an integer symbol does not hold as it is written
+    sdfg, _ = make_program_with_definition("substitute_definition_of_a_quotient", "N / 2")
+    (edge,) = sdfg.edges()
+    assert "not an integer polynomial" in str(substitute_definition(sdfg, edge, "offset"))
+
+    # A value that is computed from what the same edge changes
+    sdfg, _ = make_program_with_definition("substitute_definition_of_itself", "offset + 1")
+    (edge,) = sdfg.edges()
+    assert "depends on a symbol that the same edge assigns" in str(substitute_definition(sdfg, edge, "offset"))
+
+    # A name of the value that means something else where the symbol is used
+    sdfg, (first, second) = make_program_with_definition("substitute_definition_captured", "2 * i")
+    (edge,) = sdfg.edges()
+    before = serialize.dumps(sdfg.to_json())
+    assert "A scope defines a name of the same spelling" in str(substitute_definition(sdfg, edge, "offset"))
+    assert serialize.dumps(sdfg.to_json()) == before
+
+
 if __name__ == "__main__":
     test_remove_unused_container()
     test_remove_unused_container_refuses_used_containers()
@@ -277,4 +363,6 @@ if __name__ == "__main__":
     test_rename_refuses_name_in_code_of_another_language()
     test_rename_symbol()
     test_rename_symbol_refuses()
+    test_substitute_definition()
+    test_substitute_definition_refuses()
     test_rename_is_undone_if_a_place_is_missed()

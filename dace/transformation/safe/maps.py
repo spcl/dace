@@ -31,7 +31,7 @@ from dace import utils as dace_utils
 from dace.sdfg import nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.transformation.refusal import Refusal
-from dace.transformation.safe import occurrences
+from dace.transformation.safe import names, occurrences
 from dace.transformation.safe.composition import transactional
 
 
@@ -304,7 +304,6 @@ def substitute_singleton_parameter(state: SDFGState, map_entry: nodes.MapEntry, 
     :return: True, or the reason for which the parameter cannot be substituted.
     :note: Changes the program also if it refuses; to be called by a safe change, which undoes it.
     """
-    sdfg = state.sdfg
     dimension = map_entry.map.params.index(parameter)
     begin, end, _ = map_entry.map.range.ranges[dimension]
     if not isinstance(begin, sympy.Basic) or not isinstance(end, sympy.Basic):
@@ -313,64 +312,31 @@ def substitute_singleton_parameter(state: SDFGState, map_entry: nodes.MapEntry, 
         return Refusal("The dimension is not known to have exactly one point", parameter, begin, end)
     if map_entry.map.range.tile_sizes[dimension] != 1:
         return Refusal("The dimension has a tile size", parameter, map_entry)
-    value_names = occurrences.names_in_expression(begin)
-    if value_names & set(map_entry.map.params):
+    if occurrences.names_in_expression(begin) & set(map_entry.map.params):
         return Refusal("The value of the parameter depends on a parameter of the same map", parameter, begin)
-    rebound = value_names | {parameter}
+    return substitute_parameter(state, map_entry, parameter, begin)
 
-    scope = state.scope_subgraph(map_entry)
-    for node in scope.nodes():
-        if node is map_entry:
-            continue
-        if isinstance(node, nodes.EntryNode):
-            defined = {edge.dst_conn for edge in sdutil.dynamic_map_inputs(state, node)}
-            defined.update(node.map.params if isinstance(node, nodes.MapEntry) else [node.consume.pe_index])
-            if defined & rebound:
-                return Refusal(
-                    "A scope in the map defines a name of the same spelling", node, sorted(defined & rebound)
-                )
-        elif isinstance(node, nodes.Tasklet):
-            local_names = set(node.in_connectors) | set(node.out_connectors)
-            assigned = occurrences.assigned_names(node.code)
-            if assigned is None:
-                if parameter in occurrences.names_in_code(node.code):
-                    return Refusal(
-                        "A tasklet that is not written in Python mentions the parameter", node, node.code.language
-                    )
-            else:
-                local_names |= assigned
-            if local_names & rebound:
-                return Refusal(
-                    "A tasklet in the map has a connector or a variable of the same spelling",
-                    node,
-                    sorted(local_names & rebound),
-                )
-            for code in (node.code_global, node.code_init, node.code_exit):
-                if parameter in occurrences.names_in_code(code):
-                    return Refusal("Code that a tasklet places outside of the map mentions the parameter", node)
 
-    # A descriptor belongs to the SDFG and is not changed with the body
-    containers = {node.data for node in scope.nodes() if isinstance(node, nodes.AccessNode)}
-    containers.update(edge.data.data for edge in scope.edges() if edge.data.data is not None)
-    for name in sorted(containers):
-        descriptor = sdfg.arrays[name.split(".")[0]]
-        if parameter in {str(symbol) for symbol in descriptor.free_symbols}:
-            return Refusal("The descriptor of a container used in the map depends on the parameter", name, parameter)
+def substitute_parameter(
+    state: SDFGState, map_entry: nodes.MapEntry, parameter: str, value: sympy.Basic
+) -> bool | Refusal:
+    """
+    Puts an expression in the place of a map parameter, everywhere in the body of the map
+    (:func:`~dace.transformation.safe.names.substitute_in_dataflow`). The map keeps the parameter and its range.
 
+    :param state: The state that contains the map.
+    :param map_entry: The entry node of the map.
+    :param parameter: A parameter of the map.
+    :param value: The expression. It does not mention the parameter.
+    :return: True, or the reason for which the parameter cannot be substituted.
+    :note: Changes the program also if it refuses; to be called by a safe change, which undoes it.
+    """
     # The parameter list of the map itself names the parameter, and is not a place to put its value
     map_parameters = list(map_entry.map.params)
-    scope.replace(parameter, begin)
+    substituted = names.substitute_in_dataflow(state, state.scope_subgraph(map_entry), parameter, value, map_entry)
     if map_entry.map.params != map_parameters:
         map_entry.map.params = map_parameters
-
-    remaining = [
-        occurrence
-        for occurrence in occurrences.occurrences_in_dataflow(state, scope.nodes(), scope.edges())
-        if occurrence.name == parameter and not (occurrence.defines and occurrence.owner is map_entry.map)
-    ]
-    if remaining:
-        return Refusal("The parameter is still mentioned in the map after its value was put in its place", *remaining)
-    return True
+    return substituted
 
 
 def remove_dimensions(map_entry: nodes.MapEntry, parameters: Sequence[str]) -> None:

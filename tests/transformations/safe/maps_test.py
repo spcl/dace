@@ -281,7 +281,7 @@ def test_singleton_refuses_descriptor_that_depends_on_the_parameter():
     state.add_memlet_path(use, outer_exit, state.add_write("B"), src_conn="result", memlet=Memlet("B[i, k]"))
     sdfg.validate()
     refusal = remove_singleton_map_dimensions(state, outer_entry, ["k"])
-    assert "descriptor of a container used in the map depends on the parameter" in str(refusal)
+    assert "descriptor of a container that is used depends on the name" in str(refusal)
     sdfg.validate()
 
 
