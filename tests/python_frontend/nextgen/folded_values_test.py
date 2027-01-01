@@ -543,5 +543,23 @@ def test_function_of_generated_code_keeps_values():
     assert np.allclose(program(A), 1.0 / np.sqrt(A + 0.5))
 
 
+def test_member_that_a_library_creates_on_first_use():
+    """A module of a library can create its members when they are used. Calling one is a call of the library."""
+    members = {"negate": np.negative}
+    library = types.ModuleType("dace.members_on_first_use")
+    library.__getattr__ = members.__getitem__
+
+    def create(offset):
+        def program(A: dace.float64[4]):
+            return library.negate(A) + offset
+
+        return dace.program(program)
+
+    program = create(0.5)
+    assert not program.to_sdfg().callback_mapping
+    A = np.random.rand(4)
+    assert np.allclose(program(A), 0.5 - A)
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

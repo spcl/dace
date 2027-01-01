@@ -660,6 +660,8 @@ def _attribute(owner: Any, name: str) -> Any:
     if name == "__class__":
         return owner.cls if isinstance(owner, _Instance) else type(owner)
     if isinstance(owner, types.ModuleType):
+        if name not in vars(owner) and _belongs_to_library(owner):
+            return getattr(owner, name, UNKNOWN)  # Libraries create some members when they are used for the first time
         return vars(owner).get(name, UNKNOWN)
     if isinstance(owner, _Instance) and isinstance(owner.cls, _LocalClass):
         method = owner.cls.members.get(name)
