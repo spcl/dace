@@ -29,6 +29,7 @@ FREE_ATTRIBUTES_OF_ANY_OBJECT = frozenset(
 #: the objects that have them.
 FREE_ATTRIBUTES: tuple[tuple[tuple[type, ...], frozenset[str]], ...] = (
     ((nodes.Node, nodes.Map, nodes.Consume), frozenset({"_label", "_schedule", "_location", "_gpu_stream_id"})),
+    ((data.Data,), frozenset({"_storage"})),
     ((nodes.Map, LoopRegion), frozenset({"_unroll", "_unroll_factor"})),
     ((nodes.NestedSDFG,), frozenset({"_no_inline"})),
     ((data.Array,), frozenset({"_alignment"})),
@@ -187,6 +188,26 @@ class Transaction:
         changed: dict[int, Any] = {}
         for element, before, after in self.journal.unvouched():
             if changes_computation(element, before, after):
+                changed.setdefault(id(element), element)
+        return list(changed.values())
+
+    def placement_changes(self) -> list[Any]:
+        """
+        Lists the objects whose schedule or storage was set since the transaction began (or since its last
+        rollback) by code that is not a safe change. Neither is part of what a program computes, but not every
+        schedule and storage can be used in every place
+        (:func:`~dace.transformation.safe.placement.placement_refusal`).
+
+        :return: The maps, consume scopes, nodes and data descriptors, each once.
+        """
+        changed: dict[int, Any] = {}
+        for element, before, after in self.journal.unvouched():
+            if before is None or after is None or before[0] is None or after[0] is None:
+                continue
+            name = "_storage" if isinstance(element, data.Data) else "_schedule"
+            if not isinstance(element, (data.Data, nodes.Node, nodes.Map, nodes.Consume)):
+                continue
+            if before[0].get(name, MISSING) is not after[0].get(name, MISSING):
                 changed.setdefault(id(element), element)
         return list(changed.values())
 

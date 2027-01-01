@@ -114,6 +114,29 @@ class CountingSplit(SplitOffFirstDimension):
         return safe_maps.split_map(graph, self.map_entry, 1)
 
 
+class ScheduleInnerMap(transformation.TransactionalSingleStateTransformation):
+    """A certified transformation that splits a map and gives the inner map a schedule of the caller's choice."""
+
+    certified = True
+
+    map_entry = transformation.PatternNode(nodes.MapEntry)
+
+    inner_schedule = dace.ScheduleType.Sequential
+    storage_of_input = dace.StorageType.Default
+
+    @classmethod
+    def expressions(cls) -> list[Any]:
+        return [sdutil.node_path_graph(cls.map_entry)]
+
+    def apply(self, graph: SDFGState, sdfg: SDFG) -> Any:
+        split = safe_maps.split_map(graph, self.map_entry, 1)
+        if isinstance(split, Refusal):
+            return split
+        split[1].map.schedule = ScheduleInnerMap.inner_schedule
+        sdfg.arrays["A"].storage = ScheduleInnerMap.storage_of_input
+        return split
+
+
 class FailsHalfway(transformation.TransactionalSingleStateTransformation):
     map_entry = transformation.PatternNode(nodes.MapEntry)
 
@@ -242,6 +265,42 @@ def test_certified_transformation_must_not_change_the_program_directly():
     assert serialize.dumps(sdfg.to_json()) == before
 
 
+def test_schedules_and_storage_types_must_fit_their_place():
+    """
+    A certified transformation may set schedules and storage types, which are not part of what a program computes.
+    It is refused, and undone, if what it sets cannot be used where it is.
+    """
+    sdfg, state, map_entry = make_program("placement")
+    sdfg.arrays["A"].storage = dace.StorageType.CPU_Heap
+    map_entry.map.schedule = dace.ScheduleType.CPU_Multicore
+    before = serialize.dumps(sdfg.to_json())
+    try:
+        # Part of a GPU kernel inside of a map that runs on the host
+        ScheduleInnerMap.inner_schedule = dace.ScheduleType.GPU_ThreadBlock
+        refusal = ScheduleInnerMap.can_be_applied_to(sdfg, map_entry=map_entry)
+        assert isinstance(refusal, Refusal)
+        assert "The schedule cannot be used inside of the schedules around it" in str(refusal)
+        with pytest.raises(safe.RefusedError):
+            ScheduleInnerMap.apply_to(sdfg, verify=False, map_entry=map_entry)
+        assert serialize.dumps(sdfg.to_json()) == before
+
+        # Memory of the GPU, read by a map that runs on the host
+        ScheduleInnerMap.inner_schedule = dace.ScheduleType.CPU_Multicore
+        ScheduleInnerMap.storage_of_input = dace.StorageType.GPU_Global
+        refusal = ScheduleInnerMap.can_be_applied_to(sdfg, map_entry=map_entry)
+        assert "A container cannot be accessed from the schedule around its use" in str(refusal)
+        assert serialize.dumps(sdfg.to_json()) == before
+
+        # A host schedule inside of a host schedule, and memory of the host
+        ScheduleInnerMap.storage_of_input = dace.StorageType.CPU_Heap
+        outer_entry, inner_entry = ScheduleInnerMap.apply_to(sdfg, map_entry=map_entry)
+        assert inner_entry.map.schedule == dace.ScheduleType.CPU_Multicore
+    finally:
+        ScheduleInnerMap.inner_schedule = dace.ScheduleType.Sequential
+        ScheduleInnerMap.storage_of_input = dace.StorageType.Default
+    sdfg.validate()
+
+
 def test_checking_direct_changes():
     sdfg, state, map_entry = make_program("direct_changes")
     with safe.checking_direct_changes() as direct_changes:
@@ -325,5 +384,6 @@ if __name__ == "__main__":
     test_refusal_reaches_the_caller()
     test_changes_before_a_refusal_or_an_error_are_undone()
     test_certified_transformation_must_not_change_the_program_directly()
+    test_schedules_and_storage_types_must_fit_their_place()
     test_checking_direct_changes()
     test_transactional_pass()

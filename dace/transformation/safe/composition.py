@@ -26,6 +26,7 @@ from typing import Any, TypeVar
 from dace import SDFG
 from dace.sdfg.state import ControlFlowBlock
 from dace.transformation.refusal import Refusal
+from dace.transformation.safe import placement
 from dace.transformation.safe.transaction import Transaction
 
 Function = TypeVar("Function", bound=Callable[..., Any])
@@ -154,6 +155,21 @@ def report_direct_changes(name: str, transaction: Transaction, certified: bool =
         raise UncertifiedChangeError(name, changed)
 
 
+def undo_for(refusal: Refusal, transaction: Transaction) -> Refusal:
+    """
+    Undoes what a function changed before it refused. If it changed anything, the refusal may refer to parts of the
+    program that are undone with it: those are put into words first.
+
+    :param refusal: The refusal of the function.
+    :param transaction: The transaction of the function.
+    :return: The refusal to hand on.
+    """
+    if transaction.journal.log:
+        refusal = refusal.described()
+    transaction.rollback()
+    return refusal
+
+
 def transactional(function: Function) -> Function:
     """
     Makes a function that changes a program all-or-nothing: if the function returns a refusal or raises an exception,
@@ -168,7 +184,7 @@ def transactional(function: Function) -> Function:
         with Transaction() as transaction:
             result = function(*args, **kwargs)
             if isinstance(result, Refusal):
-                transaction.rollback()
+                result = undo_for(result, transaction)
             else:
                 report_direct_changes(function.__qualname__, transaction)
                 validate_after(function, args)
@@ -192,7 +208,7 @@ def atom(function: Function) -> Function:
         with Transaction(vouched=True) as transaction:
             result = function(*args, **kwargs)
             if isinstance(result, Refusal):
-                transaction.rollback()
+                result = undo_for(result, transaction)
             else:
                 validate_after(function, args)
         return result
@@ -200,10 +216,30 @@ def atom(function: Function) -> Function:
     return wrapper
 
 
+def program_of(arguments: tuple[Any, ...]) -> SDFG | None:
+    """
+    Finds the SDFG that a change was applied to, through its first argument.
+
+    :param arguments: The positional arguments of the change.
+    :return: The SDFG, or None if the first argument is not an SDFG or one of its blocks.
+    """
+    if not arguments:
+        return None
+    owner = arguments[0]
+    if isinstance(owner, SDFG):
+        return owner
+    if isinstance(owner, ControlFlowBlock):
+        return owner.sdfg
+    return None
+
+
 def transactional_method(function: Function) -> Function:
     """
     Makes a method that changes a program all-or-nothing, like :func:`transactional`. If the class of the object
-    sets ``certified``, the method may change the program through safe changes only.
+    sets ``certified``, the method may change the program through safe changes only, and the schedules and storage
+    types that it sets itself must fit where they are used
+    (:func:`~dace.transformation.safe.placement.placement_refusal`): if they do not, everything is undone and the
+    method returns the reason as a refusal.
 
     :param function: A method that changes a program and returns its result, or a refusal.
     :return: The method, wrapped in a transaction.
@@ -216,9 +252,15 @@ def transactional_method(function: Function) -> Function:
         with Transaction() as transaction:
             result = function(self, *args, **kwargs)
             if isinstance(result, Refusal):
-                transaction.rollback()
+                result = undo_for(result, transaction)
             else:
-                report_direct_changes(type(self).__name__, transaction, type(self).certified)
+                certified = type(self).certified
+                report_direct_changes(type(self).__name__, transaction, certified)
+                sdfg = program_of(args)
+                if certified and sdfg is not None:
+                    misplaced = placement.placement_refusal(sdfg, transaction.placement_changes())
+                    if misplaced is not None:
+                        return undo_for(misplaced, transaction)
                 validate_after(function, args)
         return result
 
@@ -265,5 +307,7 @@ def can_be_applied(function: Callable[..., Any], *args: Any, **kwargs: Any) -> b
     """
     with Transaction() as transaction:
         result = function(*args, **kwargs)
+        if isinstance(result, Refusal):
+            return undo_for(result, transaction)
         transaction.rollback()
-    return result if isinstance(result, Refusal) else True
+    return True
