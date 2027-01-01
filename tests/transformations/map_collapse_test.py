@@ -68,19 +68,23 @@ entries = dace.symbol("entries")
 
 
 @dace.program
-def weigh_rows(out: dace.float64[entries], offsets: dace.int32[rows + 1], weights: dace.float64[columns]):
+def weigh_rows(
+    out: dace.float64[rows, columns, entries], offsets: dace.int32[rows + 1], weights: dace.float64[columns]
+):
     for i in dace.map[0:rows:1]:
         for j in dace.map[0:columns:1]:
             for k in dace.map[offsets[i] : offsets[i + 1] : 1]:
-                out[k] = out[k] + weights[j] * (i + 1)
+                out[i, j, k] = weights[j] * (i + 1)
 
 
 @dace.program
-def weigh_row_tails(out: dace.float64[entries], offsets: dace.int32[rows + 1], weights: dace.float64[columns]):
+def weigh_row_tails(
+    out: dace.float64[rows, columns, entries], offsets: dace.int32[rows + 1], weights: dace.float64[columns]
+):
     for i in dace.map[0:rows:1]:
         for j in dace.map[0:columns:1]:
             for k in dace.map[offsets[i + 1] : entries : 1]:
-                out[k] = out[k] + weights[j] * (i + 1) + offsets[i]
+                out[i, j, k] = weights[j] * (i + 1) + offsets[i]
 
 
 @pytest.mark.parametrize("program", [weigh_rows, weigh_row_tails])
@@ -91,7 +95,7 @@ def test_mapcollapse_inner_range_from_array(program):
     """
 
     def run(sdfg: dace.SDFG) -> numpy.ndarray:
-        out = numpy.zeros(9)
+        out = numpy.zeros((4, 3, 9))
         offsets = numpy.array([0, 2, 2, 5, 9], dtype=numpy.int32)
         weights = numpy.array([1.0, 10.0, 100.0])
         sdfg(out=out, offsets=offsets, weights=weights, rows=4, columns=3, entries=9)
