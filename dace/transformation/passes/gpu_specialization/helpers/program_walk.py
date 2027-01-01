@@ -87,7 +87,7 @@ class Containers:
 
 
 class ProgramWalk(ABC):
-    """The walk over regions, loops, branches and jumps. A subclass picks its type of accesses, joined with ``|``."""
+    """Walks a program in execution order and tracks pending work. The subclass defines what an access is."""
 
     def __init__(self):
         self.container = Containers()
@@ -119,7 +119,7 @@ class ProgramWalk(ABC):
         return pending if scope is None else OrderedSet()
 
     def remains(self, accesses: Any) -> Pending:
-        """The work that the ``accesses`` of a condition or transition leave pending."""
+        """The pending work that evaluating a condition or transition adds. By default none."""
         return OrderedSet()
 
     def control_code(self, block: ControlFlowBlock) -> Any:

@@ -69,7 +69,7 @@ class KernelWalk(ProgramWalk):
         #: The visited nodes of each scope in walk order, and the barrier in front of a node
         self.order: dict[tuple[SDFGState, nodes.EntryNode | None], list[nodes.Node]] = {}
         self.node_waits: dict[tuple[SDFGState, nodes.EntryNode | None], dict[nodes.Node, SyncScope]] = {}
-        #: The widest barrier that all member threads reach at the current point, and why wider ones fail
+        #: The widest group whose threads all reach this point. ``divergence`` says why it is not wider.
         self.reached = Level.GRID
         self.divergence: str = ""
         #: The widest group that can conflict here. Map iterations are independent.
@@ -178,7 +178,7 @@ class KernelWalk(ProgramWalk):
                 continue
             if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
                 self.walk_block_map(state, node)
-            if self.accesses.has_barrier(state, node):
+            if self.accesses.has_barrier_tasklet(state, node):
                 pending = self.after_wait(pending, SyncScope.BLOCK)
             pending = pending | (self.after_wait(everything, SyncScope.BLOCK) if is_collective else everything)
         return pending
@@ -198,9 +198,9 @@ class KernelWalk(ProgramWalk):
             return self.repeat(lambda before: self.walk_scope(state, node, before), pending)
 
     def walk_block_map(self, state: SDFGState, entry: nodes.MapEntry) -> None:
-        """Walks a thread-block map that has collective accesses.
+        """Places barriers inside a thread-block map that has collective accesses.
 
-        The iterations are independent. A warp map or a tasklet with a barrier still needs a whole warp or block.
+        Iterations are independent, but warp maps and barrier tasklets still involve a whole warp or block.
         """
         if self.in_block_map or not any(access.collective for access in self.accesses.of(state, entry)):
             return

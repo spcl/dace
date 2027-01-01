@@ -69,7 +69,7 @@ class Accesses:
 
 @dataclass
 class NodeWait:
-    """A wait in a state for ``queue``. It runs after ``after`` and before ``consumers``, or at the end of the scope."""
+    """A wait inside a state. ``after`` runs before it, ``consumers`` run after it. ``queue`` is the work it waits for."""
 
     queue: Pending
     after: list[nodes.Node]
@@ -208,7 +208,7 @@ class QueuedWork(ProgramWalk):
         added: list[nodes.Node] = []
         for node in ordered_children(state, scope):
             host = self.by_host(node, state)
-            # An earlier wait also covers this node. An edge orders the node after that wait.
+            # An earlier wait already covers this node. Add an edge so the node runs after it.
             for wait in waits:
                 if self.conflict(host, wait.queue):
                     wait.consumers.append(node)
@@ -222,8 +222,8 @@ class QueuedWork(ProgramWalk):
             elif not added and isinstance(node, Sync) and node.scope in (SyncScope.STREAM, SyncScope.DEVICE):
                 queue = OrderedSet()
             elif isinstance(node, (nodes.EntryNode, nodes.NestedSDFG)):
-                # A wait inside can cover work from before the scope. It cannot cover nodes of this scope,
-                # because no edge orders the wait after them.
+                # A wait inside the scope cannot order nodes of this scope. So it covers work from before only if
+                # ``added`` is empty.
                 entering = OrderedSet() if added else queue
                 if isinstance(node, nodes.NestedSDFG):
                     after = self.walk_sdfg(node.sdfg, entering)
@@ -233,7 +233,7 @@ class QueuedWork(ProgramWalk):
                     queue = queue | after if added else after
                     added.append(node)
 
-        # Wait before the end of the scope frees memory that queued work uses
+        # The scope end frees host transients. Wait first if queued work still uses one.
         if self.uses_freed_memory(queue):
             waits.append(NodeWait(queue, added, []))
             return OrderedSet()

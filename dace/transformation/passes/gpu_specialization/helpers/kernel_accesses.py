@@ -53,7 +53,7 @@ PUSH, POP, TEND = "push to a queue", "pop from a queue", "tend a queue"
 
 
 class Level(IntEnum):
-    """A group of threads: the threads that agree on a value, meet in an element, or wait in one barrier."""
+    """A group of threads, from one thread to the whole grid."""
 
     THREAD = 0
     WARP = 1
@@ -92,7 +92,7 @@ class Access:
     where: str
     #: The widest group of threads that can meet in one element
     reach: Level
-    #: The surrounding thread-block and warp map, if each iteration always runs on the same thread or warp
+    #: The enclosing thread-block and warp maps. None if there is none, or if iterations may move between threads or warps.
     threads: Spread | None = None
     warps: Spread | None = None
     #: Indices that differ between map iterations: (schedule, map dimension, array, array dimension, index)
@@ -121,9 +121,9 @@ def barrier_between(first: Access, second: Access) -> Level:
 def stay_apart(
     first: Access, second: Access, schedule: dtypes.ScheduleType, spread: Spread | None, other: Spread | None
 ) -> bool:
-    """Whether two accesses meet in an element only within one thread (or warp).
+    """Whether both accesses hit an element only from the same thread (or warp).
 
-    This holds if both maps have the same range and both accesses use the same index per iteration.
+    Needs equal map ranges, and the same index in every map dimension with more than one iteration.
     """
     if spread is None or spread != other:
         return False
@@ -132,7 +132,7 @@ def stay_apart(
 
 @dataclass(frozen=True)
 class Fact:
-    """``target`` is computed from ``sources``. Its level is the lowest level of ``sources`` and ``limit``."""
+    """``target`` is computed from ``sources``. Threads agree on it only as widely as on every source, and at most ``limit``."""
 
     target: Any
     sources: tuple
@@ -341,12 +341,17 @@ class KernelAccesses:
         owner, name = container
         return Level.BLOCK if owner.arrays[name].storage == dtypes.StorageType.GPU_Shared else self.widest
 
-    def in_region(self, region: AbstractControlFlowRegion) -> OrderedSet:
-        """All accesses in ``region``."""
+    def control_reads(self, region: AbstractControlFlowRegion) -> OrderedSet:
+        """The reads of the conditions and transitions of ``region``."""
         found = self.reads(region.sdfg, control_names(region), region.label)
         if not isinstance(region, ConditionalBlock):
             for edge in region.edges():
                 found |= self.reads(region.sdfg, edge.data.read_symbols(), f"the end of {edge.src.label}")
+        return found
+
+    def in_region(self, region: AbstractControlFlowRegion) -> OrderedSet:
+        """All accesses in ``region``."""
+        found = self.control_reads(region)
         for block in region.nodes():
             if isinstance(block, SDFGState):
                 for node in children(block, None):
@@ -426,7 +431,7 @@ class KernelAccesses:
             )
         )
 
-    def has_barrier(self, state: SDFGState, node: nodes.Node) -> bool:
+    def has_barrier_tasklet(self, state: SDFGState, node: nodes.Node) -> bool:
         """Whether a tasklet in ``node`` contains a block barrier."""
         inside = [node]
         if isinstance(node, nodes.EntryNode):
@@ -512,7 +517,7 @@ class KernelAccesses:
             (key,) = moving
             step = begin.diff(symbols[key])
             if step.is_number and step != 0:
-                # Offset and step describe the index without the parameter name
+                # Store offset and step, not the expression: the two maps may name the parameter differently
                 yield (*self.axes[key], (sdfg, name), dim, str((begin.subs(symbols[key], 0), step)))
 
 

@@ -31,7 +31,7 @@ from dace.sdfg.scope import is_in_scope
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation import gpu_helpers
 from dace.transformation.passes.gpu_specialization.gpu_specialization_pipeline import GPUCodegenPreprocessPipeline
-from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import copy_site
+from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import copy_site, declares
 from dace.transformation.passes.gpu_specialization.insert_kernel_barriers import InsertKernelBarriers
 
 GPU_STREAM_EXPR = common.gpu_stream_expr(0)
@@ -451,8 +451,7 @@ class KernelSpec:
 
         kernel_const_data = sdutil.get_constant_data(kernel_map_entry, kernel_parent_state)
         kernel_const_symbols = sdutil.get_constant_symbols(kernel_map_entry, kernel_parent_state)
-        # A pointer argument is const only if the kernel only reads it. get_constant_symbols also returns written data
-        # that subsets name.
+        # get_constant_symbols also returns written arrays that appear in subsets. Their pointers are not const.
         written_pointers = {
             name
             for name, data in arglist.items()
@@ -495,7 +494,7 @@ class KernelSpec:
             self.grid_dims = [kernel_map_entry.map.range.size()[0], 1, 1]  # The map ranges over the blocks
         #: Whether the blocks of the grid wait for each other. Then the device must hold all of them.
         self.synchronizes_grid: bool = any(
-            isinstance(node, nodes.Tasklet) and CooperativeLaunch.full_class_path() in node.environments
+            isinstance(node, nodes.Tasklet) and declares(node, CooperativeLaunch)
             for node, _ in kernel_parent_state.scope_subgraph(kernel_map_entry).all_nodes_recursive()
         )
         self.grid_dims = codegen.distribute_over_chiplets(

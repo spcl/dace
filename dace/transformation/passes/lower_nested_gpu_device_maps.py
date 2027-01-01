@@ -17,7 +17,6 @@ from dace.sdfg.graph import SubgraphView
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
-    ConditionalBlock,
     ControlFlowBlock,
     SDFGState,
     StateSubgraphView,
@@ -113,9 +112,7 @@ def accesses_beside(
         elif isinstance(node, nodes.NestedSDFG):
             found |= accesses.to_enter(state, node)
             for region in node.sdfg.all_control_flow_regions():
-                found |= accesses.reads(node.sdfg, control_names(region), region.label)
-                for edge in region.edges() if not isinstance(region, ConditionalBlock) else []:
-                    found |= accesses.reads(node.sdfg, edge.data.read_symbols(), region.label)
+                found |= accesses.control_reads(region)
             for nested in node.sdfg.states():
                 found |= accesses_beside(accesses, nested, None, inner_maps)
         else:

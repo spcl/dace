@@ -38,11 +38,11 @@ from dace.sdfg.utils import concurrent_subgraphs, is_array_stream_view
 from dace.transformation import gpu_helpers, helpers
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import Level, declares
-from dace.transformation.passes.gpu_strided_maps import _wrap_in_map
+from dace.transformation.passes.gpu_strided_maps import wrap_in_map
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols, guard_block
 from dace.transformation.passes.lower_persistent_gpu_maps import (
+    has_block_share,
     is_run_by_every_thread,
-    is_shared_out,
     is_spread,
     is_spread_over_threads,
 )
@@ -66,7 +66,7 @@ def restrict_threads(state: SDFGState, component: OrderedSet, one_thread: bool, 
     call = helpers.nest_state_subgraph(state.sdfg, state, part, name=f"once_{state.label}")
     guarded = call
     if one_thread:
-        entry = _wrap_in_map(state, call, ["__dace_once"], ["0:1"], dtypes.ScheduleType.GPU_ThreadBlock)
+        entry = wrap_in_map(state, call, ["__dace_once"], ["0:1"], dtypes.ScheduleType.GPU_ThreadBlock)
     if one_thread and one_block:
         scope = state.scope_subgraph(entry)
         guarded = helpers.nest_state_subgraph(state.sdfg, state, scope, name=f"first_block_{state.label}")
@@ -88,7 +88,7 @@ def is_used_outside(state: SDFGState, component: OrderedSet, name: str) -> bool:
     )
 
 
-def who_needs(state: SDFGState, name: str) -> Level | None:
+def writer_level(state: SDFGState, name: str) -> Level | None:
     """Which threads must write ``name``: each thread, one per block, or one per grid. ``None`` for other storage."""
     desc = state.sdfg.arrays[name]
     if desc.storage == dtypes.StorageType.Register:
@@ -125,7 +125,7 @@ def combines_block_parts(state: SDFGState, component: OrderedSet) -> bool:
     parts = sorted(edge.data.data for edge in edges if edge.dst in component and is_block_part(state, edge.data.data))
     if not parts:
         return False
-    written = [edge for edge in edges if edge.src in component and who_needs(state, edge.data.data) == Level.GRID]
+    written = [edge for edge in edges if edge.src in component and writer_level(state, edge.data.data) == Level.GRID]
     if any(edge.data.wcr is None for edge in written):
         raise NotImplementedError(
             f"State {state.label} of a persistent kernel writes global memory from {parts[0]}. A map over the grid "
@@ -135,7 +135,7 @@ def combines_block_parts(state: SDFGState, component: OrderedSet) -> bool:
     return True
 
 
-def updates_global_memory(part: StateSubgraphView, state: SDFGState) -> bool:
+def must_run_once(part: StateSubgraphView, state: SDFGState) -> bool:
     """Whether ``part`` must not run twice: it uses a stream, or updates or rewrites global or pinned memory."""
     edges = OrderedSet(edge for node in part.nodes() for edge in state.all_edges(node) if not edge.data.is_empty())
     inside = [
@@ -148,7 +148,7 @@ def updates_global_memory(part: StateSubgraphView, state: SDFGState) -> bool:
         if isinstance(desc, data.Stream) or (memlet.wcr is not None and desc.storage in GRID_STORAGES):
             return True
     if any(isinstance(node, nodes.NestedSDFG) for node in part.nodes()):
-        return False  # Equal connector names do not show that an element changes
+        return False  # A nested SDFG may read one element of an array and write another. That is not an update.
     read = {edge.src.data for edge in edges if isinstance(edge.src, nodes.AccessNode)}
     written = {edge.dst.data for edge in edges if isinstance(edge.dst, nodes.AccessNode)}
     descs = [state.sdfg.arrays[name] for name in read & written]
@@ -168,10 +168,10 @@ def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bo
     if any(declares(tasklet, BlockBarrier, BlockCollective, QueueReset) for tasklet in inside):
         return False  # A whole block runs this part together
     results = [name for name in written if is_used_outside(state, component, name)]
-    needed = OrderedSet(who_needs(state, name) for name in results or written) - {None}
+    needed = OrderedSet(writer_level(state, name) for name in results or written) - {None}
     if not needed:
         return False
-    if len(needed) > 1 and updates_global_memory(part, state):
+    if len(needed) > 1 and must_run_once(part, state):
         raise NotImplementedError(
             f"State {state.label} of a persistent kernel: the part that writes {sorted(written)} pushes to a stream or "
             "updates memory, so it must run once. Several threads also need a value that it computes. Put the two into "
@@ -285,10 +285,10 @@ class RunSerialWorkOnce(ppl.Pass):
             for view in concurrent_subgraphs(state):
                 component = OrderedSet(view.nodes())
                 has_map = any(isinstance(node, nodes.MapEntry) for node in component)
-                if has_map or is_spread_over_threads(view) or is_shared_out(view):
+                if has_map or is_spread_over_threads(view) or has_block_share(view):
                     serial = [node for node in component if is_run_by_every_thread(state, node)]
                     for call in [node for node in serial if isinstance(node, nodes.NestedSDFG)]:
-                        if is_spread_over_threads(call.sdfg) or is_shared_out(call.sdfg):
+                        if is_spread_over_threads(call.sdfg) or has_block_share(call.sdfg):
                             forward_symbols(state, call, [BLOCK])
                             changed += self.run_once(call.sdfg)
                             changed += reset_own_streams(call.sdfg)

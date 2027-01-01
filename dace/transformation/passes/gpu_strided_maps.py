@@ -18,7 +18,7 @@ from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 
 
-def _wrap_in_map(
+def wrap_in_map(
     state: SDFGState,
     entry: nodes.CodeNode | nodes.MapEntry,
     params: list[str],
@@ -293,7 +293,7 @@ class LowerStridedGPUMaps(ppl.Pass):
             inner_range.append((begin + symbolic.pystr_to_symbolic(thread) * step, end, step * size))
         smap.range = subsets.Range(inner_range)
         smap.schedule = dtypes.ScheduleType.Sequential
-        outer = _wrap_in_map(state, entry, threads, outer_range, dtypes.ScheduleType.GPU_ThreadBlock)
+        outer = wrap_in_map(state, entry, threads, outer_range, dtypes.ScheduleType.GPU_ThreadBlock)
         _accumulate_per_thread(state, entry, outer)
 
     @staticmethod
@@ -306,7 +306,7 @@ class LowerStridedGPUMaps(ppl.Pass):
         smap.schedule = smap.schedule.replace(grid_strided=False)
         # The kernel: launched by the enclosing map, which takes over its launch attributes, with a grid sized by
         # occupancy (as many blocks as fit at once)
-        outer = _wrap_in_map(
+        outer = wrap_in_map(
             state,
             entry,
             [_fresh_name(state.sdfg, state, "grid")],

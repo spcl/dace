@@ -54,7 +54,7 @@ def is_run_by_every_thread(state: SDFGState, node: nodes.Node) -> bool:
     return True
 
 
-def is_shared_out(graph: SDFG | StateSubgraphView) -> bool:
+def has_block_share(graph: SDFG | StateSubgraphView) -> bool:
     """Whether ``graph`` has a tasklet in which each thread of the block does a part of the work."""
     return any(
         isinstance(node, nodes.Tasklet) and declares(node, BlockShare) for node, _ in graph.all_nodes_recursive()
@@ -201,7 +201,7 @@ def add_grid_position(call: nodes.NestedSDFG, kernel: nodes.Map) -> dict[str, st
     return ids
 
 
-def run_dynamic_thread_block_maps_per_thread(state: SDFGState, entry: nodes.MapEntry) -> bool:
+def sequentialize_dynamic_thread_block_maps(state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Makes dynamic thread-block maps below ``entry`` sequential. Returns whether static ones remain."""
     tblock = []
     for node, parent in state.scope_subgraph(entry).all_nodes_recursive():
@@ -237,7 +237,7 @@ def stride_device_maps(body: SDFG, ids: dict[str, str]) -> int:
             if len(entry.map.params) != 1:
                 raise NotImplementedError(f"The device map {entry.map.label} of a persistent kernel is not 1D")
             begin, end, step = entry.map.range[0]
-            if run_dynamic_thread_block_maps_per_thread(inner_state, entry):
+            if sequentialize_dynamic_thread_block_maps(inner_state, entry):
                 # One iteration per block. The thread-block maps share it between the threads.
                 first, stride = begin + blk * step, nblk * step
             else:
