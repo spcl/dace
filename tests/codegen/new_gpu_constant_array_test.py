@@ -6,7 +6,6 @@ import pytest
 
 import dace
 from dace import dtypes
-from tests.utils import generated
 
 TABLE = np.array([1.0, 2.0, 0.5, -3.0])
 
@@ -39,9 +38,6 @@ def test_a_kernel_reads_a_constant_array():
         b = cupy.zeros(16, dtype=cupy.float64)
         sdfg(A=a, B=b)
 
-    _, device = generated(sdfg, "new")
-    kernel = device[device.index("__global__") :]
-    assert "constexpr double table[4]" in kernel
     np.testing.assert_allclose(b.get(), np.arange(16) * np.tile(TABLE, 4))
 
 

@@ -9,7 +9,6 @@ as it found it -- on fresh device memory, a clean array of zeros with no error r
 These assert on emitted code, so they need a CUDA toolchain for neither compilation nor a run.
 """
 
-import contextlib
 import os
 import re
 
@@ -18,9 +17,9 @@ import pytest
 
 import dace
 import dace.libraries.standard as std
-from dace.codegen import common
 from dace.codegen.compiler import _get_or_eval
 from dace.libraries.standard.environments.cuda import CUDA
+from tests.utils import gpu_backend
 
 # (shape, reduced axes, output shape) for the two CUB entry points the expansion can reach:
 # a trailing-axes reduction lowers to DeviceSegmentedReduce, an all-axes one to DeviceReduce.
@@ -125,17 +124,6 @@ def test_the_recorded_error_is_the_first_one():
         f"an error is recorded without going through record_error, which overwrites whatever "
         f"was recorded before it: {[line.strip() for line in written]}"
     )
-
-
-@contextlib.contextmanager
-def gpu_backend(name: str):
-    """Selects the GPU backend. ``get_gpu_backend`` caches the backend."""
-    common.get_gpu_backend.cache_clear()
-    try:
-        with dace.config.set_temporary("compiler", "cuda", "backend", value=name):
-            yield
-    finally:
-        common.get_gpu_backend.cache_clear()
 
 
 # Reproducer (never remove): the CUB reduction did not compile with HIP (#2259)

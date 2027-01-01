@@ -7,7 +7,7 @@ import pytest
 
 import dace
 from dace import dtypes
-from dace.codegen import common
+from tests.utils import gpu_backend
 
 
 def warp_code(name: str, warps: str, backend: str) -> str:
@@ -28,14 +28,8 @@ def warp_code(name: str, warps: str, backend: str) -> str:
     for outer, inner in zip(entries, [*entries[1:], tasklet]):
         state.add_nedge(outer, inner, dace.Memlet())
     state.add_memlet_path(tasklet, *exits, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[w]"))
-    with dace.config.temporary_config():
-        dace.Config.set("compiler", "cuda", "implementation", value="new")
-        dace.Config.set("compiler", "cuda", "backend", value=backend)
-        common.get_gpu_backend.cache_clear()
-        try:
-            return next(code for code in sdfg.generate_code() if code.title == "CUDA").clean_code
-        finally:
-            common.get_gpu_backend.cache_clear()
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"), gpu_backend(backend):
+        return next(code for code in sdfg.generate_code() if code.title == "CUDA").clean_code
 
 
 @pytest.mark.parametrize("backend, lanes", (("cuda", 32), ("hip", 64)))

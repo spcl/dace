@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
+import contextlib
 import os
 import pathlib
 import urllib.parse
@@ -8,6 +9,7 @@ import urllib.request
 import numpy as np
 
 import dace
+from dace.codegen import common
 from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR, Sync, SyncScope
 from dace.transformation.pass_pipeline import Pipeline
 from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
@@ -21,6 +23,17 @@ def generated(sdfg: dace.SDFG, implementation: str) -> tuple[str, str]:
     with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
         code = sdfg.generate_code()
     return tuple("\n".join(obj.clean_code for obj in code if obj.title == title) for title in ("Frame", "CUDA"))
+
+
+@contextlib.contextmanager
+def gpu_backend(name: str):
+    """Selects the GPU backend. ``get_gpu_backend`` caches the backend."""
+    common.get_gpu_backend.cache_clear()
+    try:
+        with dace.config.set_temporary("compiler", "cuda", "backend", value=name):
+            yield
+    finally:
+        common.get_gpu_backend.cache_clear()
 
 
 def get_data_file(url, directory_name=None) -> str:

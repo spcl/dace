@@ -418,14 +418,10 @@ def device_sync_follows_callback(code: list) -> bool:
 
 
 @pytest.mark.new_gpu_codegen_only
-def test_gpu_callback_without_stream_is_fenced():
+@pytest.mark.parametrize("nested", (False, True))
+def test_gpu_callback_without_stream_is_fenced(nested: bool):
     # A device-wide sync orders the callback, as the new generator keeps its streams
-    assert device_sync_follows_callback(stream_unaware_callback_code(nested=False))
-
-
-@pytest.mark.new_gpu_codegen_only
-def test_gpu_callback_in_nested_sdfg_without_stream_is_fenced():
-    assert device_sync_follows_callback(stream_unaware_callback_code(nested=True))
+    assert device_sync_follows_callback(stream_unaware_callback_code(nested))
 
 
 def test_bad_closure():
@@ -1219,8 +1215,8 @@ if __name__ == "__main__":
     test_callback_samename()
     test_gpu_callback()
     test_gpu_callback_without_stream_warns()
-    test_gpu_callback_without_stream_is_fenced()
-    test_gpu_callback_in_nested_sdfg_without_stream_is_fenced()
+    test_gpu_callback_without_stream_is_fenced(False)
+    test_gpu_callback_without_stream_is_fenced(True)
     test_bad_closure()
     test_object_with_nested_callback()
     test_two_parameters_same_name()

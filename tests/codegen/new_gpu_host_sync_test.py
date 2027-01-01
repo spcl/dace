@@ -18,18 +18,18 @@ def add_kernel(state: dace.SDFGState, label: str, scalar, dst: str) -> None:
     state.add_memlet_path(tasklet, exit_node, state.add_write(dst), src_conn="o", memlet=dace.Memlet(f"{dst}[i]"))
 
 
-def scalar_readback_sdfg(name: str, num_kernels: int = 2) -> dace.SDFG:
-    """``gA[0]`` is copied to a host scalar, which ``num_kernels`` kernels take by value."""
+def scalar_readback_sdfg(name: str) -> dace.SDFG:
+    """``gA[0]`` is copied to a host scalar, which two kernels take by value."""
     sdfg = dace.SDFG(name)
     sdfg.add_array("gA", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
-    for idx in range(num_kernels):
+    for idx in range(2):
         sdfg.add_array(f"gB{idx}", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
     sdfg.add_scalar("s", dace.float64, storage=dtypes.StorageType.Register, transient=True)
 
     state = sdfg.add_state("readback")
     scalar = state.add_access("s")
     state.add_nedge(state.add_read("gA"), scalar, dace.Memlet("gA[0] -> [0]"))
-    for idx in range(num_kernels):
+    for idx in range(2):
         add_kernel(state, f"k{idx}", scalar, f"gB{idx}")
     sdfg.validate()
     return sdfg
