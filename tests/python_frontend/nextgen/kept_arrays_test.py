@@ -654,5 +654,13 @@ def test_kept_array_is_not_persistent():
     np.testing.assert_equal(KEPT, [np.arange(4.0) + 1.0, np.arange(4.0) + 11.0])
 
 
+def test_array_of_removed_map():
+    """Every iteration keeps an array of its own if automatic optimization removes the map around it."""
+    program = dace.program(auto_optimize=True)(array_of_map_iteration)
+    KEPT.clear()
+    program(np.arange(4.0))
+    np.testing.assert_equal(KEPT, [np.full(5, 0.0), np.full(5, 1.0)])
+
+
 if __name__ == "__main__":
     pytest.main([__file__])

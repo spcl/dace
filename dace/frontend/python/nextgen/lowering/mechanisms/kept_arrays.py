@@ -13,6 +13,8 @@ change if the program modifies the array. This has several consequences:
 - A function must receive the array of the program and not the object that another function returned, so the calls of the
   two functions are not combined (see :func:`~..rules.callbacks._merge`).
 - Changes of the array are not dead, even if nothing in the program reads them (see :func:`connect_kept_arrays`).
+- An array of a map iteration keeps memory of its own if a transformation turns the map into a loop (see
+  :func:`allocate_in_map_iterations`).
 
 Each of them is reported with a :class:`~dace.frontend.python.common.KeptArrayWarning`, which contains all consequences
 of one call for one array.
@@ -25,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from dace import data, dtypes
+from dace.codegen import shared_arrays
 from dace.config import Config
 from dace.frontend.python.nextgen.canonical.name_flow import name_flow
 from dace.frontend.python.nextgen.common import UnsupportedFeatureError
@@ -32,6 +35,8 @@ from dace.memlet import Memlet
 from dace.sdfg import nodes
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.analysis.schedule_tree.passes.common import names_read, names_written
+from dace.sdfg.sdfg import SDFG
+from dace.sdfg.state import SDFGState
 
 #: Methods of the containers of Python that store their arguments
 _STORING_METHODS = frozenset(
@@ -343,6 +348,32 @@ def allocate_kept_arrays(root: tn.ScheduleTreeRoot, state: Any) -> None:
             state.emitter.report_kept(
                 receiver, f'"{receiver.array}" is allocated in each call of the program, although it is persistent'
             )
+
+
+def allocate_in_map_iterations(sdfg: SDFG) -> None:
+    """
+    Requests memory of its own in every iteration of a map for the arrays of the iteration that Python functions receive.
+    Such an array belongs to the nested SDFG of the map. If a transformation removes the map or turns it into a loop, the
+    array moves to the surrounding SDFG, where one allocation would serve all iterations.
+
+    :param sdfg: The SDFG of the program, which is modified in place.
+    """
+    in_maps = [
+        each
+        for each in sdfg.all_sdfgs_recursive()
+        if each.parent_nsdfg_node is not None
+        and any(isinstance(stype, dtypes.callback) for stype in each.symbols.values())
+        and each.parent.entry_node(each.parent_nsdfg_node) is not None
+    ]
+    if not in_maps:
+        return
+    for owner, name in shared_arrays.find_shared_arrays(sdfg):
+        if not any(owner is each for each in in_maps) or not owner.arrays[name].lifetime.is_automatic:
+            continue
+        # The nested SDFG is the innermost region around all uses if a state outside of loops and branches uses the array
+        states = (block for block in owner.nodes() if isinstance(block, SDFGState))
+        if any(node.data == name for state in states for node in state.data_nodes()):
+            owner.arrays[name].lifetime = dtypes.AllocationLifetime.Region(levels_up=0)
 
 
 def _is_returned_object(name: str, root: tn.ScheduleTreeRoot) -> bool:

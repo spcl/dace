@@ -1926,11 +1926,14 @@ class DaceProgram(pycommon.SDFGConvertible):
                 # then converted back to an SDFG. Simplification and validation are
                 # left to the caller (``_parse``), which applies them either way.
                 stree = self._schedule_tree_from_closure(parsed_ast, closure, argtypes, removed_args)
+                from dace.frontend.python.nextgen.lowering.mechanisms import kept_arrays  # Imports this module
+
                 if self._interpreted is not None:
                     from dace.frontend.python.nextgen import late_failures  # Imports this module
 
                     self._statement_locations = late_failures.statement_locations(stree)
                 sdfg = stree.as_sdfg(validate=False, simplify=False)
+                kept_arrays.allocate_in_map_iterations(sdfg)
                 # The tree contains all global symbols that the function could use, and the parameters of its maps
                 used = RemoveUnusedSymbols().used_symbols(sdfg)
                 used.update(*(edge.data.assignments for edge in sdfg.all_interstate_edges()))
