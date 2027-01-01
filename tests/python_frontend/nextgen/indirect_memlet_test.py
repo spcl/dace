@@ -126,8 +126,34 @@ def test_indirect_nonaffine_fallback():
     assert len(_nodes_of_type(tree, tn.PythonCallbackNode)) >= 1
 
 
+def test_indirect_write_with_fixed_positions():
+    """
+    The subset of an indirect write can only name symbols. Next to the index that is read in the tasklet, it contains
+    the value of a variable that is known when compiling, and a symbol for a scalar that is read from an array once.
+    """
+
+    def writes(a: dace.float64[20, 20], positions: dace.int64[2]):
+        constant = 5
+        read_once = positions[0]
+        row = 2
+        for i in range(2):
+            row = positions[1] + i
+        a[row, constant] = 1
+        a[row, read_once] = 2
+
+    tree = nextgen.parse_program(dace.program(writes))  # Verifies the tree
+    assert not _nodes_of_type(tree, tn.PythonCallbackNode)
+
+    positions = np.array([7, 3])
+    expected, result = np.zeros((20, 20)), np.zeros((20, 20))
+    writes(expected, positions)
+    dace.program(writes)(result, positions)
+    assert np.array_equal(result, expected)
+
+
 if __name__ == "__main__":
     test_spmv_structure()
     test_spmv_execution()
     test_indirect_read_plain_map()
     test_indirect_nonaffine_fallback()
+    test_indirect_write_with_fixed_positions()

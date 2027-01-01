@@ -879,9 +879,12 @@ def lower_indirect_write(
     """
     if not isinstance(target.value, (ast.Name, ast.Attribute)):
         return False
-    reads = indirect_index_reads(target, state)
-    if not reads:
+    if not indirect_index_reads(target, state):
         return False
+    # The subset of the write can only name symbols: a scalar that never changes, which is not read in the tasklet
+    # (see ``indirect_index_reads``), becomes one
+    target = promote_index_reads(target, state)
+    reads = indirect_index_reads(target, state)
     base_access = resolve_access(target.value, state)
     if base_access is None or isinstance(base_access.descriptor.dtype, dtypes.pyobject):
         raise state.context.unsupported(
@@ -953,10 +956,15 @@ def _indirect_write_subset(
         if any(id(read) in identifiers for read in reads):
             ranges.append((0, extent - 1, 1))
             continue
-        try:
-            index = symbolic_expression(resolve_symbol_names(element, state))
-        except Exception:
-            return base_access.subset  # Not symbolizable: keep the safe over-approximation
+        # A variable with a compile-time value is not read (``k = 5``), and the subset can only name symbols
+        inferred = state.inference.infer(element)
+        if inferred.kind in ("symbolic", "constant"):
+            index = symbolic.pystr_to_symbolic(inferred.value)
+        else:
+            try:
+                index = symbolic_expression(resolve_symbol_names(element, state))
+            except Exception:
+                return base_access.subset  # Not symbolizable: keep the safe over-approximation
         index = wrap_scalar_index(index, extent, state.context.is_nonnegative)
         ranges.append((index, index, 1))
     return subsets.Range(ranges)
