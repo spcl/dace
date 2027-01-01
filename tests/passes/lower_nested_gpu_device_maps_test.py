@@ -491,6 +491,32 @@ def test_a_gpu_map_behind_a_sequential_map_is_absorbed(sequential_scope):
     assert kernel_entry(sdfg).map.params == ["__k", "__j"]
 
 
+# Reproducer (never remove): the split made the plain write ``B[i] = 0`` an add, so B was never cleared (#2259 review 11)
+def test_a_split_keeps_a_plain_write_beside_a_sum_plain():
+    N = dace.symbol("N")
+
+    @dace.program
+    def clear_and_sum(A: dace.float64[N, N], B: dace.float64[N]):
+        for i in dace.map[0:N]:
+            B[i] = 0.0
+            for j in dace.map[0:N]:
+                B[i] += A[i, j]
+
+    sdfg = clear_and_sum.to_sdfg(simplify=True)
+    sdfg.apply_gpu_transformations()
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, dace.nodes.MapEntry):
+            node.map.schedule = dace.ScheduleType.GPU_Device
+    lower(sdfg)
+    writes = [
+        edge.data.wcr
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.Tasklet) and "0.0" in node.code.as_string
+        for edge in state.out_edges(node)
+    ]
+    assert writes == [None]
+
+
 # Reproducer (never remove): the merged range of 0:64 and 0:J was 0:J, so a small J dropped iterations (#2259 review 10)
 def test_sibling_ranges_with_a_constant_and_a_symbolic_end_keep_all_iterations():
     sdfg = build_outer_with_two_sibling_inner_gpu_kernels(("0:64", "0:J"))
@@ -905,6 +931,7 @@ def test_a_range_with_a_host_map_parameter_runs():
 
 
 if __name__ == "__main__":
+    test_a_split_keeps_a_plain_write_beside_a_sum_plain()
     test_sibling_ranges_with_a_constant_and_a_symbolic_end_keep_all_iterations()
     test_the_sum_of_a_nested_map_is_stored()
     test_maps_do_not_share_a_kernel_that_reads_their_sum_in_private_memory()
