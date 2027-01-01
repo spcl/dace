@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """This module initializes the inter-state transformations package."""
 
 from .block_fusion import BlockFusion
@@ -13,7 +13,6 @@ from .state_elimination import (
     SymbolAliasPromotion,
     HoistState,
 )
-from .gpu_transform_sdfg import GPUTransformSDFG
 from .sdfg_nesting import NestSDFG, InlineSDFG, InlineTransients, RefineNestedAccess
 from .loop_unroll import LoopUnroll
 from .loop_overwrite_elimination import LoopOverwriteElimination

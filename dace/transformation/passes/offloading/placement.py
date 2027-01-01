@@ -1,0 +1,239 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Decides where each container is stored and where the program copies it.
+
+The pass visits the blocks in program order and tracks which side holds the current value of each container. If a block
+needs a container on the other side, the pass inserts a copy before it. These rules apply:
+
+* State: kernels need their containers on the device. Host code needs them on the host.
+* Loop: the copies for first uses run once, before the loop. Each iteration, also one that ends in ``break`` or
+  ``continue``, leaves a container on the side where the loop started. A container without a side goes to its home.
+* Conditional: all branches leave a container on the same side. With an ``else``, the first branch that reaches the end
+  picks the side. Without an ``else``, the container stays on the side from before the conditional.
+* Optional container: a conditional does not change its side, because it may be None outside the branch.
+* Return and end of the SDFG: each container that outlives the call goes back to its home.
+
+For example, ``A`` is stored on the host. A loop runs a kernel and a Python callback, and both write ``A``. The pass
+inserts four copies::
+
+    copy A -> gpu_A
+    for t in range(T):
+        kernel(gpu_A)
+        copy gpu_A -> A
+        callback(A)
+        copy A -> gpu_A  # for the next iteration
+    copy gpu_A -> A
+"""
+
+from collections.abc import Iterable
+
+from ordered_set import OrderedSet
+
+import dace.transformation.passes.offloading.offloading_helpers as helpers
+from dace import dtypes
+from dace.libraries.standard.helper import CPU_RESIDENT_STORAGES
+from dace.sdfg import SDFG, SDFGState
+from dace.sdfg.state import (
+    AbstractControlFlowRegion,
+    BreakBlock,
+    ConditionalBlock,
+    ContinueBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    LoopRegion,
+    ReturnBlock,
+)
+from dace.transformation.passes.offloading.full_overwrite import overwrites_all_elements
+from dace.transformation.passes.offloading.locations import Wants
+from dace.transformation.passes.offloading.twins import Copy, Twins, place_views_and_streams
+
+#: The side of each container: True for the device, False for the host.
+Where = dict[str, bool]
+
+
+class Placement:
+    """Places the containers of one SDFG. ``wants`` lists the containers that each state needs on each side."""
+
+    def __init__(self, sdfg: SDFG, wants: dict[SDFGState, Wants]) -> None:
+        self.sdfg = sdfg
+        self.wants = wants
+        self.twins = Twins(sdfg)
+        self.initial: Where = self.homes(
+            name for name, desc in sdfg.arrays.items() if not desc.transient and helpers.is_array(name, sdfg)
+        )
+        # The pass never moves these containers:
+        # * A transient that only one kernel uses. Code generation picks its storage.
+        # * Shared memory and registers that no state needs on the device.
+        on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
+        self.scope_local = OrderedSet(
+            name
+            for name, users in helpers.kernels_touching(sdfg).items()
+            if sdfg.arrays[name].transient and len(users) == 1 and users[0] is not None
+        ) | OrderedSet(
+            name
+            for name, desc in sdfg.arrays.items()
+            if desc.storage in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register) and name not in on_device
+        )
+        self.fixed_storage = OrderedSet(self.scope_local)
+        self.copies: list[Copy] = []
+        # An argument is copied at the entry of the SDFG if no loop or branch comes before its first use.
+        # ``GPUPersistentKernel`` needs kernels without copies between them.
+        self.seen: OrderedSet[str] = OrderedSet()
+        self.at_entry = True
+        # The home of a transient that outlives the call is the side of its first use.
+        first: Where = {}
+        self.first_uses(sdfg, first)
+        for name, on_gpu in first.items():
+            desc = sdfg.arrays[name]
+            if desc.transient and desc.lifetime.outlives_sdfg and name not in self.scope_local:
+                self.place_transient(name, on_gpu)
+                self.initial[name] = on_gpu
+
+    def apply(self) -> None:
+        """Renames the accesses and inserts the copies."""
+        where, last = self.walk(self.sdfg, dict(self.initial), {})
+        if where is not None:
+            self.move(where, self.initial, self.sdfg, last, before=False)
+        self.twins.insert_copies(self.copies)
+        place_views_and_streams(self.sdfg)
+
+    def walk(self, region: ControlFlowRegion, where: Where, loop_entry: Where) -> tuple[Where | None, ControlFlowBlock]:
+        """Visits the blocks of ``region`` and plans their copies.
+
+        :param where: The sides at the start of ``region``.
+        :param loop_entry: The sides at the start of the loop around ``region``.
+        :return: The sides at the end, or None if no path reaches it, and the last block.
+        """
+        blocks = list(region.bfs_nodes())
+        current: Where | None = where
+        for index, block in enumerate(blocks):
+            assert current is not None
+            reads = self.edge_reads(region, block)
+            if reads:  # the edge is host code: copy after the previous block
+                self.move(current, dict.fromkeys(reads, False), region, blocks[index - 1], before=False)
+                for edge in region.in_edges(block):
+                    edge.data.replace_dict(self.twins.host_names(reads), replace_keys=False)
+            if isinstance(block, SDFGState):
+                self.visit_state(region, block, current)
+            elif isinstance(block, ReturnBlock):
+                self.move(current, self.initial, region, block, before=True)
+                return None, block
+            elif isinstance(block, (BreakBlock, ContinueBlock)):
+                self.move(current, {**self.homes(current), **loop_entry}, region, block, before=True)
+                return None, block
+            elif isinstance(block, ConditionalBlock):
+                current = self.visit_conditional(region, block, current, loop_entry)
+            elif isinstance(block, LoopRegion):
+                self.visit_loop(region, block, current)
+            elif isinstance(block, ControlFlowRegion):
+                current, _ = self.walk(block, current, loop_entry)
+            if current is None:
+                region.remove_nodes_from(blocks[index + 1 :])  # no path reaches them
+                return None, block
+            self.at_entry = self.at_entry and isinstance(block, SDFGState)
+        return current, blocks[-1]
+
+    def visit_state(self, region: ControlFlowRegion, state: SDFGState, where: Where) -> None:
+        wants = self.wants[state]
+        for name in wants.gpu:
+            accesses = [node for node in state.data_nodes() if node.data == name]
+            if where.get(name) is False and len(accesses) == 1 and state.out_degree(accesses[0]) == 0:
+                if overwrites_all_elements(state, accesses[0]):
+                    where[name] = True  # the state overwrites all elements, so no copy
+        self.move(where, wants.sides(), region, state, before=True)
+        self.seen |= OrderedSet(node.data for node in state.data_nodes())
+        self.twins.rename_in_state(state, where)
+
+    def visit_loop(self, region: ControlFlowRegion, loop: LoopRegion, where: Where) -> None:
+        reads = helpers.header_reads(self.sdfg, loop)
+        entry: Where = {}
+        self.first_uses(loop, entry)
+        self.move(where, entry, region, loop, before=True)
+        loop.replace_meta_accesses(self.twins.host_names(reads))
+        body_end, last = self.walk(loop, dict(where), dict(where))
+        if body_end is not None:
+            self.move(body_end, {**self.homes(body_end), **where}, loop, last, before=False)
+
+    def visit_conditional(
+        self, region: ControlFlowRegion, block: ConditionalBlock, where: Where, loop_entry: Where
+    ) -> Where | None:
+        reads = helpers.header_reads(self.sdfg, block)
+        self.move(where, dict.fromkeys(reads, False), region, block, before=True)
+        block.replace_meta_accesses(self.twins.host_names(reads))
+        exits = []
+        for _, branch in block.branches:
+            end, last = self.walk(branch, dict(where), loop_entry)
+            if end is not None:
+                exits.append((branch, end, last))
+        exhaustive = block.branches[-1][0] is None
+        if exhaustive and not exits:
+            return None
+        meeting: Where = dict(exits[0][1]) if exhaustive else dict(where)
+        meeting |= {name: on_gpu for name, on_gpu in where.items() if self.sdfg.arrays[name].optional}
+        for _, end, _ in exits:
+            for name, on_gpu in self.homes(end).items():
+                meeting.setdefault(name, on_gpu)
+        # A container that a branch never used is still at home and may hold data there.
+        for branch, end, last in exits:
+            self.move({**self.homes(meeting), **end}, meeting, branch, last, before=False)
+        return meeting
+
+    def first_uses(self, region: AbstractControlFlowRegion, entry: Where) -> None:
+        """Adds to ``entry`` the side of the first use of each container. Skips optional containers in branches."""
+        for name in helpers.header_reads(self.sdfg, region):
+            entry.setdefault(name, False)
+        if isinstance(region, ConditionalBlock):
+            in_branches: Where = {}
+            for _, branch in region.branches:
+                self.first_uses(branch, in_branches)
+            for name, on_gpu in in_branches.items():
+                if not self.sdfg.arrays[name].optional:
+                    entry.setdefault(name, on_gpu)
+            return
+        for block in region.bfs_nodes():
+            for name in self.edge_reads(region, block):
+                entry.setdefault(name, False)
+            if isinstance(block, SDFGState):
+                for name, on_gpu in self.wants[block].sides().items():
+                    entry.setdefault(name, on_gpu)
+            elif isinstance(block, AbstractControlFlowRegion):
+                self.first_uses(block, entry)
+
+    def move(
+        self, where: Where, targets: Where, region: ControlFlowRegion, block: ControlFlowBlock, before: bool
+    ) -> None:
+        """Plans a copy next to ``block`` for each container of ``targets`` that is on the other side. A transient
+        without a side needs no copy. This use decides its home."""
+        moved: dict[tuple[bool, bool], OrderedSet[str]] = {}
+        for name, on_gpu in targets.items():
+            if name in self.scope_local:
+                continue
+            current = where.get(name)
+            first = before and region is self.sdfg and self.at_entry and name in self.initial and name not in self.seen
+            self.seen.add(name)
+            if current is None and name in self.fixed_storage:  # another branch placed it, so here it is at home
+                current = helpers.is_array_stored_on_GPU(self.sdfg, name)
+            where[name] = on_gpu
+            if current is None:
+                self.place_transient(name, on_gpu)
+            elif current != on_gpu:
+                moved.setdefault((on_gpu, first), OrderedSet()).add(name)
+        for (to_gpu, first), names in moved.items():
+            self.copies.append(Copy(region, region.start_block if first else block, before, names, to_gpu))
+
+    def homes(self, names: Iterable[str]) -> Where:
+        return {name: helpers.is_array_stored_on_GPU(self.sdfg, name) for name in names}
+
+    def place_transient(self, name: str, on_gpu: bool) -> None:
+        desc = self.sdfg.arrays[name]
+        if not desc.transient or name in self.fixed_storage:
+            return
+        if on_gpu:
+            desc.storage = dtypes.StorageType.GPU_Global
+        elif desc.storage not in CPU_RESIDENT_STORAGES:
+            desc.storage = dtypes.StorageType.Default
+        self.fixed_storage.add(name)
+
+    def edge_reads(self, region: ControlFlowRegion, block: ControlFlowBlock) -> OrderedSet[str]:
+        """The arrays that the interstate edges into ``block`` read."""
+        reads = helpers.interstate_reads(self.sdfg, region.in_edges(block))
+        return OrderedSet(name for name in reads if helpers.is_array(name, self.sdfg))

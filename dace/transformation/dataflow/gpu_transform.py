@@ -22,16 +22,6 @@ class GPUTransformMap(transformation.SingleStateTransformation):
 
     fullcopy = Property(category="Memory", desc="Copy whole arrays rather than used subset", dtype=bool, default=False)
 
-    toplevel_trans = Property(category="Memory", desc="Make all GPU transients top-level", dtype=bool, default=False)
-
-    register_trans = Property(
-        category="Memory", desc="Make all transients inside GPU maps registers", dtype=bool, default=False
-    )
-
-    sequential_innermaps = Property(
-        category="Scheduling", desc="Make all internal maps Sequential", dtype=bool, default=False
-    )
-
     map_entry = transformation.PatternNode(nodes.MapEntry)
 
     import dace.libraries.standard as stdlib  # Avoid import loop
@@ -94,21 +84,17 @@ class GPUTransformMap(transformation.SingleStateTransformation):
     def apply(self, graph: SDFGState, sdfg: SDFG):
         if self.expr_index == 0:
             map_entry = self.map_entry
+            # Code generation gives inner maps the same default. A tile in GPU_Shared memory needs thread-block maps
+            for _, inner in helpers.get_internal_scopes(graph, map_entry, immediate=True):
+                if isinstance(inner, nodes.MapEntry) and inner.map.schedule == dtypes.ScheduleType.Default:
+                    inner.map.schedule = dtypes.ScheduleType.GPU_ThreadBlock
+            map_entry.map.schedule = dtypes.ScheduleType.GPU_Device  # also if the map is small
             nsdfg_node = helpers.nest_state_subgraph(sdfg, graph, graph.scope_subgraph(map_entry))
         else:
             cnode = self.reduce
             nsdfg_node = helpers.nest_state_subgraph(sdfg, graph, SubgraphView(graph, [cnode]))
 
-        # Avoiding import loops
-        from dace.transformation.interstate import GPUTransformSDFG
-
-        transformation = GPUTransformSDFG()
-        transformation.setup_match(sdfg, 0, -1, {}, 0)
-        transformation.register_trans = self.register_trans
-        transformation.sequential_innermaps = self.sequential_innermaps
-        transformation.toplevel_trans = self.toplevel_trans
-
-        transformation.apply(nsdfg_node.sdfg, nsdfg_node.sdfg)
+        nsdfg_node.sdfg.apply_gpu_transformations(validate=False)
 
         # Inline back as necessary
         sdfg.simplify()

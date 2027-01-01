@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.interstate import GPUTransformSDFG
 
 
 def _gpu_sdfg(name: str = "drain_probe") -> dace.SDFG:
@@ -25,7 +24,7 @@ def _gpu_sdfg(name: str = "drain_probe") -> dace.SDFG:
         dict(out=dace.Memlet("A[i]")),
         external_edges=True,
     )
-    sdfg.apply_transformations(GPUTransformSDFG)
+    sdfg.apply_gpu_transformations()
     return sdfg
 
 

@@ -1842,31 +1842,33 @@ def data_bound_symbols(sdfg: SDFG) -> set[str]:
     }
 
 
-def get_next_nonempty_states(sdfg: SDFG, state: SDFGState) -> set[SDFGState]:
+def get_next_nonempty_states(sdfg: SDFG, state: SDFGState) -> set[ControlFlowBlock]:
     """
-    From the given state, return the next set of states that are reachable
-    in the SDFG, skipping empty states. Traversal stops at the non-empty
-    state.
+    From the given state, return the next set of blocks that are reachable
+    in the SDFG, skipping empty states. Traversal stops at the first block
+    that is not an empty state.
 
     This function is used to determine whether synchronization should happen
     at the end of a GPU state.
 
     :param sdfg: The SDFG that contains the state.
     :param state: The state to start from.
-    :return: A set of reachable non-empty states.
+    :return: A set of reachable blocks without the empty states.
     """
-    result: set[SDFGState] = set()
+    result: set[ControlFlowBlock] = set()
 
     # Traverse children until states are not empty
     for succ in state.parent_graph.successors(state):
         result |= set(
             dfs_conditional(
-                state.parent_graph, sources=[succ], condition=lambda parent, _: parent.number_of_nodes() == 0
+                state.parent_graph,
+                sources=[succ],
+                condition=lambda parent, _: isinstance(parent, SDFGState) and parent.is_empty(),
             )
         )
 
     # Filter out empty states
-    result = {s for s in result if not s.number_of_nodes() == 0}
+    result = {s for s in result if not (isinstance(s, SDFGState) and s.is_empty())}
 
     return result
 

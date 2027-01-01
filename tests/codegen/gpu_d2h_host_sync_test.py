@@ -14,6 +14,7 @@ import re
 
 import dace
 from dace import dtypes
+from dace.sdfg.state import LoopRegion
 
 COPY = r"Memcpy(?:2D)?Async\("
 SYNC = r"StreamSynchronize\("
@@ -134,8 +135,27 @@ def test_a_device_to_device_copy_does_not_wait_on_the_host():
     assert not re.search(r"DeviceToHost", code), "the device-to-device fixture emitted a host copy after all"
 
 
+# Reproducer (never remove): the wait for a copy into a host tasklet stopped code generation in a loop (#2553)
+def test_a_device_to_host_copy_in_a_loop_generates_code():
+    sdfg = dace.SDFG("d2h_in_loop")
+    sdfg.add_array("A", [20], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("B", [20], dace.float64, storage=dtypes.StorageType.CPU_Heap)
+    sdfg.add_scalar("s", dace.float64, storage=dtypes.StorageType.CPU_Heap, transient=True)
+    loop = LoopRegion("loop", "k < 20", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("copy", is_start_block=True)
+    s = state.add_access("s")
+    tasklet = state.add_tasklet("host", {"x"}, {"y"}, "y = x")
+    state.add_edge(state.add_read("A"), None, s, None, dace.Memlet("A[k]"))
+    state.add_edge(s, None, tasklet, "x", dace.Memlet("s[0]"))
+    state.add_edge(tasklet, "y", state.add_write("B"), None, dace.Memlet("B[k]"))
+    sdfg.validate()
+    assert re.search(COPY + r"[^;]*DeviceToHost[^;]*\);(?s:.*?)" + SYNC, generated_code(sdfg))
+
+
 if __name__ == "__main__":
     test_a_device_to_host_copy_is_synchronized_before_its_host_reader()
     test_the_synchronization_names_the_stream_the_copy_was_issued_on()
     test_pinned_destinations_are_synchronized_too()
     test_a_device_to_device_copy_does_not_wait_on_the_host()
+    test_a_device_to_host_copy_in_a_loop_generates_code()

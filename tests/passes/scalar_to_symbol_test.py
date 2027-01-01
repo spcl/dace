@@ -1008,6 +1008,28 @@ def test_promoted_scalar_renames_symbolic_uses_in_nested_sdfg():
     assert list(h[8:11]) == [0, 1, 2]
 
 
+# Reproducer (never remove): a scalar in a kernel was no longer promoted if it is copied to device memory (review of #2553)
+@pytest.mark.parametrize("in_kernel", (True, False))
+def test_scalar_copied_to_device_memory_is_promoted_only_in_a_kernel(in_kernel):
+    """A host tasklet cannot write to the device, so the copy of a host scalar must stay."""
+    body = dace.SDFG("body")
+    body.add_array("B", [1], dace.float64, storage=dace.StorageType.GPU_Global)
+    body.add_scalar("s", dace.int64, transient=True)
+    state = body.add_state()
+    scalar = state.add_access("s")
+    state.add_edge(state.add_tasklet("one", {}, {"o"}, "o = 1"), "o", scalar, None, dace.Memlet("s[0]"))
+    state.add_nedge(scalar, state.add_write("B"), dace.Memlet("s[0] -> [0]"))
+    if in_kernel:
+        sdfg = dace.SDFG("outer")
+        sdfg.add_array("B", [20], dace.float64, storage=dace.StorageType.GPU_Global)
+        outer = sdfg.add_state()
+        entry, exit_node = outer.add_map("kernel", {"i": "0:20"}, schedule=dace.ScheduleType.GPU_Device)
+        call = outer.add_nested_sdfg(body, {}, {"B"})
+        outer.add_nedge(entry, call, dace.Memlet())
+        outer.add_memlet_path(call, exit_node, outer.add_write("B"), src_conn="B", memlet=dace.Memlet("B[i]"))
+    assert scalar_to_symbol.find_promotable_scalars(body) == ({"s"} if in_kernel else set())
+
+
 if __name__ == "__main__":
     test_find_promotable()
     test_promote_simple()
@@ -1046,3 +1068,5 @@ if __name__ == "__main__":
     test_promoted_transient_stays_out_of_the_signature()
     test_promoted_indirection_keeps_write_conflict_resolution()
     test_promoted_scalar_renames_symbolic_uses_in_nested_sdfg()
+    for in_kernel in (True, False):
+        test_scalar_copied_to_device_memory_is_promoted_only_in_a_kernel(in_kernel)

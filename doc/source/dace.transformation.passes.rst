@@ -1,7 +1,23 @@
+.. Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+
 .. _available_passes:
 
 Available Passes
 ================
+
+
+Accelerator Offloading
+----------------------
+
+.. automodule:: dace.transformation.passes.offloading.prepare_for_offloading
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+.. automodule:: dace.transformation.passes.offloading.offload_to_gpu
+   :members:
+   :undoc-members:
+   :show-inheritance:
 
 
 Scalar-to-Symbol Promotion
@@ -68,6 +84,15 @@ Memlet Consolidation
 --------------------
 
 .. automodule:: dace.transformation.passes.consolidate_edges
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+
+Constant Table Folding
+----------------------
+
+.. automodule:: dace.transformation.passes.fold_constant_tables
    :members:
    :undoc-members:
    :show-inheritance:

@@ -1,10 +1,9 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
 import pytest
 
 import dace
 from dace.memlet import Memlet
-from dace.transformation.interstate import GPUTransformSDFG
 
 
 @pytest.mark.gpu
@@ -42,7 +41,10 @@ def test_blockreduce():
 
     Adata = np.random.rand(128).astype(np.float32)
     Bdata = np.random.rand(2).astype(np.float32)
-    sdfg.apply_transformations(GPUTransformSDFG, options={"sequential_innermaps": False})
+    sdfg.apply_gpu_transformations()
+    # The offload makes everything inside a kernel Sequential; the block-wide reduce needs a thread-block map.
+    mei.map.schedule = dace.ScheduleType.GPU_ThreadBlock
+    red.schedule = dace.ScheduleType.Default
     sdfg(A=Adata, B=Bdata)
 
     B_regression = np.zeros(2, dtype=np.float32)

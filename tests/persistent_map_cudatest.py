@@ -7,6 +7,8 @@ import scipy
 import dace
 from dace import nodes
 from dace.dtypes import ScheduleType
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 
 W = dace.symbol("W")
 H = dace.symbol("H")
@@ -29,6 +31,12 @@ def spmv(
                 out = a * in_x
 
 
+def offload_with_the_outer_map_as_kernel(sdfg: dace.SDFG) -> None:
+    """The maps of one iteration around the others are meant to be kernels, not loops that launch them."""
+    ppl.Pipeline([PrepareForOffloading(small_map_size=0), OffloadToGPU()]).apply_pass(sdfg, {})
+    sdfg.simplify()
+
+
 def use_persistent_dynamic_schedules(sdfg: dace.SDFG) -> None:
     for state in sdfg:
         for scope in state.nodes():
@@ -45,7 +53,7 @@ def use_persistent_dynamic_schedules(sdfg: dace.SDFG) -> None:
 @pytest.mark.gpu
 def test_persistent_dynamic_map():
     sdfg = spmv.to_sdfg()
-    sdfg.apply_gpu_transformations()
+    offload_with_the_outer_map_as_kernel(sdfg)
     use_persistent_dynamic_schedules(sdfg)
     verify(sdfg)
 
@@ -60,7 +68,7 @@ def test_persistent_dynamic_map_with_step():
                     a[i, j] += 1
 
     sdfg = stepped.to_sdfg()
-    sdfg.apply_gpu_transformations()
+    offload_with_the_outer_map_as_kernel(sdfg)
     use_persistent_dynamic_schedules(sdfg)
     a = np.zeros((100000, 10), dtype=np.float32)
     sdfg(a=a, H=a.shape[0], W=a.shape[1])
@@ -72,7 +80,7 @@ def test_persistent_dynamic_map_with_step():
 @pytest.mark.gpu
 def test_persistent_default():
     sdfg = spmv.to_sdfg()
-    sdfg.apply_gpu_transformations()
+    offload_with_the_outer_map_as_kernel(sdfg)
 
     for state in sdfg:
         for scope in state.nodes():

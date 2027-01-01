@@ -1,4 +1,4 @@
-# Copyright 2019-2025 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 import dace
 from dace import nodes as dace_nodes
 from dace.transformation.helpers import isolate_nested_sdfg
@@ -539,3 +539,49 @@ def test_multi_path_islolation():
     assert {"A", "T3", "T2", "T4", "B"} == {n.data for n in post_ac_nodes}
     assert len(post_me_nodes) == 2
     assert all(me.map.label.startswith("comp_post") for me in post_me_nodes)
+
+
+# Reproducer (never remove): an access node behind an ordering edge was alone in its new state (review of #2553)
+def test_a_data_node_behind_an_ordering_edge_is_not_isolated():
+    sdfg = dace.SDFG("ordered_data")
+    state = sdfg.add_state(is_start_block=True)
+    for name in "ABCD":
+        sdfg.add_array(name, [10], dace.float64)
+    nsdfg_node = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    source = state.add_read("A")
+    state.add_edge(source, None, nsdfg_node, "A", dace.Memlet("A[0:10]"))
+    state.add_edge(nsdfg_node, "B", state.add_write("B"), None, dace.Memlet("B[0:10]"))
+    state.add_nedge(source, nsdfg_node, dace.Memlet())
+    state.add_nedge(state.add_read("C"), nsdfg_node, dace.Memlet())
+    state.add_nedge(nsdfg_node, state.add_write("D"), dace.Memlet())
+    isolate_nested_sdfg(state, nsdfg_node)
+    sdfg.validate()
+
+
+# Reproducer (never remove): an ordering edge into the nested SDFG failed an assertion (#2553)
+def test_what_an_ordering_edge_puts_first_is_in_the_pre_state():
+    sdfg = dace.SDFG("ordered")
+    state = sdfg.add_state(is_start_block=True)
+    for name in "AB":
+        sdfg.add_array(name, [10], dace.float64)
+    nsdfg_node = state.add_nested_sdfg(_make_nested_sdfg_simple(), {"A"}, {"B"})
+    state.add_edge(state.add_read("A"), None, nsdfg_node, "A", dace.Memlet("A[0:10]"))
+    state.add_edge(nsdfg_node, "B", state.add_write("B"), None, dace.Memlet("B[0:10]"))
+    before, after = state.add_tasklet("before", {}, {}, "pass"), state.add_tasklet("after", {}, {}, "pass")
+    state.add_nedge(before, nsdfg_node, dace.Memlet())
+    state.add_nedge(nsdfg_node, after, dace.Memlet())
+    assert isolate_nested_sdfg(state, nsdfg_node, test_if_applicable=True)
+    pre, middle, post = isolate_nested_sdfg(state, nsdfg_node)
+    assert before in pre.nodes() and nsdfg_node in middle.nodes() and after in post.nodes()
+    sdfg.validate()
+
+
+if __name__ == "__main__":
+    test_already_isolated_sdfg()
+    test_non_empty_pre_set()
+    test_non_empty_pre_set_2()
+    test_non_empty_post_set()
+    test_non_empty_post_set_2()
+    test_multi_path_islolation()
+    test_a_data_node_behind_an_ordering_edge_is_not_isolated()
+    test_what_an_ordering_edge_puts_first_is_in_the_pre_state()

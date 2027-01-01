@@ -9,7 +9,6 @@ import numpy as np
 import pytest
 
 import dace
-from dace.transformation.interstate import GPUTransformSDFG
 
 N = dace.symbol("N")
 P = dace.symbol("P")
@@ -220,12 +219,14 @@ def test_last_arriver_sees_all_writes():
 def test_last_arriver_sees_all_writes_gpu():
     """With relaxed atomics, the same program finds stale data millions of times (cached or reused reads)."""
     sdfg = last_arriver.to_sdfg(simplify=True)
-    sdfg.apply_transformations(GPUTransformSDFG)
+    sdfg.apply_gpu_transformations()
     assert "dace::wcr_acq_rel<false>::fixed<" in _code(sdfg)
     _run_last_arriver(sdfg, producers=4096, rounds=100)
 
 
 if __name__ == "__main__":
+    for read_destination in (False, True):
+        test_indexed_destination_read_codegen(read_destination)
     test_chained_assignment()
     test_read_after_assignment()
     test_chained_subscript()

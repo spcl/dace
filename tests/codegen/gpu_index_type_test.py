@@ -18,6 +18,8 @@ import pytest
 import dace
 from dace import nodes
 from dace.codegen import common
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
 
 N = dace.symbol("N", dace.int64)
 M = dace.symbol("M", dace.int32)
@@ -299,7 +301,9 @@ def test_block_index_products_beyond_32_bits():
 def test_persistent_indices_beyond_32_bits():
     size, offset = 1000, 2**33 + 5
     sdfg = persistent_offset_indices.to_sdfg(simplify=False)
-    sdfg.apply_gpu_transformations()
+    # ``small_map_size=0`` keeps the outer map of one iteration a kernel
+    ppl.Pipeline([PrepareForOffloading(small_map_size=0), OffloadToGPU()]).apply_pass(sdfg, {})
+    sdfg.simplify()
     _persistent(sdfg)
     out = np.zeros(size, dtype=np.int64)
     sdfg(out=out, N=size, O=offset)

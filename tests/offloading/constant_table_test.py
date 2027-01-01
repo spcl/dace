@@ -1,0 +1,133 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Offloading turns a table of literals into an SDFG constant, which needs no copy."""
+
+import sys
+
+import numpy as np
+import pytest
+from shared_graphs import Copy, add_kernel, copies, cuda_backend, offloaded
+
+import dace
+
+N = 16
+TABLE = (1.0, 2.0, 0.5, -3.0)
+
+
+def fill_then_kernel(host_read: str | None = None, scalar_entry: bool = False) -> dace.SDFG:
+    """Tasklets fill ``table`` in one state. A map reads ``table[i % 4]`` in the next.
+
+    ``host_read`` adds a read on the host: ``interstate`` reads ``table[1]`` on the edge between the states, and
+    ``tasklet`` reads ``table[2]`` after the kernel. ``scalar_entry`` fills one element from the scalar ``s``.
+    """
+    sdfg = dace.SDFG(f"fill_then_kernel_{host_read}_{scalar_entry}")
+    sdfg.add_array("x", [N], dace.float64)
+    sdfg.add_array("y", [N], dace.float64)
+    sdfg.add_array("first", [1], dace.float64)
+    sdfg.add_scalar("s", dace.float64)
+    sdfg.add_array("table", [len(TABLE)], dace.float64, transient=True)
+
+    fill = sdfg.add_state("fill", is_start_block=True)
+    table = fill.add_write("table")
+    for index, value in enumerate(TABLE):
+        if scalar_entry and index == 2:
+            tasklet = fill.add_tasklet(f"fill_{index}", {"inp"}, {"out"}, "out = inp")
+            fill.add_edge(fill.add_read("s"), None, tasklet, "inp", dace.Memlet("s[0]"))
+        else:
+            tasklet = fill.add_tasklet(f"fill_{index}", {}, {"out"}, f"out = {value}")
+        fill.add_edge(tasklet, "out", table, None, dace.Memlet(f"table[{index}]"))
+
+    use = sdfg.add_state("use")
+    add_kernel(
+        use, "scale", f"0:{N}", {"x_in": "x[i]", "t_in": f"table[i % {len(TABLE)}]"}, "o = x_in * t_in", {"o": "y[i]"}
+    )
+    sdfg.add_edge(fill, use, dace.InterstateEdge(assignments={"k": "table[1]"} if host_read == "interstate" else {}))
+    if host_read == "tasklet":
+        after = sdfg.add_state_after(use, "after")
+        tasklet = after.add_tasklet("peek", {"inp"}, {"out"}, "out = inp")
+        after.add_edge(after.add_read("table"), None, tasklet, "inp", dace.Memlet("table[2]"))
+        after.add_edge(tasklet, "out", after.add_write("first"), None, dace.Memlet("first[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+def table_copies(sdfg: dace.SDFG) -> list[Copy]:
+    return [copy for copy in copies(sdfg) if "table" in copy.source + copy.target]
+
+
+HOST_READS = ["interstate", "tasklet"]
+GPU_CASES = [("interstate", False), ("tasklet", False), (None, True)]
+
+
+@pytest.mark.parametrize("host_read", HOST_READS)
+def test_a_literal_table_is_a_constant_and_never_copied(host_read):
+    sdfg = offloaded(fill_then_kernel(host_read))
+    assert list(sdfg.constants["const_table"]) == list(TABLE)
+    assert not table_copies(sdfg), table_copies(sdfg)
+    fill = next(state for state in sdfg.states() if state.label == "fill")
+    assert not [node for node in fill.nodes() if isinstance(node, dace.nodes.Tasklet)], "the fill still runs"
+
+
+def test_a_table_filled_from_a_scalar_stays_an_array():
+    sdfg = offloaded(fill_then_kernel(scalar_entry=True))
+    assert not sdfg.constants
+    assert table_copies(sdfg), "the kernel needs the host-filled table copied down"
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("host_read, scalar_entry", GPU_CASES)
+def test_a_table_read_in_a_kernel_computes_what_numpy_computes(host_read: str | None, scalar_entry: bool) -> None:
+    sdfg = offloaded(fill_then_kernel(host_read, scalar_entry))
+    x, y, first = np.random.default_rng(3).random(N), np.zeros(N), np.zeros(1)
+    sdfg(x=x, y=y, s=0.75, first=first)
+    table = np.array(TABLE)
+    if scalar_entry:
+        table[2] = 0.75
+    np.testing.assert_array_equal(y, x * table[np.arange(N) % len(TABLE)])
+    if host_read == "tasklet":
+        np.testing.assert_array_equal(first, table[2:3])
+
+
+def test_a_constant_table_is_declared_once_per_side_and_never_passed_to_a_kernel():
+    """The host code and the device code declare the table themselves, so the kernel needs no argument for it."""
+    sdfg = offloaded(fill_then_kernel())
+    with cuda_backend():
+        objects = sdfg.generate_code()
+    host = next(obj.clean_code for obj in objects if obj.language == "cpp" and obj.name == sdfg.name)
+    device = next(obj.clean_code for obj in objects if obj.title == "CUDA")
+    declaration = "double const_table[4] = {"
+    assert host.count(declaration) == 1, host
+    assert declaration in device, device
+    kernel = device[device.index("__global__") :]
+    assert kernel.count(declaration) <= 1, kernel
+    signature = kernel[: kernel.index("{")]
+    assert "table" not in signature, signature
+
+
+def test_a_table_in_a_nested_sdfg_at_the_host_level_is_folded():
+    inner = fill_then_kernel()
+    sdfg = dace.SDFG("nested_fill_then_kernel")
+    for name in ("x", "y", "first"):
+        sdfg.add_array(name, [inner.arrays[name].shape[0]], dace.float64)
+    sdfg.add_scalar("s", dace.float64)
+    state = sdfg.add_state(is_start_block=True)
+    node = state.add_nested_sdfg(inner, {"x", "s"}, {"y", "first"})
+    for name in ("x", "s"):
+        state.add_edge(state.add_read(name), None, node, name, dace.Memlet.from_array(name, sdfg.arrays[name]))
+    for name in ("y", "first"):
+        state.add_edge(node, name, state.add_write(name), None, dace.Memlet.from_array(name, sdfg.arrays[name]))
+    sdfg.validate()
+
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert list(sdfg.constants["const_table"]) == list(TABLE)
+    assert not table_copies(sdfg), table_copies(sdfg)
+
+
+if __name__ == "__main__":
+    for host_read in HOST_READS:
+        test_a_literal_table_is_a_constant_and_never_copied(host_read)
+    test_a_table_filled_from_a_scalar_stays_an_array()
+    test_a_constant_table_is_declared_once_per_side_and_never_passed_to_a_kernel()
+    test_a_table_in_a_nested_sdfg_at_the_host_level_is_folded()
+    if len(sys.argv) > 1 and sys.argv[1] == "gpu":
+        for case in GPU_CASES:
+            test_a_table_read_in_a_kernel_computes_what_numpy_computes(*case)

@@ -1,0 +1,710 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Where ``OffloadToGPU`` places data and copies. Some graphs have a second test that compares the results on a GPU."""
+
+import sys
+
+import numpy as np
+import pytest
+from shared_graphs import (
+    N,
+    add_branch,
+    add_kernel,
+    copies,
+    cuda_backend,
+    host_accumulator_beside_a_kernel_in_a_loop,
+    offloaded,
+    register_array_two_kernels_share,
+    two_host_tasklets_beside_a_kernel_then_an_interstate_read,
+    writes_container,
+)
+
+import dace
+from dace import data, dtypes
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
+from dace.sdfg import infer_types
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, ReturnBlock
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.offloading import OffloadToGPU
+
+LENGTH = 16
+
+
+def host_tasklet_behind_an_interstate_read() -> dace.SDFG:
+    """A map over ``A``, an interstate edge that reads ``C``, and a state with a host tasklet that writes ``A[0]``."""
+    sdfg = dace.SDFG("host_tasklet_behind_an_interstate_read")
+    sdfg.add_array("A", [256], dace.float64)
+    sdfg.add_array("C", [256], dace.int64)
+    first = sdfg.add_state("device_work")
+    add_kernel(first, "scale", "0:256", {"inp": "A[i]"}, "out = inp * 2.0", {"out": "A[i]"})
+    second = sdfg.add_state("host_work")
+    tasklet = second.add_tasklet("bump", {"inp": None}, {"out": None}, "out = inp + 1.0")
+    second.add_edge(second.add_read("A"), None, tasklet, "inp", dace.Memlet("A[0]"))
+    second.add_edge(tasklet, "out", second.add_write("A"), None, dace.Memlet("A[0]"))
+    sdfg.add_edge(first, second, dace.InterstateEdge(assignments={"k": "C[0]"}))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): after an interstate read, a host tasklet wrote the array on the device (tsvc s315)
+def test_an_interstate_read_does_not_hand_the_next_state_the_device_name():
+    """The host tasklet after the edge writes host memory."""
+    sdfg = host_tasklet_behind_an_interstate_read()
+    sdfg.apply_gpu_transformations(validate=False, simplify=False)
+    sdfg.validate()
+    host_state = next(state for state in sdfg.states() if state.label == "host_work")
+    written = {edge.data.data for edge in host_state.edges() if not edge.data.is_empty()}
+    assert not [name for name in written if sdfg.arrays[name].storage == dtypes.StorageType.GPU_Global], (
+        f"host tasklet left holding a device container: {written}"
+    )
+
+
+# Reproducer (never remove): the fusion of the wrapped tasklets validated the SDFG before it had copies (CloudSC pap)
+def test_fusing_the_wrappers_does_not_validate_before_the_copies_exist():
+    """The interstate edge reads ``B`` in device memory until the pass inserts the copies."""
+    sdfg = offloaded(two_host_tasklets_beside_a_kernel_then_an_interstate_read())
+
+    mixed = next(state for state in sdfg.states() if state.label == "mixed")
+    scopes = mixed.scope_dict()
+    wrappers = {
+        scopes[node]
+        for node in mixed.nodes()
+        if isinstance(node, dace.nodes.Tasklet) and node.label in ("first", "second")
+    }
+    assert len(wrappers) == 1, f"the two size-1 wrappers were not fused: {wrappers}"
+    assert next(iter(wrappers)).map.schedule == dtypes.ScheduleType.GPU_Device
+    edge = next(edge for edge in sdfg.all_interstate_edges() if edge.dst.label == "after")
+    assert set(edge.data.used_arrays(sdfg.arrays)) == {"host_B"}, edge.data.assignments
+
+
+def fallback_arm_first_then_an_interstate_read() -> dace.SDFG:
+    """A conditional with a host loop in its first arm and a kernel in its second. A later edge reads ``A[0]``, and
+    nothing else uses ``A``."""
+    sdfg = dace.SDFG("fallback_arm_first_then_an_interstate_read")
+    sdfg.add_symbol("N", dace.int64)
+    sdfg.add_array("A", [4], dace.int64)
+    sdfg.add_array("B", [16], dace.float64)
+    start = sdfg.add_state("start", is_start_block=True)
+
+    dispatch = ConditionalBlock("dispatch")
+    fallback = ControlFlowRegion("fallback", sdfg=sdfg)
+    loop = LoopRegion("seq", "i < 16", "i", "i = 0", "i = i + 1")
+    fallback.add_node(loop, is_start_block=True)
+    body = loop.add_state("body", is_start_block=True)
+    bump = body.add_tasklet("bump", {"inp": None}, {"out": None}, "out = inp + 1.0")
+    body.add_edge(body.add_read("B"), None, bump, "inp", dace.Memlet("B[i]"))
+    body.add_edge(bump, "out", body.add_write("B"), None, dace.Memlet("B[i]"))
+    dispatch.add_branch(dace.properties.CodeBlock("N < 4"), fallback)
+    parallel = ControlFlowRegion("parallel", sdfg=sdfg)
+    add_kernel(
+        parallel.add_state("par", is_start_block=True),
+        "bump_all",
+        "0:16",
+        {"inp": "B[i]"},
+        "out = inp + 1.0",
+        {"out": "B[i]"},
+    )
+    dispatch.add_branch(None, parallel)
+    sdfg.add_node(dispatch)
+    sdfg.add_edge(start, dispatch, dace.InterstateEdge())
+
+    between = sdfg.add_state("between")
+    add_kernel(between, "double", "0:16", {"inp": "B[i]"}, "out = inp * 2.0", {"out": "B[i]"})
+    sdfg.add_edge(dispatch, between, dace.InterstateEdge())
+    after = sdfg.add_state("after")
+    add_kernel(after, "shift", "0:16", {"inp": "B[i]"}, "out = inp + k", {"out": "B[i]"})
+    sdfg.add_edge(between, after, dace.InterstateEdge(assignments={"k": "A[0]"}))
+    sdfg.validate()
+    # The caller passes both arrays in device memory. Host code reads them until the pass inserts copies.
+    for desc in sdfg.arrays.values():
+        desc.storage = dtypes.StorageType.GPU_Global
+    return sdfg
+
+
+# Reproducer (never remove): the pass lost the side of an array in a branch, so the next edge read device memory (QE
+# vexx_k)
+def test_an_edge_after_a_conditional_reads_the_twin_of_an_argument():
+    """No arm uses ``A``. The edge reads its twin on the host, and one copy fills the twin."""
+    sdfg = offloaded(fallback_arm_first_then_an_interstate_read())
+
+    edge = next(edge for edge in sdfg.all_interstate_edges() if edge.dst.label == "after")
+    assert set(edge.data.used_arrays(sdfg.arrays)) == {"host_A"}, edge.data.assignments
+    assert [copy[:2] for copy in copies(sdfg) if "A" in copy] == [("A", "host_A")]
+
+
+@pytest.mark.gpu
+def test_an_edge_after_a_conditional_reads_the_twin_of_an_argument_and_computes():
+    import cupy  # GPU-only dependency; a CPU collection of this file must not need it
+
+    b = np.arange(16, dtype=np.float64)
+    sdfg = fallback_arm_first_then_an_interstate_read()
+    sdfg.apply_gpu_transformations()
+    compiled = sdfg.compile()
+    for n in (2, 8):  # one value per arm
+        arrays = {"A": cupy.asarray([5, 0, 0, 0]), "B": cupy.asarray(b)}
+        compiled(**arrays, N=n)
+        np.testing.assert_array_equal(arrays["B"].get(), (b + 1.0) * 2.0 + 5.0)
+
+
+def free_computation_with_a_reading_and_a_sourceless_tasklet() -> dace.SDFG:
+    """A kernel and three host tasklets in one state. ``scale`` reads an array, ``seed`` reads nothing, and ``combine``
+    uses the results of both (tsvc ``s252``)."""
+    sdfg = dace.SDFG("free_computation_with_a_reading_and_a_sourceless_tasklet")
+    sdfg.add_array("A", [256], dace.float64)
+    sdfg.add_array("B", [256], dace.float64)
+    sdfg.add_scalar("half", dace.float64, transient=True)
+    sdfg.add_scalar("bias", dace.float64, transient=True)
+    state = sdfg.add_state("mixed")
+
+    add_kernel(state, "device", "0:256", {"inp": "A[i]"}, "out = inp * 2.0", {"out": "B[i]"})
+
+    scale = state.add_tasklet("scale", {"inp": None}, {"out": None}, "out = inp * 0.5")
+    half = state.add_access("half")
+    state.add_edge(state.add_read("A"), None, scale, "inp", dace.Memlet("A[0]"))
+    state.add_edge(scale, "out", half, None, dace.Memlet("half[0]"))
+
+    seed = state.add_tasklet("seed", {}, {"out": None}, "out = 1.0")
+    bias = state.add_access("bias")
+    state.add_edge(seed, "out", bias, None, dace.Memlet("bias[0]"))
+
+    combine = state.add_tasklet("combine", {"lhs": None, "rhs": None}, {"out": None}, "out = lhs + rhs")
+    state.add_edge(half, None, combine, "lhs", dace.Memlet("half[0]"))
+    state.add_edge(bias, None, combine, "rhs", dace.Memlet("bias[0]"))
+    state.add_edge(combine, "out", state.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): a copy to the device after a host state separated it from the kernels, so they could not
+# form a persistent kernel (gpu_scalar_execution_context_test, a49b491103)
+@pytest.mark.parametrize("branch_first", [False, True])
+def test_the_first_copy_of_an_argument_stands_at_the_entry(branch_first):
+    """The copy does not move before a branch, which may return."""
+    sdfg = dace.SDFG("first_copy")
+    sdfg.add_array("A", [LENGTH], dace.float64)
+    sdfg.add_scalar("t", dace.float64, transient=True)
+    sdfg.add_symbol("c", dace.int64)
+    init = sdfg.add_state(is_start_block=True)
+    init.add_edge(init.add_tasklet("init", {}, {"o"}, "o = 12.3"), "o", init.add_write("t"), None, dace.Memlet("t[0]"))
+    before = init
+    if branch_first:
+        before, arm = add_branch(sdfg, init, "c > 0")
+        arm.add_node(ReturnBlock("leave"), is_start_block=True)
+    kernel = sdfg.add_state("kernel")
+    sdfg.add_edge(before, kernel, dace.InterstateEdge())
+    add_kernel(kernel, "add", f"0:{LENGTH}", {"a": "A[i]", "s": "t[0]"}, "o = a + s", {"o": "A[i]"})
+    sdfg.validate()
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert sdfg.start_block.label.startswith("copy_A_") != branch_first, sdfg.start_block.label
+    (copied,) = [state for state in sdfg.states() if state.label.startswith("copy_A_to_gpu")]
+    assert (sdfg.in_degree(copied) == 0) != branch_first
+
+
+def test_the_host_tasklets_that_touch_an_array_beside_a_kernel_are_wrapped():
+    """``seed`` uses no array and stays on the host. The kernel of ``combine`` takes the result of ``seed`` by value."""
+    sdfg = free_computation_with_a_reading_and_a_sourceless_tasklet()
+    sdfg.apply_gpu_transformations(validate=False, simplify=False)
+    sdfg.validate()
+    wrapped = {
+        node.label: state.entry_node(node) is not None
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.sdfg.nodes.Tasklet)
+    }
+    assert wrapped["scale"] and wrapped["combine"] and not wrapped["seed"], wrapped
+
+
+def kernel_then_host_staging_copy() -> dace.SDFG:
+    """A kernel writes ``A``. The host then copies ``A[0]`` into the scalar ``s``."""
+    sdfg = dace.SDFG("kernel_then_host_staging_copy")
+    sdfg.add_array("A", [8], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state("main", is_start_block=True)
+    _, _, exit_node = add_kernel(
+        state, "fill", "0:8", {}, "a = 1.0", {"a": "A[i]"}, schedule=dtypes.ScheduleType.GPU_Device
+    )
+    written = state.out_edges(exit_node)[0].dst
+    state.add_edge(written, None, state.add_write("s"), None, dace.Memlet("A[0] -> [0]"))
+    return sdfg
+
+
+# Reproducer (never remove): a scalar on the host moved to the device, because it was copied from the output of a kernel
+# (polybench durbin)
+def test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write():
+    """The host issues the copy into ``s``, so ``s`` stays a scalar on the host."""
+    sdfg = offloaded(kernel_then_host_staging_copy())
+    assert isinstance(sdfg.arrays["s"], data.Scalar) and sdfg.arrays["s"].storage == dtypes.StorageType.Default
+
+
+def kernel_writing_a_scalar_a_later_state_reads() -> dace.SDFG:
+    """One state computes ``B = 2 * A`` in a kernel and ``acc = B[0] + 1; B[1] = 3 * acc`` in tasklets, which become
+    kernels too. The next state computes ``A[0] = acc``."""
+    sdfg = dace.SDFG("kernel_writing_a_scalar_a_later_state_reads")
+    sdfg.add_array("A", [256], dace.float64)
+    sdfg.add_array("B", [256], dace.float64)
+    sdfg.add_scalar("acc", dace.float64, transient=True)
+
+    produce = sdfg.add_state("produce")
+    add_kernel(produce, "device", "0:256", {"inp": "A[i]"}, "out = inp * 2.0", {"out": "B[i]"})
+    pick = produce.add_tasklet("pick", {"inp": None}, {"out": None}, "out = inp + 1.0")
+    acc = produce.add_access("acc")
+    produce.add_edge(produce.add_read("B"), None, pick, "inp", dace.Memlet("B[0]"))
+    produce.add_edge(pick, "out", acc, None, dace.Memlet("acc[0]"))
+    use = produce.add_tasklet("use", {"inp": None}, {"out": None}, "out = inp * 3.0")
+    produce.add_edge(acc, None, use, "inp", dace.Memlet("acc[0]"))
+    produce.add_edge(use, "out", produce.add_write("B"), None, dace.Memlet("B[1]"))
+
+    consume = sdfg.add_state_after(produce, "consume")
+    spread = consume.add_tasklet("spread", {"inp": None}, {"out": None}, "out = inp")
+    consume.add_edge(consume.add_read("acc"), None, spread, "inp", dace.Memlet("acc[0]"))
+    consume.add_edge(spread, "out", consume.add_write("A"), None, dace.Memlet("A[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): a kernel wrote a scalar that it took by value, so the write was lost (polybench durbin)
+def test_a_scalar_a_kernel_writes_and_a_later_state_reads_is_device_resident():
+    """The scalar must be in device memory, and the kernel must take a pointer to it."""
+    sdfg = kernel_writing_a_scalar_a_later_state_reads()
+    sdfg.apply_gpu_transformations(validate=False, simplify=False)
+    sdfg.validate()
+
+    written = [name for name, desc in sdfg.arrays.items() if name.startswith("acc") and desc.transient]
+    assert written, "the scalar vanished, so this asserts nothing"
+    resident = [name for name in written if sdfg.arrays[name].storage in GPU_RESIDENT_STORAGES]
+    assert resident, (
+        f"no device copy of the kernel-written scalar: {[(n, sdfg.arrays[n].storage.name) for n in written]}"
+    )
+
+    with cuda_backend():
+        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    signatures = [line for line in code.splitlines() if "__global__" in line]
+    assert signatures, "nothing was emitted as a kernel, so the signature asserts nothing"
+    by_value = [line for line in signatures for name in resident if f"double {name}" in line]
+    assert not by_value, f"a kernel takes a scalar it writes by value: {by_value}"
+
+
+@dace.program
+def read_on_both_sides_of_a_loop(A: dace.float64[N], B: dace.float64[N]):
+    for k in range(N):
+        for i in dace.map[0:N]:
+            B[i] = B[i] + A[i]
+        if A[k] > 1.0:
+            for i in dace.map[0:N]:
+                B[i] = B[i] * 2.0
+
+
+def test_an_array_that_nothing_writes_is_copied_once_when_its_reads_alternate_in_a_loop():
+    """In every iteration, a kernel and a condition read ``A``."""
+    sdfg = offloaded(read_on_both_sides_of_a_loop.to_sdfg(simplify=True))
+    assert [copy for copy in copies(sdfg) if "A" in copy] == [("A", "gpu_A", sdfg)]
+
+
+def cpu_heap_sdfg() -> dace.SDFG:
+    """A map that reads and writes arrays in ``CPU_Heap`` storage, which ``auto_optimize`` for the CPU sets."""
+    sdfg = dace.SDFG("cpu_heap_offload")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [32], dace.float64, storage=dace.dtypes.StorageType.CPU_Heap)
+    state = sdfg.add_state("compute")
+    add_kernel(state, "double", "0:32", {"a": "A[i]"}, "b = a * 2.0", {"b": "B[i]"})
+    return sdfg
+
+
+# Reproducer (never remove): a kernel used an array on the heap of the host (npbench vadv)
+def test_a_kernel_uses_and_the_pass_reports_the_device_copies_of_arrays_on_the_heap():
+    """Checks the graph, because validation accepts a kernel that uses the array on the host."""
+    sdfg = cpu_heap_sdfg()
+    placed = ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})["OffloadToGPU"]
+    sdfg.validate()
+    assert placed is not None and {name.split(".", 1)[1] for name in placed} == {"gpu_A", "gpu_B"}, placed
+    ((entry, state),) = [(n, s) for n, s in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    ends = (*state.in_edges(entry), *state.out_edges(state.exit_node(entry)))
+    assert {edge.data.data for edge in ends} == {"gpu_A", "gpu_B"}
+
+
+#: More states than the recursion limit of Python, which is 1000. CloudSC has about twice as many.
+LONG_CHAIN = 5000
+
+
+def empty_chain_then_kernel(length: int) -> dace.SDFG:
+    """``length`` empty states and then a kernel over ``A``."""
+    sdfg = dace.SDFG("empty_chain_then_kernel")
+    sdfg.add_array("A", [LENGTH], dace.float64)
+    previous = sdfg.add_state("first", is_start_block=True)
+    for index in range(length - 1):
+        previous = sdfg.add_state_after(previous, f"empty_{index}")
+    last = sdfg.add_state_after(previous, "kernel")
+    add_kernel(last, "scale", f"0:{LENGTH}", {"a": "A[i]"}, "o = a * 2.0", {"o": "A[i]"})
+    return sdfg
+
+
+def test_the_placement_does_not_recurse_once_per_block():
+    """The chain is longer than the recursion limit. No state in it uses ``A``, so the copy is at the entry."""
+    sdfg = empty_chain_then_kernel(LONG_CHAIN)
+    ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {})
+    assert sdfg.start_block.label.startswith("copy_A_"), sdfg.start_block.label
+    assert sdfg.number_of_nodes() == LONG_CHAIN + 3
+
+
+def ordering_edge_after_a_kernel() -> dace.SDFG:
+    """A kernel writes ``A``, and a second kernel reads the scalar ``s``. An empty memlet leads from ``A`` to ``s``."""
+    sdfg = dace.SDFG("ordering_edge_after_a_kernel")
+    sdfg.add_array("A", [LENGTH], dace.float64)
+    sdfg.add_array("B", [LENGTH], dace.float64)
+    sdfg.add_scalar("s", dace.float64)
+    state = sdfg.add_state("ordered")
+    _, _, exit_a = add_kernel(state, "write_a", f"0:{LENGTH}", {}, "o = 1.0", {"o": "A[i]"})
+    written = state.out_edges(exit_a)[0].dst
+    _, entry_b, _ = add_kernel(state, "scale_b", f"0:{LENGTH}", {"inp": "s[0]"}, "o = inp * 2.0", {"o": "B[i]"})
+    state.add_nedge(written, state.in_edges(entry_b)[0].src, dace.Memlet())
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): an empty memlet into a scalar moved the scalar to the device (CloudSC zpsupsatsrce)
+def test_an_ordering_edge_does_not_make_a_scalar_device_written():
+    """No kernel writes ``s``, so the kernel takes it by value and it needs no copy."""
+    sdfg = offloaded(ordering_edge_after_a_kernel())
+    assert isinstance(sdfg.arrays["s"], data.Scalar), sdfg.arrays["s"]
+    assert not [name for name in sdfg.arrays if name != "s" and name.endswith("_s")], list(sdfg.arrays)
+
+
+def test_a_graph_with_nothing_to_offload_reports_no_change():
+    sdfg = dace.SDFG("host_only")
+    sdfg.add_scalar("s", dace.float64)
+    state = sdfg.add_state("host")
+    one = state.add_tasklet("one", {}, {"o"}, "o = 1.0")
+    state.add_edge(one, "o", state.add_write("s"), None, dace.Memlet("s[0]"))
+    assert ppl.Pipeline([OffloadToGPU()]).apply_pass(sdfg, {}) is None
+
+
+def one_element_read_by_two_maps() -> dace.SDFG:
+    """The host copies ``s = A[3]``. Two maps read ``s``."""
+    sdfg = dace.SDFG("one_element_read_by_two_maps")
+    for name in "ABC":
+        sdfg.add_array(name, [LENGTH], dace.float64)
+    sdfg.add_scalar("s", dace.float64, transient=True)
+    state = sdfg.add_state("main")
+    source = state.add_read("A")
+    element = state.add_access("s")
+    state.add_edge(source, None, element, None, dace.Memlet("A[3] -> [0]"))
+    for name in "BC":
+        entry, exit_node = state.add_map(f"scale_{name}", {"i": f"0:{LENGTH}"})
+        tasklet = state.add_tasklet(f"times_{name}", {"x": None, "y": None}, {"o": None}, "o = x * y")
+        state.add_memlet_path(element, entry, tasklet, dst_conn="x", memlet=dace.Memlet("s[0]"))
+        state.add_memlet_path(source, entry, tasklet, dst_conn="y", memlet=dace.Memlet("A[i]"))
+        state.add_memlet_path(tasklet, exit_node, state.add_write(name), src_conn="o", memlet=dace.Memlet(f"{name}[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): the copy of an element that two maps read moved into the first map (#2553)
+def test_a_single_element_two_maps_read_stays_outside_both():
+    """The second map cannot read a node inside the first map."""
+    sdfg = offloaded(one_element_read_by_two_maps())
+    state = next(state for state in sdfg.states() if state.label == "main")
+    scopes = state.scope_dict()
+    tasklets = {node.label: scopes[node].map.label for node in state.nodes() if isinstance(node, dace.nodes.Tasklet)}
+    assert tasklets == {"times_B": "scale_B", "times_C": "scale_C"}, tasklets
+    assert all(scopes[node] is None for node in state.data_nodes() if node.data == "s")
+
+
+# Reproducer (never remove): the host read an element directly from device memory (npbench nbody, d8d3052a82)
+def test_a_host_accumulator_is_copied_once_each_way_and_not_wrapped():
+    """Only host code uses ``PE``, so the loop needs no copy of it and no extra kernel."""
+    sdfg = offloaded(host_accumulator_beside_a_kernel_in_a_loop())
+    body = next(state for state in sdfg.states() if state.label == "body")
+    (bump,) = [node for node in body.nodes() if isinstance(node, dace.nodes.Tasklet) and node.label == "bump"]
+    assert body.entry_node(bump) is None, "the host accumulation was wrapped into a kernel"
+    assert copies(sdfg) == [("PE", "host_PE", sdfg), ("host_PE", "PE", sdfg)]
+
+
+def kernel_with_a_shared_tile() -> dace.SDFG:
+    """A kernel with two inner maps. The first copies ``A`` into the ``GPU_Shared`` transient ``tile``, and the second
+    reads it."""
+    sdfg = dace.SDFG("kernel_with_a_shared_tile")
+    sdfg.add_array("A", [64], dace.float64)
+    sdfg.add_array("B", [64], dace.float64)
+    sdfg.add_transient("tile", [32], dace.float64, storage=dtypes.StorageType.GPU_Shared)
+    state = sdfg.add_state("kernel")
+    blocks, blocks_exit = state.add_map("blocks", {"b": "0:2"})
+    load_entry, load_exit = state.add_map("load", {"t": "0:32"})
+    use_entry, use_exit = state.add_map("use", {"t": "0:32"})
+    load = state.add_tasklet("load", {"a": None}, {"o": None}, "o = a")
+    use = state.add_tasklet("use", {"s": None}, {"o": None}, "o = s * 2")
+    tile = state.add_access("tile")
+    state.add_memlet_path(
+        state.add_read("A"), blocks, load_entry, load, dst_conn="a", memlet=dace.Memlet("A[b * 32 + t]")
+    )
+    state.add_memlet_path(load, load_exit, tile, src_conn="o", memlet=dace.Memlet("tile[t]"))
+    state.add_memlet_path(tile, use_entry, use, dst_conn="s", memlet=dace.Memlet("tile[t]"))
+    state.add_memlet_path(
+        use, use_exit, blocks_exit, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[b * 32 + t]")
+    )
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): a tile in shared memory became a register of each thread (1ae2f04579)
+def test_a_shared_memory_transient_keeps_its_storage():
+    sdfg = offloaded(kernel_with_a_shared_tile())
+    assert sdfg.arrays["tile"].storage == dtypes.StorageType.GPU_Shared
+
+
+def column_major_input() -> dace.SDFG:
+    """A kernel doubles the column-major ``A`` into ``B``."""
+    sdfg = dace.SDFG("column_major_input")
+    sdfg.add_array("A", [4, 8], dace.float64, strides=[1, 4])
+    sdfg.add_array("B", [4, 8], dace.float64)
+    state = sdfg.add_state("kernel")
+    state.add_mapped_tasklet(
+        "double",
+        {"i": "0:4", "j": "0:8"},
+        {"a": dace.Memlet("A[i, j]")},
+        "b = 2 * a",
+        {"b": dace.Memlet("B[i, j]")},
+        external_edges=True,
+    )
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): the twin of a column-major array was row-major and did not match the argument of a nested
+# SDFG (ICON velocity tendencies, ac20c6ffd0)
+def test_a_device_twin_keeps_the_layout_of_its_home():
+    sdfg = offloaded(column_major_input())
+    home, twin = sdfg.arrays["A"], sdfg.arrays["gpu_A"]
+    assert (twin.strides, twin.total_size) == (home.strides, home.total_size), (twin.strides, home.strides)
+
+
+# Reproducer (never remove): two kernels used a register array, which is on the stack of the host (ICON, ac20c6ffd0)
+def test_a_register_array_two_kernels_share_is_device_memory():
+    sdfg = offloaded(register_array_two_kernels_share())
+    assert sdfg.arrays["tmp"].storage == dtypes.StorageType.GPU_Global
+
+
+# Reproducer (never remove): the pass made the thread-block maps of the user sequential (#2553)
+def test_thread_block_maps_stay_and_share_their_buffer():
+    """One thread-block map fills ``T``, and the next reads it. In a register, each thread would have its own ``T``."""
+    sdfg = dace.SDFG("thread_block_maps")
+    sdfg.add_array("A", [64], dace.float64)
+    sdfg.add_transient("T", [32], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("blocks", {"b": "0:64:32"}, schedule=dtypes.ScheduleType.GPU_Device)
+    first, first_exit = state.add_map("first", {"i": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    second, second_exit = state.add_map("second", {"i": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    fill = state.add_tasklet("fill", [], ["o"], "o = b + i")
+    reverse = state.add_tasklet("reverse", ["t"], ["o"], "o = t")
+    state.add_nedge(entry, first, dace.Memlet())
+    state.add_nedge(first, fill, dace.Memlet())
+    buffer = state.add_access("T")
+    state.add_memlet_path(fill, first_exit, buffer, src_conn="o", memlet=dace.Memlet("T[i]"))
+    state.add_memlet_path(buffer, second, reverse, dst_conn="t", memlet=dace.Memlet("T[31 - i]"))
+    state.add_memlet_path(
+        reverse, second_exit, exit_, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[b + i]")
+    )
+    sdfg.validate()
+
+    offloaded(sdfg)
+    assert [entry.map.schedule, first.map.schedule, second.map.schedule] == [
+        dtypes.ScheduleType.GPU_Device,
+        dtypes.ScheduleType.GPU_ThreadBlock,
+        dtypes.ScheduleType.GPU_ThreadBlock,
+    ]
+    assert sdfg.arrays["T"].storage == dtypes.StorageType.Default, "code generation makes it shared memory"
+
+
+# Reproducer (never remove): the pass took the exit of a thread-block map for the exit of the kernel, so a scalar inside
+# the kernel became an array (review of #2553)
+def test_a_scalar_that_a_thread_block_map_writes_for_its_kernel_stays_a_scalar():
+    """Each block sums its row of ``A`` in ``total``."""
+    sdfg = dace.SDFG("scalar_of_a_block")
+    sdfg.add_array("A", [LENGTH, 32], dace.float64)
+    sdfg.add_array("B", [LENGTH], dace.float64)
+    sdfg.add_scalar("total", dace.float64, transient=True)
+    state = sdfg.add_state()
+    blocks, blocks_exit = state.add_map("blocks", {"b": f"0:{LENGTH}"}, schedule=dtypes.ScheduleType.GPU_Device)
+    threads, threads_exit = state.add_map("threads", {"i": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    term = state.add_tasklet("term", ["a"], ["o"], "o = a")
+    keep = state.add_tasklet("keep", ["t"], ["o"], "o = t")
+    total = state.add_access("total")
+    add = dace.Memlet("total[0]", wcr="lambda x, y: x + y")
+    state.add_memlet_path(state.add_read("A"), blocks, threads, term, dst_conn="a", memlet=dace.Memlet("A[b, i]"))
+    state.add_memlet_path(term, threads_exit, total, src_conn="o", memlet=add)
+    state.add_edge(total, None, keep, "t", dace.Memlet("total[0]"))
+    state.add_memlet_path(keep, blocks_exit, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[b]"))
+    sdfg.validate()
+
+    offloaded(sdfg)
+    assert isinstance(sdfg.arrays["total"], data.Scalar)
+
+
+# Reproducer (never remove): all threads of a kernel shared one scratch array in device memory (#2553)
+def test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register():
+    body = dace.SDFG("body")
+    body.add_array("A", [LENGTH], dace.float64)
+    body.add_transient("scratch", [2], dace.float64)
+    work = body.add_state()
+    entry, exit_node = work.add_map("scale", {"i": f"0:{LENGTH}"})
+    fill = work.add_tasklet("fill", ["a"], ["o"], "o = 2 * a")
+    keep = work.add_tasklet("keep", ["s"], ["o"], "o = s")
+    scratch = work.add_access("scratch")
+    work.add_memlet_path(work.add_read("A"), entry, fill, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    work.add_edge(fill, "o", scratch, None, dace.Memlet("scratch[1]"))
+    work.add_edge(scratch, None, keep, "s", dace.Memlet("scratch[1]"))
+    work.add_memlet_path(keep, exit_node, work.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]"))
+    sdfg = dace.SDFG("nested_scratch")
+    sdfg.add_array("A", [LENGTH], dace.float64)
+    state = sdfg.add_state()
+    call = state.add_nested_sdfg(body, {"A"}, {"A"})
+    state.add_edge(state.add_read("A"), None, call, "A", dace.Memlet(f"A[0:{LENGTH}]"))
+    state.add_edge(call, "A", state.add_write("A"), None, dace.Memlet(f"A[0:{LENGTH}]"))
+
+    offloaded(sdfg)
+    infer_types.set_default_schedule_and_storage_types(sdfg)
+    assert sdfg.arrays["scratch"].storage == dtypes.StorageType.Register
+
+
+def host_code_beside_a_kernel(writes: bool) -> dace.SDFG:
+    """Two tasklets and a kernel read ``A`` in one state. The second tasklet reads ``A`` after the first one. With
+    ``writes``, the first tasklet writes the element that the second reads. Otherwise an empty memlet orders them."""
+    sdfg = dace.SDFG(f"host_code_beside_a_kernel_{writes}")
+    for name in "ABCD":
+        sdfg.add_array(name, [LENGTH], dace.float64)
+    state = sdfg.add_state()
+    source, middle = state.add_read("A"), state.add_access("A")
+    first = state.add_tasklet("first", ["a"], ["o"], "o = a + 1")
+    second = state.add_tasklet("second", ["a"], ["o"], "o = 2 * a")
+    state.add_edge(source, None, first, "a", dace.Memlet("A[0]"))
+    if writes:
+        state.add_edge(first, "o", middle, None, dace.Memlet("A[1]"))
+    else:
+        state.add_edge(first, "o", state.add_write("D"), None, dace.Memlet("D[0]"))
+        state.add_nedge(first, middle, dace.Memlet())
+    state.add_edge(middle, None, second, "a", dace.Memlet("A[1]"))
+    state.add_edge(second, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
+    add_kernel(state, "kernel", f"2:{LENGTH}", {"a": "A[i]"}, "o = a", {"o": "C[i]"}, input_nodes={"A": source})
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): the kernel around host code wrote back an array that it only read (#2553)
+def test_an_array_that_wrapped_code_only_reads_is_not_copied_back():
+    sdfg = offloaded(host_code_beside_a_kernel(writes=False))
+    assert not any(writes_container(state, "A") for state in sdfg.states())
+
+
+def test_an_array_that_a_kernel_writes_inside_its_map_is_no_constant_argument():
+    """The access node of the write is inside the map, so no edge leaves the map with ``A``."""
+    sdfg = dace.SDFG("written_inside_the_map")
+    for name in "AB":
+        sdfg.add_array(name, [N], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": "0:N"}, schedule=dace.ScheduleType.GPU_Device)
+    double = state.add_tasklet("double", {"a"}, {"o"}, "o = 2 * a")
+    shift = state.add_tasklet("shift", {"a"}, {"o"}, "o = a + 1")
+    inside = state.add_access("A")
+    state.add_memlet_path(state.add_read("A"), entry, double, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_edge(double, "o", inside, None, dace.Memlet("A[i]"))
+    state.add_edge(inside, None, shift, "a", dace.Memlet("A[i]"))
+    state.add_memlet_path(shift, exit_node, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i]"))
+    with cuda_backend():
+        code = "\n".join(source.clean_code for source in sdfg.generate_code())
+    kernels = [line for line in code.splitlines() if "__global__" in line]
+    assert kernels and not any("const double* __restrict__ A" in line for line in kernels), kernels
+
+
+def test_an_array_that_wrapped_code_writes_is_no_constant_argument():
+    sdfg = offloaded(host_code_beside_a_kernel(writes=True))
+    with cuda_backend():
+        code = "\n".join(source.clean_code for source in sdfg.generate_code())
+    wrappers = [line for line in code.splitlines() if "__global__" in line and "size1_wrap" in line]
+    (writer,) = [line for line in wrappers if "gpu_B" not in line]  # the other kernel only reads ``A``
+    assert "gpu_A" in writer and "const double" not in writer, writer
+    assert any(writes_container(state, "A") for state in sdfg.states())
+
+
+# Reproducer (never remove): if a kernel wrote one scalar, the scalars of all nested SDFGs became arrays (#2553)
+def test_the_scalars_in_the_body_of_a_kernel_stay_scalars():
+    body = dace.SDFG("body")
+    for name in "ab":
+        body.add_array(name, [LENGTH], dace.float64)
+    body.add_symbol("i", dace.int64)
+    body.add_scalar("local", dace.float64, transient=True)
+    work = body.add_state()
+    double = work.add_tasklet("double", ["x"], ["o"], "o = 2 * x")
+    keep = work.add_tasklet("keep", ["x"], ["o"], "o = x")
+    local = work.add_access("local")
+    work.add_edge(work.add_read("a"), None, double, "x", dace.Memlet("a[i]"))
+    work.add_edge(double, "o", local, None, dace.Memlet("local[0]"))
+    work.add_edge(local, None, keep, "x", dace.Memlet("local[0]"))
+    work.add_edge(keep, "o", work.add_write("b"), None, dace.Memlet("b[i]"))
+
+    sdfg = dace.SDFG("scalars_in_a_body")
+    for name in "AB":
+        sdfg.add_array(name, [LENGTH], dace.float64)
+    sdfg.add_scalar("total", dace.float64, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": f"0:{LENGTH}"})
+    call = state.add_nested_sdfg(body, {"a"}, {"b"}, symbol_mapping={"i": "i"})
+    state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="a", memlet=dace.Memlet(f"A[0:{LENGTH}]"))
+    state.add_memlet_path(call, exit_node, state.add_write("B"), src_conn="b", memlet=dace.Memlet(f"B[0:{LENGTH}]"))
+    reduce = state.add_reduce("lambda x, y: x + y", None, 0)
+    state.add_nedge(state.add_read("A"), reduce, dace.Memlet(f"A[0:{LENGTH}]"))
+    state.add_nedge(reduce, state.add_write("total"), dace.Memlet("total[0]"))
+
+    offloaded(sdfg)
+    assert isinstance(sdfg.arrays["total"], data.Array), "the kernel writes it"
+    assert isinstance(body.arrays["local"], data.Scalar), "each thread has its own"
+
+
+# Reproducer (never remove): a view has nodes for two arrays. A tasklet that wrote one array counted as a user of the
+# other (#2553)
+def test_a_view_of_two_arrays_does_not_mix_them_up():
+    """A kernel reads ``A`` through ``v``, and host code writes ``B`` through ``v``."""
+    sdfg = dace.SDFG("view_of_two_arrays")
+    for name in "ABC":
+        sdfg.add_array(name, [LENGTH], dace.float64)
+    sdfg.add_view("v", [LENGTH], dace.float64)
+    state = sdfg.add_state()
+    whole = f"0:{LENGTH}"
+    read, write = state.add_access("v"), state.add_access("v")
+    state.add_edge(state.add_read("A"), None, read, "views", dace.Memlet(f"A[{whole}]"))
+    add_kernel(state, "kernel", whole, {"a": "v[i]"}, "o = a", {"o": "C[i]"}, input_nodes={"v": read})
+    one = state.add_tasklet("one", [], ["o"], "o = 1")
+    state.add_edge(one, "o", write, None, dace.Memlet("v[0]"))
+    state.add_edge(write, "views", state.add_write("B"), None, dace.Memlet(f"B[{whole}]"))
+    sdfg.validate()
+
+    offloaded(sdfg)
+    kernels = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
+    assert [entry.map.label for entry in kernels] == ["kernel_map"], "the tasklet stays on the host"
+
+
+if __name__ == "__main__":
+    test_a_view_of_two_arrays_does_not_mix_them_up()
+    test_the_scalars_in_the_body_of_a_kernel_stay_scalars()
+    test_an_array_that_wrapped_code_only_reads_is_not_copied_back()
+    test_an_array_that_a_kernel_writes_inside_its_map_is_no_constant_argument()
+    test_an_array_that_wrapped_code_writes_is_no_constant_argument()
+    test_a_transient_one_kernel_of_a_nested_sdfg_uses_is_a_register()
+    test_thread_block_maps_stay_and_share_their_buffer()
+    test_a_scalar_that_a_thread_block_map_writes_for_its_kernel_stays_a_scalar()
+    test_an_interstate_read_does_not_hand_the_next_state_the_device_name()
+    test_fusing_the_wrappers_does_not_validate_before_the_copies_exist()
+    test_an_edge_after_a_conditional_reads_the_twin_of_an_argument()
+    test_the_first_copy_of_an_argument_stands_at_the_entry(False)
+    test_the_first_copy_of_an_argument_stands_at_the_entry(True)
+    test_the_host_tasklets_that_touch_an_array_beside_a_kernel_are_wrapped()
+    test_a_host_copy_out_of_a_kernel_output_is_not_a_kernel_write()
+    test_a_scalar_a_kernel_writes_and_a_later_state_reads_is_device_resident()
+    test_an_array_that_nothing_writes_is_copied_once_when_its_reads_alternate_in_a_loop()
+    test_a_kernel_uses_and_the_pass_reports_the_device_copies_of_arrays_on_the_heap()
+    test_the_placement_does_not_recurse_once_per_block()
+    test_an_ordering_edge_does_not_make_a_scalar_device_written()
+    test_a_graph_with_nothing_to_offload_reports_no_change()
+    test_a_single_element_two_maps_read_stays_outside_both()
+    test_a_host_accumulator_is_copied_once_each_way_and_not_wrapped()
+    test_a_shared_memory_transient_keeps_its_storage()
+    test_a_device_twin_keeps_the_layout_of_its_home()
+    test_a_register_array_two_kernels_share_is_device_memory()
+    if len(sys.argv) > 1 and sys.argv[1] == "gpu":
+        test_an_edge_after_a_conditional_reads_the_twin_of_an_argument_and_computes()

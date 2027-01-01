@@ -1,39 +1,19 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Unit tests for the GPU to-device transformation."""
 
+import networkx as nx
 import numpy as np
 import pytest
 
 import dace
-from dace.transformation.dataflow import GPUTransformLocalStorage
-from dace.transformation.interstate import GPUTransformSDFG
-
-
-def test_toplevel_transient_lifetime():
-    N = dace.symbol("N")
-
-    @dace.program
-    def program(A: dace.float64[20, 20]):
-        for i in range(20):
-            tmp = A[:i, :i]
-            tmp2 = A[:5, :N]
-            tmp *= 5
-            tmp2 *= 10
-
-    sdfg = program.to_sdfg()
-    sdfg.apply_transformations(GPUTransformSDFG, options=dict(toplevel_trans=True))
-
-    for name, desc in sdfg.arrays.items():
-        if name == "tmp2" and type(desc) is dace.data.Array:
-            assert desc.lifetime.is_region and desc.lifetime.levels_up == -1
-        else:
-            assert not desc.lifetime.is_region
+from dace.transformation.dataflow import GPUTransformLocalStorage, GPUTransformMap
+from dace.transformation.passes.offloading.offloading_helpers import control_flow_reads
 
 
 @pytest.mark.gpu
 def test_scalar_to_symbol_in_nested_sdfg():
     """
-    GPUTransformSDFG will automatically create copy-out states for GPU scalars that are used in host-side interstate
+    Offloading automatically creates copy-out states for GPU scalars that are used in host-side interstate
     edges. However, this process may only be applied in top-level SDFGs and not in NestedSDFGs that have GPU-device
     schedule but are not part of a single GPU kernel, leading to illegal memory accesses.
     """
@@ -55,7 +35,7 @@ def test_scalar_to_symbol_in_nested_sdfg():
         return out
 
     sdfg = main_program.to_sdfg(simplify=False)
-    sdfg.apply_transformations(GPUTransformSDFG)
+    sdfg.apply_gpu_transformations(simplify=False)
     out = sdfg(a=4)
     assert np.array_equal(out, np.array([0, 10] * 5, dtype=np.int32))
 
@@ -69,7 +49,7 @@ def test_write_subset():
             A[i, j] = i + j
 
     sdfg = write_subset.to_sdfg(simplify=True)
-    sdfg.apply_transformations(GPUTransformSDFG)
+    sdfg.apply_gpu_transformations(simplify=False)
 
     ref = np.ones((20, 20), dtype=np.int32)
     val = np.copy(ref)
@@ -81,7 +61,7 @@ def test_write_subset():
 
 
 def test_write_full():
-
+    """A map overwrites all of ``A``, so the pass only copies ``A`` back."""
     M, N = dace.symbol("M"), dace.symbol("N")
 
     @dace.program
@@ -90,24 +70,39 @@ def test_write_full():
             A[i, j] = i + j
 
     sdfg = write_full.to_sdfg(simplify=True)
-    sdfg.apply_transformations(GPUTransformSDFG)
+    sdfg.apply_gpu_transformations(simplify=False)
 
     for state in sdfg.states():
         for node in state.nodes():
             if isinstance(node, dace.nodes.AccessNode) and node.data == "A":
-                assert state.out_degree(node) == 0
+                assert state.out_degree(node) == 0, (
+                    f'"A" is read in {state.label!r}: the host array is still staged down before the map overwrites it'
+                )
+    assert any(
+        isinstance(node, dace.nodes.AccessNode) and node.data == "A" and state.in_degree(node) > 0
+        for state in sdfg.states()
+        for node in state.nodes()
+    ), "the result never reaches the caller's array"
+    assert "gpu_A" in sdfg.arrays
+
+
+@dace.program
+def write_subset_dynamic(A: dace.int32[20, 20], x: dace.int32[20], y: dace.int32[20]):
+    for i, j in dace.map[2:18, 2:18]:
+        A[x[i], y[j]] = i + j
+
+
+def test_an_indirect_write_keeps_its_copy_in():
+    """``A[x[i], y[j]]`` has the whole array as its subset and writes 256 of the 400 elements."""
+    sdfg = write_subset_dynamic.to_sdfg(simplify=True)
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert "A" in _copied_to_gpu(sdfg)
 
 
 @pytest.mark.gpu
 def test_write_subset_dynamic():
-
-    @dace.program
-    def write_subset_dynamic(A: dace.int32[20, 20], x: dace.int32[20], y: dace.int32[20]):
-        for i, j in dace.map[2:18, 2:18]:
-            A[x[i], y[j]] = i + j
-
     sdfg = write_subset_dynamic.to_sdfg(simplify=True)
-    sdfg.apply_transformations(GPUTransformSDFG)
+    sdfg.apply_gpu_transformations(simplify=False)
 
     ref = np.ones((20, 20), dtype=np.int32)
     val = np.copy(ref)
@@ -156,61 +151,71 @@ def _copied_to_gpu(sdfg: dace.SDFG) -> set[str]:
 def test_write_through_view(write):
     """An array is only not copied to the GPU if the map overwrites all of its elements, also through a view."""
     sdfg = _sdfg_with_view_in_map(write)
-    assert sdfg.apply_transformations(GPUTransformSDFG) == 1
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert "gpu_A" in sdfg.arrays
     assert _copied_to_gpu(sdfg) == (set() if write == "full" else {"A"})
 
 
 def test_copy_view_to_output():
-    """A view of an input is not a view of the output that it is copied to."""
+    """``V`` is a view of ``A``, so its copy overwrites all of ``B``. ``B`` therefore needs no copy to the device."""
     sdfg = dace.SDFG("copy_view_to_output")
     sdfg.add_array("A", [8], dace.float64)
     sdfg.add_array("B", [2, 2], dace.float64)
     sdfg.add_view("V", [2, 2], dace.float64)
     state = sdfg.add_state()
-    view = state.add_access("V")
-    state.add_edge(state.add_read("A"), None, view, "views", dace.Memlet("A[0:4]"))
+    view, source = state.add_access("V"), state.add_access("A")
+    state.add_mapped_tasklet(
+        "kernel",
+        {"i": "0:4"},
+        {},
+        "o = 1.0",
+        {"o": dace.Memlet("A[i]")},
+        output_nodes={"A": source},
+        external_edges=True,
+    )
+    state.add_edge(source, None, view, "views", dace.Memlet("A[0:4]"))
     state.add_nedge(view, state.add_write("B"), dace.Memlet("V[0:2, 0:2] -> [0:2, 0:2]"))
-    assert sdfg.apply_transformations(GPUTransformSDFG) == 1
-    assert _copied_to_gpu(sdfg) == {"A"}
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert _copied_to_gpu(sdfg) == {"A"} and "gpu_B" in sdfg.arrays
 
 
 @pytest.mark.gpu
 def test_reduction_through_view():
     sdfg = _sdfg_with_view_in_map("reduction")
     sdfg.name = "reduction_through_view"
-    assert sdfg.apply_transformations(GPUTransformSDFG) == 1
+    sdfg.apply_gpu_transformations(simplify=False)
+    assert "gpu_A" in sdfg.arrays
     result = np.arange(8, dtype=np.float64)
     sdfg(A=result)
     assert np.array_equal(result, np.arange(8) + 1)
 
 
-@pytest.mark.parametrize(["transient", "scalar"], [[False, False], [False, True], [True, False], [True, True]])
-def test_free_tasklet(transient, scalar):
-    sdfg = dace.SDFG("assign")
-
-    state = sdfg.add_state("main")
-    if scalar:
-        arr_name, arr = sdfg.add_scalar("A", dace.float32, transient=transient)
-    else:
-        arr_name, arr = sdfg.add_array("A", (4,), dace.float32, transient=transient)
-
-    an = state.add_access(arr_name)
-
-    t = state.add_tasklet("assign", {}, {"_out"}, "_out = 2.0")
-    state.add_edge(t, "_out", an, None, dace.memlet.Memlet("A" if scalar else "A[0]"))
-
-    sdfg.validate()
-
-    sdfg.apply_gpu_transformations(
-        validate=True,
-        validate_all=True,
-        permissive=True,
-        sequential_innermaps=True,
-        register_transients=False,
-        simplify=False,
+def test_an_ordering_edge_between_wrapped_tasklets_keeps_its_order():
+    """Host code writes ``A`` beside a kernel that reads it, so each tasklet gets a kernel of its own."""
+    sdfg = dace.SDFG("ordered_host_tasklets")
+    for name in "AB":
+        sdfg.add_array(name, [4], dace.float64)
+    state = sdfg.add_state()
+    seed = state.add_tasklet("seed", {}, {"o"}, "o = 1.0")
+    state.add_edge(seed, "o", state.add_write("A"), None, dace.Memlet("A[0]"))
+    follow = state.add_tasklet("follow", {}, {"o"}, "o = 2.0")
+    written = state.add_access("A")
+    state.add_edge(follow, "o", written, None, dace.Memlet("A[0]"))
+    state.add_nedge(seed, follow, dace.Memlet())
+    state.add_mapped_tasklet(
+        "kernel",
+        {"i": "0:4"},
+        {"a": dace.Memlet("A[i]")},
+        "o = a",
+        {"o": dace.Memlet("B[i]")},
+        input_nodes={"A": written},
+        external_edges=True,
     )
 
-    sdfg.validate()
+    sdfg.apply_gpu_transformations(simplify=False)
+    scopes = state.scope_dict()
+    assert all(scopes[tasklet].map.schedule == dace.ScheduleType.GPU_Device for tasklet in (seed, follow))
+    assert nx.has_path(state.nx, seed, follow)
 
 
 def _row_doubling_body(shape):
@@ -260,22 +265,88 @@ def test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output():
     first = sdfg.add_state("first", is_start_block=True)
     first.add_mapped_tasklet("set", {"i": "0:4"}, {}, "o = 1", {"o": dace.Memlet("flag[i]")}, external_edges=True)
     sdfg.add_edge(first, sdfg.add_state("second"), dace.InterstateEdge("flag[0] > 0"))
-    sdfg.apply_transformations(GPUTransformSDFG, options=dict(simplify=False))
+    sdfg.apply_gpu_transformations(simplify=False)
     sdfg.validate()
+    assert set(control_flow_reads(sdfg)) == {"host_flag"}
+
+
+@dace.program
+def filter_through_a_stream(
+    A: dace.float32[256], out: dace.float32[256], count: dace.uint32[1], threshold: dace.float32
+):
+    """The program of ``samples/explicit/filter.py``. Each iteration may push one value."""
+    found = dace.define_stream(dace.float32, 256)
+    for i in dace.map[0:256]:
+        with dace.tasklet:
+            a << A[i]
+            t << threshold
+            keep = a > t
+            if keep:
+                b = a
+            n = keep
+            b >> found(-1)
+            n >> count(-1, lambda x, y: x + y, 0)
+    found >> out
+
+
+@pytest.mark.gpu
+def test_a_kernel_filters_an_array_through_a_stream():
+    sdfg = filter_through_a_stream.to_sdfg()
+    sdfg.apply_gpu_transformations()
+    values = np.random.default_rng(0).random(256).astype(np.float32)
+    out, count = np.zeros_like(values), np.zeros(1, dtype=np.uint32)
+    sdfg(A=values, out=out, count=count, threshold=np.float32(0.5))
+    want = np.sort(values[values > 0.5])
+    assert count[0] == len(want)
+    np.testing.assert_array_equal(np.sort(out[: len(want)]), want)
+
+
+# Reproducer (never remove): each thread took a tile of its own in memory the block shares (test_gpu_2shared_for, #2553)
+def test_the_maps_in_a_transformed_map_run_on_the_threads_of_a_block():
+    sdfg = dace.SDFG("tile_in_shared_memory")
+    sdfg.add_array("A", [64], dace.float64)
+    state = sdfg.add_state()
+    body = dace.SDFG("body")
+    body.add_array("A", [64], dace.float64)
+    body.add_symbol("b", dace.int64)
+    body.add_transient("tile", [32], dace.float64, storage=dace.StorageType.GPU_Shared)
+    work = body.add_state()
+    tile = work.add_access("tile")
+    work.add_nedge(work.add_read("A"), tile, dace.Memlet("A[b:b + 32] -> [0:32]"))
+    work.add_mapped_tasklet(
+        "threads",
+        {"i": "0:32"},
+        {"t": dace.Memlet("tile[i]")},
+        "o = 2 * t",
+        {"o": dace.Memlet("A[b + i]")},
+        input_nodes={"tile": tile},
+        external_edges=True,
+    )
+    entry, exit_node = state.add_map("blocks", {"b": "0:64:32"})
+    call = state.add_nested_sdfg(body, {"A"}, {"A"}, symbol_mapping={"b": "b"})
+    state.add_memlet_path(state.add_read("A"), entry, call, dst_conn="A", memlet=dace.Memlet("A[0:64]"))
+    state.add_memlet_path(call, exit_node, state.add_write("A"), src_conn="A", memlet=dace.Memlet("A[0:64]"))
+    assert sdfg.apply_transformations(GPUTransformMap) == 1
+    schedules = {
+        node.map.label: node.map.schedule
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry)
+    }
+    assert schedules == {"blocks": dace.ScheduleType.GPU_Device, "threads_map": dace.ScheduleType.GPU_ThreadBlock}
 
 
 if __name__ == "__main__":
-    test_toplevel_transient_lifetime()
     test_scalar_to_symbol_in_nested_sdfg()
     test_write_subset()
     test_write_full()
+    test_an_indirect_write_keeps_its_copy_in()
     test_write_subset_dynamic()
     for kind in ("reduction", "dynamic", "partial", "full"):
         test_write_through_view(kind)
     test_copy_view_to_output()
     test_reduction_through_view()
-    for scalar in [False, True]:
-        for transient in [False, True]:
-            test_free_tasklet(transient, scalar)
+    test_an_ordering_edge_between_wrapped_tasklets_keeps_its_order()
+    test_the_maps_in_a_transformed_map_run_on_the_threads_of_a_block()
     test_gpu_local_storage_of_a_nested_sdfg_row()
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()
+    test_a_kernel_filters_an_array_through_a_stream()

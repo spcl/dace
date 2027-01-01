@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 This sample shows how to extend the frontend and backend of DaCe by adding
 NVIDIA Tensor Core storage type and code generation support.
@@ -26,10 +26,6 @@ from dace.sdfg import nodes
 # Type hints
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
-
-# Frontend imports and helpers
-# Transformations
-from dace.transformation.interstate import GPUTransformSDFG
 
 ############################################################################
 # Tensor core code generator
@@ -288,7 +284,7 @@ N = dace.symbol("N", positive=True)
 @dace.program
 def hgemm(A: dace.float16[N, N], B: dace.float16[N, N], C: dace.float32[N, N]):
     for i, j in dace.map[0:N:16, 0:N:16]:  # Thread-block map
-        for _ in dace.map[0:32]:  # Warp map
+        for _ in dace.map[0:32] @ dace.ScheduleType.GPU_ThreadBlock:  # Warp map
             ctile = dace.ndarray([16, 16], dtype=dace.float32, storage=dace.StorageType.TensorCore_Accumulator)
             frag_fill(ctile, 0.0)
             for k in range(0, N, 16):
@@ -319,9 +315,8 @@ if __name__ == "__main__":
 
     sdfg: dace.SDFG = hgemm.to_sdfg()
 
-    # Transform the code to run on the GPU, while ensuring that the warp map
-    # in the example runs within a single thread-block.
-    sdfg.apply_transformations(GPUTransformSDFG, options=dict(sequential_innermaps=False))
+    # Transform the code to run on the GPU
+    sdfg.apply_gpu_transformations()
 
     sdfg(A=A, B=B, C=C, N=1024)
 

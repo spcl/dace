@@ -73,7 +73,9 @@ The auto-optimization pipeline includes the following passes, applied in this or
   * Loop-to-map conversion (auto-parallelization), alternating with :ref:`simplify`:
     :class:`~dace.transformation.auto.parallelization.AutoParallelize`
   * Multi-dimensional map collapse to parallelize across multiple dimensions: :class:`~dace.transformation.auto.parallelization.CollapseMaps`
-  * If the device is a GPU, offloading: :class:`~dace.transformation.auto.data_placement.OffloadToGPU`
+  * If the device is a GPU, offloading: :class:`~dace.transformation.passes.offloading.offload_to_gpu.OffloadToGPU`.
+    Its options, such as ``PrepareForOffloading.host_data``, belong to
+    :class:`~dace.transformation.passes.offloading.prepare_for_offloading.PrepareForOffloading`.
   * Greedy subgraph and stencil fusion (fusing contents of maps with common dimensions to reduce data movement):
     :class:`~dace.transformation.auto.fusion.GreedySubgraphFusion` and :class:`~dace.transformation.auto.fusion.StencilFusion`. Both depend on
     :class:`~dace.transformation.auto.fusion.SimplifyAndFuseMaps`, which is applied again whenever the SDFG was modified.

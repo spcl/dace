@@ -489,11 +489,8 @@ def nest_state_subgraph(
     # Reconnect memlets to nested SDFG
     reconnected_in = set()
     reconnected_out = set()
-    empty_input = None
-    empty_output = None
     for edge in inputs:
         if edge.data.data is None:
-            empty_input = edge
             continue
 
         name = input_names[edge]
@@ -505,7 +502,6 @@ def nest_state_subgraph(
 
     for edge in outputs:
         if edge.data.data is None:
-            empty_output = edge
             continue
 
         name = output_names[edge]
@@ -530,11 +526,11 @@ def nest_state_subgraph(
             state.add_nedge(node, exit, Memlet())
         state.add_edge(nested_sdfg, name, node, None, Memlet(data=name, wcr=wcr))
 
-    # Graph was not reconnected, but needs to be
-    if state.in_degree(nested_sdfg) == 0 and empty_input is not None:
-        state.add_edge(empty_input.src, empty_input.src_conn, nested_sdfg, None, empty_input.data)
-    if state.out_degree(nested_sdfg) == 0 and empty_output is not None:
-        state.add_edge(nested_sdfg, None, empty_output.dst, empty_output.dst_conn, empty_output.data)
+    # Keep the empty memlets, which order the nodes
+    for source in OrderedSet(edge.src for edge in inputs if edge.data.is_empty()):
+        state.add_nedge(source, nested_sdfg, Memlet())
+    for target in OrderedSet(edge.dst for edge in outputs if edge.data.is_empty()):
+        state.add_nedge(nested_sdfg, target, Memlet())
 
     # Remove subgraph nodes from graph
     state.remove_nodes_from(subgraph.nodes())
@@ -808,9 +804,9 @@ def isolate_nested_sdfg(
     pre_nodes: OrderedSet[nodes.Node] = OrderedSet()
     to_visit: list[nodes.Node] = []
     for iedge in state.in_edges(nsdfg_node):
-        input_node: nodes.AccessNode = iedge.src
-        assert isinstance(input_node, nodes.AccessNode)
-        if state.in_degree(input_node) != 0:
+        input_node = iedge.src  # Whether it is an AccessNode is checked below.
+        # An empty memlet puts its source before the nested SDFG
+        if iedge.data.is_empty() or state.in_degree(input_node) != 0:
             to_visit.append(input_node)
     visited: set[nodes.Node] = set()
     while len(to_visit) > 0:
@@ -827,12 +823,16 @@ def isolate_nested_sdfg(
     #  belonging to the pre and post set, respectively, as well.
     middle_nodes: OrderedSet[nodes.Node] = OrderedSet((nsdfg_node,))
     for iedge in state.in_edges(nsdfg_node):
+        if iedge.data.is_empty():
+            continue
         if (not isinstance(iedge.src, nodes.AccessNode)) or isinstance(iedge.src.desc(state.sdfg), data.View):
             if test_if_applicable:
                 return False
             raise ValueError("Can only split if the inputs to the nested SDFG are AccessNodes to non view data.")
         middle_nodes.add(iedge.src)
     for oedge in state.out_edges(nsdfg_node):
+        if oedge.data.is_empty():
+            continue
         # We require that there is only one incoming edge on an output node. This seems
         #  like a restriction but it is not, because the inliner for nested SDFGs
         #  requires that the whole array is mapped inside. So if there would be
@@ -863,6 +863,8 @@ def isolate_nested_sdfg(
         for pnode in post_nodes.copy():
             for iedge in state.in_edges(pnode):
                 node: nodes.Node = iedge.src
+                if iedge.data.is_empty():
+                    continue  # the order of the states replaces it
                 if node not in post_nodes:
                     if (not isinstance(node, nodes.AccessNode)) or isinstance(node.desc(state.sdfg), data.View):
                         if test_if_applicable:
@@ -926,6 +928,12 @@ def isolate_nested_sdfg(
                     old_oedge.dst_conn,
                     copy.deepcopy(old_oedge.data),
                 )
+
+    # An access node that only an empty memlet connected has no edges left
+    for new_state in (pre_state, post_state):
+        for node in new_state.data_nodes():
+            if not new_state.all_edges(node):
+                new_state.remove_node(node)
 
     # Remove all nodes from the middle state that are not classified as middle nodes,
     #  this will also remove all the edges that are no longer needed.

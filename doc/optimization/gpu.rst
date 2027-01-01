@@ -19,10 +19,71 @@ To utilize GPUs, DaCe provides two basic elements:
     * Map schedules for running GPU kernels: :class:`~dace.dtypes.ScheduleType.GPU_Device` for a GPU kernel (grid) map,
       and :class:`~dace.dtypes.ScheduleType.GPU_ThreadBlock` for a map of threads in a single thread-block.
 
-The :class:`~dace.transformation.interstate.gpu_transform_sdfg.GPUTransformSDFG` transformation takes an existing SDFG
-and transforms it into a GPU program. Call it on an SDFG with :func:`~dace.sdfg.sdfg.SDFG.apply_gpu_transformations`.
-The transformation will automatically detect GPU kernels and thread-blocks, and will make copies for all the relevant
-sub-arrays used to the GPU.
+**Offloading a program**: Call :func:`~dace.sdfg.sdfg.SDFG.apply_gpu_transformations` to turn an SDFG into a GPU
+program. The method runs two passes. Then it simplifies and validates the SDFG.
+
+    1. :class:`~dace.transformation.passes.offloading.prepare_for_offloading.PrepareForOffloading` makes the kernels.
+       Top-level maps and library nodes become kernels. Maps inside a kernel run sequentially, except thread-block maps.
+       A tasklet outside every map becomes a kernel with one iteration if it shares data with a kernel in its state. In
+       a loop, it is enough to share an array that the loop writes with any kernel of the outermost loop. A tasklet that
+       uses a scalar written by a kernel also becomes a kernel.
+    2. :class:`~dace.transformation.passes.offloading.offload_to_gpu.OffloadToGPU` places the data. It follows the whole
+       control flow. It inserts a copy where the program needs an array on the other side. An array that nothing writes is
+       copied once, at the start.
+
+Some code always stays on the host: callbacks, tasklets outside every map with ``side_effects=True``, and communication
+nodes without an NCCL implementation. The other communication nodes use buffers on the device. With the MPI
+implementation, they need a GPU-aware MPI library.
+
+**Arguments**: You choose the storage of each argument. An argument in host memory gets a copy on the device if a kernel
+uses it. The copy of ``A`` is called ``gpu_A``, with a number at the end if the program already uses that name. Kernels
+use an argument in ``GPU_Global`` storage directly. You can call a nested program with a slice or a reshaped array.
+
+**Work on the host**: Two options keep work on the host. ``host_maps`` takes the GUIDs of maps. ``host_data`` takes the
+names of data, and all code that uses this data stays on the host too. Data that the program only copies can still get a
+copy on the device. The maps inside a map of ``host_maps`` become kernels, unless you name them too.
+
+.. code-block:: python
+
+    @dace.program
+    def scale_and_pick(A: dace.float64[20, 1000], B: dace.float64[20, 1000], first: dace.float64[20]):
+        for i, j in dace.map[0:20, 0:1000]:
+            B[i, j] = 2 * A[i, j]
+        for i in dace.map[0:20]:
+            first[i] = B[i, 0]
+
+    sdfg = scale_and_pick.to_sdfg()
+    # Keep everything that uses ``first`` on the host
+    sdfg.apply_gpu_transformations(host_data=['first'])
+
+    sdfg = scale_and_pick.to_sdfg()
+    # Keep the one-dimensional map on the host
+    maps = [node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, dace.nodes.MapEntry)]
+    sdfg.apply_gpu_transformations(host_maps=[entry.guid for entry in maps if len(entry.map.params) == 1])
+
+**Launching maps**: These maps become loops on the host, so that the maps inside them can become kernels:
+
+    * a map of ``host_maps`` around a map that you do not name;
+    * a map with fewer than 128 iterations around a map with 128 or more, or with a symbolic number. The outer map stays
+      a kernel if you give one of the two a GPU schedule;
+    * a map around a callback, or around a library call that only the host can issue.
+
+``small_map_size`` sets the limit of 128 iterations. Run the pipeline yourself to change it. Zero turns the rule off:
+
+.. code-block:: python
+
+    from dace.transformation.pass_pipeline import Pipeline
+    from dace.transformation.passes.offloading import OffloadToGPU, PrepareForOffloading
+
+    Pipeline([PrepareForOffloading(small_map_size=16), OffloadToGPU()]).apply_pass(sdfg, {})
+    sdfg.simplify()
+
+**Errors**: Offloading raises ``ValueError`` for wrong options. It raises ``NotImplementedError`` for programs that it
+does not support, such as consume scopes, unstructured control flow, and references or host structures in kernels. The
+message names the node or the container.
+
+**Older options**: ``sequential_innermaps=False`` is gone. Give the inner map the ``GPU_ThreadBlock`` schedule instead.
+``states``, ``register_transients``, ``validate_all`` and ``permissive`` are gone without a replacement.
 
 **Threads**: Each Map scope that has a ``GPU_Device`` schedule will create a GPU kernel call. The number of blocks,
 and threads in each block, are determined by the Map's parameters. The number of elements in a ``GPU_Device`` map will
@@ -238,7 +299,7 @@ function in the `Matrix Multiplication optimization example <https://github.com/
     * **Minimize host<->GPU transfers**: It is important to keep as much data as possible on the GPU across the application.
       This is especially true for data that is accessed frequently, such as data that is used in a loop.
       Copies to/from the GPU are generally much slower than the GPU computation itself.
-      ``GPUTransformSDFG`` will automatically try to keep the arrays on the GPU for as long as possible, but it is not
+      The offloading pass will automatically try to keep the arrays on the GPU for as long as possible, but it is not
       guaranteed. If you have a large array that can be stored on the GPU before the SDFG starts, you can use the
       ``GPU_Global`` storage type to store it on the GPU. This will prevent the array from being copied to the GPU.
 

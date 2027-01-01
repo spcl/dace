@@ -1,0 +1,118 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""The copy of a single element moves into the map that reads it, if the map only uses it as data."""
+
+import pytest
+from shared_graphs import (
+    copy_that_adds_to_an_array,
+    dots_added_up_by_a_host_map,
+    kernel_range_read_from_an_array,
+    offloaded,
+)
+
+import dace
+from dace import Memlet
+from dace.transformation.passes.offloading.single_element import read_elements_in_kernels
+
+LENGTH = 16
+
+
+def copy_into_map(dynamic_range: bool) -> tuple[dace.SDFG, dace.nodes.MapEntry]:
+    """``L[0] -> s -> map``. The map uses ``s`` in its range or as an input of its tasklet."""
+    sdfg = dace.SDFG(f"copy_into_map_{dynamic_range}")
+    sdfg.add_array("L", [1], dace.int32)
+    sdfg.add_array("out", [LENGTH], dace.float64)
+    sdfg.add_scalar("s", dace.int32, transient=True)
+    state = sdfg.add_state()
+    entry, exit_ = state.add_map("m", {"i": "0:n" if dynamic_range else f"0:{LENGTH}"})
+    scalar = state.add_access("s")
+    state.add_edge(state.add_read("L"), None, scalar, None, Memlet("L[0]"))
+    if dynamic_range:
+        entry.add_in_connector("n")
+        state.add_edge(scalar, None, entry, "n", Memlet("s[0]"))
+        tasklet = state.add_tasklet("t", {}, {"o"}, "o = 1.0")
+        state.add_edge(entry, None, tasklet, None, Memlet())
+    else:
+        tasklet = state.add_tasklet("t", {"v"}, {"o"}, "o = v")
+        state.add_memlet_path(scalar, entry, tasklet, dst_conn="v", memlet=Memlet("s[0]"))
+    state.add_memlet_path(tasklet, exit_, state.add_write("out"), src_conn="o", memlet=Memlet("out[i]"))
+    sdfg.validate()
+    return sdfg, entry
+
+
+def test_a_copy_read_through_a_pass_through_connector_moves_into_the_map():
+    sdfg, entry = copy_into_map(dynamic_range=False)
+
+    read_elements_in_kernels(sdfg)
+
+    sdfg.validate()
+    (edge,) = [e for e in sdfg.start_state.in_edges(entry) if not e.data.is_empty()]
+    assert isinstance(edge.src, dace.nodes.AccessNode) and edge.src.data == "L", edge.src
+
+
+def test_a_copy_feeding_a_dynamic_map_input_stays_where_it_is():
+    """The range of the map needs the connector ``n``. Without it, ``n`` would be an undefined symbol."""
+    sdfg, entry = copy_into_map(dynamic_range=True)
+
+    read_elements_in_kernels(sdfg)
+
+    assert "n" in entry.in_connectors, sorted(entry.in_connectors)
+    (edge,) = [e for e in sdfg.start_state.in_edges(entry) if e.dst_conn == "n"]
+    assert edge.src.data == "s", edge.src
+
+
+# Reproducer (never remove): an empty memlet into a scalar moved to a connector that needs data (ac20c6ffd0)
+def test_an_ordering_edge_into_a_scalar_is_not_a_copy():
+    """The empty memlet from ``L`` to ``s`` copies nothing, so nothing moves into the map (ICON velocity tendencies)."""
+    sdfg, entry = copy_into_map(dynamic_range=False)
+    state = sdfg.start_state
+    (copy,) = [e for e in state.edges() if isinstance(e.src, dace.nodes.AccessNode) and e.src.data == "L"]
+    state.remove_edge(copy)
+    state.add_nedge(copy.src, copy.dst, Memlet())
+
+    read_elements_in_kernels(sdfg)
+
+    sdfg.validate()
+    (edge,) = [e for e in state.in_edges(entry) if e.dst_conn == "IN_s"]
+    assert edge.src.data == "s" and not edge.data.is_empty(), edge
+
+
+# Reproducer (never remove): a copy to device or host memory had a WCR, which code generation refuses (#2553)
+@pytest.mark.parametrize("build", [copy_that_adds_to_an_array, dots_added_up_by_a_host_map])
+def test_no_copy_accumulates(build):
+    sdfg = offloaded(build())
+    accumulating = [
+        edge
+        for nested in sdfg.all_sdfgs_recursive()
+        for state in nested.states()
+        for edge in state.edges()
+        if edge.data.wcr is not None
+    ]
+    assert accumulating, "the sum is lost"
+    assert not any(
+        isinstance(edge.src, dace.nodes.AccessNode) and isinstance(edge.dst, dace.nodes.AccessNode)
+        for edge in accumulating
+    )
+
+
+# Reproducer (never remove): the host read the range of a kernel through a device pointer (#2553)
+@pytest.mark.parametrize("written_by_a_kernel", [False, True])
+def test_the_host_reads_a_kernel_range_from_host_memory(written_by_a_kernel):
+    sdfg = offloaded(kernel_range_read_from_an_array(written_by_a_kernel))
+    ((entry, state),) = [
+        (node, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.MapEntry) and node.map.label == "scale"
+    ]
+    assert entry.map.schedule == dace.ScheduleType.GPU_Device
+    (edge,) = [edge for edge in state.in_edges(entry) if edge.dst_conn == "end"]
+    assert sdfg.arrays[edge.data.data].storage == dace.StorageType.Default
+
+
+if __name__ == "__main__":
+    test_a_copy_read_through_a_pass_through_connector_moves_into_the_map()
+    test_a_copy_feeding_a_dynamic_map_input_stays_where_it_is()
+    test_an_ordering_edge_into_a_scalar_is_not_a_copy()
+    test_no_copy_accumulates(copy_that_adds_to_an_array)
+    test_no_copy_accumulates(dots_added_up_by_a_host_map)
+    for written_by_a_kernel in (False, True):
+        test_the_host_reads_a_kernel_range_from_host_memory(written_by_a_kernel)

@@ -97,8 +97,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
         # - read full subsets
         # - not use views inside
         for edge in state.in_edges(nested_sdfg):
-            if edge.data.data is None:
-                return False
+            if edge.data.is_empty():  # splitting the state keeps the order
+                continue
 
             if not isinstance(edge.src, nodes.AccessNode):
                 return False
@@ -115,8 +115,8 @@ class InlineMultistateSDFG(transformation.SingleStateTransformation):
                 return False
 
         for edge in state.out_edges(nested_sdfg):
-            if edge.data.data is None:
-                return False
+            if edge.data.is_empty():
+                continue
 
             if not isinstance(edge.dst, nodes.AccessNode):
                 return False

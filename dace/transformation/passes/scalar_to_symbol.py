@@ -16,10 +16,12 @@ from dace import memlet as mm
 from dace import properties as props
 from dace import sdfg as sd
 from dace.frontend.python import astutils
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG
 from dace.sdfg import graph as gr
 from dace.sdfg import utils as sdutils
 from dace.sdfg.replace import replace_properties_dict
+from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.sdfg import InterstateEdge
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as passes
@@ -155,7 +157,13 @@ def find_promotable_scalars(sdfg: sd.SDFG, transients_only: bool = True, integer
             removed = False
             for oe in state.out_edges(node):
                 for e in state.memlet_tree(oe):
-                    if isinstance(e.dst, nodes.LibraryNode):
+                    # Also skip a scalar on the host that is copied to the device: a host tasklet cannot write there
+                    if isinstance(e.dst, nodes.LibraryNode) or (
+                        isinstance(e.dst, nodes.AccessNode)
+                        and e.dst.desc(sdfg).storage in GPU_RESIDENT_STORAGES
+                        and sdfg.arrays[candidate].storage not in GPU_RESIDENT_STORAGES
+                        and not is_devicelevel_gpu(sdfg, state, e.dst)
+                    ):
                         candidates.remove(candidate)
                         removed = True
                         break

@@ -1979,7 +1979,11 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 # then we can skip synchronization.
                 next_states = sdutil.get_next_nonempty_states(sdfg, state)
                 if next_states and len(streams_to_sync) == 1:
-                    if all(self._begin_streams(sdfg, ns) == streams_to_sync.keys() for ns in next_states):
+                    # A block that is not a state, such as a return, starts no stream. It needs the synchronization
+                    if all(
+                        isinstance(ns, SDFGState) and self._begin_streams(sdfg, ns) == streams_to_sync.keys()
+                        for ns in next_states
+                    ):
                         # Relax synchronization
                         streams_to_sync = {}
 
@@ -2208,6 +2212,9 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 if (nsdfg, node.data) in visited:
                     continue
                 visited.add((nsdfg, node.data))
+                # Each kernel declares its constants, so they have no allocation
+                if node.data in nsdfg.constants_prop:
+                    continue
                 if desc.transient and self._frame.where_allocated[(nsdfg, node.root_data)] is not nsdfg:
                     outer_name = self.ptr(node.data, desc, nsdfg)
 
@@ -3709,10 +3716,10 @@ def _get_const_params(dfg_scope):
     scope_exit = dfg_scope.sink_nodes()[0]
     input_params = {e.data.data for e in state.in_edges(scope_entry)}
     output_params = {e.data.data for e in state.out_edges(scope_exit)}
-    toplevel_params = {
+    accessed_in_scope = {
         node.data
         for node in dfg_scope.nodes()
-        if isinstance(node, nodes.AccessNode) and sdfg.arrays[node.data].toplevel
+        if isinstance(node, nodes.AccessNode) and (sdfg.arrays[node.data].toplevel or state.in_degree(node) > 0)
     }
     dynamic_inputs = {e.data.data for e in dace.sdfg.dynamic_map_inputs(state, scope_entry)}
-    return input_params - (output_params | toplevel_params | dynamic_inputs)
+    return input_params - (output_params | accessed_in_scope | dynamic_inputs)

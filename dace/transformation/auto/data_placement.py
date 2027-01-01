@@ -1,5 +1,5 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Auto-optimization passes that set where data is stored and when it is allocated, and offload SDFGs to devices."""
+"""Auto-optimization passes that set where data is stored and when it is allocated."""
 
 from typing import Any
 
@@ -8,7 +8,6 @@ from dace import data as dt
 from dace.transformation import helpers as xfh
 from dace.transformation import pass_pipeline as ppl
 from dace.transformation import transformation
-from dace.transformation.interstate import GPUTransformSDFG
 
 
 @properties.make_properties
@@ -47,57 +46,6 @@ class ApplyGPUStorage(ppl.Pass):
                 desc.storage = dtypes.StorageType.GPU_Global
                 modified.add(name)
         return modified or None
-
-
-@properties.make_properties
-@transformation.explicit_cf_compatible
-class OffloadToGPU(ppl.Pass):
-    """Transforms the whole SDFG to run on the GPU."""
-
-    CATEGORY: str = "Optimization"
-
-    sequential_innermaps = properties.Property(
-        dtype=bool, default=True, category="Parameters", desc="Make all internal maps Sequential."
-    )
-    register_transients = properties.Property(
-        dtype=bool, default=True, category="Parameters", desc="Make all transients inside GPU maps registers."
-    )
-    host_maps = properties.ListProperty(
-        element_type=str,
-        default=None,
-        allow_none=True,
-        category="Applicability",
-        desc="GUIDs of maps that are not offloaded to the GPU.",
-    )
-    host_data = properties.ListProperty(
-        element_type=str,
-        default=None,
-        allow_none=True,
-        category="Applicability",
-        desc="Names of data that is not offloaded to the GPU.",
-    )
-
-    def modifies(self) -> ppl.Modifies:
-        return ppl.Modifies.Everything
-
-    def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return False  # Offloading cannot be repeated
-
-    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
-        """
-        Offloads the given SDFG.
-
-        :param sdfg: The SDFG to modify.
-        :param pipeline_results: The results of previous pipeline steps.
-        :return: The number of times the transformation was applied, or None if it did not apply.
-        """
-        options = dict(
-            sequential_innermaps=self.sequential_innermaps,
-            register_trans=self.register_transients,
-            host_maps=self.host_maps,
-            host_data=self.host_data,
-        )
-        return sdfg.apply_transformations(GPUTransformSDFG, options=options, validate=False) or None
 
 
 @properties.make_properties
