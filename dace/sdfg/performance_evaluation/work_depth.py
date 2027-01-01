@@ -460,16 +460,13 @@ class DepthCounter(ast.NodeVisitor):
 
     def visit_Call(self, node):
         fname = astunparse.unparse(node.func)[:-1]
+        arg_depths = [self.visit(arg) for arg in node.args]
+        arg_depths.extend(self.visit(keyword.value) for keyword in node.keywords)
+        max_arg_depth = max(arg_depths, default=0)
         if fname not in PYFUNC_TO_ARITHMETICS:
             warnings.warn(f'Unrecognized function "{fname}" in tasklet code; assuming it performs zero work.')
-            # Still need to visit arguments to get their depth
-            arg_depths = [self.visit(arg) for arg in node.args]
-            return max(arg_depths) if arg_depths else 0
-        op_cost = PYFUNC_TO_ARITHMETICS[fname]
-        # Get the maximum depth among all arguments
-        arg_depths = [self.visit(arg) for arg in node.args]
-        max_arg_depth = max(arg_depths) if arg_depths else 0
-        return op_cost + max_arg_depth
+            return max_arg_depth
+        return PYFUNC_TO_ARITHMETICS[fname] + max_arg_depth
 
     def visit_AugAssign(self, node):
         # e.g., x += expr is equivalent to x = x + expr
