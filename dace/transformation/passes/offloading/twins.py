@@ -11,6 +11,7 @@ from dace import Memlet, data, dtypes, subsets
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion
+from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
 
 
 class Copy(NamedTuple):
@@ -76,12 +77,20 @@ class Twins:
     def insert_copies(self, copies: list[Copy]) -> None:
         """Inserts a state for each planned copy that the program needs.
 
-        Skips a copy to the home if nothing writes the twin. If nothing writes the container at all, one copy at the
-        entry of the SDFG is enough. An optional container may be None there, so its copy stays where the program uses
-        it.
+        Skips a copy to the home if nothing writes the twin. If nothing writes the container at its home, the twin never
+        gets old, and one copy to it at the entry of the SDFG is enough. This replaces the other copies to the twin if
+        one of them is in a loop or if nothing writes the twin either. An optional container may be None at the entry,
+        so its copies stay where the program uses it.
         """
         written = OrderedSet(
             node.data for state in self.sdfg.states() for node in state.data_nodes() if node.has_writes(state)
+        )
+        in_loops = OrderedSet(
+            name
+            for copy in copies
+            if enclosing_loops(copy.block)
+            for name in copy.names
+            if helpers.is_array_stored_on_GPU(self.sdfg, name) != copy.to_gpu
         )
         fills: dict[bool, OrderedSet[str]] = {True: OrderedSet(), False: OrderedSet()}
         for copy in copies:
@@ -89,9 +98,9 @@ class Twins:
             for name in copy.names:
                 away = helpers.is_array_stored_on_GPU(self.sdfg, name) != copy.to_gpu
                 twin_written = self.names.get(name) in written
-                if name not in written and not twin_written and not self.sdfg.arrays[name].optional:
-                    if away:
-                        fills[copy.to_gpu].add(name)
+                once = name not in written and not self.sdfg.arrays[name].optional
+                if away and once and (not twin_written or name in in_loops):
+                    fills[copy.to_gpu].add(name)
                 elif away or twin_written:
                     needed.add(name)
             if needed:

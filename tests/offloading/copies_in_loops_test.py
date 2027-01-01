@@ -1,9 +1,11 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """A loop of kernels keeps its arrays on the device, even with copies and single tasklets between the kernels."""
 
+import sys
+
 import numpy as np
 import pytest
-from shared_graphs import copies, cuda_backend, in_a_loop
+from shared_graphs import add_kernel, copies, cuda_backend, in_a_loop
 
 import dace
 
@@ -29,6 +31,15 @@ def boundary_between_kernels(A: dace.float64[N], B: dace.float64[N], steps: dace
         A[:] = B * 0.5
 
 
+@dace.program
+def host_map_after_a_kernel(A: dace.float64[N], B: dace.float64[N], steps: dace.int64):
+    for t in range(steps):
+        for i in dace.map[0:N]:
+            B[i] = B[i] + 1.0
+        for i in dace.map[0:3]:
+            A[i] += B[i]
+
+
 PROGRAMS = (copy_between_kernels, boundary_between_kernels)
 
 
@@ -45,6 +56,15 @@ def test_a_loop_of_kernels_keeps_its_arrays_on_the_device(
     for copy in copies(sdfg):
         if in_a_loop(copy.region) and copy.source in arrays and copy.target in arrays:
             assert arrays[copy.source].storage == arrays[copy.target].storage, copy
+
+
+# Reproducer (never remove): an array that the host only read went back to the device in each iteration (comparison of
+# #2553 with main)
+def test_an_array_that_the_host_only_reads_does_not_return_to_the_device_in_a_loop():
+    sdfg = host_map_after_a_kernel.to_sdfg(simplify=True)
+    sdfg.apply_gpu_transformations(simplify=False, host_data=["A"])
+    assert [copy[:2] for copy in copies(sdfg) if in_a_loop(copy.region)] == [("gpu_B", "B")]
+    assert [copy[:2] for copy in copies(sdfg)].count(("B", "gpu_B")) == 1
 
 
 @pytest.mark.gpu
@@ -72,15 +92,7 @@ def test_an_element_that_moves_into_a_kernel_leaves_host_memory():
     state = sdfg.add_state()
     element = state.add_access("s")
     state.add_nedge(state.add_read("A"), element, dace.Memlet("A[3]"))
-    state.add_mapped_tasklet(
-        "kernel",
-        {"i": "0:N"},
-        {"a": dace.Memlet("s[0]")},
-        "o = a",
-        {"o": dace.Memlet("B[i]")},
-        input_nodes={"s": element},
-        external_edges=True,
-    )
+    add_kernel(state, "kernel", "0:N", {"a": "s[0]"}, "o = a", {"o": "B[i]"}, input_nodes={"s": element})
     sdfg.apply_gpu_transformations(simplify=False)
     with cuda_backend():
         assert sdfg.generate_code()
@@ -105,9 +117,7 @@ def test_host_code_that_shares_a_scalar_with_a_kernel_of_scalars_joins_it():
     state.add_memlet_path(copy, exit_node, after, src_conn="o", memlet=dace.Memlet("t[0]"))
     state.add_nedge(before, entry, dace.Memlet())
     use = sdfg.add_state_after(state)
-    use.add_mapped_tasklet(
-        "use", {"i": "0:N"}, {"a": dace.Memlet("t[0]")}, "o = a", {"o": dace.Memlet("A[i]")}, external_edges=True
-    )
+    add_kernel(use, "use", "0:N", {"a": "t[0]"}, "o = a", {"o": "A[i]"})
     sdfg.apply_gpu_transformations(simplify=False)
     assert host in state.nodes() and state.entry_node(host) is not None
 
@@ -116,6 +126,9 @@ if __name__ == "__main__":
     for program in PROGRAMS:
         for simplify in (True, False):
             test_a_loop_of_kernels_keeps_its_arrays_on_the_device(program, simplify)
-        # test_a_loop_of_kernels_computes_the_same_on_the_gpu(program)  # needs a GPU
     test_an_element_that_moves_into_a_kernel_leaves_host_memory()
     test_host_code_that_shares_a_scalar_with_a_kernel_of_scalars_joins_it()
+    test_an_array_that_the_host_only_reads_does_not_return_to_the_device_in_a_loop()
+    if len(sys.argv) > 1 and sys.argv[1] == "gpu":
+        for program in PROGRAMS:
+            test_a_loop_of_kernels_computes_the_same_on_the_gpu(program)
