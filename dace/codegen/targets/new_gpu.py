@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """The new GPU code generator. It emits kernels and launches for SDFGs with explicit copies, GPU stream and waits."""
 
+import warnings
 from dataclasses import replace
 
 import dace
@@ -61,6 +62,12 @@ class NewGPUCodeGen(CUDACodeGen):
                 raise NotImplementedError(
                     f"The new GPU code generator does not implement {schedule.name} maps ({node.map.label}) yet"
                 )
+            if schedule == dtypes.ScheduleType.GPU_ThreadBlock and schedule.force_syncthreads:
+                warnings.warn(
+                    f"The new GPU code generator ignores force_syncthreads of map {node.map.label}: it places the barriers "
+                    "that the memlets need. Add a Sync node for a dependence that no memlet shows"
+                )
+                node.map.schedule = schedule.replace(force_syncthreads=False)
         # A stream popped on the device is a work queue. All uses must agree on that.
         mark_device_queues(sdfg)
         GPUCodegenPreprocessPipeline().apply_pass(sdfg, {})
