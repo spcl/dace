@@ -96,6 +96,7 @@ def test_pass_order(monkeypatch):
         "CollapseOptimizedMaps",
         "SetFastImplementations",
         "ExpandLibraryNodes",
+        "FlattenMaps",
         "DisableOpenMPSections",
         "MoveSmallArraysToStack",
         "MakeTransientsPersistent",

@@ -5,7 +5,7 @@ import ast
 import copy
 import itertools
 import warnings
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 
 from networkx import MultiDiGraph
 from ordered_set import OrderedSet
@@ -1530,22 +1530,25 @@ def contained_in(state: SDFGState, node: nodes.Node, scope: nodes.EntryNode) -> 
     return False
 
 
-def get_parent_map(state: SDFGState, node: nodes.Node | None = None) -> tuple[nodes.EntryNode, SDFGState] | None:
+def get_parent_map(
+    state: SDFGState, node: nodes.Node | None = None, schedules: Collection[dtypes.ScheduleType] | None = None
+) -> tuple[nodes.EntryNode, SDFGState] | None:
     """
     Returns the map in which the state (and node) are contained in, or None if
     it is free.
 
     :param state: The state to test or parent of the node to test.
     :param node: The node to test (optional).
+    :param schedules: If given, skips maps with other schedules and returns the innermost map with one of these.
     :return: A tuple of (entry node, state) or None.
     """
     cursdfg = state.parent
     curstate = state
     curscope = node
     while cursdfg is not None:
-        if curscope is not None:
+        while curscope is not None:
             curscope = curstate.entry_node(curscope)
-            if curscope is not None:
+            if curscope is not None and (schedules is None or curscope.schedule in schedules):
                 return curscope, curstate
         curstate = cursdfg.parent
         curscope = cursdfg.parent_nsdfg_node
