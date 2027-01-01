@@ -1406,8 +1406,9 @@ def scope_tree_recursive(state: SDFGState, entry: nodes.EntryNode | None = None)
                     treenode.children.append(ntree)
 
         for child in treenode.children:
-            if hasattr(child, "state") and child.state != state:
-                traverse(child.state, child)
+            if child.entry is not None:  # A scope of this state, in which there may be nested SDFGs too
+                child.state = state
+            traverse(child.state, child)
 
     traverse(state, stree)
     return stree

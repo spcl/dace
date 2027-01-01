@@ -1505,9 +1505,12 @@ class CPUCodeGen(TargetCodeGenerator):
 
         :see: _declared_separately
         """
+        definitions = self._dispatcher.defined_vars
         if self._declared_separately(sdfg, ptr, desc):
-            return self._dispatcher.declared_arrays.is_read_only(ptr)
-        return self._dispatcher.defined_vars.is_read_only(ptr, is_global=is_global)
+            # The host declares it writable, a kernel that only reads it takes it as a read-only parameter
+            in_kernel = definitions.has(ptr) and definitions.is_read_only(ptr)
+            return in_kernel or self._dispatcher.declared_arrays.is_read_only(ptr)
+        return definitions.is_read_only(ptr, is_global=is_global)
 
     def _declared_separately(self, sdfg: SDFG, ptr: str, desc: data.Data) -> bool:
         """Whether to use the declaration of ``ptr`` instead of its definition. A View, or an array sized by a non-free symbol, is allocated in a scope

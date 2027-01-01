@@ -1,4 +1,4 @@
-# Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests different allocation lifetimes."""
 
 import json
@@ -782,6 +782,30 @@ def test_container_read_only_from_tasklet_code():
     assert B[0] == 3
 
 
+# Reproducer (never remove): ``offset`` was allocated in the state that writes it, so the index did not compile
+@pytest.mark.parametrize("scalar", (False, True))
+def test_container_read_only_from_memlet_index(scalar):
+    """``offset`` is read by the index of a memlet in a later state, with no access node there."""
+    sdfg = dace.SDFG(f"container_read_only_from_index_{scalar}")
+    sdfg.add_array("A", [8], dace.float64)
+    sdfg.add_array("B", [4], dace.float64)
+    if scalar:
+        sdfg.add_scalar("offset", dace.int64, transient=True)
+    else:
+        sdfg.add_transient("offset", [2], dace.int64)
+    write = sdfg.add_state("write", is_start_block=True)
+    tasklet = write.add_tasklet("w", {}, {"o"}, "o = 3")
+    write.add_edge(tasklet, "o", write.add_write("offset"), None, dace.Memlet("offset[0]"))
+    index = dace.symbolic.pystr_to_symbolic("i + offset" if scalar else "i + offset[0]")
+    memlet = dace.Memlet(data="A", subset=dace.subsets.Range([(index, index, 1)]))
+    sdfg.add_state_after(write, "read").add_mapped_tasklet(
+        "r", dict(i="0:4"), {"a": memlet}, "b = a", {"b": dace.Memlet("B[i]")}, external_edges=True
+    )
+    B = np.zeros(4)
+    sdfg(A=np.arange(8.0), B=B)
+    assert B.tolist() == [3, 4, 5, 6]
+
+
 def test_view_first_read_by_an_interstate_edge():
     """A view whose first use is an interstate edge is declared with the data it views."""
     sdfg = dace.SDFG("view_first_read_by_an_edge")
@@ -1455,6 +1479,8 @@ if __name__ == "__main__":
     test_branch_local_transient_is_freed_in_its_branch()
     test_a_transient_first_used_in_a_call_region_is_allocated_after_its_assignments()
     test_container_read_only_from_tasklet_code()
+    test_container_read_only_from_memlet_index(False)
+    test_container_read_only_from_memlet_index(True)
     test_view_first_read_by_an_interstate_edge()
     test_python_loop_varying_transient()
     test_python_branch_in_loop_transient()

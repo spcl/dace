@@ -17,7 +17,7 @@ import pytest
 import dace
 import dace.data as dd
 from dace.properties import CodeBlock
-from dace.sdfg.state import ConditionalBlock, ControlFlowRegion
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, ReturnBlock
 from dace.transformation.passes import (
     ConvertLengthOneArraysToScalars,
     ConvertScalarsToLengthOneArrays,
@@ -570,7 +570,58 @@ def test_folded_zero_index_on_interstate_edge_is_stripped():
     assert out[0] == 42
 
 
+def program_that_returns_early(optional: bool) -> dace.SDFG:
+    """``out[0] = 1; if c > 0: return; out[0] = 2``; with ``optional``, all of it only ``if c > 0``."""
+    sdfg = dace.SDFG(f"returns_early_{optional}")
+    sdfg.add_array("out", [1], dace.float64)
+    sdfg.arrays["out"].optional = optional
+    sdfg.add_symbol("c", dace.int64)
+
+    def store(state: dace.SDFGState, value: float) -> None:
+        tasklet = state.add_tasklet("store", {}, {"o"}, f"o = {value}")
+        state.add_edge(tasklet, "o", state.add_write("out"), None, dace.Memlet("out[0]"))
+
+    first = sdfg.add_state("first", is_start_block=True)
+    branch = ConditionalBlock("branch")
+    sdfg.add_node(branch)
+    sdfg.add_edge(first, branch, dace.InterstateEdge())
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    branch.add_branch(CodeBlock("c > 0"), arm)
+    if optional:
+        store(arm.add_state(is_start_block=True), 1.0)
+    else:
+        store(first, 1.0)
+        arm.add_node(ReturnBlock("leave"), is_start_block=True)
+        store(sdfg.add_state_after(branch), 2.0)
+    sdfg.validate()
+    return sdfg
+
+
+# Reproducer (never remove): the copy back to a length-1 argument stood at the end only, so a return lost what the program
+# had written
+@pytest.mark.parametrize("c, expected", [(0, 2.0), (1, 1.0)])
+def test_a_return_hands_back_a_staged_argument(c: int, expected: float):
+    sdfg = program_that_returns_early(optional=False)
+    ConvertLengthOneArraysToScalars(preserve_abi=True).apply_pass(sdfg, {})
+    sdfg.validate()
+    out = np.zeros(1)
+    sdfg(out=out, c=c)
+    assert out[0] == expected
+
+
+# Reproducer (never remove): an optional length-1 argument was read at the start, ahead of the branch that asks whether it is
+# there: None crashed the program
+def test_an_optional_argument_is_not_staged():
+    sdfg = program_that_returns_early(optional=True)
+    ConvertLengthOneArraysToScalars(preserve_abi=True).apply_pass(sdfg, {})
+    sdfg.validate()
+    sdfg(out=None, c=0)
+
+
 if __name__ == "__main__":
+    test_a_return_hands_back_a_staged_argument(0, 2.0)
+    test_a_return_hands_back_a_staged_argument(1, 1.0)
+    test_an_optional_argument_is_not_staged()
     pytest.main([__file__, "-v"])
 
 

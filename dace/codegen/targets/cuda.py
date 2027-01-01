@@ -44,9 +44,10 @@ from dace.sdfg import (
     scope_contains_scope,
 )
 from dace.sdfg import utils as sdutil
+from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.scope import get_node_schedule
-from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
+from dace.sdfg.state import ControlFlowBlock, ControlFlowRegion, ReturnBlock, StateSubgraphView
 from dace.transformation import gpu_helpers
 from dace.transformation import helpers as xfh
 from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
@@ -202,6 +203,8 @@ class CUDACodeGen(TargetCodeGenerator):
 
         # Positions at which to deallocate memory pool arrays
         self.pool_release: dict[tuple[SDFG, str], tuple[SDFGState, set[nodes.Node]]] = {}
+        # Every array with such a position, which the end of its lifetime must not free again
+        self.pool_released_early: set[tuple[SDFG, str]] = set()
         self.has_pool = False
 
         # Register dispatchers
@@ -374,6 +377,7 @@ class CUDACodeGen(TargetCodeGenerator):
 
         # Find points where memory should be released to the memory pool
         self._compute_pool_release(sdfg)
+        self.pool_released_early = set(self.pool_release)
 
         # Write GPU context to state structure
         # Deliberately declared WITHOUT an initializer: CompiledSDFG.get_state_struct() recovers
@@ -415,11 +419,9 @@ class CUDACodeGen(TargetCodeGenerator):
                 continue
             self.has_pool = True
 
-            # Keep only global arrays
-            pooled = filter(
-                lambda aname: sdfg.arrays[aname].lifetime.outlives_sdfg,
-                pooled,
-            )
+            # Only a global array is released early: a persistent one lives on across calls, and an external one is
+            # not ours to free
+            pooled = {a for a in pooled if sdfg.arrays[a].lifetime is dtypes.AllocationLifetime.Global}
 
             # Lazily compute reachability and access nodes
             if reachability is None:
@@ -428,12 +430,20 @@ class CUDACodeGen(TargetCodeGenerator):
 
             reachable = reachability[sdfg.cfg_id]
             access_sets = access_nodes[sdfg.cfg_id]
+            # Only a state that every call runs may free an array early. The other arrays are freed at the end of their
+            # lifetime, as a call may skip or repeat the state.
+            always_run: set[ControlFlowBlock] = set()
+            returns = any(isinstance(block, ReturnBlock) for block in sdfg.all_control_flow_blocks())
+            if sdfg.parent_sdfg is None and not returns:
+                always_run = {sdfg.start_block} | cfg_analysis.all_postdominators(sdfg)[sdfg.start_block]
             for state in sdfg.states():
-                # Find all data descriptors that will no longer be used after this state
+                if state not in always_run:
+                    continue
+                # Find all data descriptors that will no longer be used after this state (a state in a loop reaches itself)
                 last_state_arrays: set[str] = {
                     s
                     for s in access_sets
-                    if s in pooled and state in access_sets[s] and not (access_sets[s] & reachable[state]) - {state}
+                    if s in pooled and state in access_sets[s] and not access_sets[s] & reachable[state]
                 }
 
                 anodes = list(state.data_nodes())
@@ -472,24 +482,6 @@ class CUDACodeGen(TargetCodeGenerator):
                             # will be released
 
                     self.pool_release[(sdfg, aname)] = (state, terminators)
-
-            # If there is unfreed pooled memory, free at the end of the SDFG
-            unfreed = {arr for arr in pooled if (sdfg, arr) not in self.pool_release}
-            if unfreed:
-                # Find or make single sink node
-                sinks = sdfg.sink_nodes()
-                if len(sinks) == 1:
-                    sink = sinks[0]
-                elif len(sinks) > 1:
-                    sink = sdfg.add_state()
-                    for s in sinks:
-                        sdfg.add_edge(s, sink)
-                else:  # len(sinks) == 0:
-                    raise ValueError("End state not found when trying to free pooled memory")
-
-                # Add sink as terminator state
-                for arr in unfreed:
-                    self.pool_release[(sdfg, arr)] = (sink, set())
 
     # Generate final code
     def get_generated_codeobjects(self):
@@ -1160,7 +1152,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
 
         if nodedesc.storage == dtypes.StorageType.GPU_Global:
             if nodedesc.storage.pool:
-                if (sdfg, dataname) not in self.pool_release:  # If pooled, will be freed somewhere else
+                if (sdfg, node.data) not in self.pool_released_early:
                     cudastream = common.gpu_stream_expr(getattr(node, "_cuda_stream", "nullptr"))
                     callsite_stream.write(
                         "DACE_GPU_CHECK(%sFreeAsync(%s, %s));\n" % (self.backend, dataname, cudastream),
@@ -3552,9 +3544,9 @@ gpuError_t __err = {backend}{launch}((void*){kname}, dim3({gdims}), dim3({bdims}
 
     def _get_block_id(self) -> str:
         result = "blockIdx.x"
-        if self._block_dims[1] != 1:
+        if self._grid_dims[1] != 1:
             result += " + gridDim.x * blockIdx.y"
-        if self._block_dims[2] != 1:
+        if self._grid_dims[2] != 1:
             result += " + gridDim.x * gridDim.y * blockIdx.z"
         return result
 

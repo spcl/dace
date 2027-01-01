@@ -5,14 +5,14 @@ from collections import defaultdict
 from copy import deepcopy as dc
 
 from ordered_set import OrderedSet
-from sympy import floor
 
-from dace import data, dtypes, memlet, propagate_memlets_sdfg
+from dace import data, dtypes, memlet, propagate_memlets_sdfg, symbolic
 from dace import sdfg as sd
 from dace import subsets as sbs
 from dace.properties import ListProperty, Property, make_properties
 from dace.sdfg import nodes, scope
 from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import AbstractControlFlowRegion, SDFGState
 from dace.transformation import helpers as xfh
 from dace.transformation import transformation
@@ -36,9 +36,13 @@ def _overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
         for write in state.memlet_tree(edge):
             if write.data.dynamic or write.data.wcr is not None:
                 break
-            volume, size = write.data.volume, write.data.get_dst_subset(write, state).num_elements()
-            if volume / size != floor(volume / size):
+            if isinstance(write.src, (nodes.NestedSDFG, nodes.LibraryNode)):
+                break  # Its memlet is what it may write, it may keep old values
+            if isinstance(write.src, nodes.Tasklet) and not _writes_without_gaps(state, write, node):
                 break
+            volume, size = write.data.volume, write.data.get_dst_subset(write, state).num_elements()
+            if not symbolic.simplify(volume / size).is_integer:
+                break  # Not certain that each element is written the same number of times
             if isinstance(write.src, nodes.AccessNode) and isinstance(write.src.desc(state.sdfg), data.View):
                 # If the view is of the written container, the memlet only describes the viewed elements
                 view_edge = sdutil.get_view_edge(state, write.src)
@@ -48,6 +52,34 @@ def _overwrites_all_elements(state: SDFGState, node: nodes.AccessNode) -> bool:
         else:
             return True
     return False
+
+
+def _writes_without_gaps(state: SDFGState, write: MultiConnectorEdge, target: nodes.AccessNode) -> bool:
+    """
+    Checks whether the maps between ``write`` and ``target`` skip no element: each index follows at most one parameter,
+    in steps no longer than what one iteration writes, and each parameter moves at most one index.
+    """
+    scopes = state.scope_dict()
+    steps: dict[str, symbolic.SymbolicType] = {}
+    scope = scopes[write.src]
+    while scope is not scopes[target]:
+        steps.update({param: step for param, (_, _, step) in zip(scope.map.params, scope.map.range.ndrange())})
+        scope = scopes[scope]
+    moved: list[str] = []
+    written = write.data.get_dst_subset(write, state)
+    for (begin, _, stride), length in zip(written.ndrange(), written.size()):
+        if stride != 1:
+            return False
+        begin = symbolic.pystr_to_symbolic(begin)
+        used = [symbol for symbol in begin.free_symbols if str(symbol) in steps]
+        if len(used) > 1:
+            return False
+        if used:
+            slope = begin.diff(used[0])
+            if slope.has(used[0]) or (abs(slope * steps[str(used[0])]) <= length) != True:
+                return False
+            moved.append(str(used[0]))
+    return len(set(moved)) == len(moved)
 
 
 def _recursive_out_check(node, state, gpu_scalars):
@@ -588,8 +620,16 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
                     gcode.label + "_gmap", {gcode.label + "__gmapi": "0:1"}, schedule=dtypes.ScheduleType.GPU_Device
                 )
                 # Store in/out edges in lists so that they don't get corrupted when they are removed from the graph.
-                in_edges = list(state.in_edges(gcode))
-                out_edges = list(state.out_edges(gcode))
+                in_edges = [e for e in state.in_edges(gcode) if not e.data.is_empty()]
+                out_edges = [e for e in state.out_edges(gcode) if not e.data.is_empty()]
+                # Edges without data only order the tasklet, and then its map
+                for e in [e for e in state.all_edges(gcode) if e.data.is_empty()]:
+                    state.remove_edge(e)
+                    if e.dst is gcode:
+                        state.add_nedge(e.src, me, e.data)
+                    else:
+                        state.add_nedge(gcode, mx, dc(e.data))
+                        state.add_nedge(mx, e.dst, e.data)
                 me.in_connectors = {("IN_" + e.dst_conn): None for e in in_edges}
                 me.out_connectors = {("OUT_" + e.dst_conn): None for e in in_edges}
                 mx.in_connectors = {("IN_" + e.src_conn): None for e in out_edges}
