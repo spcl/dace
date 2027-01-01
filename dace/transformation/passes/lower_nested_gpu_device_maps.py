@@ -4,7 +4,7 @@
 import copy
 import typing
 import warnings
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from typing import Any
 
 from ordered_set import OrderedSet
@@ -21,7 +21,6 @@ from dace.sdfg.state import (
     ControlFlowBlock,
     SDFGState,
     StateSubgraphView,
-    SymbolResolver,
 )
 from dace.transformation import helpers
 from dace.transformation import pass_pipeline as ppl
@@ -35,7 +34,7 @@ from dace.transformation.passes.gpu_specialization.helpers.program_walk import (
     children,
     control_names,
 )
-from dace.transformation.passes.lower_dynamic_thread_block_maps import guard_block
+from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols, guard_block
 from dace.transformation.passes.scalar_promotion import written_by_gpu_map_exit
 
 InnerMap = tuple[SDFGState, nodes.MapEntry]
@@ -76,9 +75,9 @@ def nested_sdfg_chain(inner: SDFG, outer: SDFG) -> list[SDFG]:
     return chain
 
 
-def has_map(graph: SDFG | SDFGState | StateSubgraphView, schedules: Iterable[dtypes.ScheduleType]) -> bool:
-    """Whether ``graph`` or its nested SDFGs contain a map with one of the ``schedules``."""
-    return any(isinstance(n, nodes.MapEntry) and n.map.schedule in schedules for n, _ in graph.all_nodes_recursive())
+def has_device_map(graph: SDFG | SDFGState | StateSubgraphView) -> bool:
+    """Whether ``graph`` or its nested SDFGs contain a ``GPU_Device`` map."""
+    return any(is_gpu_device_map(node) for node, _ in graph.all_nodes_recursive())
 
 
 def inner_accesses(state: SDFGState, entry: nodes.MapEntry, varying: OrderedSet) -> dict[str, list[InnerAccess]]:
@@ -247,8 +246,8 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
         return lowered or None
 
 
-def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry, defined: dict[str, dtypes.typeclass]) -> None:
-    """Replaces a map with a guarded nested SDFG. ``defined``: the symbols of the map, from before any move."""
+def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry) -> None:
+    """Replaces a map with a guarded nested SDFG."""
     map_exit = typing.cast(nodes.MapExit, state.exit_node(map_entry))
     nsdfg_node = helpers.nest_state_subgraph(
         state.sdfg,
@@ -260,10 +259,7 @@ def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry, defined: dict[st
     body_state = inner.start_block
     guard_block(inner, body_state, bound_check(map_entry))
 
-    for sym in sorted(inner.free_symbols & defined.keys()):
-        if sym not in inner.symbols:
-            inner.add_symbol(sym, defined[sym])
-        nsdfg_node.symbol_mapping.setdefault(sym, sym)
+    forward_symbols(state, nsdfg_node, sorted(inner.free_symbols & state.symbols_defined_at(nsdfg_node).keys()))
 
     elimination = TrivialMapElimination()
     elimination.setup_match(
@@ -326,9 +322,7 @@ def check_fission(body: SDFG, isolated: OrderedSet[ControlFlowBlock]) -> None:
     ``isolated`` collects the loops and branches with device maps. A second split of one of these cannot help.
     """
     regions = [
-        block
-        for block in body.nodes()
-        if isinstance(block, AbstractControlFlowRegion) and has_map(block, (dtypes.ScheduleType.GPU_Device,))
+        block for block in body.nodes() if isinstance(block, AbstractControlFlowRegion) and has_device_map(block)
     ]
     if len(regions) == body.number_of_nodes() or any(region in isolated for region in regions):
         raise ValueError("Fission does not look into loops and branches")
@@ -382,9 +376,7 @@ def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap])
 
     # Maps with the same parameter share a bounding box. Each guard skips the iterations of other maps.
     ranges: dict[str, subsets.Range] = {}
-    param_types: dict[str, dtypes.typeclass] = {}
-    for (map_state, inner_map), rng in zip(inner_maps, hoisted, strict=True):
-        param_types.update(inner_map.new_symbols(map_state.sdfg, map_state, {}))
+    for (_, inner_map), rng in zip(inner_maps, hoisted, strict=True):
         for dim, param in enumerate(inner_map.map.params):
             one = subsets.Range([rng[dim]])
             merged = one if param not in ranges else subsets.union(ranges[param], one)
@@ -396,21 +388,10 @@ def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap])
     kernel.map.range = subsets.Range(list(kernel.map.range) + [merged[0] for merged in ranges.values()])
 
     for map_state, _ in inner_maps:
-        for sdfg in nested_sdfg_chain(map_state.sdfg, state.sdfg):
-            for param in ranges:
-                if param not in sdfg.symbols:
-                    sdfg.add_symbol(param, param_types[param])
-                sdfg.parent_nsdfg_node.symbol_mapping.setdefault(param, param)
-
-    # Collect the symbols of each map before the first move changes the scopes
-    resolver = SymbolResolver()
-    defined = []
+        for sdfg in reversed(nested_sdfg_chain(map_state.sdfg, state.sdfg)):
+            forward_symbols(sdfg.parent, sdfg.parent_nsdfg_node, list(ranges))
     for map_state, inner_map in inner_maps:
-        symbols = resolver.defined_at(map_state, inner_map)
-        symbols.update(inner_map.new_symbols(map_state.sdfg, map_state, symbols))
-        defined.append(symbols)
-    for (map_state, inner_map), symbols in zip(inner_maps, defined, strict=True):
-        move_map_to_if(map_state, inner_map, symbols)
+        move_map_to_if(map_state, inner_map)
     return len(inner_maps)
 
 

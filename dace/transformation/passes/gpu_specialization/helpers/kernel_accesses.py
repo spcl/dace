@@ -16,8 +16,7 @@ only in the same thread::
 the accesses to decide whether nested maps can share one kernel.
 """
 
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import Any
@@ -274,27 +273,20 @@ class KernelAccesses:
                 maps = maps | {schedule: None if schedule in maps else entry}
             if is_kernel:
                 parameters = ()  # All threads run the kernel body
-        with self.repeated(repeats):
-            self.learn_scope(state, entry, controls + parameters, maps)
-
-    @contextmanager
-    def repeated(self, repeats: bool) -> Iterator[None]:
         before = self.repeats
         self.repeats = before or repeats
-        yield
+        self.learn_scope(state, entry, controls + parameters, maps)
         self.repeats = before
-
-    def learn_region(self, region: AbstractControlFlowRegion, controls: tuple, maps: dict) -> None:
-        with self.repeated(isinstance(region, LoopRegion) or region.has_cycles()):
-            self.learn_blocks(region, controls, maps)
 
     def is_assigned_once(self, sdfg: SDFG, symbol: str) -> bool:
         assignments = sum(symbol in edge.data.assignments for edge in sdfg.all_interstate_edges())
         passed = sdfg.parent_nsdfg_node is not None and symbol in sdfg.parent_nsdfg_node.symbol_mapping
         return not self.repeats and assignments == 1 and not passed
 
-    def learn_blocks(self, region: AbstractControlFlowRegion, controls: tuple, maps: dict) -> None:
+    def learn_region(self, region: AbstractControlFlowRegion, controls: tuple, maps: dict) -> None:
         sdfg = region.sdfg
+        before = self.repeats
+        self.repeats = before or isinstance(region, LoopRegion) or region.has_cycles()
         if not isinstance(region, ConditionalBlock):
             for edge in region.edges():
                 controls += self.names(sdfg, edge.data.condition.get_free_symbols())
@@ -311,6 +303,7 @@ class KernelAccesses:
                 if isinstance(block, LoopRegion) and block.loop_variable:
                     self.facts.append(Fact((sdfg, block.loop_variable), decides, changes=True))
                 self.learn_region(block, controls + decides, maps)
+        self.repeats = before
 
     def block_level(self, block: ControlFlowBlock) -> Level:
         """The widest group of threads that agree on the conditions of ``block``."""
