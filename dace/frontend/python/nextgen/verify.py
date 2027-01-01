@@ -6,6 +6,7 @@ Verification of schedule trees that the frontend creates.
 from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 
+from dace import symbolic
 from dace.frontend.python.nextgen.common import TreeVerificationError
 from dace.frontend.python.nextgen.lowering.emitter import FRONTEND_LEGAL_NODES
 from dace.memlet import Memlet
@@ -22,6 +23,7 @@ def verify_tree(root: tn.ScheduleTreeRoot, external_names: AbstractSet[str] = fr
     - all nodes have a type that the frontend may emit, and the right parent;
     - memlets, copies, calls and callbacks refer to containers of the tree;
     - every name in a condition, loop, map range, memlet subset or tasklet is defined;
+    - memlet subsets and map ranges only name symbols, and no containers;
     - callbacks have a reason.
 
     :param root: The tree to check.
@@ -51,6 +53,11 @@ def verify_tree(root: tn.ScheduleTreeRoot, external_names: AbstractSet[str] = fr
             if name not in root.containers
         )
         problems.extend(
+            f'{where}: the position "{position}" names the container "{name}", which is not a symbol'
+            for position, used in _positions(node)
+            for name in sorted(used & root.containers.keys() - names)
+        )
+        problems.extend(
             f'{where}: "{name}" is not defined'
             for name in sorted(_used_names(node) - names)
             if name not in root.containers
@@ -67,6 +74,21 @@ def _memlets(node: tn.ScheduleTreeNode) -> Iterator[Memlet]:
     for memlet in (*node.own_input_memlets, *node.own_output_memlets):
         if memlet is not None and not memlet.is_empty():
             yield memlet
+
+
+def _positions(node: tn.ScheduleTreeNode) -> Iterator[tuple[str, set[str]]]:
+    """
+    The subsets of the memlets and the range of the map of a node, with the names that they use. An element that is read
+    in an index (``A[col[j]]``) is a function in the symbolic expression, so that functions count as well.
+    """
+    subsets = [subset for memlet in _memlets(node) for subset in (memlet.subset, memlet.other_subset)]
+    if isinstance(node, tn.MapScope):
+        subsets.append(node.node.map.range)
+    for subset in subsets:
+        if subset is not None:
+            dimensions = subset.ndrange()
+            used = set().union(*(symbolic.free_symbols_and_functions(bound) for dim in dimensions for bound in dim))
+            yield str(subset), used
 
 
 def _accessed_containers(node: tn.ScheduleTreeNode) -> list[str]:

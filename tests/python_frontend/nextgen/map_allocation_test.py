@@ -155,6 +155,21 @@ def test_unknown_container_is_invalid():
         verify_tree(tree)
 
 
+def test_container_in_range_or_subset_is_invalid():
+    """Ranges of maps and subsets of memlets can only name symbols: a scalar has to be read into a symbol first."""
+    containers = {"n": dace.data.Scalar(dace.int64), "A": dace.data.Array(dace.float64, [8])}
+    map_ = nodes.Map("map", ["i"], subsets.Range.from_string("0:n"), dtypes.ScheduleType.Default)
+    scope = tn.MapScope(node=nodes.MapEntry(map_), children=[])
+    tree = tn.ScheduleTreeRoot(name="tree", containers=dict(containers), children=[scope])
+    with pytest.raises(TreeVerificationError, match='names the container "n"'):
+        verify_tree(tree)
+
+    bound = tn.DynScopeCopyNode(target="__dyn0", memlet=dace.Memlet("A[n]"))
+    tree = tn.ScheduleTreeRoot(name="tree", containers=dict(containers), children=[bound])
+    with pytest.raises(TreeVerificationError, match='names the container "n"'):
+        verify_tree(tree)
+
+
 if __name__ == "__main__":
     test_partially_written_array(False)
     test_partially_written_array(True)
@@ -164,3 +179,4 @@ if __name__ == "__main__":
     test_array_shared_by_inner_maps()
     test_array_created_outside_of_map()
     test_unknown_container_is_invalid()
+    test_container_in_range_or_subset_is_invalid()
