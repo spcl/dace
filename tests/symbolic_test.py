@@ -17,7 +17,28 @@ def test_simplify_ext_min() -> None:
     assert simplify_ext(untouched) == untouched
 
 
+def test_affine_coefficients() -> None:
+    i, N = symbol("i"), symbol("N")
+    assert symbolic.affine_coefficients(i * N + 2 * i + 1, i) == (N + 2, 1)
+    assert symbolic.affine_coefficients(N, i) == (0, N)
+    assert symbolic.affine_coefficients(5, i) == (0, 5)
+    # Symbols are matched by name
+    assert symbolic.affine_coefficients(symbol("i", nonnegative=True) * 3, i) == (3, 0)
+    assert symbolic.affine_coefficients(i * i, i) is None
+    assert symbolic.affine_coefficients(symbolic.int_floor(i, 2), i) is None
+
+
+def test_integer_quotient() -> None:
+    M, N = symbol("M"), symbol("N")
+    assert symbolic.integer_quotient(M * N + N, N) == M + 1
+    assert symbolic.integer_quotient(symbol("N", positive=True) * 4, 2 * N) == 2
+    assert symbolic.integer_quotient(N, 2) is None
+    assert symbolic.integer_quotient(M, N) is None
+
+
 if __name__ == "__main__":
+    test_affine_coefficients()
+    test_integer_quotient()
     test_simplify_ext_min()
 
 
