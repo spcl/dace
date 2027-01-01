@@ -637,5 +637,22 @@ def test_configuration_entry():
     np.testing.assert_equal(results[0][:4], results[1][:4])
 
 
+# Automatic optimization
+
+
+def kept_sum(A):
+    B = A + 1.0
+    keep(B)
+
+
+def test_kept_array_is_not_persistent():
+    """The next call would overwrite a kept array if automatic optimization allocated it once for all calls."""
+    program = dace.program(auto_optimize=True)(kept_sum)
+    KEPT.clear()
+    for offset in (0.0, 10.0):
+        program(np.arange(4.0) + offset)
+    np.testing.assert_equal(KEPT, [np.arange(4.0) + 1.0, np.arange(4.0) + 11.0])
+
+
 if __name__ == "__main__":
     pytest.main([__file__])
