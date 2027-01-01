@@ -664,8 +664,12 @@ class TransactionalTransformation:
     by then is undone, and so is everything if it raises an exception. There is no second method that has to
     repeat the conditions:
 
-    * ``can_be_applied`` applies the transformation and undoes it. A class may still override it to add conditions
-      that are a matter of choice rather than of correctness (and call the inherited method for the rest).
+    * ``can_be_applied`` applies the transformation and undoes it. Where a transformation is applied as soon as it
+      matches (``apply_transformations``, ``apply_transformations_repeated``,
+      ``apply_transformations_once_everywhere``), there is no such second run: ``apply`` runs once, and a refusal
+      means that the match is not one.
+    * A condition that is a matter of choice rather than of correctness is a condition of ``apply`` like any other.
+      ``self.permissive`` tells whether the caller waives such conditions.
     * ``apply_or_refuse`` is ``apply`` as it was written: it returns the refusal. Use it to compose
       transformations.
     * ``apply``, as others call it, raises :class:`~dace.transformation.safe.composition.RefusedError` instead of
@@ -697,6 +701,15 @@ class TransactionalTransformation:
             def apply(self, graph, sdfg):
                 return safe.maps.interchange_maps(graph, self.outer_map_entry, self.inner_map_entry)
     """
+
+    #: True if the caller waives the conditions of ``apply`` that are a matter of choice. Set before ``apply`` runs.
+    permissive = False
+
+    #: True if matching has applied the transformation already (see :meth:`apply_while_matching`).
+    applied_while_matching = False
+
+    #: The result of ``apply``, if matching has applied the transformation.
+    result_of_matching: Any = None
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -735,10 +748,37 @@ class TransactionalTransformation:
         :param graph: The graph object of the match: a state or a control flow region.
         :param expr_index: The index of the pattern expression that matched.
         :param sdfg: The SDFG that contains the graph.
-        :param permissive: Has no effect: a condition of ``apply`` is not one that can be waived.
+        :param permissive: Whether ``apply`` shall waive its conditions that are a matter of choice.
         :return: True, or the refusal of ``apply``.
         """
+        self.permissive = permissive
         return composition.can_be_applied(self.apply_or_refuse, graph, sdfg)
+
+    def apply_while_matching(
+        self, graph: ControlFlowRegion | SDFGState, sdfg: SDFG, permissive: bool, pipeline_results: dict[str, Any]
+    ) -> bool | None:
+        """
+        Applies the transformation to its match right away, for callers that apply every match that they find.
+        This saves applying the transformation, undoing it and applying it again.
+
+        :param graph: The graph object of the match: a state or a control flow region.
+        :param sdfg: The SDFG that contains the graph.
+        :param permissive: Whether ``apply`` shall waive its conditions that are a matter of choice.
+        :param pipeline_results: The results of the passes that ran before, for ``apply``.
+        :return: True if the transformation was applied: ``applied_while_matching`` is set, and the result is in
+                 ``result_of_matching``. False if ``apply`` refused. None if the class defines ``can_be_applied``
+                 itself, so that the answer does not follow from ``apply`` alone; nothing was done then.
+        """
+        if type(self).can_be_applied is not TransactionalTransformation.can_be_applied:
+            return None
+        self._pipeline_results = pipeline_results
+        self.permissive = permissive
+        result = self.apply_or_refuse(graph, sdfg)
+        if isinstance(result, Refusal):
+            return False
+        self.applied_while_matching = True
+        self.result_of_matching = result
+        return True
 
 
 class TransactionalSingleStateTransformation(TransactionalTransformation, SingleStateTransformation, abc.ABC):

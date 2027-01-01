@@ -104,6 +104,16 @@ class NameAndScheduleAroundSplit(transformation.TransactionalSingleStateTransfor
         return split
 
 
+class CountingSplit(SplitOffFirstDimension):
+    """Counts how often its ``apply`` runs."""
+
+    runs = 0
+
+    def apply(self, graph: SDFGState, sdfg: SDFG) -> Any:
+        CountingSplit.runs += 1
+        return safe_maps.split_map(graph, self.map_entry, 1)
+
+
 class FailsHalfway(transformation.TransactionalSingleStateTransformation):
     map_entry = transformation.PatternNode(nodes.MapEntry)
 
@@ -159,6 +169,28 @@ def test_transformation_of_one_method():
     # Applied wherever it applies: every map ends with one dimension, and then the transformation refuses
     assert sdfg.apply_transformations_repeated(SplitOffFirstDimension) == 1
     assert sorted(len(node.map.params) for node in state.nodes() if isinstance(node, nodes.MapEntry)) == [1, 1, 1]
+    check_result(sdfg)
+
+
+def test_apply_runs_once_where_every_match_is_applied():
+    """
+    Where a transformation is applied as soon as it matches, ``apply`` runs once for a match, and not a second time
+    after a run that was undone. Validating after every application asks first, as before.
+    """
+    runs: dict[bool, int] = {}
+    for validate_all in (False, True):
+        sdfg, state, _ = make_program(f"apply_runs_once_{validate_all}")
+        CountingSplit.runs = 0
+        assert sdfg.apply_transformations_repeated(CountingSplit, validate_all=validate_all) == 2
+        runs[validate_all] = CountingSplit.runs
+        check_result(sdfg)
+    assert runs[True] == runs[False] + 2
+
+    sdfg, state, map_entry = make_program("apply_runs_once_single")
+    CountingSplit.runs = 0
+    assert sdfg.apply_transformations(CountingSplit) == 1
+    assert CountingSplit.runs == 1
+    assert sdfg.apply_transformations_once_everywhere(CountingSplit) >= 1
     check_result(sdfg)
 
 
@@ -289,6 +321,7 @@ def test_transactional_pass():
 
 if __name__ == "__main__":
     test_transformation_of_one_method()
+    test_apply_runs_once_where_every_match_is_applied()
     test_refusal_reaches_the_caller()
     test_changes_before_a_refusal_or_an_error_are_undone()
     test_certified_transformation_must_not_change_the_program_directly()

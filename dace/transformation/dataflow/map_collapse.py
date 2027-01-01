@@ -31,19 +31,6 @@ class MapCollapse(transformation.TransactionalSingleStateTransformation):
     def expressions(cls):
         return [sdutil.node_path_graph(cls.outer_map_entry, cls.inner_map_entry)]
 
-    def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
-        outer_map_entry: nodes.MapEntry = self.outer_map_entry
-        inner_map_entry: nodes.MapEntry = self.inner_map_entry
-        if not permissive:
-            if inner_map_entry.map.schedule.name != outer_map_entry.map.schedule.name:
-                return Refusal(
-                    "The inner and the outer map have different schedules",
-                    inner_map_entry.map.schedule,
-                    outer_map_entry.map.schedule,
-                )
-
-        return super().can_be_applied(graph, expr_index, sdfg, permissive)
-
     def match_to_str(self, graph):
         outer_map_entry = self.outer_map_entry
         inner_map_entry = self.inner_map_entry
@@ -59,7 +46,16 @@ class MapCollapse(transformation.TransactionalSingleStateTransformation):
         :param sdfg: The SDFG to apply the transformation to.
         :return: A 2-tuple of the new map entry and exit nodes.
         """
-        merged_entry = safe_maps.merge_nested_maps(graph, self.outer_map_entry, self.inner_map_entry)
+        outer_map_entry: nodes.MapEntry = self.outer_map_entry
+        inner_map_entry: nodes.MapEntry = self.inner_map_entry
+        if not self.permissive:
+            if inner_map_entry.map.schedule.name != outer_map_entry.map.schedule.name:
+                return Refusal(
+                    "The inner and the outer map have different schedules",
+                    inner_map_entry.map.schedule,
+                    outer_map_entry.map.schedule,
+                )
+        merged_entry = safe_maps.merge_nested_maps(graph, outer_map_entry, inner_map_entry)
         if isinstance(merged_entry, Refusal):
             return merged_entry
         return merged_entry, graph.exit_node(merged_entry)
