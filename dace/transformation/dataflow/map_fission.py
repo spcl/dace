@@ -489,6 +489,13 @@ class MapFission(transformation.SingleStateTransformation):
         else:  # Map with nested SDFG
             nsdfg_node = self.nested_sdfg
             MapFission.fold_reduction_nodes(graph, nsdfg_node, map_exit)
+            # The outer memlet also carries the WCR that propagation takes from the body. Such a body reduces by itself.
+            reduced_inside = {
+                e.dst.data
+                for s in nsdfg_node.sdfg.states()
+                for e in s.edges()
+                if e.data.wcr is not None and isinstance(e.dst, nodes.AccessNode)
+            }
             # Removing a node renumbers the state: bind the match to the nodes themselves
             self.subgraph.update({MapFission.map_entry: map_entry, MapFission.nested_sdfg: nsdfg_node})
             helpers.nest_sdfg_control_flow(nsdfg_node.sdfg)
@@ -617,7 +624,7 @@ class MapFission(transformation.SingleStateTransformation):
             scalars = defaultdict(list)
             for _, component_out in components:
                 for e in subgraph.out_edges(component_out):
-                    if isinstance(e.dst, nodes.CodeNode):
+                    if isinstance(e.dst, nodes.CodeNode) and not e.data.is_empty():
                         scalars[e.data.data].append(e)
 
             # Create new arrays for scalars
@@ -730,7 +737,12 @@ class MapFission(transformation.SingleStateTransformation):
                     else:
                         written = state.add_edge(mx, out_conn, e.dst, e.dst_conn, dcpy(e.data))
                         # A reduction the removed map performed is now performed by the new map, inside
-                        if self.expr_index == 1 and e in external_edges_exit and edge_to_outer[e].data.wcr:
+                        reduces_outside = (
+                            self.expr_index == 1 and e in external_edges_exit and edge_to_outer[e].data.wcr
+                        )
+                        if reduces_outside and not (
+                            isinstance(e.dst, nodes.AccessNode) and e.dst.data in reduced_inside
+                        ):
                             for tree_edge in state.memlet_tree(written):
                                 tree_edge.data.wcr = edge_to_outer[e].data.wcr
                     state.remove_edge(e)
@@ -852,6 +864,8 @@ class MapFission(transformation.SingleStateTransformation):
                         # NOTE: Relies on propagation to fix outer memlets
                         for internal_edge in state.all_edges(node):
                             for e in state.memlet_tree(internal_edge):
+                                if e.data.is_empty():
+                                    continue
                                 if not already_integrated:
                                     e.data.subset.offset(desc.offset, False)
                                     e.data.subset = helpers.unsqueeze_memlet(e.data, outer_edge.data).subset

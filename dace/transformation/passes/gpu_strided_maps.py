@@ -18,14 +18,17 @@ from dace.transformation import helpers, transformation
 from dace.transformation import pass_pipeline as ppl
 
 
-def _wrap_in_map(
-    state: SDFGState, entry: nodes.MapEntry, params: list[str], ndrange: list, schedule: dtypes.ScheduleType
+def wrap_in_map(
+    state: SDFGState,
+    entry: nodes.CodeNode | nodes.MapEntry,
+    params: list[str],
+    ndrange: list,
+    schedule: dtypes.ScheduleType,
 ) -> nodes.MapEntry:
-    """Encloses the scope of ``entry`` in a new map, through which every edge of the scope passes unchanged (the
-    memlets of the enclosed scope cover those of each iteration of the new map)."""
-    exit_node = state.exit_node(entry)
+    """Encloses ``entry``, with its scope if any, in a new map. The memlets stay unchanged."""
+    exit_node = state.exit_node(entry) if isinstance(entry, nodes.MapEntry) else entry
     outer_entry, outer_exit = state.add_map(
-        f"{entry.map.label}_outer", dict(zip(params, ndrange)), schedule, debuginfo=entry.map.debuginfo
+        f"{entry.label}_outer", dict(zip(params, ndrange)), schedule, debuginfo=entry.debuginfo
     )
     for e in list(state.in_edges(entry)):
         if e.dst_conn is None:
@@ -148,7 +151,7 @@ def _accumulate_per_thread(state: SDFGState, inner_entry: nodes.MapEntry, outer_
     sdfg = state.sdfg
     inner_exit, outer_exit = state.exit_node(inner_entry), state.exit_node(outer_entry)
     params = set(inner_entry.map.params)
-    inputs, outputs, code = {}, {}, []
+    inputs, outputs, code, moved_updates = {}, {}, [], []
     for edge in list(state.edges_between(inner_exit, outer_exit)):
         identity = _accumulable(state, edge, params)
         if identity is None:
@@ -190,7 +193,7 @@ def _accumulate_per_thread(state: SDFGState, inner_entry: nodes.MapEntry, outer_
             if moved_edge is not new_edge:
                 moved_edge.data.subset.offset(offset, True)
                 moved_edge.data.data = name
-        dealias.rebase_reconnected_edges(moved, offset)
+        moved_updates.append((moved, offset))
 
         # After the loop: one update per element
         if len(elements) == 1:
@@ -226,6 +229,8 @@ def _accumulate_per_thread(state: SDFGState, inner_entry: nodes.MapEntry, outer_
         state.add_edge(accumulator, None, flush, connector, memlet)
     for connector, (exit_connector, memlet, _) in outputs.items():
         state.add_edge(flush, connector, outer_exit, exit_connector, memlet)
+    for moved, offset in moved_updates:  # Last: this needs scopes, so the outer exit must be connected
+        dealias.rebase_reconnected_edges(moved, offset)
 
 
 @transformation.explicit_cf_compatible
@@ -288,7 +293,7 @@ class LowerStridedGPUMaps(ppl.Pass):
             inner_range.append((begin + symbolic.pystr_to_symbolic(thread) * step, end, step * size))
         smap.range = subsets.Range(inner_range)
         smap.schedule = dtypes.ScheduleType.Sequential
-        outer = _wrap_in_map(state, entry, threads, outer_range, dtypes.ScheduleType.GPU_ThreadBlock)
+        outer = wrap_in_map(state, entry, threads, outer_range, dtypes.ScheduleType.GPU_ThreadBlock)
         _accumulate_per_thread(state, entry, outer)
 
     @staticmethod
@@ -301,10 +306,12 @@ class LowerStridedGPUMaps(ppl.Pass):
         smap.schedule = smap.schedule.replace(grid_strided=False)
         # The kernel: launched by the enclosing map, which takes over its launch attributes, with a grid sized by
         # occupancy (as many blocks as fit at once)
-        outer = _wrap_in_map(
+        outer = wrap_in_map(
             state,
             entry,
             [_fresh_name(state.sdfg, state, "grid")],
             ["0:1"],
-            dtypes.ScheduleType.GPU_Persistent(**dtypes.kernel_attributes(smap.schedule), blocks_per_sm=None),
+            dtypes.ScheduleType.GPU_Persistent(
+                **dtypes.kernel_attributes(smap.schedule), blocks_per_sm=None, grid_strided=True
+            ),
         )
