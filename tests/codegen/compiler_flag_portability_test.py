@@ -150,8 +150,8 @@ def test_parallel_writes_at_a_constant_distance(threads):
     sdfg = dace.SDFG(f"writes_at_constant_distance_{threads}")
     sdfg.add_array("a", [2, 3, 4], dace.int64)
     state = sdfg.add_state()
-    entry, exit_node = state.add_map("m", dict(i="0:3", j="0:4"))
-    entry.map.omp_num_threads = threads
+    schedule = dace.ScheduleType.CPU_Multicore(num_threads=threads)
+    entry, exit_node = state.add_map("m", dict(i="0:3", j="0:4"), schedule=schedule)
     tasklet = state.add_tasklet("indices", {}, {"__row", "__column"}, "__row = i; __column = j")
     write = state.add_write("a")
     state.add_edge(entry, None, tasklet, None, dace.Memlet())
