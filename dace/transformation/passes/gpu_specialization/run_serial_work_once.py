@@ -41,9 +41,9 @@ from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses impor
 from dace.transformation.passes.gpu_strided_maps import wrap_in_map
 from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_symbols, guard_block
 from dace.transformation.passes.lower_persistent_gpu_maps import (
+    BLOCKS,
     has_block_share,
     is_run_by_every_thread,
-    is_spread,
     is_spread_over_threads,
 )
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel, fits_registers
@@ -107,25 +107,34 @@ def writer_level(state: SDFGState, name: str) -> Level | None:
     return Level.THREAD if is_small else Level.BLOCK
 
 
-def is_block_part(state: SDFGState, name: str) -> bool:
-    """Whether each block holds only its part of ``name``: a map over the grid sums into this shared memory."""
-    return state.sdfg.arrays[name].storage == dtypes.StorageType.GPU_Shared and any(
-        edge.data.wcr is not None
-        and edge.data.data == name
-        and isinstance(edge.src, nodes.MapExit)
-        and is_spread(edge.src.map)
-        for other in state.sdfg.states()
-        for edge in other.edges()
+def is_block_part(sdfg: SDFG, name: str) -> bool:
+    """Whether each block holds only its part of ``name``: a map over the grid sums directly into this shared memory."""
+    return sdfg.arrays[name].storage == dtypes.StorageType.GPU_Shared and any(
+        (
+            isinstance(edge.src, nodes.MapExit)
+            and edge.data.wcr is not None
+            and BLOCKS in edge.src.map.range.free_symbols
+        )
+        or (isinstance(edge.src, nodes.NestedSDFG) and is_block_part(edge.src.sdfg, edge.src_conn))
+        for state in sdfg.states()
+        for edge in state.edges()
+        if edge.data.data == name
     )
+
+
+def end_data(end: nodes.Node, memlet: Memlet) -> str:
+    """The container at ``end`` of an edge. The memlet of a copy names only one of its two containers."""
+    return end.data if isinstance(end, nodes.AccessNode) else memlet.data
 
 
 def combines_block_parts(state: SDFGState, component: OrderedSet) -> bool:
     """Whether ``component`` reads the part of a block (:func:`is_block_part`) and only updates the memory of the grid."""
     edges = [edge for node in component for edge in state.all_edges(node) if not edge.data.is_empty()]
-    parts = sorted(edge.data.data for edge in edges if edge.dst in component and is_block_part(state, edge.data.data))
+    reads = (end_data(edge.src, edge.data) for edge in edges if edge.dst in component)
+    parts = sorted(name for name in reads if is_block_part(state.sdfg, name))
     if not parts:
         return False
-    written = [edge for edge in edges if edge.src in component and writer_level(state, edge.data.data) == Level.GRID]
+    written = [e for e in edges if e.src in component and writer_level(state, end_data(e.dst, e.data)) == Level.GRID]
     if any(edge.data.wcr is None for edge in written):
         raise NotImplementedError(
             f"State {state.label} of a persistent kernel writes global memory from {parts[0]}. A map over the grid "

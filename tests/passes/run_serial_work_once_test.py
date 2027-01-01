@@ -382,8 +382,23 @@ def update_beside_map(body: dace.SDFG) -> None:
     state.add_nedge(filled, state.add_write("count"), update)
 
 
-def sum_over_the_grid(update: bool = True) -> Callable[[dace.SDFG], None]:
-    """Sums ``A`` into shared memory with a device map, then adds (``update``) or writes that sum to ``count``."""
+def add_sum(sdfg: dace.SDFG, schedule: dtypes.ScheduleType) -> None:
+    sdfg.add_state_after(sdfg.sink_nodes()[0]).add_mapped_tasklet(
+        "sum", {"i": f"0:{THREADS}"}, {"x": dace.Memlet("A[i]")}, "o = x",
+        {"o": dace.Memlet("part[0]", wcr="lambda a, b: a + b")}, schedule=schedule, external_edges=True,
+    )  # fmt: skip
+
+
+def sum_into_shared_memory(
+    update: bool = True,
+    schedule: dtypes.ScheduleType = dtypes.ScheduleType.GPU_Device,
+    nested: bool = False,
+    copy: bool = False,
+) -> Callable[[dace.SDFG], None]:
+    """Sums ``A`` into shared memory with a map of ``schedule``, then adds (``update``) or writes the sum to ``count``.
+
+    ``nested`` puts the map into a nested SDFG. ``copy`` adds the sum with a copy in place of a tasklet.
+    """
 
     def build(body: dace.SDFG) -> None:
         body.add_transient("part", [1], dace.int32, storage=SHARED)
@@ -391,32 +406,54 @@ def sum_over_the_grid(update: bool = True) -> Callable[[dace.SDFG], None]:
         zero.add_edge(
             zero.add_tasklet("zero", {}, {"o"}, "o = 0"), "o", zero.add_write("part"), None, dace.Memlet("part[0]")
         )
-        add = dace.Memlet("part[0]", wcr="lambda a, b: a + b")
-        body.add_state_after(zero).add_mapped_tasklet(
-            "sum", {"i": f"0:{THREADS}"}, {"x": dace.Memlet("A[i]")}, "o = x", {"o": add}, external_edges=True,
-            schedule=dtypes.ScheduleType.GPU_Device,
-        )  # fmt: skip
+        if nested:
+            inner = dace.SDFG("summing")
+            inner.add_array("A", [THREADS], dace.int32, storage=GLOBAL)
+            inner.add_array("part", [1], dace.int32, storage=SHARED)
+            inner.add_state()
+            add_sum(inner, schedule)
+            state = body.add_state_after(zero)
+            call = state.add_nested_sdfg(inner, {"A"}, {"part"})
+            state.add_edge(state.add_read("A"), None, call, "A", dace.Memlet(f"A[0:{THREADS}]"))
+            state.add_edge(call, "part", state.add_write("part"), None, dace.Memlet("part[0]"))
+        else:
+            add_sum(body, schedule)
         combine = body.add_state_after(body.sink_nodes()[0])
+        wcr = "lambda a, b: a + b" if update else None
+        if copy:
+            combine.add_nedge(
+                combine.add_read("part"), combine.add_write("count"), dace.Memlet("count[0]", other_subset="0", wcr=wcr)
+            )
+            return
         tasklet = combine.add_tasklet("combine", {"i"}, {"o"}, "o = i")
         combine.add_edge(combine.add_read("part"), None, tasklet, "i", dace.Memlet("part[0]"))
-        total = dace.Memlet("count[0]", wcr="lambda a, b: a + b" if update else None)
-        combine.add_edge(tasklet, "o", combine.add_write("count"), None, total)
+        combine.add_edge(tasklet, "o", combine.add_write("count"), None, dace.Memlet("count[0]", wcr=wcr))
 
     return build
 
 
-# Reproducer (never remove): only the first block added its part of a sum over the grid (#2259 review 9)
-def test_every_block_adds_its_part_of_a_sum_over_the_grid():
-    sdfg = persistent_kernel("parts", sum_over_the_grid())
+# Reproducer (never remove): only the first block added its part of a sum over the grid. A sum over the threads of
+# each block is complete in every block, so only the first block adds it (#2259 review 9, 10)
+@pytest.mark.parametrize(
+    "shape, every_block",
+    (
+        ({}, True),
+        ({"copy": True}, True),
+        ({"nested": True}, True),
+        ({"schedule": dtypes.ScheduleType.GPU_ThreadBlock}, False),
+    ),
+)
+def test_every_block_adds_its_part_of_a_sum_into_shared_memory(shape, every_block):
+    sdfg = persistent_kernel("parts", sum_into_shared_memory(**shape))
     LowerPersistentGPUMaps().apply_pass(sdfg, {})
     RunSerialWorkOnce().apply_pass(sdfg, {})
     sdfg.validate()
-    assert runs_once(sdfg, "combine")
-    assert not any("__dace_blk" in str(c) for r in sdfg.all_control_flow_regions(recursive=True) for c in guards(r))
+    conditions = [str(c) for r in sdfg.all_control_flow_regions(recursive=True) for c in guards(r)]
+    assert any("__dace_blk == 0" in condition for condition in conditions) != every_block
 
 
 def test_a_plain_write_of_the_part_of_a_block_to_global_memory_is_refused():
-    sdfg = persistent_kernel("part_written", sum_over_the_grid(update=False))
+    sdfg = persistent_kernel("part_written", sum_into_shared_memory(update=False))
     LowerPersistentGPUMaps().apply_pass(sdfg, {})
     with pytest.raises(NotImplementedError, match="each block holds only its part"):
         RunSerialWorkOnce().apply_pass(sdfg, {})
@@ -430,7 +467,7 @@ def test_a_plain_write_of_the_part_of_a_block_to_global_memory_is_refused():
         (update_through(dtypes.StorageType.Register), 7),
         (update_through(SHARED), 7),
         (update_beside_map, 5),
-        (sum_over_the_grid(), 7 * THREADS),
+        (sum_into_shared_memory(), 7 * THREADS),
     ),
 )
 def test_an_update_of_global_memory_happens_once(build, expected):
@@ -472,8 +509,10 @@ if __name__ == "__main__":
         test_an_update_beside_a_value_that_other_threads_need_is_refused(memory)
         test_an_update_of_global_memory_happens_once(update_through(memory), 7)
     test_an_update_of_global_memory_happens_once(update_beside_map, 5)
-    test_an_update_of_global_memory_happens_once(sum_over_the_grid(), 7 * THREADS)
-    test_every_block_adds_its_part_of_a_sum_over_the_grid()
+    test_an_update_of_global_memory_happens_once(sum_into_shared_memory(), 7 * THREADS)
+    for shape in ({}, {"copy": True}, {"nested": True}):
+        test_every_block_adds_its_part_of_a_sum_into_shared_memory(shape, True)
+    test_every_block_adds_its_part_of_a_sum_into_shared_memory({"schedule": dtypes.ScheduleType.GPU_ThreadBlock}, False)
     test_a_plain_write_of_the_part_of_a_block_to_global_memory_is_refused()
     test_an_array_of_the_kernel_is_written_for_each_thread_or_block(4, False)
     test_an_array_of_the_kernel_is_written_for_each_thread_or_block(64, True)

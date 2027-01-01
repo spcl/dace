@@ -375,8 +375,8 @@ def test_strided_guard_offsets_from_the_whole_lower_bound_expression():
     assert np.array_equal(A, expected)
 
 
-@pytest.mark.parametrize("inner_range, loop_var, unavailable", [("__k:__k + 4", None, "__k"), ("0:t + 1", "t", "'t'")])
-def test_a_bound_the_host_cannot_evaluate_keeps_the_maps_nested(inner_range, loop_var, unavailable):
+@pytest.mark.parametrize("inner_range, loop_var", [("__k:__k + 4", None), ("0:t + 1", "t")])
+def test_a_bound_the_host_cannot_evaluate_keeps_the_maps_nested(inner_range, loop_var):
     """The host sizes the grid and knows no kernel parameter or in-kernel loop variable."""
     sdfg = build_inner_kernel_with_range(inner_range, loop_var=loop_var)
     sdfg.validate()
@@ -384,7 +384,7 @@ def test_a_bound_the_host_cannot_evaluate_keeps_the_maps_nested(inner_range, loo
 
     with pytest.warns(UserWarning, match="stay nested"):
         assert lower(sdfg) is None
-    assert sdfg.hash_sdfg() == before, unavailable
+    assert sdfg.hash_sdfg() == before
 
 
 # Reproducer (never remove): the old generator refused an inner range on the kernel parameter (#2259 review 9)
@@ -938,8 +938,8 @@ if __name__ == "__main__":
     for j_ranges in [("0:10:2", "1:10:3"), ("3:12:3", "0:6"), ("4:8", "0:10:4")]:
         test_each_guard_admits_exactly_the_iterations_of_its_own_map(j_ranges)
     test_strided_guard_offsets_from_the_whole_lower_bound_expression()
-    for inner_range, loop_var, unavailable in [("__k:__k + 4", None, "__k"), ("0:t + 1", "t", "'t'")]:
-        test_a_bound_the_host_cannot_evaluate_keeps_the_maps_nested(inner_range, loop_var, unavailable)
+    for inner_range, loop_var in [("__k:__k + 4", None), ("0:t + 1", "t")]:
+        test_a_bound_the_host_cannot_evaluate_keeps_the_maps_nested(inner_range, loop_var)
     test_the_old_generator_compiles_a_tile_map_whose_range_uses_the_kernel_parameter()
     test_an_inner_param_reusing_a_kernel_param_gets_its_own_dimension()
     test_an_inner_param_shadowing_a_nested_symbol_is_renamed()
