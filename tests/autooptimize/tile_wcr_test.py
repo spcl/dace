@@ -104,9 +104,71 @@ def test_block_reduction_short():
     del sdfg
 
 
+def _is_tiled(sdfg: dace.SDFG) -> bool:
+    maps = [n.map for n, _ in sdfg.all_nodes_recursive() if isinstance(n, dace.nodes.MapEntry)]
+    return any(step != 1 for m in maps for _, _, step in m.range)
+
+
+def test_map_in_loop():
+    """Maps in loops are tiled as well."""
+
+    @dace.program
+    def sum_in_loop(A: dace.float64[N], output: dace.float64[1], T: dace.int64):
+        for t in range(T):
+            for i in dace.map[0:N]:
+                output += A[i] * t
+
+    sdfg = sum_in_loop.to_sdfg(simplify=True)
+    aopt.tile_wcrs(sdfg, validate_all=True)
+    assert _is_tiled(sdfg)
+    A, output = np.random.rand(300), np.zeros(1)
+    sdfg(A=A, output=output, T=4, N=300)
+    assert np.allclose(output, np.sum(A) * 6)
+
+
+def test_map_in_branch():
+    """Maps in conditional branches are tiled as well."""
+
+    @dace.program
+    def sum_in_branch(A: dace.float64[N], output: dace.float64[1], T: dace.int64):
+        if T > 3:
+            for i in dace.map[0:N]:
+                output += A[i]
+
+    sdfg = sum_in_branch.to_sdfg(simplify=True)
+    aopt.tile_wcrs(sdfg, validate_all=True)
+    assert _is_tiled(sdfg)
+    A, output = np.random.rand(300), np.zeros(1)
+    sdfg(A=A, output=output, T=3, N=300)
+    assert output[0] == 0
+    sdfg(A=A, output=output, T=4, N=300)
+    assert np.allclose(output, np.sum(A))
+
+
+def test_partial_parallelism_preference():
+    """The preference is respected for entire SDFGs, and not only for single states."""
+
+    @dace.program
+    def column_sums(A: dace.float64[N, N], output: dace.float64[N]):
+        for i, j in dace.map[0:N, 0:N]:
+            output[j] += A[i, j]
+
+    for prefer in (True, False):
+        sdfg = column_sums.to_sdfg(simplify=True)
+        sdfg.name = f"column_sums_{prefer}"
+        aopt.tile_wcrs(sdfg, validate_all=True, prefer_partial_parallelism=prefer)
+        assert _is_tiled(sdfg) != prefer
+        A, output = np.random.rand(150, 150), np.zeros(150)
+        sdfg(A=A, output=output, N=150)
+        assert np.allclose(output, np.sum(A, axis=0))
+
+
 if __name__ == "__main__":
     test_symmap()
     test_shortmap()
     test_libnode()
     test_block_reduction()
     test_block_reduction_short()
+    test_map_in_loop()
+    test_map_in_branch()
+    test_partial_parallelism_preference()

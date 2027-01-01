@@ -765,7 +765,7 @@ with open(r"{temp_path}", "wb") as f:
         ndarray = np.ndarray
         zeros = np.empty
 
-        if storage is dtypes.StorageType.GPU_Global:
+        if storage == dtypes.StorageType.GPU_Global:
             try:
                 import cupy
 

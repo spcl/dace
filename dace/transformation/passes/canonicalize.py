@@ -5,7 +5,6 @@ from dataclasses import dataclass
 
 from dace import properties
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.hoist_shared_transients import HoistSharedTransients
 
 #: The passes of the canonicalization pipeline, in order.
@@ -16,7 +15,6 @@ CANONICALIZATION_PASSES = [
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class CanonicalizationPipeline(ppl.Pipeline):
     """
     Brings an SDFG into the canonical form that later passes and the code generator assume. The pipeline runs after the

@@ -21,8 +21,7 @@ def test_memory_pool():
 
     sdfg = tester.to_sdfg()
     for arr in sdfg.arrays.values():
-        arr.storage = dace.StorageType.GPU_Global
-        arr.pool = True
+        arr.storage = dace.StorageType.GPU_Global(pool=True)
     for me, _ in sdfg.all_nodes_recursive():
         if isinstance(me, dace.nodes.MapEntry):
             me.schedule = dace.ScheduleType.GPU_Device
@@ -59,8 +58,7 @@ def test_memory_pool_state():
 
     sdfg = tester.to_sdfg()
     for arr in sdfg.arrays.values():
-        arr.storage = dace.StorageType.GPU_Global
-        arr.pool = True
+        arr.storage = dace.StorageType.GPU_Global(pool=True)
     for me, _ in sdfg.all_nodes_recursive():
         if isinstance(me, dace.nodes.MapEntry):
             me.schedule = dace.ScheduleType.GPU_Device
@@ -98,8 +96,7 @@ def test_memory_pool_tasklet():
 
     sdfg = tester.to_sdfg()
     for arr in sdfg.arrays.values():
-        arr.storage = dace.StorageType.GPU_Global
-        arr.pool = True
+        arr.storage = dace.StorageType.GPU_Global(pool=True)
     for me, _ in sdfg.all_nodes_recursive():
         if isinstance(me, dace.nodes.MapEntry):
             me.schedule = dace.ScheduleType.GPU_Device
@@ -140,8 +137,7 @@ def test_memory_pool_multistate():
     sdfg = tester.to_sdfg(simplify=False)
     for aname, arr in sdfg.arrays.items():
         if aname == "pooled":
-            arr.storage = dace.StorageType.GPU_Global
-            arr.pool = True
+            arr.storage = dace.StorageType.GPU_Global(pool=True)
     for me, _ in sdfg.all_nodes_recursive():
         if isinstance(me, dace.nodes.MapEntry):
             me.schedule = dace.ScheduleType.GPU_Device
@@ -170,7 +166,7 @@ def test_memory_pool_if_states(cnd):
 
     A, A_desc = sdfg.add_array("A", shape=[N], dtype=dace.float64, storage=dace.dtypes.StorageType.GPU_Global)
     tmp, tmp_desc = sdfg.add_temp_transient_like(A_desc)
-    tmp_desc.pool = True
+    tmp_desc.storage = dace.StorageType.GPU_Global(pool=True)
 
     entry_state = sdfg.add_state("entry", is_start_block=True)
     exit_state = sdfg.add_state("exit")

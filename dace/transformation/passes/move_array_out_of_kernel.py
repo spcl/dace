@@ -28,7 +28,6 @@ from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.scope import allocating_scope_level, common_parent_scope
 from dace.sdfg.utils import assigns_symbol
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 from dace.transformation.passes.length_one_array_scalar_conversion import rewrite_code_slots
 
 logger = logging.getLogger(__name__)
@@ -88,7 +87,7 @@ def is_move_candidate(desc: dt.Data, register_limit: int) -> bool:
     # A view or reference names other memory, set by its connector, rather than owning any
     if not isinstance(desc, dt.Array) or isinstance(desc, (dt.View, dt.Reference)) or not desc.transient:
         return False
-    if desc.storage is dtypes.StorageType.GPU_Global:
+    if desc.storage == dtypes.StorageType.GPU_Global:
         return True
     return desc.storage is dtypes.StorageType.Register and not fits_registers(desc, register_limit)
 
@@ -108,7 +107,13 @@ def enclosing_entries(
 
 def slicing(entries: list[nodes.EntryNode]) -> list[nodes.MapEntry]:
     """The maps of ``entries`` that give each iteration a slice, outermost first."""
-    return [e for e in reversed(entries) if isinstance(e, nodes.MapEntry) and e.map.schedule in SLICE_SCHEDULES]
+    return [
+        e
+        for e in reversed(entries)
+        if isinstance(e, nodes.MapEntry)
+        and e.map.schedule in SLICE_SCHEDULES
+        and not dtypes.is_dynamic_thread_block(e.map.schedule)
+    ]
 
 
 def make_levels(sdfg: SDFG, state: SDFGState, entries: list[nodes.MapEntry]) -> list[Level]:
@@ -524,7 +529,7 @@ def copies_global_transient_in_kernel(sdfg: SDFG, state: SDFGState, edge: MultiC
     if any(isinstance(desc, dt.View) for desc in descs):
         return False
     return (
-        all(desc.storage is dtypes.StorageType.GPU_Global for desc in descs)
+        all(desc.storage == dtypes.StorageType.GPU_Global for desc in descs)
         and any(desc.transient for desc in descs)
         and (is_devicelevel_gpu(sdfg, state, edge.src) or is_devicelevel_gpu(sdfg, state, edge.dst))
     )
@@ -547,7 +552,6 @@ def check_no_global_copy_in_kernel(sdfg: SDFG) -> None:
 
 
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class MoveArrayOutOfKernel(ppl.Pass):
     """Move transient arrays a GPU kernel cannot hold in registers out of the kernel (``GPU_Device`` or
     ``GPU_Persistent`` map).

@@ -15,6 +15,7 @@ from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.canonicalize import CanonicalizationPipeline
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
+from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
@@ -221,7 +222,14 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         FixedPointPipeline([ControlFlowRaising()]).apply_pass(sdfg, {})
 
     # Consume scopes become maps over their processing elements, so they follow map code generation on
-    # every target. Before type inference (the lowering adds tasklets) and before explicit copies.
+    # every target. Before type inference (the lowering adds tasklets) and before explicit copies. A consume
+    # scheduled by default gets its schedule first, so that a CPU one is lowered with the OpenMP attributes of a PE
+    # per thread; the lowered scope is then left to the inference below like any other.
+    if any(
+        isinstance(node, dace.nodes.ConsumeEntry) and node.schedule == dtypes.ScheduleType.Default
+        for node, _ in sdfg.all_nodes_recursive()
+    ):
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
     LowerConsumeScopes().apply_pass(sdfg, {})
 
     # Before generating the code, run type inference on the SDFG connectors
@@ -229,6 +237,9 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     # Set default storage/schedule types in SDFG
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
+
+    # Dynamic thread-block maps not lowered before code generation become thread-block maps that drive a work queue
+    LowerDynamicThreadBlockMaps().apply_pass(sdfg, {})
 
     # Give every implicit copy a node of its own, before the expansion below lowers it. An implicit
     # copy is a write no node performs, so an empty memlet ordering that write has nothing to point

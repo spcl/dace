@@ -11,7 +11,6 @@ from dace.sdfg.replace import replace_properties_dict
 from dace.sdfg.scope import scope_path
 from dace.sdfg.utils import assigns_symbol
 from dace.transformation import pass_pipeline as ppl
-from dace.transformation import transformation
 
 #: Storage types whose allocation is private to a thread or a processing element. One root container passed by
 #: pointer to every invocation would be shared among them, so such containers stay where they are.
@@ -109,7 +108,6 @@ def _connect_to_parent(sdfg: SDFG, name: str, outer_name: str, read: bool, writt
 
 @dataclass(unsafe_hash=True)
 @properties.make_properties
-@transformation.explicit_cf_compatible
 class HoistSharedTransients(ppl.Pass):
     """
     Hoists every transient of a nested SDFG, at any depth, whose storage outlives a single call (lifetime

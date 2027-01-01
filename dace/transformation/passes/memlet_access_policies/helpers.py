@@ -153,7 +153,7 @@ def lane_symbols(
     block (the *lanes*), following the thread indices code generation assigns to map parameters (see
     :func:`~dace.transformation.gpu_helpers.kernel_dimensions`):
 
-    * parameters of ``GPU_ThreadBlock``, ``GPU_ThreadBlock_Dynamic`` and ``GPU_Warp`` maps;
+    * parameters of ``GPU_ThreadBlock`` (static or dynamic) and ``GPU_Warp`` maps;
     * parameters of a (non-persistent) kernel map without ``GPU_ThreadBlock`` maps (or with dynamic ones), in grid
       dimensions with more than one thread per block, where code generation adds ``threadIdx`` to the block index;
     * parameters of ``GPU_Device`` maps nested in a kernel, in grid dimensions with more than one thread per block
@@ -204,11 +204,7 @@ def _lanes_and_kernel(
                 if schedule != dtypes.ScheduleType.GPU_Persistent:  # A persistent kernel defines no indices
                     lanes |= _thread_varying_params(entry.map.params, kernel[1], 0, by_thread_block_maps=True)
             continue  # Outside of GPU kernels there are no lanes
-        if schedule in (
-            dtypes.ScheduleType.GPU_ThreadBlock,
-            dtypes.ScheduleType.GPU_ThreadBlock_Dynamic,
-            dtypes.ScheduleType.GPU_Warp,
-        ):
+        if schedule in (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_Warp):  # Static or dynamic
             lanes.update(entry.map.params)
         elif schedule == dtypes.ScheduleType.GPU_Device:
             kernel_entry, dims = kernel

@@ -476,9 +476,15 @@ def nest_state_subgraph(
             edge.data.data = new_edge.data.data
 
     # Add nested SDFG node to the input state
-    nested_sdfg = state.add_nested_sdfg(
-        nsdfg, set(input_names.values()) | input_arrays, set(output_names.values()) | output_arrays.keys()
-    )
+    nested_inputs = dict.fromkeys(sorted(set(input_names.values()) | input_arrays))
+    nested_outputs = dict.fromkeys(sorted(set(output_names.values()) | output_arrays.keys()))
+    nested_sdfg = state.add_nested_sdfg(nsdfg, nested_inputs, nested_outputs)
+    required_symbols = OrderedSet(nsdfg.used_symbols(False))
+    for name in nested_inputs.keys() | nested_outputs.keys():
+        required_symbols.update(str(symbol) for symbol in nsdfg.arrays[name].free_symbols)
+    nested_sdfg.symbol_mapping = {
+        name: value for name, value in nested_sdfg.symbol_mapping.items() if name in required_symbols
+    }
 
     # Reconnect memlets to nested SDFG
     reconnected_in = set()
@@ -1445,7 +1451,7 @@ def gpu_map_has_explicit_threadblocks(state: SDFGState, entry: nodes.EntryNode) 
     rstree = scope_tree_recursive(state, entry)
     internal_maps = get_internal_scopes(state, entry, recursive_scope_tree=rstree)
     if any(
-        m.schedule in (dtypes.ScheduleType.GPU_ThreadBlock, dtypes.ScheduleType.GPU_ThreadBlock_Dynamic)
+        m.schedule == dtypes.ScheduleType.GPU_ThreadBlock  # Static or dynamic
         for _, m in internal_maps
     ):
         return True
@@ -1462,7 +1468,7 @@ def gpu_map_has_explicit_dyn_threadblocks(state: SDFGState, entry: nodes.EntryNo
     Returns True if GPU_Device map has explicit thread-block maps nested within.
     """
     internal_maps = get_internal_scopes(state, entry)
-    if any(m.schedule == dtypes.ScheduleType.GPU_ThreadBlock_Dynamic for _, m in internal_maps):
+    if any(dtypes.is_dynamic_thread_block(m.schedule) for _, m in internal_maps):
         return True
 
     return False
