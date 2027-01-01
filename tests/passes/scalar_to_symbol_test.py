@@ -1008,6 +1008,57 @@ def test_promoted_scalar_renames_symbolic_uses_in_nested_sdfg():
     assert list(h[8:11]) == [0, 1, 2]
 
 
+def _cpp_indirection_sdfg(name, code, subset, language):
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("A", [4, 5], dace.float64)
+    sdfg.add_array("n", [1], dace.int64)
+    sdfg.add_array("B", [1], dace.float64)
+    sdfg.add_scalar("s", dace.int64, transient=True)
+
+    init = sdfg.add_state(is_start_block=True)
+    init.add_nedge(init.add_read("n"), init.add_write("s"), dace.Memlet("n[0]"))
+
+    state = sdfg.add_state_after(init)
+    t = state.add_tasklet("t", ["a", "idx"], ["o"], code, language=language)
+    state.add_edge(state.add_read("A"), None, t, "a", dace.Memlet(f"A[{subset}]"))
+    state.add_edge(state.add_read("s"), None, t, "idx", dace.Memlet("s[0]"))
+    state.add_edge(t, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
+    sdfg.validate()
+    return sdfg
+
+
+def _cpp_indirection_result(sdfg):
+    B = np.zeros(1)
+    sdfg(A=np.arange(20.0).reshape(4, 5).copy(), n=np.array([2]), B=B)
+    return B[0]
+
+
+@pytest.mark.parametrize(
+    "name,code,subset,language,expected",
+    [
+        # Python subscripts index the memlet view.
+        ("python_column", "o = a[idx]", "0:4, 1", dace.Language.Python, 11.0),
+        # C++ subscripts are flat offsets in memory from the start of the memlet.
+        ("cpp_column", "o = a[idx];", "0:4, 1", dace.Language.CPP, 3.0),
+        ("cpp_flat", "o = a[idx * 5 + 1];", "0:4, 0:5", dace.Language.CPP, 11.0),
+        ("cpp_nested", "o = a[(int)a[idx]];", "0:4, 0:5", dace.Language.CPP, 2.0),
+        # A contiguous row: the flat offset is the index of the only non-scalar dimension.
+        ("cpp_row", "o = a[idx];", "1, 0:5", dace.Language.CPP, 7.0),
+        # A column slice that does not start at the first row (strided in memory).
+        ("cpp_column_offset", "o = a[idx];", "1:4, 2", dace.Language.CPP, 9.0),
+    ],
+)
+def test_simplify_preserves_cpp_tasklet_indirection(name, code, subset, language, expected):
+    """Simplification must not change the result of tasklets that index a connector (issue #2910)."""
+    before = _cpp_indirection_result(_cpp_indirection_sdfg(name, code, subset, language))
+    assert before == expected
+
+    sdfg = _cpp_indirection_sdfg(name + "_simplified", code, subset, language)
+    sdfg.simplify()
+    sdfg.validate()
+    assert _cpp_indirection_result(sdfg) == expected
+
+
 if __name__ == "__main__":
     test_find_promotable()
     test_promote_simple()
@@ -1046,3 +1097,4 @@ if __name__ == "__main__":
     test_promoted_transient_stays_out_of_the_signature()
     test_promoted_indirection_keeps_write_conflict_resolution()
     test_promoted_scalar_renames_symbolic_uses_in_nested_sdfg()
+    test_simplify_preserves_cpp_tasklet_indirection("cpp_column", "o = a[idx];", "0:4, 1", dace.Language.CPP, 3.0)

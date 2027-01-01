@@ -500,6 +500,34 @@ def _handle_connectors(
             node.remove_out_connector(conn)
 
 
+def _cpp_flat_offset_matches_dimension(sdfg: sd.SDFG, memlet: mm.Memlet) -> bool:
+    """
+    Returns True if a flat C++ offset ``conn[k]`` addresses the same element as the
+    index ``k`` of the first non-scalar dimension of ``memlet``.
+    """
+    subset = memlet.subset
+    if subset is None or memlet.data is None or memlet.data not in sdfg.arrays:
+        return False
+    try:
+        sizes = list(subset.size())
+        steps = list(subset.strides())
+        strides = list(sdfg.arrays[memlet.data].strides)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    nonscalar = [i for i, size in enumerate(sizes) if size != 1]
+    if len(nonscalar) != 1:
+        # Scalars (only offset 0 is meaningful) and multi-dimensional views
+        # (a flat offset may cross dimension boundaries) are left untouched.
+        return False
+    dim = nonscalar[0]
+    if dim >= len(strides) or dim >= len(steps):
+        return False
+    try:
+        return bool(strides[dim] == 1) and bool(steps[dim] == 1)
+    except TypeError:
+        return False
+
+
 def _cpp_indirection_promoter(
     code: str, in_edges: dict[str, mm.Memlet], out_edges: dict[str, mm.Memlet], sdfg: sd.SDFG, defined_syms: set[str]
 ) -> tuple[str, dict[str, tuple[str, subsets.Range]], dict[str, tuple[str, subsets.Range]], set[str]]:
@@ -523,9 +551,21 @@ def _cpp_indirection_promoter(
                 # NOTE: This is not necessarily a Python string. If fails,
                 #       we skip this indirection.
                 symexpr = symbolic.pystr_to_symbolic(subexpr)
-            except TypeError:
+            except (TypeError, SyntaxError):
                 do_not_remove.add(node_name)
                 continue
+
+            # A single C++ subscript is a flat offset in memory from the start of the
+            # memlet, whereas chained subscripts (``a[i][j]``) address dimensions.
+            # Rewriting a flat offset as an index of the first non-scalar dimension is
+            # only equivalent if that dimension is the only non-scalar one and is
+            # contiguous (stride 1) in memory.
+            chained = code[m.end() :].lstrip().startswith("[") or "[" in subexpr
+            if not chained:
+                edge_memlet = in_edges[node_name] if node_name in in_edges else out_edges[node_name]
+                if not _cpp_flat_offset_matches_dimension(sdfg, edge_memlet):
+                    do_not_remove.add(node_name)
+                    continue
 
             latest[node_name] += 1
             new_name = f"{node_name}_{latest[node_name]}"
