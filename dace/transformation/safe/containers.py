@@ -7,7 +7,9 @@ Safe changes to the containers of a program and to the access nodes that stand f
   container that a state reads;
 * :func:`turn_copy_into_view` makes a transient that only holds a copy a view of the data it is a copy of;
 * :func:`inline_view` takes out a view: the memlets that named the view name the viewed region;
-* :func:`eliminate_container` is the two together, for a transient that only holds a copy.
+* :func:`eliminate_container` is the two together, for a transient that only holds a copy;
+* :func:`insert_copy` is the way back: what an edge reads from a container, or writes to it, goes through a new
+  transient.
 
 Eliminating a copy
 ------------------
@@ -39,7 +41,7 @@ from dace import SDFG, Memlet, SDFGState, data, dtypes, journal, subsets, symbol
 from dace.sdfg import graph, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.refusal import Refusal
-from dace.transformation.safe import occurrences
+from dace.transformation.safe import occurrences, states
 from dace.transformation.safe.composition import transactional
 
 
@@ -250,16 +252,16 @@ def only_access_node(sdfg: SDFG, name: str) -> tuple[SDFGState, nodes.AccessNode
     :param name: The name of the container.
     :return: The state and the access node, or the reason for which there is no such node.
     """
-    states: dict[int, SDFGState] = {}
+    used_states: dict[int, SDFGState] = {}
     for occurrence in occurrences.uses(sdfg, name):
         if not isinstance(occurrence.block, SDFGState) or (
             not isinstance(occurrence.owner, nodes.AccessNode) and occurrence.slot != "data"
         ):
             return Refusal("The container is used by more than access nodes and memlets", name, occurrence)
-        states[id(occurrence.block)] = occurrence.block
-    if len(states) != 1:
-        return Refusal("The container is not used in exactly one state", name, len(states))
-    state = next(iter(states.values()))
+        used_states[id(occurrence.block)] = occurrence.block
+    if len(used_states) != 1:
+        return Refusal("The container is not used in exactly one state", name, len(used_states))
+    state = next(iter(used_states.values()))
     access_nodes = [node for node in state.data_nodes() if node.data == name]
     if len(access_nodes) != 1:
         return Refusal("The container does not have exactly one access node", name, *access_nodes)
@@ -529,8 +531,9 @@ def turn_copy_into_view_of_its_destination(sdfg: SDFG, name: str) -> bool | Refu
     without using it for anything else, a view of that region.
 
     Before, the region got its new elements all at once, when the copy ran; through the view it gets them as they
-    are written. This is the same only if nothing uses the other container in between: every other access node of
-    the other container in the state must come after the node that the copy writes to.
+    are written. This is the same only if nothing uses the other container in between: every other use of the
+    other container in the state must come after the node that the copy writes to, or be over before the first
+    write to the transient begins.
 
     The copy replaced the whole region, also by elements of the transient that the program never wrote. Those have
     no defined value, so the region may as well keep what it held. This does not hold for a transient that keeps its
@@ -555,14 +558,27 @@ def turn_copy_into_view_of_its_destination(sdfg: SDFG, name: str) -> bool | Refu
     refusal = may_share_memory(state, destination.data)
     if refusal is not None:
         return refusal
-    for other in state.data_nodes():
-        if other is destination or other.data.split(".")[0] != destination.data:
-            continue
-        if not networkx.has_path(state.nx, destination, other):
-            return Refusal("The other container may be used before the copy was made", destination.data, other)
     writers = state.in_edges(node)
     if any(edge.src is destination for edge in writers):
         return Refusal("The container is filled from the node it is copied to", node)
+    starts = [begin for edge in writers for begin in states.write_starts(state, edge)]
+    for other in state.data_nodes():
+        if other is destination or other.data.split(".")[0] != destination.data:
+            continue
+        if networkx.has_path(state.nx, destination, other):
+            continue
+        # A use that is not after the copy must be over before the first write to the transient begins. A node
+        # that both reads the other container and writes the transient does not count as over: its two
+        # arguments would become the same memory.
+        ends = [other] if state.in_degree(other) > 0 else []
+        for edge in state.out_edges(other):
+            if not edge.data.is_empty():
+                ends.extend(states.read_ends(state, edge))
+        over = state.entry_node(other) is None and all(
+            end is not begin and networkx.has_path(state.nx, end, begin) for end in ends for begin in starts
+        )
+        if not over:
+            return Refusal("The other container may be used before the copy was made", destination.data, other)
     for edge in state.edges():
         if edge.data.data == name and edge.data.wcr is not None:
             return Refusal("A memlet on the container combines its value with the one that is there", edge)
@@ -702,3 +718,105 @@ def eliminate_container(sdfg: SDFG, name: str) -> bool | Refusal:
     if not inlined:
         return Refusal("The container became a view, which cannot be taken out", name, cause=inlined)
     return True
+
+
+def shifted_to_origin(subset: subsets.Subset, region: subsets.Range) -> subsets.Range | Refusal:
+    """
+    Translates a subset of a container into the subset of a copy of a region of the container that holds the same
+    elements. The copy has the dimensions of the region and starts at index zero.
+
+    :param subset: A subset of the container, inside of the region.
+    :param region: The region that was copied, with unit steps.
+    :return: The subset of the copy, or the reason for which it cannot be given.
+    """
+    if not isinstance(subset, subsets.Range) or any(tile_size != 1 for tile_size in subset.tile_sizes):
+        return Refusal("The subset is not a plain range", subset)
+    if len(subset.ranges) != len(region.ranges):
+        return Refusal("The subset does not have the dimensions of the region", subset, region)
+    return subsets.Range(
+        [(begin - start, end - start, step) for (begin, end, step), (start, _, _) in zip(subset.ranges, region.ranges)]
+    )
+
+
+@transactional
+def insert_copy(
+    state: SDFGState, edge: graph.MultiConnectorEdge, name: str | None = None
+) -> nodes.AccessNode | Refusal:
+    """
+    Lets an edge between an access node and a computation go through a new transient.
+
+    * An edge that *reads* a region of a container: the region is copied into the transient, and the computation
+      reads the transient. If the edge enters a scope, the memlets inside the scope that continue it are translated
+      as well. The copy is made where the read was, so it holds what the read would have seen.
+    * An edge that *writes* one element from a tasklet: the tasklet writes the transient, which is copied to the
+      element. A write of more than one element is refused: the copy would also overwrite the elements that the
+      computation leaves alone, with values that the transient never got.
+
+    This is the way back from :func:`eliminate_container`.
+
+    :param state: The state.
+    :param edge: The edge. One of its ends is an access node of a plain array or scalar outside of scopes, the
+                 other end is not an access node.
+    :param name: A name for the transient; it is changed if it is in use.
+    :return: The access node of the transient, or the reason for which no copy is inserted.
+    """
+    sdfg = state.sdfg
+    memlet = edge.data
+    reads = isinstance(edge.src, nodes.AccessNode)
+    node = edge.src if reads else edge.dst
+    other = edge.dst if reads else edge.src
+    if not isinstance(node, nodes.AccessNode) or isinstance(other, nodes.AccessNode):
+        return Refusal("The edge does not connect an access node with a computation", edge)
+    if state.entry_node(node) is not None:
+        return Refusal("The access node is inside of a scope", node)
+    refusal = plain_array_refusal(sdfg, node.data)
+    if refusal is not None:
+        return refusal
+    descriptor = sdfg.arrays[node.data]
+    if memlet.is_empty() or memlet.data != node.data or memlet.other_subset is not None or memlet.wcr is not None:
+        return Refusal("The memlet is not a plain read or write of a region of the container", edge)
+    region = memlet.subset
+    if not isinstance(region, subsets.Range) or any(tile_size != 1 for tile_size in region.tile_sizes):
+        return Refusal("The region is not a plain range", region)
+    if any(not same_value(step, 1) for _, _, step in region.ranges):
+        return Refusal("The region has a step other than one", region)
+
+    if reads:
+        continued = [inner for inner in state.memlet_tree(edge) if inner is not edge]
+        for inner in continued:
+            if inner.data.data != node.data or inner.data.other_subset is not None or inner.data.wcr is not None:
+                return Refusal(
+                    "A memlet that continues the edge in a scope is not a plain read of the container", inner
+                )
+    else:
+        if not isinstance(other, nodes.Tasklet) or memlet.dynamic:
+            return Refusal("Only a write that a tasklet always makes can go through a copy", edge)
+        if not same_value(region.num_elements(), 1):
+            return Refusal("The write is not known to be of exactly one element", edge, region)
+        continued = []
+
+    new_name, _ = sdfg.add_transient(
+        name or f"{node.data}_copy",
+        region.size(),
+        descriptor.dtype,
+        storage=descriptor.storage,
+        find_new_name=True,
+    )
+    whole = subsets.Range.from_array(sdfg.arrays[new_name])
+    copy_node = state.add_access(new_name)
+    for inner in continued:
+        translated = shifted_to_origin(inner.data.subset, region)
+        if isinstance(translated, Refusal):
+            return Refusal("A memlet that continues the edge cannot be translated", inner, cause=translated)
+        inner.data.data = new_name
+        inner.data.subset = translated
+    state.remove_edge(edge)
+    moved = Memlet(data=new_name, subset=copy.deepcopy(whole), dynamic=memlet.dynamic, volume=memlet.volume)
+    copied = Memlet(data=node.data, subset=copy.deepcopy(region), other_subset=copy.deepcopy(whole))
+    if reads:
+        state.add_edge(node, edge.src_conn, copy_node, None, copied)
+        state.add_edge(copy_node, None, other, edge.dst_conn, moved)
+    else:
+        state.add_edge(other, edge.src_conn, copy_node, None, moved)
+        state.add_edge(copy_node, None, node, edge.dst_conn, copied)
+    return copy_node

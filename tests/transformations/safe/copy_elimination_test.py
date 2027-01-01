@@ -14,6 +14,7 @@ from dace.transformation import safe
 from dace.transformation.safe.containers import (
     eliminate_container,
     inline_view,
+    insert_copy,
     turn_copy_into_view,
     turn_copy_into_view_of_its_destination,
     turn_copy_into_view_of_its_source,
@@ -370,6 +371,95 @@ def test_inline_view_of_the_frontend():
     assert numpy.allclose(result, reference)
 
 
+def make_direct_program(name: str) -> tuple[SDFG, SDFGState]:
+    """
+    Builds an SDFG without copies: ``B[i] = A[i + 2] + 10 * A[i + 3]`` in a map, and ``B[N - 1] = 5 * A[0]`` in a
+    tasklet after it.
+    """
+    sdfg = SDFG(name)
+    sdfg.add_array("A", [N + 4], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    source = state.add_read("A")
+    written = state.add_access("B")
+    state.add_mapped_tasklet(
+        "combine",
+        {"i": "0:N - 1"},
+        {"left": Memlet("A[i + 2]"), "right": Memlet("A[i + 3]")},
+        "result = left + 10 * right",
+        {"result": Memlet("B[i]")},
+        input_nodes={"A": source},
+        output_nodes={"B": written},
+        external_edges=True,
+    )
+    last = state.add_tasklet("last", {"value"}, {"result"}, "result = 5 * value")
+    state.add_edge(source, None, last, "value", Memlet("A[0]"))
+    state.add_edge(last, "result", state.add_write("B"), None, Memlet("B[N - 1]"))
+    state.add_nedge(written, last, Memlet())
+    sdfg.validate()
+    return sdfg, state
+
+
+def run_direct(sdfg: SDFG) -> numpy.ndarray:
+    sdfg.validate()
+    A = numpy.random.default_rng(12).random(10)
+    B = numpy.zeros(6)
+    sdfg(A=A, B=B, N=6)
+    expected = numpy.empty(6)
+    expected[:5] = A[2:7] + 10 * A[3:8]
+    expected[5] = 5 * A[0]
+    assert numpy.allclose(B, expected)
+    return B
+
+
+def test_insert_copy_and_eliminate_it_again():
+    """
+    A read of a map, a read of a tasklet and a write of a tasklet each go through a new transient. Eliminating the
+    transients gives back a program without copies.
+    """
+    sdfg, state = make_direct_program("insert_copies")
+    reference = run_direct(sdfg)
+    map_read = next(edge for edge in state.edges() if isinstance(edge.dst, nodes.MapEntry))
+    tasklet_read = next(
+        edge
+        for edge in state.edges()
+        if isinstance(edge.dst, nodes.Tasklet) and edge.dst.label == "last" and not edge.data.is_empty()
+    )
+    tasklet_write = next(
+        edge for edge in state.edges() if isinstance(edge.src, nodes.Tasklet) and edge.src.label == "last"
+    )
+    inserted = []
+    for edge in (map_read, tasklet_read, tasklet_write):
+        node = insert_copy(state, edge)
+        assert isinstance(node, nodes.AccessNode)
+        inserted.append(node.data)
+        assert numpy.allclose(run_direct(sdfg), reference)
+    assert [tuple(sdfg.arrays[name].shape) for name in inserted] == [(N,), (1,), (1,)]
+    inner = sorted(
+        str(edge.data) for edge in state.edges() if isinstance(edge.dst, nodes.Tasklet) and edge.dst.label == "combine"
+    )
+    assert inner == [f"{inserted[0]}[i + 1]", f"{inserted[0]}[i]"]
+
+    for name in inserted:
+        assert eliminate_container(sdfg, name) is True
+        assert numpy.allclose(run_direct(sdfg), reference)
+    assert not any(descriptor.transient for descriptor in sdfg.arrays.values())
+
+
+def test_insert_copy_refusals():
+    sdfg, state = make_direct_program("insert_copy_refusals")
+    before = serialize.dumps(sdfg.to_json())
+    map_write = next(edge for edge in state.edges() if isinstance(edge.src, nodes.MapExit))
+    assert "Only a write that a tasklet always makes" in str(insert_copy(state, map_write))
+    inner = next(edge for edge in state.edges() if isinstance(edge.src, nodes.MapEntry))
+    assert "does not connect an access node with a computation" in str(insert_copy(state, inner))
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    sdfg, state = make_copy_in_program("insert_copy_between_access_nodes")
+    copy_edge = next(edge for edge in state.edges() if isinstance(edge.dst, nodes.AccessNode))
+    assert "does not connect an access node with a computation" in str(insert_copy(state, copy_edge))
+
+
 def test_inline_view_refuses_other_containers():
     sdfg, _ = make_copy_in_program("inline_view_refuses")
     assert "not a view of an array" in str(inline_view(sdfg, "window"))
@@ -391,4 +481,6 @@ if __name__ == "__main__":
     test_container_that_keeps_its_values_between_runs()
     test_column_handed_to_a_nested_sdfg_is_not_made_a_view()
     test_inline_view_of_the_frontend()
+    test_insert_copy_and_eliminate_it_again()
+    test_insert_copy_refusals()
     test_inline_view_refuses_other_containers()
