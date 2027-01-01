@@ -12,45 +12,8 @@ from typing import Any
 
 from dace import SDFG, SDFGState, dtypes
 from dace.sdfg import graph, nodes
+from dace.sdfg import scope as sdscope
 from dace.transformation.refusal import Refusal
-
-
-def schedule_of(node: nodes.Node) -> dtypes.ScheduleType | None:
-    """
-    Returns the schedule that a node gives to what it contains.
-
-    :param node: A node.
-    :return: The schedule of a scope entry node or library node; None for every other node.
-    """
-    if isinstance(node, nodes.MapEntry):
-        return node.map.schedule
-    if isinstance(node, nodes.ConsumeEntry):
-        return node.consume.schedule
-    if isinstance(node, nodes.LibraryNode):
-        return node.schedule
-    return None
-
-
-def enclosing_schedules(state: SDFGState, node: nodes.Node) -> list[dtypes.ScheduleType]:
-    """
-    Lists the schedules of everything that a node is inside of: the scopes of its state, the nested SDFG node that
-    holds its SDFG, the scopes around that node, and so on.
-
-    :param state: The state that contains the node.
-    :param node: The node.
-    :return: The schedules, outermost first. The schedule of the node itself is not among them.
-    """
-    schedules: list[dtypes.ScheduleType] = []
-    while True:
-        entry = state.entry_node(node)
-        while entry is not None:
-            schedules.append(schedule_of(entry))
-            entry = state.entry_node(entry)
-        parent_node = state.sdfg.parent_nsdfg_node
-        if parent_node is None:
-            break
-        state, node = state.sdfg.parent, parent_node
-    return [schedule for schedule in reversed(schedules) if schedule is not None]
 
 
 def effective_schedule(schedules: list[dtypes.ScheduleType]) -> dtypes.ScheduleType | None:
@@ -80,7 +43,7 @@ def access_refusal(state: SDFGState, edge: graph.MultiConnectorEdge) -> Refusal 
     if storage == dtypes.StorageType.Default:
         return None
     for end in (edge.src, edge.dst):
-        schedule = effective_schedule(enclosing_schedules(state, end))
+        schedule = effective_schedule(sdscope.enclosing_schedules(state, end))
         if schedule is not None and dtypes.can_access(schedule, storage) is False:
             return Refusal("A container cannot be accessed from the schedule around its use", edge, storage, schedule)
     return None
@@ -95,19 +58,16 @@ def scope_refusal(state: SDFGState, node: nodes.Node) -> Refusal | None:
     :param node: A scope entry node or library node.
     :return: None if the schedules fit, else the reason.
     """
-    schedules = enclosing_schedules(state, node)
-    schedule = schedule_of(node)
-    if not dtypes.can_nest_schedule(schedules, schedule):
-        return Refusal("The schedule cannot be used inside of the schedules around it", node, schedule, schedules)
+    above_state = sdscope.enclosing_schedules(state, None)
+    if sdscope.schedule_nesting_error(state, node, above_state) is not None:
+        return Refusal("The schedule cannot be used inside of the schedules around it", node, node.schedule)
     if not isinstance(node, nodes.EntryNode):
         return None
     for inner in state.scope_subgraph(node, include_entry=False, include_exit=False).nodes():
-        around = enclosing_schedules(state, inner)
-        inner_schedule = schedule_of(inner)
-        if inner_schedule is not None and not dtypes.can_nest_schedule(around, inner_schedule):
-            return Refusal(
-                "A schedule inside of the scope cannot be used there any more", inner, inner_schedule, around
-            )
+        if not isinstance(inner, (nodes.EntryNode, nodes.LibraryNode)):
+            continue
+        if sdscope.schedule_nesting_error(state, inner, above_state) is not None:
+            return Refusal("A schedule inside of the scope cannot be used there any more", inner, inner.schedule)
     for edge in state.scope_subgraph(node).edges():
         refusal = access_refusal(state, edge)
         if refusal is not None:
@@ -132,7 +92,9 @@ def storage_refusal(sdfg: SDFG, name: str) -> Refusal | None:
                 refusal = access_refusal(state, edge)
                 if refusal is not None:
                     return refusal
-        uses.extend(enclosing_schedules(state, node) for node in state.data_nodes() if node.data.split(".")[0] == name)
+        uses.extend(
+            sdscope.enclosing_schedules(state, node) for node in state.data_nodes() if node.data.split(".")[0] == name
+        )
     if not descriptor.transient or not uses or descriptor.storage == dtypes.StorageType.Default:
         return None
     # A transient is allocated in the innermost scope that all of its uses are inside of

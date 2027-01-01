@@ -117,7 +117,8 @@ change what a program computes either. Attributes that are not part of what a pr
 scopes, what serves diagnostics (such as ``debuginfo`` and ``instrument``) and what only says how code is run (such as
 ``unroll``, ``no_inline`` and ``alignment``). The schedule of a scope and the storage type of a container may be set
 as well, but must fit where they are used: a certified transformation that sets a schedule which cannot be nested in
-the schedules around it (:func:`dace.dtypes.can_nest_schedule`), or a storage type that the code which uses the
+the schedules around it (:func:`dace.dtypes.can_nest_schedule`, which validation checks for every scope of an
+SDFG, through nested SDFGs), or a storage type that the code which uses the
 container cannot access or allocate, refuses and leaves the SDFG as it was. Such a transformation sets ``certified = True``:
 
 .. code-block:: python
