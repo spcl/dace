@@ -6,7 +6,6 @@ from typing import NamedTuple
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
-from dace import data
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
@@ -32,11 +31,9 @@ class Locations:
     def of_state(self, state: SDFGState) -> Wants:
         wants = Wants(OrderedSet(), OrderedSet())
         for node in state.scope_children()[None]:
-            side = wants.gpu if helpers.is_kernel(node) else wants.cpu
-            if isinstance(node, (nodes.MapEntry, nodes.LibraryNode)):
-                side.update(self.used_by_kernel(state, node))
-            elif isinstance(node, nodes.Tasklet):
-                side.update(self.used_by_node(state, node))
+            if isinstance(node, (nodes.MapEntry, nodes.LibraryNode, nodes.Tasklet)):
+                side = wants.gpu if helpers.is_kernel(node) else wants.cpu
+                side.update(self.used_by(state, node))
             elif not isinstance(node, nodes.AccessNode):
                 raise NotImplementedError(f"cannot offload the {type(node).__name__} {node} in state {state}")
         if wants.gpu & wants.cpu:
@@ -46,19 +43,14 @@ class Locations:
             )
         return wants
 
-    def used_by_node(self, state: SDFGState, node: nodes.Node) -> OrderedSet[str]:
-        return get_data_used_by_access_nodes(self.sdfg, state, node, downstream=False) | get_data_used_by_access_nodes(
-            self.sdfg, state, node, downstream=True
-        )
-
-    def used_by_kernel(self, state: SDFGState, entry: nodes.MapEntry | nodes.LibraryNode) -> OrderedSet[str]:
-        """The arrays that a library node or the scope of a map accesses."""
-        if isinstance(entry, nodes.LibraryNode):
-            return self.used_by_node(state, entry)
-        used = get_data_used_by_access_nodes(self.sdfg, state, entry, downstream=False)
-        used |= get_data_used_by_access_nodes(self.sdfg, state, state.exit_node(entry), downstream=True)
-        for node in state.scope_subgraph(entry, include_entry=False, include_exit=False).data_nodes():
-            used |= get_data_used_by_access_nodes(self.sdfg, state, node, downstream=True)
+    def used_by(self, state: SDFGState, node: nodes.MapEntry | nodes.CodeNode) -> OrderedSet[str]:
+        """The arrays that a tasklet, a library node or the scope of a map accesses."""
+        end = state.exit_node(node) if isinstance(node, nodes.MapEntry) else node
+        used = get_data_used_by_access_nodes(self.sdfg, state, node, downstream=False)
+        used |= get_data_used_by_access_nodes(self.sdfg, state, end, downstream=True)
+        if isinstance(node, nodes.MapEntry):
+            for inner in state.scope_subgraph(node, include_entry=False, include_exit=False).data_nodes():
+                used |= get_data_used_by_access_nodes(self.sdfg, state, inner, downstream=True)
         return used
 
     def of_states(self) -> dict[SDFGState, Wants]:
@@ -132,14 +124,10 @@ def get_data_used_by_access_nodes(sdfg: SDFG, state: SDFGState, node: nodes.Node
         if current in visited:
             continue
         visited.add(current)
-        children: list[nodes.Node] = []
+        children = list(state.successors(current) if downstream else state.predecessors(current))
         if isinstance(current, nodes.AccessNode):
             if helpers.is_array(current.data, sdfg):
                 arrays.add(current.data)
-            if isinstance(sdfg.arrays[current.data], data.View):
-                origin = sdutil.get_last_view_node(state, current)
-                children = [] if origin is None else [origin]
-        neighbors = state.successors(current) if downstream else state.predecessors(current)
-        children += [neighbor for neighbor in neighbors if isinstance(neighbor, nodes.AccessNode)]
-        stack.extend(reversed(children))
+            children.insert(0, sdutil.get_last_view_node(state, current))  # the node itself if it is no view
+        stack.extend(child for child in reversed(children) if isinstance(child, nodes.AccessNode))
     return arrays

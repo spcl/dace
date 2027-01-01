@@ -8,7 +8,6 @@ from dace import dtypes, symbolic
 from dace.libraries.standard import nodes as stdnodes
 from dace.sdfg import SDFG, nodes
 from dace.transformation.dataflow import MapExpansion, MapToForLoop
-from dace.transformation.helpers import get_internal_scopes
 from dace.transformation.passes.offloading.viewed_arguments import inline_nested_sdfgs
 
 #: Library node expansions that work inside a kernel. Only host code can issue others, such as a cub device reduce.
@@ -58,7 +57,7 @@ def launching_map(
                 return entry
             maps = [
                 (inner, parent.sdfg)
-                for parent, inner in get_internal_scopes(state, entry)
+                for inner, parent in body.all_nodes_recursive()
                 if isinstance(inner, nodes.MapEntry) and inner.guid not in host_maps
             ]
             if maps and entry.guid in host_maps:

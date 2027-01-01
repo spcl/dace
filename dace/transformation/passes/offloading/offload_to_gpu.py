@@ -45,10 +45,8 @@ class OffloadToGPU(ppl.Pass):
                 sdfg.arrays[name].storage = dtypes.StorageType.Register
         wants = Locations(sdfg).of_states()
         on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
-        refuse_references(sdfg, on_device)
-        refuse_structures(sdfg)
+        refuse_unsupported_data(sdfg, on_device)
         refuse_none_tests_beside_reads(sdfg)
-        refuse_views_in_control_flow(sdfg, on_device)
         Placement(sdfg, wants).apply()
         stage_kernel_ranges_on_host(sdfg)
         return (
@@ -62,19 +60,40 @@ class OffloadToGPU(ppl.Pass):
         )
 
 
-def refuse_references(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
-    """Raises if a kernel uses a reference or a container that a reference points to. The pass cannot redirect a
-    reference to a twin."""
+def refuse_unsupported_data(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
+    """Raises if a kernel uses data that the pass cannot place:
+
+    * A reference, or a container that a reference points to. The pass cannot redirect a reference to a twin.
+    * Data that a condition, a loop header or an interstate edge reads through a view.
+    * A structure or a container array in host memory. The pass only copies arrays.
+    """
+    reads = helpers.control_flow_reads(sdfg)
     for state in sdfg.states():
         for node in state.data_nodes():
-            if not isinstance(node.desc(sdfg), data.Reference):
-                continue
-            if node.data in on_device or any(
-                helpers.with_views(state, OrderedSet([edge.data.data])) & on_device
-                for edge in state.in_edges_by_connector(node, "set")
+            if isinstance(node.desc(sdfg), data.Reference) and (
+                node.data in on_device
+                or any(
+                    helpers.with_views(state, OrderedSet([edge.data.data])) & on_device
+                    for edge in state.in_edges_by_connector(node, "set")
+                )
             ):
                 raise NotImplementedError(
                     f"kernels cannot use the reference {node.data!r} or its target: use the container directly"
+                )
+            origin = sdutil.get_last_view_node(state, node)
+            if origin is None:
+                continue
+            if origin is not node and node.data in reads and origin.data in on_device:
+                raise NotImplementedError(
+                    f"control flow reads the view {node.data!r} of data that a kernel uses: copy the value to a scalar"
+                )
+            if (
+                isinstance(origin.desc(sdfg), (data.Structure, data.ContainerArray))
+                and not helpers.is_array_stored_on_GPU(sdfg, origin.data)
+                and any(helpers.is_kernel(neighbor) for neighbor in state.neighbors(node))
+            ):
+                raise NotImplementedError(
+                    f"kernels cannot access {origin.data!r}, a structure or container array in host memory"
                 )
 
 
@@ -92,34 +111,3 @@ def refuse_none_tests_beside_reads(sdfg: SDFG) -> None:
                 f"{region} tests {both}, stored on the device, against None on an interstate edge or beside a read: "
                 "test in a condition of its own"
             )
-
-
-def refuse_views_in_control_flow(sdfg: SDFG, on_device: OrderedSet[str]) -> None:
-    """Raises if a condition, a loop header or an interstate edge reads a view of data that a kernel uses."""
-    reads = helpers.control_flow_reads(sdfg)
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            if (
-                node.data in reads
-                and isinstance(node.desc(sdfg), data.View)
-                and helpers.with_views(state, OrderedSet([node.data])) & on_device
-            ):
-                raise NotImplementedError(
-                    f"control flow reads the view {node.data!r} of data that a kernel uses: copy the value to a scalar"
-                )
-
-
-def refuse_structures(sdfg: SDFG) -> None:
-    """Raises if a kernel uses a structure or a container of containers in host memory. The pass only copies arrays."""
-    for state in sdfg.states():
-        for node in state.data_nodes():
-            origin = sdutil.get_last_view_node(state, node)
-            if (
-                origin is not None
-                and isinstance(origin.desc(sdfg), (data.Structure, data.ContainerArray))
-                and not helpers.is_array_stored_on_GPU(sdfg, origin.data)
-                and any(helpers.is_kernel(neighbor) for neighbor in state.neighbors(node))
-            ):
-                raise NotImplementedError(
-                    f"kernels cannot access {origin.data!r}, a structure or container array in host memory"
-                )

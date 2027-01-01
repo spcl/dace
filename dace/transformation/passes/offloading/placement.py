@@ -29,10 +29,11 @@ from collections.abc import Iterable
 from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
-from dace import data, dtypes
+from dace import dtypes
 from dace.libraries.standard.helper import CPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState
 from dace.sdfg.state import (
+    AbstractControlFlowRegion,
     BreakBlock,
     ConditionalBlock,
     ContinueBlock,
@@ -56,26 +57,21 @@ class Placement:
         self.sdfg = sdfg
         self.wants = wants
         self.twins = Twins(sdfg)
-        self.initial: Where = {
-            name: helpers.is_array_stored_on_GPU(sdfg, name)
-            for name, desc in sdfg.arrays.items()
-            if not desc.transient and helpers.is_array(name, sdfg)
-        }
+        self.initial: Where = self.homes(
+            name for name, desc in sdfg.arrays.items() if not desc.transient and helpers.is_array(name, sdfg)
+        )
         # The pass never moves these containers:
         # * A transient that only one kernel uses. Code generation picks its storage.
         # * Shared memory and registers that no state needs on the device.
-        touching = helpers.kernels_touching(sdfg)
         on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
         self.scope_local = OrderedSet(
             name
+            for name, users in helpers.kernels_touching(sdfg).items()
+            if sdfg.arrays[name].transient and len(users) == 1 and users[0] is not None
+        ) | OrderedSet(
+            name
             for name, desc in sdfg.arrays.items()
-            if (
-                desc.transient
-                and len(touching.get(name, ())) == 1
-                and touching[name][0] is not None
-                and not isinstance(desc, (data.View, data.Stream))
-            )
-            or (desc.storage in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register) and name not in on_device)
+            if desc.storage in (dtypes.StorageType.GPU_Shared, dtypes.StorageType.Register) and name not in on_device
         )
         self.fixed_storage = OrderedSet(self.scope_local)
         self.copies: list[Copy] = []
@@ -96,7 +92,7 @@ class Placement:
         """Renames the accesses and inserts the copies."""
         where, last = self.walk(self.sdfg, dict(self.initial), {})
         if where is not None:
-            self.restore(where, self.initial, self.sdfg, last, before=False)
+            self.move(where, self.initial, self.sdfg, last, before=False)
         self.twins.insert_copies(self.copies)
         place_views_and_streams(self.sdfg)
 
@@ -119,10 +115,10 @@ class Placement:
             if isinstance(block, SDFGState):
                 self.visit_state(region, block, current)
             elif isinstance(block, ReturnBlock):
-                self.restore(current, self.initial, region, block, before=True)
+                self.move(current, self.initial, region, block, before=True)
                 return None, block
             elif isinstance(block, (BreakBlock, ContinueBlock)):
-                self.restore(current, {**self.homes(current), **loop_entry}, region, block, before=True)
+                self.move(current, {**self.homes(current), **loop_entry}, region, block, before=True)
                 return None, block
             elif isinstance(block, ConditionalBlock):
                 current = self.visit_conditional(region, block, current, loop_entry)
@@ -149,13 +145,13 @@ class Placement:
 
     def visit_loop(self, region: ControlFlowRegion, loop: LoopRegion, where: Where) -> None:
         reads = helpers.header_reads(self.sdfg, loop)
-        entry: Where = dict.fromkeys(reads, False)
+        entry: Where = {}
         self.first_uses(loop, entry)
         self.move(where, entry, region, loop, before=True)
         loop.replace_meta_accesses(self.twins.host_names(reads))
         body_end, last = self.walk(loop, dict(where), dict(where))
         if body_end is not None:
-            self.restore(body_end, {**self.homes(body_end), **where}, loop, last, before=False)
+            self.move(body_end, {**self.homes(body_end), **where}, loop, last, before=False)
 
     def visit_conditional(
         self, region: ControlFlowRegion, block: ConditionalBlock, where: Where, loop_entry: Where
@@ -178,28 +174,28 @@ class Placement:
                 meeting.setdefault(name, on_gpu)
         # A container that a branch never used is still at home and may hold data there.
         for branch, end, last in exits:
-            self.restore({**self.homes(meeting), **end}, meeting, branch, last, before=False)
+            self.move({**self.homes(meeting), **end}, meeting, branch, last, before=False)
         return meeting
 
-    def first_uses(self, region: ControlFlowRegion, entry: Where) -> None:
+    def first_uses(self, region: AbstractControlFlowRegion, entry: Where) -> None:
         """Adds to ``entry`` the side of the first use of each container. Skips optional containers in branches."""
+        for name in helpers.header_reads(self.sdfg, region):
+            entry.setdefault(name, False)
+        if isinstance(region, ConditionalBlock):
+            in_branches: Where = {}
+            for _, branch in region.branches:
+                self.first_uses(branch, in_branches)
+            for name, on_gpu in in_branches.items():
+                if not self.sdfg.arrays[name].optional:
+                    entry.setdefault(name, on_gpu)
+            return
         for block in region.bfs_nodes():
             for name in self.edge_reads(region, block):
                 entry.setdefault(name, False)
             if isinstance(block, SDFGState):
                 for name, on_gpu in self.wants[block].sides().items():
                     entry.setdefault(name, on_gpu)
-                continue
-            for name in helpers.header_reads(self.sdfg, block):
-                entry.setdefault(name, False)
-            if isinstance(block, ConditionalBlock):
-                in_branches: Where = {}
-                for _, branch in block.branches:
-                    self.first_uses(branch, in_branches)
-                for name, on_gpu in in_branches.items():
-                    if not self.sdfg.arrays[name].optional:
-                        entry.setdefault(name, on_gpu)
-            elif isinstance(block, ControlFlowRegion):
+            elif isinstance(block, AbstractControlFlowRegion):
                 self.first_uses(block, entry)
 
     def move(
@@ -226,13 +222,6 @@ class Placement:
 
     def homes(self, names: Iterable[str]) -> Where:
         return {name: helpers.is_array_stored_on_GPU(self.sdfg, name) for name in names}
-
-    def restore(
-        self, where: Where, reference: Where, region: ControlFlowRegion, block: ControlFlowBlock, before: bool
-    ) -> None:
-        """Plans the copies of each container of ``where`` back to its side in ``reference``."""
-        targets = {name: on_gpu for name, on_gpu in reference.items() if name in where}
-        self.move(where, targets, region, block, before)
 
     def place_transient(self, name: str, on_gpu: bool) -> None:
         desc = self.sdfg.arrays[name]

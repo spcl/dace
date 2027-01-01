@@ -306,6 +306,29 @@ def test_unknown_host_maps_and_host_data_are_refused():
             zekinh_sdfg().apply_gpu_transformations(**options)
 
 
+# Reproducer (never remove): the pass did not see a kernel in a nested SDFG below two host maps (review of #2553)
+def test_a_map_in_a_nested_sdfg_below_two_host_maps_is_a_kernel():
+    body = dace.SDFG("body")
+    body.add_array("a", [20], dace.float64)
+    loop = LoopRegion("loop", "t < 3", "t", "t = 0", "t = t + 1")
+    body.add_node(loop, is_start_block=True)
+    add_kernel(loop.add_state(is_start_block=True), "inner", "0:20", {}, "o = 1.0", {"o": "a[i]"})
+    sdfg = dace.SDFG("nested_below_two_maps")
+    sdfg.add_array("A", [2, 2, 20], dace.float64)
+    state = sdfg.add_state()
+    (first, first_exit), (second, second_exit) = (
+        state.add_map("first", {"i": "0:2"}),
+        state.add_map("second", {"j": "0:2"}),
+    )
+    call = state.add_nested_sdfg(body, {}, {"a"})
+    state.add_nedge(first, second, dace.Memlet())
+    state.add_nedge(second, call, dace.Memlet())
+    memlet = dace.Memlet("A[i, j, 0:20]")
+    state.add_memlet_path(call, second_exit, first_exit, state.add_write("A"), src_conn="a", memlet=memlet)
+    sdfg.apply_gpu_transformations(host_maps=[first.guid, second.guid], simplify=False)
+    assert map_schedules(sdfg)["inner_map"] == dace.ScheduleType.GPU_Device
+
+
 def test_a_host_map_inside_a_kernel_is_refused():
     sdfg = map_around_a_map("NB", "NLEV")
     with pytest.raises(ValueError, match="names inner, but not outer"):
@@ -457,6 +480,7 @@ if __name__ == "__main__":
     test_host_data_holds_for_scalars_and_behind_views()
     test_a_host_map_ordered_after_a_kernel_without_data_is_refused()
     test_unknown_host_maps_and_host_data_are_refused()
+    test_a_map_in_a_nested_sdfg_below_two_host_maps_is_a_kernel()
     test_a_host_map_inside_a_kernel_is_refused()
     test_a_host_map_and_a_kernel_write_parts_of_one_array()
     test_a_frontend_callback_after_a_kernel_stays_on_the_host()

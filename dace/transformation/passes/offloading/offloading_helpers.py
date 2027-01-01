@@ -11,7 +11,7 @@ from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.sdfg import SDFG, SDFGState, nodes
 from dace.sdfg import utils as sdutil
 from dace.sdfg.graph import Edge
-from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion
+from dace.sdfg.state import AbstractControlFlowRegion
 from dace.transformation.passes.move_array_out_of_kernel import Scope, find_kernel
 
 
@@ -34,7 +34,7 @@ def is_callback_tasklet(node: nodes.Node, callbacks: OrderedSet[str]) -> bool:
     return bool(ordered or symbolic.symbols_in_code(node.code.as_string, callbacks))
 
 
-def is_kernel(node: nodes.Node) -> bool:
+def is_kernel(node: nodes.Node | None) -> bool:
     """Checks for a library node, a map entry or a map exit with a GPU schedule."""
     return (
         isinstance(node, (nodes.EntryNode, nodes.ExitNode, nodes.LibraryNode)) and node.schedule in dtypes.GPU_SCHEDULES
@@ -59,10 +59,8 @@ def interstate_reads(sdfg: SDFG, edges: Iterable[Edge]) -> OrderedSet[str]:
     return reads
 
 
-def header_reads(sdfg: SDFG, block: ControlFlowBlock) -> OrderedSet[str]:
+def header_reads(sdfg: SDFG, block: AbstractControlFlowRegion) -> OrderedSet[str]:
     """The data that the header of a loop or a conditional reads."""
-    if not isinstance(block, (ConditionalBlock, LoopRegion)):
-        return OrderedSet()
     reads = OrderedSet(memlet.data for memlet in block.get_meta_read_memlets() if memlet.data in sdfg.arrays)
     return reads - only_tested_for_none([part for code in block.get_meta_codeblocks() for part in code.code])
 

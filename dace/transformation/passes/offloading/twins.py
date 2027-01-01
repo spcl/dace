@@ -120,14 +120,12 @@ def place_views_and_streams(sdfg: SDFG) -> None:
         scopes = state.scope_dict()
         for node in state.data_nodes():
             desc = sdfg.arrays[node.data]
-            if isinstance(desc, data.Stream) and desc.transient:
-                if any(helpers.is_kernel(end) for edge in state.all_edges(node) for end in (edge.src, edge.dst)):
+            if isinstance(desc, data.View):
+                origin = sdutil.get_last_view_node(state, node)
+                if helpers.is_kernel(scopes[node]):
+                    desc.storage = dtypes.StorageType.Register
+                elif origin is not None:
+                    desc.storage = sdfg.arrays[origin.data].storage
+            elif isinstance(desc, data.Stream) and desc.transient:
+                if any(helpers.is_kernel(neighbor) for neighbor in state.neighbors(node)):
                     desc.storage = dtypes.StorageType.GPU_Global
-            if not isinstance(desc, data.View):
-                continue
-            parent = scopes[node]
-            origin = sdutil.get_last_view_node(state, node)
-            if parent is not None and helpers.is_kernel(parent):
-                desc.storage = dtypes.StorageType.Register
-            elif origin is not None:
-                desc.storage = sdfg.arrays[origin.data].storage

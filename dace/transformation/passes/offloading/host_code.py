@@ -58,13 +58,10 @@ def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: Ordere
     for state in sdfg.states():
         names = helpers.with_views(state, host_data)
         for node in state.scope_children()[None]:
-            if isinstance(node, nodes.MapEntry):
-                used, end = locations.used_by_kernel(state, node), state.exit_node(node)
-            elif isinstance(node, nodes.CodeNode):
-                used, end = locations.used_by_node(state, node), node
-            else:
+            if isinstance(node, nodes.AccessNode):
                 continue
-            used |= data_of([*state.in_edges(node), *state.out_edges(end)])
+            end = state.exit_node(node) if isinstance(node, nodes.MapEntry) else node
+            used = locations.used_by(state, node) | data_of([*state.in_edges(node), *state.out_edges(end)])
             if used & names or helpers.is_callback_tasklet(node, callbacks) or node.guid in host_maps:
                 kept.add(node)
     return kept
@@ -75,11 +72,8 @@ def isolate_host_nodes(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> None:
     pending = list(sdfg.states())
     while pending:
         state = pending.pop()
-        top_level = state.scope_children()[None]
-        kept = next((node for node in top_level if node in host_nodes), None)
-        if kept is None or not any(
-            isinstance(node, (nodes.EntryNode, nodes.LibraryNode)) and node not in host_nodes for node in top_level
-        ):
+        kept = next((node for node in state.scope_children()[None] if node in host_nodes), None)
+        if kept is None or not helpers.kernels_of(state):
             continue
         helpers.separate_output_nodes(state, state.exit_node(kept) if isinstance(kept, nodes.MapEntry) else kept)
         if isinstance(kept, nodes.MapEntry):
@@ -104,9 +98,7 @@ def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
     # A kernel cannot return a scalar by value, so tasklets that use such a scalar become kernels too.
     written = helpers.scalars_written_by_kernels(sdfg)
     in_kernels = {
-        state: OrderedSet(
-            name for kernel in helpers.kernels_of(state) for name in locations.used_by_kernel(state, kernel)
-        )
+        state: OrderedSet(name for kernel in helpers.kernels_of(state) for name in locations.used_by(state, kernel))
         for state in sdfg.states()
     }
     on_host = helpers.control_flow_reads(sdfg)
@@ -131,7 +123,7 @@ def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
         if not names & on_host
     ]
     pending = [
-        (state, node, locations.used_by_node(state, node) | data_of(state.all_edges(node)))
+        (state, node, locations.used_by(state, node) | data_of(state.all_edges(node)))
         for state in in_kernels
         if any(helpers.kernels_of(other) for other in (outermost[state].states() if state in outermost else [state]))
         for node in state.scope_children()[None]

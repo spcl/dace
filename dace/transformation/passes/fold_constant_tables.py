@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from dace import data, dtypes, properties, symbolic, utils
+from dace import data, dtypes, properties, symbolic
 from dace.sdfg import SDFG, nodes
 from dace.sdfg.graph import MultiConnectorEdge
 from dace.sdfg.state import ConditionalBlock, LoopRegion, SDFGState
@@ -52,8 +52,7 @@ class FoldConstantTables(ppl.Pass):
                 targets = [edge.dst for edge in state.out_edges(tasklet)]
                 state.remove_node(tasklet)
                 state.remove_nodes_from([target for target in targets if state.degree(target) == 0])
-            taken = sdfg.arrays.keys() | sdfg.symbols.keys() | sdfg.constants_prop.keys()
-            constant = utils.find_new_name(f"const_{name}", taken)
+            constant = sdfg.find_new_constant(f"const_{name}")
             sdfg.replace_dict({name: constant})
             # Generated code looks for persistent data in the state struct, which holds no constants
             desc.lifetime = dtypes.AllocationLifetime.Scope
