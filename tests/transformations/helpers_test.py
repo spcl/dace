@@ -1,7 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
 import dace
-from dace.transformation.helpers import all_isedges_between
+from dace import dtypes
+from dace.transformation.helpers import all_isedges_between, get_parent_map
 
 
 def _make_consecutive_loops_sdfg():
@@ -97,6 +98,30 @@ def test_all_isedges_between_nested_loops():
     }
 
 
+def test_get_parent_map_with_schedules():
+    """Maps with other schedules are skipped, in the same state and across nested SDFGs."""
+    nested = dace.SDFG("nested")
+    body = nested.add_state()
+    inner_entry, inner_exit = body.add_map("inner", {"k": "0:4"}, dtypes.ScheduleType.GPU_ThreadBlock)
+    body.add_nedge(inner_entry, inner_exit, dace.Memlet())
+
+    sdfg = dace.SDFG("parent_map")
+    state = sdfg.add_state()
+    kernel_entry, kernel_exit = state.add_map("kernel", {"i": "0:4"}, dtypes.ScheduleType.GPU_Device)
+    loop_entry, loop_exit = state.add_map("loop", {"j": "0:4"}, dtypes.ScheduleType.Sequential)
+    node = state.add_nested_sdfg(nested, {}, {})
+    path = [kernel_entry, loop_entry, node, loop_exit, kernel_exit]
+    for src, dst in zip(path, path[1:]):
+        state.add_nedge(src, dst, dace.Memlet())
+
+    assert get_parent_map(body, inner_entry) == (loop_entry, state)
+    assert get_parent_map(body, inner_entry, dtypes.GPU_KERNEL_SCHEDULES) == (kernel_entry, state)
+    assert get_parent_map(state, loop_entry, dtypes.GPU_KERNEL_SCHEDULES) == (kernel_entry, state)
+    assert get_parent_map(body, inner_entry, [dtypes.ScheduleType.CPU_Multicore]) is None
+    assert get_parent_map(state, kernel_entry, dtypes.GPU_KERNEL_SCHEDULES) is None
+
+
 if __name__ == "__main__":
     test_all_isedges_between_consecutive_loops()
     test_all_isedges_between_nested_loops()
+    test_get_parent_map_with_schedules()
