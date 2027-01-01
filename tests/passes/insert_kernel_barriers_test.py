@@ -13,6 +13,8 @@ from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.properties import CodeBlock
 from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
 from dace.transformation.passes.gpu_specialization.insert_kernel_barriers import InsertKernelBarriers
+from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
+from dace.transformation.passes.lower_persistent_gpu_maps import LowerPersistentGPUMaps
 from tests.passes.kernel_race_checker import races
 
 GLOBAL, SHARED = dtypes.StorageType.GPU_Global, dtypes.StorageType.GPU_Shared
@@ -679,7 +681,70 @@ def test_a_barrier_goes_before_a_nested_sdfg_whose_threads_part_ways():
     assert barriers(sdfg) == [SyncScope.BLOCK]
 
 
+def two_maps_per_device_iteration(name: str, schedule: Schedule, persistent: bool) -> dace.SDFG:
+    """A device map whose iterations each run two thread-block maps. The second reads what other threads wrote."""
+    sdfg = dace.SDFG(name)
+    for array in "ABC":
+        sdfg.add_array(array, [8, THREADS], dace.int32, storage=GLOBAL)
+    state = sdfg.add_state()
+    entries, exits = [], []
+    if persistent:
+        entry, exit_node = state.add_map("kernel", {"b": "0:1"}, schedule=Schedule.GPU_Persistent)
+        entries, exits = [entry], [exit_node]
+    entry, exit_node = state.add_map("device", {"i": "0:8"}, schedule=schedule)
+    entries, exits = [*entries, entry], [exit_node, *exits]
+    between = state.add_access("B")
+    for source, element, target in (("A", "t", "B"), ("B", f"{THREADS - 1} - t", "C")):
+        block, block_exit = state.add_map(f"to_{target}", {"t": f"0:{THREADS}"}, schedule=Schedule.GPU_ThreadBlock)
+        tasklet = state.add_tasklet("move", {"i_in"}, {"o"}, "o = i_in")
+        read = [state.add_read("A"), *entries] if source == "A" else [between]
+        write = [*exits, state.add_write("C")] if target == "C" else [between]
+        state.add_memlet_path(*read, block, tasklet, dst_conn="i_in", memlet=dace.Memlet(f"{source}[i, {element}]"))
+        state.add_memlet_path(tasklet, block_exit, *write, src_conn="o", memlet=dace.Memlet(f"{target}[i, t]"))
+    return sdfg
+
+
+# Reproducer (never remove): the blocks of a grid-strided or persistent kernel got no barrier (#2259 review 12)
+@pytest.mark.parametrize("persistent", (False, True))
+def test_a_block_waits_between_the_thread_block_maps_of_a_grid_stride_loop(persistent):
+    schedule = Schedule.GPU_Device if persistent else Schedule.GPU_Device(grid_strided=True)
+    sdfg = two_maps_per_device_iteration(f"grid_stride_{persistent}", schedule, persistent)
+    if not persistent:
+        LowerStridedGPUMaps().apply_pass(sdfg, {})  # Wraps the device map in a persistent kernel
+    LowerPersistentGPUMaps().apply_pass(sdfg, {})
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    sdfg.validate()
+    second, state = next(
+        (node, state)
+        for node, state in sdfg.all_nodes_recursive()
+        if isinstance(node, nodes.MapEntry) and node.map.label == "to_C"
+    )
+    assert [n.scope for n in state.predecessors(second) if isinstance(n, Sync)] == [SyncScope.BLOCK]
+    assert SyncScope.GRID not in barriers(sdfg)
+
+
+# Reproducer (never remove): an access through a Reference with default storage got no barrier (#2259 review 12)
+@pytest.mark.parametrize("target", "SC")
+def test_a_map_waits_for_what_the_map_before_it_writes_through_a_reference(target):
+    def build(inner):
+        inner.add_reference("r", [THREADS], dace.int32)
+        point = inner.add_state("point", is_start_block=True)
+        whole = dace.Memlet(f"{target}[0:{THREADS}]")
+        point.add_edge(point.add_access(target), None, point.add_access("r"), "set", whole)
+        write = inner.add_state_after(point, "write")
+        block_map(write, "A[t]", "r[t]")
+        block_map(inner.add_state_after(write, "read"), f"{target}[{THREADS - 1} - t]", "B[t]")
+
+    sdfg = kernel(f"reference_to_{target}", build)
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert barriers(sdfg) == [SyncScope.BLOCK]
+
+
 if __name__ == "__main__":
+    for is_persistent in (False, True):
+        test_a_block_waits_between_the_thread_block_maps_of_a_grid_stride_loop(is_persistent)
+    for referenced in "SC":
+        test_a_map_waits_for_what_the_map_before_it_writes_through_a_reference(referenced)
     test_a_barrier_goes_before_a_nested_sdfg_whose_threads_part_ways()
     test_a_pop_that_counts_waits_for_the_pushes_before_it(Schedule.GPU_Device, "BLOCK")
     test_a_pop_that_counts_waits_for_the_pushes_before_it(Schedule.GPU_Persistent, "GRID")

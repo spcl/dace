@@ -74,19 +74,24 @@ class KernelWalk(ProgramWalk):
         self.divergence: str = ""
         #: The widest group that can conflict here. Map iterations are independent.
         self.shared = Level.GRID
+        #: Whether the code is in a Sequential map that each block runs for its own range
+        self.per_block = False
         self.in_block_map = False
         #: Whether the current SDFG has barriers of its own
         self.has_barriers = False
         self.walk_scope(state, kernel, OrderedSet())
 
     @contextmanager
-    def within(self, reached: Level = Level.GRID, shared: Level = Level.GRID, reason: str = "") -> Iterator[None]:
-        before = (self.reached, self.shared, self.divergence)
+    def within(
+        self, reached: Level = Level.GRID, shared: Level = Level.GRID, reason: str = "", per_block: bool = False
+    ) -> Iterator[None]:
+        before = (self.reached, self.shared, self.divergence, self.per_block)
         if reached < self.reached:
             self.reached, self.divergence = reached, reason
         self.shared = min(self.shared, shared)
+        self.per_block = self.per_block or per_block
         yield
-        self.reached, self.shared, self.divergence = before
+        self.reached, self.shared, self.divergence, self.per_block = before
 
     # What conflicts
 
@@ -113,6 +118,8 @@ class KernelWalk(ProgramWalk):
     def conflict(self, accesses: OrderedSet, pending: Pending) -> SyncScope | None:
         needed = Level.THREAD
         for first, second in itertools.product(pending, accesses):
+            if self.per_block:  # Inside such a map, only the threads of one block meet
+                first, second = (replace(a, reach=min(a.reach, Level.BLOCK)) for a in (first, second))
             level = barrier_between(first, second)
             if level <= needed or level > self.shared:
                 continue
@@ -200,7 +207,8 @@ class KernelWalk(ProgramWalk):
             return self.walk_sdfg(node.sdfg, pending)
         # Threads that run different iterations of a map do not conflict
         level = self.accesses.map_level(state, node)
-        with self.within(level, shared=level, reason=f"the range of {node.map.label}"):
+        per_block = level == Level.BLOCK and node.map.schedule == dtypes.ScheduleType.Sequential
+        with self.within(level, shared=level, reason=f"the range of {node.map.label}", per_block=per_block):
             return self.repeat(lambda before: self.walk_scope(state, node, before), pending)
 
     def walk_block_map(self, state: SDFGState, entry: nodes.MapEntry) -> None:
