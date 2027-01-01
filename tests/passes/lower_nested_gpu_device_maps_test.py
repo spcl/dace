@@ -491,6 +491,14 @@ def test_a_gpu_map_behind_a_sequential_map_is_absorbed(sequential_scope):
     assert kernel_entry(sdfg).map.params == ["__k", "__j"]
 
 
+# Reproducer (never remove): the merged range of 0:64 and 0:J was 0:J, so a small J dropped iterations (#2259 review 10)
+def test_sibling_ranges_with_a_constant_and_a_symbolic_end_keep_all_iterations():
+    sdfg = build_outer_with_two_sibling_inner_gpu_kernels(("0:64", "0:J"))
+    lower(sdfg)
+    begin, end, _ = absorbed_range(sdfg, "__j")
+    assert begin == 0 and end == dace.symbolic.pystr_to_symbolic("Max(63, J - 1)")
+
+
 def test_sibling_bounds_carrying_an_overapproximation_are_unioned():
     """A ``SymExpr`` bound must not break the union of sibling ranges."""
     sdfg = build_outer_with_two_sibling_inner_gpu_kernels()
@@ -897,6 +905,7 @@ def test_a_range_with_a_host_map_parameter_runs():
 
 
 if __name__ == "__main__":
+    test_sibling_ranges_with_a_constant_and_a_symbolic_end_keep_all_iterations()
     test_the_sum_of_a_nested_map_is_stored()
     test_maps_do_not_share_a_kernel_that_reads_their_sum_in_private_memory()
     for builder in (overwrite_after_a_read, overwrite_after_a_write):
