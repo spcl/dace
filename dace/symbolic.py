@@ -2861,6 +2861,38 @@ def as_integer(expr: SymbolicType) -> int | None:
     return int(expr) if expr.is_Integer else None
 
 
+def affine_coefficients(expr: SymbolicType, sym: sympy.Symbol) -> tuple[SymbolicType, SymbolicType] | None:
+    """
+    Splits an expression that is affine in a symbol into its coefficient and the remainder.
+
+    :param expr: The expression.
+    :param sym: The symbol, which is matched by name.
+    :return: ``(a, b)`` with ``expr == a * sym + b``, or ``None`` if the expression is not affine in the symbol.
+    """
+    # Derivative and value at zero, since ``expand`` and ``coeff`` hung on tiled indices. A derivative that still
+    # contains the symbol is the test for a higher degree.
+    expr, sym = equalize_symbols(pystr_to_symbolic(expr), sym)
+    if not expr.is_polynomial(sym):
+        return None
+    coefficient = sympy.diff(expr, sym)
+    if sym in coefficient.free_symbols:
+        return None
+    return coefficient, expr.subs(sym, 0)
+
+
+def integer_quotient(numerator: SymbolicType, denominator: SymbolicType) -> SymbolicType | None:
+    """
+    Divides two expressions if the result is an integer for all (integer) values of their symbols.
+
+    :param numerator: The dividend.
+    :param denominator: The divisor.
+    :return: The quotient (e.g., ``M`` for ``M * N / N``), or ``None`` if it is not a polynomial with integer
+             coefficients.
+    """
+    quotient = sympy.cancel(equalize_symbol(sympy.sympify(numerator) / sympy.sympify(denominator)))
+    return sympy.expand(quotient) if sympy.fraction(quotient)[1] == 1 else None
+
+
 def is_zero(expr: SymbolicType) -> bool:
     """
     Whether an expression is zero for all values of its symbols.

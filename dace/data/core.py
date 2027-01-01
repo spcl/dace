@@ -12,6 +12,7 @@ import ctypes
 import dataclasses
 import warnings
 from collections import OrderedDict
+from collections.abc import Collection, Iterable
 from numbers import Integral
 from typing import Any, ClassVar, Union, get_origin, get_type_hints
 
@@ -869,6 +870,57 @@ class Array(Data):
         self.shape = new_shape
         self._set_shape_dependent_properties(new_shape, strides, total_size, offset)
         self.validate()
+
+    def flat_dimensions(self, merged: Iterable[Collection[int]]) -> list[dict[int, symbolic.SymbolicType]]:
+        """
+        Determines how to index this array if some of its dimensions become one.
+
+        For example, merging the first two dimensions of an array of shape ``(M, N, K)`` in C order results in
+        ``[{0: N, 1: 1}, {2: 1}]``: element ``[i, j, k]`` is then at ``[i * N + j, k]``.
+
+        :param merged: Disjoint sets of dimensions, each of which becomes one dimension.
+        :return: For each resulting dimension, the original dimensions it consists of, and the factors to multiply their
+                 indices by. A merged dimension replaces the one with the smallest stride of the set.
+        :raises ValueError: If the dimensions of a set cannot be addressed with one index.
+        """
+        merged = [set(dims) for dims in merged]
+        result = {d: {d: 1} for d in set(range(len(self.shape))).difference(*merged)}
+        for dims in merged:
+            if any(self.offset[d] != 0 for d in dims):
+                raise ValueError("Cannot merge dimensions that have an offset")
+            for base in sorted(dims, reverse=True):
+                factors = {d: symbolic.integer_quotient(self.strides[d], self.strides[base]) for d in sorted(dims)}
+                if None not in factors.values():
+                    result[base] = factors
+                    break
+            else:
+                raise ValueError("Cannot merge dimensions whose strides are not multiples of each other")
+        return [result[d] for d in sorted(result)]
+
+    def create_flat_view(self, merged: Iterable[Collection[int]]) -> "View":
+        """
+        Creates a view of the entire array in which sets of dimensions become one dimension each. The array may be
+        padded or have any order of dimensions, and the remaining dimensions keep their strides.
+
+        :param merged: Disjoint sets of dimensions to merge.
+        :return: The descriptor of the view. See :meth:`flat_dimensions` for how its elements are indexed.
+        :raises ValueError: If the dimensions of a set cannot be addressed with one index.
+        """
+        shape, strides, offset = [], [], []
+        # Symbols of the same name may have other assumptions in the factors than in the descriptor
+        symbols = symbolic.symlist((*self.shape, *self.strides))
+        for factors in self.flat_dimensions(merged):
+            base = max(d for d, factor in factors.items() if factor == 1)
+            strides.append(self.strides[base])
+            offset.append(self.offset[base])
+            if len(factors) == 1:
+                shape.append(self.shape[base])
+            else:
+                last_index = sum(factor * (self.shape[d] - 1) for d, factor in factors.items())
+                shape.append(sp.expand(symbolic.replace_symbols(sp.sympify(last_index + 1), symbols)))
+        result = View.view(self)
+        result.set_shape(shape, strides=strides, total_size=self.total_size, offset=offset)
+        return result
 
     def _get_packed_fortran_strides(self) -> tuple[int]:
         """Compute packed strides for Fortran-style (column-major) layout."""
