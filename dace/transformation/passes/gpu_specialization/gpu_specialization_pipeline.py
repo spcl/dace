@@ -36,13 +36,15 @@ class GPUCodegenPreprocessPipeline(Pipeline):
         #   * ReinferConnectorTypes last
         scalar_promotion = PromoteScalarOutputsToArrays()
         scalar_promotion.gpu = True
+        move_arrays = MoveArrayOutOfKernel()
+        move_arrays.raise_on_unsupported = False  # Code generation declares a register array that stays in the kernel
         super().__init__(
             [
                 RunSerialWorkOnce(),
                 scalar_promotion,
                 StrideUnsizedThreadBlockMaps(),
                 LowerStridedGPUMaps(),
-                MoveArrayOutOfKernel(),
+                move_arrays,
                 ReadRangeElementsOnHost(),
                 InsertExplicitCopies(),
                 GPUStreamWiring(),

@@ -4,7 +4,6 @@
 import warnings
 from dataclasses import replace
 
-import dace
 from dace import Memlet, dtypes, registry, symbolic
 from dace import data as dt
 from dace.codegen import common
@@ -89,7 +88,7 @@ class NewGPUCodeGen(CUDACodeGen):
             for name in arguments.keys() & kernel_sdfg.constants.keys():
                 del arguments[name]
             # Range inputs are arguments too, but the GPU stream is not
-            for edge in dace.sdfg.dynamic_map_inputs(state, kernel):
+            for edge in sdutil.dynamic_map_inputs(state, kernel):
                 desc = kernel_sdfg.arrays[edge.data.data]
                 if desc.dtype != dtypes.gpuStream_t:
                     arguments[edge.data.data] = desc
@@ -278,7 +277,7 @@ class NewGPUCodeGen(CUDACodeGen):
     ) -> None:
         """Defines the range connectors of a kernel map from the scalars that the launcher and the kernel receive."""
         self._dispatcher.defined_vars.enter_scope(scope_entry)
-        for e in dace.sdfg.dynamic_map_inputs(cfg.state(state_id), scope_entry):
+        for e in sdutil.dynamic_map_inputs(cfg.state(state_id), scope_entry):
             if e.data.data != e.dst_conn and sdfg.arrays[e.data.data].dtype != dtypes.gpuStream_t:
                 stream.write(
                     self._cpu_codegen.memlet_definition(
@@ -338,6 +337,7 @@ class NewGPUCodeGen(CUDACodeGen):
                 if (
                     edge.data.wcr is not None
                     and src.storage == dtypes.StorageType.GPU_Shared
+                    and dst.storage in GPU_RESIDENT_STORAGES  # Each thread adds into its own register or host memory
                     and not is_in_scope(
                         sdfg, state, copy_site(state, src_node, dst_node), [dtypes.ScheduleType.GPU_ThreadBlock]
                     )
@@ -391,8 +391,9 @@ class NewGPUCodeGen(CUDACodeGen):
         return shared_to_global_1d(dst.dtype, self._block_dims, copy_shape[0], True, accumulate, args)
 
     def state_dispatch_predicate(self, sdfg, state):
-        """Whether this code generator emits ``state``: it has a pooled array to release, or it is device code."""
-        return any(state is last for last, _ in self.pool_release.values()) or self._in_device_code
+        """Whether this code generator emits ``state``: device code, a pooled array to release, or GPU work to time."""
+        releases = any(state is last for last, _ in self.pool_release.values())
+        return self._in_device_code or releases or times_gpu_work(state)
 
     def generate_state(
         self,
@@ -406,6 +407,8 @@ class NewGPUCodeGen(CUDACodeGen):
         self._frame.generate_state(sdfg, cfg, state, function_stream, callsite_stream, generate_state_footer=False)
         if not self._in_device_code:
             self.release_pooled_arrays(sdfg, state, callsite_stream)
+            if times_gpu_work(state):  # Wait, so that the timer covers the work
+                callsite_stream.write(f"DACE_GPU_CHECK({self.backend}StreamSynchronize({GPU_STREAM_EXPR}));\n", sdfg)
         self.finish_state(sdfg, cfg, state, function_stream, callsite_stream)
 
     def pool_free_statement(self, ptrname: str) -> str:
@@ -507,6 +510,14 @@ class KernelSpec:
         self.index_types: dict[str, dtypes.typeclass] = common.gpu_map_index_types(
             sdfg, kernel_parent_state, kernel_map_entry
         )
+
+
+def times_gpu_work(state: SDFGState) -> bool:
+    """Whether ``state`` is instrumented and runs work on the GPU stream."""
+    return state.instrument != dtypes.InstrumentationType.No_Instrumentation and any(
+        isinstance(node, nodes.Node) and dtypes.gpuStream_t in node.in_connectors.values()
+        for node, _ in state.all_nodes_recursive()
+    )
 
 
 def check_warp_map(sdfg: SDFG, state: SDFGState, node: nodes.MapEntry, num_warps, num_threads, warp_size: int) -> None:

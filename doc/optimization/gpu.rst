@@ -117,7 +117,7 @@ of the shared array will be outside the thread-block map (such that the copy is 
 .. _gpu_code_generators:
 
 **Code generators**: DaCe has two GPU code generators. The :envvar:`compiler.cuda.implementation` configuration
-entry selects ``new`` (the default) or ``old``. Before ``new`` prints the SDFG, passes add the copies, one GPU stream,
+entry selects ``new`` (the default) or ``old``. Before ``new`` generates code, passes add the copies, one GPU stream,
 the host waits and the kernel barriers as nodes. The host and the threads wait only where they must.
 The next two paragraphs describe the ``old`` generator.
 

@@ -13,7 +13,7 @@ from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, Sta
 from dace.transformation import helpers
 from dace.transformation.gpu_helpers import gpu_kernels
 from dace.transformation.passes.lower_nested_gpu_device_maps import LowerNestedGPUDeviceMaps
-from tests.utils import generated
+from tests.utils import generated, gpu_backend
 
 GPU_DEVICE = dace.dtypes.ScheduleType.GPU_Device
 GPU_GLOBAL = dace.dtypes.StorageType.GPU_Global
@@ -376,13 +376,33 @@ def test_strided_guard_offsets_from_the_whole_lower_bound_expression():
 
 
 @pytest.mark.parametrize("inner_range, loop_var, unavailable", [("__k:__k + 4", None, "__k"), ("0:t + 1", "t", "'t'")])
-def test_a_bound_the_host_cannot_evaluate_is_refused(inner_range, loop_var, unavailable):
+def test_a_bound_the_host_cannot_evaluate_keeps_the_maps_nested(inner_range, loop_var, unavailable):
     """The host sizes the grid and knows no kernel parameter or in-kernel loop variable."""
     sdfg = build_inner_kernel_with_range(inner_range, loop_var=loop_var)
     sdfg.validate()
+    before = sdfg.hash_sdfg()
 
-    with pytest.raises(NotImplementedError, match=unavailable):
-        lower(sdfg)
+    with pytest.warns(UserWarning, match="stay nested"):
+        assert lower(sdfg) is None
+    assert sdfg.hash_sdfg() == before, unavailable
+
+
+# Reproducer (never remove): the old generator refused an inner range on the kernel parameter (#2259 review 9)
+def test_the_old_generator_compiles_a_tile_map_whose_range_uses_the_kernel_parameter():
+    sdfg = dace.SDFG("tiled_nested_maps")
+    sdfg.add_array("A", [K], dace.float64, storage=GPU_GLOBAL)
+    state = sdfg.add_state()
+    outer, outer_exit = state.add_map("tiles", {"t": "0:K:32"}, schedule=GPU_DEVICE)
+    inner, inner_exit = state.add_map("tile", {"i": "t:t + 32"}, schedule=GPU_DEVICE)
+    tasklet = state.add_tasklet("one", {}, {"o"}, "o = 1")
+    state.add_memlet_path(outer, inner, tasklet, memlet=dace.Memlet())
+    state.add_memlet_path(
+        tasklet, inner_exit, outer_exit, state.add_write("A"), src_conn="o", memlet=dace.Memlet("A[i]")
+    )
+
+    with gpu_backend("cuda"), pytest.warns(UserWarning, match="stay nested"):
+        _, code = generated(sdfg, "old")
+    assert "blockIdx.y" in code
 
 
 def build_inner_kernel_reusing_the_outer_param(name: str) -> dace.SDFG:
@@ -919,7 +939,8 @@ if __name__ == "__main__":
         test_each_guard_admits_exactly_the_iterations_of_its_own_map(j_ranges)
     test_strided_guard_offsets_from_the_whole_lower_bound_expression()
     for inner_range, loop_var, unavailable in [("__k:__k + 4", None, "__k"), ("0:t + 1", "t", "'t'")]:
-        test_a_bound_the_host_cannot_evaluate_is_refused(inner_range, loop_var, unavailable)
+        test_a_bound_the_host_cannot_evaluate_keeps_the_maps_nested(inner_range, loop_var, unavailable)
+    test_the_old_generator_compiles_a_tile_map_whose_range_uses_the_kernel_parameter()
     test_an_inner_param_reusing_a_kernel_param_gets_its_own_dimension()
     test_an_inner_param_shadowing_a_nested_symbol_is_renamed()
     test_a_transient_local_to_the_inner_body_moves_with_it()

@@ -67,6 +67,33 @@ def test_a_reduction_that_leaves_a_thread_block_map_is_a_thread_level_write():
     assert "reduce_atomic(" in device, device
 
 
+# Reproducer (never remove): a block-level reduction from shared memory into a register raised (#2259 review 9)
+def test_a_block_level_reduction_into_a_register_runs_per_thread():
+    sdfg = dace.SDFG("new_gpu_shared_wcr_into_register")
+    sdfg.add_array("A", [64], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_array("B", [64, 32], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_transient("buffer", [1], dace.float64, storage=dtypes.StorageType.GPU_Shared)
+    sdfg.add_scalar("r", dace.float64, storage=dtypes.StorageType.Register, transient=True)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("blocks", {"i": "0:64"}, schedule=dtypes.ScheduleType.GPU_Device)
+    first, first_exit = state.add_map("fill", {"t": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    second, second_exit = state.add_map("use", {"u": "0:32"}, schedule=dtypes.ScheduleType.GPU_ThreadBlock)
+    load = state.add_tasklet("load", {"a"}, {"o"}, "o = a")
+    store = state.add_tasklet("store", {"a"}, {"o"}, "o = a")
+    buffer, r = state.add_access("buffer"), state.add_access("r")
+    state.add_memlet_path(state.add_read("A"), entry, first, load, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(load, first_exit, buffer, src_conn="o", memlet=dace.Memlet("buffer[0]"))
+    state.add_edge(buffer, None, r, None, dace.Memlet("r[0]", wcr="lambda x, y: x + y", other_subset="0"))
+    state.add_memlet_path(r, second, store, dst_conn="a", memlet=dace.Memlet("r[0]"))
+    state.add_memlet_path(
+        store, second_exit, exit_node, state.add_write("B"), src_conn="o", memlet=dace.Memlet("B[i, u]")
+    )
+    sdfg.validate()
+
+    _, device = generated(sdfg, "new")
+    assert "Accumulate(" in device, device
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("build", (register_wcr_sdfg, thread_wcr_sdfg))
 def test_a_thread_level_reduction_adds_every_element(build):
@@ -83,5 +110,6 @@ def test_a_thread_level_reduction_adds_every_element(build):
 if __name__ == "__main__":
     test_a_register_wcr_source_is_a_thread_level_write()
     test_a_reduction_that_leaves_a_thread_block_map_is_a_thread_level_write()
+    test_a_block_level_reduction_into_a_register_runs_per_thread()
     for builder in (register_wcr_sdfg, thread_wcr_sdfg):
         test_a_thread_level_reduction_adds_every_element(builder)

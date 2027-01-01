@@ -268,7 +268,9 @@ class KernelAccesses:
                 parameters += ((state.sdfg, parameter),)
                 self.facts.append(Fact((state.sdfg, parameter), ranges, limit, changes=repeats))
                 if spreads:
-                    self.axes[(state.sdfg, parameter)] = (schedule, dim)
+                    key, axis = (state.sdfg, parameter), (schedule, dim)
+                    # Two maps may give one name different dimensions. Then the name proves nothing.
+                    self.axes[key] = axis if self.axes.get(key, axis) == axis else None
             if spreads:
                 # A nested thread-block map does not give each thread its own iteration
                 maps = maps | {schedule: None if schedule in maps else entry}
@@ -288,14 +290,13 @@ class KernelAccesses:
         sdfg = region.sdfg
         before = self.repeats
         self.repeats = before or isinstance(region, LoopRegion) or region.has_cycles()
-        if not isinstance(region, ConditionalBlock):
-            for edge in region.edges():
-                controls += self.names(sdfg, edge.data.condition.get_free_symbols())
-            for edge in region.edges():
-                for symbol, value in edge.data.assignments.items():
-                    sources = self.names(sdfg, symbolic.free_symbols_and_functions(value) | symbolic.arrays(value))
-                    once = self.is_assigned_once(sdfg, symbol)
-                    self.facts.append(Fact((sdfg, symbol), sources + controls, changes=True, once=once))
+        for edge in region.edges():
+            controls += self.names(sdfg, edge.data.condition.get_free_symbols())
+        for edge in region.edges():
+            for symbol, value in edge.data.assignments.items():
+                sources = self.names(sdfg, symbolic.free_symbols_and_functions(value) | symbolic.arrays(value))
+                once = self.is_assigned_once(sdfg, symbol)
+                self.facts.append(Fact((sdfg, symbol), sources + controls, changes=True, once=once))
         for block in region.nodes():
             if isinstance(block, SDFGState):
                 self.learn_scope(block, None, controls, maps)
@@ -312,8 +313,6 @@ class KernelAccesses:
 
     def region_level(self, region: AbstractControlFlowRegion) -> Level:
         """The widest group of threads that take the same edges in ``region``."""
-        if isinstance(region, ConditionalBlock):
-            return Level.GRID
         names = OrderedSet(str(name) for edge in region.edges() for name in edge.data.condition.get_free_symbols())
         return self.level(self.names(region.sdfg, names | names_of_jumps(region)))
 
@@ -344,9 +343,8 @@ class KernelAccesses:
     def control_reads(self, region: AbstractControlFlowRegion) -> OrderedSet:
         """The reads of the conditions and transitions of ``region``."""
         found = self.reads(region.sdfg, control_names(region), region.label)
-        if not isinstance(region, ConditionalBlock):
-            for edge in region.edges():
-                found |= self.reads(region.sdfg, edge.data.read_symbols(), f"the end of {edge.src.label}")
+        for edge in region.edges():
+            found |= self.reads(region.sdfg, edge.data.read_symbols(), f"the end of {edge.src.label}")
         return found
 
     def in_region(self, region: AbstractControlFlowRegion) -> OrderedSet:
@@ -409,8 +407,7 @@ class KernelAccesses:
             found |= self.reads(state.sdfg, edge.data.free_symbols, node.label, state)
             kind = READ if edge.dst is node else self.write_kind(state, edge)
             for access in self.access(state, node, edge.data.data, kind, edge.data.subset):
-                kind = WRITE if resets else access.kind
-                found.add(replace(access, kind=kind))
+                found.add(replace(access, kind=WRITE) if resets else access)
         if declares(node, BlockBarrier):  # Such a tasklet also uses shared memory of its own
             found.add(
                 Access((state.sdfg, f"scratch memory of {node.guid}"), WRITE, node.label, Level.BLOCK, collective=True)
@@ -512,7 +509,12 @@ class KernelAccesses:
         for dim, (begin, end, _) in enumerate(subset.ranges):
             symbols = {(sdfg, str(symbol)): symbol for symbol in symbolic.symlist(begin).values()}
             moving = [key for key in symbols if key in self.axes]
-            if begin != end or len(moving) != 1 or any(key in self.changing for key in symbols):
+            if (
+                begin != end
+                or len(moving) != 1
+                or self.axes[moving[0]] is None
+                or any(k in self.changing for k in symbols)
+            ):
                 continue
             (key,) = moving
             step = begin.diff(symbols[key])

@@ -433,6 +433,18 @@ def test_a_persistent_kernel_is_sized_on_the_host_before_its_state():
     assert "int __dace_blocks_kernel" in signature and "__dace_blocks_kernel" in call
 
 
+# Reproducer (never remove): the sizing state did not run first before a looping start state (#2259 review 9)
+def test_the_sizing_state_of_a_looping_start_state_runs_first():
+    sdfg = persistent_kernel(tiled=False, name="looping_start_state")
+    kernel_state = sdfg.start_state
+    after = sdfg.add_state_after(kernel_state)
+    sdfg.add_edge(after, kernel_state, dace.InterstateEdge("N < 0"))
+    sdfg.start_block = sdfg.node_id(kernel_state)
+    lower(sdfg)
+    (edge,) = sdfg.out_edges(sdfg.start_block)
+    assert edge.dst is kernel_state
+
+
 def test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol():
     sdfg = persistent_kernel(tiled=False, name="duplicate_labels")
     second = sdfg.add_state_after(sdfg.start_state)
@@ -477,4 +489,5 @@ if __name__ == "__main__":
     test_the_sizing_node_must_name_an_existing_kernel()
     test_the_thread_index_is_linear_over_a_multidimensional_block()
     test_a_persistent_kernel_is_sized_on_the_host_before_its_state()
+    test_the_sizing_state_of_a_looping_start_state_runs_first()
     test_two_persistent_kernels_with_one_label_get_their_own_handle_and_symbol()

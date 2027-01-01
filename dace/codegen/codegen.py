@@ -167,17 +167,17 @@ def _get_codegen_targets(sdfg: SDFG, frame: framecode.DaCeCodeGenerator):
         disp.instrumentation[sdfg.instrument] = provider_mapping[sdfg.instrument]
 
 
-def unselected_cuda_target() -> str:
-    """Returns the unused CUDA target. Both use the same GPU schedules, so only one may register dispatchers."""
+def cuda_implementation() -> str:
+    """Returns the selected GPU code generator, ``old`` or ``new``."""
     cuda_impl = config.Config.get("compiler", "cuda", "implementation")
     if cuda_impl not in ("old", "new"):
         raise ValueError(f"Invalid compiler.cuda.implementation: {cuda_impl!r}. Please select one of 'old' or 'new'.")
-    return "new_gpu" if cuda_impl == "old" else "cuda"
+    return cuda_impl
 
 
 def expand_library_nodes(sdfg: SDFG) -> None:
     """Expands the library nodes of ``sdfg``. The new GPU code generator keeps the barriers in kernels for later."""
-    if unselected_cuda_target() == "cuda":
+    if cuda_implementation() == "new":
         expand_but_barriers(sdfg)
     else:
         sdfg.expand_library_nodes()
@@ -322,7 +322,8 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
             default_target = k
     targets = {"cpu": default_target(frame, sdfg)}
 
-    disabled_cuda_target = unselected_cuda_target()
+    # Both CUDA targets use the same GPU schedules, so only one may register dispatchers
+    disabled_cuda_target = "cuda" if cuda_implementation() == "new" else "new_gpu"
 
     # Instantiate the rest of the targets
     targets.update(

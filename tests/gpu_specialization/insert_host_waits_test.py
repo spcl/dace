@@ -9,6 +9,7 @@ import dace
 from dace import dtypes
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.libraries.standard.nodes.sync import Sync, SyncScope
 from dace.properties import CodeBlock
 from dace.sdfg.state import BreakBlock, ConditionalBlock, ContinueBlock, ControlFlowRegion, LoopRegion, ReturnBlock
 from tests.gpu_specialization.host_wait_checker import HostWaitChecker
@@ -355,6 +356,18 @@ def random_region(rng: random.Random, sdfg: dace.SDFG, region: ControlFlowRegion
         previous = block
 
 
+# Reproducer (never remove): a hand-written stream wait without a stream hid a missing host wait (#2259 review 9)
+def test_a_hand_written_wait_for_no_stream_does_not_count():
+    sdfg = program("bare_wait", host="H", pinned="P", device="A")
+    first, second, third = (sdfg.add_state(label) for label in ("first", "second", "third"))
+    sdfg.add_edge(first, second, dace.InterstateEdge())
+    sdfg.add_edge(second, third, dace.InterstateEdge())
+    kernel(first, "A", "P")
+    second.add_node(Sync("manual", scope=SyncScope.STREAM))
+    on_host(third, "P", "H")
+    place_waits(sdfg)  # The checker fails if the host reads P too early
+
+
 @pytest.mark.parametrize("seed", range(40))
 def test_random_programs_have_no_conflict(seed):
     sdfg = program(f"random_{seed}", pinned="PQR")
@@ -384,5 +397,6 @@ if __name__ == "__main__":
     test_a_copy_without_a_node_waits(None)
     test_the_host_waits_for_a_kernel_through_a_view()
     test_the_next_iteration_of_a_host_map_waits()
+    test_a_hand_written_wait_for_no_stream_does_not_count()
     for number in range(40):
         test_random_programs_have_no_conflict(number)

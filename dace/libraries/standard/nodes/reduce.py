@@ -819,7 +819,7 @@ class ExpandReduceCUDABlockAll(pm.ExpandTransformation):
     to a newly created shared memory container
     """
 
-    environments = [CUDA]
+    environments = [CUDA, BlockBarrier]
 
     @staticmethod
     def redirect_edge(graph, edge, new_src=None, new_src_conn=None, new_dst=None, new_dst_conn=None, new_data=None):

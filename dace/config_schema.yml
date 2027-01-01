@@ -551,9 +551,7 @@ required:
                         title: GPU code generator
                         description: >
                             The GPU (CUDA/HIP) code generator, "new" or "old". "new" runs all
-                            GPU work on one stream. It prints the copies and waits that passes
-                            add to the SDFG.
-                        enum: [old, new]
+                            GPU work on one stream.
                         default: new
 
                     allow_implicit_memlet_to_map:

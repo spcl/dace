@@ -18,10 +18,7 @@ def rename_range_connector(kernel: nodes.MapEntry, edge: MultiConnectorEdge[Meml
     kernel.add_in_connector(name, kernel.in_connectors[old])
     kernel.remove_in_connector(old)
     edge.dst_conn = name
-    symbols = {
-        s for dim in kernel.map.range for bound in dim for s in symbolic.symlist(bound).values() if str(s) == old
-    }
-    kernel.map.range.replace({s: symbolic.symbol(name, s.dtype) for s in symbols})
+    symbolic.safe_replace({old: name}, kernel.map.range.replace)
 
 
 @properties.make_properties

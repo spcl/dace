@@ -191,9 +191,8 @@ class ProgramWalk(ABC):
                     entering = entering | self.after_wait(arriving, scope)
 
                 after = self.walk_block(block, entering)
-                evaluated = self.reads_of((), region.sdfg)
-                for edge in region.out_edges(block):
-                    evaluated = evaluated | self.reads_of(edge.data.read_symbols(), region.sdfg)
+                names = OrderedSet(s for edge in region.out_edges(block) for s in edge.data.read_symbols())
+                evaluated = self.reads_of(names, region.sdfg)
                 scope = self.conflict(evaluated if region.out_degree(block) > 0 else at_end, after)
                 if scope is not None:
                     waits.after[block] = scope

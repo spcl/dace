@@ -86,7 +86,7 @@ class Side(Flag):
     GPU = auto()
 
 
-def operand_users(node: nodes.Node, desc: data.Data, connector: dtypes.typeclass | None, writes: bool = False) -> Side:
+def operand_users(node: nodes.Node, desc: data.Data, connector: dtypes.typeclass | None, writes: bool) -> Side:
     """Returns who accesses the operand ``desc`` of a GPU node: the host at launch, the queued work, or both.
 
     :param connector: The type of the connector that takes the operand.

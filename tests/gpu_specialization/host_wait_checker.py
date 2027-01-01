@@ -89,7 +89,9 @@ class HostWaitChecker:
 
     def node(self, state: dace.SDFGState, node: nodes.Node, names: Names, queued: Queued) -> set[Queued]:
         if isinstance(node, Sync):
-            return {Queued()} if node.scope in (SyncScope.STREAM, SyncScope.DEVICE) else {queued}
+            # A stream wait without a stream connector waits for no stream
+            waits = node.scope == SyncScope.DEVICE or (node.scope == SyncScope.STREAM and node.in_connectors)
+            return {Queued()} if waits else {queued}
         on_gpu = dtypes.gpuStream_t in node.in_connectors.values()
         if isinstance(node, nodes.NestedSDFG):
             inner = {name: (id(node.sdfg), name) for name in node.sdfg.arrays}

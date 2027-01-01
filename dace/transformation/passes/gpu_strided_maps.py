@@ -49,7 +49,7 @@ def wrap_in_map(
             state.add_nedge(exit_node, outer_exit, copy.deepcopy(e.data))
             state.add_nedge(outer_exit, e.dst, copy.deepcopy(e.data))
         else:
-            name = outer_exit.next_connector(e.src_conn.removeprefix("OUT_"))
+            name = outer_exit.next_connector(e.src_conn[4:])
             outer_exit.add_in_connector(f"IN_{name}")
             outer_exit.add_out_connector(f"OUT_{name}")
             state.add_edge(exit_node, e.src_conn, outer_exit, f"IN_{name}", copy.deepcopy(e.data))

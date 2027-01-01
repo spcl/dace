@@ -81,17 +81,10 @@ class LowerPersistentGPUMaps(ppl.Pass):
     """
 
     def modifies(self) -> ppl.Modifies:
-        return (
-            ppl.Modifies.Scopes
-            | ppl.Modifies.Nodes
-            | ppl.Modifies.Edges
-            | ppl.Modifies.Descriptors
-            | ppl.Modifies.Symbols
-            | ppl.Modifies.NestedSDFGs
-        )
+        return ppl.Modifies.Everything
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes))
+        return False
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         kernels = [
@@ -99,7 +92,6 @@ class LowerPersistentGPUMaps(ppl.Pass):
             for _, state, kernel in gpu_helpers.gpu_kernels(sdfg)
             if kernel.map.schedule == dtypes.ScheduleType.GPU_Persistent
         ]
-        taken = OrderedSet(name for nsdfg in sdfg.all_sdfgs_recursive() for name in (*nsdfg.symbols, *nsdfg.arrays))
         labels = OrderedSet()
         lowered = 0
         for state, kernel in kernels:
@@ -107,7 +99,7 @@ class LowerPersistentGPUMaps(ppl.Pass):
             kernel.map.label = find_new_name(kernel.map.label, labels)
             labels.add(kernel.map.label)
             if not is_sized(state, kernel):
-                size_persistent_map(state, kernel, taken)
+                size_persistent_map(state, kernel)
                 lowered += 1
             lowered += lower_persistent_map(state, kernel)
         return lowered or None
@@ -124,17 +116,21 @@ def is_sized(state: SDFGState, kernel: nodes.MapEntry) -> bool:
     )
 
 
-def size_persistent_map(state: SDFGState, kernel: nodes.MapEntry, taken: OrderedSet[str]) -> None:
+def size_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> None:
     """Sets the range of ``kernel`` to a new :class:`ComputePersistentKernelRange` node before ``state``."""
     if len(kernel.map.params) != 1:
         raise NotImplementedError(f"The persistent kernel {kernel.map.label} has more than one parameter")
     sdfg = state.sdfg
-    blocks = find_new_name(f"__dace_blocks_{kernel.map.label}", taken)
-    value = find_new_name(f"{blocks}_value", taken | OrderedSet([blocks]))
-    taken.update((blocks, value))
-    sdfg.add_scalar(value, dtypes.int32, transient=True)
-    sdfg.add_symbol(blocks, dtypes.int32)
-    sizing_state = state.parent_graph.add_state_before(state, f"{kernel.map.label}_size", assignments={blocks: value})
+    value, _ = sdfg.add_scalar(
+        f"__dace_blocks_{kernel.map.label}_value", dtypes.int32, transient=True, find_new_name=True
+    )
+    blocks = sdfg.add_symbol(f"__dace_blocks_{kernel.map.label}", dtypes.int32, find_new_name=True)
+    sizing_state = state.parent_graph.add_state_before(
+        state,
+        f"{kernel.map.label}_size",
+        is_start_block=state.parent_graph.start_block is state,
+        assignments={blocks: value},
+    )
     sizing = ComputePersistentKernelRange(f"{kernel.map.label}_size", kernel_handle=kernel.map.label)
     sizing_state.add_edge(sizing, RESIDENT_BLOCKS_CONNECTOR, sizing_state.add_write(value), None, Memlet(f"{value}[0]"))
     kernel.map.range = subsets.Range([(0, symbolic.pystr_to_symbolic(blocks) - 1, 1)])

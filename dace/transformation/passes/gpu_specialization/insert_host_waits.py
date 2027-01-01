@@ -117,7 +117,7 @@ class QueuedWork(ProgramWalk):
                 host.reads.add(self.container(state.sdfg, source.data, state))
                 host.writes.add(self.container(state.sdfg, target.data, state))
             return host, queued
-        last = state.exit_node(node) if isinstance(node, nodes.EntryNode) else node  # A kernel
+        last = last_node(state, node)  # A kernel
         operands = [(e, node.in_connectors.get(e.dst_conn), "reads") for e in state.in_edges(node)]
         operands += [(e, last.out_connectors.get(e.src_conn), "writes") for e in state.out_edges(last)]
         for edge, connector, kind in operands:
@@ -219,8 +219,6 @@ class QueuedWork(ProgramWalk):
             if node in self.queued:
                 queue = queue | [node]
                 added.append(node)
-            elif not added and isinstance(node, Sync) and node.scope in (SyncScope.STREAM, SyncScope.DEVICE):
-                queue = OrderedSet()
             elif isinstance(node, (nodes.EntryNode, nodes.NestedSDFG)):
                 # A wait inside the scope cannot order nodes of this scope. So it covers work from before only if
                 # ``added`` is empty.

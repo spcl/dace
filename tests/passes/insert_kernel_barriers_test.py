@@ -151,9 +151,8 @@ def test_a_pop_waits_for_the_pushes_before_it(pops_in_a_map, schedule, scope):
             pop.add_nedge(pop.add_read("Q"), pop.add_write("C"), drained)
 
     sdfg = kernel(f"queue_{pops_in_a_map}_{scope}", build, schedule=schedule)
-    assert InsertKernelBarriers().apply_pass(sdfg, {}) == 1
-    (barrier,) = (node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Sync))
-    assert barrier.scope.name == scope
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert [s.name for s in barriers(sdfg)] == [scope]
 
 
 # Reproducer (never remove): a counted pop ran before the pushes (#2259 review 8, B1)
@@ -172,9 +171,8 @@ def test_a_pop_that_counts_waits_for_the_pushes_before_it(schedule, scope):
         pop.add_edge(queue, dace.data.Stream.NUM_POPPED_CONNECTOR, pop.add_write("count"), None, counted)
 
     sdfg = kernel(f"counting_pop_{scope}", build, schedule=schedule)
-    assert InsertKernelBarriers().apply_pass(sdfg, {}) == 1
-    (barrier,) = (node for node, _ in sdfg.all_nodes_recursive() if isinstance(node, Sync))
-    assert barrier.scope.name == scope
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert [s.name for s in barriers(sdfg)] == [scope]
 
 
 # Reproducer (never remove): a thread cleared shared memory that other threads still read (#2259 review 8, B2)
@@ -219,6 +217,27 @@ def test_copies_without_a_use_need_no_barrier():
     assert synchronize(kernel("unused_copies", build)) == []
 
 
+# Reproducer (never remove): swapped parameters of a later map hid a read from other threads (#2259 review 9)
+@pytest.mark.parametrize("params", (("i", "j"), ("j", "i")))
+def test_one_parameter_name_for_two_dimensions_proves_no_thread(params):
+    def build(inner):
+        inner.add_transient("W", [THREADS, THREADS], dace.int32, storage=SHARED)
+        inner.add_transient("X", [THREADS, THREADS], dace.int32, storage=SHARED)
+        state = inner.add_state()
+        written = state.add_access("W")
+        for order, source, target in ((("i", "j"), "A[i]", written), (params, "W[i, j]", state.add_access("X"))):
+            ranges = dict.fromkeys(order, f"0:{THREADS}")
+            entry, exit_node = state.add_map("block", ranges, schedule=Schedule.GPU_ThreadBlock)
+            tasklet = state.add_tasklet("use", {"a"}, {"o"}, "o = a")
+            read = written if source.startswith("W") else state.add_read("A")
+            state.add_memlet_path(read, entry, tasklet, dst_conn="a", memlet=dace.Memlet(source))
+            state.add_memlet_path(tasklet, exit_node, target, src_conn="o", memlet=dace.Memlet(f"{target.data}[i, j]"))
+
+    sdfg = kernel(f"axes_{params[0]}", build)
+    InsertKernelBarriers().apply_pass(sdfg, {})
+    assert barriers(sdfg) == ([] if params == ("i", "j") else [SyncScope.BLOCK])
+
+
 @pytest.mark.parametrize("index, count", (("t", 0), (f"{THREADS - 1} - t", 1)))
 @pytest.mark.parametrize("array", "SB")
 def test_a_map_waits_only_for_elements_of_other_threads(array, index, count):
@@ -230,16 +249,15 @@ def test_a_map_waits_only_for_elements_of_other_threads(array, index, count):
     assert len(synchronize(kernel(f"two_maps_{array}_{count}", build))) == count
 
 
-@pytest.mark.parametrize("second", ("1:4", "0:2", "3:-1:-1"))
-def test_maps_of_different_ranges_do_not_prove_the_same_thread(second):
+@pytest.mark.parametrize("name, second", (("shifted", (1, 3, 1)), ("shorter", (0, 1, 1)), ("reversed", (3, 0, -1))))
+def test_maps_of_different_ranges_do_not_prove_the_same_thread(name, second):
     def build(inner):
         state = inner.add_state("write", is_start_block=True)
         block_map(state, "A[t]", "S[t]")
         entry = block_map(inner.add_state_after(state, "read"), "S[t]", "B[t]")
-        begin, end, step = (*map(int, second.split(":")), 1)[:3]
-        entry.map.range = dace.subsets.Range([(begin, end - 1 if step > 0 else end + 1, step)])
+        entry.map.range = dace.subsets.Range([second])
 
-    sdfg = kernel(f"ranges_{second.count(':')}{second[0]}", build)
+    sdfg = kernel(f"ranges_{name}", build)
     InsertKernelBarriers().apply_pass(sdfg, {})
     assert barriers(sdfg) == [SyncScope.BLOCK]
 
@@ -651,11 +669,13 @@ if __name__ == "__main__":
     test_a_map_waits_before_it_overwrites_what_every_thread_loads()
     test_copies_without_a_use_need_no_barrier()
     test_all_threads_read_the_same_from_an_element_of_shared_memory()
+    for order in (("i", "j"), ("j", "i")):
+        test_one_parameter_name_for_two_dimensions_proves_no_thread(order)
     for memory in "SB":
         test_a_map_waits_only_for_elements_of_other_threads(memory, "t", 0)
         test_a_map_waits_only_for_elements_of_other_threads(memory, f"{THREADS - 1} - t", 1)
-    for other_range in ("1:4", "0:2", "3:-1:-1"):
-        test_maps_of_different_ranges_do_not_prove_the_same_thread(other_range)
+    for other_range in (("shifted", (1, 3, 1)), ("shorter", (0, 1, 1)), ("reversed", (3, 0, -1))):
+        test_maps_of_different_ranges_do_not_prove_the_same_thread(*other_range)
     for repetition in ("region", "map"):
         test_the_next_iteration_waits_for_the_readers_of_the_last(repetition)
     test_a_buffer_is_reused_after_its_readers()

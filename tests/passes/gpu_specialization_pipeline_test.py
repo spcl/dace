@@ -80,6 +80,25 @@ def test_a_thread_block_map_strides_if_only_the_kernel_knows_its_size(size, is_s
     assert entry.map.schedule.strided == is_strided
 
 
+# Reproducer (never remove): `new` refused a register array that two kernels use, which main declares (#2259 review 9)
+def test_a_register_array_that_cannot_leave_its_kernels_stays():
+    sdfg = SDFG("register_in_two_kernels")
+    sdfg.add_array("A", [32], dace.float32, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_transient("tmp", [32], dace.float32, storage=dtypes.StorageType.Register)
+    first = sdfg.add_state()
+    for state in (first, sdfg.add_state_after(first)):
+        entry, exit_node = state.add_map("kernel", {"i": "0:32"}, schedule=dtypes.ScheduleType.GPU_Device)
+        load, store = (state.add_tasklet(name, {"x"}, {"y"}, "y = x") for name in ("load", "store"))
+        tmp = state.add_access("tmp")
+        state.add_memlet_path(state.add_read("A"), entry, load, dst_conn="x", memlet=Memlet("A[i]"))
+        state.add_edge(load, "y", tmp, None, Memlet("tmp[i]"))
+        state.add_edge(tmp, None, store, "x", Memlet("tmp[i]"))
+        state.add_memlet_path(store, exit_node, state.add_write("A"), src_conn="y", memlet=Memlet("A[i]"))
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="new"):
+        with pytest.warns(UserWarning, match="Not moving 'tmp' out of its GPU kernel"):
+            sdfg.generate_code()
+
+
 def test_an_unknown_code_generator_is_an_error():
     with dace.config.set_temporary("compiler", "cuda", "implementation", value="newest"):
         with pytest.raises(ValueError, match="'old' or 'new'"):
@@ -87,6 +106,7 @@ def test_an_unknown_code_generator_is_an_error():
 
 
 if __name__ == "__main__":
+    test_a_register_array_that_cannot_leave_its_kernels_stays()
     test_an_array_of_the_user_may_not_have_the_name_of_the_streams()
     for stream_id in (None, 0, 1):
         test_a_node_may_only_ask_for_stream_0(stream_id)
