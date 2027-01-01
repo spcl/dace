@@ -20,10 +20,13 @@ from dace.transformation.safe.map_ranges import (
 N = dace.symbol("N")
 
 
-def make_program(name: str) -> tuple[SDFG, SDFGState, nodes.MapEntry]:
+def make_program(name: str, two_access_nodes: bool = False) -> tuple[SDFG, SDFGState, nodes.MapEntry]:
     """
     Builds an SDFG that computes ``B[i, j] = 2 * (A[i, j] + i + j)`` with a map over ``i`` around a map over ``j``,
     whose body keeps the sum in a transient of its own. ``position`` is a symbol that the program does not use.
+
+    :param two_access_nodes: If True, the body first writes ``A[i, j] + i`` to the transient and then adds ``j``
+                             to it, which takes a second access node of the transient.
     """
     sdfg = SDFG(name)
     sdfg.add_array("A", [N, 4], dace.float64)
@@ -33,13 +36,20 @@ def make_program(name: str) -> tuple[SDFG, SDFGState, nodes.MapEntry]:
     state = sdfg.add_state("compute", is_start_block=True)
     outer_entry, outer_exit = state.add_map("rows", {"i": "0:N"})
     inner_entry, inner_exit = state.add_map("columns", {"j": "0:4"})
-    add = state.add_tasklet("add", {"value"}, {"result"}, "result = value + i + j")
+    add = state.add_tasklet(
+        "add", {"value"}, {"result"}, "result = value + i" if two_access_nodes else "result = value + i + j"
+    )
     partial = state.add_access("partial")
+    if two_access_nodes:
+        first_partial, partial = partial, state.add_access("partial")
+        add_column = state.add_tasklet("add_column", {"value"}, {"result"}, "result = value + j")
+        state.add_edge(first_partial, None, add_column, "value", Memlet("partial[0]"))
+        state.add_edge(add_column, "result", partial, None, Memlet("partial[0]"))
     double = state.add_tasklet("double", {"value"}, {"result"}, "result = 2 * value")
     state.add_memlet_path(
         state.add_read("A"), outer_entry, inner_entry, add, dst_conn="value", memlet=Memlet("A[i, j]")
     )
-    state.add_edge(add, "result", partial, None, Memlet("partial[0]"))
+    state.add_edge(add, "result", first_partial if two_access_nodes else partial, None, Memlet("partial[0]"))
     state.add_edge(partial, None, double, "value", Memlet("partial[0]"))
     state.add_memlet_path(
         double, inner_exit, outer_exit, state.add_write("B"), src_conn="result", memlet=Memlet("B[i, j]")
@@ -95,6 +105,41 @@ def test_split_at_a_known_position_and_merge_in_either_order():
     assert merge_map_ranges(state, second_entry, first_entry, "i") is True
     assert outer_maps(state) == [second_entry]
     check_result(sdfg)
+
+
+def test_split_copies_nested_scopes_and_their_transients():
+    """
+    The copy of a body with a nested map and a transient with two access nodes has one transient of its own, and
+    its inner exit node stands for the map of its inner entry node. The two bodies still count as the same.
+    """
+    sdfg, state, map_entry = make_program("split_map_range_two_access_nodes", two_access_nodes=True)
+    check_result(sdfg)
+    first_entry, second_entry = split_map_range(state, map_entry, "i", "position")
+    assert sorted(name for name, descriptor in sdfg.arrays.items() if descriptor.transient) == ["partial", "partial_0"]
+    for entry in (first_entry, second_entry):
+        body = state.scope_subgraph(entry)
+        assert len({node.data for node in body.nodes() if isinstance(node, nodes.AccessNode)}) == 1
+        for inner_entry in (node for node in body.nodes() if isinstance(node, nodes.MapEntry)):
+            assert state.exit_node(inner_entry).map is inner_entry.map
+    check_result(sdfg, (2, -3, 100))
+    assert merge_map_ranges(state, first_entry, second_entry, "i") is True
+    assert sorted(name for name, descriptor in sdfg.arrays.items() if descriptor.transient) == ["partial"]
+    check_result(sdfg, (2,))
+
+
+def test_split_keeps_the_name_of_a_transient_that_is_used_elsewhere():
+    """A transient that another state reads is the same data in both maps: it is not replaced in the copy."""
+    sdfg, state, map_entry = make_program("split_map_range_shared_transient")
+    sdfg.add_array("C", [1], dace.float64)
+    after = sdfg.add_state_after(state, "read_afterwards")
+    after.add_edge(after.add_read("partial"), None, after.add_write("C"), None, Memlet("partial[0]"))
+    sdfg.validate()
+    first_entry, second_entry = split_map_range(state, map_entry, "i", "position")
+    assert [name for name, descriptor in sdfg.arrays.items() if descriptor.transient] == ["partial"]
+    assert sum(1 for node in state.data_nodes() if node.data == "partial") == 2
+    sdfg.validate()
+    assert merge_map_ranges(state, first_entry, second_entry, "i") is True
+    sdfg.validate()
 
 
 def test_split_map_range_refuses():
@@ -303,6 +348,8 @@ def test_asking_changes_nothing():
 if __name__ == "__main__":
     test_split_and_merge_map_range()
     test_split_at_a_known_position_and_merge_in_either_order()
+    test_split_copies_nested_scopes_and_their_transients()
+    test_split_keeps_the_name_of_a_transient_that_is_used_elsewhere()
     test_split_map_range_refuses()
     test_merge_map_ranges_refuses()
     test_reparametrize_to_count_from_zero()

@@ -20,7 +20,6 @@ import sympy
 from dace import SDFGState, symbolic
 from dace import utils as dace_utils
 from dace.sdfg import graph, nodes, propagation
-from dace.sdfg.scope import ScopeSubgraphView
 from dace.transformation import helpers
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import containers, maps, occurrences
@@ -72,30 +71,6 @@ def expression_from_outside(state: SDFGState, map_entry: nodes.MapEntry, value: 
     return expression
 
 
-def private_containers(state: SDFGState, scope: ScopeSubgraphView) -> set[str] | Refusal:
-    """
-    Names the containers that every run of the body of a scope has for itself: transients that live as long as
-    their scope and that the program uses through one access node, in the body.
-
-    :param state: The state that contains the scope.
-    :param scope: The scope.
-    :return: The names, or the reason for which a transient of the body is not known to be one of them.
-    """
-    sdfg = state.sdfg
-    result: set[str] = set()
-    for node in scope.nodes():
-        if not isinstance(node, nodes.AccessNode):
-            continue
-        descriptor = sdfg.arrays[node.data.split(".")[0]]
-        if not descriptor.transient or not descriptor.lifetime.is_automatic:
-            continue
-        located = containers.only_access_node(sdfg, node.data)
-        if isinstance(located, Refusal):
-            return Refusal("A transient of the body is used in more than one place", node.data, cause=located)
-        result.add(node.data)
-    return result
-
-
 def replace_edge_memlet(state: SDFGState, edge: graph.MultiConnectorEdge, memlet: Any) -> None:
     """
     Gives an edge another memlet.
@@ -143,7 +118,7 @@ def split_map_range(
     points of one dimension that are below a position, the second for the others.
 
     The position may be any whole number: if it is not inside of the range, one of the two maps has no point. A
-    transient that every run of the body has for itself is another transient in the second map.
+    transient that only the body of the map uses is another transient in the second map.
 
     :param state: The state that contains the map.
     :param map_entry: The entry node of the map.
@@ -159,19 +134,10 @@ def split_map_range(
     if isinstance(first_of_second, Refusal):
         return first_of_second
     scope = state.scope_subgraph(map_entry)
-    private = private_containers(state, scope)
-    if isinstance(private, Refusal):
-        return private
 
     # The last point of the first map, which is not before the point before the range and not after its end
     last_of_first = sympy.Max(begin - 1, sympy.Min(first_of_second - 1, end))
     replica = helpers.replicate_scope(state.sdfg, state, scope)
-    for node in replica.nodes():
-        # A copied exit node must stand for the map of its copied entry node
-        if isinstance(node, nodes.MapEntry):
-            state.exit_node(node).map = node.map
-        elif isinstance(node, nodes.ConsumeEntry):
-            state.exit_node(node).consume = node.consume
     second_entry = replica.entry
     map_entry.map.range[dimension] = (begin, last_of_first, 1)
     second_entry.map.range[dimension] = (last_of_first + 1, end, 1)
@@ -198,7 +164,7 @@ def body_graph(state: SDFGState, map_entry: nodes.MapEntry, private: set[str]) -
 
     :param state: The state that contains the map.
     :param map_entry: The entry node of the map.
-    :param private: The containers that every run of the body has for itself. Their names are left out: two
+    :param private: The containers that only the body uses. Their names are left out: two
                     bodies that differ in these names only do the same.
     :return: The graph. Its nodes are those of the scope; nodes and edges have the attribute ``signature``, and
              edges the attribute ``container``.
@@ -274,7 +240,7 @@ def merge_map_ranges(
     and the second map is removed.
 
     Two bodies are the same if their nodes and edges can be paired such that paired ones have the same properties.
-    The names of transients that every run of a body has for itself do not count.
+    The names of transients that only a body uses do not count.
 
     :param state: The state that contains the two maps.
     :param first_entry: The entry node of the map that stays.
@@ -313,9 +279,7 @@ def merge_map_ranges(
     bodies: list[networkx.MultiDiGraph] = []
     private_names: list[set[str]] = []
     for entry in (first_entry, second_entry):
-        private = private_containers(state, state.scope_subgraph(entry))
-        if isinstance(private, Refusal):
-            return private
+        private = helpers.transients_used_only_in_scope(sdfg, state, state.scope_subgraph(entry))
         private_names.append(private)
         bodies.append(body_graph(state, entry, private))
     matcher = networkx.algorithms.isomorphism.MultiDiGraphMatcher(
@@ -331,7 +295,8 @@ def merge_map_ranges(
     renamed: dict[str, str] = {}
     for node, partner in pairing.items():
         if isinstance(node, nodes.AccessNode) and node.data in private_names[0]:
-            renamed[node.data] = partner.data
+            if renamed.setdefault(node.data, partner.data) != partner.data:
+                return Refusal("The transients of the two bodies cannot be paired", node, partner)
     if len(set(renamed.values())) != len(renamed):
         return Refusal("The transients of the two bodies cannot be paired", first_entry, second_entry)
     for source, destination in set(bodies[0].edges()):
