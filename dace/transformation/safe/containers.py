@@ -148,7 +148,18 @@ def same_value(first: symbolic.SymbolicType, second: symbolic.SymbolicType) -> b
     :return: True if the difference of the two simplifies to zero. False does not say that they differ.
     """
     difference = symbolic.pystr_to_symbolic(first) - symbolic.pystr_to_symbolic(second)
-    return sympy.simplify(difference) == 0
+    # Equal expressions cancel when they are subtracted, and two numbers need no simplification to be compared
+    if difference == 0:
+        return True
+    if difference.is_number:
+        return False
+    # Expansion settles sums and products; what is left of a polynomial is not zero for all values of its symbols
+    expanded = sympy.expand(difference)
+    if expanded == 0:
+        return True
+    if expanded.is_polynomial():
+        return False
+    return sympy.simplify(expanded) == 0
 
 
 class Region:
@@ -244,6 +255,44 @@ def region_for(replaced: data.Data, container: str, subset: subsets.Subset) -> R
     return Region(container, subset, dimensions)
 
 
+def single_access_node(sdfg: SDFG, name: str) -> tuple[SDFGState, nodes.AccessNode] | Refusal:
+    """
+    Finds the access node of a container that has exactly one access node in the SDFG. This looks at access nodes
+    only; whether anything else uses the container is what :func:`uses_beyond_dataflow` tells.
+
+    :param sdfg: The SDFG.
+    :param name: The name of the container.
+    :return: The state and the access node, or the reason for which there is no such node.
+    """
+    access_nodes = [(state, node) for state in sdfg.states() for node in state.data_nodes() if node.data == name]
+    if len({id(state) for state, _ in access_nodes}) != 1:
+        return Refusal("The container is not used in exactly one state", name, len(access_nodes))
+    if len(access_nodes) != 1:
+        return Refusal("The container does not have exactly one access node", name, *(node for _, node in access_nodes))
+    return access_nodes[0]
+
+
+def uses_beyond_dataflow(sdfg: SDFG, name: str, state: SDFGState) -> Refusal | None:
+    """
+    Gives the reason for which a container is not used by the access nodes and memlets of one state only. This
+    looks at every place of the SDFG in which a name can occur, and is the expensive part of
+    :func:`only_access_node`: ask it last.
+
+    :param sdfg: The SDFG.
+    :param name: The name of the container.
+    :param state: The state that holds the access nodes of the container.
+    :return: None if nothing else uses the container, else the reason.
+    """
+    for occurrence in occurrences.uses(sdfg, name):
+        if not isinstance(occurrence.block, SDFGState) or (
+            not isinstance(occurrence.owner, nodes.AccessNode) and occurrence.slot != "data"
+        ):
+            return Refusal("The container is used by more than access nodes and memlets", name, occurrence)
+        if occurrence.block is not state:
+            return Refusal("The container is not used in exactly one state", name, occurrence)
+    return None
+
+
 def only_access_node(sdfg: SDFG, name: str) -> tuple[SDFGState, nodes.AccessNode] | Refusal:
     """
     Finds the access node of a container that the SDFG uses through one access node and its memlets only.
@@ -252,20 +301,13 @@ def only_access_node(sdfg: SDFG, name: str) -> tuple[SDFGState, nodes.AccessNode
     :param name: The name of the container.
     :return: The state and the access node, or the reason for which there is no such node.
     """
-    used_states: dict[int, SDFGState] = {}
-    for occurrence in occurrences.uses(sdfg, name):
-        if not isinstance(occurrence.block, SDFGState) or (
-            not isinstance(occurrence.owner, nodes.AccessNode) and occurrence.slot != "data"
-        ):
-            return Refusal("The container is used by more than access nodes and memlets", name, occurrence)
-        used_states[id(occurrence.block)] = occurrence.block
-    if len(used_states) != 1:
-        return Refusal("The container is not used in exactly one state", name, len(used_states))
-    state = next(iter(used_states.values()))
-    access_nodes = [node for node in state.data_nodes() if node.data == name]
-    if len(access_nodes) != 1:
-        return Refusal("The container does not have exactly one access node", name, *access_nodes)
-    return state, access_nodes[0]
+    located = single_access_node(sdfg, name)
+    if isinstance(located, Refusal):
+        return located
+    refusal = uses_beyond_dataflow(sdfg, name, located[0])
+    if refusal is not None:
+        return refusal
+    return located
 
 
 def plain_array_refusal(sdfg: SDFG, name: str) -> Refusal | None:
@@ -431,6 +473,8 @@ def copy_candidate(sdfg: SDFG, name: str) -> tuple[SDFGState, nodes.AccessNode] 
     :param sdfg: The SDFG.
     :param name: The name of the container.
     :return: The state and the only access node of the container, or the reason for which it cannot become a view.
+    :note: Whether anything but access nodes and memlets uses the container is not checked here, but by
+           :func:`make_view`, after the checks that cost less.
     """
     refusal = plain_array_refusal(sdfg, name)
     if refusal is not None:
@@ -440,7 +484,7 @@ def copy_candidate(sdfg: SDFG, name: str) -> tuple[SDFGState, nodes.AccessNode] 
         return Refusal("The container is part of the interface of the SDFG", name)
     if any(other.startswith(name + ".") for other in sdfg.arrays):
         return Refusal("The container has members with descriptors of their own", name)
-    return only_access_node(sdfg, name)
+    return single_access_node(sdfg, name)
 
 
 def make_view(sdfg: SDFG, state: SDFGState, name: str, region: Region) -> Refusal | None:
@@ -459,6 +503,9 @@ def make_view(sdfg: SDFG, state: SDFGState, name: str, region: Region) -> Refusa
         edge = code_gets_several_elements(state, name)
         if edge is not None:
             return Refusal("Code gets several elements of the container, which lie differently in the region", edge)
+    refusal = uses_beyond_dataflow(sdfg, name, state)
+    if refusal is not None:
+        return refusal
     view = data.ArrayView(
         dtype=descriptor.dtype,
         shape=descriptor.shape,
@@ -478,7 +525,9 @@ def make_view(sdfg: SDFG, state: SDFGState, name: str, region: Region) -> Refusa
 
 
 @atom
-def turn_copy_into_view_of_its_source(sdfg: SDFG, name: str) -> bool | Refusal:
+def turn_copy_into_view_of_its_source(
+    sdfg: SDFG, name: str, located: tuple[SDFGState, nodes.AccessNode] | Refusal | None = None
+) -> bool | Refusal:
     """
     Makes a transient that is filled by one copy from a region of another container, and then only read, a view of
     that region.
@@ -489,9 +538,11 @@ def turn_copy_into_view_of_its_source(sdfg: SDFG, name: str) -> bool | Refusal:
 
     :param sdfg: The SDFG.
     :param name: The name of the transient.
+    :param located: The result of :func:`copy_candidate` for the transient, if the caller has it.
     :return: True, or the reason for which the transient does not become a view this way.
     """
-    located = copy_candidate(sdfg, name)
+    if located is None:
+        located = copy_candidate(sdfg, name)
     if not located:
         return located
     state, node = located
@@ -525,7 +576,9 @@ def turn_copy_into_view_of_its_source(sdfg: SDFG, name: str) -> bool | Refusal:
 
 
 @atom
-def turn_copy_into_view_of_its_destination(sdfg: SDFG, name: str) -> bool | Refusal:
+def turn_copy_into_view_of_its_destination(
+    sdfg: SDFG, name: str, located: tuple[SDFGState, nodes.AccessNode] | Refusal | None = None
+) -> bool | Refusal:
     """
     Makes a transient that the program writes and then copies as a whole into a region of another container,
     without using it for anything else, a view of that region.
@@ -542,9 +595,11 @@ def turn_copy_into_view_of_its_destination(sdfg: SDFG, name: str) -> bool | Refu
 
     :param sdfg: The SDFG.
     :param name: The name of the transient.
+    :param located: The result of :func:`copy_candidate` for the transient, if the caller has it.
     :return: True, or the reason for which the transient does not become a view this way.
     """
-    located = copy_candidate(sdfg, name)
+    if located is None:
+        located = copy_candidate(sdfg, name)
     if not located:
         return located
     state, node = located
@@ -615,10 +670,11 @@ def turn_copy_into_view(sdfg: SDFG, name: str) -> bool | Refusal:
     :param name: The name of the transient.
     :return: True, or the reasons for which the transient does not become a view.
     """
-    of_source = turn_copy_into_view_of_its_source(sdfg, name)
+    located = copy_candidate(sdfg, name)
+    of_source = turn_copy_into_view_of_its_source(sdfg, name, located)
     if of_source:
         return True
-    of_destination = turn_copy_into_view_of_its_destination(sdfg, name)
+    of_destination = turn_copy_into_view_of_its_destination(sdfg, name, located)
     if of_destination:
         return True
     return Refusal(
@@ -648,7 +704,7 @@ def inline_view(sdfg: SDFG, name: str) -> bool | Refusal:
         return Refusal("The container is not a view of an array", name, type(descriptor).__name__)
     if any(offset != 0 for offset in descriptor.offset):
         return Refusal("The view has an index offset", name)
-    located = only_access_node(sdfg, name)
+    located = single_access_node(sdfg, name)
     if not located:
         return located
     state, node = located
@@ -683,6 +739,9 @@ def inline_view(sdfg: SDFG, name: str) -> bool | Refusal:
     if any((edge.dst if reads else edge.src) is viewed for edge in users):
         return Refusal("The view is also connected to the viewed node in the other direction", node)
 
+    refusal = uses_beyond_dataflow(sdfg, name, state)
+    if refusal is not None:
+        return refusal
     state.remove_edge(view_edge)
     redirected = redirect_memlets(state, name, region)
     if not redirected:
