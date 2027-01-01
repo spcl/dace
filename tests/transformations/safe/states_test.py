@@ -14,6 +14,7 @@ from dace.transformation.safe.states import (
     move_to_earliest_state,
     move_to_prior_state,
     remove_empty_state,
+    split_state,
 )
 
 N = dace.symbol("N")
@@ -545,6 +546,38 @@ def test_a_reference_that_may_point_anywhere_keeps_states_apart():
     assert merge_states(states[2], states[3]) is True
 
 
+def test_split_state_and_merge_again():
+    """A state is split along its dataflow, and the two states merge into one state with the same computations."""
+    sdfg, states = make_mixed_program("split_state")
+    assert merge_states(states[0], states[1]) is not True
+    by_name = {str(computation): computation for computation in computations(states[1])}
+    before = serialize.dumps(sdfg.to_json())
+    # The copy reads what the map writes: it cannot run before the map
+    refusal = split_state(states[1], [by_name["C -> D"]])
+    assert "cannot run before the rest of its state" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    first_part = split_state(states[1], [by_name["double_map[i=0:N]"], by_name["C -> D"]])
+    assert isinstance(first_part, SDFGState)
+    assert sdfg.number_of_nodes() == 3
+    assert sorted(str(computation) for computation in computations(first_part)) == ["C -> D", "double_map[i=0:N]"]
+    assert [str(computation) for computation in computations(states[1])] == ["reset_map[i=0:N]"]
+    check_mixed_result(sdfg)
+
+    assert merge_states(states[0], first_part) is True
+    assert sdfg.number_of_nodes() == 2
+    check_mixed_result(sdfg)
+
+
+def test_split_the_first_state():
+    sdfg, states = make_chain_program("split_first_state")
+    found = {str(computation): computation for computation in computations(states[0])}
+    first_part = split_state(states[0], [found["double_map[i=0:N]"]])
+    assert isinstance(first_part, SDFGState)
+    assert sdfg.start_block is first_part
+    check_chain_result(sdfg)
+
+
 def test_remove_empty_state():
     sdfg, states = make_program("remove_empty_state")
     assert "The state is not empty" in str(remove_empty_state(states[1]))
@@ -635,6 +668,8 @@ if __name__ == "__main__":
     test_minimize_states()
     test_a_use_through_a_reference_is_a_use_of_its_targets()
     test_a_reference_that_may_point_anywhere_keeps_states_apart()
+    test_split_state_and_merge_again()
+    test_split_the_first_state()
     test_remove_empty_state()
     test_merge_states_refuses_other_control_flow()
     test_merge_states_refuses_side_effects_in_both_states()

@@ -8,7 +8,9 @@ a copy between two access nodes).
 
 * :func:`move_to_prior_state` moves one computation of a state into the state that runs directly before it;
 * :func:`move_to_earliest_state` moves it as far towards the start of a chain of states as it can go;
-* :func:`remove_empty_state` takes a state without nodes out of its control flow region;
+* :func:`remove_empty_state` takes a state without nodes out of its control flow region, and
+  :func:`insert_empty_state_before` puts one in;
+* :func:`split_state` makes two states of one: chosen computations run in a new state before the rest;
 * :func:`merge_states` makes one state of two that always run one after the other, by moving every computation of
   the second state and removing what is left of it;
 * :func:`minimize_states` moves every computation of a control flow region as early as it can go, and removes the
@@ -795,6 +797,46 @@ def remove_empty_state(state: SDFGState) -> bool | Refusal:
         graph.add_edge(first, leaving.dst, leaving.data)
     graph.remove_node(state)
     return True
+
+
+@transactional
+def insert_empty_state_before(state: SDFGState, label: str | None = None) -> SDFGState | Refusal:
+    """
+    Puts a state without nodes before a state. Every edge that led to the state leads to the new one, which
+    continues with the state unconditionally.
+
+    :param state: The state.
+    :param label: A label for the new state.
+    :return: The new state, or the reason for which none is inserted.
+    """
+    graph = state.parent_graph
+    if any(edge.src is state for edge in graph.in_edges(state)):
+        return Refusal("The state has an edge to itself", state)
+    return graph.add_state_before(state, label, is_start_block=graph.start_block is state)
+
+
+@transactional
+def split_state(state: SDFGState, first_part: list[Computation]) -> SDFGState | Refusal:
+    """
+    Makes two states of one: a new state before the given one takes the given computations
+    (:func:`insert_empty_state_before`, then :func:`move_to_prior_state` for each).
+
+    The computations are moved in the given order. Each must be one that nothing left in the state has to run
+    before, so a computation is listed after those that it reads from, and none of those is left out.
+
+    :param state: The state.
+    :param first_part: The computations of the state that shall run in the new state.
+    :return: The new state, or the reason for which the state is not split.
+    """
+    before = insert_empty_state_before(state, f"{state.label}_first")
+    if isinstance(before, Refusal):
+        return before
+    uses = StateUses(before)
+    for computation in first_part:
+        moved = move_to_prior_state(state, computation, uses)
+        if moved is not True:
+            return Refusal("A computation cannot run before the rest of its state", computation, cause=moved)
+    return before
 
 
 @transactional
