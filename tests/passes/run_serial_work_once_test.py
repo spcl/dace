@@ -382,6 +382,46 @@ def update_beside_map(body: dace.SDFG) -> None:
     state.add_nedge(filled, state.add_write("count"), update)
 
 
+def sum_over_the_grid(update: bool = True) -> Callable[[dace.SDFG], None]:
+    """Sums ``A`` into shared memory with a device map, then adds (``update``) or writes that sum to ``count``."""
+
+    def build(body: dace.SDFG) -> None:
+        body.add_transient("part", [1], dace.int32, storage=SHARED)
+        zero = body.add_state(is_start_block=True)
+        zero.add_edge(
+            zero.add_tasklet("zero", {}, {"o"}, "o = 0"), "o", zero.add_write("part"), None, dace.Memlet("part[0]")
+        )
+        add = dace.Memlet("part[0]", wcr="lambda a, b: a + b")
+        body.add_state_after(zero).add_mapped_tasklet(
+            "sum", {"i": f"0:{THREADS}"}, {"x": dace.Memlet("A[i]")}, "o = x", {"o": add}, external_edges=True,
+            schedule=dtypes.ScheduleType.GPU_Device,
+        )  # fmt: skip
+        combine = body.add_state_after(body.sink_nodes()[0])
+        tasklet = combine.add_tasklet("combine", {"i"}, {"o"}, "o = i")
+        combine.add_edge(combine.add_read("part"), None, tasklet, "i", dace.Memlet("part[0]"))
+        total = dace.Memlet("count[0]", wcr="lambda a, b: a + b" if update else None)
+        combine.add_edge(tasklet, "o", combine.add_write("count"), None, total)
+
+    return build
+
+
+# Reproducer (never remove): only the first block added its part of a sum over the grid (#2259 review 9)
+def test_every_block_adds_its_part_of_a_sum_over_the_grid():
+    sdfg = persistent_kernel("parts", sum_over_the_grid())
+    LowerPersistentGPUMaps().apply_pass(sdfg, {})
+    RunSerialWorkOnce().apply_pass(sdfg, {})
+    sdfg.validate()
+    assert runs_once(sdfg, "combine")
+    assert not any("__dace_blk" in str(c) for r in sdfg.all_control_flow_regions(recursive=True) for c in guards(r))
+
+
+def test_a_plain_write_of_the_part_of_a_block_to_global_memory_is_refused():
+    sdfg = persistent_kernel("part_written", sum_over_the_grid(update=False))
+    LowerPersistentGPUMaps().apply_pass(sdfg, {})
+    with pytest.raises(NotImplementedError, match="each block holds only its part"):
+        RunSerialWorkOnce().apply_pass(sdfg, {})
+
+
 @pytest.mark.gpu
 @pytest.mark.new_gpu_codegen_only
 @pytest.mark.parametrize(
@@ -390,6 +430,7 @@ def update_beside_map(body: dace.SDFG) -> None:
         (update_through(dtypes.StorageType.Register), 7),
         (update_through(SHARED), 7),
         (update_beside_map, 5),
+        (sum_over_the_grid(), 7 * THREADS),
     ),
 )
 def test_an_update_of_global_memory_happens_once(build, expected):
@@ -431,6 +472,9 @@ if __name__ == "__main__":
         test_an_update_beside_a_value_that_other_threads_need_is_refused(memory)
         test_an_update_of_global_memory_happens_once(update_through(memory), 7)
     test_an_update_of_global_memory_happens_once(update_beside_map, 5)
+    test_an_update_of_global_memory_happens_once(sum_over_the_grid(), 7 * THREADS)
+    test_every_block_adds_its_part_of_a_sum_over_the_grid()
+    test_a_plain_write_of_the_part_of_a_block_to_global_memory_is_refused()
     test_an_array_of_the_kernel_is_written_for_each_thread_or_block(4, False)
     test_an_array_of_the_kernel_is_written_for_each_thread_or_block(64, True)
     test_an_update_without_a_tasklet_beside_a_map_runs_once()

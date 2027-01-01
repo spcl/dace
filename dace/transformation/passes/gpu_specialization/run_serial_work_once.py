@@ -15,6 +15,14 @@ Idea: guard each such part, depending on who needs the write::
                 total[0] += 1
 
 Shared memory and per-block arrays need one thread of each block. Registers need every thread.
+
+A map over the grid that sums into shared memory leaves in each block only the part of that block. An update of global
+memory from such a sum therefore runs in one thread of every block, and the parts add up::
+
+    map blk (GPU_Persistent):
+        map i (over the grid):
+            part[0] += a[i]     # shared memory: the sum of this block's iterations
+        total[0] += part[0]     # every block adds its part
 """
 
 from collections.abc import Iterable
@@ -35,6 +43,7 @@ from dace.transformation.passes.lower_dynamic_thread_block_maps import forward_s
 from dace.transformation.passes.lower_persistent_gpu_maps import (
     is_run_by_every_thread,
     is_shared_out,
+    is_spread,
     is_spread_over_threads,
 )
 from dace.transformation.passes.move_array_out_of_kernel import MoveArrayOutOfKernel, fits_registers
@@ -98,6 +107,34 @@ def who_needs(state: SDFGState, name: str) -> Level | None:
     return Level.THREAD if is_small else Level.BLOCK
 
 
+def is_block_part(state: SDFGState, name: str) -> bool:
+    """Whether each block holds only its part of ``name``: a map over the grid sums into this shared memory."""
+    return state.sdfg.arrays[name].storage == dtypes.StorageType.GPU_Shared and any(
+        edge.data.wcr is not None
+        and edge.data.data == name
+        and isinstance(edge.src, nodes.MapExit)
+        and is_spread(edge.src.map)
+        for other in state.sdfg.states()
+        for edge in other.edges()
+    )
+
+
+def combines_block_parts(state: SDFGState, component: OrderedSet) -> bool:
+    """Whether ``component`` reads the part of a block (:func:`is_block_part`) and only updates the memory of the grid."""
+    edges = [edge for node in component for edge in state.all_edges(node) if not edge.data.is_empty()]
+    parts = sorted(edge.data.data for edge in edges if edge.dst in component and is_block_part(state, edge.data.data))
+    if not parts:
+        return False
+    written = [edge for edge in edges if edge.src in component and who_needs(state, edge.data.data) == Level.GRID]
+    if any(edge.data.wcr is None for edge in written):
+        raise NotImplementedError(
+            f"State {state.label} of a persistent kernel writes global memory from {parts[0]}. A map over the grid "
+            f"summed into {parts[0]}, so each block holds only its part. Add the parts to global memory with an update "
+            "(write-conflict resolution), or sum into global memory directly"
+        )
+    return True
+
+
 def updates_global_memory(part: StateSubgraphView, state: SDFGState) -> bool:
     """Whether ``part`` must not run twice: it uses a stream, or updates or rewrites global or pinned memory."""
     edges = OrderedSet(edge for node in part.nodes() for edge in state.all_edges(node) if not edge.data.is_empty())
@@ -142,9 +179,10 @@ def guard_part(state: SDFGState, component: OrderedSet, written: set[str]) -> bo
         )
     level = min(needed)
     one_thread = not any(declares(tasklet, BlockShare) for tasklet in inside)
-    if level == Level.THREAD or (level == Level.BLOCK and not one_thread):
+    one_block = level == Level.GRID and not combines_block_parts(state, component)
+    if level == Level.THREAD or not (one_thread or one_block):
         return False
-    restrict_threads(state, component, one_thread, one_block=level == Level.GRID)
+    restrict_threads(state, component, one_thread, one_block)
     return True
 
 
