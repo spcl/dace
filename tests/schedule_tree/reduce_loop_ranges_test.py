@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from guard_folding_test import read_loop_variable_after_loop
 
 import dace
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
@@ -263,9 +264,9 @@ def test_stree_loop_variable_read_after_loop_untouched() -> None:
         for i in range(20):
             if i >= 3:
                 B[i] = A[i] + 1.0
-        out[0] = i
 
     stree = _tree(prog.to_sdfg())
+    read_loop_variable_after_loop(stree, "i")
     assert _nodes(stree, tn.IfScope)
     assert _reduce(stree) == 0
     assert _nodes(stree, tn.IfScope)

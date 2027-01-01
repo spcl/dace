@@ -2574,6 +2574,8 @@ class ProgramVisitor(ExtNodeVisitor):
                 positive=positive,
             )
 
+            # The value the iterator keeps if the loop does not run
+            value_before = sym_name if sym_name in self.sdfg.symbols else astutils.unparse(ast_ranges[0][0])
             if sym_name not in self.sdfg.symbols:
                 sym_name = self.sdfg.add_symbol(sym_name, sym_obj.dtype, find_new_name=True)
 
@@ -2626,6 +2628,9 @@ class ProgramVisitor(ExtNodeVisitor):
             )
             loop_region.start_block = loop_region.node_id(first_subblock)
             self._connect_break_blocks(loop_region)
+            if not node.orelse and self._is_read_outside_loops(indices[0]):
+                self.last_block = self._keep_last_iterate(loop_region, first_subblock, sym_obj.dtype, value_before)
+                return
             # Handle else clause
             if node.orelse:
                 # Continue visiting body
@@ -2645,6 +2650,37 @@ class ProgramVisitor(ExtNodeVisitor):
             self.last_block = loop_region
         else:
             raise DaceSyntaxError(self, node, f'Unsupported for-loop iterator "{iterator}"')
+
+    def _is_read_outside_loops(self, name: str) -> bool:
+        """Whether the program reads ``name`` outside the ``for`` loops that iterate over it."""
+        pending: list[ast.AST] = [self.program_ast]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load):
+                return True
+            if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id == name:
+                pending += [node.iter, *node.orelse]
+            else:
+                pending += ast.iter_child_nodes(node)
+        return False
+
+    def _keep_last_iterate(
+        self, loop: LoopRegion, body: ControlFlowBlock, dtype: dtypes.typeclass, value_before: str
+    ) -> SDFGState:
+        """Gives the iterator its last value in the loop after the loop ends, as in Python.
+
+        :param loop: The loop.
+        :param body: The first block of its body.
+        :param dtype: The type of the iterator.
+        :param value_before: The value of the iterator if the loop does not run.
+        :return: The state after the loop.
+        """
+        name = loop.loop_variable
+        last = self.sdfg.add_symbol(f"{name}_last", dtype, find_new_name=True)
+        for edge in self.cfg_target.in_edges(loop):
+            edge.data.assignments[last] = value_before
+        loop.add_state_before(body, f"keep_{name}", is_start_block=True, assignments={last: name})
+        return self.cfg_target.add_state_after(loop, f"after_{loop.label}", assignments={name: last})
 
     def _is_test_simple(self, node: ast.AST):
         # Fix for scalar promotion tests
