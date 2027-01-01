@@ -17,12 +17,16 @@ rng = cp.random.default_rng(42)
 
 
 def count_node(sdfg: dace.SDFG, node_type):
+    """Count the nodes of ``node_type``, also in nested SDFGs.
+
+    Skips access nodes of streams, as only the new generator adds ``gpu_streams``.
+    """
     nb_nodes = 0
-    for rsdfg in sdfg.all_sdfgs_recursive():
-        for state in sdfg.states():
-            for node in state.nodes():
-                if isinstance(node, node_type):
-                    nb_nodes += 1
+    for node, _ in sdfg.all_nodes_recursive():
+        if isinstance(node, dace_nodes.AccessNode) and "stream" in node.data.lower():
+            continue
+        if isinstance(node, node_type):
+            nb_nodes += 1
     return nb_nodes
 
 
@@ -275,27 +279,15 @@ def test_gpu_shared_to_global_1D():
     size_M = M
     size_N = 128
 
-    A = rng.random(
-        (
-            size_M,
-            size_N,
-        )
-    )
-    B = rng.random(
-        (
-            size_N,
-            size_M,
-        )
-    )
-
+    A = rng.random((size_M, size_N))
+    B = rng.random((size_N, size_M))
     ref = A.transpose()
 
     sdfg(A, B, N=size_N)
-    cp.allclose(ref, B)
+    assert cp.allclose(ref, B)
 
     code = sdfg.generate_code()[1].clean_code  # Get GPU code (second file)
-    m = re.search("dace::SharedToGlobal1D<.+>::Copy", code)
-    assert m is not None
+    assert re.search("dace::SharedToGlobal1D<.+>::Copy", code) is not None
 
 
 @pytest.mark.gpu
@@ -317,27 +309,15 @@ def test_gpu_shared_to_global_1D_accumulate():
     size_M = M
     size_N = 128
 
-    A = rng.random(
-        (
-            size_M,
-            size_N,
-        )
-    )
-    B = rng.random(
-        (
-            size_N,
-            size_M,
-        )
-    )
-
+    A = rng.random((size_M, size_N))
+    B = rng.random((size_N, size_M))
     ref = A.transpose() + B
 
     sdfg(A, B, N=size_N)
-    cp.allclose(ref, B)
+    assert cp.allclose(ref, B)
 
     code = sdfg.generate_code()[1].clean_code  # Get GPU code (second file)
-    m = re.search("dace::SharedToGlobal1D<.+>::template Accum", code)
-    assert m is not None
+    assert re.search("dace::SharedToGlobal1D<.+>::template Accum", code) is not None
 
 
 @pytest.mark.gpu
@@ -448,6 +428,13 @@ def test_gpu_strided_2D_copy():
 
 
 if __name__ == "__main__":
+    for c_order in [True, False]:
+        test_2d_gpu_copy(c_order)
+    for dst_row in [True, False]:
+        for src_row in [True, False]:
+            test_1d_gpu_copy(src_row, dst_row)
+    for c_order in [True, False]:
+        test_pseudo_1d_copy_test(c_order)
     test_gpu_shared_to_global_1D()
     test_gpu_shared_to_global_1D_accumulate()
     test_gpu_1d_copy()

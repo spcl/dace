@@ -1,0 +1,126 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""The steps of the new GPU codegen preprocessing as pipeline passes."""
+
+import warnings
+from typing import Any
+
+from dace import SDFG, dtypes, nodes, properties
+from dace.libraries.standard.nodes.copy import CopyLibraryNode
+from dace.sdfg import SDFGState, infer_types
+from dace.sdfg import utils as sdutil
+from dace.sdfg.scope import is_devicelevel_gpu
+from dace.transformation import gpu_helpers, helpers
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap, to_3d_dims, validate_block_size_limits
+from dace.transformation.passes.gpu_specialization.insert_kernel_barriers import is_barrier
+from dace.transformation.passes.scalar_promotion import invalidate_array_connectors
+
+
+def expand_but_barriers(sdfg: SDFG) -> None:
+    """Expands all library nodes except barriers, which ``InsertKernelBarriers`` must see.
+
+    Copies in kernels expand without barriers, because that pass places the barriers.
+    """
+    for node, state in sdfg.all_nodes_recursive():
+        if isinstance(node, CopyLibraryNode) and is_devicelevel_gpu(state.sdfg, state, node):
+            node.sync = False
+    sdutil.expand_nodes(sdfg, lambda node: not is_barrier(node))
+
+
+@properties.make_properties
+class ExpandForKernelBarriers(ppl.Pass):
+    """See :func:`expand_but_barriers`."""
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.Everything
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool:
+        expand_but_barriers(sdfg)
+        # Sets the schedules of the ``Default``-scheduled maps the expansions add
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
+        return True
+
+
+def check_block_size(state: SDFGState, kernel: nodes.MapEntry) -> None:
+    """Checks the thread block size of a kernel with thread-block maps.
+
+    :raises ValueError: ``block_size`` conflicts with the maps, or the block exceeds the device limits.
+    """
+    dims = gpu_helpers.kernel_dimensions(kernel, state.scope_subgraph(kernel))
+    preset = kernel.map.schedule.block_size
+    differ = len(dims.detected_block_sizes) > 1
+    # The maximum hides a preset size below that of a thread-block map
+    if preset is not None and (differ or to_3d_dims(list(preset)) != dims.block_size):
+        raise ValueError(
+            f'The `block_size` {preset} of kernel "{kernel.map.label}" conflicts with its thread-block maps, which '
+            f"need {dims.detected_block_sizes}. Use `block_size` only without thread-block maps. For more information, see "
+            "https://spcldace.readthedocs.io/en/latest/optimization/gpu.html"
+        )
+    if differ:
+        warnings.warn(
+            "Multiple thread-block maps with different sizes detected for "
+            f'kernel "{kernel.map.label}": {dims.detected_block_sizes}. '
+            f"Over-approximating to block size {dims.block_size}.\n"
+            "If this was not the intent, try tiling one of the thread-block maps to match."
+        )
+    validate_block_size_limits(kernel, dims.block_size)
+
+
+@properties.make_properties
+class AddThreadBlockMaps(ppl.Pass):
+    """Adds a thread-block map to every kernel that has none, and checks the block size of the others.
+
+    Runs late. Otherwise, symbols of the tiling would appear in the sizes of arrays that the host allocates.
+    """
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.States | ppl.Modifies.Nodes | ppl.Modifies.Edges
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: the number of kernels tiled, or ``None``."""
+        for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
+            nested = [
+                inner.label
+                for inner, _ in gpu_helpers.gpu_scope_maps(state.scope_subgraph(kernel))
+                if inner is not kernel.map and inner.schedule == dtypes.ScheduleType.GPU_Device
+            ]
+            if nested:
+                raise NotImplementedError(
+                    f"GPU_Device map {nested[0]} is still nested in kernel {kernel.map.label}: LowerNestedGPUDeviceMaps "
+                    "can neither merge nor split the kernel. Split it by hand, or set `compiler.cuda.implementation` to old"
+                )
+            if helpers.gpu_map_has_explicit_threadblocks(state, kernel):
+                check_block_size(state, kernel)
+        tiled = sdfg.apply_transformations_once_everywhere(AddThreadBlockMap)
+        for _, state, kernel in gpu_helpers.gpu_kernels(sdfg):
+            is_persistent = kernel.map.schedule == dtypes.ScheduleType.GPU_Persistent  # Needs no thread-block map
+            if not is_persistent and not helpers.gpu_map_has_explicit_threadblocks(state, kernel):
+                raise NotImplementedError(f"Kernel {kernel.map.label} has GPU maps but no thread-block map around them")
+        return tiled or None
+
+
+@properties.make_properties
+class ReinferConnectorTypes(ppl.Pass):
+    """Re-derive NestedSDFG connector types from their inner descriptors.
+
+    Passes such as ``PromoteScalarOutputsToArrays`` widen a ``Scalar`` to an ``Array``, leaving stale scalar-typed
+    connectors that miscompile.
+    """
+
+    def modifies(self) -> ppl.Modifies:
+        # Connector inference retypes any node, map entries and exits included.
+        return ppl.Modifies.Nodes | ppl.Modifies.Descriptors
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> bool:
+        invalidate_array_connectors(sdfg)
+        infer_types.infer_connector_types(sdfg)
+        return True

@@ -14,7 +14,7 @@ from dace import dtypes, subsets
 from dace.frontend.operations import detect_reduction_type
 from dace.frontend.python.astutils import unparse
 from dace.libraries.standard import reduction_planner as red_planner
-from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.environments.cuda import CUDA, BlockBarrier
 from dace.properties import LambdaProperty, ListProperty, Property
 from dace.sdfg import SDFG, SDFGState, dealias, devicelevel_block_size, graph, propagation, scope
 from dace.sdfg import utils as sdutil
@@ -448,8 +448,13 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
 
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
+        from dace.codegen import common
         from dace.codegen.prettycode import CodeIOStream
         from dace.codegen.targets.cpp import unparse_cr_split
+
+        backend = common.get_gpu_backend()
+        # hipCUB has the interface of CUB in its own namespace
+        cub_ns = "hipcub" if backend == "hip" else "cub"
 
         node.validate(sdfg, state)
         input_edge: graph.MultiConnectorEdge = state.in_edges(node)[0]
@@ -603,9 +608,9 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
         # silent no-op that leaves the output untouched.
         cuda_initcode.write(
             f"""
-            DACE_GPU_CHECK(cub::{reduce_type}::{kname}(nullptr, __cub_ssize_{sdfg.name}_{state_id}_{node_id},
+            DACE_GPU_CHECK({cub_ns}::{reduce_type}::{kname}(nullptr, __cub_ssize_{sdfg.name}_{state_id}_{node_id},
                                         ({input_data.dtype.ctype}*)nullptr, ({output_data.dtype.ctype}*)nullptr, {reduce_range}{reduce_op}));
-            DACE_GPU_CHECK(cudaMalloc(&__cub_storage_{sdfg.name}_{state_id}_{node_id},
+            DACE_GPU_CHECK({backend}Malloc(&__cub_storage_{sdfg.name}_{state_id}_{node_id},
                                       __cub_ssize_{sdfg.name}_{state_id}_{node_id} ? __cub_ssize_{sdfg.name}_{state_id}_{node_id} : 1));
 """,
             state.parent_graph,
@@ -614,7 +619,7 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
         )
 
         cuda_exitcode.write(
-            f"DACE_GPU_CHECK(cudaFree(__cub_storage_{sdfg.name}_{state_id}_{node_id}));",
+            f"DACE_GPU_CHECK({backend}Free(__cub_storage_{sdfg.name}_{state_id}_{node_id}));",
             state.parent_graph,
             state_id,
             node,
@@ -624,10 +629,10 @@ class ExpandReduceCUDADevice(pm.ExpandTransformation):
         # function has no reason to take.
         cuda_globalcode.write(
             f"""
-DACE_EXPORTED cudaError_t __dace_reduce_{idstr}({input_data.dtype.ctype} *input, {output_data.dtype.ctype} *output, {reduce_range_def}, cudaStream_t stream);
-cudaError_t __dace_reduce_{idstr}({input_data.dtype.ctype} *input, {output_data.dtype.ctype} *output, {reduce_range_def}, cudaStream_t stream)
+DACE_EXPORTED {backend}Error_t __dace_reduce_{idstr}({input_data.dtype.ctype} *input, {output_data.dtype.ctype} *output, {reduce_range_def}, {backend}Stream_t stream);
+{backend}Error_t __dace_reduce_{idstr}({input_data.dtype.ctype} *input, {output_data.dtype.ctype} *output, {reduce_range_def}, {backend}Stream_t stream)
 {{
-return cub::{reduce_type}::{kname}(__cub_storage_{idstr}, __cub_ssize_{idstr},
+return {cub_ns}::{reduce_type}::{kname}(__cub_storage_{idstr}, __cub_ssize_{idstr},
                                    input, output, {reduce_range_use}{reduce_op}, stream);
 }}
         """
@@ -636,7 +641,7 @@ return cub::{reduce_type}::{kname}(__cub_storage_{idstr}, __cub_ssize_{idstr},
         # Write reduction function definition in caller file
         host_globalcode.write(
             f"""
-DACE_EXPORTED cudaError_t __dace_reduce_{idstr}({input_data.dtype.ctype} *input, {output_data.dtype.ctype} *output, {reduce_range_def}, cudaStream_t stream);
+DACE_EXPORTED {backend}Error_t __dace_reduce_{idstr}({input_data.dtype.ctype} *input, {output_data.dtype.ctype} *output, {reduce_range_def}, {backend}Stream_t stream);
         """,
             state.parent_graph,
             state_id,
@@ -678,7 +683,7 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
     GPU implementation of the reduce node across a thread-block (uses CUB).
     """
 
-    environments = [CUDA]
+    environments = [CUDA, BlockBarrier]
 
     _SPECIAL_RTYPES = {
         dtypes.ReductionType.Min_Location: "ArgMin",
@@ -687,6 +692,7 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
 
     @staticmethod
     def expansion(node: "Reduce", state: SDFGState, sdfg: SDFG):
+        from dace.codegen import common
         from dace.codegen.prettycode import CodeIOStream
         from dace.codegen.targets.cpp import cpp_array_expr, unparse_cr_split
 
@@ -768,9 +774,10 @@ class ExpandReduceCUDABlock(pm.ExpandTransformation):
             redop = f"dace::_wcr_fixed<{credtype}, {output_type}>()"
 
         # Allocate shared memory for block reduce
+        cub_ns = "hipcub" if common.get_gpu_backend() == "hip" else "cub"
         localcode.write(
             f"""
-        typedef cub::BlockReduce<{output_data.dtype.ctype}, {block_threads}> BlockReduce_{idstr};
+        typedef {cub_ns}::BlockReduce<{output_data.dtype.ctype}, {block_threads}> BlockReduce_{idstr};
         __shared__ typename BlockReduce_{idstr}::TempStorage temp_storage_{idstr};
             """
         )
@@ -812,7 +819,7 @@ class ExpandReduceCUDABlockAll(pm.ExpandTransformation):
     to a newly created shared memory container
     """
 
-    environments = [CUDA]
+    environments = [CUDA, BlockBarrier]
 
     @staticmethod
     def redirect_edge(graph, edge, new_src=None, new_src_conn=None, new_dst=None, new_dst_conn=None, new_data=None):
@@ -1389,7 +1396,9 @@ class ExpandReduceGPUAuto(pm.ExpandTransformation):
                 )
             else:
                 ime, imx = real_state.add_map(
-                    "reduce_values", {"_i": f"_b0:{schedule.sequential[0]}:16"}, schedule=dtypes.ScheduleType.Sequential
+                    "reduce_values",
+                    {"_i": f"_b0:{schedule.sequential[0]}:{schedule.block[0]}"},
+                    schedule=dtypes.ScheduleType.Sequential,
                 )
 
             id = real_state.add_tasklet("identity", {"a": None, "b": None}, {"o": None}, "o = b")

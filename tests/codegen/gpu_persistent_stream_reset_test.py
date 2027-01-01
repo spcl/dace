@@ -67,14 +67,16 @@ def test_a_stream_reset_is_ordered_against_the_pushes_of_its_state():
     resets = list(re.finditer(r"(\w+)\.reset\(\);", code))
     assert resets, "no stream reset was emitted, so this test would pass vacuously"
 
+    aliases = dict(re.findall(r"auto &(\w+) = (\w+);", code))  # A reset may use a reference to the stream
     for reset in resets:
+        stream = aliases.get(reset.group(1), reset.group(1))
         after = code[reset.end() :]
-        push = after.find(f"{reset.group(1)}.push(")
-        assert push != -1, f"stream {reset.group(1)} is reset but never pushed to"
+        push = after.find(f"{stream}.push(")
+        assert push != -1, f"stream {stream} is reset but never pushed to"
         barrier = after.find("cooperative_groups::this_grid().sync();")
         assert barrier != -1 and barrier < push, (
-            f"stream {reset.group(1)} is pushed to without a grid barrier after its reset: a block "
-            "that enters the state late rewinds the queue head under a block that already pushed"
+            f"stream {stream} is pushed to without a grid barrier after its reset: a block that enters the state late "
+            "rewinds the queue head under a block that already pushed"
         )
 
 

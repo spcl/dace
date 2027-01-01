@@ -2382,6 +2382,25 @@ def get_global_memlet_path_dst(sdfg: SDFG, state: SDFGState, edge: MultiConnecto
     return dst
 
 
+def hands_on_unchanged(graph: SDFGState | StateSubgraphView, edge: MultiConnectorEdge[mm.Memlet]) -> bool:
+    """
+    Returns whether ``edge`` moves no data: its memlet path leads through a scope back to the same container.
+
+    :param graph: The state or subgraph containing the edge.
+    :param edge: The edge to test.
+    :return: True if the edge moves no data.
+    """
+    path = graph.memlet_path(edge)
+    src, dst = path[0].src, path[-1].dst
+    return (
+        len(path) > 1
+        and isinstance(src, nd.AccessNode)
+        and isinstance(dst, nd.AccessNode)
+        and src.data == dst.data
+        and all(e.data.data == src.data and e.data.other_subset is None and e.data.wcr is None for e in path)
+    )
+
+
 def get_control_flow_block_dominators(
     sdfg: SDFG,
     idom: dict[ControlFlowBlock, ControlFlowBlock] | None = None,
@@ -2424,11 +2443,22 @@ def get_control_flow_block_dominators(
         #   dominator of that loop or conditional.
         # - If the immediate dominator is any other control flow region, change the immediate dominator to be the
         #   immediate dominator of that region's end / exit - or a virtual one if no single one exists.
+        roots: set[ControlFlowBlock] = set()
         for k in idom.keys():
             if k.parent_graph is not sdfg and k is k.parent_graph.start_block:
-                next_dom = idom[k.parent_graph]
-                while next_dom.parent_graph is not sdfg and next_dom is next_dom.parent_graph.start_block:
-                    next_dom = idom[next_dom.parent_graph]
+                region = k.parent_graph
+                next_dom = idom[region]
+                while (
+                    next_dom.parent_graph is not sdfg
+                    and next_dom is next_dom.parent_graph.start_block
+                    and next_dom not in roots
+                ):
+                    region = next_dom.parent_graph
+                    next_dom = idom[region]
+                # The region is the root of the tree. Make its first block the root.
+                if next_dom is region and not isinstance(region, (LoopRegion, ConditionalBlock)):
+                    roots.add(k)
+                    next_dom = k
                 idom[k] = next_dom
         changed = True
         while changed:
@@ -2479,16 +2509,27 @@ def get_control_flow_block_dominators(
 
         # Compute the transitive relationship of immediate postdominators, similar to how it works for immediate
         # dominators, but inverse.
+        roots: set[ControlFlowBlock] = set()
         for k in ipostdom.keys():
             if k.parent_graph is not sdfg and (
                 k is sinks_per_cfg[k.parent_graph] or isinstance(k.parent_graph, ConditionalBlock)
             ):
-                next_pdom = ipostdom[k.parent_graph]
-                while next_pdom.parent_graph is not sdfg and (
-                    next_pdom is sinks_per_cfg[next_pdom.parent_graph]
-                    or isinstance(next_pdom.parent_graph, ConditionalBlock)
+                region = k.parent_graph
+                next_pdom = ipostdom[region]
+                while (
+                    next_pdom.parent_graph is not sdfg
+                    and (
+                        next_pdom is sinks_per_cfg[next_pdom.parent_graph]
+                        or isinstance(next_pdom.parent_graph, ConditionalBlock)
+                    )
+                    and next_pdom not in roots
                 ):
-                    next_pdom = ipostdom[next_pdom.parent_graph]
+                    region = next_pdom.parent_graph
+                    next_pdom = ipostdom[region]
+                # The region is the root of the tree. Make its last block the root.
+                if next_pdom is region and not isinstance(region, (LoopRegion, ConditionalBlock)):
+                    roots.add(k)
+                    next_pdom = k
                 ipostdom[k] = next_pdom
         changed = True
         while changed:

@@ -1,0 +1,102 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""The host waits for a copy to the host before it first reads the destination. A copy to the device needs no wait.
+Needs no GPU.
+"""
+
+import re
+
+import dace
+from dace import dtypes
+from tests.utils import generated
+
+
+def add_kernel(state: dace.SDFGState, label: str, scalar, dst: str) -> None:
+    entry, exit_node = state.add_map(label, dict(i="0:16"), schedule=dtypes.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet(f"{label}mul", {"a": None, "sc": None}, {"o": None}, "o = a * sc")
+    state.add_memlet_path(state.add_read("gA"), entry, tasklet, dst_conn="a", memlet=dace.Memlet("gA[i]"))
+    state.add_memlet_path(scalar, entry, tasklet, dst_conn="sc", memlet=dace.Memlet("s[0]"))
+    state.add_memlet_path(tasklet, exit_node, state.add_write(dst), src_conn="o", memlet=dace.Memlet(f"{dst}[i]"))
+
+
+def scalar_readback_sdfg(name: str) -> dace.SDFG:
+    """``gA[0]`` is copied to a host scalar, which two kernels take by value."""
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("gA", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    for idx in range(2):
+        sdfg.add_array(f"gB{idx}", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_scalar("s", dace.float64, storage=dtypes.StorageType.Register, transient=True)
+
+    state = sdfg.add_state("readback")
+    scalar = state.add_access("s")
+    state.add_nedge(state.add_read("gA"), scalar, dace.Memlet("gA[0] -> [0]"))
+    for idx in range(2):
+        add_kernel(state, f"k{idx}", scalar, f"gB{idx}")
+    sdfg.validate()
+    return sdfg
+
+
+def host_upload_sdfg(name: str) -> dace.SDFG:
+    sdfg = dace.SDFG(name)
+    sdfg.add_array("h", [16], dace.float64)
+    sdfg.add_array("gA", [16], dace.float64, storage=dtypes.StorageType.GPU_Global, transient=True)
+    sdfg.add_array("gB", [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
+
+    state = sdfg.add_state("upload")
+    device = state.add_access("gA")
+    state.add_nedge(state.add_read("h"), device, dace.Memlet("h[0:16]"))
+    entry, exit_node = state.add_map("k", dict(i="0:16"), schedule=dtypes.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet("double", {"a": None}, {"o": None}, "o = a * 2.0")
+    state.add_memlet_path(device, entry, tasklet, dst_conn="a", memlet=dace.Memlet("gA[i]"))
+    state.add_memlet_path(tasklet, exit_node, state.add_write("gB"), src_conn="o", memlet=dace.Memlet("gB[i]"))
+    sdfg.validate()
+    return sdfg
+
+
+def launch_call(label: str) -> str:
+    """The call of the wrapper, unlike its forward declaration, passes ``__state``."""
+    return rf"__dace_runkernel_{label}\w*\(__state"
+
+
+def position(code: str, pattern: str) -> int:
+    match = re.search(pattern, code)
+    assert match, f"{pattern!r} was not emitted, so this test is anchored on nothing"
+    return match.start()
+
+
+def test_the_first_of_two_launches_waits_for_a_copy_of_their_state():
+    code = generated(scalar_readback_sdfg("d2h_lazy"), "new")[0]
+    copy, first, second = (
+        position(code, pattern) for pattern in (r"MemcpyAsync\([^;]*DeviceToHost", launch_call("k0"), launch_call("k1"))
+    )
+    assert code[copy:first].count("StreamSynchronize") == 1
+    assert "StreamSynchronize" not in code[first:second]
+
+
+def test_a_host_to_device_copy_is_not_synchronized_before_the_kernel():
+    code = generated(host_upload_sdfg("h2d_no_sync"), "new")[0]
+    copy = position(code, r"MemcpyAsync\([^;]*HostToDevice")
+    launch = position(code, launch_call("k"))
+    assert "StreamSynchronize" not in code[copy:launch], (
+        "a host-to-device copy blocks the host before a kernel that the stream already orders after it"
+    )
+
+
+# Reproducer (never remove): a launch read a value before the copy of the previous state ended (#2259 review, F13)
+def test_a_launch_waits_for_a_copy_of_the_state_before_it():
+    sdfg = dace.SDFG("d2h_across_states")
+    for array in ("gA", "gB0"):
+        sdfg.add_array(array, [16], dace.float64, storage=dtypes.StorageType.GPU_Global)
+    sdfg.add_scalar("s", dace.float64, storage=dtypes.StorageType.Register, transient=True)
+    readback = sdfg.add_state("readback", is_start_block=True)
+    readback.add_nedge(readback.add_read("gA"), readback.add_access("s"), dace.Memlet("gA[0] -> [0]"))
+    launch = sdfg.add_state_after(readback, "launch")
+    add_kernel(launch, "k0", launch.add_read("s"), "gB0")
+    code = generated(sdfg, "new")[0]  # Host code only, so that positions compare
+    copy = position(code, r"MemcpyAsync\([^;]*DeviceToHost")
+    assert copy < position(code, r"StreamSynchronize") < position(code, launch_call("k0")), code
+
+
+if __name__ == "__main__":
+    test_the_first_of_two_launches_waits_for_a_copy_of_their_state()
+    test_a_host_to_device_copy_is_not_synchronized_before_the_kernel()
+    test_a_launch_waits_for_a_copy_of_the_state_before_it()

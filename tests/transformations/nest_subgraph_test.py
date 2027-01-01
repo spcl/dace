@@ -521,7 +521,47 @@ def test_inlining_keeps_the_declared_type_of_a_loop_variable():
     np.testing.assert_array_equal(data, np.arange(10.0))
 
 
+# Reproducer (never remove): the nested SDFG took a view of the parent as its connector
+# (#2259 review 5, library nodes)
+def test_a_view_passed_into_the_nest_becomes_a_container():
+    sdfg = dace.SDFG("nested_write_to_view")
+    sdfg.add_array("A", [4, 8], dace.float64)
+    sdfg.add_view("V", [8], dace.float64)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("fill", {"i": "0:8"})
+    tasklet, view = state.add_tasklet("set", {}, {"o"}, "o = 3"), state.add_access("V")
+    state.add_nedge(entry, tasklet, dace.Memlet())
+    state.add_memlet_path(tasklet, exit_node, view, src_conn="o", memlet=dace.Memlet("V[i]"))
+    state.add_edge(view, "views", state.add_write("A"), None, dace.Memlet("A[2, 0:8]"))
+    nest_state_subgraph(sdfg, state, state.scope_subgraph(entry))
+    sdfg.validate()
+    A = np.zeros((4, 8))
+    sdfg(A=A)
+    assert np.all(A[2] == 3) and A.sum() == 24
+
+
+# Reproducer (never remove): nesting dropped the ordering edges of a node that also had data edges (#2259 review 6, 5)
+def test_the_nest_keeps_the_edges_that_order_it():
+    sdfg = dace.SDFG("ordered_nest")
+    for name in "AB":
+        sdfg.add_array(name, [1], dace.float64)
+    state = sdfg.add_state()
+    before, middle, after = (
+        state.add_tasklet(name, {}, {"o"} if name == "middle" else {}, code, side_effects=True)
+        for name, code in (("before", ""), ("middle", "o = 1"), ("after", ""))
+    )
+    middle.add_in_connector("i")
+    state.add_edge(state.add_read("A"), None, middle, "i", dace.Memlet("A[0]"))
+    state.add_edge(middle, "o", state.add_write("B"), None, dace.Memlet("B[0]"))
+    state.add_nedge(before, middle, dace.Memlet())
+    state.add_nedge(middle, after, dace.Memlet())
+    nest = nest_state_subgraph(sdfg, state, StateSubgraphView(state, [middle]))
+    assert state.edges_between(before, nest) and state.edges_between(nest, after)
+
+
 if __name__ == "__main__":
+    test_the_nest_keeps_the_edges_that_order_it()
+    test_a_view_passed_into_the_nest_becomes_a_container()
     test_nest_oneelementmap()
     test_internal_outarray()
     test_nested_symbol_dtypes()

@@ -722,6 +722,13 @@ def write_conflicted_map_params(map, edge):
     return result
 
 
+def _is_lowered_grid_map(dfg: SDFGState, edge: gr.MultiConnectorEdge[mmlt.Memlet]) -> bool:
+    """Whether the map that ``edge`` leaves is a loop over the grid, whose threads update memory they share."""
+    from dace.transformation.passes.lower_persistent_gpu_maps import is_spread  # The pass imports this module
+
+    return is_spread(edge.dst.map) and dfg.parent.arrays[edge.data.data].storage != dtypes.StorageType.Register
+
+
 def is_write_conflicted(dfg, edge, datanode=None, sdfg_schedule=None):
     """
     Detects whether a write-conflict-resolving edge can be emitted without
@@ -766,8 +773,8 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
         path = dfg.memlet_path(edge)
         for e in path:
             if isinstance(e.dst, nodes.ExitNode) and (
-                e.dst.map.schedule != dtypes.ScheduleType.Sequential
-                and e.dst.map.schedule != dtypes.ScheduleType.Snitch
+                e.dst.map.schedule not in (dtypes.ScheduleType.Sequential, dtypes.ScheduleType.Snitch)
+                or (e.dst.map.schedule == dtypes.ScheduleType.Sequential and _is_lowered_grid_map(dfg, e))
             ):
                 if not _check_neighbor_conflicts(dfg, e):
                     return e.dst
@@ -898,8 +905,11 @@ def unparse_tasklet(
         # If this code runs on the host and is associated with a GPU stream,
         # set the stream to a local variable.
         max_streams = int(Config.get("compiler", "cuda", "max_concurrent_streams"))
-        if not is_devicelevel_gpu(sdfg, state_dfg, node) and (
-            hasattr(node, "_cuda_stream") or connected_to_gpu_memory(node, state_dfg, sdfg)
+        if (
+            # The new GPU code generator passes the stream through a connector
+            Config.get("compiler", "cuda", "implementation") == "old"
+            and not is_devicelevel_gpu(sdfg, state_dfg, node)
+            and (hasattr(node, "_cuda_stream") or connected_to_gpu_memory(node, state_dfg, sdfg))
         ):
             if max_streams >= 0:
                 callsite_stream.write(

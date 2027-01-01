@@ -1,5 +1,6 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 
+import contextlib
 import os
 import pathlib
 import urllib.parse
@@ -8,10 +9,31 @@ import urllib.request
 import numpy as np
 
 import dace
+from dace.codegen import common
 from dace.libraries.standard.nodes.sync import STREAM_CONNECTOR, Sync, SyncScope
-from dace.transformation.auto.auto_optimize import auto_optimize
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import GPUStreamSchedulingStrategy
+from dace.transformation.pass_pipeline import Pipeline
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
+from dace.transformation.passes.gpu_specialization.insert_host_waits import InsertHostWaits
+from dace.transformation.passes.gpu_specialization.read_range_elements_on_host import ReadRangeElementsOnHost
+from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
+
+
+def generated(sdfg: dace.SDFG, implementation: str) -> tuple[str, str]:
+    """The host and device code of ``sdfg`` from the GPU code generator ``implementation``."""
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = sdfg.generate_code()
+    return tuple("\n".join(obj.clean_code for obj in code if obj.title == title) for title in ("Frame", "CUDA"))
+
+
+@contextlib.contextmanager
+def gpu_backend(name: str):
+    """Selects the GPU backend. ``get_gpu_backend`` caches the backend."""
+    common.get_gpu_backend.cache_clear()
+    try:
+        with dace.config.set_temporary("compiler", "cuda", "backend", value=name):
+            yield
+    finally:
+        common.get_gpu_backend.cache_clear()
 
 
 def get_data_file(url, directory_name=None) -> str:
@@ -70,6 +92,12 @@ def stream_syncs(state: dace.SDFGState) -> list[Sync]:
     return [n for n in state.nodes() if isinstance(n, Sync) and n.scope == SyncScope.STREAM]
 
 
+def stream_waits(sdfg: dace.SDFG) -> list[tuple[dace.SDFGState, Sync]]:
+    return [
+        (state, sync) for sub in sdfg.all_sdfgs_recursive() for state in sub.states() for sync in stream_syncs(state)
+    ]
+
+
 def synced_streams(state: dace.SDFGState, sync: Sync) -> list[int]:
     """The indices into ``gpu_streams`` of the streams ``sync`` waits for, one per stream connector."""
     return [
@@ -79,9 +107,8 @@ def synced_streams(state: dace.SDFGState, sync: Sync) -> list[int]:
     ]
 
 
-def gpu_stream_sdfg(program, strategy: GPUStreamSchedulingStrategy | None = None) -> dace.SDFG:
-    """``program`` optimized for the GPU, with its streams scheduled and wired."""
-
-    sdfg = auto_optimize(program.to_sdfg(), dace.dtypes.DeviceType.GPU)
-    GPUStreamPipeline(strategy).apply_pass(sdfg, {})
-    return sdfg
+def wire_gpu_stream(sdfg: dace.SDFG) -> None:
+    """The passes of the new generator that wire the stream and add the host waits."""
+    Pipeline([ReadRangeElementsOnHost(), InsertExplicitCopies(), GPUStreamWiring(), InsertHostWaits()]).apply_pass(
+        sdfg, {}
+    )

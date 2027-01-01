@@ -3274,7 +3274,7 @@ class SDFG(ControlFlowRegion):
         # Avoiding import loops
         from dace.transformation.interstate import GPUTransformSDFG
 
-        self.apply_transformations(
+        applied = self.apply_transformations(
             GPUTransformSDFG,
             options=dict(
                 sequential_innermaps=sequential_innermaps,
@@ -3288,6 +3288,13 @@ class SDFG(ControlFlowRegion):
             permissive=permissive,
             states=states,
         )
+        # Warn here, once. ``can_be_applied`` runs once per match.
+        if not applied and (streams := GPUTransformSDFG.stream_arguments(self)):
+            warnings.warn(
+                f'The SDFG "{self.name}" stays on the CPU: the queues of its stream arguments {streams} cannot be '
+                "copied to the GPU.",
+                stacklevel=2,
+            )
 
     def expand_library_nodes(self, recursive=True):
         """

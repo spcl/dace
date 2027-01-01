@@ -1,4 +1,4 @@
-# Copyright 2019-2023 ETH Zurich and the DaCe authors. All rights reserved.
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """
 Tests how code is generated for free tasklets inside a GPU kernel nested SDFG.
 """
@@ -9,6 +9,7 @@ import pytest
 import dace
 from dace.sdfg.graph import SubgraphView
 from dace.transformation.subgraph import GPUPersistentKernel
+from tests.utils import generated
 
 
 def _tester(A: dace.float64[64]):
@@ -86,8 +87,30 @@ def test_register_scalar_update(persistent):
     assert np.allclose(a, aref)
 
 
+# Reproducer (never remove): the kernel hung on a grid barrier in a branch of one block (GPU job 968467)
+def test_no_grid_barrier_in_the_branch_of_one_block():
+    functions = [
+        f
+        for f in generated(_make_program(dace.StorageType.GPU_Global, True), "new")[1].split("DACE_DFI")
+        if "__dace_blk == 0" in f
+    ]
+    waiting = [f for f in functions if "this_grid().sync()" in f]
+    assert waiting
+    for function in waiting:
+        assert function.index("this_grid().sync()") < function.index("__dace_blk == 0")  # Wait before the branch
+
+
+# Reproducer (never remove): a persistent kernel did not compile, with no block index (GPU jobs 968469 and 968470)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_persistent_kernel_declares_its_block_index(implementation):
+    assert "ignore = blockIdx.x;" in generated(_make_program(dace.StorageType.GPU_Global, True), implementation)[1]
+
+
 if __name__ == "__main__":
+    test_no_grid_barrier_in_the_branch_of_one_block()
+    for implementation in ("old", "new"):
+        test_a_persistent_kernel_declares_its_block_index(implementation)
     test_global_scalar_update()
     test_shared_scalar_update()
-    test_register_scalar_update(False)
-    test_register_scalar_update(True)
+    for persistent in [False, True]:
+        test_register_scalar_update(persistent)

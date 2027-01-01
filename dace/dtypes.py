@@ -223,6 +223,9 @@ class ScheduleType(ExtensibleAttributeEnum):
         #: Thread blocks per multiprocessor used. If None, as many as fit at once (by the occupancy of the kernel). It
         #: is up to the user to check that a given number of thread blocks fits, which a grid barrier requires.
         blocks_per_sm: int | None = 2
+        #: True for the kernel of one ``GPU_Device(grid_strided=True)`` map. ``LowerStridedGPUMaps`` sets it.
+        #: The blocks of this kernel do not wait for each other.
+        grid_strided: bool = False
 
     Snitch = auto()
     Snitch_Multicore = auto()

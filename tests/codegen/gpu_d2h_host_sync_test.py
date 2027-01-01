@@ -12,6 +12,8 @@ These assert on emitted code, so they need a GPU for neither compilation nor a r
 
 import re
 
+import pytest
+
 import dace
 from dace import dtypes
 
@@ -101,6 +103,7 @@ def test_a_device_to_host_copy_is_synchronized_before_its_host_reader():
     )
 
 
+@pytest.mark.old_gpu_codegen_only  # The old generator uses a stream per copy
 def test_the_synchronization_names_the_stream_the_copy_was_issued_on():
     """Waiting on some other stream orders nothing."""
     code = generated_code(scalar_through_host(dtypes.StorageType.CPU_Heap))
@@ -136,6 +139,7 @@ def test_a_device_to_device_copy_does_not_wait_on_the_host():
 
 if __name__ == "__main__":
     test_a_device_to_host_copy_is_synchronized_before_its_host_reader()
-    test_the_synchronization_names_the_stream_the_copy_was_issued_on()
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
+        test_the_synchronization_names_the_stream_the_copy_was_issued_on()
     test_pinned_destinations_are_synchronized_too()
     test_a_device_to_device_copy_does_not_wait_on_the_host()

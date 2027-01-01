@@ -13,8 +13,12 @@ from dace.sdfg import SDFG, infer_types
 from dace.sdfg.state import SDFGState
 from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
+from dace.transformation.passes.gpu_specialization.codegen_preprocess_passes import expand_but_barriers
+from dace.transformation.passes.gpu_strided_maps import LowerStridedGPUMaps
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
+from dace.transformation.passes.lower_nested_gpu_device_maps import LowerNestedGPUDeviceMaps
+from dace.transformation.passes.lower_persistent_gpu_maps import LowerPersistentGPUMaps
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
@@ -163,6 +167,22 @@ def _get_codegen_targets(sdfg: SDFG, frame: framecode.DaCeCodeGenerator):
         disp.instrumentation[sdfg.instrument] = provider_mapping[sdfg.instrument]
 
 
+def cuda_implementation() -> str:
+    """Returns the selected GPU code generator, ``old`` or ``new``."""
+    cuda_impl = config.Config.get("compiler", "cuda", "implementation")
+    if cuda_impl not in ("old", "new"):
+        raise ValueError(f"Invalid compiler.cuda.implementation: {cuda_impl!r}. Please select one of 'old' or 'new'.")
+    return cuda_impl
+
+
+def expand_library_nodes(sdfg: SDFG) -> None:
+    """Expands the library nodes of ``sdfg``. The new GPU code generator keeps the barriers in kernels for later."""
+    if cuda_implementation() == "new":
+        expand_but_barriers(sdfg)
+    else:
+        sdfg.expand_library_nodes()
+
+
 def generate_code(sdfg: SDFG, validate=True) -> list[CodeObject]:
     """
     Generates code as a list of code objects for a given SDFG.
@@ -251,6 +271,9 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
         # them to decide pointer vs. value. Storage defaults above already hold.
         infer_types.infer_connector_types(sdfg)
 
+    # Strided maps become loops in thread-block maps or persistent kernels
+    LowerStridedGPUMaps().apply_pass(sdfg, {})
+
     # Lower memlet access policies (e.g. loop-carried address cursors) to ordinary SDFG constructs on this
     # code-generation copy of the SDFG. This is a no-op unless a memlet carries a non-default policy. It must
     # follow InsertExplicitCopies (which moves the policy of a lifted copy onto the library node's operand
@@ -260,11 +283,20 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
     LowerMemletAccessPolicies().apply_pass(sdfg, {})
 
     # Recursively expand library nodes that have not yet been expanded
-    sdfg.expand_library_nodes()
+    expand_library_nodes(sdfg)
 
     # After expansion, run another pass of connector/type inference
     infer_types.infer_connector_types(sdfg)
     infer_types.set_default_schedule_and_storage_types(sdfg, None)
+
+    # Lower GPU_Device maps nested in kernels. Expansion can add such maps, so this runs after expansion.
+    nested = LowerNestedGPUDeviceMaps().apply_pass(sdfg, {})
+    # Size the grid of persistent kernels and add their grid-stride loops
+    persistent = LowerPersistentGPUMaps().apply_pass(sdfg, {})
+    if nested is not None or persistent is not None:
+        expand_library_nodes(sdfg)  # Expands the nodes that size persistent kernels
+        infer_types.infer_connector_types(sdfg)
+        infer_types.set_default_schedule_and_storage_types(sdfg, None)
 
     # Right before codegen, not in simplify: until here SymPy's power laws can still fold ``Pow``
     # (``R**i * R**(K-i-1) -> R**(K-1)``), which the opaque ``ipow`` would freeze.
@@ -290,9 +322,16 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
             default_target = k
     targets = {"cpu": default_target(frame, sdfg)}
 
+    # Both CUDA targets use the same GPU schedules, so only one may register dispatchers
+    disabled_cuda_target = "cuda" if cuda_implementation() == "new" else "new_gpu"
+
     # Instantiate the rest of the targets
     targets.update(
-        {v["name"]: k(frame, sdfg) for k, v in TargetCodeGenerator.extensions().items() if v["name"] not in targets}
+        {
+            v["name"]: k(frame, sdfg)
+            for k, v in TargetCodeGenerator.extensions().items()
+            if v["name"] not in (*targets, disabled_cuda_target)
+        }
     )
 
     # Query all code generation targets and instrumentation providers in SDFG

@@ -2,28 +2,26 @@
 """Reproducers for host reads and writes that ran before the GPU work they depend on had finished."""
 
 import networkx as nx
-import pytest
 
 import dace
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
-from dace.sdfg.state import LoopRegion
-from dace.transformation.pass_pipeline import Pipeline
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
-from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import (
-    AutoGPUStreamScheduler,
-    PerComponentGPUStreamScheduler,
-)
-from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring, allocate_stream_array
-from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import STREAM_CONNECTOR
-from dace.transformation.passes.gpu_specialization.split_state_by_gpu_class import SplitStateByGPUClass
-from tests.utils import stream_syncs
+from dace.properties import CodeBlock
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion
+from tests.gpu_specialization.host_wait_checker import HostWaitChecker
+from tests.utils import stream_syncs, wire_gpu_stream
 
 GLOBAL = dace.StorageType.GPU_Global
 PINNED = dace.StorageType.CPU_Pinned
 
 
-def schedule(sdfg: dace.SDFG, strategy) -> None:
-    Pipeline([strategy, GPUStreamWiring(strategy)]).apply_pass(sdfg, {})
+def schedule(sdfg: dace.SDFG) -> None:
+    """Places the waits and checks each path for conflicts with queued GPU work."""
+    wire_gpu_stream(sdfg)
+    HostWaitChecker(sdfg)
+
+
+def waits_in(loop: LoopRegion) -> bool:
+    return any(stream_syncs(state) for state in loop.all_control_flow_blocks() if isinstance(state, dace.SDFGState))
 
 
 def add_kernel(state: dace.SDFGState, array: str, size: int = 8, schedule=dace.ScheduleType.GPU_Device):
@@ -64,36 +62,23 @@ def sync_state_between(sdfg: dace.SDFG, first: dace.SDFGState, last: dace.SDFGSt
     return False
 
 
-@pytest.mark.parametrize("through_copy", [True, False])
-def test_same_state_host_read_waits_right_after_the_gpu_write(through_copy: bool):
-    """Reproducer: a host read of a D2H copy or of a kernel's pinned output waited only at the state end."""
-    sdfg = dace.SDFG(f"same_state_host_read_{through_copy}")
+def test_same_state_host_read_waits_right_after_the_gpu_write():
+    """Reproducer: the host read a copy to the host and waited only at the end of the state."""
+    sdfg = dace.SDFG("same_state_host_read")
     sdfg.add_array("O", [1], dace.float64)
-    state = sdfg.add_state("s")
-    if through_copy:
-        sdfg.add_array("G", [8], dace.float64, storage=GLOBAL)
-        sdfg.add_array("H", [8], dace.float64)
-        host = state.add_access("H")
-        copy = CopyLibraryNode(name="d2h")
-        state.add_node(copy)
-        state.add_edge(state.add_access("G"), None, copy, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("G[0:8]"))
-        state.add_edge(copy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, host, None, dace.Memlet("H[0:8]"))
-    else:
-        sdfg.add_array("H", [8], dace.float64, storage=PINNED)
-        host = state.add_access("H")
-        state.add_mapped_tasklet(
-            "kernel",
-            dict(i="0:8"),
-            {},
-            "a = 1",
-            {"a": dace.Memlet("H[i]")},
-            schedule=dace.ScheduleType.GPU_Device,
-            output_nodes={"H": host},
-            external_edges=True,
-        )
+    sdfg.add_array("G", [8], dace.float64, storage=GLOBAL)
+    sdfg.add_array("H", [8], dace.float64)
+    loop = LoopRegion("loop", "k < 2", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    state = loop.add_state("s", is_start_block=True)
+    host = state.add_access("H")
+    copy = CopyLibraryNode(name="d2h")
+    state.add_node(copy)
+    state.add_edge(state.add_access("G"), None, copy, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet("G[0:8]"))
+    state.add_edge(copy, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, host, None, dace.Memlet("H[0:8]"))
     reader = add_host_read(state, host, "O")
 
-    schedule(sdfg, PerComponentGPUStreamScheduler())
+    schedule(sdfg)
 
     assert waits_before(state, reader)
 
@@ -112,81 +97,54 @@ def test_host_access_after_an_unrelated_host_state_waits():
     reader = sdfg.add_state_after(unrelated, "reader")
     add_host_read(reader, reader.add_read("P"), "O")
 
-    schedule(sdfg, AutoGPUStreamScheduler())
+    schedule(sdfg)
 
     assert sync_state_between(sdfg, gpu, reader)
 
 
-def test_gpu_loop_condition_waits_every_iteration():
-    """Reproducer: a GPU loop whose condition reads GPU results never waited inside the loop."""
-    sdfg = dace.SDFG("gpu_loop_condition")
+# Reproducer (never remove): a branch read a flag that a kernel of the last iteration still wrote (#2259 review)
+def test_branch_on_gpu_result_waits_every_iteration():
+    sdfg = dace.SDFG("gpu_loop_branch")
     sdfg.add_array("P", [1], dace.int64, storage=PINNED)
-    loop = LoopRegion("loop", condition_expr="P[0] < 5")
+    loop = LoopRegion("loop", "k < 5", "k", "k = 0", "k = k + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    branch = ConditionalBlock("branch")
+    loop.add_node(branch, is_start_block=True)
+    arm = ControlFlowRegion("arm", sdfg=sdfg)
+    branch.add_branch(CodeBlock("P[0] < 3"), arm)
+    add_kernel(arm.add_state("body", is_start_block=True), "P", size=1)
+
+    schedule(sdfg)
+
+    assert waits_in(loop)
+
+
+# Reproducer (never remove): a launch read a scalar that the GPU of the last iteration still wrote (#2259 review)
+def test_launch_with_the_last_iterations_gpu_result_waits_every_iteration():
+    sdfg = dace.SDFG("gpu_loop_launch")
+    sdfg.add_array("G", [1], dace.float64, storage=GLOBAL)
+    sdfg.add_scalar("s", dace.float64, storage=PINNED)
+    loop = LoopRegion("loop", "k < 5", "k", "k = 0", "k = k + 1")
     sdfg.add_node(loop, is_start_block=True)
     body = loop.add_state("body", is_start_block=True)
-    add_kernel(body, "P", size=1)
+    _, _, kernel_exit = body.add_mapped_tasklet(
+        "kernel",
+        {"i": "0:1"},
+        {"a": dace.Memlet("s[0]")},
+        "b = a + 1",
+        {"b": dace.Memlet("G[i]")},
+        schedule=dace.ScheduleType.GPU_Device,
+        external_edges=True,
+    )
+    (written,) = body.successors(kernel_exit)
+    body.add_nedge(written, body.add_write("s"), dace.Memlet("G[0]"))
 
-    schedule(sdfg, AutoGPUStreamScheduler())
+    schedule(sdfg)
 
-    assert any(stream_syncs(state) for state in loop.nodes() if state is not body)
-
-
-def test_two_nested_sdfgs_in_one_sequential_map_share_the_stream_edge():
-    """Reproducer: each nested SDFG added its own stream edge into the map, which fails validation."""
-    outer = dace.SDFG("two_nested")
-    for name in "ABCD":
-        outer.add_array(name, [4], dace.float64, storage=GLOBAL)
-    state = outer.add_state("s")
-    entry, exit_ = state.add_map("m", dict(i="0:4"), schedule=dace.ScheduleType.Sequential)
-    for src, dst in (("A", "B"), ("C", "D")):
-        inner = dace.SDFG(f"inner_{src}")
-        inner.add_array("x", [4], dace.float64, storage=GLOBAL)
-        inner.add_array("y", [4], dace.float64, storage=GLOBAL)
-        inner.add_state("k").add_mapped_tasklet(
-            "k",
-            dict(j="0:1"),
-            {"a": dace.Memlet("x[j]")},
-            "b = a",
-            {"b": dace.Memlet("y[j]")},
-            schedule=dace.ScheduleType.GPU_Device,
-            external_edges=True,
-        )
-        node = state.add_nested_sdfg(inner, {"x"}, {"y"})
-        state.add_memlet_path(state.add_read(src), entry, node, dst_conn="x", memlet=dace.Memlet(f"{src}[0:4]"))
-        state.add_memlet_path(node, exit_, state.add_write(dst), src_conn="y", memlet=dace.Memlet(f"{dst}[0:4]"))
-
-    allocate_stream_array(outer, 1)
-
-    outer.validate()
-    assert len([e for e in state.in_edges(entry) if e.dst_conn == f"IN_{STREAM_CONNECTOR}"]) == 1
+    assert waits_in(loop)
 
 
-def test_exit_waits_for_a_loop_writing_host_output_with_synchronize_on_exit_off():
-    """Reproducer: only a sink state, not a sink loop, counted as writing host-visible output."""
-    sdfg = dace.SDFG("loop_host_output")
-    sdfg.add_array("P", [8], dace.float64, storage=PINNED)
-    loop = LoopRegion("loop", "i < 3", "i", "i = 0", "i = i + 1")
-    sdfg.add_node(loop, is_start_block=True)
-    add_kernel(loop.add_state("body", is_start_block=True), "P")
-
-    with dace.config.set_temporary("compiler", "cuda", "synchronize_on_exit", value=False):
-        schedule(sdfg, AutoGPUStreamScheduler())
-
-    assert any(stream_syncs(state) for state in sdfg.nodes() if isinstance(state, dace.SDFGState))
-
-
-def test_auto_puts_a_persistent_kernel_on_stream_zero():
-    sdfg = dace.SDFG("auto_persistent")
-    sdfg.add_array("G", [8], dace.float64, storage=GLOBAL)
-    entry = add_kernel(sdfg.add_state("s"), "G", schedule=dace.ScheduleType.GPU_Persistent)
-
-    schedule(sdfg, AutoGPUStreamScheduler())
-
-    assert entry.gpu_stream_id == 0
-    assert STREAM_CONNECTOR in entry.in_connectors
-
-
-def test_interleaved_gpu_host_gpu_state_is_not_split():
+def test_interleaved_gpu_host_gpu_state_waits_inside():
     sdfg = dace.SDFG("interleaved")
     for name in "PQ":
         sdfg.add_array(name, [8], dace.float64, storage=PINNED)
@@ -217,8 +175,10 @@ def test_interleaved_gpu_host_gpu_state_is_not_split():
         external_edges=True,
     )
 
-    assert SplitStateByGPUClass().apply_pass(sdfg, {}) is None
-    assert sdfg.number_of_nodes() == 1
+    schedule(sdfg)
+
+    assert waits_before(state, host)
+    assert len(stream_syncs(state)) == 1
 
 
 def test_early_return_block_after_gpu_work_syncs_before_returning():
@@ -245,7 +205,7 @@ def test_early_return_block_after_gpu_work_syncs_before_returning():
     cond.add_branch(dace.properties.CodeBlock("early != 0"), arm)
     sdfg.add_state_after(cond, "after")
 
-    GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    schedule(sdfg)
     syncs_in_arm = [b for b in arm.nodes() if isinstance(b, dace.SDFGState) and stream_syncs(b)]
     assert len(syncs_in_arm) == 1 and arm.start_block is syncs_in_arm[0]
     assert list(arm.successors(syncs_in_arm[0])) == [ret]
@@ -276,7 +236,7 @@ def test_conditional_continue_in_gpu_loop_syncs_before_retesting_condition():
     arm.add_node(cont, is_start_block=True)
     cond.add_branch(dace.properties.CodeBlock("skip != 0"), arm)
 
-    GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    schedule(sdfg)
     syncs_in_arm = [b for b in arm.nodes() if isinstance(b, dace.SDFGState) and stream_syncs(b)]
     assert len(syncs_in_arm) == 1 and arm.start_block is syncs_in_arm[0]
     assert list(arm.successors(syncs_in_arm[0])) == [cont]
@@ -307,7 +267,7 @@ def test_consecutive_host_reads_of_gpu_output_sync_only_once():
         "r2", {"i": "0:4"}, {"x": dace.Memlet("h[i]")}, "o = x + 2", {"o": dace.Memlet("o2[i]")}, external_edges=True
     )
 
-    GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    schedule(sdfg)
     sync_blocks = [b for b in sdfg.nodes() if isinstance(b, dace.SDFGState) and stream_syncs(b)]
     assert len(sync_blocks) == 1
     assert list(sdfg.predecessors(sync_blocks[0])) == [s0] and list(sdfg.successors(sync_blocks[0])) == [s1]
@@ -322,19 +282,16 @@ def test_pure_cpu_sdfg_does_not_allocate_zero_length_gpu_streams():
         "t", {"i": "0:4"}, {"x": dace.Memlet("A[i]")}, "o = x + 1", {"o": dace.Memlet("A[i]")}, external_edges=True
     )
 
-    GPUStreamPipeline(AutoGPUStreamScheduler()).apply_pass(sdfg, {})
+    schedule(sdfg)
     assert "gpu_streams" not in sdfg.arrays
 
 
 if __name__ == "__main__":
-    test_same_state_host_read_waits_right_after_the_gpu_write(True)
-    test_same_state_host_read_waits_right_after_the_gpu_write(False)
+    test_same_state_host_read_waits_right_after_the_gpu_write()
     test_host_access_after_an_unrelated_host_state_waits()
-    test_gpu_loop_condition_waits_every_iteration()
-    test_two_nested_sdfgs_in_one_sequential_map_share_the_stream_edge()
-    test_exit_waits_for_a_loop_writing_host_output_with_synchronize_on_exit_off()
-    test_auto_puts_a_persistent_kernel_on_stream_zero()
-    test_interleaved_gpu_host_gpu_state_is_not_split()
+    test_branch_on_gpu_result_waits_every_iteration()
+    test_launch_with_the_last_iterations_gpu_result_waits_every_iteration()
+    test_interleaved_gpu_host_gpu_state_waits_inside()
     test_early_return_block_after_gpu_work_syncs_before_returning()
     test_conditional_continue_in_gpu_loop_syncs_before_retesting_condition()
     test_consecutive_host_reads_of_gpu_output_sync_only_once()

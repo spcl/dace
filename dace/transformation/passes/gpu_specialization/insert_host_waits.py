@@ -1,0 +1,316 @@
+# Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
+"""Makes the host wait for queued GPU work, only where needed.
+
+Problem: the host queues GPU work and continues at once. All GPU work runs on one stream, in order, so GPU work never
+waits for other GPU work. The host must wait before it reads data that queued work may write, before it writes data
+that queued work may use, and before the program returns.
+
+Idea: walk the program (:class:`~.helpers.program_walk.ProgramWalk`) and keep the queued GPU nodes. Place a wait in
+front of the first host access that conflicts with a queued node::
+
+    launch kernel that writes A    # queued
+    B[0] = 1                       # no conflict, no wait
+    wait                           # <- added
+    print(A[0])
+"""
+
+import warnings
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from ordered_set import OrderedSet
+
+from dace import SDFG, SDFGState, dtypes, symbolic
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
+from dace.libraries.standard.nodes.sync import GPU_STREAM, STREAM_CONNECTOR, Sync, SyncScope
+from dace.memlet import Memlet
+from dace.sdfg import nodes
+from dace.sdfg import utils as sdutil
+from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.scope import is_devicelevel_gpu
+from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ContinueBlock, ControlFlowBlock, ReturnBlock
+from dace.transformation import pass_pipeline as ppl
+from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
+    GPU_STREAM_ARRAY,
+    Side,
+    has_stream_connector,
+    is_gpu_stream_consumer,
+    operand_users,
+    wait_for_device_after,
+)
+from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import STREAM_CONNECTOR as SCOPE_CONNECTOR
+from dace.transformation.passes.gpu_specialization.helpers.program_walk import (
+    UNKNOWN,
+    Pending,
+    ProgramWalk,
+    access_node_edges,
+    add_region_waits,
+    children,
+    last_node,
+    ordered_children,
+)
+from dace.transformation.passes.memlet_access_policies.helpers import enclosing_loops
+
+
+@dataclass
+class Accesses:
+    reads: OrderedSet = field(default_factory=OrderedSet)
+    writes: OrderedSet = field(default_factory=OrderedSet)
+
+    def add(self, other: "Accesses") -> None:
+        self.reads |= other.reads
+        self.writes |= other.writes
+
+
+@dataclass
+class NodeWait:
+    """A wait inside a state. ``after`` runs before it, ``consumers`` run after it. ``queue`` is the work it waits for."""
+
+    queue: Pending
+    after: list[nodes.Node]
+    consumers: list[nodes.Node]
+
+
+def overlap(first: OrderedSet, second: OrderedSet) -> bool:
+    if not first or not second:
+        return False
+    return UNKNOWN in first or UNKNOWN in second or not first.isdisjoint(second)
+
+
+class QueuedWork(ProgramWalk):
+    """Walks a program with wired streams and collects the waits of the host."""
+
+    def __init__(self, sdfg: SDFG):
+        super().__init__()
+        self.sdfg = sdfg
+        #: The accesses of the work that each GPU node queues
+        self.queued: dict[nodes.Node, Accesses] = {}
+        self.node_waits: dict[tuple[SDFGState, nodes.EntryNode | None], list[NodeWait]] = {}
+        self.host_accesses: dict[Any, Accesses] = {}
+        self.walk_region(sdfg, OrderedSet())
+
+    # What accesses what
+
+    def reads_of(self, names: Iterable[str], sdfg: SDFG, state: SDFGState | None = None) -> Accesses:
+        return Accesses(OrderedSet(self.container(sdfg, name, state) for name in names if name in sdfg.arrays))
+
+    def needs(self, block: ControlFlowBlock) -> Accesses:
+        # Wait in front of a whole loop, not inside it. For a conditional, wait inside the branch that needs it.
+        return self.control_code(block) if isinstance(block, ConditionalBlock) else self.by_host(block)
+
+    def add_offsets(self, state: SDFGState, edge: MultiConnectorEdge[Memlet], host: Accesses) -> None:
+        """Adds the containers that the subset of ``edge`` reads. The host evaluates subsets."""
+        host.add(self.reads_of(edge.data.free_symbols, state.sdfg, state))
+
+    def node_accesses(self, state: SDFGState, node: nodes.Node, on_gpu: bool) -> tuple[Accesses, Accesses]:
+        """Returns the host accesses and the queued GPU accesses of ``node``."""
+        host, queued = Accesses(), Accesses()
+        if isinstance(node, nodes.AccessNode):
+            # Copies, reductions and casts between access nodes have no own node. The access node stands for them.
+            for edge, source, target in access_node_edges(state, node):
+                self.add_offsets(state, edge, host)
+                host.reads.add(self.container(state.sdfg, source.data, state))
+                host.writes.add(self.container(state.sdfg, target.data, state))
+            return host, queued
+        last = last_node(state, node)  # A kernel
+        operands = [(e, node.in_connectors.get(e.dst_conn), "reads") for e in state.in_edges(node)]
+        operands += [(e, last.out_connectors.get(e.src_conn), "writes") for e in state.out_edges(last)]
+        for edge, connector, kind in operands:
+            if edge.data.is_empty() or state.sdfg.arrays[edge.data.data].dtype == dtypes.gpuStream_t:
+                continue
+            self.add_offsets(state, edge, host)
+            users = Side.HOST
+            if on_gpu:
+                users = operand_users(node, state.sdfg.arrays[edge.data.data], connector, writes=kind == "writes")
+            container = self.container(state.sdfg, edge.data.data, state)
+            for side, accesses in ((Side.HOST, host), (Side.GPU, queued)):
+                if side in users:
+                    getattr(accesses, kind).add(container)
+        if on_gpu and not queued.reads and not queued.writes:
+            queued.writes.add(UNKNOWN)
+        return host, queued
+
+    def by_host(self, element: Any, state: SDFGState | None = None) -> Accesses:
+        """All host accesses in a node, block or SDFG, including launches."""
+        if element not in self.host_accesses:
+            self.host_accesses[element] = self.find_host_accesses(element, state)
+        return self.host_accesses[element]
+
+    def find_host_accesses(self, element: Any, state: SDFGState | None) -> Accesses:
+        result = Accesses()
+        if isinstance(element, nodes.NestedSDFG):
+            result.add(self.by_host(element.sdfg))
+            for edge in state.all_edges(element):
+                self.add_offsets(state, edge, result)
+            for value in element.symbol_mapping.values():
+                result.add(
+                    self.reads_of(symbolic.free_symbols_and_functions(value) | symbolic.arrays(value), state.sdfg)
+                )
+            return result
+        if isinstance(element, nodes.Node):
+            if is_gpu_stream_consumer(element, state.sdfg, state):
+                result, self.queued[element] = self.node_accesses(state, element, on_gpu=True)
+            elif isinstance(element, nodes.EntryNode):
+                for edge in sdutil.dynamic_map_inputs(state, element):
+                    result.reads.add(self.container(state.sdfg, edge.data.data, state))
+                    self.add_offsets(state, edge, result)
+                for child in children(state, element):
+                    result.add(self.by_host(child, state))
+            else:
+                result, _ = self.node_accesses(state, element, on_gpu=False)
+        elif isinstance(element, SDFGState):
+            for node in children(element, None):
+                result.add(self.by_host(node, element))
+        elif isinstance(element, ContinueBlock):
+            return self.control_code(enclosing_loops(element)[0])
+        elif isinstance(element, ReturnBlock):
+            return self.after_return(element.sdfg)
+        elif isinstance(element, AbstractControlFlowRegion):
+            result.add(self.control_code(element))
+            for block in element.nodes():
+                if not isinstance(block, (ContinueBlock, ReturnBlock)):
+                    result.add(self.by_host(block))
+            if not isinstance(element, ConditionalBlock):
+                for edge in element.edges():
+                    result.add(self.reads_of(edge.data.read_symbols(), element.sdfg))
+        return result
+
+    def after_return(self, sdfg: SDFG) -> Accesses:
+        """The caller may use any data after the program returns."""
+        return Accesses(writes=OrderedSet([UNKNOWN]) if sdfg is self.sdfg else OrderedSet())
+
+    def uses_freed_memory(self, queue: Pending) -> bool:
+        """Whether ``queue`` uses host memory that the program frees itself."""
+        used = OrderedSet(c for node in queue for c in self.queued[node].reads | self.queued[node].writes)
+        descs = [owner.arrays[name] for owner, name in used - {UNKNOWN}]
+        return any(
+            d.transient and d.storage not in GPU_RESIDENT_STORAGES and not d.lifetime.outlives_sdfg for d in descs
+        )
+
+    def conflict(self, accesses: Accesses, pending: Pending) -> SyncScope | None:
+        for node in pending:
+            gpu = self.queued[node]
+            if overlap(accesses.reads, gpu.writes) or overlap(accesses.writes, gpu.reads | gpu.writes):
+                return SyncScope.STREAM
+        return None
+
+    # In which order
+
+    def walk_scope(self, state: SDFGState, scope: nodes.EntryNode | None, queue: Pending) -> Pending:
+        """Walks the direct nodes of ``scope`` once and returns the queue after them."""
+        waits = self.node_waits[(state, scope)] = []
+        #: The nodes that added to the queue since the last wait. A wait gets edges from these nodes.
+        added: list[nodes.Node] = []
+        for node in ordered_children(state, scope):
+            host = self.by_host(node, state)
+            # An earlier wait already covers this node. Add an edge so the node runs after it.
+            for wait in waits:
+                if self.conflict(host, wait.queue):
+                    wait.consumers.append(node)
+            if self.conflict(host, queue):
+                waits.append(NodeWait(queue, added, [node]))
+                queue, added = OrderedSet(), []
+
+            if node in self.queued:
+                queue = queue | [node]
+                added.append(node)
+            elif isinstance(node, (nodes.EntryNode, nodes.NestedSDFG)):
+                # A wait inside the scope cannot order nodes of this scope. So it covers work from before only if
+                # ``added`` is empty.
+                entering = OrderedSet() if added else queue
+                if isinstance(node, nodes.NestedSDFG):
+                    after = self.walk_sdfg(node.sdfg, entering)
+                else:
+                    after = self.repeat(lambda q, entry=node: self.walk_scope(state, entry, q), entering)
+                if after != entering:
+                    queue = queue | after if added else after
+                    added.append(node)
+
+        # The scope end frees host transients. Wait first if queued work still uses one.
+        if self.uses_freed_memory(queue):
+            waits.append(NodeWait(queue, added, []))
+            return OrderedSet()
+        return queue
+
+
+def add_wait(state: SDFGState, scope: nodes.EntryNode | None = None) -> Sync:
+    """Adds a node that waits for the stream, in ``state`` or in a host scope of it."""
+    sync = Sync("gpu_stream_synchronization", scope=SyncScope.STREAM)
+    state.add_node(sync)
+    sync.add_in_connector(STREAM_CONNECTOR, GPU_STREAM)
+    source, source_connector = (
+        (state.add_access(GPU_STREAM_ARRAY), None) if scope is None else (scope, f"OUT_{SCOPE_CONNECTOR}")
+    )
+    state.add_edge(source, source_connector, sync, STREAM_CONNECTOR, Memlet(f"{GPU_STREAM_ARRAY}[0]"))
+    return sync
+
+
+def add_node_wait(state: SDFGState, scope: nodes.EntryNode | None, wait: NodeWait) -> None:
+    sync = add_wait(state, scope)
+    for node in wait.after:
+        state.add_nedge(last_node(state, node), sync, Memlet())
+    for consumer in wait.consumers:
+        state.add_nedge(sync, consumer, Memlet())
+    if scope is not None and not wait.consumers:
+        state.add_nedge(sync, state.exit_node(scope), Memlet())
+
+
+def may_use_another_stream(node: nodes.Node, state: SDFGState) -> bool:
+    """Whether ``node`` is a host callback that gets GPU memory but no stream. It may queue work on another stream."""
+    if not (isinstance(node, nodes.Tasklet) and node.side_effects) or has_stream_connector(node):
+        return False
+    return not is_devicelevel_gpu(state.sdfg, state, node) and any(
+        not e.data.is_empty() and state.sdfg.arrays[e.data.data].storage == dtypes.StorageType.GPU_Global
+        for e in state.all_edges(node)
+    )
+
+
+def add_device_wait(state: SDFGState, callback: nodes.Tasklet) -> None:
+    warnings.warn(
+        f'Callback "{callback.label}" accesses GPU memory but is not stream-aware, so a full device '
+        "synchronization is emitted after it. To keep the work asynchronous, run it on the stream "
+        "__dace_current_stream, which the code of a C++ tasklet can name.",
+        UserWarning,
+    )
+    wait_for_device_after(state, callback, "gpu_callback_device_synchronization")
+
+
+class InsertHostWaits(ppl.Pass):
+    """Adds the waits of the host for the GPU stream. See the module docstring.
+
+    Also waits for the whole device after a callback that may queue work on another stream. Stream waits are added
+    only if :class:`GPUStreamWiring` wired the streams in the same pipeline run.
+    """
+
+    def depends_on(self) -> set[type[ppl.Pass] | ppl.Pass]:
+        return {GPUStreamWiring}
+
+    def modifies(self) -> ppl.Modifies:
+        return ppl.Modifies.CFG | ppl.Modifies.States
+
+    def should_reapply(self, modified: ppl.Modifies) -> bool:
+        return False
+
+    def apply_pass(self, sdfg: SDFG, pipeline_results: dict[str, Any]) -> int | None:
+        """:returns: the number of waits added, or ``None``."""
+        callbacks = [
+            (state, node)
+            for node, state in sdfg.all_nodes_recursive()
+            if may_use_another_stream(node, state)
+            and not any(isinstance(after, Sync) and after.scope == SyncScope.DEVICE for after in state.successors(node))
+        ]
+        work = QueuedWork(sdfg) if pipeline_results.get(GPUStreamWiring.__name__) else None
+        for state, callback in callbacks:
+            add_device_wait(state, callback)
+        count = len(callbacks)
+        if work is None:
+            return count or None
+        for (state, scope), waits in work.node_waits.items():
+            for wait in waits:
+                add_node_wait(state, scope, wait)
+                count += 1
+        for region, waits in work.region_waits.items():
+            count += add_region_waits(region, waits, lambda state, _: add_wait(state))
+        return count or None

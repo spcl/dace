@@ -1,6 +1,7 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Tests automatic detection and baking of callbacks in the Python frontend."""
 
+import re
 import time
 
 import numpy as np
@@ -376,6 +377,51 @@ def test_gpu_callback_without_stream_warns():
         sdfg = gpucallback.to_sdfg()
     with pytest.warns(UserWarning, match="not stream-aware"):
         sdfg.generate_code()
+
+
+def stream_unaware_callback_code(nested: bool) -> list:
+
+    @dace_inhibitor
+    def cb_no_stream(arr):
+        arr *= 2
+
+    @dace.program
+    def callee(buf: dace.float64[20]):
+        cb_no_stream(buf)
+
+    @dace.program
+    def gpucallback(A: dace.float64[20]):
+        tmp = dace.ndarray([20], dace.float64, storage=dace.StorageType.GPU_Global)
+        tmp[:] = A
+        cb_no_stream(tmp)
+        A[:] = tmp
+
+    @dace.program
+    def gpucallback_nested(A: dace.float64[20]):
+        tmp = dace.ndarray([20], dace.float64, storage=dace.StorageType.GPU_Global)
+        tmp[:] = A
+        for _ in range(2):
+            callee(tmp)
+        A[:] = tmp
+
+    with pytest.warns(match="Automatically creating callback"):
+        sdfg = (gpucallback_nested if nested else gpucallback).to_sdfg(simplify=not nested)
+    assert nested == any(isinstance(n, dace.nodes.NestedSDFG) for n, _ in sdfg.all_nodes_recursive())
+    with pytest.warns(UserWarning, match="not stream-aware"):
+        return sdfg.generate_code()
+
+
+def device_sync_follows_callback(code: list) -> bool:
+    text = next(obj.clean_code for obj in code if obj.title == "Frame")  # The device code synchronizes at exit
+    call = re.search(r"\bcb_no_stream\(", text)
+    return call is not None and re.search(r"DeviceSynchronize\(\)", text[call.end() :]) is not None
+
+
+@pytest.mark.new_gpu_codegen_only
+@pytest.mark.parametrize("nested", (False, True))
+def test_gpu_callback_without_stream_is_fenced(nested: bool):
+    # A device-wide sync orders the callback, as the new generator keeps its streams
+    assert device_sync_follows_callback(stream_unaware_callback_code(nested))
 
 
 def test_bad_closure():
@@ -1169,6 +1215,8 @@ if __name__ == "__main__":
     test_callback_samename()
     test_gpu_callback()
     test_gpu_callback_without_stream_warns()
+    test_gpu_callback_without_stream_is_fenced(False)
+    test_gpu_callback_without_stream_is_fenced(True)
     test_bad_closure()
     test_object_with_nested_callback()
     test_two_parameters_same_name()

@@ -15,6 +15,7 @@ from dace import nodes
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.memlet import Memlet
 from dace.sdfg import utils as sdutils
+from dace.sdfg.utils import hands_on_unchanged
 from dace.transformation.passes.insert_explicit_copies import InsertExplicitCopies
 
 # The polybench programs import their ``polybench`` harness as a top-level module, which only
@@ -795,6 +796,89 @@ def test_lift_stage_out_copy():
     _run_and_check(sdfg, lambda A: A + 1.0)
 
 
+# Reproducer (never remove): a map copied a slice onto itself (#2259)
+@pytest.mark.parametrize("through", ("entry", "exit"))
+def test_a_container_passing_through_a_map_is_not_a_copy(through):
+    sdfg = dace.SDFG(f"same_container_through_{through}")
+    sdfg.add_array("A", [_N_STAGE], dace.float64, storage=_CPU)
+    sdfg.add_array("B", [_N_STAGE], dace.float64, storage=_CPU)
+    state = sdfg.add_state("s")
+    me, mx = state.add_map("tile", {"bi": f"0:{_N_STAGE}:{_TILE}"})
+    ime, imx = state.add_map("inner", {"ti": f"0:{_TILE}"})
+    t = state.add_tasklet("incr", {"_in"}, {"_out"}, "_out = _in + 1.0")
+    a, b = state.add_access("A"), state.add_access("B")
+    if through == "entry":
+        inside = state.add_access("A")
+        state.add_memlet_path(a, me, inside, memlet=Memlet(f"A[bi:bi+{_TILE}]"))
+        state.add_memlet_path(inside, ime, t, dst_conn="_in", memlet=Memlet("A[bi+ti]"))
+        state.add_memlet_path(t, imx, mx, b, src_conn="_out", memlet=Memlet("B[bi+ti]"))
+    else:
+        inside = state.add_access("B")
+        state.add_memlet_path(a, me, ime, t, dst_conn="_in", memlet=Memlet("A[bi+ti]"))
+        state.add_memlet_path(t, imx, inside, src_conn="_out", memlet=Memlet("B[bi+ti]"))
+        state.add_memlet_path(inside, mx, b, memlet=Memlet(f"B[bi:bi+{_TILE}]"))
+    sdfg.validate()
+
+    InsertExplicitCopies().apply_pass(sdfg, {})
+
+    assert not [n for n in state.nodes() if isinstance(n, CopyLibraryNode)]
+    _assert_no_copynd(sdfg)
+    _run_and_check(sdfg, lambda A: A + 1.0)
+
+
+def _gpu_stage_in_of_itself(implementation: str) -> dace.SDFG:
+    """A kernel reads a slice through an inner access node of ``A``, between two copies of ``A``."""
+    sdfg = dace.SDFG(f"gpu_same_container_{implementation}")
+    for name in ("HA", "HB"):
+        sdfg.add_array(name, [64], dace.float64)
+    for name in ("A", "B"):
+        sdfg.add_array(name, [64], dace.float64, storage=dace.StorageType.GPU_Global, transient=True)
+    copy_in, state, copy_out = (sdfg.add_state(label) for label in ("copy_in", "kernel", "copy_out"))
+    sdfg.add_edge(copy_in, state, dace.InterstateEdge())
+    sdfg.add_edge(state, copy_out, dace.InterstateEdge())
+    copy_in.add_nedge(copy_in.add_read("HA"), copy_in.add_write("A"), Memlet("HA[0:64]"))
+    for src, dst in (("A", "HA"), ("B", "HB")):
+        copy_out.add_nedge(copy_out.add_read(src), copy_out.add_write(dst), Memlet(f"{src}[0:64]"))
+    me, mx = state.add_map("tile", {"bi": "0:64:32"}, schedule=dace.ScheduleType.GPU_Device)
+    ime, imx = state.add_map("inner", {"ti": "0:32"}, schedule=dace.ScheduleType.Sequential)
+    tasklet = state.add_tasklet("incr", {"_in"}, {"_out"}, "_out = _in + 1.0")
+    inside = state.add_access("A")
+    state.add_memlet_path(state.add_read("A"), me, inside, memlet=Memlet("A[bi:bi+32]"))
+    state.add_memlet_path(inside, ime, tasklet, dst_conn="_in", memlet=Memlet("A[bi+ti]"))
+    state.add_memlet_path(tasklet, imx, mx, state.add_write("B"), src_conn="_out", memlet=Memlet("B[bi+ti]"))
+    return sdfg
+
+
+# Reproducer (never remove): the kernel wrote a slice through a const pointer and did not compile (#2259 review 8, G2)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_kernel_does_not_copy_a_container_onto_itself(implementation: str):
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = _gpu_stage_in_of_itself(implementation).generate_code()
+    device = "\n".join(obj.clean_code for obj in code if obj.title == "CUDA")
+    assert "_cpy_" not in device, device
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_kernel_reads_a_slice_that_its_map_hands_on(implementation: str):
+    A, B = np.arange(64.0), np.zeros(64)
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        _gpu_stage_in_of_itself(implementation)(HA=A, HB=B)
+    assert np.array_equal(A, np.arange(64.0)) and np.array_equal(B, A + 1.0)
+
+
+def test_a_reduction_onto_the_same_container_is_kept():
+    sdfg = dace.SDFG("same_container_reduction")
+    sdfg.add_array("A", [_N_STAGE], dace.float64, storage=_CPU)
+    state = sdfg.add_state("s")
+    me, mx = state.add_map("each", {"i": f"0:{_N_STAGE}"})
+    inside = state.add_access("A")
+    state.add_nedge(me, inside, Memlet())
+    memlet = Memlet("A[i]", wcr="lambda a, b: a + b")
+    state.add_memlet_path(inside, mx, state.add_access("A"), memlet=memlet)
+    assert not hands_on_unchanged(state, state.in_edges(mx)[0])
+
+
 def _view_an_names(sdfg, state):
     return [
         n.data
@@ -1463,6 +1547,12 @@ if __name__ == "__main__":
     test_iec_reinterpret_does_not_lift_view()
     test_lift_stage_in_copy()
     test_lift_stage_out_copy()
+    for scope_node in ["entry", "exit"]:
+        test_a_container_passing_through_a_map_is_not_a_copy(scope_node)
+    test_a_reduction_onto_the_same_container_is_kept()
+    for implementation in ("old", "new"):
+        test_a_kernel_does_not_copy_a_container_onto_itself(implementation)
+        test_a_kernel_reads_a_slice_that_its_map_hands_on(implementation)
     test_lift_stage_in_copy_through_view()
     test_lift_stage_out_copy_through_view()
     test_lift_stage_in_copy_chained_map_entries()

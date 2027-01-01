@@ -47,7 +47,9 @@ class GPUEventProvider(InstrumentationProvider):
 
     def _record_event(self, id, stream):
         concurrent_streams = int(config.Config.get("compiler", "cuda", "max_concurrent_streams"))
-        if concurrent_streams < 0 or stream == -1:
+        if config.Config.get("compiler", "cuda", "implementation") == "new":
+            streamstr = common.gpu_stream_expr(0)  # The new generator has one stream
+        elif concurrent_streams < 0 or stream == -1:
             streamstr = "nullptr"
         else:
             streamstr = f"__state->gpu_context->streams[{stream}]"

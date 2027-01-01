@@ -203,11 +203,23 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
         # Matches anything
         return [sd.SDFG("_")]
 
+    @staticmethod
+    def stream_arguments(sdfg: sd.SDFG) -> list[str]:
+        """The stream arguments of ``sdfg`` in host memory. This transformation does not apply if there are any."""
+        return [
+            name
+            for name, desc in sdfg.arrays.items()
+            if isinstance(desc, data.Stream) and not desc.transient and desc.storage != dtypes.StorageType.GPU_Global
+        ]
+
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
         for node, _ in sdfg.all_nodes_recursive():
             # Consume scopes are currently unsupported
             if isinstance(node, (nodes.ConsumeEntry, nodes.ConsumeExit)):
                 return False
+        # A stream cannot be copied to the device and back like an array
+        if self.stream_arguments(sdfg):
+            return False
 
         for state in sdfg.states():
             schildren = state.scope_children()
@@ -588,8 +600,16 @@ class GPUTransformSDFG(transformation.MultiStateTransformation):
                     gcode.label + "_gmap", {gcode.label + "__gmapi": "0:1"}, schedule=dtypes.ScheduleType.GPU_Device
                 )
                 # Store in/out edges in lists so that they don't get corrupted when they are removed from the graph.
-                in_edges = list(state.in_edges(gcode))
-                out_edges = list(state.out_edges(gcode))
+                in_edges = [e for e in state.in_edges(gcode) if not e.data.is_empty()]
+                out_edges = [e for e in state.out_edges(gcode) if not e.data.is_empty()]
+                # Move the ordering edges without data from the tasklet to its new map
+                for e in [e for e in state.all_edges(gcode) if e.data.is_empty()]:
+                    state.remove_edge(e)
+                    if e.dst is gcode:
+                        state.add_nedge(e.src, me, e.data)
+                    else:
+                        state.add_nedge(gcode, mx, dc(e.data))
+                        state.add_nedge(mx, e.dst, e.data)
                 me.in_connectors = {("IN_" + e.dst_conn): None for e in in_edges}
                 me.out_connectors = {("OUT_" + e.dst_conn): None for e in in_edges}
                 mx.in_connectors = {("IN_" + e.src_conn): None for e in out_edges}

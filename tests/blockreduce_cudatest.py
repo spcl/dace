@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 import dace
+from dace.libraries.standard.environments.cuda import BlockBarrier
 from dace.memlet import Memlet
 from dace.transformation.interstate import GPUTransformSDFG
 
@@ -53,5 +54,26 @@ def test_blockreduce():
     assert diff <= 1e-5
 
 
+# Reproducer (never remove): the block allreduce did not declare its block barrier (#2259 review 9)
+def test_a_block_allreduce_declares_its_block_barrier():
+    sdfg = dace.SDFG("block_allreduce_barrier")
+    sdfg.add_array("A", [4, 32], dace.float32, storage=dace.StorageType.GPU_Global)
+    sdfg.add_array("B", [4], dace.float32, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"k": "0:4"}, schedule=dace.ScheduleType.GPU_Device)
+    reduce = state.add_reduce("lambda a, b: a + b", axes=(1,), identity=0)
+    reduce.implementation = "CUDA (block allreduce)"
+    state.add_memlet_path(state.add_read("A"), entry, reduce, memlet=Memlet("A[k, 0:32]"))
+    state.add_memlet_path(reduce, exit_node, state.add_write("B"), memlet=Memlet("B[k]"))
+    reduce.expand(state)
+
+    assert any(
+        BlockBarrier.full_class_path() in node.environments
+        for node, _ in sdfg.all_nodes_recursive()
+        if isinstance(node, dace.nodes.Tasklet)
+    )
+
+
 if __name__ == "__main__":
     test_blockreduce()
+    test_a_block_allreduce_declares_its_block_barrier()

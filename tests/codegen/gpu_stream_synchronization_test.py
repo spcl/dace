@@ -13,8 +13,12 @@ import re
 import warnings
 
 import numpy as np
+import pytest
 
 import dace
+
+# The old generator synchronizes per state. tests/gpu_specialization covers the new generator
+pytestmark = pytest.mark.old_gpu_codegen_only
 
 
 def dace_inhibitor(f):
@@ -100,7 +104,8 @@ def test_a_state_on_a_created_stream_still_synchronizes_that_stream():
 
 
 if __name__ == "__main__":
-    test_the_default_stream_is_synchronized_at_the_end_of_its_state()
-    test_the_synchronization_fences_the_callback_rather_than_preceding_it()
-    test_the_default_stream_is_never_rendered_as_an_array_index()
-    test_a_state_on_a_created_stream_still_synchronizes_that_stream()
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value="old"):
+        test_the_default_stream_is_synchronized_at_the_end_of_its_state()
+        test_the_synchronization_fences_the_callback_rather_than_preceding_it()
+        test_the_default_stream_is_never_rendered_as_an_array_index()
+        test_a_state_on_a_created_stream_still_synchronizes_that_stream()

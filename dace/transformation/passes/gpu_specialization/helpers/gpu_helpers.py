@@ -1,77 +1,26 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Shared utilities of the GPU-specialization passes."""
 
-from enum import Flag
-from functools import reduce
-from operator import or_
+from enum import Flag, auto
 
-import networkx as nx
 from ordered_set import OrderedSet
 
 from dace import data, dtypes
-from dace.libraries.standard.helper import CURRENT_STREAM_NAME
+from dace.libraries.standard.environments.cuda import CUDA
+from dace.libraries.standard.helper import CURRENT_STREAM_NAME, GPU_RESIDENT_STORAGES
 from dace.libraries.standard.nodes.copy import CopyLibraryNode
 from dace.libraries.standard.nodes.fill import FillLibraryNode
+from dace.libraries.standard.nodes.sync import Sync, SyncScope
+from dace.memlet import Memlet
 from dace.sdfg import SDFG, SDFGState, nodes
-from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
+from dace.sdfg.scope import is_devicelevel_gpu
 
-#: The stream connector: the legacy codegen's ambient stream name, which expanded code uses under both codegens
+#: The stream connector. Expanded code uses this name under both code generators.
 STREAM_CONNECTOR = CURRENT_STREAM_NAME
 
 
-#: The array of the GPU streams of an SDFG
+#: The array that holds the GPU stream of an SDFG
 GPU_STREAM_ARRAY = "gpu_streams"
-
-
-def is_stream_wiring_applied(sdfg: SDFG) -> bool:
-    """Whether ``sdfg`` has ``gpu_streams``, which :class:`GPUStreamWiring` adds."""
-    return GPU_STREAM_ARRAY in sdfg.arrays
-
-
-def enclosing_host_scopes(state: SDFGState, node: nodes.Node) -> list[nodes.EntryNode]:
-    """Outermost-first chain of the non-GPU-kernel scopes enclosing ``node`` in ``state``."""
-    scope = state.scope_dict()
-    chain = []
-    entry = scope[node]
-    while entry is not None:
-        if not (isinstance(entry, nodes.MapEntry) and entry.map.schedule in dtypes.GPU_KERNEL_SCHEDULES):
-            chain.append(entry)
-        entry = scope[entry]
-    return chain[::-1]
-
-
-def enclosing_map_chain(state: SDFGState, node: nodes.Node, schedule: dtypes.ScheduleType) -> list[nodes.MapEntry]:
-    """Outermost-first chain of the ``schedule`` maps enclosing ``node`` in ``state``."""
-    scope = state.scope_dict()
-    chain = []
-    entry = scope[node]
-    while entry is not None:
-        if isinstance(entry, nodes.MapEntry) and entry.map.schedule == schedule:
-            chain.append(entry)
-        entry = scope[entry]
-    return chain[::-1]
-
-
-def is_inside_gpu_device_kernel(sub_sdfg: SDFG) -> bool:
-    """Whether ``sub_sdfg`` is, transitively, the body of a GPU_Device map."""
-    return is_in_scope(
-        sub_sdfg.parent_sdfg, sub_sdfg.parent, sub_sdfg.parent_nsdfg_node, [dtypes.ScheduleType.GPU_Device]
-    )
-
-
-def in_scope_of(state: SDFGState, node: nodes.Node, schedules) -> bool:
-    """Whether ``node`` is, or is enclosed by, a map with one of ``schedules``, across nested SDFGs."""
-    if isinstance(node, nodes.MapEntry) and node.map.schedule in schedules:
-        return True
-    return is_in_scope(state.sdfg, state, node, schedules)
-
-
-def weakly_connected_node_sets(graph) -> list[OrderedSet]:
-    """Weakly connected components of ``graph``, in node order."""
-
-    order = {node: index for index, node in enumerate(graph.nodes())}
-    components = [sorted(c, key=order.__getitem__) for c in nx.weakly_connected_components(graph.nx)]
-    return [OrderedSet(c) for c in sorted(components, key=lambda c: order[c[0]])]
 
 
 def is_gpu_copy_or_fill_libnode(node, sdfg: SDFG, state: SDFGState) -> bool:
@@ -132,20 +81,36 @@ def is_gpu_array_libnode(node, sdfg: SDFG, state: SDFGState) -> bool:
     return bool(on_gpu)
 
 
+class Side(Flag):
+    HOST = auto()
+    GPU = auto()
+
+
+def operand_users(node: nodes.Node, desc: data.Data, connector: dtypes.typeclass | None, writes: bool) -> Side:
+    """Returns who accesses the operand ``desc`` of a GPU node: the host at launch, the queued work, or both.
+
+    :param connector: The type of the connector that takes the operand.
+    :param writes: Whether the node writes the operand.
+    """
+    if desc.storage in GPU_RESIDENT_STORAGES or isinstance(node, (CopyLibraryNode, FillLibraryNode)):
+        return Side.GPU
+    if isinstance(node, nodes.Tasklet):
+        if not isinstance(connector, dtypes.pointer):
+            return Side.HOST  # Passed by value, e.g. the value of an expanded fill
+        # Expanded copies and fills only pass pointers to the GPU runtime. Other tasklets may also dereference them.
+        return Side.GPU if CUDA.full_class_path() in node.environments else Side.HOST | Side.GPU
+    # Below: the host passes scalars and elements of host arrays to a kernel by value
+    if desc.storage == dtypes.StorageType.CPU_Pinned and not isinstance(desc, data.Scalar):
+        return Side.GPU
+    if not writes:
+        return Side.HOST
+    return Side.GPU if isinstance(node, nodes.EntryNode) else Side.HOST | Side.GPU
+
+
 def is_already_lowered_gpu_runtime_call(node) -> bool:
     """A tasklet issuing a stream-bound runtime call: a ``gpuStream_t`` in-connector or :data:`STREAM_CONNECTOR` in its
     body."""
     return isinstance(node, nodes.Tasklet) and (has_stream_connector(node) or STREAM_CONNECTOR in node.code.as_string)
-
-
-def is_gpu_relevant_node(node, sdfg: SDFG, state: SDFGState) -> bool:
-    """Nodes implying the enclosing component involves GPU work: the stream consumers plus the
-    AccessNodes of ``GPU_Global`` arrays."""
-    if is_gpu_stream_consumer(node, sdfg, state):
-        return True
-    if isinstance(node, nodes.AccessNode):
-        return sdfg.arrays[node.data].storage == dtypes.StorageType.GPU_Global
-    return False
 
 
 def has_stream_connector(node) -> bool:
@@ -153,79 +118,11 @@ def has_stream_connector(node) -> bool:
     return dtypes.gpuStream_t in node.in_connectors.values()
 
 
-def find_inner_gpu_consumers(sdfg: SDFG):
-    """Yield ``(node, sdfg, state)`` for every GPU stream consumer in ``sdfg`` and its nested SDFGs."""
-    for nsdfg in sdfg.all_sdfgs_recursive():
-        for state in nsdfg.states():
-            for node in state.nodes():
-                if is_gpu_stream_consumer(node, nsdfg, state):
-                    yield node, nsdfg, state
-
-
-def persisted_stream_assignments(sdfg: SDFG) -> dict[nodes.Node, int]:
-    """Every ``Node.gpu_stream_id`` set across the hierarchy; the per-node property is the durable record."""
-    return {
-        n: n.gpu_stream_id
-        for n, _ in sdfg.all_nodes_recursive()
-        if isinstance(n, nodes.Node) and n.gpu_stream_id is not None
-    }
-
-
-class NodeKind(Flag):
-    """Where a node, state or control-flow block computes.
-
-    :class:`AutoGPUStreamScheduler` needs a sync only where host work follows GPU work, so it classifies every root
-    block. :func:`fold_kinds` combines the kinds of a block's parts: ``NEUTRAL`` parts are ignored, ``GPU`` with
-    ``CPU`` gives ``MIXED``.
-    """
-
-    #: Computes nothing itself (an access node, a scope exit, break / continue / return): it takes the kind of what
-    #: surrounds it, so it never forces a sync
-    NEUTRAL = 0
-    #: Issues GPU work: a kernel, a GPU copy or fill, or a library node on GPU arrays. Host work after it must wait for
-    #: its stream
-    GPU = 1
-    #: Runs on the host only
-    CPU = 2
-    #: Holds both GPU and host work. :class:`SplitStateByGPUClass` splits such states into single-kind ones; a root
-    #: block still ``MIXED`` after it waits inside itself, by the per-state rule
-    MIXED = GPU | CPU
-
-
-def fold_kinds(kinds) -> NodeKind:
-    """The one non-neutral kind of ``kinds``, ``MIXED`` if there are two, else ``NEUTRAL``."""
-    return reduce(or_, kinds, NodeKind.NEUTRAL)
-
-
-def classify_node(node, sdfg: SDFG, state: SDFGState) -> NodeKind:
-    """Where a top-level node computes; host scopes and nested SDFGs fold over their contents."""
-    if isinstance(node, (nodes.AccessNode, nodes.MapExit, nodes.ConsumeExit)):
-        return NodeKind.NEUTRAL
-    if isinstance(node, (nodes.Tasklet, nodes.LibraryNode)):
-        on_gpu = is_devicelevel_gpu(sdfg, state, node) or is_gpu_stream_consumer(node, sdfg, state)
-        return NodeKind.GPU if on_gpu else NodeKind.CPU
-    if isinstance(node, (nodes.MapEntry, nodes.ConsumeEntry)):
-        scope_descriptor = node.map if isinstance(node, nodes.MapEntry) else node.consume
-        if scope_descriptor.schedule in dtypes.GPU_KERNEL_SCHEDULES:
-            return NodeKind.GPU
-        # Direct children only: a nested scope folds over its own body
-        return fold_kinds(classify_node(child, sdfg, state) for child in state.scope_children()[node])
-    if isinstance(node, nodes.NestedSDFG):
-        if is_inside_gpu_device_kernel(node.sdfg):
-            return NodeKind.GPU
-        return classify_sdfg(node.sdfg)
-    raise NotImplementedError(
-        f"Cannot schedule GPU kernels and streams: unknown node type {type(node).__name__} ({node})"
-    )
-
-
-def classify_state_top_level(state: SDFGState) -> NodeKind:
-    """Where ``state`` computes, folded over its top-level nodes (each scope folds over its own body)."""
-    sdfg = state.sdfg
-    return fold_kinds(classify_node(n, sdfg, state) for n in state.nodes())
-
-
-def classify_sdfg(sdfg: SDFG) -> NodeKind:
-    """Where ``sdfg`` computes, folded over all its states."""
-    # Control-flow code (loop and branch conditions) runs on the host but counts as neutral
-    return fold_kinds(classify_state_top_level(state) for state in sdfg.states())
+def wait_for_device_after(state: SDFGState, node: nodes.Node, label: str) -> None:
+    """Makes the host wait for all device work after ``node`` and before its successors."""
+    last = state.exit_node(node) if isinstance(node, nodes.EntryNode) else node
+    sync = Sync(label, scope=SyncScope.DEVICE)
+    state.add_node(sync)
+    for successor in OrderedSet(state.successors(last)):
+        state.add_nedge(sync, successor, Memlet())
+    state.add_nedge(last, sync, Memlet())

@@ -119,7 +119,7 @@ def _block_local_sdfg(name: str, num_blocks: int, threads: int) -> dace.SDFG:
 
 
 def _gpu_code(sdfg: dace.SDFG) -> str:
-    return next(obj.clean_code for obj in sdfg.generate_code() if obj.target.target_name == "cuda")
+    return next(obj.clean_code for obj in sdfg.generate_code() if obj.title == "CUDA")
 
 
 def test_device_popped_stream_is_a_work_queue():

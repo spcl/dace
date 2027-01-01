@@ -31,6 +31,7 @@ from dace.sdfg.state import (
     SymbolResolver,
 )
 from dace.sdfg.type_inference import infer_expr_type
+from dace.transformation.helpers import assigned_symbols
 from dace.transformation.passes.analysis import loop_analysis
 
 
@@ -86,13 +87,17 @@ class DaCeCodeGenerator:
         # Free symbols by object identity. Each entry holds its object, as the identity of an object that was freed
         # (e.g., a temporary subgraph view) may be given to another one.
         self.fsyms: dict[tuple[int, bool], tuple[Any, set[str]]] = {}
+        fsyms = self.free_symbols(sdfg)
+        self.arglist = sdfg.arglist(scalars_only=False, free_symbols=fsyms)
+
+        self.resolve_symbols_and_constants(sdfg)
+
+    def resolve_symbols_and_constants(self, sdfg: SDFG) -> None:
+        """(Re)builds the per-``cfg_id`` symbol caches. Call it after adding nested SDFGs."""
         self._symbols_and_constants: dict[int, set[str]] = {}
         # The symbols visible in each state, shared by all nodes of the state (filled during code generation)
         self._symbol_resolver = SymbolResolver()
         self._struct_types: dict[SDFG, dict[str, dtypes.struct]] = {}
-        fsyms = self.free_symbols(sdfg)
-        self.arglist = sdfg.arglist(scalars_only=False, free_symbols=fsyms)
-
         # resolve all symbols and constants
         # first handle root
         sdfg.reset_cfg_list()
@@ -1455,15 +1460,6 @@ def blocks_in_cycle(region: ControlFlowRegion, block: ControlFlowBlock) -> set[C
     cycle = descendants & nx.ancestors(region.nx, block)
     has_self_loop = any(successor is block for successor in region.successors(block))
     return cycle | {block} if cycle or has_self_loop else set()
-
-
-def assigned_symbols(region: AbstractControlFlowRegion) -> set[str]:
-    """The symbols that a region (or SDFG) assigns: on its edges, or as the variables of its loops."""
-    assigned = {symbol for edge in region.all_interstate_edges() for symbol in edge.data.assignments}
-    for block in (region, *region.all_control_flow_regions()):
-        if isinstance(block, LoopRegion) and block.loop_variable:
-            assigned.add(block.loop_variable)
-    return assigned
 
 
 def in_cycle(state: SDFGState) -> bool:

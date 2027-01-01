@@ -1,9 +1,8 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
-"""Sync placement of ``AutoGPUStreamScheduler`` after a host state that follows queued GPU work."""
+"""Waits of ``wire_gpu_stream`` for a host state after GPU work."""
 
 import dace
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
-from tests.utils import stream_syncs
+from tests.utils import stream_syncs, wire_gpu_stream
 
 
 def host_after_copy_in(host_writes: str) -> dace.SDFG:
@@ -33,7 +32,7 @@ def sync_neighbours(sdfg: dace.SDFG):
 
 def test_a_host_state_without_a_hazard_leaves_the_sync_to_the_exit():
     sdfg = host_after_copy_in("other")
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     assert sync_neighbours(sdfg) == ({"host"}, set())
     sdfg.validate()
 

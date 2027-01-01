@@ -5,6 +5,8 @@ import copy
 from typing import Any
 
 from dace import data, dtypes, nodes, subsets
+from dace.libraries.standard.environments.cuda import BlockCollective, QueueTask
+from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
 from dace.memlet import Memlet
 from dace.properties import CodeBlock
 from dace.sdfg import SDFG, InterstateEdge, SDFGState
@@ -350,6 +352,12 @@ def _build_pe_loop(
     nsdfg.add_node(loop, is_start_block=True)
 
     stream_desc = nsdfg.arrays[stream]
+    # Declare the queue tasklets to GPU code generation. Only for the GPU: the environments link CUDA.
+    environments: set[str] = set()
+    if consume.schedule in dtypes.GPU_SCHEDULES or stream_desc.storage in GPU_RESIDENT_STORAGES:
+        environments.add(QueueTask.full_class_path())
+    if block_pes:
+        environments.add(BlockCollective.full_class_path())
     stream_subset = subsets.Range.from_array(stream_desc)
 
     # Pop: a non-blocking copy of up to ``chunksize`` elements, and their number
@@ -389,6 +397,7 @@ def _build_pe_loop(
             f"__pending = __stream.{method}pending();",
             language=dtypes.Language.CPP,
         )
+        tasklet.environments = environments
         poll.add_edge(poll.add_read(stream), None, tasklet, "__stream", Memlet(data=stream, subset="0", dynamic=True))
         poll.add_edge(tasklet, "__pending", poll.add_write(pending), None, Memlet(data=pending, subset="0"))
     task.add_node(body_state, is_start_block=True)
@@ -402,6 +411,7 @@ def _build_pe_loop(
         f"__stream.{method}task_done(__count);",
         language=dtypes.Language.CPP,
     )
+    tasklet.environments = environments
     done.add_edge(done.add_read(count), None, tasklet, "__count", Memlet(data=count, subset="0"))
     done.add_edge(tasklet, "__stream", done.add_write(stream), None, Memlet(data=stream, subset="0", dynamic=True))
     nsdfg.reset_cfg_list()

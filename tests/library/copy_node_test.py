@@ -11,6 +11,7 @@ import pytest
 
 import dace
 from dace import symbolic
+from dace.codegen import common
 from dace.libraries.standard.helper import collapse_shape_and_strides
 from dace.libraries.standard.nodes.copy import CopyLibraryNode, select_copy_implementation
 from dace.libraries.standard.nodes.copy.common import _make_expansion_sdfg, cuda2d_pitch_params
@@ -1722,9 +1723,9 @@ def test_register_location_detection():
     assignments = [
         n
         for n, _ in sdfg.all_nodes_recursive()
-        if isinstance(n, dace.nodes.Tasklet) and "cudaMemcpy" in n.code.as_string
+        if isinstance(n, dace.nodes.Tasklet) and f"{common.get_gpu_backend()}Memcpy" in n.code.as_string
     ]
-    assert assignments, "Expected at least one ``cudaMemcpy`` Tasklet from the expansion."
+    assert assignments, "Expected at least one ``<backend>Memcpy`` Tasklet from the expansion."
 
 
 def test_cuda2d_pitch_params_branches():
@@ -1974,6 +1975,7 @@ def test_host_tasklet_writing_gpu_memory_gets_the_stream_in_scope():
     assert stream_decl < memcpy_call
 
 
+@pytest.mark.old_gpu_codegen_only  # The new generator has no barrier per state
 def test_in_kernel_copy_does_not_emit_a_grid_barrier():
     """A grid barrier releases only once EVERY thread reaches it. The copy expansion runs inside a
     single-thread component of a persistent kernel, so a barrier at its own state boundary is
@@ -1997,7 +1999,7 @@ def test_in_kernel_copy_does_not_emit_a_grid_barrier():
     transform.kernel_prefix = "stuff"
     transform.apply(sdfg)
 
-    cuda = next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
+    cuda = next(obj.clean_code for obj in sdfg.generate_code() if obj.title == "CUDA")
     marker = "DACE_DFI void copy_"
     assert marker in cuda, cuda
     start = cuda.index(marker)
@@ -2007,6 +2009,7 @@ def test_in_kernel_copy_does_not_emit_a_grid_barrier():
     assert "cooperative_groups::this_grid().sync();" in cuda[end:]
 
 
+@pytest.mark.old_gpu_codegen_only  # The new generator has no barrier per state
 def test_a_multi_state_nested_sdfg_below_the_kernel_keeps_its_barriers():
     """A nested SDFG with several states below the kernel map is a state machine, and its states
     still need grid barriers between them -- the lone-state narrowing must not eat those."""
@@ -2037,7 +2040,7 @@ def test_a_multi_state_nested_sdfg_below_the_kernel_keeps_its_barriers():
     )
     sdfg.validate()
 
-    cuda = next(obj.clean_code for obj in sdfg.generate_code() if obj.language == "cu")
+    cuda = next(obj.clean_code for obj in sdfg.generate_code() if obj.title == "CUDA")
     # One barrier per inner state: the transition between them is a sync point.
     assert cuda.count("cooperative_groups::this_grid().sync();") >= 2, cuda
 
@@ -2228,6 +2231,28 @@ def test_host_level_cross_boundary_cast_stages_through_a_pooled_device_buffer():
     ]
     assert [(d.dtype, d.storage.pool) for d in stages] == [(dace.float64, True)]
     assert any("dace.float32(" in c for c in tasklet_codes(sdfg))
+
+
+# Reproducer (never remove): a failed copy between GPU arrays raised no error (#2259)
+@pytest.mark.parametrize(
+    "implementation,call,subset",
+    [("MemcpyCUDA1D", "MemcpyAsync", "0:8, 0:8"), ("MemcpyCUDA2D", "Memcpy2DAsync", "0:8, 0:4")],
+)
+def test_the_gpu_copy_reports_its_status(implementation, call, subset):
+    sdfg = dace.SDFG(f"checked_{implementation}")
+    for name in ("A", "B"):
+        sdfg.add_array(name, [8, 8], dace.float64, dace.dtypes.StorageType.GPU_Global)
+    state = sdfg.add_state("s")
+    libnode = CopyLibraryNode(name="copy")
+    libnode.implementation = implementation
+    state.add_edge(
+        state.add_read("A"), None, libnode, CopyLibraryNode.INPUT_CONNECTOR_NAME, dace.Memlet(f"A[{subset}]")
+    )
+    state.add_edge(
+        libnode, CopyLibraryNode.OUTPUT_CONNECTOR_NAME, state.add_write("B"), None, dace.Memlet(f"B[{subset}]")
+    )
+    lines = [line for line in _generated_code(sdfg).splitlines() if f"{call}(" in line]
+    assert lines and all("DACE_GPU_CHECK(" in line for line in lines), lines
 
 
 if __name__ == "__main__":

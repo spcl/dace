@@ -627,6 +627,13 @@ class CPUCodeGen(TargetCodeGenerator):
                 allocation_stream.write(f"{alloc_name} += {cpp.sym2cpp(nodedesc.start_offset)};\n", cfg, state_id, node)
 
             return
+        elif nodedesc.storage == dtypes.StorageType.Register and nodedesc.dtype == dtypes.gpuStream_t:
+            # Point at the streams of the context. Nested SDFGs then take ``gpuStream_t*``.
+            stream_type = dtypes.pointer(dtypes.gpuStream_t)
+            declaration = VariableType(stream_type).declare(name)
+            allocation_stream.write(f"{declaration} = __state->gpu_context->streams;\n", cfg, state_id, node)
+            define_var(name, DefinedType.Pointer, stream_type)
+            return
         elif nodedesc.storage == dtypes.StorageType.Register:
             ctypedef = dtypes.pointer(nodedesc.dtype)
             if nodedesc.start_offset != 0:
@@ -1627,7 +1634,8 @@ class CPUCodeGen(TargetCodeGenerator):
                 local_name,
                 defined,
                 memlet_type.dtype,
-                allow_shadowing=allow_shadowing,
+                # Nested launches may take the stream under the same name
+                allow_shadowing=allow_shadowing or desc.dtype == dtypes.gpuStream_t,
                 read_only=memlet_type.read_only,
             )
 
@@ -1681,7 +1689,7 @@ class CPUCodeGen(TargetCodeGenerator):
 
     def memlet_stream_ctor(self, sdfg: SDFG, memlet: mmlt.Memlet) -> str:
         stream = sdfg.arrays[memlet.data]
-        return memlet.data + (
+        return self.ptr(memlet.data, stream, sdfg) + (
             f"[{cpp.cpp_offset_expr(stream, memlet.subset)}]"
             if isinstance(stream, data.Stream) and stream.is_stream_array()
             else ""

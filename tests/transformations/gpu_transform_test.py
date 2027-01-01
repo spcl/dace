@@ -1,6 +1,9 @@
 # Copyright 2019-2026 ETH Zurich and the DaCe authors. All rights reserved.
 """Unit tests for the GPU to-device transformation."""
 
+import re
+import warnings
+
 import numpy as np
 import pytest
 
@@ -264,6 +267,69 @@ def test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output():
     sdfg.validate()
 
 
+# Reproducer (never remove): GPUTransformSDFG raised a TypeError for a tasklet with an ordering edge (#2259)
+def test_a_free_tasklet_keeps_its_ordering_edges():
+    sdfg = dace.SDFG("ordered_free_tasklet")
+    sdfg.add_array("A", [1], dace.float64, storage=dace.StorageType.GPU_Global)
+    state = sdfg.add_state()
+    first, second = state.add_access("A"), state.add_access("A")
+    set_one = state.add_tasklet("set_one", {}, {"o"}, "o = 1.0")
+    set_two = state.add_tasklet("set_two", {}, {"o"}, "o = 2.0")
+    state.add_edge(set_one, "o", first, None, dace.Memlet("A[0]"))
+    state.add_nedge(first, set_two, dace.Memlet())
+    state.add_edge(set_two, "o", second, None, dace.Memlet("A[0]"))
+    sdfg.apply_transformations(GPUTransformSDFG, options=dict(simplify=False))
+    sdfg.validate()
+
+    kernel = next(
+        n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry) and state.out_edges(n)[0].dst is set_two
+    )
+    assert [(e.src, e.dst_conn, e.data.is_empty()) for e in state.in_edges(kernel)] == [(first, None, True)]
+
+
+def filter_into(stream_is_argument: bool) -> dace.SDFG:
+    """A map pushes ``A`` to a stream, which is an argument or drains into ``out``."""
+    sdfg = dace.SDFG("filter_into_argument" if stream_is_argument else "filter_into_array")
+    sdfg.add_array("A", [20], dace.float64)
+    sdfg.add_stream("S", dace.float64, buffer_size=20, transient=not stream_is_argument)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("select", {"i": "0:20"})
+    push = state.add_tasklet("push", {"a"}, {"s"}, "if a > 0.5:\n    s = a")
+    queue = state.add_access("S")
+    state.add_memlet_path(state.add_read("A"), entry, push, dst_conn="a", memlet=dace.Memlet("A[i]"))
+    state.add_memlet_path(push, exit_node, queue, src_conn="s", memlet=dace.Memlet("S[0]", dynamic=True))
+    if not stream_is_argument:
+        sdfg.add_array("out", [20], dace.float64)
+        state.add_nedge(queue, state.add_write("out"), dace.Memlet("out[0:20]"))
+    return sdfg
+
+
+# Reproducer (never remove): the transformation copied the queue of a stream argument to the device
+# (#2259, sample explicit/fibonacci.py)
+def test_a_stream_argument_stays_on_the_host():
+    assert filter_into(stream_is_argument=True).apply_transformations(GPUTransformSDFG) == 0
+
+
+# Reproducer (never remove): a program with a stream argument stayed on the CPU without a warning (#2259 review 8, G4)
+def test_a_stream_argument_is_reported():
+    sdfg = filter_into(stream_is_argument=True)
+    sdfg.add_state_after(sdfg.start_state)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sdfg.apply_gpu_transformations()
+    assert [str(w.message).count("stream arguments ['S']") for w in caught] == [1], [str(w.message) for w in caught]
+
+
+# Reproducer (never remove): the new generator refused a queue on top of an array (#2259, sample explicit/filter.py)
+@pytest.mark.parametrize("implementation", ("old", "new"))
+def test_a_stream_into_an_array_is_not_copied(implementation: str):
+    sdfg = filter_into(stream_is_argument=False)
+    assert sdfg.apply_transformations(GPUTransformSDFG) == 1
+    with dace.config.set_temporary("compiler", "cuda", "implementation", value=implementation):
+        code = "\n".join(obj.clean_code for obj in sdfg.generate_code())
+    assert re.search(r"__dace_alloc_\w+\(gpu_out", code), "the queue has memory of its own"
+
+
 if __name__ == "__main__":
     test_toplevel_transient_lifetime()
     test_scalar_to_symbol_in_nested_sdfg()
@@ -279,3 +345,8 @@ if __name__ == "__main__":
             test_free_tasklet(transient, scalar)
     test_gpu_local_storage_of_a_nested_sdfg_row()
     test_interstate_condition_reads_a_host_copy_of_a_gpu_map_output()
+    test_a_free_tasklet_keeps_its_ordering_edges()
+    test_a_stream_argument_stays_on_the_host()
+    test_a_stream_argument_is_reported()
+    for implementation in ("old", "new"):
+        test_a_stream_into_an_array_is_not_copied(implementation)

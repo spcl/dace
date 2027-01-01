@@ -147,7 +147,40 @@ def test_gelu_vec():
     assert np.allclose(out, expected, rtol=1e-2, atol=1e-4)
 
 
+# Reproducer (never remove): adding two half vectors of different lengths subtracted them (#2259 review)
+@pytest.mark.gpu
+def test_sum_of_different_lengths():
+    sdfg = dace.SDFG("half_mixed_sum")
+    sdfg.add_array("out", [20], dace.float32, storage=dace.StorageType.GPU_Global, transient=True)
+    sdfg.add_array("host", [20], dace.float32)
+    state = sdfg.add_state()
+    entry, exit_node = state.add_map("kernel", {"i": "0:1"}, schedule=dace.ScheduleType.GPU_Device)
+    tasklet = state.add_tasklet(
+        "sums",
+        {},
+        {"o"},
+        """
+        half8 a = half8::fillall(half(3.0f));
+        half4 b = half4::fillall(half(1.0f));
+        half2 c = __half2half2(half(1.0f));
+        half8 ab = a + b, ac = a + c;
+        half4 bc = b + c;
+        for (int k = 0; k < 8; ++k) { o[k] = __half2float(ab.h[k]); o[8 + k] = __half2float(ac.h[k]); }
+        for (int k = 0; k < 4; ++k) o[16 + k] = __half2float(bc.h[k]);
+        """,
+        language=dace.Language.CPP,
+    )
+    out = state.add_access("out")
+    state.add_nedge(entry, tasklet, dace.Memlet())
+    state.add_memlet_path(tasklet, exit_node, out, src_conn="o", memlet=dace.Memlet("out[0:20]"))
+    state.add_nedge(out, state.add_write("host"), dace.Memlet("out[0:20]"))
+    host = np.zeros(20, np.float32)
+    sdfg(host=host)
+    assert host.tolist() == [4.0] * 16 + [2.0] * 4
+
+
 if __name__ == "__main__":
+    test_sum_of_different_lengths()
     test_half4()
     test_half8()
     test_exp_vec()

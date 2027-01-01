@@ -17,6 +17,9 @@ import pytest
 
 import dace
 import dace.libraries.standard as std
+from dace.codegen.compiler import _get_or_eval
+from dace.libraries.standard.environments.cuda import CUDA
+from tests.utils import gpu_backend
 
 # (shape, reduced axes, output shape) for the two CUB entry points the expansion can reach:
 # a trailing-axes reduction lowers to DeviceSegmentedReduce, an all-axes one to DeviceReduce.
@@ -43,7 +46,7 @@ def generated_code_for(in_shape, axes, out_shape) -> str:
     rednode.implementation = "CUDA (device)"
 
     generated = sdfg.generate_code()
-    assert any(code.language == "cu" for code in generated), "the reduction did not lower to a CUDA file"
+    assert any(code.title == "CUDA" for code in generated), "the reduction did not lower to a GPU file"
     return "\n".join(code.clean_code for code in generated)
 
 
@@ -123,10 +126,31 @@ def test_the_recorded_error_is_the_first_one():
     )
 
 
+# Reproducer (never remove): the CUB reduction did not compile with HIP (#2259)
+@pytest.mark.parametrize("in_shape,axes,out_shape", CUB_CASES)
+def test_the_reduction_uses_hipcub_on_the_hip_backend(in_shape, axes, out_shape):
+    with gpu_backend("hip"):
+        code = generated_code_for(in_shape, axes, out_shape)
+    assert re.search(r"\bhipcub::Device\w*Reduce::", code), "no hipCUB call was emitted"
+    cuda_names = re.findall(r"(?<![\w:])cub::\w+|\bcuda(?:Malloc|Free|Error_t|Stream_t)\b", code)
+    assert not cuda_names, f"CUDA names in HIP code: {sorted(set(cuda_names))}"
+
+
+# Reproducer (never remove): HIP builds asked CMake for CUDA (#2259)
+def test_the_cub_environment_needs_the_cuda_package_only_on_the_cuda_backend():
+    packages = {}
+    for backend in ("cuda", "hip"):
+        with gpu_backend(backend):
+            packages[backend] = _get_or_eval(CUDA.cmake_packages)
+    assert packages == {"cuda": ["CUDA"], "hip": []}
+
+
 if __name__ == "__main__":
     for shape, ax, out in CUB_CASES:
         test_the_cub_workspace_size_query_is_checked(shape, ax, out)
         test_the_cub_workspace_is_never_allocated_zero_bytes_and_is_checked(shape, ax, out)
         test_the_reduction_itself_reports_its_status(shape, ax, out)
+        test_the_reduction_uses_hipcub_on_the_hip_backend(shape, ax, out)
+    test_the_cub_environment_needs_the_cuda_package_only_on_the_cuda_backend()
     test_the_check_macro_evaluates_its_argument_once()
     test_the_recorded_error_is_the_first_one()

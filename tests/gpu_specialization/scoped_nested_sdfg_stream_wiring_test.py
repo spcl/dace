@@ -3,11 +3,11 @@
 global access node past the entry would leave the graph without a scope path and ``scope_dict`` would refuse it."""
 
 import dace
-from dace.transformation.passes.gpu_specialization.gpu_stream_pipeline import GPUStreamPipeline
 from dace.transformation.passes.gpu_specialization.helpers.gpu_helpers import (
     GPU_STREAM_ARRAY,
     STREAM_CONNECTOR,
 )
+from tests.utils import wire_gpu_stream
 
 
 def _kernel_in_a_host_map_scope() -> dace.SDFG:
@@ -46,7 +46,7 @@ def _kernel_in_a_host_map_scope() -> dace.SDFG:
 
 def test_stream_reaches_a_nested_sdfg_inside_a_host_map():
     sdfg = _kernel_in_a_host_map_scope()
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     sdfg.validate()
 
     state = next(iter(sdfg.states()))
@@ -79,36 +79,36 @@ def test_gpu_kernel_inside_cpu_multicore_map_threads_stream_through_scope():
     state.add_nedge(gpu_entry, tk, dace.Memlet())
     state.add_memlet_path(tk, gpu_exit, host_exit, state.add_write("A"), src_conn="y", memlet=dace.Memlet("A[i]"))
 
-    GPUStreamPipeline().apply_pass(sdfg, {})
+    wire_gpu_stream(sdfg)
     sdfg.validate()
     assert state.scope_dict()[gpu_entry] is host_entry
     assert all(e.src is host_entry for e in state.in_edges(gpu_entry) if e.dst_conn == STREAM_CONNECTOR)
 
 
-def test_two_streams_inside_one_sequential_map_widen_outer_memlet():
-    """Two kernels on different streams inside one ``Sequential`` map thread ``gpu_streams[0:2]`` through the map."""
-    from dace.transformation.passes.gpu_specialization.gpu_stream_scheduling import PerComponentGPUStreamScheduler
+def test_two_kernels_inside_one_sequential_map_share_the_stream_of_the_map():
+    """Two kernels in a ``Sequential`` map share the stream edge into the map."""
     from dace.transformation.passes.gpu_specialization.gpu_stream_wiring import GPUStreamWiring
 
-    sdfg = dace.SDFG("seq_two_streams")
+    sdfg = dace.SDFG("seq_two_kernels")
     for name in ("A", "B", "C", "D"):
         sdfg.add_array(name, [4], dace.float64, storage=dace.dtypes.StorageType.GPU_Global)
     state = sdfg.add_state("s", is_start_block=True)
     seq_entry, seq_exit = state.add_map("seq", {"t": "0:2"}, schedule=dace.dtypes.ScheduleType.Sequential)
     for idx, (inp, out) in enumerate((("A", "B"), ("C", "D"))):
         me, mx = state.add_map(f"g{idx}", {"i": "0:4"}, schedule=dace.dtypes.ScheduleType.GPU_Device)
-        me.gpu_stream_id = idx
         tk = state.add_tasklet(f"t{idx}", {"x": dace.float64}, {"y": dace.float64}, "y = x")
         state.add_memlet_path(state.add_read(inp), seq_entry, me, tk, dst_conn="x", memlet=dace.Memlet(f"{inp}[i]"))
         state.add_memlet_path(tk, mx, seq_exit, state.add_write(out), src_conn="y", memlet=dace.Memlet(f"{out}[i]"))
 
-    GPUStreamWiring(PerComponentGPUStreamScheduler()).apply_pass(sdfg, {})
+    GPUStreamWiring().apply_pass(sdfg, {})
     sdfg.validate()
     outer_edges = [e for e in state.in_edges(seq_entry) if e.dst_conn == f"IN_{STREAM_CONNECTOR}"]
-    assert len(outer_edges) == 1 and str(outer_edges[0].data.subset) == "0:2"
+    assert len(outer_edges) == 1 and str(outer_edges[0].data.subset) == "0"
+    kernels = [n for n in state.nodes() if isinstance(n, dace.nodes.MapEntry) and n is not seq_entry]
+    assert all(len(list(state.in_edges_by_connector(kernel, STREAM_CONNECTOR))) == 1 for kernel in kernels)
 
 
 if __name__ == "__main__":
     test_stream_reaches_a_nested_sdfg_inside_a_host_map()
     test_gpu_kernel_inside_cpu_multicore_map_threads_stream_through_scope()
-    test_two_streams_inside_one_sequential_map_widen_outer_memlet()
+    test_two_kernels_inside_one_sequential_map_share_the_stream_of_the_map()
