@@ -480,6 +480,71 @@ def test_minimize_states():
     check_update_result(sdfg)
 
 
+def make_reference_program(name: str) -> tuple[SDFG, list[SDFGState]]:
+    """
+    Builds an SDFG with four states in a row: a reference is set to ``A``; ``C = reference + 1``; ``D = 2 * B``; and
+    ``A = B``, which overwrites what the reference points to.
+    """
+    sdfg = SDFG(name)
+    for container in ("A", "B", "C", "D"):
+        sdfg.add_array(container, [N], dace.float64)
+    sdfg.add_reference("pointer", [N], dace.float64)
+    states = [sdfg.add_state(label) for label in ("point", "read", "unrelated", "overwrite")]
+    states[0].add_edge(states[0].add_read("A"), None, states[0].add_write("pointer"), "set", Memlet("A[0:N]"))
+    add_elementwise(states[1], "read", "pointer", "C", "value + 1")
+    add_elementwise(states[2], "unrelated", "B", "D", "2 * value")
+    add_elementwise(states[3], "overwrite", "B", "A", "value")
+    for source, destination in zip(states, states[1:]):
+        sdfg.add_edge(source, destination, InterstateEdge())
+    sdfg.validate()
+    return sdfg, states
+
+
+def check_reference_result(sdfg: SDFG) -> None:
+    """Validates the SDFG of :func:`make_reference_program`, runs it and compares the outputs with the reference."""
+    sdfg.validate()
+    generator = numpy.random.default_rng(43)
+    A, B = generator.random(8), generator.random(8)
+    C, D = numpy.zeros(8), numpy.zeros(8)
+    original = A.copy()
+    sdfg(A=A, B=B, C=C, D=D, N=8)
+    assert numpy.allclose(C, original + 1)
+    assert numpy.allclose(D, 2 * B)
+    assert numpy.allclose(A, B)
+
+
+def test_a_use_through_a_reference_is_a_use_of_its_targets():
+    """
+    A computation that has nothing to do with a reference or with what it points to passes the states that use the
+    reference. A computation that overwrites what the reference points to stays behind the state that reads through
+    the reference.
+    """
+    sdfg, states = make_reference_program("moves_with_reference")
+    check_reference_result(sdfg)
+    (unrelated,) = computations(states[2])
+    assert move_to_earliest_state(states[2], unrelated) is states[0]
+    (overwrite,) = computations(states[3])
+    assert move_to_earliest_state(states[3], overwrite) is states[2]
+    assert "cannot move to an earlier state" in str(move_to_earliest_state(states[2], overwrite))
+    check_reference_result(sdfg)
+
+    sdfg, states = make_reference_program("merge_with_reference")
+    refusal = merge_states(states[1], states[2])
+    assert refusal is True
+    refusal = merge_states(states[1], states[3])
+    assert "A use of a container in the prior state is not ordered before a write of it" in str(refusal)
+    check_reference_result(sdfg)
+
+
+def test_a_reference_that_may_point_anywhere_keeps_states_apart():
+    sdfg, states = make_reference_program("reference_from_outside")
+    sdfg.arrays["pointer"].transient = False
+    refusal = merge_states(states[1], states[2])
+    assert "A reference may point to any container" in str(refusal)
+    # States that do not use the reference are not affected
+    assert merge_states(states[2], states[3]) is True
+
+
 def test_remove_empty_state():
     sdfg, states = make_program("remove_empty_state")
     assert "The state is not empty" in str(remove_empty_state(states[1]))
@@ -568,6 +633,8 @@ if __name__ == "__main__":
     test_move_to_earliest_state_stops_after_a_conflict()
     test_computation_crosses_an_edge_that_assigns_symbols()
     test_minimize_states()
+    test_a_use_through_a_reference_is_a_use_of_its_targets()
+    test_a_reference_that_may_point_anywhere_keeps_states_apart()
     test_remove_empty_state()
     test_merge_states_refuses_other_control_flow()
     test_merge_states_refuses_side_effects_in_both_states()
