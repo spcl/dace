@@ -23,6 +23,7 @@ from .tiling import MapTiling
 from .tiling_with_overlap import MapTilingWithOverlap
 from .buffer_tiling import BufferTiling
 from .vectorization import Vectorization
+from .copy_elimination import CopyElimination
 from .copy_to_map import CopyToMap
 from .gpu_grid_stride_tiling import GPUGridStridedTiling
 
