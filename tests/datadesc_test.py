@@ -1,5 +1,6 @@
 # Copyright 2019-2021 ETH Zurich and the DaCe authors. All rights reserved.
 import numpy as np
+import pytest
 
 import dace
 
@@ -90,7 +91,40 @@ def test_total_size_in_bytes():
     assert dace.data.Array(dace.float32, [N, 3]).total_size_in_bytes == 12 * N
 
 
+def test_flat_view():
+    """Merged dimensions are indexed with one index, and the others keep their strides."""
+    M, N, K = (dace.symbol(name) for name in "MNK")
+    desc = dace.data.Array(dace.float64, [M, N, K])
+    assert desc.flat_dimensions([{0, 1}]) == [{0: N, 1: 1}, {2: 1}]
+    view = desc.create_flat_view([{0, 1}])
+    assert isinstance(view, dace.data.ArrayView)
+    assert view.shape == (M * N, K) and view.strides == (K, 1) and view.total_size == M * N * K
+    assert desc.create_flat_view([{0, 1, 2}]).shape == (M * N * K,)
+
+    # A Fortran-ordered array with padding after the first two dimensions
+    desc = dace.data.Array(dace.float64, [4, 5, 6], strides=[1, 4, 23], total_size=138)
+    assert desc.flat_dimensions([{0, 1}]) == [{0: 1, 1: 4}, {2: 1}]
+    view = desc.create_flat_view([{0, 1}])
+    assert view.shape == (20, 6) and view.strides == (1, 23) and view.total_size == 138
+
+    container = dace.data.ContainerArray(dace.data.Array(dace.float64, [K]), [M, N])
+    view = container.create_flat_view([{0, 1}])
+    assert isinstance(view, dace.data.ContainerView) and view.shape == (M * N,)
+
+
+def test_flat_view_refused():
+    # Strides that are not multiples of each other
+    desc = dace.data.Array(dace.float64, [4, 5, 6], strides=[1, 4, 23], total_size=138)
+    with pytest.raises(ValueError, match="multiples"):
+        desc.create_flat_view([{1, 2}])
+    desc = dace.data.Array(dace.float64, [4, 5], offset=[1, 0], total_size=25)
+    with pytest.raises(ValueError, match="offset"):
+        desc.create_flat_view([{0, 1}])
+
+
 if __name__ == "__main__":
+    test_flat_view()
+    test_flat_view_refused()
     test_strides()
     test_strides_alignment()
     test_numpy_integral_properties()
