@@ -26,6 +26,7 @@ from dace.transformation.auto.parallelization import (
     MoveLoopsIntoMaps,
 )
 from dace.transformation.auto.wcr_tiling import TileWCRs
+from dace.transformation.passes.flatten_maps import FlattenMaps
 
 
 @properties.make_properties
@@ -124,6 +125,7 @@ class AutoOptimizePass(ppl.Pipeline):
         * Moves loops into maps
         * Tiles maps with write-conflict resolution and streams, and collapses the resulting maps
         * Chooses the fastest implementation of every library node and expands it
+        * Merges map dimensions that traverse memory contiguously
         * Disables OpenMP sections, moves small arrays to the stack, and makes other transients persistent
         * Specializes the SDFG for the given symbol values
 
@@ -250,6 +252,7 @@ class AutoOptimizePass(ppl.Pipeline):
             CollapseOptimizedMaps(validate_all=validate_all),
             SetFastImplementations(device, library_priority, library_blocklist),
             ExpandLibraryNodes(),
+            FlattenMaps(),
             DisableOpenMPSections(),
             MoveSmallArraysToStack(tile_size),
             MakeTransientsPersistent(device),
