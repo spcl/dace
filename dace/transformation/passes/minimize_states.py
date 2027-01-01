@@ -8,6 +8,7 @@ from typing import Any
 
 from dace import SDFG, properties
 from dace.transformation import pass_pipeline as ppl
+from dace.transformation.refusal import Refusal
 from dace.transformation.safe import states
 
 
@@ -28,6 +29,15 @@ class MinimizeStates(ppl.TransactionalPass):
 
     certified = True
 
+    dissolve_regions = properties.Property(
+        dtype=bool,
+        default=False,
+        category="Applicability",
+        desc="Whether to first dissolve the regions that only group a sequence of blocks (plain regions, named "
+        "regions and the regions of function calls), so that the states inside of them and around them can become "
+        "one. What such a region says (its label, the arguments of the call) is lost.",
+    )
+
     def should_reapply(self, modified: ppl.Modifies) -> bool:
         return bool(modified & (ppl.Modifies.CFG | ppl.Modifies.Nodes | ppl.Modifies.Memlets))
 
@@ -44,6 +54,10 @@ class MinimizeStates(ppl.TransactionalPass):
         removed = 0
         changed = False
         for nested in list(sdfg.all_sdfgs_recursive()):
+            if self.dissolve_regions:
+                for region in list(nested.all_control_flow_regions()):
+                    if region is not nested and not isinstance(states.dissolve_region(region), Refusal):
+                        changed = True
             sizes = {state: state.number_of_nodes() for state in nested.states()}
             for region in list(nested.all_control_flow_regions()):
                 removed += states.minimize_states(region)

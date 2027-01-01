@@ -35,7 +35,16 @@ from dace import SDFG, Memlet, SDFGState, data
 from dace.sdfg import graph as gr
 from dace.sdfg import nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
+from dace.sdfg.state import (
+    BreakBlock,
+    ContinueBlock,
+    ControlFlowBlock,
+    ControlFlowRegion,
+    FunctionCallRegion,
+    NamedRegion,
+    ReturnBlock,
+    StateSubgraphView,
+)
 from dace.transformation.passes.analysis import analysis
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe.composition import atom
@@ -881,6 +890,68 @@ def merge_states(first: SDFGState, second: SDFGState) -> bool | Refusal:
             return Refusal("A node of the second state belongs to no computation", node)
         second.remove_node(node)
     return remove_empty_state(second)
+
+
+#: The kinds of control flow regions that only group the blocks inside of them.
+GROUPING_REGIONS = (ControlFlowRegion, NamedRegion, FunctionCallRegion)
+
+
+@atom
+def dissolve_region(region: ControlFlowRegion) -> list[ControlFlowBlock] | Refusal:
+    """
+    Takes a control flow region that only groups a sequence of blocks out of the program: its blocks take its place
+    in the region around it.
+
+    A plain region, a named region and the region of a function call run their blocks and do nothing else. If the
+    blocks follow each other unconditionally, the region is entered at its first block and left after its last
+    one, which is what the edges that led to the region and away from it say once they lead to the first block and
+    away from the last one.
+
+    What the region said about the program is lost: its label and, for the region of a function call, the arguments
+    of the call. Nothing of the program depends on them, but a tool that reads them no longer finds them, which is
+    why nothing dissolves regions unless it is asked to.
+
+    :param region: The region.
+    :return: The blocks that were inside of the region, in their order, or the reason for which the region stays.
+    """
+    if type(region) not in GROUPING_REGIONS:
+        return Refusal("The region does more than group its blocks", region, type(region).__name__)
+    parent = region.parent_graph
+    if not isinstance(parent, ControlFlowRegion):
+        return Refusal("The region is not a block of a control flow region", region)
+    if region.number_of_nodes() == 0:
+        return Refusal("The region has no blocks", region)
+    if any(edge.dst is region for edge in parent.out_edges(region)):
+        return Refusal("The region has an edge to itself", region)
+
+    sequence: list[ControlFlowBlock] = [region.start_block]
+    while True:
+        last = sequence[-1]
+        if isinstance(last, (BreakBlock, ContinueBlock, ReturnBlock)):
+            return Refusal("A block of the region ends a loop iteration or the program", region, last)
+        leaving = region.out_edges(last)
+        if not leaving:
+            break
+        if len(leaving) != 1 or not leaving[0].data.is_unconditional():
+            return Refusal("The blocks of the region do not follow each other unconditionally", region, last)
+        if any(leaving[0].dst is block for block in sequence):
+            return Refusal("The blocks of the region form a cycle", region, leaving[0].dst)
+        sequence.append(leaving[0].dst)
+    if len(sequence) != region.number_of_nodes() or region.number_of_edges() != len(sequence) - 1:
+        return Refusal("The blocks of the region are not one sequence", region)
+
+    is_start_block = parent.start_block is region
+    for index, block in enumerate(sequence):
+        parent.add_node(block, is_start_block=is_start_block and index == 0, ensure_unique_name=True)
+    for edge in region.edges():
+        parent.add_edge(edge.src, edge.dst, edge.data)
+    for edge in parent.in_edges(region):
+        parent.add_edge(edge.src, sequence[0], edge.data)
+    for edge in parent.out_edges(region):
+        parent.add_edge(sequence[-1], edge.dst, edge.data)
+    parent.remove_node(region)
+    parent.reset_cfg_list()
+    return sequence
 
 
 def chains_of_states(region: ControlFlowRegion) -> list[list[SDFGState]]:

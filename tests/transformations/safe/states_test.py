@@ -6,9 +6,11 @@ import numpy
 import dace
 from dace import SDFG, InterstateEdge, Memlet, SDFGState, serialize
 from dace.sdfg import nodes
+from dace.sdfg.state import ConditionalBlock, ControlFlowRegion, LoopRegion, NamedRegion
 from dace.transformation import safe
 from dace.transformation.safe.states import (
     computations,
+    dissolve_region,
     merge_states,
     minimize_states,
     move_to_earliest_state,
@@ -652,6 +654,106 @@ def test_merge_states_moves_nested_sdfgs():
     assert numpy.allclose(outputs["D"], 5 * A)
 
 
+def make_program_with_a_region(name: str, region_first: bool = False) -> tuple[SDFG, NamedRegion]:
+    """
+    Builds ``B = 2 * A`` in a state, then ``C = B + 1`` and ``D = 3 * C`` in the two states of a named region, then
+    ``B = D - 1`` in a last state.
+
+    :param name: The name of the SDFG.
+    :param region_first: If True, the first state is left out and the region is the start block (it reads ``B``).
+    :return: The SDFG and the region.
+    """
+    sdfg = SDFG(name)
+    for container in ("A", "B", "C", "D"):
+        sdfg.add_array(container, [N], dace.float64)
+    region = NamedRegion("group")
+    sdfg.add_node(region, is_start_block=region_first)
+    if not region_first:
+        first = sdfg.add_state("double", is_start_block=True)
+        add_elementwise(first, "double", "A", "B", "2 * value")
+        sdfg.add_edge(first, region, InterstateEdge())
+    increment = region.add_state("increment", is_start_block=True)
+    add_elementwise(increment, "increment", "B", "C", "value + 1")
+    triple = region.add_state("triple")
+    add_elementwise(triple, "triple", "C", "D", "3 * value")
+    region.add_edge(increment, triple, InterstateEdge(assignments={"passed": "1"}))
+    last = sdfg.add_state("decrement")
+    add_elementwise(last, "decrement", "D", "B", "value - 1")
+    sdfg.add_edge(region, last, InterstateEdge())
+    sdfg.validate()
+    return sdfg, region
+
+
+def run_program_with_a_region(sdfg: SDFG, region_first: bool = False) -> None:
+    sdfg.validate()
+    A = numpy.random.default_rng(9).random(6)
+    B = numpy.full(6, 4.0)
+    outputs = {name: numpy.zeros(6) for name in ("C", "D")}
+    sdfg(A=A, B=B, N=6, **outputs)
+    start = numpy.full(6, 4.0) if region_first else 2 * A
+    assert numpy.allclose(outputs["C"], start + 1)
+    assert numpy.allclose(outputs["D"], 3 * (start + 1))
+    assert numpy.allclose(B, 3 * (start + 1) - 1)
+
+
+def test_dissolve_region():
+    for region_first in (False, True):
+        sdfg, region = make_program_with_a_region(f"dissolve_region_{int(region_first)}", region_first)
+        run_program_with_a_region(sdfg, region_first)
+        before = serialize.dumps(sdfg.to_json())
+        with safe.Transaction(sdfg, check_rollback=True) as transaction:
+            assert isinstance(dissolve_region(region), list)
+            transaction.rollback()
+        assert serialize.dumps(sdfg.to_json()) == before
+        assert region.parent_graph is sdfg and all(block.parent_graph is region for block in region.nodes())
+
+        blocks = dissolve_region(region)
+        assert [block.label for block in blocks] == ["increment", "triple"]
+        assert all(isinstance(block, SDFGState) and block.parent_graph is sdfg for block in sdfg.nodes())
+        assert sdfg.start_block.label == ("increment" if region_first else "double")
+        assert sdfg.edges_between(blocks[0], blocks[1])[0].data.assignments == {"passed": "1"}
+        run_program_with_a_region(sdfg, region_first)
+
+        # Without the region between them, the states become one
+        minimize_states(sdfg)
+        assert sdfg.number_of_nodes() < (3 if region_first else 4)
+        run_program_with_a_region(sdfg, region_first)
+
+
+def test_dissolve_region_refuses():
+    # A loop runs its blocks several times
+    sdfg = SDFG("dissolve_region_refusals")
+    loop = LoopRegion("loop", "i < 4", "i", "i = 0", "i = i + 1")
+    sdfg.add_node(loop, is_start_block=True)
+    loop.add_state("body", is_start_block=True)
+    assert "does more than group its blocks" in str(dissolve_region(loop))
+    assert "does more than group its blocks" in str(dissolve_region(sdfg))
+
+    # The branch of a conditional block is not entered through edges
+    conditional = ConditionalBlock("choice")
+    sdfg.add_node(conditional)
+    sdfg.add_edge(loop, conditional, InterstateEdge())
+    branch = ControlFlowRegion("branch", sdfg=sdfg)
+    conditional.add_branch(dace.properties.CodeBlock("i > 2"), branch)
+    branch.add_state("taken", is_start_block=True)
+    assert "not a block of a control flow region" in str(dissolve_region(branch))
+
+    # Blocks that do not always follow each other
+    sdfg, region = make_program_with_a_region("dissolve_region_with_a_condition")
+    region.edges()[0].data.condition = dace.properties.CodeBlock("N > 2")
+    before = serialize.dumps(sdfg.to_json())
+    assert "do not follow each other unconditionally" in str(dissolve_region(region))
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    # A block that ends the program
+    sdfg, region = make_program_with_a_region("dissolve_region_with_a_return")
+    returning = region.add_return("leave")
+    region.add_edge(region.nodes()[1], returning, InterstateEdge())
+    before = serialize.dumps(sdfg.to_json())
+    assert "ends a loop iteration or the program" in str(dissolve_region(region))
+    assert serialize.dumps(sdfg.to_json()) == before
+
+
 if __name__ == "__main__":
     test_merge_states_joins_writer_and_reader()
     test_merge_states_with_a_container_that_both_only_read()
@@ -674,3 +776,5 @@ if __name__ == "__main__":
     test_merge_states_refuses_other_control_flow()
     test_merge_states_refuses_side_effects_in_both_states()
     test_merge_states_moves_nested_sdfgs()
+    test_dissolve_region()
+    test_dissolve_region_refuses()

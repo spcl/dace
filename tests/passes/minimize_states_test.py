@@ -7,8 +7,10 @@ import numpy
 
 import dace
 from dace import SDFG
+from dace.sdfg.state import FunctionCallRegion
 from dace.transformation.interstate import StateFusion
 from dace.transformation.passes.minimize_states import MinimizeStates
+from dace.transformation.safe.composition import checking_direct_changes
 
 N = dace.symbol("N")
 
@@ -81,7 +83,55 @@ def test_minimize_states_pass_in_nested_sdfg():
     assert numpy.allclose(B, A * 2.0 + 1.0)
 
 
+@dace.program
+def doubled(values: dace.float64[N]):
+    return values * 2.0
+
+
+@dace.program
+def calling_program(A: dace.float64[N], B: dace.float64[N]):
+    twice = doubled(A)
+    B[:] = twice + 1.0
+
+
+def test_minimize_states_pass_dissolves_regions_on_request():
+    """The states of a function call only join the states around the call if the region of the call is dissolved."""
+
+    def function_call_regions(sdfg: SDFG) -> int:
+        return sum(
+            isinstance(region, FunctionCallRegion)
+            for nested in sdfg.all_sdfgs_recursive()
+            for region in nested.all_control_flow_regions()
+        )
+
+    def run(sdfg: SDFG) -> None:
+        sdfg.validate()
+        A = numpy.random.default_rng(3).random(7)
+        B = numpy.zeros(7)
+        sdfg(A=A, B=B, N=7)
+        assert numpy.allclose(B, A * 2.0 + 1.0)
+
+    kept = calling_program.to_sdfg(simplify=False)
+    kept.name = "minimize_states_keeps_regions"
+    assert function_call_regions(kept) > 0
+    MinimizeStates().apply_pass(kept, {})
+    assert function_call_regions(kept) > 0
+    run(kept)
+
+    dissolved = calling_program.to_sdfg(simplify=False)
+    dissolved.name = "minimize_states_dissolves_regions"
+    minimize = MinimizeStates()
+    minimize.dissolve_regions = True
+    with checking_direct_changes() as direct_changes:
+        assert minimize.apply_pass(dissolved, {}) is not None
+    assert direct_changes == []
+    assert function_call_regions(dissolved) == 0
+    assert len(list(dissolved.states())) < len(list(kept.states()))
+    run(dissolved)
+
+
 if __name__ == "__main__":
     test_minimize_states_pass()
     test_minimize_states_pass_matches_state_fusion()
     test_minimize_states_pass_in_nested_sdfg()
+    test_minimize_states_pass_dissolves_regions_on_request()
