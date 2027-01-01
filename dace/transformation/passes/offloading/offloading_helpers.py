@@ -14,9 +14,6 @@ from dace.sdfg.graph import Edge
 from dace.sdfg.state import ConditionalBlock, ControlFlowBlock, LoopRegion
 from dace.transformation.passes.move_array_out_of_kernel import Scope, find_kernel
 
-#: The Python frontend connects callbacks to ``__pystate`` with these connectors to keep them in order.
-PYSTATE_CONNECTORS = frozenset({"__istate", "__ostate"})
-
 
 def callback_symbol_names(sdfg: SDFG) -> OrderedSet[str]:
     """The names of the ``dace.callback`` symbols in ``sdfg`` and its nested SDFGs."""
@@ -32,9 +29,9 @@ def is_callback_tasklet(node: nodes.Node, callbacks: OrderedSet[str]) -> bool:
     """Checks for a tasklet that calls back into Python. Only the host can run it."""
     if not isinstance(node, nodes.Tasklet):
         return False
-    if PYSTATE_CONNECTORS.intersection(node.in_connectors) or PYSTATE_CONNECTORS.intersection(node.out_connectors):
-        return True
-    return bool(symbolic.symbols_in_code(node.code.as_string, callbacks))
+    # The Python frontend keeps callbacks in order through these connectors
+    ordered = {"__istate", "__ostate"} & (node.in_connectors.keys() | node.out_connectors.keys())
+    return bool(ordered or symbolic.symbols_in_code(node.code.as_string, callbacks))
 
 
 def is_kernel(node: nodes.Node) -> bool:
@@ -46,7 +43,7 @@ def is_kernel(node: nodes.Node) -> bool:
 
 def kernels_of(state: SDFGState) -> list[nodes.MapEntry | nodes.LibraryNode]:
     """The kernels of ``state``. A map entry stands for its map."""
-    return [node for node in state.scope_children()[None] if is_kernel(node) and not isinstance(node, nodes.ExitNode)]
+    return [node for node in state.scope_children()[None] if is_kernel(node)]
 
 
 def interstate_code(edge: Edge) -> list[ast.AST]:
@@ -109,13 +106,13 @@ def is_array(data_name: str, sdfg: SDFG) -> bool:
     desc = sdfg.arrays[data_name]
     return (
         isinstance(desc, data.Array)
-        and not isinstance(desc, (data.View, data.Structure, data.ContainerArray))
+        and not isinstance(desc, (data.View, data.ContainerArray))
         and data_name not in sdfg.constants
     )
 
 
-def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
-    """The arrays and scalars that a kernel writes and that other code can read."""
+def scalars_written_by_kernels(sdfg: SDFG) -> OrderedSet[str]:
+    """The scalars that a kernel writes and that other code can read."""
     touching = kernels_touching(sdfg)
     written: OrderedSet[str] = OrderedSet()
     for state in sdfg.states():
@@ -124,11 +121,11 @@ def data_written_by_device_code(sdfg: SDFG) -> OrderedSet[str]:
                 if edge.data.is_empty() or not isinstance(edge.dst, nodes.AccessNode):
                     continue
                 access = sdutil.get_last_view_node(state, edge.dst) or edge.dst
-                if is_array(access.data, sdfg) or isinstance(access.desc(sdfg), data.Scalar):
+                if isinstance(access.desc(sdfg), data.Scalar):
                     written.add(access.data)
         scopes = state.scope_dict()
         for node in state.data_nodes():
-            if node.has_writes(state) and len(touching[node.data]) > 1:
+            if isinstance(node.desc(sdfg), data.Scalar) and node.has_writes(state) and len(touching[node.data]) > 1:
                 if find_kernel(scopes, scopes[node], state, None) is not None:
                     written.add(node.data)
     return written

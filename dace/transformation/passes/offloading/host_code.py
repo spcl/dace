@@ -56,20 +56,15 @@ def nodes_kept_on_host(sdfg: SDFG, host_maps: OrderedSet[str], host_data: Ordere
     for state in sdfg.states():
         names = helpers.with_views(state, host_data)
         for node in state.scope_children()[None]:
-            if not isinstance(node, (nodes.CodeNode, nodes.MapEntry)):
-                continue
             if isinstance(node, nodes.MapEntry):
-                used = locations.used_by_kernel(state, node)
-                edges = [*state.in_edges(node), *state.out_edges(state.exit_node(node))]
+                used, end = locations.used_by_kernel(state, node), state.exit_node(node)
+            elif isinstance(node, nodes.CodeNode):
+                used, end = locations.used_by_node(state, node), node
             else:
-                used = locations.used_by_node(state, node)
-                edges = state.all_edges(node)
+                continue
+            edges = [*state.in_edges(node), *state.out_edges(end)]
             used |= OrderedSet(edge.data.data for edge in edges if not edge.data.is_empty())
-            if (
-                used & names
-                or helpers.is_callback_tasklet(node, callbacks)
-                or (isinstance(node, nodes.MapEntry) and node.guid in host_maps)
-            ):
+            if used & names or helpers.is_callback_tasklet(node, callbacks) or node.guid in host_maps:
                 kept.add(node)
     return kept
 
@@ -104,9 +99,7 @@ def wrap_host_tasklets(sdfg: SDFG, host_nodes: OrderedSet[nodes.Node]) -> bool:
     """
     locations = Locations(sdfg)
     # A scalar that a kernel writes is on the device in every state. The kernel cannot return it to the host by value.
-    written = OrderedSet(
-        name for name in helpers.data_written_by_device_code(sdfg) if isinstance(sdfg.arrays[name], data.Scalar)
-    )
+    written = helpers.scalars_written_by_kernels(sdfg)
     on_device: dict[SDFGState, OrderedSet[str]] = {}
     pending: list[tuple[SDFGState, nodes.Tasklet, OrderedSet[str]]] = []
     in_kernels = {

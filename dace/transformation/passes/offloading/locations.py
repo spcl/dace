@@ -18,6 +18,10 @@ class Wants(NamedTuple):
     gpu: OrderedSet[str]
     cpu: OrderedSet[str]
 
+    def sides(self) -> dict[str, bool]:
+        """The side of each container: True for the device, False for the host."""
+        return {**dict.fromkeys(self.gpu, True), **dict.fromkeys(self.cpu, False)}
+
 
 class Locations:
     """Finds the containers that each state of one SDFG needs on each side."""
@@ -33,7 +37,7 @@ class Locations:
                 side.update(self.used_by_kernel(state, node))
             elif isinstance(node, nodes.Tasklet):
                 side.update(self.used_by_node(state, node))
-            elif not isinstance(node, (nodes.MapExit, nodes.AccessNode)):
+            elif not isinstance(node, nodes.AccessNode):
                 raise NotImplementedError(f"cannot offload {node} in state {state}: a {type(node).__name__}")
         if wants.gpu & wants.cpu:
             raise RuntimeError(

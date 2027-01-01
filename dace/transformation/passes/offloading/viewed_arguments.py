@@ -32,8 +32,8 @@ def inline_nested_sdfgs(sdfg: SDFG) -> int:
 
 
 def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector: str) -> bool:
-    """Passes the container behind the view at ``connector`` to ``nested``, which then creates the view in each state.
-    Returns False without a change if there is no view or if a map in ``nested`` uses it."""
+    """Passes the container behind the view at ``connector`` to ``nested``. Each state inside then creates the view.
+    Returns False and changes nothing if there is no view or if a map in ``nested`` uses it."""
     sdfg, inner = state.sdfg, nested.sdfg
     edges = [*state.in_edges_by_connector(nested, connector), *state.out_edges_by_connector(nested, connector)]
     views = [edge.src if edge.dst is nested else edge.dst for edge in edges]
@@ -46,8 +46,7 @@ def pass_viewed_container(state: SDFGState, nested: nodes.NestedSDFG, connector:
         for edge, view, found in zip(edges, views, view_edges)
     ):
         return False
-    accesses = [(inside, node) for inside in inner.states() for node in inside.data_nodes() if node.data == connector]
-    if any(inside.entry_node(node) is not None for inside, node in accesses):
+    if any(s.entry_node(node) is not None for s in inner.states() for node in s.data_nodes() if node.data == connector):
         return False
 
     viewed = [found.src if edge.dst is nested else found.dst for edge, found in zip(edges, view_edges)]

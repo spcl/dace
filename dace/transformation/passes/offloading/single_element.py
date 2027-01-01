@@ -7,9 +7,8 @@ from ordered_set import OrderedSet
 
 import dace.transformation.passes.offloading.offloading_helpers as helpers
 from dace import Memlet, data, dtypes
-from dace.sdfg import SDFG, SDFGState, nodes
+from dace.sdfg import SDFG, nodes
 from dace.sdfg import utils as sdutil
-from dace.sdfg.graph import MultiConnectorEdge
 from dace.transformation.passes.analysis import FindSingleUseData
 from dace.transformation.passes.length_one_array_scalar_conversion import (
     ConvertScalarsToLengthOneArrays,
@@ -19,43 +18,38 @@ from dace.transformation.passes.length_one_array_scalar_conversion import (
 def device_scalars_to_arrays(sdfg: SDFG) -> None:
     """Turns a scalar into an array of length 1 if a kernel writes it or if it is stored on the device. A kernel takes a
     scalar by value, so its write would be lost."""
-    written = helpers.data_written_by_device_code(sdfg)
+    written = helpers.scalars_written_by_kernels(sdfg)
     names = OrderedSet(
         name
         for name, desc in sdfg.arrays.items()
         if isinstance(desc, data.Scalar) and (name in written or helpers.is_array_stored_on_GPU(sdfg, name))
     )
+    if opaque := [name for name in names if isinstance(sdfg.arrays[name].dtype, dtypes.opaque)]:
+        raise NotImplementedError(f"kernels cannot write the opaque scalars {opaque}")
     if names:
-        opaque = [name for name in names if isinstance(sdfg.arrays[name].dtype, dtypes.opaque)]
-        if opaque:
-            raise NotImplementedError(f"kernels cannot write the opaque scalars {opaque}")
         ConvertScalarsToLengthOneArrays(recursive=False, preserve_abi=True, filter=names).apply_pass(sdfg, {})
-
-
-def stage_on_host(sdfg: SDFG, state: SDFGState, edge: MultiConnectorEdge) -> None:
-    """Copies the element that ``edge`` reads into a new scalar on the host. The target of ``edge`` then reads the
-    scalar."""
-    name, desc = sdfg.add_scalar(
-        f"host_{edge.dst_conn}",
-        sdfg.arrays[edge.data.data].dtype,
-        transient=True,
-        storage=dtypes.StorageType.Default,
-        find_new_name=True,
-    )
-    staged = state.add_access(name)
-    state.remove_edge(edge)
-    state.add_edge(edge.src, edge.src_conn, staged, None, deepcopy(edge.data))
-    state.add_edge(staged, None, edge.dst, edge.dst_conn, Memlet.from_array(name, desc))
 
 
 def stage_kernel_ranges_on_host(sdfg: SDFG) -> None:
     """Copies the range of each kernel to the host if it is stored on the device. The host needs it for the launch."""
     for state in sdfg.states():
         for node in state.scope_children()[None]:
-            if isinstance(node, nodes.MapEntry):
-                for edge in sdutil.dynamic_map_inputs(state, node):
-                    if helpers.is_array_stored_on_GPU(sdfg, edge.data.data):
-                        stage_on_host(sdfg, state, edge)
+            if not isinstance(node, nodes.MapEntry):
+                continue
+            for edge in sdutil.dynamic_map_inputs(state, node):
+                if not helpers.is_array_stored_on_GPU(sdfg, edge.data.data):
+                    continue
+                name, desc = sdfg.add_scalar(
+                    f"host_{edge.dst_conn}",
+                    sdfg.arrays[edge.data.data].dtype,
+                    transient=True,
+                    storage=dtypes.StorageType.Default,
+                    find_new_name=True,
+                )
+                staged = state.add_access(name)
+                state.remove_edge(edge)
+                state.add_edge(edge.src, edge.src_conn, staged, None, deepcopy(edge.data))
+                state.add_edge(staged, None, edge.dst, edge.dst_conn, Memlet.from_array(name, desc))
 
 
 def read_elements_in_kernels(sdfg: SDFG) -> None:

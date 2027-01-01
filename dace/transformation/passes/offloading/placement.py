@@ -64,8 +64,9 @@ class Placement:
             for name, desc in sdfg.arrays.items()
             if not desc.transient and helpers.is_array(name, sdfg)
         }
-        # These containers keep their storage. Code generation picks the storage of a transient that only one kernel
-        # uses. No kernel uses the others, which are in shared memory or registers.
+        # The pass never moves these containers:
+        # * A transient that only one kernel uses. Code generation picks its storage.
+        # * Shared memory and registers that no state needs on the device.
         touching = helpers.kernels_touching(sdfg)
         on_device = OrderedSet(name for state_wants in wants.values() for name in state_wants.gpu)
         self.scope_local = OrderedSet(
@@ -81,8 +82,8 @@ class Placement:
         )
         self.fixed_storage = OrderedSet(self.scope_local)
         self.copies: list[Copy] = []
-        # The first copy of an argument runs at the entry of the SDFG if no loop or branch comes earlier. No copy then
-        # separates two kernels, as ``GPUPersistentKernel`` requires.
+        # An argument is copied at the entry of the SDFG if no loop or branch comes before its first use.
+        # ``GPUPersistentKernel`` needs kernels without copies between them.
         self.seen: OrderedSet[str] = OrderedSet()
         self.at_entry = True
         # The home of a transient that outlives the call is the side of its first use.
@@ -104,7 +105,7 @@ class Placement:
 
     def walk(self, region: ControlFlowRegion, where: Where, loop_entry: Where) -> tuple[Where | None, ControlFlowBlock]:
         """Visits the blocks of ``region``. ``where`` holds the sides at its start, ``loop_entry`` those at the start of
-        the loop around it. Returns the last block and the sides at the end, which are None if no path gets there."""
+        the loop around it. Returns the sides at the end and the last block. The sides are None if no path reaches the end."""
         blocks = list(region.bfs_nodes())
         current: Where | None = where
         for index, block in enumerate(blocks):
@@ -136,13 +137,12 @@ class Placement:
 
     def visit_state(self, region: ControlFlowRegion, state: SDFGState, where: Where) -> None:
         wants = self.wants[state]
-        targets: Where = {**dict.fromkeys(wants.gpu, True), **dict.fromkeys(wants.cpu, False)}
         for name in wants.gpu:
             accesses = [node for node in state.data_nodes() if node.data == name]
             if where.get(name) is False and len(accesses) == 1 and state.out_degree(accesses[0]) == 0:
                 if overwrites_all_elements(state, accesses[0]):
                     where[name] = True  # the kernel needs no old values, so no copy
-        self.move(where, targets, region, state, before=True)
+        self.move(where, wants.sides(), region, state, before=True)
         self.seen |= OrderedSet(node.data for node in state.data_nodes())
         self.twins.rename_in_state(state, where)
 
@@ -175,7 +175,7 @@ class Placement:
         for _, end, _ in exits:
             for name, on_gpu in self.homes(end).items():
                 meeting.setdefault(name, on_gpu)
-        # A path that never used a container left it at home. Copies outside every map may have filled it there.
+        # A container that an arm never used is at home. It may hold data there, so it moves to where the others meet.
         for arm, end, last in exits:
             self.restore({**self.homes(meeting), **end}, meeting, arm, last, before=False)
         return meeting
@@ -186,11 +186,8 @@ class Placement:
             for name in self.edge_reads(region, block):
                 entry.setdefault(name, False)
             if isinstance(block, SDFGState):
-                wants = self.wants[block]
-                for name in wants.gpu:
-                    entry.setdefault(name, True)
-                for name in wants.cpu:
-                    entry.setdefault(name, False)
+                for name, on_gpu in self.wants[block].sides().items():
+                    entry.setdefault(name, on_gpu)
                 continue
             for name in helpers.header_reads(self.sdfg, block):
                 entry.setdefault(name, False)
