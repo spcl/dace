@@ -38,14 +38,16 @@ class Transaction:
     :param check_rollback: If True, a rollback compares the serialized SDFG with the one at the beginning, and raises
                            :class:`RollbackError` if they differ: some change was not reported. This serializes the
                            whole SDFG twice and is meant for tests and for debugging.
+    :param vouched: True if the code in the block is a safe change. :meth:`direct_changes` of the transactions
+                    around this one then leaves out what the block changes.
     """
 
-    def __init__(self, sdfg: SDFG | None = None, check_rollback: bool = False) -> None:
+    def __init__(self, sdfg: SDFG | None = None, check_rollback: bool = False, vouched: bool = False) -> None:
         if check_rollback and sdfg is None:
             raise ValueError("A transaction needs the SDFG to check a rollback")
         self.sdfg = sdfg
         self.check_rollback = check_rollback
-        self.journal = journal.Journal()
+        self.journal = journal.Journal(vouched)
         self.serialized_at_beginning: str | None = None
 
     def root(self) -> SDFG:
@@ -97,6 +99,16 @@ class Transaction:
         :return: The reported objects.
         """
         return self.journal.touched()
+
+    def direct_changes(self) -> list[Any]:
+        """
+        Lists the objects that were reported as changed since the transaction began (or since its last rollback)
+        by code that is not a safe change: everything that was not changed inside of a transaction that vouches
+        for its changes.
+
+        :return: The objects, in the order of their first such report.
+        """
+        return self.journal.unvouched()
 
     def rollback(self) -> None:
         """

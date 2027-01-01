@@ -38,7 +38,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import ControlFlowRegion, StateSubgraphView
 from dace.transformation.passes.analysis import analysis
 from dace.transformation.refusal import Refusal
-from dace.transformation.safe.composition import transactional
+from dace.transformation.safe.composition import atom
 
 
 class ReferenceTargets:
@@ -582,7 +582,7 @@ def independence_refusal(uses: StateUses, move: Move) -> Refusal | None:
     return None
 
 
-@transactional
+@atom
 def place_computation(first: SDFGState, move: Move, uses: StateUses) -> bool | Refusal:
     """
     Takes a computation out of its state and puts it at the end of a state that runs earlier, after everything in
@@ -683,7 +683,7 @@ def place_computation(first: SDFGState, move: Move, uses: StateUses) -> bool | R
     return True
 
 
-@transactional
+@atom
 def move_to_prior_state(
     state: SDFGState, computation: Computation, prior_uses: StateUses | None = None
 ) -> bool | Refusal:
@@ -721,7 +721,7 @@ def move_to_prior_state(
     return place_computation(edge.src, move, prior_uses if prior_uses is not None else StateUses(edge.src))
 
 
-@transactional
+@atom
 def move_to_earliest_state(
     state: SDFGState, computation: Computation, uses: dict[SDFGState, StateUses] | None = None
 ) -> SDFGState | Refusal:
@@ -780,7 +780,7 @@ def move_to_earliest_state(
     return landing
 
 
-@transactional
+@atom
 def remove_empty_state(state: SDFGState) -> bool | Refusal:
     """
     Takes a state without nodes out of its control flow region. The state before it takes over its outgoing edges.
@@ -802,7 +802,7 @@ def remove_empty_state(state: SDFGState) -> bool | Refusal:
     return True
 
 
-@transactional
+@atom
 def insert_empty_state_before(state: SDFGState, label: str | None = None) -> SDFGState | Refusal:
     """
     Puts a state without nodes before a state. Every edge that led to the state leads to the new one, which
@@ -818,7 +818,7 @@ def insert_empty_state_before(state: SDFGState, label: str | None = None) -> SDF
     return graph.add_state_before(state, label, is_start_block=graph.start_block is state)
 
 
-@transactional
+@atom
 def split_state(state: SDFGState, first_part: list[Computation]) -> SDFGState | Refusal:
     """
     Makes two states of one: a new state before the given one takes the given computations
@@ -842,7 +842,7 @@ def split_state(state: SDFGState, first_part: list[Computation]) -> SDFGState | 
     return before
 
 
-@transactional
+@atom
 def merge_states(first: SDFGState, second: SDFGState) -> bool | Refusal:
     """
     Makes one state of two states that always run one after the other: every computation of the second state moves
@@ -906,7 +906,7 @@ def chains_of_states(region: ControlFlowRegion) -> list[list[SDFGState]]:
     return chains
 
 
-@transactional
+@atom
 def minimize_states(region: ControlFlowRegion) -> int:
     """
     Moves every computation of the chains of states of a control flow region into the earliest state that it can

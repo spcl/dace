@@ -23,7 +23,7 @@ from dace.sdfg import graph, nodes, propagation
 from dace.transformation import helpers
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import containers, maps, occurrences
-from dace.transformation.safe.composition import transactional
+from dace.transformation.safe.composition import atom
 
 
 def unit_step_dimension(map_entry: nodes.MapEntry, parameter: str) -> tuple[int, sympy.Basic, sympy.Basic] | Refusal:
@@ -109,7 +109,7 @@ def propagate_outer_memlets(state: SDFGState, map_entry: nodes.MapEntry) -> None
             )
 
 
-@transactional
+@atom
 def split_map_range(
     state: SDFGState, map_entry: nodes.MapEntry, parameter: str, position: Any
 ) -> tuple[nodes.MapEntry, nodes.MapEntry] | Refusal:
@@ -230,7 +230,7 @@ def same_signatures(first: dict[Any, dict[str, Any]], second: dict[Any, dict[str
     )
 
 
-@transactional
+@atom
 def merge_map_ranges(
     state: SDFGState, first_entry: nodes.MapEntry, second_entry: nodes.MapEntry, parameter: str
 ) -> bool | Refusal:
@@ -318,7 +318,7 @@ def merge_map_ranges(
     return True
 
 
-@transactional
+@atom
 def reparametrize_map_dimension(
     state: SDFGState,
     map_entry: nodes.MapEntry,
@@ -391,7 +391,7 @@ def reparametrize_map_dimension(
     return new_parameter
 
 
-@transactional
+@atom
 def remove_empty_map(state: SDFGState, map_entry: nodes.MapEntry) -> bool | Refusal:
     """
     Removes a map whose range is known to have no point, with its body: it runs nothing. Access nodes that only the

@@ -42,9 +42,19 @@ class Journal:
     returns to the moment at which the child was opened, and closing it hands its log to the parent.
     """
 
-    __slots__ = ("log", "recorded", "ordered", "parent", "token")
+    __slots__ = (
+        "log",
+        "recorded",
+        "ordered",
+        "parent",
+        "token",
+        "vouched",
+        "vouched_spans",
+        "vouched_objects",
+        "reported_again",
+    )
 
-    def __init__(self) -> None:
+    def __init__(self, vouched: bool = False) -> None:
         #: The reported changes, oldest first. An entry holds the objects it refers to, which keeps them alive and
         #: their identities unique.
         self.log: list[tuple[Any, ...]] = []
@@ -54,6 +64,15 @@ class Journal:
         self.ordered: set[int] = set()
         self.parent: Journal | None = None
         self.token: contextvars.Token | None = None
+        #: True if the code that opened the journal vouches for every change that is reported while it is open.
+        self.vouched = vouched
+        #: The parts of the log (first index, index after the last) that vouched journals handed over when they
+        #: closed, in the order of the log.
+        self.vouched_spans: list[tuple[int, int]] = []
+        #: The identities of the objects whose state only vouched journals recorded.
+        self.vouched_objects: set[int] = set()
+        #: Objects that were reported to this journal after a vouched journal had recorded their state.
+        self.reported_again: list[Any] = []
 
     def touch(self, element: Any) -> None:
         """
@@ -65,6 +84,9 @@ class Journal:
         """
         key = id(element)
         if key in self.recorded:
+            if self.vouched_objects and key in self.vouched_objects:
+                self.vouched_objects.discard(key)
+                self.reported_again.append(element)
             return
         if isinstance(element, dict):
             # A plain dictionary keeps the order of the items, and copying into one is the fastest way to record them
@@ -127,6 +149,25 @@ class Journal:
         """
         return id(element) in self.recorded
 
+    def unvouched(self) -> list[Any]:
+        """
+        Lists the objects and collections that were reported as changed outside of vouched journals, since this
+        journal was opened or last rolled back.
+
+        :return: The objects, each once, in the order of their first such report.
+        """
+        found: dict[int, Any] = {}
+        position = 0
+        for begin, end in self.vouched_spans:
+            for entry in self.log[position:begin]:
+                found.setdefault(id(entry[1]), entry[1])
+            position = end
+        for entry in self.log[position:]:
+            found.setdefault(id(entry[1]), entry[1])
+        for element in self.reported_again:
+            found.setdefault(id(element), element)
+        return list(found.values())
+
     def touched(self) -> list[Any]:
         """
         Lists the objects whose state this journal recorded, in the order of their first report. These are the
@@ -163,6 +204,9 @@ class Journal:
         self.log.clear()
         self.recorded.clear()
         self.ordered.clear()
+        self.vouched_spans.clear()
+        self.vouched_objects.clear()
+        self.reported_again.clear()
 
     def open(self) -> None:
         """Makes this journal the one that receives the reports of the current context."""
@@ -191,12 +235,26 @@ class Journal:
         if self.parent is not None:
             # An object that only this journal recorded did not change in the parent before, so the record also
             # holds for the parent. The same goes for the order of keys.
+            # What a vouched journal recorded is vouched for in the parent; another journal passes on what the
+            # vouched journals below it recorded.
+            first = len(self.parent.log)
+            new_objects = self.recorded - self.parent.recorded
+            if self.vouched:
+                self.parent.vouched_spans.append((first, first + len(self.log)))
+                self.parent.vouched_objects |= new_objects
+            else:
+                self.parent.vouched_spans.extend((first + begin, first + end) for begin, end in self.vouched_spans)
+                self.parent.vouched_objects |= self.vouched_objects & new_objects
+                self.parent.reported_again.extend(self.reported_again)
             self.parent.log.extend(self.log)
             self.parent.recorded |= self.recorded
             self.parent.ordered |= self.ordered
         self.log.clear()
         self.recorded.clear()
         self.ordered.clear()
+        self.vouched_spans.clear()
+        self.vouched_objects.clear()
+        self.reported_again.clear()
         self.parent = None
 
 

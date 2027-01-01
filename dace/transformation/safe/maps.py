@@ -32,10 +32,10 @@ from dace.sdfg import nodes, propagation
 from dace.sdfg import utils as sdutil
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import names, occurrences
-from dace.transformation.safe.composition import transactional
+from dace.transformation.safe.composition import atom
 
 
-@transactional
+@atom
 def permute_map_dimensions(state: SDFGState, map_entry: nodes.MapEntry, parameters: list[str]) -> bool | Refusal:
     """
     Reorders the dimensions of a map.
@@ -59,7 +59,7 @@ def permute_map_dimensions(state: SDFGState, map_entry: nodes.MapEntry, paramete
     return True
 
 
-@transactional
+@atom
 def merge_nested_maps(
     state: SDFGState, outer_entry: nodes.MapEntry, inner_entry: nodes.MapEntry
 ) -> nodes.MapEntry | Refusal:
@@ -126,7 +126,7 @@ def directly_nested_map(state: SDFGState, outer_entry: nodes.MapEntry) -> nodes.
     return inner_entry
 
 
-@transactional
+@atom
 def expand_map_dimensions(
     state: SDFGState, map_entry: nodes.MapEntry, dimensions_per_map: Sequence[int]
 ) -> list[nodes.MapEntry] | Refusal:
@@ -236,7 +236,7 @@ def expand_map_dimensions(
     return [map_entry, *entries]
 
 
-@transactional
+@atom
 def split_map(
     state: SDFGState, map_entry: nodes.MapEntry, outer_dimensions: int
 ) -> tuple[nodes.MapEntry, nodes.MapEntry] | Refusal:
@@ -260,7 +260,7 @@ def split_map(
     return outer_entry, inner_entry
 
 
-@transactional
+@atom
 def interchange_maps(
     state: SDFGState, outer_entry: nodes.MapEntry, inner_entry: nodes.MapEntry
 ) -> tuple[nodes.MapEntry, nodes.MapEntry] | Refusal:
@@ -358,7 +358,7 @@ def remove_dimensions(map_entry: nodes.MapEntry, parameters: Sequence[str]) -> N
         outer_map.schedule = schedule.replace(collapse=len(kept))
 
 
-@transactional
+@atom
 def remove_singleton_map_dimensions(
     state: SDFGState, map_entry: nodes.MapEntry, parameters: Sequence[str]
 ) -> bool | Refusal:
@@ -431,7 +431,7 @@ def remove_scope_nodes(state: SDFGState, map_entry: nodes.MapEntry) -> None:
             state.add_edge(source, None, destination, None, Memlet())
 
 
-@transactional
+@atom
 def remove_single_iteration_map(state: SDFGState, map_entry: nodes.MapEntry) -> bool | Refusal:
     """
     Removes a map that runs its body exactly once: the body gets the value of the parameter in its place and becomes
@@ -454,7 +454,7 @@ def remove_single_iteration_map(state: SDFGState, map_entry: nodes.MapEntry) -> 
     return True
 
 
-@transactional
+@atom
 def strip_mine_dimension(
     state: SDFGState,
     map_entry: nodes.MapEntry,
@@ -595,7 +595,7 @@ def strip_mine_dimension(
     return outer_entry
 
 
-@transactional
+@atom
 def tile_map(
     state: SDFGState, map_entry: nodes.MapEntry, tile_sizes: Mapping[str, symbolic.SymbolicType | int | str]
 ) -> nodes.MapEntry | Refusal:
@@ -629,7 +629,7 @@ def tile_map(
     return tiles_entry
 
 
-@transactional
+@atom
 def remove_all_singleton_map_dimensions(state: SDFGState, map_entry: nodes.MapEntry) -> bool | Refusal:
     """
     Removes every dimension of a map that has a single point, and the map itself if no dimension is left.

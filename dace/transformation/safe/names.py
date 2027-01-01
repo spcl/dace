@@ -19,7 +19,7 @@ from dace.sdfg import utils as sdutil
 from dace.sdfg.state import StateSubgraphView
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import occurrences
-from dace.transformation.safe.composition import transactional
+from dace.transformation.safe.composition import atom
 
 
 def rename_everywhere(sdfg: SDFG, name: str, new_name: str) -> bool | Refusal:
@@ -67,7 +67,7 @@ def rename_everywhere(sdfg: SDFG, name: str, new_name: str) -> bool | Refusal:
     return True
 
 
-@transactional
+@atom
 def rename_container(sdfg: SDFG, name: str, new_name: str) -> bool | Refusal:
     """
     Renames a transient container.
@@ -86,7 +86,7 @@ def rename_container(sdfg: SDFG, name: str, new_name: str) -> bool | Refusal:
     return rename_everywhere(sdfg, name, new_name)
 
 
-@transactional
+@atom
 def rename_symbol(sdfg: SDFG, name: str, new_name: str) -> bool | Refusal:
     """
     Renames a symbol that gets its values inside of the SDFG: a loop variable, a map parameter, or a symbol that
@@ -204,7 +204,7 @@ def is_integer_polynomial(value: sympy.Basic) -> bool:
     return False
 
 
-@transactional
+@atom
 def substitute_definition(edge: graph.Edge, name: str) -> bool | Refusal:
     """
     Puts the value that an edge between blocks assigns to a symbol in the place of the symbol, in the state that

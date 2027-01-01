@@ -42,10 +42,10 @@ from dace.sdfg import graph, nodes
 from dace.sdfg import utils as sdutil
 from dace.transformation.refusal import Refusal
 from dace.transformation.safe import occurrences, states
-from dace.transformation.safe.composition import transactional
+from dace.transformation.safe.composition import atom
 
 
-@transactional
+@atom
 def remove_unused_container(sdfg: SDFG, name: str) -> bool | Refusal:
     """
     Removes a transient container that the SDFG does not use.
@@ -83,7 +83,7 @@ def is_state_level_read(state: SDFGState, node: nodes.Node) -> bool:
     return isinstance(node, nodes.AccessNode) and state.in_degree(node) == 0 and state.entry_node(node) is None
 
 
-@transactional
+@atom
 def merge_read_access_nodes(state: SDFGState, kept: nodes.AccessNode, merged: nodes.AccessNode) -> bool | Refusal:
     """
     Makes one access node of two that stand for the same container, where the state only reads from both.
@@ -110,7 +110,7 @@ def merge_read_access_nodes(state: SDFGState, kept: nodes.AccessNode, merged: no
     return True
 
 
-@transactional
+@atom
 def split_read_access_node(
     state: SDFGState, node: nodes.AccessNode, edges: Sequence[graph.MultiConnectorEdge]
 ) -> nodes.AccessNode | Refusal:
@@ -477,7 +477,7 @@ def make_view(sdfg: SDFG, state: SDFGState, name: str, region: Region) -> Refusa
     return None
 
 
-@transactional
+@atom
 def turn_copy_into_view_of_its_source(sdfg: SDFG, name: str) -> bool | Refusal:
     """
     Makes a transient that is filled by one copy from a region of another container, and then only read, a view of
@@ -524,7 +524,7 @@ def turn_copy_into_view_of_its_source(sdfg: SDFG, name: str) -> bool | Refusal:
     return True
 
 
-@transactional
+@atom
 def turn_copy_into_view_of_its_destination(sdfg: SDFG, name: str) -> bool | Refusal:
     """
     Makes a transient that the program writes and then copies as a whole into a region of another container,
@@ -604,7 +604,7 @@ def turn_copy_into_view_of_its_destination(sdfg: SDFG, name: str) -> bool | Refu
     return True
 
 
-@transactional
+@atom
 def turn_copy_into_view(sdfg: SDFG, name: str) -> bool | Refusal:
     """
     Makes a transient that only holds a copy of a region of another container a view of that region, in whichever
@@ -628,7 +628,7 @@ def turn_copy_into_view(sdfg: SDFG, name: str) -> bool | Refusal:
     )
 
 
-@transactional
+@atom
 def inline_view(sdfg: SDFG, name: str) -> bool | Refusal:
     """
     Takes out a view of a region of another container: every memlet that named the view names the elements of the
@@ -701,7 +701,7 @@ def inline_view(sdfg: SDFG, name: str) -> bool | Refusal:
     return True
 
 
-@transactional
+@atom
 def eliminate_container(sdfg: SDFG, name: str) -> bool | Refusal:
     """
     Eliminates a transient that only holds a copy of a region of another container: the transient becomes a view of
@@ -738,7 +738,7 @@ def shifted_to_origin(subset: subsets.Subset, region: subsets.Range) -> subsets.
     )
 
 
-@transactional
+@atom
 def insert_copy(
     state: SDFGState, edge: graph.MultiConnectorEdge, name: str | None = None
 ) -> nodes.AccessNode | Refusal:

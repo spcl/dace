@@ -6,6 +6,15 @@ A safe change is a function that either changes the program and returns its resu
 :class:`~dace.transformation.refusal.Refusal` and leaves the program as it was. There is no separate test of
 applicability: the function checks its conditions as it goes. A function composes other safe changes by calling them
 and passing a refusal on; whatever it had changed before is undone.
+
+Two decorators make a function all-or-nothing:
+
+* :func:`atom` is for the safe changes of this package. The package vouches for what such a function changes.
+* :func:`transactional` is for everything else: code that is written from safe changes, but may also change the
+  program directly. :func:`checking_direct_changes` shows where it does.
+
+A transformation or pass whose class says that it is ``certified`` must not change the program directly at all;
+:func:`transactional_method` enforces that every time it is applied.
 """
 
 import contextlib
@@ -71,6 +80,79 @@ def validate_after(function: Callable[..., Any], arguments: tuple[Any, ...]) -> 
         failures.append((function.__name__, error))
 
 
+#: While direct changes are checked: the code that changed a program outside of a safe change, with what it changed.
+direct_changes: contextvars.ContextVar[list[tuple[str, Any]] | None] = contextvars.ContextVar(
+    "dace_direct_changes", default=None
+)
+
+#: True while a direct change is an error and not only reported.
+direct_changes_are_errors: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "dace_direct_changes_are_errors", default=False
+)
+
+
+class UncertifiedChangeError(RuntimeError):
+    """
+    Code that may only change a program through safe changes changed it directly.
+
+    :param name: The name of the code.
+    :param changed: The objects that it changed directly.
+    """
+
+    def __init__(self, name: str, changed: list[Any]) -> None:
+        listed = ", ".join(f"{type(element).__name__} {element!r}"[:80] for element in changed[:5])
+        more = "" if len(changed) <= 5 else f" and {len(changed) - 5} more"
+        super().__init__(f"{name} changed the program outside of safe changes: {listed}{more}")
+        self.name = name
+        self.changed = changed
+
+
+@contextlib.contextmanager
+def checking_direct_changes(strict: bool = False) -> Iterator[list[tuple[str, Any]]]:
+    """
+    Collects the changes that transactional code makes to a program outside of safe changes, inside the ``with``
+    block: direct calls of the methods of SDFGs, states, nodes and properties, instead of calls of safe changes.
+    Code without such changes is as safe as the safe changes that it calls.
+
+    A change is listed for every transactional function around it that is not itself a safe change. A change that
+    is not reported to the journal at all cannot be seen here; ``Transaction(check_rollback=True)`` finds those.
+
+    :param strict: If True, the first function with a direct change raises :class:`UncertifiedChangeError`, and
+                   its changes are undone.
+    :return: A list that receives the name of the code and each object that it changed directly.
+    """
+    found: list[tuple[str, Any]] = []
+    token = direct_changes.set(found)
+    strict_token = direct_changes_are_errors.set(strict)
+    try:
+        yield found
+    finally:
+        direct_changes_are_errors.reset(strict_token)
+        direct_changes.reset(token)
+
+
+def report_direct_changes(name: str, transaction: Transaction, certified: bool = False) -> None:
+    """
+    Looks at what code changed outside of safe changes, when that is asked for or the code is certified not to.
+
+    :param name: The name of the code, for the report.
+    :param transaction: The transaction of the code, before it ends.
+    :param certified: True if the code must not change the program directly.
+    :raises UncertifiedChangeError: If the code changed the program directly and is certified, or direct changes
+                                    are checked strictly.
+    """
+    found = direct_changes.get()
+    if found is None and not certified:
+        return
+    changed = transaction.direct_changes()
+    if not changed:
+        return
+    if found is not None:
+        found.extend((name, element) for element in changed)
+    if certified or direct_changes_are_errors.get():
+        raise UncertifiedChangeError(name, changed)
+
+
 def transactional(function: Function) -> Function:
     """
     Makes a function that changes a program all-or-nothing: if the function returns a refusal or raises an exception,
@@ -87,6 +169,55 @@ def transactional(function: Function) -> Function:
             if isinstance(result, Refusal):
                 transaction.rollback()
             else:
+                report_direct_changes(function.__qualname__, transaction)
+                validate_after(function, args)
+        return result
+
+    return wrapper
+
+
+def atom(function: Function) -> Function:
+    """
+    Makes a safe change of this package all-or-nothing, like :func:`transactional`, and vouches for what it changes:
+    code that calls it has not changed the program directly.
+
+    :param function: A safe change: a function that changes a program without changing what it computes, and
+                     returns its result, or returns a refusal.
+    :return: The function, wrapped in a transaction.
+    """
+
+    @functools.wraps(function)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        with Transaction(vouched=True) as transaction:
+            result = function(*args, **kwargs)
+            if isinstance(result, Refusal):
+                transaction.rollback()
+            else:
+                validate_after(function, args)
+        return result
+
+    return wrapper
+
+
+def transactional_method(function: Function) -> Function:
+    """
+    Makes a method that changes a program all-or-nothing, like :func:`transactional`. If the class of the object
+    sets ``certified``, the method may change the program through safe changes only.
+
+    :param function: A method that changes a program and returns its result, or a refusal.
+    :return: The method, wrapped in a transaction.
+    :raises UncertifiedChangeError: If the class is certified and the method changed the program directly. The
+                                    changes are undone.
+    """
+
+    @functools.wraps(function)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with Transaction() as transaction:
+            result = function(self, *args, **kwargs)
+            if isinstance(result, Refusal):
+                transaction.rollback()
+            else:
+                report_direct_changes(type(self).__name__, transaction, type(self).certified)
                 validate_after(function, args)
         return result
 
