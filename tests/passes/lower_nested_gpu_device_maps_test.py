@@ -508,6 +508,14 @@ def test_sibling_bounds_carrying_an_overapproximation_are_unioned():
     assert widest == dace.symbolic.pystr_to_symbolic("J + 1"), end
 
 
+# Reproducer (never remove): the merged range of 0:64 and 0:J was 0:J, so a small J dropped iterations (#2259 review 10)
+def test_sibling_ranges_with_a_constant_and_a_symbolic_end_keep_all_iterations():
+    sdfg = build_outer_with_two_sibling_inner_gpu_kernels(("0:64", "0:J"))
+    lower(sdfg)
+    begin, end, _ = absorbed_range(sdfg, "__j")
+    assert begin == 0 and end == dace.symbolic.pystr_to_symbolic("Max(63, J - 1)")
+
+
 # Reproducer (never remove): code beside a nested device map ran once per iteration of the map (#2259 review 4, 3)
 @pytest.mark.parametrize("beside", ("before", "after"))
 def test_a_kernel_with_other_writes_beside_a_nested_map_is_split(beside):
@@ -904,6 +912,7 @@ def test_a_range_with_a_host_map_parameter_runs(implementation):
 
 
 if __name__ == "__main__":
+    test_sibling_ranges_with_a_constant_and_a_symbolic_end_keep_all_iterations()
     for generator in ("old", "new"):
         test_the_sum_of_a_nested_map_is_stored(generator)
     test_maps_do_not_share_a_kernel_that_reads_their_sum_in_private_memory()

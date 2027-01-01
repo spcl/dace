@@ -7,6 +7,7 @@ import warnings
 from collections.abc import Iterator
 from typing import Any
 
+import sympy
 from ordered_set import OrderedSet
 
 import dace
@@ -363,10 +364,14 @@ def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap],
     for (_, inner_map), rng in zip(inner_maps, hoisted, strict=True):
         for dim, param in enumerate(inner_map.map.params):
             one = subsets.Range([rng[dim]])
-            merged = one if param not in ranges else subsets.union(ranges[param], one)
-            if not isinstance(merged, subsets.Range):
-                raise NotImplementedError(f"Cannot bound the union of the ranges of {param}")
-            ranges[param] = merged
+            if param not in ranges or ranges[param] == one:
+                ranges[param] = one
+                continue
+            # Not subsets.union: between a constant and a symbolic bound it picks one, which can drop iterations
+            boxes = (ranges[param], one)
+            begin = sympy.Min(*(box.min_element_approx()[0] for box in boxes))
+            end = sympy.Max(*(box.max_element_approx()[0] for box in boxes))
+            ranges[param] = subsets.Range([(begin, end, 1)])
 
     kernel.map.params.extend(ranges)
     kernel.map.range = subsets.Range(list(kernel.map.range) + [merged[0] for merged in ranges.values()])
