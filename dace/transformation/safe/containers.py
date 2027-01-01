@@ -86,10 +86,13 @@ def is_state_level_read(state: SDFGState, node: nodes.Node) -> bool:
 @atom
 def merge_read_access_nodes(state: SDFGState, kept: nodes.AccessNode, merged: nodes.AccessNode) -> bool | Refusal:
     """
-    Makes one access node of two that stand for the same container, where the state only reads from both.
+    Makes one access node of two that stand for the same container, where the state only reads from the one that
+    is removed.
 
     An access node without incoming edges does nothing by itself: it says where the data of its outgoing memlets
-    comes from. Which nodes run before which others is the same with one such node as with two.
+    comes from. Which nodes run before which others is the same with one such node as with two. The node that is
+    kept may also be written in the state, if everything that reads from the other node already runs after it: it
+    then reads what the writes have left, before and after the change.
 
     :param state: The state that contains the two nodes.
     :param kept: The access node that takes over the outgoing edges.
@@ -98,11 +101,18 @@ def merge_read_access_nodes(state: SDFGState, kept: nodes.AccessNode, merged: no
     """
     if kept is merged:
         return Refusal("The two access nodes are the same node", kept)
-    for node in (kept, merged):
-        if not is_state_level_read(state, node):
-            return Refusal("The node is not an access node that the state only reads from, outside of any scope", node)
+    if not is_state_level_read(state, merged):
+        return Refusal("The node is not an access node that the state only reads from, outside of any scope", merged)
+    if not isinstance(kept, nodes.AccessNode) or state.entry_node(kept) is not None:
+        return Refusal("The node is not an access node outside of any scope", kept)
     if kept.data != merged.data:
         return Refusal("The two access nodes stand for different containers", kept, merged)
+    if state.in_degree(kept) > 0:
+        for edge in state.out_edges(merged):
+            if not networkx.has_path(state.nx, kept, edge.dst):
+                return Refusal(
+                    "A node reads the container without running after the node that is written", edge.dst, kept
+                )
     for edge in state.out_edges(merged):
         state.remove_edge(edge)
         state.add_edge(kept, edge.src_conn, edge.dst, edge.dst_conn, edge.data)
@@ -159,11 +169,13 @@ def is_state_level_write(state: SDFGState, node: nodes.Node) -> bool:
 @atom
 def merge_write_access_nodes(state: SDFGState, kept: nodes.AccessNode, merged: nodes.AccessNode) -> bool | Refusal:
     """
-    Makes one access node of two that stand for the same container, where the state only writes to both.
+    Makes one access node of two that stand for the same container, where the state only writes to the one that is
+    removed.
 
     An access node without outgoing edges orders nothing after itself: it says where the data of its incoming
     memlets goes. Which nodes run before which others is the same with one such node as with two, and so is what
-    each of them writes.
+    each of them writes. The node that is kept may also be read in the state, if everything that writes to the other
+    node already runs before it: its readers then see these writes, before and after the change.
 
     :param state: The state that contains the two nodes.
     :param kept: The access node that takes over the incoming edges.
@@ -172,11 +184,20 @@ def merge_write_access_nodes(state: SDFGState, kept: nodes.AccessNode, merged: n
     """
     if kept is merged:
         return Refusal("The two access nodes are the same node", kept)
-    for node in (kept, merged):
-        if not is_state_level_write(state, node):
-            return Refusal("The node is not an access node that the state only writes to, outside of any scope", node)
+    if not is_state_level_write(state, merged):
+        return Refusal("The node is not an access node that the state only writes to, outside of any scope", merged)
+    if not isinstance(kept, nodes.AccessNode) or state.entry_node(kept) is not None:
+        return Refusal("The node is not an access node outside of any scope", kept)
+    if any(edge.dst_conn is not None or edge.data.is_empty() for edge in state.in_edges(kept)):
+        return Refusal("The node is not only written by memlets that carry data into its container", kept)
     if kept.data != merged.data:
         return Refusal("The two access nodes stand for different containers", kept, merged)
+    if state.out_degree(kept) > 0:
+        for edge in state.in_edges(merged):
+            if not networkx.has_path(state.nx, edge.src, kept):
+                return Refusal(
+                    "A node writes the container without running before the node that is read", edge.src, kept
+                )
     if kept.setzero != merged.setzero:
         return Refusal("Only one of the two access nodes sets the container to zero", kept, merged)
     for edge in state.in_edges(merged):
@@ -213,6 +234,41 @@ def split_write_access_node(
         state.remove_edge(edge)
         state.add_edge(edge.src, edge.src_conn, new_node, edge.dst_conn, edge.data)
     return new_node
+
+
+@atom
+def consolidate_scope_edges(state: SDFGState, scope_node: nodes.EntryNode | nodes.ExitNode) -> int | Refusal:
+    """
+    Lets every container enter a scope through one connector of its entry node, or leave it through one connector
+    of its exit node (:func:`dace.sdfg.utils.consolidate_edges_scope`): edges that carry data of the same container
+    between the same two nodes become one edge, whose memlet covers what the edges covered.
+
+    The memlet on an edge outside of a scope says what the scope may use, not what it uses; a wider one changes
+    nothing that is computed. Edges are only united if they come from the same access node (or lead to access nodes
+    that nothing reads): an edge from another node may be what orders the scope after a write.
+
+    :param state: The state that contains the scope.
+    :param scope_node: The entry node or the exit node of the scope.
+    :return: The number of edges that were removed, or the reason for which the edges are not consolidated.
+    """
+    entering = isinstance(scope_node, nodes.EntryNode)
+    if not entering and not isinstance(scope_node, nodes.ExitNode):
+        return Refusal("The node is not the entry or exit node of a scope", scope_node)
+    ends: dict[str, nodes.Node] = {}
+    for edge in state.out_edges(scope_node) if entering else state.in_edges(scope_node):
+        if edge.data.is_empty():
+            continue
+        path = state.memlet_path(edge)
+        end = path[0].src if entering else path[-1].dst
+        if not isinstance(end, nodes.AccessNode):
+            return Refusal("A memlet of the scope does not begin or end at an access node", edge)
+        if entering and ends.setdefault(end.data, end) is not end:
+            return Refusal("The scope reads a container through more than one access node", end.data, scope_node)
+    removed = sdutil.consolidate_edges_scope(state, scope_node)
+    for edge in state.in_edges(scope_node) if entering else state.out_edges(scope_node):
+        if not edge.data.is_empty() and edge.data.subset is None:
+            return Refusal("The memlets of two edges have no common cover", edge)
+    return removed
 
 
 def same_value(first: symbolic.SymbolicType, second: symbolic.SymbolicType) -> bool:

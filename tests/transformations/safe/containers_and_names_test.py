@@ -7,9 +7,10 @@ import dace
 from dace import SDFG, InterstateEdge, Memlet, SDFGState, serialize, symbolic
 from dace.sdfg import nodes
 from dace.sdfg.state import LoopRegion
-from dace.transformation.dataflow import MergeSourceSinkArrays
+from dace.transformation.dataflow import InMergeArrays, MergeSourceSinkArrays, OutMergeArrays
 from dace.transformation.safe.composition import checking_direct_changes
 from dace.transformation.safe.containers import (
+    consolidate_scope_edges,
     merge_read_access_nodes,
     merge_write_access_nodes,
     remove_unused_container,
@@ -17,6 +18,7 @@ from dace.transformation.safe.containers import (
     split_write_access_node,
 )
 from dace.transformation.safe.names import rename_container, rename_symbol, substitute_definition
+from dace.transformation.safe.transaction import Transaction
 
 N = dace.symbol("N")
 
@@ -264,6 +266,108 @@ def test_merge_source_sink_arrays_is_certified():
     assert sdfg.apply_transformations_repeated(MergeSourceSinkArrays) == 0
 
 
+def make_program_with_duplicates_at_a_map(name: str) -> tuple[SDFG, SDFGState, nodes.MapEntry]:
+    """
+    Builds an SDFG with one map that reads ``A`` through two access nodes and writes ``C`` through two access nodes:
+    ``C[i] = A[i] + A[N - 1 - i]`` and ``C[i + N] = A[i] - A[N - 1 - i]``.
+    """
+    sdfg = SDFG(name)
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("C", [2 * N], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    map_entry, map_exit = state.add_map("combine", {"i": "0:N"})
+    tasklet = state.add_tasklet(
+        "combine", {"front", "back"}, {"total", "difference"}, "total = front + back\ndifference = front - back"
+    )
+    state.add_memlet_path(state.add_read("A"), map_entry, tasklet, dst_conn="front", memlet=Memlet("A[i]"))
+    state.add_memlet_path(state.add_read("A"), map_entry, tasklet, dst_conn="back", memlet=Memlet("A[N - 1 - i]"))
+    state.add_memlet_path(tasklet, map_exit, state.add_write("C"), src_conn="total", memlet=Memlet("C[i]"))
+    state.add_memlet_path(tasklet, map_exit, state.add_write("C"), src_conn="difference", memlet=Memlet("C[i + N]"))
+    sdfg.validate()
+    return sdfg, state, map_entry
+
+
+def check_duplicates_result(sdfg: SDFG) -> None:
+    sdfg.validate()
+    A = numpy.random.default_rng(11).random(6)
+    C = numpy.zeros(12)
+    sdfg(A=A, C=C, N=6)
+    assert numpy.allclose(C[:6], A + A[::-1])
+    assert numpy.allclose(C[6:], A - A[::-1])
+
+
+def test_consolidate_scope_edges():
+    sdfg, state, map_entry = make_program_with_duplicates_at_a_map("consolidate_scope_edges")
+    map_exit = state.exit_node(map_entry)
+    check_duplicates_result(sdfg)
+    # The two edges into the map come from different access nodes: either may be what orders the map after a write
+    before = serialize.dumps(sdfg.to_json())
+    refusal = consolidate_scope_edges(state, map_entry)
+    assert "reads a container through more than one access node" in str(refusal)
+    assert serialize.dumps(sdfg.to_json()) == before
+
+    first, second = (node for node in state.data_nodes() if node.data == "A")
+    assert merge_read_access_nodes(state, first, second) is True
+    with Transaction(sdfg, check_rollback=True) as transaction:
+        assert consolidate_scope_edges(state, map_entry) == 1
+        assert consolidate_scope_edges(state, map_exit) == 1
+        transaction.rollback()
+    assert consolidate_scope_edges(state, map_entry) == 1
+    assert consolidate_scope_edges(state, map_exit) == 1
+    assert len(map_entry.in_connectors) == 1 and len(map_exit.out_connectors) == 1
+    assert [node.data for node in state.data_nodes()].count("C") == 1
+    check_duplicates_result(sdfg)
+    assert consolidate_scope_edges(state, map_entry) == 0
+
+
+def test_merge_arrays_at_a_map_are_certified():
+    """``InMergeArrays`` and ``OutMergeArrays`` leave one access node and one connector, through safe changes only."""
+    sdfg, state, map_entry = make_program_with_duplicates_at_a_map("merge_arrays_at_a_map")
+    map_exit = state.exit_node(map_entry)
+    assert InMergeArrays.certified and OutMergeArrays.certified
+    with checking_direct_changes() as direct_changes:
+        assert sdfg.apply_transformations_repeated([InMergeArrays, OutMergeArrays]) == 2
+    assert direct_changes == []
+    assert sorted(node.data for node in state.data_nodes()) == ["A", "C"]
+    assert len(map_entry.in_connectors) == 1 and len(map_exit.out_connectors) == 1
+    check_duplicates_result(sdfg)
+
+
+def test_merge_read_access_node_into_one_that_is_written():
+    """
+    A read of a container through a second access node joins the node that the state writes to only if what reads
+    from it already runs after that node.
+    """
+    sdfg = SDFG("merge_read_into_written")
+    sdfg.add_array("A", [N], dace.float64)
+    sdfg.add_array("B", [N], dace.float64)
+    sdfg.add_array("C", [1], dace.float64)
+    state = sdfg.add_state("compute", is_start_block=True)
+    fill = state.add_tasklet("fill", {}, {"result"}, "result = 7")
+    written = state.add_access("A")
+    state.add_edge(fill, "result", written, None, Memlet("A[0]"))
+    add = state.add_tasklet("add", {"first", "second"}, {"result"}, "result = first + second")
+    state.add_edge(written, None, add, "first", Memlet("A[0]"))
+    other_read = state.add_read("A")
+    state.add_edge(other_read, None, add, "second", Memlet("A[1]"))
+    state.add_edge(add, "result", state.add_write("B"), None, Memlet("B[0]"))
+    unordered_read = state.add_read("A")
+    copy = state.add_tasklet("copy", {"value"}, {"result"}, "result = value")
+    state.add_edge(unordered_read, None, copy, "value", Memlet("A[2]"))
+    state.add_edge(copy, "result", state.add_write("C"), None, Memlet("C[0]"))
+    sdfg.validate()
+
+    refusal = merge_read_access_nodes(state, written, unordered_read)
+    assert "reads the container without running after the node that is written" in str(refusal)
+    assert merge_read_access_nodes(state, written, other_read) is True
+    sdfg.validate()
+    A = numpy.arange(4, dtype=numpy.float64)
+    B = numpy.zeros(4)
+    C = numpy.zeros(1)
+    sdfg(A=A, B=B, C=C, N=4)
+    assert B[0] == 8.0 and C[0] == 2.0
+
+
 def test_rename_container():
     sdfg = make_program("rename_container")
     check_result(sdfg)
@@ -455,6 +559,9 @@ if __name__ == "__main__":
     test_merge_and_split_write_access_nodes()
     test_merge_and_split_write_access_nodes_refuse()
     test_merge_source_sink_arrays_is_certified()
+    test_consolidate_scope_edges()
+    test_merge_arrays_at_a_map_are_certified()
+    test_merge_read_access_node_into_one_that_is_written()
     test_rename_container()
     test_rename_container_refuses()
     test_rename_refuses_name_in_code_of_another_language()
