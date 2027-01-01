@@ -17,7 +17,6 @@ from dace.sdfg.graph import SubgraphView
 from dace.sdfg.scope import is_devicelevel_gpu
 from dace.sdfg.state import (
     AbstractControlFlowRegion,
-    ConditionalBlock,
     ControlFlowBlock,
     SDFGState,
     StateSubgraphView,
@@ -113,9 +112,7 @@ def accesses_beside(
         elif isinstance(node, nodes.NestedSDFG):
             found |= accesses.to_enter(state, node)
             for region in node.sdfg.all_control_flow_regions():
-                found |= accesses.reads(node.sdfg, control_names(region), region.label)
-                for edge in region.edges() if not isinstance(region, ConditionalBlock) else []:
-                    found |= accesses.reads(node.sdfg, edge.data.read_symbols(), region.label)
+                found |= accesses.control_reads(region)
             for nested in node.sdfg.states():
                 found |= accesses_beside(accesses, nested, None, inner_maps)
         else:
@@ -212,29 +209,20 @@ class LowerNestedGPUDeviceMaps(ppl.Pass):
                tmp = f(i)         ->     map i, j: g(tmp[i], j)
                map j: g(tmp, j)
 
-    3. Otherwise, leave the maps nested and warn.
+    3. Otherwise, leave the maps nested and warn. The same holds for a merge with an inner range that the launch cannot
+       evaluate.
 
     :class:`LowerPersistentGPUMaps` handles device maps in ``GPU_Persistent`` kernels.
     """
 
     def modifies(self) -> ppl.Modifies:
-        return (
-            ppl.Modifies.Scopes
-            | ppl.Modifies.Nodes
-            | ppl.Modifies.Edges
-            | ppl.Modifies.Descriptors
-            | ppl.Modifies.Symbols
-            | ppl.Modifies.NestedSDFGs
-        )
+        return ppl.Modifies.Everything
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes))
+        return False
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
-        """:returns: the number of maps merged plus kernels split, or ``None``.
-
-        :raises NotImplementedError: The kernel launch cannot evaluate the range of an inner map.
-        """
+        """:returns: the number of maps merged plus kernels split, or ``None``."""
         lowered = 0
         done: OrderedSet[nodes.MapEntry] = OrderedSet()
         isolated: OrderedSet[ControlFlowBlock] = OrderedSet()
@@ -272,20 +260,16 @@ def move_map_to_if(state: SDFGState, map_entry: nodes.MapEntry) -> None:
     elimination.remove_empty_map(state, state.sdfg)
 
 
-def hoisted_ranges(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> list[subsets.Range]:
-    """The range of each inner map, in symbols of the kernel SDFG. Raises if the host cannot evaluate a bound."""
+def hoisted_ranges(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> list[subsets.Range] | None:
+    """The range of each inner map, in symbols of the kernel SDFG. ``None`` if the host cannot evaluate a bound."""
     host_symbols = OrderedSet(state.symbols_defined_at(kernel)).union(state.sdfg.constants.keys())
     hoisted = []
     for map_state, inner_map in inner_maps:
         rng = copy.deepcopy(inner_map.map.range)
         for sdfg in nested_sdfg_chain(map_state.sdfg, state.sdfg):
             symbolic.safe_replace(sdfg.parent_nsdfg_node.symbol_mapping, rng.replace)
-        unavailable = sorted(s for s in rng.free_symbols if s not in host_symbols)
-        if unavailable:
-            raise NotImplementedError(
-                f"Cannot merge map {inner_map.map.label} into kernel {kernel.map.label}: its range {rng} uses {unavailable}, "
-                "which the host does not know at the launch"
-            )
+        if any(s not in host_symbols for s in rng.free_symbols):
+            return None
         hoisted.append(rng)
     return hoisted
 
@@ -369,9 +353,8 @@ def split(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[Control
     return True
 
 
-def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap]) -> int:
-    """Merges ``inner_maps`` into ``kernel`` and returns their number."""
-    hoisted = hoisted_ranges(state, kernel, inner_maps)
+def absorb(state: SDFGState, kernel: nodes.MapEntry, inner_maps: list[InnerMap], hoisted: list[subsets.Range]) -> int:
+    """Merges ``inner_maps`` with ranges ``hoisted`` into ``kernel`` and returns their number."""
     rename_params(inner_maps, fresh_param_names(state, kernel, inner_maps))
 
     # Maps with the same parameter share a bounding box. Each guard skips the iterations of other maps.
@@ -401,5 +384,10 @@ def lower_kernel(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[
     while inner_maps := list(gpu_maps_below(state, kernel)):
         if not can_share_kernel(state, kernel, inner_maps):
             return lowered + split(state, kernel, isolated)
-        lowered += absorb(state, kernel, inner_maps)
+        if (hoisted := hoisted_ranges(state, kernel, inner_maps)) is None:
+            warnings.warn(
+                f"The ranges of the device maps in {kernel.map.label} are unknown at the launch; they stay nested"
+            )
+            break
+        lowered += absorb(state, kernel, inner_maps, hoisted)
     return lowered

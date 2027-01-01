@@ -52,7 +52,7 @@ PUSH, POP, TEND = "push to a queue", "pop from a queue", "tend a queue"
 
 
 class Level(IntEnum):
-    """A group of threads: the threads that agree on a value, meet in an element, or wait in one barrier."""
+    """A group of threads, from one thread to the whole grid."""
 
     THREAD = 0
     WARP = 1
@@ -91,7 +91,7 @@ class Access:
     where: str
     #: The widest group of threads that can meet in one element
     reach: Level
-    #: The surrounding thread-block and warp map, if each iteration always runs on the same thread or warp
+    #: The enclosing thread-block and warp maps. None if there is none, or if iterations may move between threads or warps.
     threads: Spread | None = None
     warps: Spread | None = None
     #: Indices that differ between map iterations: (schedule, map dimension, array, array dimension, index)
@@ -120,9 +120,9 @@ def barrier_between(first: Access, second: Access) -> Level:
 def stay_apart(
     first: Access, second: Access, schedule: dtypes.ScheduleType, spread: Spread | None, other: Spread | None
 ) -> bool:
-    """Whether two accesses meet in an element only within one thread (or warp).
+    """Whether both accesses hit an element only from the same thread (or warp).
 
-    This holds if both maps have the same range and both accesses use the same index per iteration.
+    Needs equal map ranges, and the same index in every map dimension with more than one iteration.
     """
     if spread is None or spread != other:
         return False
@@ -131,7 +131,7 @@ def stay_apart(
 
 @dataclass(frozen=True)
 class Fact:
-    """``target`` is computed from ``sources``. Its level is the lowest level of ``sources`` and ``limit``."""
+    """``target`` is computed from ``sources``. Threads agree on it only as widely as on every source, and at most ``limit``."""
 
     target: Any
     sources: tuple
@@ -267,7 +267,9 @@ class KernelAccesses:
                 parameters += ((state.sdfg, parameter),)
                 self.facts.append(Fact((state.sdfg, parameter), ranges, limit, changes=repeats))
                 if spreads:
-                    self.axes[(state.sdfg, parameter)] = (schedule, dim)
+                    key, axis = (state.sdfg, parameter), (schedule, dim)
+                    # Two maps may give one name different dimensions. Then the name proves nothing.
+                    self.axes[key] = axis if self.axes.get(key, axis) == axis else None
             if spreads:
                 # A nested thread-block map does not give each thread its own iteration
                 maps = maps | {schedule: None if schedule in maps else entry}
@@ -287,14 +289,13 @@ class KernelAccesses:
         sdfg = region.sdfg
         before = self.repeats
         self.repeats = before or isinstance(region, LoopRegion) or region.has_cycles()
-        if not isinstance(region, ConditionalBlock):
-            for edge in region.edges():
-                controls += self.names(sdfg, edge.data.condition.get_free_symbols())
-            for edge in region.edges():
-                for symbol, value in edge.data.assignments.items():
-                    sources = self.names(sdfg, symbolic.free_symbols_and_functions(value) | symbolic.arrays(value))
-                    once = self.is_assigned_once(sdfg, symbol)
-                    self.facts.append(Fact((sdfg, symbol), sources + controls, changes=True, once=once))
+        for edge in region.edges():
+            controls += self.names(sdfg, edge.data.condition.get_free_symbols())
+        for edge in region.edges():
+            for symbol, value in edge.data.assignments.items():
+                sources = self.names(sdfg, symbolic.free_symbols_and_functions(value) | symbolic.arrays(value))
+                once = self.is_assigned_once(sdfg, symbol)
+                self.facts.append(Fact((sdfg, symbol), sources + controls, changes=True, once=once))
         for block in region.nodes():
             if isinstance(block, SDFGState):
                 self.learn_scope(block, None, controls, maps)
@@ -311,8 +312,6 @@ class KernelAccesses:
 
     def region_level(self, region: AbstractControlFlowRegion) -> Level:
         """The widest group of threads that take the same edges in ``region``."""
-        if isinstance(region, ConditionalBlock):
-            return Level.GRID
         names = OrderedSet(str(name) for edge in region.edges() for name in edge.data.condition.get_free_symbols())
         return self.level(self.names(region.sdfg, names | names_of_jumps(region)))
 
@@ -340,12 +339,16 @@ class KernelAccesses:
         owner, name = container
         return Level.BLOCK if owner.arrays[name].storage == dtypes.StorageType.GPU_Shared else self.widest
 
+    def control_reads(self, region: AbstractControlFlowRegion) -> OrderedSet:
+        """The reads of the conditions and transitions of ``region``."""
+        found = self.reads(region.sdfg, control_names(region), region.label)
+        for edge in region.edges():
+            found |= self.reads(region.sdfg, edge.data.read_symbols(), f"the end of {edge.src.label}")
+        return found
+
     def in_region(self, region: AbstractControlFlowRegion) -> OrderedSet:
         """All accesses in ``region``."""
-        found = self.reads(region.sdfg, control_names(region), region.label)
-        if not isinstance(region, ConditionalBlock):
-            for edge in region.edges():
-                found |= self.reads(region.sdfg, edge.data.read_symbols(), f"the end of {edge.src.label}")
+        found = self.control_reads(region)
         for block in region.nodes():
             if isinstance(block, SDFGState):
                 for node in children(block, None):
@@ -403,8 +406,7 @@ class KernelAccesses:
             found |= self.reads(state.sdfg, edge.data.free_symbols, node.label, state)
             kind = READ if edge.dst is node else self.write_kind(state, edge)
             for access in self.access(state, node, edge.data.data, kind, edge.data.subset):
-                kind = WRITE if resets else access.kind
-                found.add(replace(access, kind=kind))
+                found.add(replace(access, kind=WRITE) if resets else access)
         if declares(node, BlockBarrier):  # Such a tasklet also uses shared memory of its own
             found.add(
                 Access((state.sdfg, f"scratch memory of {node.guid}"), WRITE, node.label, Level.BLOCK, collective=True)
@@ -425,7 +427,7 @@ class KernelAccesses:
             )
         )
 
-    def has_barrier(self, state: SDFGState, node: nodes.Node) -> bool:
+    def has_barrier_tasklet(self, state: SDFGState, node: nodes.Node) -> bool:
         """Whether a tasklet in ``node`` contains a block barrier."""
         inside = [node]
         if isinstance(node, nodes.EntryNode):
@@ -506,12 +508,17 @@ class KernelAccesses:
         for dim, (begin, end, _) in enumerate(subset.ranges):
             symbols = {(sdfg, str(symbol)): symbol for symbol in symbolic.symlist(begin).values()}
             moving = [key for key in symbols if key in self.axes]
-            if begin != end or len(moving) != 1 or any(key in self.changing for key in symbols):
+            if (
+                begin != end
+                or len(moving) != 1
+                or self.axes[moving[0]] is None
+                or any(k in self.changing for k in symbols)
+            ):
                 continue
             (key,) = moving
             step = begin.diff(symbols[key])
             if step.is_number and step != 0:
-                # Offset and step describe the index without the parameter name
+                # Store offset and step, not the expression: the two maps may name the parameter differently
                 yield (*self.axes[key], (sdfg, name), dim, str((begin.subs(symbols[key], 0), step)))
 
 

@@ -44,7 +44,7 @@ def is_spread_over_threads(graph: SDFG | StateSubgraphView) -> bool:
     return any(isinstance(node, nodes.MapEntry) and is_spread(node.map) for node, _ in graph.all_nodes_recursive())
 
 
-def is_shared_out(graph: SDFG | StateSubgraphView) -> bool:
+def has_block_share(graph: SDFG | StateSubgraphView) -> bool:
     """Whether ``graph`` has a tasklet in which each thread of the block does a part of the work."""
     return any(
         isinstance(node, nodes.Tasklet) and declares(node, BlockShare) for node, _ in graph.all_nodes_recursive()
@@ -71,17 +71,10 @@ class LowerPersistentGPUMaps(ppl.Pass):
     """
 
     def modifies(self) -> ppl.Modifies:
-        return (
-            ppl.Modifies.Scopes
-            | ppl.Modifies.Nodes
-            | ppl.Modifies.Edges
-            | ppl.Modifies.Descriptors
-            | ppl.Modifies.Symbols
-            | ppl.Modifies.NestedSDFGs
-        )
+        return ppl.Modifies.Everything
 
     def should_reapply(self, modified: ppl.Modifies) -> bool:
-        return bool(modified & (ppl.Modifies.Scopes | ppl.Modifies.Nodes))
+        return False
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         kernels = [
@@ -89,7 +82,6 @@ class LowerPersistentGPUMaps(ppl.Pass):
             for _, state, kernel in gpu_helpers.gpu_kernels(sdfg)
             if kernel.map.schedule == dtypes.ScheduleType.GPU_Persistent
         ]
-        taken = OrderedSet(name for nsdfg in sdfg.all_sdfgs_recursive() for name in (*nsdfg.symbols, *nsdfg.arrays))
         labels = OrderedSet()
         lowered = 0
         for state, kernel in kernels:
@@ -97,7 +89,7 @@ class LowerPersistentGPUMaps(ppl.Pass):
             kernel.map.label = find_new_name(kernel.map.label, labels)
             labels.add(kernel.map.label)
             if not is_sized(state, kernel):
-                size_persistent_map(state, kernel, taken)
+                size_persistent_map(state, kernel)
                 lowered += 1
             lowered += lower_persistent_map(state, kernel)
         return lowered or None
@@ -114,17 +106,21 @@ def is_sized(state: SDFGState, kernel: nodes.MapEntry) -> bool:
     )
 
 
-def size_persistent_map(state: SDFGState, kernel: nodes.MapEntry, taken: OrderedSet[str]) -> None:
+def size_persistent_map(state: SDFGState, kernel: nodes.MapEntry) -> None:
     """Sets the range of ``kernel`` to a new :class:`ComputePersistentKernelRange` node before ``state``."""
     if len(kernel.map.params) != 1:
         raise NotImplementedError(f"The persistent kernel {kernel.map.label} has more than one parameter")
     sdfg = state.sdfg
-    blocks = find_new_name(f"__dace_blocks_{kernel.map.label}", taken)
-    value = find_new_name(f"{blocks}_value", taken | OrderedSet([blocks]))
-    taken.update((blocks, value))
-    sdfg.add_scalar(value, dtypes.int32, transient=True)
-    sdfg.add_symbol(blocks, dtypes.int32)
-    sizing_state = state.parent_graph.add_state_before(state, f"{kernel.map.label}_size", assignments={blocks: value})
+    value, _ = sdfg.add_scalar(
+        f"__dace_blocks_{kernel.map.label}_value", dtypes.int32, transient=True, find_new_name=True
+    )
+    blocks = sdfg.add_symbol(f"__dace_blocks_{kernel.map.label}", dtypes.int32, find_new_name=True)
+    sizing_state = state.parent_graph.add_state_before(
+        state,
+        f"{kernel.map.label}_size",
+        is_start_block=state.parent_graph.start_block is state,
+        assignments={blocks: value},
+    )
     sizing = ComputePersistentKernelRange(f"{kernel.map.label}_size", kernel_handle=kernel.map.label)
     sizing_state.add_edge(sizing, RESIDENT_BLOCKS_CONNECTOR, sizing_state.add_write(value), None, Memlet(f"{value}[0]"))
     kernel.map.range = subsets.Range([(0, symbolic.pystr_to_symbolic(blocks) - 1, 1)])
@@ -191,7 +187,7 @@ def add_grid_position(call: nodes.NestedSDFG, kernel: nodes.Map) -> dict[str, st
     return ids
 
 
-def run_dynamic_thread_block_maps_per_thread(state: SDFGState, entry: nodes.MapEntry) -> bool:
+def sequentialize_dynamic_thread_block_maps(state: SDFGState, entry: nodes.MapEntry) -> bool:
     """Makes dynamic thread-block maps below ``entry`` sequential. Returns whether static ones remain."""
     tblock = []
     for node, parent in state.scope_subgraph(entry).all_nodes_recursive():
@@ -227,7 +223,7 @@ def stride_device_maps(body: SDFG, ids: dict[str, str]) -> int:
             if len(entry.map.params) != 1:
                 raise NotImplementedError(f"The device map {entry.map.label} of a persistent kernel is not 1D")
             begin, end, step = entry.map.range[0]
-            if run_dynamic_thread_block_maps_per_thread(inner_state, entry):
+            if sequentialize_dynamic_thread_block_maps(inner_state, entry):
                 # One iteration per block. The thread-block maps share it between the threads.
                 first, stride = begin + blk * step, nblk * step
             else:

@@ -61,7 +61,7 @@ from dace.transformation.dataflow.add_threadblock_map import AddThreadBlockMap
 from dace.transformation.passes import analysis as ap
 from dace.transformation.passes import gpu_shared_memory, move_array_out_of_kernel
 from dace.transformation.passes.gpu_specialization.helpers.kernel_accesses import declares
-from dace.transformation.passes.lower_persistent_gpu_maps import is_shared_out, is_spread_over_threads
+from dace.transformation.passes.lower_persistent_gpu_maps import has_block_share, is_spread_over_threads
 
 if TYPE_CHECKING:
     from dace.codegen.targets.cpu import CPUCodeGen
@@ -2111,7 +2111,7 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                     if any(sdfg.arrays[n.data].storage == dtypes.StorageType.Register for n in written_nodes):
                         write_scope = "thread"
 
-                    if is_shared_out(c):
+                    if has_block_share(c):
                         tasklets = [n for n, _ in c.all_nodes_recursive() if isinstance(n, nodes.Tasklet)]
                         if not all(declares(tasklet, BlockShare) for tasklet in tasklets):
                             raise NotImplementedError(
