@@ -412,6 +412,7 @@ class LoopToMap(xf.MultiStateTransformation):
         return [sdutil.node_path_graph(cls.loop)]
 
     def can_be_applied(self, graph, expr_index, sdfg, permissive=False):
+        from dace.sdfg.propagation import memlet_from_endpoint  # Avoid import loop
 
         # If loop information cannot be determined, fail.
         start = loop_analysis.get_init_assignment(self.loop)
@@ -562,7 +563,10 @@ class LoopToMap(xf.MultiStateTransformation):
                             if not ok and not permissive:
                                 return False
 
-                        write_memlets[dn.data].append(e.data)
+                        # The writes are compared by ``subset``, which has to be the region of ``dn``
+                        write_memlets[dn.data].append(
+                            e.data if e.data.other_subset is None else memlet_from_endpoint(state, e, dst=True)
+                        )
 
         for state in loop_states:
             for dn in state.data_nodes():
@@ -697,7 +701,7 @@ class LoopToMap(xf.MultiStateTransformation):
         src_subset: subsets.Range,
         varying: set[str],
     ):
-        from dace.sdfg.propagation import align_memlet, propagate_subset
+        from dace.sdfg.propagation import memlet_from_endpoint, propagate_subset
 
         a = sp.Wild("a", exclude=[itersym])
         b = sp.Wild("b", exclude=[itersym])
@@ -713,7 +717,7 @@ class LoopToMap(xf.MultiStateTransformation):
 
         # Always use the source data container for the memlet test
         if state is not None and edge is not None:
-            mmlt = align_memlet(state, edge, dst=False)
+            mmlt = memlet_from_endpoint(state, edge, dst=False)
             data = mmlt.data
 
         pread = propagate_subset([mmlt], sdfg.arrays[data], [itervar], subsets.Range([(start, end, step)]))
@@ -789,7 +793,7 @@ class LoopToMap(xf.MultiStateTransformation):
         return True
 
     def apply(self, graph: ControlFlowRegion, sdfg: sd.SDFG):
-        from dace.sdfg.propagation import _positive_step_range, align_memlet
+        from dace.sdfg.propagation import _positive_step_range, memlet_from_endpoint
 
         # Obtain loop information
         itervar = self.loop.loop_variable
@@ -1063,7 +1067,7 @@ class LoopToMap(xf.MultiStateTransformation):
             if isinstance(n, nodes.AccessNode):
                 for e in body.out_edges(n):
                     # Fix memlet to contain outer data as subset
-                    new_memlet = align_memlet(body, e, dst=False)
+                    new_memlet = memlet_from_endpoint(body, e, dst=False)
 
                     body.remove_edge(e)
                     body.add_edge_pair(entry, e.dst, n, new_memlet, internal_connector=e.dst_conn)
@@ -1073,7 +1077,7 @@ class LoopToMap(xf.MultiStateTransformation):
             if isinstance(n, nodes.AccessNode):
                 for e in body.in_edges(n):
                     # Fix memlet to contain outer data as subset
-                    new_memlet = align_memlet(body, e, dst=True)
+                    new_memlet = memlet_from_endpoint(body, e, dst=True)
 
                     body.remove_edge(e)
                     body.add_edge_pair(exit, e.src, n, new_memlet, internal_connector=e.src_conn)

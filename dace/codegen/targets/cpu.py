@@ -28,6 +28,7 @@ from dace.sdfg import (
 )
 from dace.sdfg import utils as sdutils
 from dace.sdfg.graph import MultiConnectorEdge
+from dace.sdfg.propagation import memlet_from_endpoint
 from dace.sdfg.scope import is_devicelevel_gpu, is_in_scope
 from dace.sdfg.state import ControlFlowRegion, SDFGState, StateSubgraphView
 from dace.sdfg.validation import validate_memlet_data
@@ -1100,10 +1101,11 @@ class CPUCodeGen(TargetCodeGenerator):
                     [src_node, dst_node],
                 )
             elif copy_shape == [1]:  # Special case: accumulating one element
-                dst_expr = self.memlet_view_ctor(sdfg, memlet, dst_nodedesc.dtype, True)
+                dst_memlet = memlet_from_endpoint(state_dfg, edge, dst=True)
+                dst_expr = self.memlet_view_ctor(sdfg, dst_memlet, dst_nodedesc.dtype, True)
                 stream.write(
                     self.write_and_resolve_expr(
-                        sdfg, memlet, nc, dst_expr, "*(" + src_expr + ")", dtype=dst_nodedesc.dtype
+                        sdfg, dst_memlet, nc, dst_expr, "*(" + src_expr + ")", dtype=dst_nodedesc.dtype
                     )
                     + ";",
                     cfg,

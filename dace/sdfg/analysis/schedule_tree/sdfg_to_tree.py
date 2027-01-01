@@ -21,7 +21,7 @@ from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.analysis.schedule_tree import passes as stpasses
 from dace.sdfg.analysis.schedule_tree import treenodes as tn
 from dace.sdfg.memlet_utils import MemletReplacer
-from dace.sdfg.propagation import align_memlet
+from dace.sdfg.propagation import memlet_from_endpoint
 from dace.sdfg.sdfg import SDFG, InterstateEdge
 from dace.sdfg.state import (
     BreakBlock,
@@ -172,14 +172,14 @@ def _replace_memlets(sdfg: SDFG, input_mapping: dict[str, Memlet], output_mappin
                 continue
             if isinstance(src, dace.nodes.AccessNode) and src.data in input_mapping:
                 src_data = src.data
-                src_memlet = align_memlet(state, e, False)
+                src_memlet = memlet_from_endpoint(state, e, False)
                 src_memlet.data = input_mapping[src.data].data
             else:
                 src_data = None
                 src_memlet = None
             if isinstance(dst, dace.nodes.AccessNode) and dst.data in output_mapping:
                 dst_data = dst.data
-                dst_memlet = align_memlet(state, e, True)
+                dst_memlet = memlet_from_endpoint(state, e, True)
                 dst_memlet.data = output_mapping[dst.data].data
             else:
                 dst_data = None
@@ -193,7 +193,7 @@ def _replace_memlets(sdfg: SDFG, input_mapping: dict[str, Memlet], output_mappin
                     aligns_to_dst = not (
                         isinstance(mpath[0].src, dace.nodes.AccessNode) and mpath[0].src.data == e.data.data
                     )
-                    memlet = align_memlet(state, e, aligns_to_dst)
+                    memlet = memlet_from_endpoint(state, e, aligns_to_dst)
                     memlet.data = mapping[e.data.data].data
                 e.data = memlet
             else:

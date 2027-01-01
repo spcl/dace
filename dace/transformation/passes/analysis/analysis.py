@@ -16,7 +16,7 @@ from dace.sdfg import nodes as nd
 from dace.sdfg import utils as sdutil
 from dace.sdfg.analysis import cfg as cfg_analysis
 from dace.sdfg.graph import Edge
-from dace.sdfg.propagation import align_memlet
+from dace.sdfg.propagation import memlet_from_endpoint
 from dace.sdfg.state import AbstractControlFlowRegion, ConditionalBlock, ControlFlowBlock, ControlFlowRegion, LoopRegion
 from dace.subsets import Range
 from dace.transformation import pass_pipeline as ppl
@@ -1112,12 +1112,12 @@ class FindReferenceSources(ppl.Pass):
                             code_sources[anode.data].add(true_src)
                         else:
                             # Array -> Reference
-                            result[anode.data].add(align_memlet(state, e, dst=False))
+                            result[anode.data].add(memlet_from_endpoint(state, e, dst=False))
 
                             # If array is view, add view targets
                             view_targets = sdutil.get_all_view_edges(state, true_src)
                             for te in view_targets:
-                                result[anode.data].add(align_memlet(state, te, dst=False))
+                                result[anode.data].add(memlet_from_endpoint(state, te, dst=False))
 
                         if "views" in anode.out_connectors:  # Reference and view
                             (out_edge,) = state.out_edges_by_connector(anode, "views")
@@ -1130,7 +1130,7 @@ class FindReferenceSources(ppl.Pass):
                                     code_sources[target.data].add(true_src)
                                 else:
                                     # Array -> Reference
-                                    result[target.data].add(align_memlet(state, e, dst=False))
+                                    result[target.data].add(memlet_from_endpoint(state, e, dst=False))
 
                 # Trace back through code nodes
                 if self.trace_through_code:

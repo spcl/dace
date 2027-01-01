@@ -35,7 +35,7 @@ from dace.memlet import Memlet
 from dace.properties import CodeBlock, LambdaProperty
 from dace.sdfg import SDFG, SDFGState, dealias, nodes
 from dace.sdfg.propagation import (
-    align_memlet,
+    memlet_from_endpoint,
     propagate_memlet,
     propagate_memlets_map_scope,
     propagate_memlets_nested_sdfg,
@@ -3065,8 +3065,8 @@ class ProgramVisitor(ExtNodeVisitor):
                         memlet.wcr = LambdaProperty.from_string(f"lambda x, y: x {op} y")
                     if isinstance(self.sdfg.arrays[target_name], data.Reference):
                         e = state.add_edge(op1, None, op2, "set", memlet)
-                        # Align memlet to referenced array
-                        e.data = align_memlet(state, e, dst=False)
+                        # Name the referenced array
+                        e.data = memlet_from_endpoint(state, e, dst=False)
                     else:
                         state.add_nedge(op1, op2, memlet)
             else:

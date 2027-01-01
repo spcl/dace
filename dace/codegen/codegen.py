@@ -15,6 +15,7 @@ from dace.transformation.pass_pipeline import FixedPointPipeline
 from dace.transformation.passes.cast_nested_sdfg_arguments import CastNestedSDFGArguments
 from dace.transformation.passes.lower_consume import LowerConsumeScopes
 from dace.transformation.passes.lower_dynamic_thread_block_maps import LowerDynamicThreadBlockMaps
+from dace.transformation.passes.normalize_memlets import NormalizeMemlets
 from dace.transformation.passes.relax_integer_powers import RelaxIntegerPowers
 from dace.transformation.passes.simplification.control_flow_raising import ControlFlowRaising
 
@@ -239,6 +240,9 @@ def lower_and_generate_code(sdfg: SDFG, validate: bool) -> list[CodeObject]:
 
     # Dynamic thread-block maps not lowered before code generation become thread-block maps that drive a work queue
     LowerDynamicThreadBlockMaps().apply_pass(sdfg, {})
+
+    # After storage inference, which decides how a copy reads a region that its memlet omits
+    NormalizeMemlets().apply_pass(sdfg, {})
 
     # Give every implicit copy a node of its own, before the expansion below lowers it. An implicit
     # copy is a write no node performs, so an empty memlet ordering that write has nothing to point

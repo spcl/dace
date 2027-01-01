@@ -148,6 +148,9 @@ def memlet_copy_to_absolute_strides(
     # Take both source and destination subset into account for computing copy shape.
     src_subset = memlet.get_src_subset(edge, state)
     dst_subset = memlet.get_dst_subset(edge, state)
+    crosses_scope = edge.src is not src_node or edge.dst is not dst_node
+    if memlet.other_subset is None and src_node.data == dst_node.data and crosses_scope:
+        src_subset = dst_subset = memlet.subset  # The container passes through a scope unchanged
     is_src_write = not memlet._is_data_src
 
     if dispatcher is not None:
@@ -793,8 +796,9 @@ def is_write_conflicted_with_reason(dfg, edge, datanode=None, sdfg_schedule=None
         dst = sdutil.get_last_view_node(dfg, dst) or dst
 
         if dfg.in_degree(dst) > 0:
-            for x, y in itertools.combinations(dfg.in_edges(dst), 2):
-                x, y = x.data.subset, y.data.subset
+            whole = subsets.Range.from_array(sdfg.arrays[dst.data])
+            written = [e.data.get_dst_subset(e, dfg) or whole for e in dfg.in_edges(dst) if not e.data.is_empty()]
+            for x, y in itertools.combinations(written, 2):
                 if subsets.intersects(x, y):
                     return dst
 

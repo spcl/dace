@@ -13,6 +13,22 @@ from dace.sdfg import utils as sdutils
 from dace.sdfg.state import SDFGState
 from dace.transformation import pass_pipeline as ppl
 
+# Other storages (TensorCore_*, FPGA_*, Snitch_*) use their own codegen ``copy_memory`` hook.
+_STANDARD_STORAGES = (
+    CPU_RESIDENT_STORAGES | GPU_RESIDENT_STORAGES | {dtypes.StorageType.Default, dtypes.StorageType.Register}
+)
+
+
+def is_byte_copy(src_desc: data.Data, dst_desc: data.Data) -> bool:
+    """Whether a copy between two containers moves bytes, which a ``CopyLibraryNode`` (memcpy) can express.
+
+    :param src_desc: The descriptor of the source.
+    :param dst_desc: The descriptor of the destination.
+    :returns: False if the copy converts the type or uses a storage with its own code generation.
+    """
+    standard_storage = src_desc.storage in _STANDARD_STORAGES and dst_desc.storage in _STANDARD_STORAGES
+    return standard_storage and src_desc.dtype == dst_desc.dtype
+
 
 def _derive_matching_dst_subset(src_subset: subsets.Range, dst_desc: data.Data) -> subsets.Range:
     """Derive the absent side of a copy memlet: the full array when volumes are not
@@ -115,11 +131,6 @@ class InsertExplicitCopies(ppl.Pass):
     No copy is left implicit because another write competes for its region: the lifted copy is ordered against
     that write by an empty memlet, as copy-edge codegen ordered the implicit one."""
 
-    # Other storages (TensorCore_*, FPGA_*, Snitch_*) use their own codegen ``copy_memory`` hook.
-    _STANDARD_STORAGES = (
-        CPU_RESIDENT_STORAGES | GPU_RESIDENT_STORAGES | {dtypes.StorageType.Default, dtypes.StorageType.Register}
-    )
-
     def modifies(self) -> ppl.Modifies:
         return ppl.Modifies.States | ppl.Modifies.Nodes | ppl.Modifies.Edges
 
@@ -186,13 +197,8 @@ class InsertExplicitCopies(ppl.Pass):
             ):
                 continue
 
-            # Custom-target storages are handled by their own codegen, not CopyLibraryNode.
-            if src_desc.storage not in self._STANDARD_STORAGES or dst_desc.storage not in self._STANDARD_STORAGES:
-                continue
-
-            # A dtype-converting copy is a cast, not a byte move: CopyLibraryNode (memcpy)
-            # cannot express it, so leave it for tasklet lowering (mirrors _lift_staging_edge).
-            if src_desc.dtype != dst_desc.dtype:
+            # Casts are left for tasklet lowering, custom-target storages for their own codegen.
+            if not is_byte_copy(src_desc, dst_desc):
                 continue
 
             src_name = src_node.data
@@ -291,11 +297,7 @@ class InsertExplicitCopies(ppl.Pass):
         except RuntimeError:
             return False
         outer_desc = sdfg.arrays[outer.data]
-        if (
-            outer_desc.storage not in self._STANDARD_STORAGES
-            or inner_desc.storage not in self._STANDARD_STORAGES
-            or outer_desc.dtype != inner_desc.dtype
-        ):
+        if not is_byte_copy(outer_desc, inner_desc):
             return False
 
         outer_memlet = edge.data
@@ -313,7 +315,9 @@ class InsertExplicitCopies(ppl.Pass):
             inner_subset = outer_memlet.get_dst_subset(edge, state)
         else:
             inner_subset = outer_memlet.get_src_subset(edge, state)
-        if inner_subset is None or outer_memlet.other_subset is None:
+        if outer_memlet.other_subset is None and inner_node.data == outer.data:
+            inner_subset = copy.deepcopy(outer_subset)  # The container passes through the scope unchanged
+        elif inner_subset is None or outer_memlet.other_subset is None:
             inner_subset = _derive_matching_dst_subset(outer_subset, inner_desc)
         else:
             inner_subset = copy.deepcopy(inner_subset)
