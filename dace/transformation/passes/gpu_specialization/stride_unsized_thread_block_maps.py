@@ -28,19 +28,25 @@ class StrideUnsizedThreadBlockMaps(ppl.Pass):
 
     def apply_pass(self, sdfg: SDFG, _: dict[str, Any]) -> int | None:
         """:returns: the number of maps that stride now, or ``None``."""
-        self.strided = 0
+        strided = 0
         for owner, state, kernel in gpu_helpers.gpu_kernels(sdfg):
             known = state.symbols_defined_at(kernel).keys() | owner.constants.keys() | kernel.in_connectors.keys()
-            self.visit(state.scope_subgraph(kernel, include_entry=False, include_exit=False).nodes(), known)
-        return self.strided or None
+            body = state.scope_subgraph(kernel, include_entry=False, include_exit=False)
+            strided += self.visit(body.nodes(), known)
+        return strided or None
 
-    def visit(self, found: Iterable[nodes.Node], known: set[str]) -> None:
-        """:param known: The names whose value in ``found`` equals the value at launch."""
+    def visit(self, found: Iterable[nodes.Node], known: set[str]) -> int:
+        """Marks the maps in ``found``.
+
+        :param known: The names whose value in ``found`` equals the value at launch.
+        :returns: the number of maps that stride now.
+        """
+        strided = 0
         for node in found:
             if isinstance(node, nodes.MapEntry) and node.map.schedule == dtypes.ScheduleType.GPU_ThreadBlock:
                 sizes = [symbolic.overapproximate(size) for size in node.map.range.size()]
                 if any(symbolic.substitutable_names(size) - known for size in sizes):
-                    self.strided += not node.map.schedule.strided
+                    strided += not node.map.schedule.strided
                     node.map.schedule = node.map.schedule.replace(strided=True)
             elif isinstance(node, nodes.NestedSDFG):
                 inner = node.sdfg
@@ -51,4 +57,5 @@ class StrideUnsizedThreadBlockMaps(ppl.Pass):
                     if not symbolic.substitutable_names(value) - known
                 }
                 for state in inner.states():
-                    self.visit(state.nodes(), (passed - assigned) | inner.constants.keys())
+                    strided += self.visit(state.nodes(), (passed - assigned) | inner.constants.keys())
+        return strided

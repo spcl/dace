@@ -63,9 +63,6 @@ class Accesses:
         self.reads |= other.reads
         self.writes |= other.writes
 
-    def __or__(self, other: "Accesses") -> "Accesses":
-        return Accesses(self.reads | other.reads, self.writes | other.writes)
-
 
 @dataclass
 class NodeWait:

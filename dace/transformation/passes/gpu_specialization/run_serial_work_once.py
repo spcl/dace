@@ -294,19 +294,19 @@ class RunSerialWorkOnce(ppl.Pass):
             for view in concurrent_subgraphs(state):
                 component = OrderedSet(view.nodes())
                 has_map = any(isinstance(node, nodes.MapEntry) for node in component)
-                if has_map or is_spread_over_threads(view) or has_block_share(view):
-                    serial = [node for node in component if is_run_by_every_thread(state, node)]
-                    for call in [node for node in serial if isinstance(node, nodes.NestedSDFG)]:
-                        if is_spread_over_threads(call.sdfg) or has_block_share(call.sdfg):
-                            forward_symbols(state, call, [BLOCK])
-                            changed += self.run_once(call.sdfg)
-                            changed += reset_own_streams(call.sdfg)
-                        else:
-                            changed += guard_part(state, OrderedSet([call]), written_containers(state, call))
-                    updates = give_updates_a_tasklet(state, component)
-                    for tasklet in [*(node for node in serial if isinstance(node, nodes.Tasklet)), *updates]:
-                        changed += guard_part(state, OrderedSet([tasklet]), written_containers(state, tasklet))
+                if not (has_map or is_spread_over_threads(view) or has_block_share(view)):
+                    changed += guard_part(state, component, view.read_and_write_sets()[1])
                     continue
-                changed += guard_part(state, component, view.read_and_write_sets()[1])
+                serial = [node for node in component if is_run_by_every_thread(state, node)]
+                for call in [node for node in serial if isinstance(node, nodes.NestedSDFG)]:
+                    if is_spread_over_threads(call.sdfg) or has_block_share(call.sdfg):
+                        forward_symbols(state, call, [BLOCK])
+                        changed += self.run_once(call.sdfg)
+                        changed += reset_own_streams(call.sdfg)
+                    else:
+                        changed += guard_part(state, OrderedSet([call]), written_containers(state, call))
+                updates = give_updates_a_tasklet(state, component)
+                for tasklet in [*(node for node in serial if isinstance(node, nodes.Tasklet)), *updates]:
+                    changed += guard_part(state, OrderedSet([tasklet]), written_containers(state, tasklet))
             changed += reset_collected(state)
         return changed

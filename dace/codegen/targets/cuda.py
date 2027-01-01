@@ -1839,13 +1839,16 @@ void __dace_alloc_{location}(uint32_t {size}, dace::GPUStream<{type}, {is_pow2}>
                 elif funcname == "dace::SharedToGlobal1D":
                     # special case: use a new template struct that provides functions for copy and reduction
                     callsite_stream.write(
-                        shared_to_global_1d(
-                            dst_node.desc(sdfg).dtype,
-                            self._block_dims,
-                            copy_shape[0],
-                            state_dfg.out_degree(dst_node) == 0,
-                            accum or "::Copy",
-                            [src_expr] + _topy(src_strides) + [dst_expr] + _topy(dst_strides) + custom_reduction,
+                        ("    {func}<{type}, {bdims}, {copysize}, {is_async}>{accum}({args});").format(
+                            func=funcname,
+                            type=dst_node.desc(sdfg).dtype.ctype,
+                            bdims=", ".join(_topy(self._block_dims)),
+                            copysize=", ".join(_topy(copy_shape)),
+                            is_async="true" if state_dfg.out_degree(dst_node) == 0 else "false",
+                            accum=accum or "::Copy",
+                            args=", ".join(
+                                [src_expr] + _topy(src_strides) + [dst_expr] + _topy(dst_strides) + custom_reduction
+                            ),
                         ),
                         cfg,
                         state_id,
@@ -3585,19 +3588,6 @@ def accumulate_call(sdfg: SDFG, wcr: str, dtype: dtypes.typeclass) -> tuple[str,
     if redtype == dtypes.ReductionType.Custom:
         return "::template Accum", [unparse_cr(sdfg, wcr, dtype)]
     return f"::template Accum<dace::ReductionType::{redtype.name}>", []
-
-
-def shared_to_global_1d(
-    dtype: dtypes.typeclass,
-    block_dims: list,
-    size: symbolic.SymbolicType,
-    is_async: bool,
-    call: str,
-    args: list[str],
-) -> str:
-    """Returns the call in which the threads of a block copy, or reduce, ``size`` shared elements into global memory."""
-    template = [dtype.ctype, *_topy(list(block_dims)), _topy(size), "true" if is_async else "false"]
-    return f"    dace::SharedToGlobal1D<{', '.join(template)}>{call}({', '.join(args)});"
 
 
 def kernel_launch_qualifiers(node: nodes.MapEntry, block_dims) -> tuple[str, str]:

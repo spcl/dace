@@ -83,19 +83,19 @@ def inner_accesses(state: SDFGState, entry: nodes.MapEntry, varying: OrderedSet)
     """The innermost accesses of map ``entry``, by container name. ``varying``: see :class:`KernelAccesses`."""
     params = OrderedSet(entry.map.params)
     accesses: dict[str, list[InnerAccess]] = {}
-    for outer, write in [(e, False) for e in state.in_edges(entry)] + [
-        (e, True) for e in state.out_edges(state.exit_node(entry))
-    ]:
-        if outer.data.is_empty():
-            continue
-        for leaf in state.memlet_tree(outer).leaves():
-            dims = [
-                OrderedSet(str(symbol) for bound in dim for symbol in symbolic.symlist(bound).values())
-                for dim in leaf.data.subset.ndrange()
-            ]
-            deciding = OrderedSet(name for names in dims if names & params for name in names)
-            owned = params <= deciding and not any((state.sdfg, name) in varying for name in deciding - params)
-            accesses.setdefault(outer.data.data, []).append(InnerAccess(leaf.data.subset, write, leaf.data.wcr, owned))
+    for write, edges in ((False, state.in_edges(entry)), (True, state.out_edges(state.exit_node(entry)))):
+        for outer in edges:
+            if outer.data.is_empty():
+                continue
+            for leaf in state.memlet_tree(outer).leaves():
+                dims = [
+                    OrderedSet(str(symbol) for bound in dim for symbol in symbolic.symlist(bound).values())
+                    for dim in leaf.data.subset.ndrange()
+                ]
+                deciding = OrderedSet(name for names in dims if names & params for name in names)
+                owned = params <= deciding and not any((state.sdfg, name) in varying for name in deciding - params)
+                access = InnerAccess(leaf.data.subset, write, leaf.data.wcr, owned)
+                accesses.setdefault(outer.data.data, []).append(access)
     return accesses
 
 
@@ -321,23 +321,24 @@ def split(state: SDFGState, kernel: nodes.MapEntry, isolated: OrderedSet[Control
     """Splits ``kernel`` into one kernel per part and returns ``True``. Warns and returns ``False`` if that fails."""
     parts = children(state, kernel)
     matched = {"map_entry": kernel}
-    if len(parts) == 1 and isinstance(parts[0], nodes.NestedSDFG):
+    body = parts[0] if len(parts) == 1 and isinstance(parts[0], nodes.NestedSDFG) else None
+    if body is not None:
         # Fission splits a nested SDFG between states
-        matched["nested_sdfg"] = parts[0]
-        whole = copy.deepcopy(parts[0].sdfg)
-        separate_device_maps(parts[0].sdfg)
+        matched["nested_sdfg"] = body
+        whole = copy.deepcopy(body.sdfg)
+        separate_device_maps(body.sdfg)
     try:
-        if len(matched) == 2:
-            check_fission(parts[0].sdfg, isolated)
-        MapFission.apply_to(state.sdfg, expr_index=len(matched) - 1, verify=True, **matched)
+        if body is not None:
+            check_fission(body.sdfg, isolated)
+        MapFission.apply_to(state.sdfg, expr_index=int(body is not None), verify=True, **matched)
     except ValueError:
         warnings.warn(
             f"The device maps nested in {kernel.map.label} depend on each other across iterations and the "
             "kernel cannot be split; they stay nested, which only the old GPU code generator supports"
         )
-        if len(matched) == 2:  # Restore the original body: the old generator needs the maps in one state
-            parts[0].sdfg = whole
-            whole.parent_nsdfg_node, whole.parent, whole.parent_sdfg = parts[0], state, state.sdfg
+        if body is not None:  # Restore the original body: the old generator needs the maps in one state
+            body.sdfg = whole
+            whole.parent_nsdfg_node, whole.parent, whole.parent_sdfg = body, state, state.sdfg
             state.sdfg.reset_cfg_list()
         return False
     # Data passed between the new kernels must be in global memory. A scalar that kernels only read stays an argument.

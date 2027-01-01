@@ -19,7 +19,6 @@ from dace.codegen.targets.cuda import (
     kernel_launch_qualifiers,
     mark_device_queues,
     prod,
-    shared_to_global_1d,
 )
 from dace.libraries.standard.environments.cuda import CooperativeLaunch
 from dace.libraries.standard.helper import GPU_RESIDENT_STORAGES
@@ -388,7 +387,9 @@ class NewGPUCodeGen(CUDACodeGen):
             )
         accumulate, custom = accumulate_call(sdfg, edge.data.wcr, dst.dtype)
         args = [src_expr, sym2cpp(src_strides[0]), dst_expr, sym2cpp(dst_strides[0]), *custom]
-        return shared_to_global_1d(dst.dtype, self._block_dims, copy_shape[0], True, accumulate, args)
+        bdims = ", ".join(sym2cpp(b) for b in self._block_dims)
+        size = sym2cpp(copy_shape[0])
+        return f"    dace::SharedToGlobal1D<{dst.dtype.ctype}, {bdims}, {size}, true>{accumulate}({', '.join(args)});"
 
     def state_dispatch_predicate(self, sdfg, state):
         """Whether this code generator emits ``state``: device code, a pooled array to release, or GPU work to time."""
