@@ -56,7 +56,7 @@ def check_block_size(state: SDFGState, kernel: nodes.MapEntry) -> None:
     if preset is not None and (differ or to_3d_dims(list(preset)) != dims.block_size):
         raise ValueError(
             f'The `block_size` {preset} of kernel "{kernel.map.label}" conflicts with its thread-block maps, which '
-            f"need {dims.block_size}. Use `block_size` only without thread-block maps. For more information, see "
+            f"need {dims.detected_block_sizes}. Use `block_size` only without thread-block maps. For more information, see "
             "https://spcldace.readthedocs.io/en/latest/optimization/gpu.html"
         )
     if differ:
